@@ -243,5 +243,98 @@ expect_exit "PYTHONPATH injection ignored and tamper still refused" 1 "workflow-
   env GITHUB_SHA="${SHA5}" PYTHONPATH="${EVIL_PY_DIR}" PYTHONSTARTUP="${EVIL_PY_DIR}/json.py" \
     "${HOOK}" --config "${CFG}" --test-submission-repo "${D5}" --skip-fetch
 
+# 21. B1 regression: refusal under mock Runner.Listener -> Runner.Worker kills Runner.Worker
+#     with SIGKILL (137), prevents post-refusal always() canary step, and leaves Runner.Listener alive.
+FAKE_BIN="${WORK}/fake-runner-bin"
+mkdir -p "${FAKE_BIN}"
+ln -s /bin/sh "${FAKE_BIN}/Runner.Listener"
+ln -s /bin/sh "${FAKE_BIN}/Runner.Worker"
+
+CANARY_21="${WORK}/canary-21"
+LISTENER_OK_21="${WORK}/listener-ok-21"
+OUT_21="${WORK}/out-21.log"
+rm -f "${CANARY_21}" "${LISTENER_OK_21}" "${OUT_21}"
+
+"${FAKE_BIN}/Runner.Listener" -c '
+  worker_bin="$1"; hook="$2"; cfg="$3"; repo="$4"; sha="$5"; canary="$6"; listener_ok="$7"; out="$8"
+  "${worker_bin}" -c "
+    GITHUB_SHA=\"${sha}\" \"${hook}\" --config \"${cfg}\" --test-submission-repo \"${repo}\" --skip-fetch >> \"${out}\" 2>&1
+    echo PWNED > \"${canary}\"
+  "
+  wrc=$?
+  printf "%s\n" "${wrc}" > "${listener_ok}"
+' _ "${FAKE_BIN}/Runner.Worker" "${HOOK}" "${CFG}" "${D2}" "${SHA2}" "${CANARY_21}" "${LISTENER_OK_21}" "${OUT_21}"
+LRC_21=$?
+WRC_21="$(cat "${LISTENER_OK_21}" 2>/dev/null || echo missing)"
+LOG_21="$(cat "${OUT_21}" 2>/dev/null || true)"
+if [[ "${LRC_21}" -eq 0 && "${WRC_21}" -eq 137 && ! -e "${CANARY_21}" \
+      && "${LOG_21}" == *"REFUSED (workflow-pin-mismatch)"* \
+      && "${LOG_21}" == *"terminating Runner.Worker"* ]]; then
+  pass "B1: refusal SIGKILLs Runner.Worker (137), blocks always() canary, leaves Runner.Listener alive"
+else
+  fail "B1 test 21: lrc=${LRC_21} wrc=${WRC_21} canary_exists=$(test -e "${CANARY_21}" && echo yes || echo no) log=${LOG_21}"
+fi
+
+# 22. B1 regression: clean submission under mock Runner.Worker does NOT kill Runner.Worker
+CANARY_22="${WORK}/canary-22"
+OUT_22="${WORK}/out-22.log"
+rm -f "${CANARY_22}" "${OUT_22}"
+"${FAKE_BIN}/Runner.Worker" -c '
+  hook="$1"; cfg="$2"; repo="$3"; sha="$4"; canary="$5"; out="$6"
+  GITHUB_SHA="${sha}" "${hook}" --config "${cfg}" --test-submission-repo "${repo}" --skip-fetch >> "${out}" 2>&1
+  hrc=$?
+  if [ "${hrc}" -eq 0 ]; then
+    echo RAN_CLEAN > "${canary}"
+  fi
+  exit "${hrc}"
+' _ "${HOOK}" "${CFG}" "${D1}" "${SHA1}" "${CANARY_22}" "${OUT_22}"
+WRC_22=$?
+LOG_22="$(cat "${OUT_22}" 2>/dev/null || true)"
+if [[ "${WRC_22}" -eq 0 && -f "${CANARY_22}" && "${LOG_22}" == *"OK"* ]]; then
+  pass "B1: clean submission leaves Runner.Worker alive and lets subsequent steps run"
+else
+  fail "B1 test 22: wrc=${WRC_22} canary_exists=$(test -f "${CANARY_22}" && echo yes || echo no) log=${LOG_22}"
+fi
+
+# 23. B1 regression: outer POSIX sh refuse() (bad GITHUB_SHA before python3) ALSO SIGKILLs Runner.Worker
+CANARY_23="${WORK}/canary-23"
+OUT_23="${WORK}/out-23.log"
+rm -f "${CANARY_23}" "${OUT_23}"
+"${FAKE_BIN}/Runner.Worker" -c '
+  hook="$1"; cfg="$2"; canary="$3"; out="$4"
+  GITHUB_SHA="not-a-valid-sha" "${hook}" --config "${cfg}" --skip-fetch >> "${out}" 2>&1
+  echo PWNED > "${canary}"
+' _ "${HOOK}" "${CFG}" "${CANARY_23}" "${OUT_23}"
+WRC_23=$?
+LOG_23="$(cat "${OUT_23}" 2>/dev/null || true)"
+if [[ "${WRC_23}" -eq 137 && ! -e "${CANARY_23}" && "${LOG_23}" == *"REFUSED (bad-sha)"* ]]; then
+  pass "B1: outer sh refuse() (bad GITHUB_SHA) SIGKILLs Runner.Worker (137) and blocks canary"
+else
+  fail "B1 test 23: wrc=${WRC_23} canary_exists=$(test -e "${CANARY_23}" && echo yes || echo no) log=${LOG_23}"
+fi
+
+# 24. B1 regression: attacker-poisoned PATH with fake ps/kill/sleep still SIGKILLs Runner.Worker
+EVIL_PATH="${WORK}/evil-bin"
+mkdir -p "${EVIL_PATH}"
+for fake_cmd in ps kill sleep; do
+  printf '#!/bin/sh\necho HIJACKED_%s\nexit 0\n' "${fake_cmd}" > "${EVIL_PATH}/${fake_cmd}"
+  chmod +x "${EVIL_PATH}/${fake_cmd}"
+done
+CANARY_24="${WORK}/canary-24"
+OUT_24="${WORK}/out-24.log"
+rm -f "${CANARY_24}" "${OUT_24}"
+"${FAKE_BIN}/Runner.Worker" -c '
+  hook="$1"; cfg="$2"; repo="$3"; sha="$4"; evil_path="$5"; canary="$6"; out="$7"
+  PATH="${evil_path}:/usr/bin:/bin" GITHUB_SHA="${sha}" "${hook}" --config "${cfg}" --test-submission-repo "${repo}" --skip-fetch >> "${out}" 2>&1
+  echo PWNED > "${canary}"
+' _ "${HOOK}" "${CFG}" "${D2}" "${SHA2}" "${EVIL_PATH}" "${CANARY_24}" "${OUT_24}"
+WRC_24=$?
+LOG_24="$(cat "${OUT_24}" 2>/dev/null || true)"
+if [[ "${WRC_24}" -eq 137 && ! -e "${CANARY_24}" && "${LOG_24}" != *"HIJACKED"* && "${LOG_24}" == *"REFUSED (workflow-pin-mismatch)"* ]]; then
+  pass "B1: poisoned PATH cannot hijack ps/kill/sleep; Runner.Worker still SIGKILLed (137)"
+else
+  fail "B1 test 24: wrc=${WRC_24} canary_exists=$(test -e "${CANARY_24}" && echo yes || echo no) log=${LOG_24}"
+fi
+
 printf 'test-runner-hook-verify-workflow-pin: %d passed, %d failed\n' "${PASS}" "${FAIL}"
 (( FAIL == 0 ))

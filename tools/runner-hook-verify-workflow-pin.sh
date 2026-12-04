@@ -31,6 +31,10 @@
 #      `benchmark.json`, `fixtures/`, `Sources/`, and `Tests/`.
 #   2. Does not introduce gitlinks (160000) or symlinks (120000) inside
 #      `editablePaths`.
+#   3. On ANY refusal, flushes the refusal diagnostic and terminates its
+#      ancestor `Runner.Worker` process via SIGKILL (leaving `Runner.Listener`
+#      untouched) so tampered workflows cannot execute `if: always()`,
+#      `if: failure()`, or `post:` steps after the pre-job hook fails.
 #
 # Unit-test-only CLI flags (never accepted via environment variables):
 #   --config <path>                Override config file path (relaxes uid==0 check,
@@ -54,11 +58,73 @@ if [ "${1:-}" != "--_env-sanitized" ]; then
 fi
 shift
 
+kill_ancestor_runner_worker() {
+  ps_bin="/bin/ps"
+  [ -x "${ps_bin}" ] || ps_bin="/usr/bin/ps"
+  [ -x "${ps_bin}" ] || return 0
+  kill_bin="/bin/kill"
+  [ -x "${kill_bin}" ] || kill_bin="/usr/bin/kill"
+  [ -x "${kill_bin}" ] || return 0
+  sleep_bin="/bin/sleep"
+  [ -x "${sleep_bin}" ] || sleep_bin="/usr/bin/sleep"
+
+  my_uid="$(/usr/bin/id -u 2>/dev/null || true)"
+  cur_pid="$$"
+  hops=0
+  while [ "${hops}" -lt 32 ]; do
+    hops=$((hops + 1))
+    ppid="$("${ps_bin}" -o ppid= -p "${cur_pid}" 2>/dev/null | /usr/bin/tr -d '[:space:]' || true)"
+    [ -n "${ppid}" ] || break
+    case "${ppid}" in
+      *[!0-9]*) break ;;
+    esac
+    if [ "${ppid}" -le 1 ] || [ "${ppid}" -eq "${cur_pid}" ]; then
+      break
+    fi
+
+    puid="$("${ps_bin}" -o uid= -p "${ppid}" 2>/dev/null | /usr/bin/tr -d '[:space:]' || true)"
+    pcomm="$("${ps_bin}" -o comm= -p "${ppid}" 2>/dev/null | /usr/bin/sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+    [ -n "${pcomm}" ] || break
+    pbase="${pcomm##*/}"
+
+    if [ "${pbase}" = "Runner.Listener" ]; then
+      break
+    fi
+
+    matched=0
+    if [ "${pbase}" = "Runner.Worker" ]; then
+      matched=1
+    elif [ "${pbase}" = "dotnet" ]; then
+      pargs="$("${ps_bin}" -o args= -p "${ppid}" 2>/dev/null || true)"
+      for tok in ${pargs}; do
+        tbase="${tok##*/}"
+        if [ "${tbase}" = "Runner.Listener" ] || [ "${tbase}" = "Runner.Listener.dll" ]; then
+          matched=0
+          break
+        fi
+        if [ "${tbase}" = "Runner.Worker.dll" ]; then
+          matched=1
+        fi
+      done
+    fi
+
+    if [ "${matched}" -eq 1 ] && { [ -z "${my_uid}" ] || [ "${puid}" = "${my_uid}" ]; }; then
+      printf 'runner-hook-verify-workflow-pin: terminating Runner.Worker (pid=%s) with SIGKILL\n' "${ppid}" >&2
+      [ -x "${sleep_bin}" ] && "${sleep_bin}" 0.3 2>/dev/null || true
+      "${kill_bin}" -9 "${ppid}" 2>/dev/null || true
+      break
+    fi
+
+    cur_pid="${ppid}"
+  done
+}
+
 refuse() {
   code="$1"
   reason="$2"
   shift 2
   printf 'runner-hook-verify-workflow-pin: REFUSED (%s): %s\n' "${reason}" "$*" >&2
+  kill_ancestor_runner_worker
   exit "${code}"
 }
 
@@ -118,7 +184,7 @@ fi
 exec "${PYTHON_BIN}" -I - \
   "${GIT_BIN}" "${CONFIG_PATH}" "${CUSTOM_CONFIG}" "${SHA}" \
   "${TEST_SUBMISSION_REPO}" "${SKIP_FETCH}" <<'PY'
-import json, os, re, shutil, stat, subprocess, sys, tempfile
+import json, os, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time
 
 git_bin, cfg_path, custom_flag, sub_sha, test_sub_repo, skip_fetch_flag = sys.argv[1:7]
 custom_config = custom_flag == "1"
@@ -132,8 +198,98 @@ GIT_BASE = [
     "-c", "safe.directory=*",
 ]
 
+def _find_ancestor_runner_workers():
+    ps_bin = "/bin/ps" if os.path.exists("/bin/ps") else "/usr/bin/ps"
+    if not os.path.exists(ps_bin):
+        return []
+    my_uid = os.getuid()
+    cur = os.getpid()
+    seen = {cur}
+    workers = []
+    for _ in range(32):
+        proc = subprocess.run(
+            [ps_bin, "-o", "ppid=", "-p", str(cur)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            break
+        ppid_str = proc.stdout.strip()
+        if not ppid_str.isdigit():
+            break
+        ppid = int(ppid_str)
+        if ppid <= 1 or ppid in seen:
+            break
+        seen.add(ppid)
+
+        meta = subprocess.run(
+            [ps_bin, "-o", "uid=", "-o", "comm=", "-p", str(ppid)],
+            capture_output=True,
+            text=True,
+        )
+        if meta.returncode != 0:
+            break
+        line = meta.stdout.strip()
+        if not line:
+            break
+        parts = line.split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            break
+        puid = int(parts[0])
+        pcomm = parts[1].strip()
+        pbase = os.path.basename(pcomm)
+
+        if pbase == "Runner.Listener":
+            break
+
+        matched = False
+        if pbase == "Runner.Worker":
+            matched = True
+        elif pbase == "dotnet":
+            aproc = subprocess.run(
+                [ps_bin, "-o", "args=", "-p", str(ppid)],
+                capture_output=True,
+                text=True,
+            )
+            if aproc.returncode == 0:
+                try:
+                    toks = shlex.split(aproc.stdout.strip())
+                except ValueError:
+                    toks = aproc.stdout.strip().split()
+                bases = {os.path.basename(t) for t in toks}
+                if "Runner.Listener" in bases or "Runner.Listener.dll" in bases:
+                    break
+                if "Runner.Worker.dll" in bases:
+                    matched = True
+
+        if matched and puid == my_uid:
+            workers.append(ppid)
+        cur = ppid
+    return workers
+
+def _kill_ancestor_runner_workers():
+    workers = _find_ancestor_runner_workers()
+    if not workers:
+        return
+    for wpid in workers:
+        print(
+            f"runner-hook-verify-workflow-pin: terminating Runner.Worker (pid={wpid}) with SIGKILL",
+            file=sys.stderr,
+            flush=True,
+        )
+    # Brief pause so Runner.Worker flushes the REFUSED diagnostic to GitHub Actions logs before SIGKILL.
+    time.sleep(0.3)
+    for wpid in workers:
+        try:
+            os.kill(wpid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            pass
+
 def refuse(code, reason, msg):
-    print(f"runner-hook-verify-workflow-pin: REFUSED ({reason}): {msg}", file=sys.stderr)
+    print(f"runner-hook-verify-workflow-pin: REFUSED ({reason}): {msg}", file=sys.stderr, flush=True)
+    _kill_ancestor_runner_workers()
     sys.exit(code)
 
 # 1. Parse and validate config file without shell execution.
