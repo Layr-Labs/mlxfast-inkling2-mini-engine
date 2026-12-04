@@ -73,7 +73,7 @@
     "sha256": "160b53665b174105ca3268ce3be947d0daa9f4f8704991132003e612019ffb72",
     "bytes": 25242
   },
-  "baseline_reference_commit": "dd8f15ce63a0c0c7074a2a073e5773f1befdc084",
+  "baseline_reference_commit": "d8b85c25e1910c9f221e44c0d95be5163bf39f65",
   "d_inference_revision": "2ac8691a3e37b02c78ab7c8ced1567f4a32df9fb",
   "mlx_swift_revision": "b1c94d29c5ddff16838fdc25b83fbe8fde48b3e8",
   "mlx_swift_lm_revision": "e684401f0222c20e579c65004b7e754212abebe3",
