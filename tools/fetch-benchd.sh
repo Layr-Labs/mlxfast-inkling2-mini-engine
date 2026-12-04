@@ -171,7 +171,7 @@ if [[ -f "${DEST}" ]]; then
     || die "${DEST} exists but ${DEST_MANIFEST} is missing or malformed; a binary with no manifest is unattributable and will not be run. Place the channel's benchd.manifest.json beside it, or delete the binary and re-run."
   matches_manifest "${DEST}" \
     || die "${DEST} does NOT match its manifest (see the mismatch above); refusing to run or replace it. Delete the pair deliberately, then re-run."
-  chmod 755 "${DEST}"
+  [[ -x "${DEST}" ]] || chmod 755 "${DEST}"
   announce
   printf '%s\n' "${DEST}"
   exit 0

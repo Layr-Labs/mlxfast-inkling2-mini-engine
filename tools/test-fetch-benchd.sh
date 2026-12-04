@@ -46,6 +46,18 @@ fi
 grep -q "source_commit=0123456789abcdef0123456789abcdef01234567" "${WORK}/err" || fail "identity line missing: $(cat "${WORK}/err")"
 echo "test-fetch-benchd: PASS -- post-rename pair resolves (binaries map tolerated)"
 
+# An already-executable pre-staged pair must not invoke chmod (on an isolated
+# runner the binary is root-owned 0555 and chmod fails with EPERM).
+NOCHMOD_BIN="${WORK}/nochmod-bin"
+mkdir -p "${NOCHMOD_BIN}"
+printf '#!/bin/sh\necho "unexpected chmod invocation" >&2\nexit 1\n' > "${NOCHMOD_BIN}/chmod"
+chmod 755 "${NOCHMOD_BIN}/chmod"
+if ! out_ro="$(PATH="${NOCHMOD_BIN}:${PATH}" BENCHD_BIN_DIR="${BIN}" bash "${ROOT}/tools/fetch-benchd.sh" 2>"${WORK}/err_ro")"; then
+  fail "already-executable offline benchd failed when chmod is disallowed: $(cat "${WORK}/err_ro")"
+fi
+[[ "${out_ro}" == "${BIN}/benchd" ]] || fail "offline printed '${out_ro}', expected ${BIN}/benchd"
+echo "test-fetch-benchd: PASS -- already-executable offline pair skips chmod (isolated-runner safe)"
+
 # A binary whose bytes moved after the manifest was written is refused.
 printf '#!/bin/sh\necho tampered\n' > "${DIST}/benchd"
 BIN2="${WORK}/benchd-bin-2"
