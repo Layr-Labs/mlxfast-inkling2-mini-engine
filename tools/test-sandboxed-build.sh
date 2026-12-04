@@ -239,5 +239,33 @@ else
   fi
 fi
 
+# Nested tool HOME inside a --write build tree (build-mlx-metallib.sh pattern):
+# overriding HOME inside the sandboxed command (via /usr/bin/env HOME=...) must
+# allow writes to the parent build dir while still denying the real $HOME creds.
+NESTED_BUILD="${WORK}/nested-cmake-build"
+NESTED_HOME="${NESTED_BUILD}/.mlxfast-home"
+mkdir -p "${NESTED_HOME}"
+out="$(env -i "${base_env[@]}" "${WRAPPER}" \
+  --write "${NESTED_BUILD}" --write "${NESTED_HOME}" -- \
+  /usr/bin/env HOME="${NESTED_HOME}" /bin/sh -c '
+    mkdir -p "$1/CMakeFiles/pkgRedirects" &&
+    echo ok > "$1/CMakeFiles/pkgRedirects/probe" &&
+    echo "HOME=${HOME}" &&
+    if cat "$2/.ssh/canary" 2>/dev/null; then echo "LEAKED_SSH"; else echo "SSH_DENIED"; fi
+  ' sh "${NESTED_BUILD}" "${HOME}" 2>&1)"
+rc=$?
+if [[ "${rc}" -eq 0 && "${out}" == *"HOME=${NESTED_HOME}"* && "${out}" == *"SSH_DENIED"* && "${out}" != *"LEAKED_SSH"* && -s "${NESTED_BUILD}/CMakeFiles/pkgRedirects/probe" ]]; then
+  pass "sandbox: /usr/bin/env HOME=<nested> inside sandboxed-build writes build dir while denying real HOME"
+else
+  fail "sandbox: nested HOME build pattern failed (rc ${rc}): ${out:0:300}"
+fi
+
+# Regression guard: tools/build-mlx-metallib.sh must not override HOME before sandboxed-build.sh.
+if grep -Eq 'HOME="[^"]+"[[:space:]]+"\$\{SANDBOXED_BUILD\[@\]\}"' "${REPO_ROOT}/tools/build-mlx-metallib.sh"; then
+  fail "build-mlx-metallib.sh overrides HOME outside sandboxed-build.sh (breaks Seatbelt broad_write + HOME isolation)"
+else
+  pass "build-mlx-metallib.sh passes HOME inside sandboxed-build.sh"
+fi
+
 echo "test-sandboxed-build.sh: ${passes} passed, ${failures} failed"
 [[ "${failures}" -eq 0 ]]
