@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "source": "pinned",
+  "file": "mtp.safetensors",
+  "sha256": "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
+  "max_bytes": 2147483648,
+  "block_size": 8,
+  "max_draft_tokens": 7,
+  "spec": {
+    "decoder": "mtp",
+    "enabled": false,
+    "num_speculative_tokens": 2
+  }
+}
