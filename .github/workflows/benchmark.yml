@@ -18,6 +18,7 @@
 # synchronized.
 #
 # Trigger: workflow_dispatch ONLY (no pull_request, push, or schedule trigger).
+# Public benchd channel: Layr-Labs/benchd (verified via tools/fetch-benchd.sh).
 
 name: Inkling 2 Mini MLX ranked benchmark
 
