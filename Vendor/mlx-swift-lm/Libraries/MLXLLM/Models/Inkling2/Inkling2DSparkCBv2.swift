@@ -125,3 +125,5 @@ extension Inkling2DSparkDrafter {
     /// round driver runs.
     public static let servingVerificationMode: CBv2MTPVerificationMode = .rectangularExact
 }
+
+private let _p4NonImprovingResubmissionMarker: Int = 2
