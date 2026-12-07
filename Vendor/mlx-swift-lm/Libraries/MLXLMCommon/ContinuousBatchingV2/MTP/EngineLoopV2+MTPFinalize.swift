@@ -287,6 +287,8 @@ extension EngineLoopV2 {
                 }
             }
             if let state = metadata.assistantState {
+                (mtp.drafter as? any CBv2MTPPostVerifySpeculating)?.dropSpeculation(
+                    requestState: state)
                 round.deferredAssistantReleases.append(state)
             }
             anyRejected = true
@@ -415,6 +417,7 @@ extension EngineLoopV2 {
         // `draftBlock` on the GPU when every row is guaranteed to continue with
         // a known depth and no coupled/constrained/diagnostic/stop-string hooks.
         var prelaunchedAssistantFinalized = false
+        var speculationHandledEarly = false
         var adaptiveFixedObserved = false
         if nativeShutdownState == nil,
             !outcomes.isEmpty,
@@ -482,6 +485,27 @@ extension EngineLoopV2 {
                 committedDraftCounts.append(committedDrafts)
                 let hiddenCol = CBv2MTPHiddenIndex.carryColumn(
                     targetOutputIndex: emittedCount - 1, draftDepth: k)
+                // Confirm the post-verify speculation here, so the pre-launched
+                // draft below can consume it.
+                if let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating {
+                    let acc = outcome.accepted
+                    let matchesDeviceExact =
+                        emittedCount == acc + 1
+                        && committedDrafts == acc
+                        && hiddenCol == acc
+                        && acc <= k
+                        && !verify.hasAcceptMask
+                        && verify.constraintLogits == nil
+                        && outcome.metadata.freeSpan == nil
+                        && outcome.committed[acc] == outcome.targets[hiddenCol]
+                    if matchesDeviceExact {
+                        speculator.confirmSpeculation(
+                            acceptedDrafts: acc, carryTokenIsTarget: true, requestState: state)
+                    } else {
+                        speculator.dropSpeculation(requestState: state)
+                    }
+                    speculationHandledEarly = true
+                }
                 nextCarryHiddens.append(
                     verify.lastHidden[
                         outcome.batchIndex ..< (outcome.batchIndex + 1),
@@ -830,6 +854,8 @@ extension EngineLoopV2 {
             if let finishReason {
                 if prelaunchedAssistantFinalized { mtp.discardPrelaunchedDraft() }
                 if let state = metadata.assistantState {
+                    (mtp.drafter as? any CBv2MTPPostVerifySpeculating)?.dropSpeculation(
+                        requestState: state)
                     mtp.releaseDetachedAssistantState(state)
                 }
                 finishRequest(id, reason: finishReason)
@@ -845,6 +871,27 @@ extension EngineLoopV2 {
                 // semantics to the ordinary decode path.
                 let hiddenColumn = CBv2MTPHiddenIndex.carryColumn(
                     targetOutputIndex: confirmed - 1, draftDepth: k)
+                if !speculationHandledEarly,
+                    let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
+                    let state = metadata.assistantState
+                {
+                    let matchesDeviceExact =
+                        confirmed == accepted + 1
+                        && committedDraftCount == accepted
+                        && hiddenColumn == accepted
+                        && accepted <= k
+                        && !verify.hasAcceptMask
+                        && verify.constraintLogits == nil
+                        && metadata.freeSpan == nil
+                        && kept[accepted] == outcome.targets[hiddenColumn]
+                    if matchesDeviceExact {
+                        speculator.confirmSpeculation(
+                            acceptedDrafts: accepted, carryTokenIsTarget: true,
+                            requestState: state)
+                    } else {
+                        speculator.dropSpeculation(requestState: state)
+                    }
+                }
                 // Shortlist coverage gate: hand the accepted position's
                 // target top-K ids to the next draft only when their
                 // probability mass (packet tail, parts-per-million) clears
@@ -887,6 +934,42 @@ extension EngineLoopV2 {
         // Rejected suffixes advanced eager device offsets past host truth.
         if anyRejected {
             eagerCompositionStale = true
+        }
+    }
+
+    func mtpSpeculateAfterVerify(
+        _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver
+    ) {
+        guard nativeShutdownState == nil,
+            verify.rows.count == 1,
+            verify.k > 0,
+            !verify.hasAcceptMask,
+            verify.shortlistIDs == nil,
+            verify.constraintLogits == nil,
+            verify.rows[0].freeSpan == nil,
+            let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
+            let state = verify.rows[0].assistantState
+        else { return }
+        let k = verify.k
+        let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
+        let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
+        let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        guard nextDraftDepth > 0 else { return }
+        let roots = speculator.speculateNextRound(
+            targetTokens: targetTokens,
+            targetHidden: verify.lastHidden,
+            draftTokens: draftTokens,
+            depth: k,
+            draftDepth: nextDraftDepth,
+            requestState: state)
+        guard !roots.isEmpty else { return }
+        do {
+            try withError { fault in
+                asyncEval(roots)
+                try fault.check()
+            }
+        } catch {
+            speculator.dropSpeculation(requestState: state)
         }
     }
 }
