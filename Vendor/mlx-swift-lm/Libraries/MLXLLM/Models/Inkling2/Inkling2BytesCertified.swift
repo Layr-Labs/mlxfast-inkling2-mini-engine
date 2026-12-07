@@ -138,6 +138,98 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     // MARK: Proxies
 
+    /// Symmetric per-64 int6-only proxy with FP16 scales and per-row bound constants.
+    /// Used by DSpark to bound `foldWeight` ([N, 256]) without allocating an int8 proxy.
+    public static func buildInt6Proxy(_ weight: MLXArray) -> (
+        codes: MLXArray, scales: MLXArray, bound: MLXArray
+    ) {
+        precondition(weight.ndim == 2 && weight.dtype == .bfloat16 && weight.dim(1) % 256 == 0)
+        let n = weight.dim(0)
+        let k = weight.dim(1)
+        let bits = weight.view(dtype: .uint16).asArray(UInt16.self)
+        let groups = k / group
+        var codes6 = [UInt16](repeating: 0, count: n * k / 8 * 3)
+        var scales6 = [Float16](repeating: 1, count: n * groups)
+        var bound6 = [Float](repeating: 0, count: n)
+        let terms = Double(k + 64)
+        let gammaProxy = terms * 0x1p-22 / (1 - terms * 0x1p-22)
+        let gammaExact = terms * 0x1p-22 / (1 - terms * 0x1p-22)
+        bits.withUnsafeBufferPointer { bPtr in
+            codes6.withUnsafeMutableBufferPointer { c6 in
+                scales6.withUnsafeMutableBufferPointer { s6 in
+                    bound6.withUnsafeMutableBufferPointer { bd6 in
+                        let pass = Int6OnlyProxyPass(
+                            bits: bPtr, rows: n, columns: k, gammaProxy: gammaProxy,
+                            gammaExact: gammaExact, codes6: c6, scales6: s6, bound6: bd6)
+                        DispatchQueue.concurrentPerform(iterations: (n + 255) / 256) {
+                            pass.run(rowsFrom: $0 * 256, to: min(n, $0 * 256 + 256))
+                        }
+                    }
+                }
+            }
+        }
+        let c = MLXArray(codes6, [n, k / 8 * 3])
+        let s = MLXArray(scales6, [n, groups])
+        let b = MLXArray(bound6, [n])
+        eval(c, s, b)
+        return (c, s, b)
+    }
+
+    private struct Int6OnlyProxyPass: @unchecked Sendable {
+        let bits: UnsafeBufferPointer<UInt16>
+        let rows: Int
+        let columns: Int
+        let gammaProxy: Double
+        let gammaExact: Double
+        let codes6: UnsafeMutableBufferPointer<UInt16>
+        let scales6: UnsafeMutableBufferPointer<Float16>
+        let bound6: UnsafeMutableBufferPointer<Float>
+
+        func run(rowsFrom start: Int, to end: Int) {
+            let k = columns
+            let groups = k / group
+            var w = [Double](repeating: 0, count: k)
+            var q6 = [Int](repeating: 0, count: k)
+            for row in start ..< end {
+                var wn = 0.0
+                for i in 0 ..< k {
+                    let value = Double(Float(bitPattern: UInt32(bits[row * k + i]) << 16))
+                    w[i] = value
+                    wn += value * value
+                }
+                var err6 = 0.0
+                var qn6 = 0.0
+                for g in 0 ..< groups {
+                    var amax = 0.0
+                    for i in g * group ..< (g + 1) * group { amax = max(amax, abs(w[i])) }
+                    var s = Float16(Float(amax / 31.0))
+                    if !(s > 0) || !s.isFinite { s = 1 }
+                    let sd = Double(s)
+                    scales6[row * groups + g] = s
+                    for i in g * group ..< (g + 1) * group {
+                        let q = max(-31.0, min(31.0, (w[i] / sd).rounded()))
+                        let d = q * sd
+                        q6[i] = Int(q)
+                        err6 += (w[i] - d) * (w[i] - d)
+                        qn6 += d * d
+                    }
+                }
+                for block in 0 ..< k / 8 {
+                    var v: UInt64 = 0
+                    for t in 0 ..< 8 { v |= UInt64(q6[block * 8 + t] + 32) << (6 * t) }
+                    let o = row * (k / 8 * 3) + block * 3
+                    codes6[o] = UInt16(v & 0xFFFF)
+                    codes6[o + 1] = UInt16((v >> 16) & 0xFFFF)
+                    codes6[o + 2] = UInt16((v >> 32) & 0xFFFF)
+                }
+                let c =
+                    (err6.squareRoot() + gammaProxy * qn6.squareRoot()
+                        + gammaExact * wn.squareRoot()) * (1 + 1e-6)
+                bound6[row] = Float(c).nextUp
+            }
+        }
+    }
+
     /// Symmetric per-64 proxies with FP16 scales and their per-row bound constants (rounded up).
     static func buildProxies(_ bits: UnsafeBufferPointer<UInt16>, rows n: Int, columns k: Int) -> (
         p6: (MLXArray, MLXArray, MLXArray), p8: (MLXArray, MLXArray, MLXArray)
@@ -647,6 +739,375 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             """)
 
+    // MARK: Fast fused greedy stage-1/stage-2 & raw DSpark bounds kernels
+
+    static let certifiedHelperHeader = """
+        inline uint ink2c_float_to_ordered(float x) {
+            uint u = as_type<uint>(x);
+            return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+        }
+        inline float ink2c_ordered_to_float(uint o) {
+            uint u = (o & 0x80000000u) ? (o ^ 0x80000000u) : ~o;
+            return as_type<float>(u);
+        }
+        inline bfloat16_t ink2c_bf16_floor(float x) {
+            if (isnan(x)) return bfloat16_t(-INFINITY);
+            if (isinf(x)) return bfloat16_t(x);
+            uint u = as_type<uint>(x);
+            if ((u & 0xFFFFu) != 0u && (u & 0x80000000u) != 0u) {
+                u += 0x10000u;
+            }
+            return as_type<bfloat16_t>(ushort(u >> 16));
+        }
+        inline bfloat16_t ink2c_bf16_ceil(float x) {
+            if (isnan(x)) return bfloat16_t(INFINITY);
+            if (isinf(x)) return bfloat16_t(x);
+            uint u = as_type<uint>(x);
+            if ((u & 0xFFFFu) != 0u && (u & 0x80000000u) == 0u) {
+                u += 0x10000u;
+            }
+            return as_type<bfloat16_t>(ushort(u >> 16));
+        }
+        """
+
+    /// Stage 1 fused proxy + per-TG max (V <= 4, LIST == 0, NO initValue memset!):
+    /// Writes ONLY `hi` ([V, N] float32) and per-TG `tgMax` ([G, V] float32),
+    /// eliminating the entire `lo` ([V, N] float32) DRAM write + full-vocab `lo.max()` read.
+    private static let proxyStage1FusedKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_s1_fused",
+        inputNames: ["codes", "scales", "bound", "x", "norm", "lower", "upper"],
+        outputNames: ["hi", "tgMaxOut"],
+        source: """
+            constexpr int TM = 4;
+            constexpr int NI = K / 256;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint base = (tg * BM + sg) * TM;
+            threadgroup float tgMax[BM][V];
+            float localMax[V];
+            for (int v = 0; v < V; v++) {
+                localMax[v] = -INFINITY;
+            }
+            if (base < uint(N)) {
+                uint r[TM];
+                for (int tm = 0; tm < TM; tm++) {
+                    r[tm] = min(base + uint(tm), uint(N - 1));
+                }
+                float acc[V][TM];
+                for (int v = 0; v < V; v++) {
+                    for (int tm = 0; tm < TM; tm++) {
+                        acc[v][tm] = 0.0f;
+                    }
+                }
+                for (int i = 0; i < NI; i++) {
+                    const int k0 = i * 256 + int(lane) * 8;
+                    float xs[V][8];
+                    for (int v = 0; v < V; v++) {
+                        const uint4 u = *((const device uint4*)(x + size_t(v) * K + k0));
+                        xs[v][0] = as_type<float>(u.x << 16);
+                        xs[v][1] = as_type<float>(u.x & 0xFFFF0000u);
+                        xs[v][2] = as_type<float>(u.y << 16);
+                        xs[v][3] = as_type<float>(u.y & 0xFFFF0000u);
+                        xs[v][4] = as_type<float>(u.z << 16);
+                        xs[v][5] = as_type<float>(u.z & 0xFFFF0000u);
+                        xs[v][6] = as_type<float>(u.w << 16);
+                        xs[v][7] = as_type<float>(u.w & 0xFFFF0000u);
+                    }
+                    for (int tm = 0; tm < TM; tm++) {
+                        float q[8];
+                        const device ushort* p =
+                            (const device ushort*)codes + size_t(r[tm]) * (K / 8 * 3) + (k0 / 8) * 3;
+                        const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
+                        for (int t = 0; t < 8; t++) {
+                            q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
+                        }
+                        const float s = float(scales[size_t(r[tm]) * (K / 64) + k0 / 64]);
+                        for (int v = 0; v < V; v++) {
+                            float p0 = q[0] * xs[v][0];
+                            for (int t = 1; t < 8; t++) {
+                                p0 = fma(q[t], xs[v][t], p0);
+                            }
+                            acc[v][tm] = fma(s, p0, acc[v][tm]);
+                        }
+                    }
+                }
+                for (int v = 0; v < V; v++) {
+                    for (int tm = 0; tm < TM; tm++) {
+                        acc[v][tm] = simd_sum(acc[v][tm]);
+                    }
+                }
+                if (lane == 0) {
+                    for (int tm = 0; tm < TM; tm++) {
+                        if (base + uint(tm) >= uint(N)) {
+                            continue;
+                        }
+                        const uint row = r[tm];
+                        const float bnd = bound[row];
+                        for (int v = 0; v < V; v++) {
+                            float l = -INFINITY;
+                            float h = INFINITY;
+                            const float hn = norm[v];
+                            if (isfinite(hn)) {
+                                const float a = acc[v][tm];
+                                const float b = bnd * hn;
+                                const float m = (fabs(a) + b) * 1e-6f + 1e-30f;
+                                l = (a - b) - m;
+                                h = (a + b) + m;
+                            }
+                            uint lb = as_type<uint>(l);
+                            uint hb = as_type<uint>(h);
+                            lb = (lb + 0x7FFFu + ((lb >> 16) & 1u)) >> 16;
+                            hb = (hb + 0x7FFFu + ((hb >> 16) & 1u)) >> 16;
+                            const float lv = lower[lb];
+                            hi[size_t(v) * N + row] = upper[hb];
+                            if (!isnan(lv) && lv > localMax[v]) {
+                                localMax[v] = lv;
+                            }
+                        }
+                    }
+                }
+            }
+            if (lane == 0) {
+                for (int v = 0; v < V; v++) {
+                    tgMax[sg][v] = localMax[v];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0 && lane < uint(V)) {
+                float best = tgMax[0][lane];
+                for (int s = 1; s < BM; s++) {
+                    best = max(best, tgMax[s][lane]);
+                }
+                tgMaxOut[tg * uint(V) + lane] = best;
+            }
+            """)
+
+    /// Dense Stage 2 (int8) over `list1[0..<count1]` only: writes dense `hiDense[v * N + idx]`
+    /// with ZERO full-vocab init/memset, and outputs tiny per-TG `tgMaxOut` ([G, V] float32).
+    private static let proxyStage2DenseKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_s2_dense",
+        inputNames: ["codes", "scales", "bound", "x", "norm", "lower", "upper", "list", "count"],
+        outputNames: ["hiDense", "tgMaxOut"],
+        source: """
+            constexpr int TM = 4;
+            constexpr int NI = K / 256;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint total = count[0];
+            const uint stride = uint(SIMDGROUPS * TM);
+            float localMax[V];
+            for (int v = 0; v < V; v++) {
+                localMax[v] = -INFINITY;
+            }
+            for (uint base = (tg * BM + sg) * TM; base < total;
+                 base += stride) {
+                uint r[TM];
+                for (int tm = 0; tm < TM; tm++) {
+                    const uint at = min(base + uint(tm), total - 1);
+                    r[tm] = list[at];
+                }
+                float acc[V][TM];
+                for (int v = 0; v < V; v++) {
+                    for (int tm = 0; tm < TM; tm++) {
+                        acc[v][tm] = 0.0f;
+                    }
+                }
+                for (int i = 0; i < NI; i++) {
+                    const int k0 = i * 256 + int(lane) * 8;
+                    float xs[V][8];
+                    for (int v = 0; v < V; v++) {
+                        const uint4 u = *((const device uint4*)(x + size_t(v) * K + k0));
+                        xs[v][0] = as_type<float>(u.x << 16);
+                        xs[v][1] = as_type<float>(u.x & 0xFFFF0000u);
+                        xs[v][2] = as_type<float>(u.y << 16);
+                        xs[v][3] = as_type<float>(u.y & 0xFFFF0000u);
+                        xs[v][4] = as_type<float>(u.z << 16);
+                        xs[v][5] = as_type<float>(u.z & 0xFFFF0000u);
+                        xs[v][6] = as_type<float>(u.w << 16);
+                        xs[v][7] = as_type<float>(u.w & 0xFFFF0000u);
+                    }
+                    for (int tm = 0; tm < TM; tm++) {
+                        float q[8];
+                        const uint2 b = *((const device uint2*)((const device char*)codes
+                            + size_t(r[tm]) * K + k0));
+                        for (int t = 0; t < 4; t++) {
+                            q[t] = float(int(b.x << (24 - 8 * t)) >> 24);
+                            q[t + 4] = float(int(b.y << (24 - 8 * t)) >> 24);
+                        }
+                        const float s = float(scales[size_t(r[tm]) * (K / 64) + k0 / 64]);
+                        for (int v = 0; v < V; v++) {
+                            float p0 = q[0] * xs[v][0];
+                            for (int t = 1; t < 8; t++) {
+                                p0 = fma(q[t], xs[v][t], p0);
+                            }
+                            acc[v][tm] = fma(s, p0, acc[v][tm]);
+                        }
+                    }
+                }
+                for (int v = 0; v < V; v++) {
+                    for (int tm = 0; tm < TM; tm++) {
+                        acc[v][tm] = simd_sum(acc[v][tm]);
+                    }
+                }
+                if (lane == 0) {
+                    for (int tm = 0; tm < TM; tm++) {
+                        const uint idx = base + uint(tm);
+                        if (idx >= total) {
+                            continue;
+                        }
+                        const uint row = r[tm];
+                        const float bnd = bound[row];
+                        for (int v = 0; v < V; v++) {
+                            float l = -INFINITY;
+                            float h = INFINITY;
+                            const float hn = norm[v];
+                            if (isfinite(hn)) {
+                                const float a = acc[v][tm];
+                                const float b = bnd * hn;
+                                const float m = (fabs(a) + b) * 1e-6f + 1e-30f;
+                                l = (a - b) - m;
+                                h = (a + b) + m;
+                            }
+                            uint lb = as_type<uint>(l);
+                            uint hb = as_type<uint>(h);
+                            lb = (lb + 0x7FFFu + ((lb >> 16) & 1u)) >> 16;
+                            hb = (hb + 0x7FFFu + ((hb >> 16) & 1u)) >> 16;
+                            const float lv = lower[lb];
+                            hiDense[size_t(v) * N + idx] = upper[hb];
+                            if (!isnan(lv) && lv > localMax[v]) {
+                                localMax[v] = lv;
+                            }
+                        }
+                    }
+                }
+            }
+            threadgroup float tgMax[BM][V];
+            if (lane == 0) {
+                for (int v = 0; v < V; v++) {
+                    tgMax[sg][v] = localMax[v];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0 && lane < uint(V)) {
+                float best = tgMax[0][lane];
+                for (int s = 1; s < BM; s++) {
+                    best = max(best, tgMax[s][lane]);
+                }
+                tgMaxOut[tg * uint(V) + lane] = best;
+            }
+            """)
+
+    /// Compact dense stage-2 candidates (`0 ..< countIn[0]`) without scanning full vocab!
+    private static let compactDenseKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_compact_dense",
+        inputNames: ["hiDense", "tau", "listIn", "countIn"],
+        outputNames: ["listOut", "countOut"],
+        source: """
+            const uint total = countIn[0];
+            const uint stride = uint(GRID_THREADS);
+            const int R = int(tau_shape[0]);
+            for (uint i = thread_position_in_grid.x; i < total; i += stride) {
+                bool keep = false;
+                for (int r = 0; r < R; r++) {
+                    keep = keep || hiDense[size_t(r) * N + i] >= tau[r];
+                }
+                if (keep) {
+                    const uint p = atomic_fetch_add_explicit(&countOut[0], 1u, memory_order_relaxed);
+                    atomic_store_explicit(&listOut[p], listIn[i], memory_order_relaxed);
+                }
+            }
+            """,
+        atomicOutputs: true)
+
+    /// Raw BF16 proxy bounds (no 65536-entry softcap table gathers!) for DSpark joint head.
+    /// Outputs `[V, N]` BF16 `(lo, hi)` with sound floor/ceil rounding.
+    private static let proxyRawBF16Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_raw_bf16",
+        inputNames: ["codes", "scales", "bound", "x", "norm"],
+        outputNames: ["lo", "hi"],
+        source: """
+            constexpr int TM = 4;
+            constexpr int NI = K / 256;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint base = (threadgroup_position_in_grid.x * BM + sg) * TM;
+            if (base >= uint(N)) {
+                return;
+            }
+            uint r[TM];
+            for (int tm = 0; tm < TM; tm++) {
+                r[tm] = min(base + uint(tm), uint(N - 1));
+            }
+            float acc[V][TM];
+            for (int v = 0; v < V; v++) {
+                for (int tm = 0; tm < TM; tm++) {
+                    acc[v][tm] = 0.0f;
+                }
+            }
+            for (int i = 0; i < NI; i++) {
+                const int k0 = i * 256 + int(lane) * 8;
+                float xs[V][8];
+                for (int v = 0; v < V; v++) {
+                    const uint4 u = *((const device uint4*)(x + size_t(v) * K + k0));
+                    xs[v][0] = as_type<float>(u.x << 16);
+                    xs[v][1] = as_type<float>(u.x & 0xFFFF0000u);
+                    xs[v][2] = as_type<float>(u.y << 16);
+                    xs[v][3] = as_type<float>(u.y & 0xFFFF0000u);
+                    xs[v][4] = as_type<float>(u.z << 16);
+                    xs[v][5] = as_type<float>(u.z & 0xFFFF0000u);
+                    xs[v][6] = as_type<float>(u.w << 16);
+                    xs[v][7] = as_type<float>(u.w & 0xFFFF0000u);
+                }
+                for (int tm = 0; tm < TM; tm++) {
+                    float q[8];
+                    const device ushort* p =
+                        (const device ushort*)codes + size_t(r[tm]) * (K / 8 * 3) + (k0 / 8) * 3;
+                    const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
+                    for (int t = 0; t < 8; t++) {
+                        q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
+                    }
+                    const float s = float(scales[size_t(r[tm]) * (K / 64) + k0 / 64]);
+                    for (int v = 0; v < V; v++) {
+                        float p0 = q[0] * xs[v][0];
+                        for (int t = 1; t < 8; t++) {
+                            p0 = fma(q[t], xs[v][t], p0);
+                        }
+                        acc[v][tm] = fma(s, p0, acc[v][tm]);
+                    }
+                }
+            }
+            for (int v = 0; v < V; v++) {
+                for (int tm = 0; tm < TM; tm++) {
+                    acc[v][tm] = simd_sum(acc[v][tm]);
+                }
+            }
+            if (lane == 0) {
+                for (int tm = 0; tm < TM; tm++) {
+                    if (base + uint(tm) >= uint(N)) {
+                        continue;
+                    }
+                    const uint row = r[tm];
+                    const float bnd = bound[row];
+                    for (int v = 0; v < V; v++) {
+                        const float hn = norm[v];
+                        if (isfinite(hn)) {
+                            const float a = acc[v][tm];
+                            const float b = bnd * hn;
+                            const float m = (fabs(a) + b) * 1e-6f + 1e-30f;
+                            lo[size_t(v) * N + row] = ink2c_bf16_floor((a - b) - m);
+                            hi[size_t(v) * N + row] = ink2c_bf16_ceil((a + b) + m);
+                        } else {
+                            lo[size_t(v) * N + row] = bfloat16_t(-INFINITY);
+                            hi[size_t(v) * N + row] = bfloat16_t(INFINITY);
+                        }
+                    }
+                }
+            }
+            """,
+        header: certifiedHelperHeader)
+
     // MARK: Launches
 
     /// Research and tests: when true, every launch records the MLX library it needs in
@@ -665,6 +1126,47 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     nonisolated(unsafe) private static var censusOn = false
     nonisolated(unsafe) private static var census = Set<String>()
     public static var censusVariants: Set<String> { censusLock.withLock { census } }
+
+    private struct CachedLaunchKey: Hashable {
+        let kind: Int
+        let a: Int
+        let b: Int
+        let c: Int
+        let d: Int
+    }
+    private static let launchCacheLock = NSLock()
+    nonisolated(unsafe) private static var launchCache: [CachedLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedLaunch(
+        _ key: CachedLaunchKey, _ build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let existing = launchCache[key] { return existing }
+            let created = build()
+            launchCache[key] = created
+            return created
+        }
+    }
+
+    /// Raw BF16 int6 bounds `[R, N]` (lo, hi) for 1 <= R <= 8 with no softcap table lookups.
+    public func rawInt6Bounds(_ hidden: MLXArray) -> (lower: MLXArray, upper: MLXArray) {
+        let r = hidden.dim(0)
+        precondition(
+            hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
+                && (1 ... 8).contains(r),
+            "rawInt6Bounds needs bf16 [1...8, K]")
+        let norm = Self.upperNorm(hidden)
+        let bm = 4
+        let groups = (rows + 4 * bm - 1) / (4 * bm)
+        let launch = Self.cachedLaunch(CachedLaunchKey(kind: 100, a: r, b: columns, c: rows, d: bm)) {
+            Self.proxyRawBF16Kernel.prepare(
+                template: [("V", r), ("K", columns), ("N", rows), ("BM", bm)],
+                grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
+                outputShapes: [[r, rows], [r, rows]], outputDTypes: [.bfloat16, .bfloat16])
+        }
+        let out = launch([codes6, scales6, bound6, hidden, norm])
+        return (out[0], out[1])
+    }
 
     private static func launch(
         _ kernel: MLXFast.MLXFastKernel, _ name: String, _ inputs: [MLXArray],
@@ -690,7 +1192,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// inputs in constant and device memory), 9, 17 and 33 (the tile widths RB 2, 4, 8).
     public func warm(maxRows: Int = 64) {
         precondition((1 ... 64).contains(maxRows), "warm-up covers 1 ... 64 rows")
-        for r in [1, 2, 8, 9, 17, 33] where r <= maxRows {
+        for r in [1, 2, 3, 8, 9, 17, 33] where r <= maxRows {
             let hidden = MLXRandom.normal([r, columns], key: MLXRandom.key(UInt64(r)))
                 .asType(.bfloat16)
             let u = MLXRandom.uniform(
@@ -706,7 +1208,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             let n = MLXArray([UInt32(rows)])
             let b8 = proxyBounds(hidden, proxy: .int8)
             let b6 = proxyBounds(hidden, proxy: .int6, rows: (all, n))
-            eval(g.tokens, g.nonFinite, race.tokens, race.nonFinite, b8.lower, b6.upper)
+            var evalList: [MLXArray] = [
+                g.tokens, g.nonFinite, race.tokens, race.nonFinite, b8.lower, b6.upper,
+            ]
+            if r <= 8 {
+                let raw = rawInt6Bounds(hidden)
+                evalList += [raw.lower, raw.upper]
+            }
+            eval(evalList)
         }
     }
 
@@ -725,6 +1234,73 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "certified head needs bf16 [1...64, K]")
         let r = hidden.dim(0)
         let norm = Self.upperNorm(hidden)
+
+        if r <= 4 && !Self.censusEnabled {
+            let bm = 8
+            let s1Groups = (rows + 4 * bm - 1) / (4 * bm)
+            let s1Launch = Self.cachedLaunch(
+                CachedLaunchKey(kind: 1, a: r, b: columns, c: rows, d: bm)
+            ) {
+                Self.proxyStage1FusedKernel.prepare(
+                    template: [("V", r), ("K", columns), ("N", rows), ("BM", bm)],
+                    grid: (s1Groups * 32, bm, 1), threadGroup: (32, bm, 1),
+                    outputShapes: [[r, rows], [s1Groups, r]], outputDTypes: [.float32, .float32])
+            }
+            let s1 = s1Launch([codes6, scales6, bound6, hidden, norm, lowerEnvelope, upperEnvelope])
+            let hi6 = s1[0]
+            let tau6 = s1[1].max(axis: 0)
+
+            let c1Launch = Self.cachedLaunch(
+                CachedLaunchKey(kind: 2, a: r, b: rows, c: 0, d: 0)
+            ) {
+                Self.compactKernel.prepare(
+                    template: [("N", rows)],
+                    grid: ((rows + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32], initValue: 0)
+            }
+            let c1 = c1Launch([hi6, tau6])
+            let (list1, count1) = (c1[0], c1[1])
+
+            // Dense Stage 2 over list1[0..<count1] ONLY (no full-vocab memset or scan!)
+            let s2Groups = Self.listSimdgroups / bm
+            let s2Launch = Self.cachedLaunch(
+                CachedLaunchKey(kind: 3, a: r, b: columns, c: rows, d: bm)
+            ) {
+                Self.proxyStage2DenseKernel.prepare(
+                    template: [
+                        ("V", r), ("K", columns), ("N", rows), ("BM", bm),
+                        ("SIMDGROUPS", Self.listSimdgroups),
+                    ],
+                    grid: (s2Groups * 32, bm, 1), threadGroup: (32, bm, 1),
+                    outputShapes: [[r, rows], [s2Groups, r]], outputDTypes: [.float32, .float32])
+            }
+            let s2 = s2Launch([
+                codes8, scales8, bound8, hidden, norm, lowerEnvelope, upperEnvelope,
+                list1, count1,
+            ])
+            let hi8Dense = s2[0]
+            let tau8 = maximum(tau6, s2[1].max(axis: 0))
+
+            let c2Threads = 4096
+            let c2Launch = Self.cachedLaunch(
+                CachedLaunchKey(kind: 4, a: r, b: rows, c: c2Threads, d: 0)
+            ) {
+                Self.compactDenseKernel.prepare(
+                    template: [("N", rows), ("GRID_THREADS", c2Threads)],
+                    grid: (c2Threads, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32], initValue: 0)
+            }
+            let c2 = c2Launch([hi8Dense, tau8, list1, count1])
+            let (list2, count2) = (c2[0], c2[1])
+
+            let exact = exactLogits(hidden, list: list2, count: count2)
+            let picked = firstMaximum(exact, list: list2, count: count2)
+            let selection = Selection(
+                tokens: picked.tokens, nonFinite: picked.flags,
+                candidateCounts: concatenated([count1, count2], axis: 0))
+            return (selection, exact, list2, count2)
+        }
+
         let empty = MLXArray([UInt32(0)])
 
         // Stage 1: int6 bounds for every row.
@@ -758,6 +1334,20 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let r = hidden.dim(0)
         let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
         let sk = Inkling2Kernels.splitK(columns)
+        if !Self.censusEnabled {
+            let launch = Self.cachedLaunch(
+                CachedLaunchKey(kind: 5, a: r, b: columns, c: rows, d: tileGroups)
+            ) {
+                Self.exactKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("K", columns), ("N", rows), ("RB", rb),
+                        ("SK", sk), ("TILEGROUPS", tileGroups),
+                    ],
+                    grid: (tileGroups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+                    outputShapes: [[r, rows]], outputDTypes: [.bfloat16])
+            }
+            return launch([hidden, weight, list, count])[0]
+        }
         return Self.launch(
             Self.exactKernel, "exactKernel",
             [hidden, weight, list, count],
@@ -774,6 +1364,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         tokens: MLXArray, flags: MLXArray
     ) {
         let r = exact.dim(0)
+        if !Self.censusEnabled {
+            let launch = Self.cachedLaunch(
+                CachedLaunchKey(kind: 6, a: r, b: rows, c: 0, d: 0)
+            ) {
+                Self.selectKernel.prepare(
+                    template: [("N", rows), ("THREADS", 256)],
+                    grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[r], [r]], outputDTypes: [.int32, .int32])
+            }
+            let out = launch([exact, softcapTable, list, count])
+            return (out[0], out[1])
+        }
         let out = Self.launch(
             Self.selectKernel, "selectKernel",
             [exact, softcapTable, list, count],

@@ -152,14 +152,14 @@ public struct Inkling2DSparkFoldedHead {
 /// product's (`rowProduct` base logits, the same bias and softcap, first
 /// maximum) while reading the int6 proxy and only the rows in reach.
 ///
-/// Per Markov step and row: the proxy bounds `lo <= b_j <= hi` of the bf16 base
-/// logit hold for its FP32 accumulation in any order; bf16 addition is
-/// monotone, so `bf16(lo + bias_j) <= s_j <= bf16(hi + bias_j)`; the softcap's
-/// monotone envelopes (the GPU's tanh is not monotone everywhere) bound
-/// `G(s_j)`. Every row whose upper bound reaches the best lower bound `tau`
-/// gets its exact base logit (`exactProducts`, bit-equal to `rowProduct`), and
-/// the first maximum among those is the draft: every other row is below `tau`
-/// by proof, so it can neither win nor tie.
+/// Certified draft selection over the unembedding + folded Markov head:
+/// 1. `markovPlan` reads the shared `int6` proxy of `unembedding` ONCE for all `depth`
+///    mask rows (`rawInt6Bounds`, 344 MiB total, no softcap table lookups).
+/// 2. Each Markov step reads an `int6` proxy of `foldWeight` (`[N, 256]`, 36.8 MiB vs
+///    98.1 MiB BF16), computes sound BF16 bounds on `base + bias` and per-TG max `tau`
+///    in one cached launch, compacts surviving candidates (`totHi >= tau`), and evaluates
+///    exact `unembedding · row + foldBias + foldWeight · latent` ONLY on that tiny list
+///    in one cached 1024-thread kernel (zero `[B, N]` exact buffer allocation!).
 public struct Inkling2DSparkCertifiedUnembed {
     public let head: Inkling2CertifiedHead
     /// The drafter's softcap `bf16(tanh(f32(s) / cap) * cap)` on every bf16 `s`.
@@ -170,6 +170,327 @@ public struct Inkling2DSparkCertifiedUnembed {
     public let vocabularySize: Int
     /// Largest `rows x steps` one proxy read serves.
     public static let rowLimit = 64
+
+    /// Joint fold proxy (`[N, 256]` int6, 36.8 MiB) when foldWeight is bf16 with K % 256 == 0.
+    let foldWeight: MLXArray?
+    let foldBias: MLXArray?
+    let foldCodes6: MLXArray?
+    let foldScales6: MLXArray?
+    let foldBound6: MLXArray?
+    let foldRank: Int
+
+    private struct LaunchKey: Hashable {
+        let kind: Int
+        let a: Int
+        let b: Int
+        let c: Int
+        let d: Int
+    }
+    private static let launchLock = NSLock()
+    nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedLaunch(
+        _ key: LaunchKey, _ build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchLock.withLock {
+            if let existing = launchCache[key] { return existing }
+            let created = build()
+            launchCache[key] = created
+            return created
+        }
+    }
+
+    /// Joint fold int6 proxy + sound BF16 `base + fold` bounds + per-TG max `tau`:
+    /// Reads 36.8 MiB `foldCodes6` + 0.39 MiB `foldBias` + `baseLo`/`baseHi` in one pass,
+    /// writes only `totHi` (`[V, N]` bf16 = 0.39 MiB) and `tgMaxOut` (`[G, V]` fp32 = 25 KB).
+    /// Zero K-loop when `RK == 256` (32 lanes x 8 cols = 256 in a single iteration).
+    static let foldBoundMaxKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_bound_max",
+        inputNames: [
+            "foldCodes", "foldScales", "foldBound", "foldBias",
+            "latent", "latentNorm", "baseLo", "baseHi",
+        ],
+        outputNames: ["totHi", "tgMaxOut"],
+        source: """
+            constexpr int TM = 4;
+            constexpr int NI = RK / 256;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint base = (tg * BM + sg) * TM;
+            threadgroup float tgMax[BM][R];
+            float localMax[R];
+            for (int v = 0; v < R; v++) {
+                localMax[v] = -INFINITY;
+            }
+            if (base < uint(N)) {
+                uint r[TM];
+                for (int tm = 0; tm < TM; tm++) {
+                    r[tm] = min(base + uint(tm), uint(N - 1));
+                }
+                float acc[R][TM];
+                for (int v = 0; v < R; v++) {
+                    for (int tm = 0; tm < TM; tm++) {
+                        acc[v][tm] = 0.0f;
+                    }
+                }
+                for (int i = 0; i < NI; i++) {
+                    const int k0 = i * 256 + int(lane) * 8;
+                    float xs[R][8];
+                    for (int v = 0; v < R; v++) {
+                        const uint4 u = *((const device uint4*)(latent + size_t(v) * RK + k0));
+                        xs[v][0] = as_type<float>(u.x << 16);
+                        xs[v][1] = as_type<float>(u.x & 0xFFFF0000u);
+                        xs[v][2] = as_type<float>(u.y << 16);
+                        xs[v][3] = as_type<float>(u.y & 0xFFFF0000u);
+                        xs[v][4] = as_type<float>(u.z << 16);
+                        xs[v][5] = as_type<float>(u.z & 0xFFFF0000u);
+                        xs[v][6] = as_type<float>(u.w << 16);
+                        xs[v][7] = as_type<float>(u.w & 0xFFFF0000u);
+                    }
+                    for (int tm = 0; tm < TM; tm++) {
+                        float q[8];
+                        const device ushort* p =
+                            (const device ushort*)foldCodes + size_t(r[tm]) * (RK / 8 * 3) + (k0 / 8) * 3;
+                        const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
+                        for (int t = 0; t < 8; t++) {
+                            q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
+                        }
+                        const float s = float(foldScales[size_t(r[tm]) * (RK / 64) + k0 / 64]);
+                        for (int v = 0; v < R; v++) {
+                            float p0 = q[0] * xs[v][0];
+                            for (int t = 1; t < 8; t++) {
+                                p0 = fma(q[t], xs[v][t], p0);
+                            }
+                            acc[v][tm] = fma(s, p0, acc[v][tm]);
+                        }
+                    }
+                }
+                for (int v = 0; v < R; v++) {
+                    for (int tm = 0; tm < TM; tm++) {
+                        acc[v][tm] = simd_sum(acc[v][tm]);
+                    }
+                }
+                if (lane == 0) {
+                    for (int tm = 0; tm < TM; tm++) {
+                        const uint row = base + uint(tm);
+                        if (row >= uint(N)) {
+                            continue;
+                        }
+                        if (row >= uint(V)) {
+                            for (int v = 0; v < R; v++) {
+                                totHi[size_t(v) * N + row] = bfloat16_t(-INFINITY);
+                            }
+                            continue;
+                        }
+                        const float fb = float(foldBias[row]);
+                        const float fBnd = foldBound[row];
+                        for (int v = 0; v < R; v++) {
+                            const size_t off = size_t(v) * N + row;
+                            const float ln = latentNorm[v];
+                            const bfloat16_t bLo = baseLo[off];
+                            const bfloat16_t bHi = baseHi[off];
+                            if (isfinite(ln) && isfinite(float(bLo)) && isfinite(float(bHi))) {
+                                const float fDot = acc[v][tm];
+                                const float fErr = fBnd * ln;
+                                const float fm = (fabs(fDot) + fErr + fabs(fb)) * 1e-5f + 1e-30f;
+                                const bfloat16_t fLo = ink2c_bf16_floor(fb + (fDot - fErr) - fm);
+                                const bfloat16_t fHi = ink2c_bf16_ceil(fb + (fDot + fErr) + fm);
+                                const float tLo = float(bLo + fLo);
+                                const bfloat16_t tHi = bHi + fHi;
+                                totHi[off] = tHi;
+                                if (!isnan(tLo) && tLo > localMax[v]) {
+                                    localMax[v] = tLo;
+                                }
+                            } else {
+                                totHi[off] = bfloat16_t(INFINITY);
+                            }
+                        }
+                    }
+                }
+            }
+            if (lane == 0) {
+                for (int v = 0; v < R; v++) {
+                    tgMax[sg][v] = localMax[v];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0 && lane < uint(R)) {
+                float best = tgMax[0][lane];
+                for (int s = 1; s < BM; s++) {
+                    best = max(best, tgMax[s][lane]);
+                }
+                tgMaxOut[tg * uint(R) + lane] = best;
+            }
+            """,
+        header: Inkling2CertifiedHead.certifiedHelperHeader)
+
+    /// Compact BF16 `totHi` (`[R, N]`, 0.39 MiB) against `tau` (`[R]` fp32) into `(list, count)`.
+    static let compactBF16Kernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_compact_bf16",
+        inputNames: ["totHi", "tau"],
+        outputNames: ["list", "count"],
+        source: """
+            const uint j = thread_position_in_grid.x;
+            if (j >= uint(V)) {
+                return;
+            }
+            bool keep = false;
+            for (int r = 0; r < R; r++) {
+                keep = keep || float(totHi[size_t(r) * N + j]) >= tau[r];
+            }
+            if (keep) {
+                const uint p = atomic_fetch_add_explicit(&count[0], 1u, memory_order_relaxed);
+                atomic_store_explicit(&list[p], j, memory_order_relaxed);
+            }
+            """,
+        atomicOutputs: true)
+
+    /// Exact draft token selection over ONLY the shortlisted candidates `list[0..<count[0]]`:
+    /// One 1024-thread (32-simdgroup) threadgroup per batch row computes exact BF16
+    /// `unembed[j]·row + (foldBias[j] + foldWeight[j]·latent)` directly without allocating
+    /// any `[R, N]` exact logit matrix.
+    static let exactJointSelectKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_exact_joint_select",
+        inputNames: ["row", "latent", "unembed", "foldWeight", "foldBias", "list", "count"],
+        outputNames: ["token"],
+        source: """
+            constexpr int NSG = 32;
+            const uint r = threadgroup_position_in_grid.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint total = count[0];
+            const device bfloat16_t* xr = row + size_t(r) * K;
+            const device bfloat16_t* lr = latent + size_t(r) * RK;
+            float best = -INFINITY;
+            uint bestIdx = 0xFFFFFFFFu;
+            uint firstNaN = 0xFFFFFFFFu;
+            for (uint k = sg; k < total; k += NSG) {
+                const uint j = list[k];
+                if (j >= uint(V)) {
+                    continue;
+                }
+                const device bfloat16_t* wr = unembed + size_t(j) * K;
+                float bAcc = 0.0f;
+                for (int i = 0; i < K / 256; i++) {
+                    const int k0 = i * 256 + int(lane) * 8;
+                    const uint4 xu = *((const device uint4*)(xr + k0));
+                    const uint4 wu = *((const device uint4*)(wr + k0));
+                    bAcc = fma(as_type<float>(xu.x << 16), as_type<float>(wu.x << 16), bAcc);
+                    bAcc = fma(as_type<float>(xu.x & 0xFFFF0000u), as_type<float>(wu.x & 0xFFFF0000u), bAcc);
+                    bAcc = fma(as_type<float>(xu.y << 16), as_type<float>(wu.y << 16), bAcc);
+                    bAcc = fma(as_type<float>(xu.y & 0xFFFF0000u), as_type<float>(wu.y & 0xFFFF0000u), bAcc);
+                    bAcc = fma(as_type<float>(xu.z << 16), as_type<float>(wu.z << 16), bAcc);
+                    bAcc = fma(as_type<float>(xu.z & 0xFFFF0000u), as_type<float>(wu.z & 0xFFFF0000u), bAcc);
+                    bAcc = fma(as_type<float>(xu.w << 16), as_type<float>(wu.w << 16), bAcc);
+                    bAcc = fma(as_type<float>(xu.w & 0xFFFF0000u), as_type<float>(wu.w & 0xFFFF0000u), bAcc);
+                }
+                const float bSum = simd_sum(bAcc);
+
+                const device bfloat16_t* fr = foldWeight + size_t(j) * RK;
+                float fAcc = 0.0f;
+                for (int i = 0; i < RK / 256; i++) {
+                    const int k0 = i * 256 + int(lane) * 8;
+                    const uint4 lu = *((const device uint4*)(lr + k0));
+                    const uint4 fu = *((const device uint4*)(fr + k0));
+                    fAcc = fma(as_type<float>(lu.x << 16), as_type<float>(fu.x << 16), fAcc);
+                    fAcc = fma(as_type<float>(lu.x & 0xFFFF0000u), as_type<float>(fu.x & 0xFFFF0000u), fAcc);
+                    fAcc = fma(as_type<float>(lu.y << 16), as_type<float>(fu.y << 16), fAcc);
+                    fAcc = fma(as_type<float>(lu.y & 0xFFFF0000u), as_type<float>(fu.y & 0xFFFF0000u), fAcc);
+                    fAcc = fma(as_type<float>(lu.z << 16), as_type<float>(fu.z << 16), fAcc);
+                    fAcc = fma(as_type<float>(lu.z & 0xFFFF0000u), as_type<float>(fu.z & 0xFFFF0000u), fAcc);
+                    fAcc = fma(as_type<float>(lu.w << 16), as_type<float>(fu.w << 16), fAcc);
+                    fAcc = fma(as_type<float>(lu.w & 0xFFFF0000u), as_type<float>(fu.w & 0xFFFF0000u), fAcc);
+                }
+                const float fSum = simd_sum(fAcc);
+
+                if (lane == 0) {
+                    const bfloat16_t bVal = static_cast<bfloat16_t>(bSum);
+                    const bfloat16_t fVal = static_cast<bfloat16_t>(float(foldBias[j]) + fSum);
+                    const float score = float(bVal + fVal);
+                    if (isnan(score)) {
+                        firstNaN = min(firstNaN, j);
+                    } else if (score > best || (score == best && j < bestIdx)) {
+                        best = score;
+                        bestIdx = j;
+                    }
+                }
+            }
+            threadgroup float sgBest[NSG];
+            threadgroup uint sgIdx[NSG];
+            threadgroup uint sgNaN[NSG];
+            if (lane == 0) {
+                sgBest[sg] = best;
+                sgIdx[sg] = bestIdx;
+                sgNaN[sg] = firstNaN;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0 && lane == 0) {
+                float fb = sgBest[0];
+                uint fi = sgIdx[0];
+                uint fn = sgNaN[0];
+                for (int s = 1; s < NSG; s++) {
+                    const float ob = sgBest[s];
+                    const uint oi = sgIdx[s];
+                    if (ob > fb || (ob == fb && oi < fi)) {
+                        fb = ob;
+                        fi = oi;
+                    }
+                    fn = min(fn, sgNaN[s]);
+                }
+                const uint picked = fn != 0xFFFFFFFFu ? fn : (fi != 0xFFFFFFFFu ? fi : 0u);
+                token[r] = int(picked);
+            }
+            """)
+
+    /// Fast joint selection using pre-bounded BF16 `baseLo`/`baseHi` + int6 `foldWeight` proxy.
+    var supportsJointFold: Bool {
+        foldCodes6 != nil && foldWeight != nil && foldBias != nil && foldRank % 256 == 0
+    }
+
+    func selectJoint(
+        rows: MLXArray, baseLo: MLXArray, baseHi: MLXArray, latent: MLXArray
+    ) -> MLXArray {
+        let (r, n) = (baseLo.dim(0), baseLo.dim(1))
+        let k = head.columns
+        let rk = foldRank
+        let latentBF16 = latent.dtype == .bfloat16 ? latent : latent.asType(.bfloat16)
+        let latentNorm = Inkling2CertifiedHead.upperNorm(latentBF16)
+        let bm = 8
+        let groups = (n + 4 * bm - 1) / (4 * bm)
+
+        let boundLaunch = Self.cachedLaunch(LaunchKey(kind: 1, a: r, b: rk, c: n, d: vocabularySize)) {
+            Self.foldBoundMaxKernel.prepare(
+                template: [("R", r), ("RK", rk), ("N", n), ("V", vocabularySize), ("BM", bm)],
+                grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
+                outputShapes: [[r, n], [groups, r]], outputDTypes: [.bfloat16, .float32])
+        }
+        let bOut = boundLaunch([
+            foldCodes6!, foldScales6!, foldBound6!, foldBias!,
+            latentBF16, latentNorm, baseLo, baseHi,
+        ])
+        let totHi = bOut[0]
+        let tau = bOut[1].max(axis: 0)
+
+        let compactLaunch = Self.cachedLaunch(LaunchKey(kind: 2, a: r, b: n, c: vocabularySize, d: 0)) {
+            Self.compactBF16Kernel.prepare(
+                template: [("R", r), ("N", n), ("V", vocabularySize)],
+                grid: ((vocabularySize + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[n], [1]], outputDTypes: [.uint32, .uint32], initValue: 0)
+        }
+        let cOut = compactLaunch([totHi, tau])
+        let (list, count) = (cOut[0], cOut[1])
+
+        let selectLaunch = Self.cachedLaunch(LaunchKey(kind: 3, a: r, b: k, c: rk, d: vocabularySize)) {
+            Self.exactJointSelectKernel.prepare(
+                template: [("K", k), ("RK", rk), ("V", vocabularySize)],
+                grid: (r * 1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[r]], outputDTypes: [.int32])
+        }
+        return selectLaunch([
+            rows, latentBF16, head.weight, foldWeight!, foldBias!, list, count,
+        ])[0]
+    }
 
     /// Per `(r, j)`: the envelope bounds of `G(bf16(b + bias))` from the bf16
     /// bounds of `b` (bf16 addition is monotone), -inf off the vocabulary.
@@ -270,7 +591,10 @@ public struct Inkling2DSparkCertifiedUnembed {
             outputShapes: [[r]], outputDTypes: [.int32])[0]
     }
 
-    public init(head: Inkling2CertifiedHead, cap: Float, vocabularySize: Int, dtype: DType) {
+    public init(
+        head: Inkling2CertifiedHead, cap: Float, vocabularySize: Int, dtype: DType,
+        foldWeight: MLXArray? = nil, foldBias: MLXArray? = nil
+    ) {
         self.head = head
         self.vocabularySize = vocabularySize
         self.identity = .identity()
@@ -278,6 +602,25 @@ public struct Inkling2DSparkCertifiedUnembed {
             let logits = x.asType(.float32)
             let capped = cap > 0 ? tanh(logits / cap) * cap : logits
             return capped.asType(dtype)
+        }
+        if let fw = foldWeight, let fb = foldBias,
+            fw.ndim == 2, fw.dtype == .bfloat16, fb.dtype == .bfloat16,
+            fw.dim(0) == head.rows, fw.dim(1) % 256 == 0, fb.dim(0) == head.rows
+        {
+            let proxy = Inkling2CertifiedHead.buildInt6Proxy(fw)
+            self.foldWeight = fw
+            self.foldBias = fb
+            self.foldCodes6 = proxy.codes
+            self.foldScales6 = proxy.scales
+            self.foldBound6 = proxy.bound
+            self.foldRank = fw.dim(1)
+        } else {
+            self.foldWeight = nil
+            self.foldBias = nil
+            self.foldCodes6 = nil
+            self.foldScales6 = nil
+            self.foldBound6 = nil
+            self.foldRank = 0
         }
     }
 }
@@ -289,10 +632,11 @@ struct Inkling2DSparkMarkovPlan {
     /// [B, S, 3r] fp32: `rnn_proj` bias plus its `[hidden, f_rnn]` term.
     let context: MLXArray
     /// Certified path: the mask rows [B, S, hidden] and their proxy bounds
-    /// [B, S, vocabulary] (float32 holding bf16 values) of the base product.
+    /// [B, S, vocabulary] (bf16 for joint fold path, fp32 for legacy certified path).
     var rows: MLXArray? = nil
     var lower: MLXArray? = nil
     var upper: MLXArray? = nil
+    var isRawBF16Bounds: Bool = false
 }
 
 public final class Inkling2DSparkModel: Module {
@@ -565,13 +909,22 @@ public final class Inkling2DSparkModel: Module {
             batch * steps <= Inkling2DSparkCertifiedUnembed.rowLimit,
             certified.head.columns == hidden, certified.head.rows == head.unembedding.dim(0)
         {
-            // One int6 proxy read bounds every mask row's base logits.
+            if certified.supportsJointFold, batch * steps <= 8 {
+                let bounds = certified.head.rawInt6Bounds(flat)
+                return .init(
+                    baseLogits: nil, context: context, rows: rows,
+                    lower: bounds.lower.reshaped(batch, steps, -1),
+                    upper: bounds.upper.reshaped(batch, steps, -1),
+                    isRawBF16Bounds: true)
+            }
+            // Fallback: int6 proxy with identity envelope for larger batches.
             let bounds = certified.head.proxyBounds(
                 flat, proxy: .int6, envelope: certified.identity)
             return .init(
                 baseLogits: nil, context: context, rows: rows,
                 lower: bounds.lower.reshaped(batch, steps, -1),
-                upper: bounds.upper.reshaped(batch, steps, -1))
+                upper: bounds.upper.reshaped(batch, steps, -1),
+                isRawBF16Bounds: false)
         }
         let base = Self.baseProduct(flat, head.unembedding).reshaped(batch, steps, -1)
         return .init(baseLogits: base, context: context)
@@ -637,6 +990,11 @@ public final class Inkling2DSparkModel: Module {
             let rows = plan.rows
         else {
             return draftTokens(base: plan.baseLogits![0..., step, 0...], latent: latent, head: head)
+        }
+        if plan.isRawBF16Bounds, certified.supportsJointFold {
+            return certified.selectJoint(
+                rows: rows[0..., step, 0...], baseLo: lower[0..., step, 0...],
+                baseHi: upper[0..., step, 0...], latent: latent)
         }
         let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())
         return certified.select(

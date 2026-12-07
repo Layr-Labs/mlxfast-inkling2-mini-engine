@@ -27,15 +27,20 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// Test seam: every prefix capture is refused (a lost checkpoint, never a
     /// changed request). Off in production.
     var refusesPrefixCaptureForTesting = false
-    /// Certified draft selection over the target's certified head
-    /// (`Inkling2DSparkCertifiedUnembed`): the full product's drafts from the
-    /// int6 proxy and the rows in reach. Off unless
-    /// `DARKBLOOM_INKLING2_DSPARK_CERTIFIED=1`: it saves about 0.6 ms of GPU
-    /// per round but adds more host build than that to the exposed draft
-    /// build, so rounds were not faster (M5 Max, 2026-11-21). Tests set
-    /// `certifiedOverride`.
+    /// Joint certified draft selection over the shared int6 unembedding proxy
+    /// plus an int6 proxy on `foldWeight`: reads 344 MiB once + 36.8 MiB/step
+    /// instead of 879 MiB + 98.1 MiB/step, with exact shortlist evaluation and
+    /// cached launches. On by default; `DARKBLOOM_INKLING2_DSPARK_CERTIFIED=0`
+    /// disables it.
     @TaskLocal static var certifiedOverride: Bool? = nil
-    static let certifiedFromEnvironment = environmentSwitch("DARKBLOOM_INKLING2_DSPARK_CERTIFIED")
+    static let certifiedFromEnvironment: Bool = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_CERTIFIED"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
     static var certifiedUnembedEnabled: Bool { certifiedOverride ?? certifiedFromEnvironment }
 
     /// Opt-in switches: "1", "true", "on" or "yes" turn one on; unset is off.
@@ -130,7 +135,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         {
             folded.certified = .init(
                 head: certified, cap: model.configuration.finalLogitSoftcapping,
-                vocabularySize: model.configuration.vocabularySize, dtype: model.dtype)
+                vocabularySize: model.configuration.vocabularySize, dtype: model.dtype,
+                foldWeight: folded.foldWeight, foldBias: folded.foldBias)
         }
         self.head = folded
         self.compiledChain = compile(inputs: [], outputs: [], shapeless: false) {
