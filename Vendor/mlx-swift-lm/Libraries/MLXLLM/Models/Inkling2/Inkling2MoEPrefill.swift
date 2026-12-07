@@ -36,7 +36,7 @@ enum Inkling2MoEPrefill {
     /// Threadgroup tile of the grouped GEMMs.
     struct Tile: Hashable, Sendable {
         /// Pairs of one expert per tile.
-        var rows = 64
+        var rows = 128
         /// Output columns per tile.
         var columns = 64
         /// K per weight tile.
