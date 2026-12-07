@@ -104,6 +104,9 @@ public final class Inkling2TextModel: Module {
         norm(finalInput(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...]).asType(dtype)
     }
 
+    /// Visits between early GPU submissions of the partial trunk.
+    static let earlyEvaluationStride = 8
+
     /// `visitOutput` receives each visit's output as it is produced.
     public func callAsFunction(
         embeddings inputs: MLXArray, state: Inkling2StepState, capture: Set<Int> = [],
@@ -125,6 +128,11 @@ public final class Inkling2TextModel: Module {
             hidden = next
             visitOutput?(visit, next)
             visit += 1
+            // Hand the partial trunk to the GPU every few visits while the
+            // host builds the rest of the graph. Evaluation order only.
+            if visit % Self.earlyEvaluationStride == 0, visit < c.visitCount {
+                asyncEval(hidden)
+            }
         }
 
         for layer in 0 ..< c.loop.coreStart { run(layer, pass: 0, messages: nil) }
