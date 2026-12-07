@@ -11,17 +11,12 @@ public protocol CBv2DecodeCommandBufferLimitsProviding: AnyObject {
     /// Limits for speculative (MTP) rounds whose rows each carry at most
     /// `EngineLoopV2.speculativeCommandBufferRowTokens` tokens (decode and
     /// verification rows, or a prompt chunk that short); rounds with a longer
-    /// row use `prefillCommandBufferLimits`.
+    /// row keep MLX's defaults.
     var speculativeCommandBufferLimits: GPU.CommandBufferLimits? { get }
-    /// Limits for prefill chunks (rows carrying more than one token on the
-    /// non-speculative path, or more than `speculativeCommandBufferRowTokens`
-    /// on the speculative path). Defaults to `decodeCommandBufferLimits`.
-    var prefillCommandBufferLimits: GPU.CommandBufferLimits? { get }
 }
 
 extension CBv2DecodeCommandBufferLimitsProviding {
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? { nil }
-    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? { decodeCommandBufferLimits }
 }
 
 extension EngineLoopV2 {
@@ -29,10 +24,9 @@ extension EngineLoopV2 {
     static let speculativeCommandBufferRowTokens = 8
 
     /// Runs one step's graph construction and evaluation with the model's
-    /// decode command-buffer limits when `plan` is a plain decode step, its
+    /// decode command-buffer limits when `plan` is a plain decode step, or its
     /// speculative limits when `plan` is a speculative round whose rows each
-    /// carry at most `speculativeCommandBufferRowTokens` tokens, or its
-    /// prefill limits for prompt chunks.
+    /// carry at most `speculativeCommandBufferRowTokens` tokens.
     func withDecodeCommandBuffers<R>(
         _ plan: CBv2StepPlan, speculative: Bool = false, _ body: () throws -> R
     ) rethrows -> R {
@@ -44,25 +38,13 @@ extension EngineLoopV2 {
             limits =
                 plan.assignments.allSatisfy({
                     $0.numTokens <= Self.speculativeCommandBufferRowTokens
-                })
-                ? provider.speculativeCommandBufferLimits
-                : provider.prefillCommandBufferLimits
+                }) ? provider.speculativeCommandBufferLimits : nil
         } else {
             limits =
                 plan.assignments.allSatisfy({ $0.numTokens == 1 })
-                ? provider.decodeCommandBufferLimits
-                : provider.prefillCommandBufferLimits
+                ? provider.decodeCommandBufferLimits : nil
         }
         guard let limits else { return try body() }
-        return try GPU.withCommandBufferLimits(limits, body)
-    }
-
-    /// Runs a standalone speculative submission (such as a pre-launched MTP
-    /// draft block) under the model's speculative command-buffer limits.
-    func withSpeculativeCommandBuffers<R>(_ body: () throws -> R) rethrows -> R {
-        guard let provider = model as? CBv2DecodeCommandBufferLimitsProviding,
-            let limits = provider.speculativeCommandBufferLimits
-        else { return try body() }
         return try GPU.withCommandBufferLimits(limits, body)
     }
 }

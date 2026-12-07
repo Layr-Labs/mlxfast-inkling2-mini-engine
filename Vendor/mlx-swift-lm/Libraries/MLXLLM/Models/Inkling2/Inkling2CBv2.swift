@@ -17,13 +17,6 @@ public protocol Inkling2PagedAttentionCore: AnyObject {
         slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
         _ inputs: Inkling2AttentionInputs
     ) -> MLXArray
-    /// False when the core computes relative bias from `relativeStates` + `relativeProjection`
-    /// directly and ignores `relativeLogits`.
-    var needsRelativeLogits: Bool { get }
-}
-
-extension Inkling2PagedAttentionCore {
-    public var needsRelativeLogits: Bool { true }
 }
 
 /// Gathered-view attention: `updateKVAndAdvanceOffsets` writes the K/V into
@@ -262,8 +255,6 @@ final class Inkling2EngineStepState: Inkling2StepState {
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray {
         core.attend(slot: slot, cache: caches[slot], rowOffsets: rowOffsets, inputs)
     }
-
-    var needsRelativeLogits: Bool { core.needsRelativeLogits }
 }
 
 extension Inkling2TextConfiguration {

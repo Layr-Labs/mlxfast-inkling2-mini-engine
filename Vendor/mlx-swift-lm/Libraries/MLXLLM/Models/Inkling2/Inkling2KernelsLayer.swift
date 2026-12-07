@@ -547,11 +547,6 @@ extension Inkling2Kernels {
     static func transformedProduct(
         _ input: TransformedInput, _ segments: [Segment], k: Int, dtype: DType, outType: DType
     ) -> MLXArray? {
-        if let coded = Inkling2BytesProjection.transformedProduct(
-            input, segments, k: k, dtype: dtype, outType: outType)
-        {
-            return coded
-        }
         guard let wt = segments.first?.weight.dtype,
             segments.allSatisfy({
                 $0.weight.ndim == 2 && $0.weight.dim(1) == k && $0.weight.dtype == wt
@@ -632,11 +627,6 @@ extension Inkling2Kernels {
     static func segmentedProduct(_ inputs: [MLXArray], _ segments: [Segment], outType: DType)
         -> MLXArray?
     {
-        if let coded = Inkling2BytesProjection.segmentedProduct(
-            inputs, segments, outType: outType)
-        {
-            return coded
-        }
         guard let x0 = inputs.first, x0.ndim == 2, !segments.isEmpty, segments.count <= 8,
             inputs.count <= 3, supportsActivation(x0.dtype)
         else { return nil }
@@ -1968,19 +1958,15 @@ extension Inkling2Kernels {
                 input: products[0..., vo ..< vo + kvWidth].reshaped(b, l, kvWidth))
         }
         let relativeStates = prepared[3].reshaped(b, l, heads, rel)
-        let relativeLogits =
-            state.needsRelativeLogits
-            ? Inkling2RowExact.matmul(
-                relativeStates, transposedWeight: attention.relativeProjection.proj.T
-            ).transposed(0, 2, 1, 3)
-            : relativeStates
         let attended = state.attend(
             slot: slot,
             Inkling2AttentionInputs(
                 queries: prepared[0].reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
                 keys: prepared[1].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
                 values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
-                relativeLogits: relativeLogits,
+                relativeLogits: Inkling2RowExact.matmul(
+                    relativeStates, transposedWeight: attention.relativeProjection.proj.T
+                ).transposed(0, 2, 1, 3),
                 relativeStates: relativeStates,
                 relativeProjection: attention.relativeProjection.proj,
                 sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),

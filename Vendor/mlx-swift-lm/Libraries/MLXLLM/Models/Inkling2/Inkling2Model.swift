@@ -104,15 +104,8 @@ public final class Inkling2TextModel: Module {
         norm(finalInput(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...]).asType(dtype)
     }
 
-    /// Visits between early GPU submissions of the partial trunk during decode
-    /// and verification (`Inkling2RowExact.active`).
-    static let earlyEvaluationStride = 4
-
-    /// Enlarged command-buffer limits for prefill submissions so prompt chunks
-    /// do not commit every layer at MLX's 40 MB default or stall on the
-    /// ten-command-buffer in-flight cap.
-    static let prefillCommandBufferLimits = GPU.CommandBufferLimits(
-        operations: 400, megabytes: 1 << 20)
+    /// Visits between early GPU submissions of the partial trunk.
+    static let earlyEvaluationStride = 8
 
     /// `visitOutput` receives each visit's output as it is produced.
     public func callAsFunction(
@@ -124,8 +117,6 @@ public final class Inkling2TextModel: Module {
         var visit = 0
         var hidden = inputs
         var blocks: [MLXArray] = []
-        let rowExact = Inkling2RowExact.active
-        let isLongPrefill = !rowExact && inputs.dim(1) > 16
 
         func run(_ layer: Int, pass: Int, messages: MLXArray?) {
             if capture.contains(visit) { captured[visit] = hidden }
@@ -139,16 +130,8 @@ public final class Inkling2TextModel: Module {
             visit += 1
             // Hand the partial trunk to the GPU every few visits while the
             // host builds the rest of the graph. Evaluation order only.
-            if rowExact {
-                if visit % Self.earlyEvaluationStride == 0, visit < c.visitCount {
-                    asyncEval(hidden)
-                }
-            } else if isLongPrefill, visit == 8, visit < c.visitCount {
-                // One early prefill submission wakes the GPU after ~0.5 ms of
-                // host build while keeping the entire prompt in a few large CBs.
-                GPU.withCommandBufferLimits(Self.prefillCommandBufferLimits) {
-                    asyncEval(hidden)
-                }
+            if visit % Self.earlyEvaluationStride == 0, visit < c.visitCount {
+                asyncEval(hidden)
             }
         }
 
@@ -181,20 +164,6 @@ public final class Inkling2TextModel: Module {
 
         let output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
         if capture.contains(c.visitCount) { captured[c.visitCount] = output }
-        if isLongPrefill, let engineState = state as? Inkling2EngineStepState {
-            // Submit the completed prefill trunk and KV-write fences under the
-            // enlarged command-buffer limits so stepper-driven prefills (which
-            // bypass `EngineLoopV2.withDecodeCommandBuffers`) avoid 40 MB splits.
-            var targets = [output]
-            for cache in engineState.caches {
-                if let kv = cache as? KVCache {
-                    targets.append(contentsOf: kv.innerState())
-                }
-            }
-            GPU.withCommandBufferLimits(Self.prefillCommandBufferLimits) {
-                asyncEval(targets)
-            }
-        }
         return (output, captured)
     }
 }
@@ -238,21 +207,7 @@ public final class Inkling2Model: Module, LLMModel {
 
     /// FP32 softcapped logits for normed hidden states.
     public func logits(_ hidden: MLXArray) -> MLXArray {
-        if CBv2CertifiedTokenRequest.current != nil {
-            let placeholder: MLXArray?
-            if Inkling2RowExact.active {
-                placeholder = certifiedLogits(hidden)
-            } else if hidden.ndim == 3, hidden.dim(1) == 1 {
-                placeholder = Inkling2RowExact.$active.withValue(true) { certifiedLogits(hidden) }
-            } else if hidden.ndim == 2 {
-                placeholder = Inkling2RowExact.$active.withValue(true) {
-                    certifiedLogits(hidden.expandedDimensions(axis: 1))
-                }.map { $0.squeezed(axis: 1) }
-            } else {
-                placeholder = nil
-            }
-            if let placeholder { return placeholder }
-        }
+        if let placeholder = certifiedLogits(hidden) { return placeholder }
         return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
             Inkling2Math.softcap(
                 // Prefill needs one row here; 64-row calls keep it cheap and invariant.
@@ -261,32 +216,16 @@ public final class Inkling2Model: Module, LLMModel {
         }
     }
 
-    /// `logits(hidden)` at the last position, `[B, 1, vocabulary]`.
-    /// Under `invariantPrefillBlockRows` keeps the 64-row matrix product for
-    /// chunk invariance; otherwise projects only the last row through the
-    /// row-exact unembedding kernel (preserving full FP32 softcapped logits
-    /// for teacher-forced conformance while cutting 64x lm_head compute).
+    /// `logits(hidden)` at the last position, `[B, 1, vocabulary]`, from the
+    /// product of the last `promptHeadRows` positions.
     func lastPromptLogits(_ hidden: MLXArray) -> MLXArray {
-        if let blockRows = invariantPrefillBlockRows {
-            return Inkling2RowExact.withPrefill(blockRows: blockRows) {
-                let tail = hidden[0..., (hidden.dim(1) - Self.promptHeadRows)..., 0...]
-                let product = Inkling2RowExact.linear(lmHead, tail, prefillBlockRows: 64)
-                return Inkling2Math.softcap(
-                    product[0..., (Self.promptHeadRows - 1)..., 0...].asType(.float32),
-                    configuration.text.finalLogitSoftcap)
-            }
+        Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
+            let tail = hidden[0..., (hidden.dim(1) - Self.promptHeadRows)..., 0...]
+            let product = Inkling2RowExact.linear(lmHead, tail, prefillBlockRows: 64)
+            return Inkling2Math.softcap(
+                product[0..., (Self.promptHeadRows - 1)..., 0...].asType(.float32),
+                configuration.text.finalLogitSoftcap)
         }
-        let last = hidden[0..., (hidden.dim(1) - 1)..., 0...]
-        let product = Inkling2RowExact.$active.withValue(true) {
-            Inkling2RowExact.linear(lmHead, last)
-        }
-        let result = Inkling2Math.softcap(
-            product.asType(.float32),
-            configuration.text.finalLogitSoftcap)
-        GPU.withCommandBufferLimits(Inkling2TextModel.prefillCommandBufferLimits) {
-            asyncEval(result)
-        }
-        return result
     }
 
     /// `embed_norm(embed(tokens))` in the model dtype: the hidden state entering layer 0.
@@ -335,7 +274,6 @@ public final class Inkling2Model: Module, LLMModel {
     /// message gates per layer (`Inkling2DecoderLayer.prepareForInference`).
     public func prepare() throws {
         for layer in model.layers { layer.prepareForInference() }
-        Inkling2BytesProjection.warm(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections

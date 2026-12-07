@@ -144,12 +144,6 @@ public struct Inkling2DSparkFoldedHead {
     public let unembedding: MLXArray
     public let foldWeight: MLXArray
     public let foldBias: MLXArray
-    /// In-memory 4-bit affine quantization of `foldWeight` (drafter-derived only).
-    public var foldWeightQuantized: (wq: MLXArray, scales: MLXArray, biases: MLXArray)? = nil
-    public var foldQuantGroupSize: Int = 64
-    public var foldQuantBits: Int = 4
-    /// Shared target certified head for 1-pass `codes6` draft base logits.
-    public var proxyHead: Inkling2CertifiedHead? = nil
     /// Certified base logits (nil: every round reads the full unembedding).
     public var certified: Inkling2DSparkCertifiedUnembed? = nil
 }
@@ -346,28 +340,9 @@ public final class Inkling2DSparkModel: Module {
         return !["0", "off", "false", "no"].contains(raw)
     }()
 
-    /// Attention quantization bits for DSpark (`DARKBLOOM_INKLING2_DSPARK_ATTN_BITS`, default 8).
-    static let dsparkAttnBits: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_ATTN_BITS"],
-            let v = Int(raw), (v == 4 || v == 8)
-        else { return 8 }
-        return v
-    }()
-
-    /// In-memory 4-bit affine quantization of folded Markov head (`DARKBLOOM_INKLING2_DSPARK_FOLD_Q4=0` disables).
-    static let dsparkFoldQuantEnabled: Bool = {
-        guard
-            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FOLD_Q4"]?
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-            !raw.isEmpty
-        else { return true }
-        return !["0", "off", "false", "no"].contains(raw)
-    }()
-
     /// Quantize the drafter's own projections in place: MLP gate/up/down → 4-bit,
-    /// attention q/k/v/o and k_proj_ctx/v_proj_ctx → `dsparkAttnBits` (default 4-bit), group 64, affine.
+    /// attention q/k/v/o and k_proj_ctx/v_proj_ctx → 8-bit, group 64, affine.
     func applyDSparkQuantization() {
-        let attnBits = Self.dsparkAttnBits
         quantize(model: self) { path, _ in
             if path.hasSuffix("gate_proj") || path.hasSuffix("up_proj")
                 || path.hasSuffix("down_proj")
@@ -378,7 +353,7 @@ public final class Inkling2DSparkModel: Module {
                 || path.hasSuffix("v_proj") || path.hasSuffix("o_proj")
                 || path.hasSuffix("k_proj_ctx") || path.hasSuffix("v_proj_ctx")
             {
-                return (groupSize: 64, bits: attnBits, mode: .affine)
+                return (groupSize: 64, bits: 8, mode: .affine)
             }
             return nil
         }
@@ -401,56 +376,23 @@ public final class Inkling2DSparkModel: Module {
     }
 
     /// Folds `hidden_out` into the unembedding in fp32 chunks (the reference
-    /// folds in fp64; both round once to bf16). When `dsparkFoldQuantEnabled`
-    /// is active, quantizes the folded drafter head to 4-bit affine in memory.
+    /// folds in fp64; both round once to bf16).
     public func foldHead(unembedding: MLXArray, chunk: Int = 16384) -> Inkling2DSparkFoldedHead {
         let projection = markovHead.hiddenOut.weight.asType(.float32)
         let bias = markovHead.hiddenOut.bias!.asType(.float32)
-        let groupSize = 64
-        let bits = 4
-        let quantizeFold =
-            Self.dsparkQuantEnabled && Self.dsparkFoldQuantEnabled
-            && projection.dim(1) >= groupSize
-            && projection.dim(1) % groupSize == 0
         var weights: [MLXArray] = []
-        var wqs: [MLXArray] = []
-        var scalesList: [MLXArray] = []
-        var biasesList: [MLXArray] = []
         var biases: [MLXArray] = []
         let rows = unembedding.dim(0)
         for start in stride(from: 0, to: rows, by: chunk) {
             let head = unembedding[start ..< min(start + chunk, rows)].asType(.float32)
             let w = matmul(head, projection).asType(unembedding.dtype)
             let b = matmul(head, bias).asType(unembedding.dtype)
-            if quantizeFold {
-                let (wq, sc, bi) = MLX.quantized(
-                    w, groupSize: groupSize, bits: bits, mode: .affine)
-                eval(wq, sc, bi!, b)
-                wqs.append(wq)
-                scalesList.append(sc)
-                biasesList.append(bi!)
-                biases.append(b)
-            } else {
-                eval(w, b)
-                weights.append(w)
-                biases.append(b)
-            }
-        }
-        let foldBias = concatenated(biases, axis: 0)
-        if quantizeFold {
-            let foldWQ = concatenated(wqs, axis: 0)
-            let foldScales = concatenated(scalesList, axis: 0)
-            let foldBiases = concatenated(biasesList, axis: 0)
-            eval(foldWQ, foldScales, foldBiases, foldBias)
-            return .init(
-                unembedding: unembedding,
-                foldWeight: MLXArray.zeros([0, 0], dtype: unembedding.dtype),
-                foldBias: foldBias,
-                foldWeightQuantized: (foldWQ, foldScales, foldBiases),
-                foldQuantGroupSize: groupSize,
-                foldQuantBits: bits)
+            eval(w, b)
+            weights.append(w)
+            biases.append(b)
         }
         let foldWeight = concatenated(weights, axis: 0)
+        let foldBias = concatenated(biases, axis: 0)
         eval(foldWeight, foldBias)
         return .init(unembedding: unembedding, foldWeight: foldWeight, foldBias: foldBias)
     }
@@ -631,15 +573,7 @@ public final class Inkling2DSparkModel: Module {
                 lower: bounds.lower.reshaped(batch, steps, -1),
                 upper: bounds.upper.reshaped(batch, steps, -1))
         }
-        let base: MLXArray
-        if let proxyHead = head.proxyHead, flat.dtype == .bfloat16,
-            (1 ... 64).contains(batch * steps),
-            proxyHead.columns == hidden, proxyHead.rows == head.unembedding.dim(0)
-        {
-            base = proxyHead.proxyDot(flat).reshaped(batch, steps, -1)
-        } else {
-            base = Self.baseProduct(flat, head.unembedding).reshaped(batch, steps, -1)
-        }
+        let base = Self.baseProduct(flat, head.unembedding).reshaped(batch, steps, -1)
         return .init(baseLogits: base, context: context)
     }
 
@@ -667,24 +601,12 @@ public final class Inkling2DSparkModel: Module {
         return (next, tanh(out))
     }
 
-    @inline(__always)
-    private func foldBiasProduct(_ latent: MLXArray, head: Inkling2DSparkFoldedHead) -> MLXArray {
-        if let q = head.foldWeightQuantized {
-            return head.foldBias
-                + quantizedMM(
-                    latent.asType(q.scales.dtype), q.wq, scales: q.scales, biases: q.biases,
-                    transpose: true, groupSize: head.foldQuantGroupSize, bits: head.foldQuantBits,
-                    mode: .affine)
-        }
-        return addMM(head.foldBias, latent, head.foldWeight.transposed())
-    }
-
     /// Softcapped draft logits over the unpadded vocabulary [B, vocabulary].
     func draftLogits(base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead)
         -> MLXArray
     {
         let c = configuration
-        let bias = foldBiasProduct(latent, head: head)
+        let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())
         var logits = (base + bias).asType(.float32)
         if c.finalLogitSoftcapping > 0 {
             let cap = c.finalLogitSoftcapping
@@ -700,10 +622,9 @@ public final class Inkling2DSparkModel: Module {
     func draftTokens(base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead)
         -> MLXArray
     {
-        let logits = base + foldBiasProduct(latent, head: head)
-        let vocab = configuration.vocabularySize
-        let sliced = logits.dim(1) == vocab ? logits : logits[0..., 0 ..< vocab]
-        return argMax(sliced, axis: -1).asType(.int32)
+        let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())
+        let raw = (base + bias)[0..., 0 ..< configuration.vocabularySize]
+        return argMax(raw, axis: -1).asType(.int32)
     }
 
     /// Greedy draft ids [B] int32 of Markov step `step`: the full product's
@@ -717,7 +638,7 @@ public final class Inkling2DSparkModel: Module {
         else {
             return draftTokens(base: plan.baseLogits![0..., step, 0...], latent: latent, head: head)
         }
-        let bias = foldBiasProduct(latent, head: head)
+        let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())
         return certified.select(
             rows: rows[0..., step, 0...], lower: lower[0..., step, 0...],
             upper: upper[0..., step, 0...], bias: bias)
