@@ -69,7 +69,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     package func advanceGLM5NextOffsets(by count: Int) {
         precondition(glm5NextModelBinding != nil)
-        cachedPositionOffsets = cachedPositionOffsets + Int32(count)
+        // Device-only advance: the host mirror deliberately stays put, so the
+        // device array is no longer derivable from it until the next rebuild.
+        devicePositionOffsets = cachedPositionOffsets + Int32(count)
+        deviceOffsetsDivergeFromHost = true
     }
     /// Optional attention-logit soft cap. Not part of the contract's
     /// `updateAndAttend` signature, so it is layer-cache configuration
@@ -90,14 +93,36 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     // step, and never syncs — the model reads this each step and feeds it
     // into the forward graph, which the step's `asyncEval` collapses so the
     // lazy `+ L` chain cannot grow O(steps).
-    private var cachedPositionOffsets: MLXArray = MLXArray([] as [Int32])
+    //
+    // The device array is materialized LAZILY from `hostPositionOffsets`,
+    // which advances in lockstep and holds exactly the values the `+ L`
+    // chain would evaluate to. A model that never reads `positionOffsets`
+    // (Inkling 2: relative-position bias, no RoPE offsets) then pays no
+    // per-layer per-step `+ L` add dispatch and no graph node in the step's
+    // eval set. The upload is a host buffer copy, never a device sync, and
+    // the int32 values any reader sees are identical.
+    private var devicePositionOffsets: MLXArray?
+    /// True only after a device-only advance (`advanceGLM5NextOffsets`) left
+    /// the device array ahead of the host mirror; later advances then keep
+    /// the original on-device `+ L` chain until the next host rebuild.
+    private var deviceOffsetsDivergeFromHost = false
+    private var cachedPositionOffsets: MLXArray {
+        if let devicePositionOffsets { return devicePositionOffsets }
+        let made = MLXArray(hostPositionOffsets)
+        devicePositionOffsets = made
+        return made
+    }
     /// Item 25: the host values `cachedPositionOffsets` holds once evaluated,
     /// advanced in lockstep with every device advance. A per-step frontier
     /// check reads these instead of syncing the device array per layer.
     public private(set) var hostPositionOffsets: [Int32] = []
 
     private func advancePositionOffsets(by length: Int) {
-        cachedPositionOffsets = cachedPositionOffsets + Int32(length)
+        if deviceOffsetsDivergeFromHost {
+            devicePositionOffsets = cachedPositionOffsets + Int32(length)
+        } else {
+            devicePositionOffsets = nil
+        }
         hostPositionOffsets = hostPositionOffsets.map { $0 + Int32(length) }
     }
     /// Times `positionOffsets` was rebuilt from host integers (test hook);
@@ -373,7 +398,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         positionOffsetsHostRebuilds += 1
         CBv2CoreInstrumentation.recordPositionOffsetsHostRebuild()
         hostPositionOffsets = pagedRows.map { Int32($0.absoluteOffset) }
-        cachedPositionOffsets = MLXArray(hostPositionOffsets)
+        devicePositionOffsets = nil
+        deviceOffsetsDivergeFromHost = false
     }
 
     // MARK: - Attention
@@ -451,7 +477,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     }
 
     private func finishAttentionCall(_ output: MLXArray) -> MLXArray {
-        pool.activeAttentionWork?.retainRoots([output, cachedPositionOffsets])
+        pool.activeAttentionWork?.retainRoots([output] + (devicePositionOffsets.map { [$0] } ?? []))
         return output
     }
 
@@ -1865,12 +1891,13 @@ extension PagedLayerCache: KVCache {
     /// The position chain also rides this set so it cannot grow with steps.
     public func innerState() -> [MLXArray] {
         guard !pool.writeValidation.isFaulted else { return [] }
+        // A lazily uploaded offset array has no chain to collapse; only a
+        // materialized (possibly lazy `+ L`) one rides the eval set.
+        let offsets = devicePositionOffsets.map { [$0] } ?? []
         guard kind.sharesKVWithLayer == nil, !pagedRows.isEmpty else {
-            return [cachedPositionOffsets]
+            return offsets
         }
-        var arrays = [
-            cachedPositionOffsets, pool.group(pool.groupKey(forLayer: layerIndex)).writeFence,
-        ]
+        var arrays = offsets + [pool.group(pool.groupKey(forLayer: layerIndex)).writeFence]
         // The mirror's in-place writes ride the step evaluation, as a
         // contiguous row's buffer does, so the next chunk's update can donate.
         for mirror in prefillMirrors.values {
@@ -1952,7 +1979,8 @@ extension PagedLayerCache: CBv2Qwen4BatchScopeProviding {
             view.setRetainsChunkForBorrowers(retainsChunkForBorrowers)
             view.mtpSerializesRectangularAttention = mtpSerializesRectangularAttention
             view.pagedRows = [row]
-            view.cachedPositionOffsets = cachedPositionOffsets[index ..< index + 1]
+            view.devicePositionOffsets = cachedPositionOffsets[index ..< index + 1]
+            view.deviceOffsetsDivergeFromHost = deviceOffsetsDivergeFromHost
             view.hostPositionOffsets = [hostPositionOffsets[index]]
             _ = CBv2Qwen4IndexerBind.restore(view, from: row)
             return view

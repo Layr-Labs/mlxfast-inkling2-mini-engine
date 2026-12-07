@@ -106,6 +106,9 @@ public final class Inkling2TextModel: Module {
 
     /// Visits between early GPU submissions of the partial trunk.
     static let earlyEvaluationStride = 8
+    /// One more early submission right after this visit: without it the GPU
+    /// has nothing of this forward until the first stride boundary.
+    static let earlyEvaluationFront = 1
 
     /// `visitOutput` receives each visit's output as it is produced.
     public func callAsFunction(
@@ -130,7 +133,9 @@ public final class Inkling2TextModel: Module {
             visit += 1
             // Hand the partial trunk to the GPU every few visits while the
             // host builds the rest of the graph. Evaluation order only.
-            if visit % Self.earlyEvaluationStride == 0, visit < c.visitCount {
+            if visit == Self.earlyEvaluationFront || visit % Self.earlyEvaluationStride == 0,
+                visit < c.visitCount
+            {
                 asyncEval(hidden)
             }
         }
