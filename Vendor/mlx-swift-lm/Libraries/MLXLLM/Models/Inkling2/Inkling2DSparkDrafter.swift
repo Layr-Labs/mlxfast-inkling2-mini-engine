@@ -258,6 +258,18 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
 
     final class State: CBv2MTPRequestState {
         let owner: ObjectIdentifier
+        /// The next round's draft, built behind the in-flight verify
+        /// (`speculateNextRound`); usable once `confirmedAccepted` is set.
+        var speculation: Speculation?
+
+        struct Speculation {
+            let verifyDepth: Int
+            let blockDepth: Int
+            let startWritten: Int
+            let ids: MLXArray
+            let projectedKV: [(keys: MLXArray, values: MLXArray)]
+            var confirmedAccepted: Int? = nil
+        }
         var paged: PagedState?
         var committedInputCount = 0
         var stagedInputCount = 0
@@ -340,6 +352,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         requestState: any CBv2MTPRequestState
     ) {
         let s = state(requestState)
+        s.speculation = nil
         precondition(s.stagedInputCount == 0)
         let n = observation.tokens.dim(1)
         precondition(
@@ -430,6 +443,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         requestState: any CBv2MTPRequestState
     ) -> (tokens: MLXArray, hidden: MLXArray) {
         let s = state(requestState)
+        s.speculation = nil
         let c = configuration
         precondition(s.stagedInputCount < draftLimit && tokens.shape == [1, 1])
         if s.stagedInputCount == 0 {
@@ -501,6 +515,35 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             batch > 0 && tokens.count == batch && hidden.count == batch
                 && (1 ... draftLimit).contains(depth))
         let states = requestStates.map { state($0) }
+        if batch == 1, selection == nil, !benchmarkNullDrafts,
+            let spec = states[0].speculation, let accepted = spec.confirmedAccepted,
+            spec.blockDepth == depth, states[0].stagedInputCount == 0,
+            !states[0].seedWritten, states[0].restored == nil,
+            states[0].pendingRows == accepted, let paged = states[0].paged,
+            paged.written == spec.startWritten
+        {
+            // The round was drafted behind the previous verify. Its context
+            // rows (the accepted positions and the seed row) were projected
+            // there; write them instead of projecting them again.
+            let s = states[0]
+            s.speculation = nil
+            s.promptOnly = false
+            s.prefixMayInstall = false
+            s.observedTokens = []
+            s.frontier = nil
+            s.pending = []
+            for (index, cache) in paged.caches.enumerated() {
+                let kv = spec.projectedKV[index]
+                s.roots += cache.appendTrusted(
+                    keys: kv.keys[0..., 0..., 0 ..< (accepted + 1), 0...],
+                    values: kv.values[0..., 0..., 0 ..< (accepted + 1), 0...])
+            }
+            CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
+            s.stagedInputCount = depth
+            s.roots.append(spec.ids)
+            return spec.ids
+        }
+        for s in states { s.speculation = nil }
         if benchmarkNullDrafts {
             // No context writes, block forward or Markov chain: drafter cost zero.
             let result = MLXArray.zeros([batch, depth], dtype: .int32)
@@ -653,6 +696,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// include must not be written twice if the carry is replayed.
     public func discardRound(requestState: any CBv2MTPRequestState) {
         let s = state(requestState)
+        s.speculation = nil
         guard s.stagedInputCount > 0 else { return }
         s.seedWritten = true
         clearRound(s)
@@ -670,6 +714,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released
         else { return }
         clearRound(s)
+        s.speculation = nil
         s.paged?.release()
         s.paged = nil
         s.pending = []
@@ -705,5 +750,121 @@ extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
             costCurveDepthSelection: true,
             speculativeBatchLimit: maxSpeculativeRows,
             coupledProposals: coupledProposals)
+    }
+}
+
+/// Post-verify speculation, ported from kshitij-hash f5330d33 / 082234d4.
+extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
+    /// `DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC`: unset means on; "0",
+    /// "off", "false", "no" means off.
+    static let postVerifySpeculationEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Builds the next round's draft from the in-flight verify's lazy
+    /// outputs. The accepted count, the next anchor token and its position
+    /// are computed on the device (`accepted` = matching draft prefix), so
+    /// the draft runs right behind the verify without a host round trip.
+    /// All `k + 1` window positions are projected into context K/V; a mask
+    /// hides the ones past the accepted prefix.
+    public func speculateNextRound(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth k: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> [MLXArray] {
+        guard Self.postVerifySpeculationEnabled, !benchmarkNullDrafts,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            s.speculation == nil, s.stagedInputCount >= k, k > 0,
+            s.pending.isEmpty, s.restored == nil, !s.seedWritten,
+            let paged = s.paged
+        else { return [] }
+        let c = configuration
+        let n = k + 1
+        let start = paged.written
+        // Inside the sliding window, so local layers evict nothing.
+        guard start + n <= c.slidingWindowSize,
+            targetHidden.ndim == 3, targetHidden.dim(0) == 1, targetHidden.dim(1) >= n,
+            targetHidden.dim(2) == c.featureWidth
+        else { return [] }
+
+        let targets = targetTokens.reshaped([1, n]).asType(.int32)
+        let drafts = draftTokens.reshaped([1, k]).asType(.int32)
+        let match = equal(drafts, targets[0..., 0 ..< k]).asType(.int32)
+        let accepted = cumprod(match, axis: 1).sum().asType(.int32)
+        let carrySlot = accepted.reshaped([1, 1])
+        let seedToken = maximum(takeAlong(targets, carrySlot, axis: 1), MLXArray(Int32(0)))
+        let anchor = target.dsparkNormedEmbedding(seedToken).reshaped(1, c.hiddenSize)
+
+        let features = targetHidden[0, 0 ..< n, 0...]
+        var projectedKV: [(keys: MLXArray, values: MLXArray)] = []
+        projectedKV.reserveCapacity(c.numHiddenLayers)
+        var contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = []
+        contexts.reserveCapacity(c.numHiddenLayers)
+        let slots = MLXArray(Array(Int32(0) ..< Int32(n)))
+        let visibleNew = lessEqual(slots, accepted)
+        let block = c.blockSize
+        for layer in 0 ..< c.numHiddenLayers {
+            let projected = model.contextKV(layer: layer, features: features, start: start)
+            projectedKV.append(projected)
+            let snapshot = paged.rows[layer].snapshot()
+            let existing = snapshot.keys.dim(2)
+            let columns = concatenated(
+                [
+                    MLXArray.ones([existing], type: Bool.self), visibleNew,
+                    MLXArray.ones([block], type: Bool.self),
+                ], axis: 0)
+            contexts.append(
+                (
+                    keys: concatenated([snapshot.keys, projected.keys], axis: 2),
+                    values: concatenated([snapshot.values, projected.values], axis: 2),
+                    mask: columns.reshaped([1, 1, 1, existing + n + block])
+                ))
+        }
+
+        let depth = min(max(draftDepth, 1), draftLimit)
+        let position = MLXArray([Int32(start + 1)], [1]) + accepted.reshaped([1])
+        let rows = model.blockHidden(
+            anchors: anchor, positions: [start + 1], contexts: contexts,
+            lastPositions: 1 ..< (depth + 1), devicePositions: position)
+        let last = take(targetHidden[0], accepted, axis: 0).reshaped(1, c.featureWidth)
+        let plan = model.markovPlan(
+            rows: rows, markovFeatures: model.markovFeatures(last), head: head)
+        var markov = model.initialMarkovState(batch: 1)
+        var previous = seedToken.reshaped(1)
+        var proposals: [MLXArray] = []
+        proposals.reserveCapacity(depth)
+        for step in 0 ..< depth {
+            let next = model.markovStep(
+                state: markov, previous: previous, context: plan.context[0..., step, 0...])
+            markov = next.state
+            previous = model.draftTokens(plan: plan, step: step, latent: next.latent, head: head)
+            proposals.append(previous)
+        }
+        let ids = stacked(proposals, axis: 1)
+        s.speculation = State.Speculation(
+            verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
+            projectedKV: projectedKV)
+        return [ids] + projectedKV.flatMap { [$0.keys, $0.values] }
+    }
+
+    public func confirmSpeculation(
+        acceptedDrafts: Int, carryTokenIsTarget: Bool, requestState: any CBv2MTPRequestState
+    ) {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            var spec = s.speculation, spec.confirmedAccepted == nil,
+            carryTokenIsTarget, (0 ... spec.verifyDepth).contains(acceptedDrafts)
+        else {
+            dropSpeculation(requestState: requestState)
+            return
+        }
+        spec.confirmedAccepted = acceptedDrafts
+        s.speculation = spec
+    }
+
+    public func dropSpeculation(requestState: any CBv2MTPRequestState) {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released
+        else { return }
+        s.speculation = nil
     }
 }

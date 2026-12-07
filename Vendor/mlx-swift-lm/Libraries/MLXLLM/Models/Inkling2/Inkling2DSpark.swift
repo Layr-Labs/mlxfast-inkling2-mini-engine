@@ -464,11 +464,12 @@ public final class Inkling2DSparkModel: Module {
     /// bidirectional, but runs Q, the attention output, `o_proj`, the MLP, the
     /// residual adds and the final norm only for those rows. Earlier layers
     /// always run all `block` rows. `nil` (the default) keeps every row, so
-    /// `N == block`.
+    /// `N == block`. `devicePositions` [B] int32 replaces `positions` when the
+    /// anchor position is only known on the device (post-verify speculation).
     func blockHidden(
         anchors: MLXArray, positions: [Int],
         contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)],
-        lastPositions: Range<Int>? = nil
+        lastPositions: Range<Int>? = nil, devicePositions: MLXArray? = nil
     ) -> MLXArray {
         let c = configuration
         let batch = anchors.dim(0)
@@ -483,7 +484,9 @@ public final class Inkling2DSparkModel: Module {
             [anchors.reshaped(batch, 1, c.hiddenSize).asType(dtype), masks], axis: 1)
         var residual = x
         var h = inkling2DSparkRMS(x, layers[0].inputNorm.weight, eps: eps).asType(dtype)
-        let offsets = MLXArray(positions.map { Int32($0) })
+        let offsets =
+            devicePositions?.reshaped(batch).asType(.int32)
+            ?? MLXArray(positions.map { Int32($0) })
         let scale = 1 / Float(c.headDim).squareRoot()
         for (index, layer) in layers.enumerated() {
             // Only the last layer may run on a row subset; its K/V must still
@@ -509,7 +512,7 @@ public final class Inkling2DSparkModel: Module {
             // RoPE positions are `offset + arange(T)`, so a row slice has to
             // start its angle at that row's position.
             let shift = rows.lowerBound
-            if batch == 1 {
+            if batch == 1, devicePositions == nil {
                 q = rope(q, offset: positions[0] + shift)
                 k = rope(k, offset: positions[0])
             } else {
