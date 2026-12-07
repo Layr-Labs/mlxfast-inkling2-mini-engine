@@ -47,7 +47,7 @@ enum Inkling2StageFusion {
         _ module: Inkling2ShortConvolution, _ x: MLXArray, tail: Tail, slot: Int,
         kind: Inkling2ConvKind, state: Inkling2StepState
     ) -> (output: MLXArray, next: MLXArray)? {
-        guard active, x.ndim == 3, floatTypes.contains(x.dtype) else { return nil }
+        guard active, Inkling2SiblingVerify.flag == nil, x.ndim == 3, floatTypes.contains(x.dtype) else { return nil }
         let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
         let kernel = module.kernel
         guard kernel >= 2, b * l > 0, module.weight.size == c * kernel else { return nil }

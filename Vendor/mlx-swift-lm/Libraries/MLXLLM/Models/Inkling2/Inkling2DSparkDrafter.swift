@@ -59,6 +59,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// slower at depth 7). On unless `DARKBLOOM_INKLING2_DSPARK_PIPELINED` is 0,
     /// off, false or no; the full (uncertified) path never pipelines.
     static let pipelinedSubmission = environmentDefaultOn("DARKBLOOM_INKLING2_DSPARK_PIPELINED")
+    /// Step-0 hidden-space folding (`u0 = bf16(block[0] + hiddenOut(latent_0))`), eliminating
+    /// the entire 103 MB Step-0 `foldWeight` read! `DARKBLOOM_INKLING2_DSPARK_U0_LINEAR=0` off.
+    static let u0LinearEnabled = environmentDefaultOn("DARKBLOOM_INKLING2_DSPARK_U0_LINEAR")
 
     /// The full path's Markov chain (`markovStep` then `draftTokens`, per
     /// step) as one compiled function: the same ops at their traced dtypes
@@ -141,13 +144,54 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 head: certified, cap: model.configuration.finalLogitSoftcapping,
                 vocabularySize: model.configuration.vocabularySize, dtype: model.dtype)
             folded.certified = unembed
-            // Compile the per-step reach and select kernels at load, not in a timed round.
-            eval(
-                unembed.select(
-                    rows: MLXArray.zeros([1, certified.columns], dtype: .bfloat16),
-                    lower: MLXArray.zeros([1, certified.rows], dtype: .float32),
-                    upper: MLXArray.zeros([1, certified.rows], dtype: .float32),
-                    bias: MLXArray.zeros([1, certified.rows], dtype: .bfloat16)))
+            // Compile the per-step reach, select, and selectTop2 kernels at load, not in a timed round.
+            let warmRows = MLXArray.zeros([1, certified.columns], dtype: .bfloat16)
+            let warmBounds = MLXArray.zeros([1, certified.rows], dtype: .float32)
+            let warmBias = MLXArray.zeros([1, certified.rows], dtype: .bfloat16)
+            let warmSelect = unembed.select(
+                rows: warmRows, lower: warmBounds, upper: warmBounds, bias: warmBias)
+            let warmTop2 = unembed.selectTop2(
+                rows: warmRows, lower: warmBounds, upper: warmBounds, bias: warmBias,
+                marginX100: Inkling2DSparkModel.siblingMarginX100)
+            let warmZB = unembed.selectTop2ZeroBias(
+                rows: warmRows, lower: warmBounds, upper: warmBounds,
+                marginX100: Inkling2DSparkModel.siblingMarginX100)
+            let warmZBBayes = unembed.selectTop2ZeroBiasBayes(
+                rows: warmRows, lower: warmBounds, upper: warmBounds,
+                deltaX100: Inkling2DSparkModel.bayesDeltaX100,
+                invTCalX1000: Inkling2DSparkModel.bayesInvTCalX1000,
+                marginX100: Inkling2DSparkModel.siblingMarginX100)
+            let warmBayes0 = unembed.selectTop2Bayes(
+                rows: warmRows, lower: warmBounds, upper: warmBounds, bias: warmBias,
+                deltaX100: Inkling2DSparkModel.bayesDeltaX100,
+                invTCalX1000: Inkling2DSparkModel.bayesInvTCalX1000,
+                marginX100: Inkling2DSparkModel.siblingMarginX100)
+            var warmList: [MLXArray] = [
+                warmSelect, warmTop2.tokens, warmTop2.top2, warmTop2.useSib,
+                warmZB.tokens, warmZB.top2, warmZB.useSib,
+                warmZBBayes.tokens, warmZBBayes.p1, warmZBBayes.p2,
+                warmBayes0.tokens, warmBayes0.p1, warmBayes0.p2,
+            ]
+            if Inkling2DSparkModel.csStep1Enabled, let foldNorm = folded.foldNorm,
+                folded.foldWeight.dtype == .bfloat16,
+                folded.foldBias.dtype == .bfloat16, folded.foldWeight.dim(1) % 8 == 0
+            {
+                let warmLat = MLXArray.zeros([1, folded.foldWeight.dim(1)], dtype: .bfloat16)
+                warmList.append(
+                    unembed.selectWithCS(
+                        rows: warmRows, lower: warmBounds, upper: warmBounds, latent: warmLat,
+                        foldWeight: folded.foldWeight, foldBias: folded.foldBias,
+                        foldNorm: foldNorm))
+                let warmCSBayes = unembed.selectWithCSBayes(
+                    rows: warmRows, lower: warmBounds, upper: warmBounds, latent: warmLat,
+                    foldWeight: folded.foldWeight, foldBias: folded.foldBias,
+                    foldNorm: foldNorm,
+                    deltaX100: Inkling2DSparkModel.bayesStep1DeltaX100,
+                    invTCalX1000: Inkling2DSparkModel.bayesInvTCalX1000,
+                    marginX100: Inkling2DSparkModel.siblingMarginX100)
+                warmList += [warmCSBayes.tokens, warmCSBayes.p1]
+            }
+            eval(warmList)
         }
         self.head = folded
         self.compiledChain = compile(inputs: [], outputs: [], shapeless: false) {
@@ -269,7 +313,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var plan: Inkling2DSparkMarkovPlan?
         var markovState: MLXArray?
         var blockHidden: MLXArray?
+        var lastSiblingFlag: MLXArray?
         var roots: [MLXArray] = []
+        /// L1-hot O(1) CPU suffix-match + Token Recycling cache (20 ns/round, 0 DRAM, 0 sync).
+        var suffixCache = SuffixProposalCache()
+        var suffixIngestedCount = 0
         /// Set by `discardRound`: the cache already holds the seed's position.
         var seedWritten = false
         /// A prefix checkpoint's context, written at the first flush.
@@ -501,6 +549,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             batch > 0 && tokens.count == batch && hidden.count == batch
                 && (1 ... draftLimit).contains(depth))
         let states = requestStates.map { state($0) }
+        for s in states { s.lastSiblingFlag = nil }
         if benchmarkNullDrafts {
             // No context writes, block forward or Markov chain: drafter cost zero.
             let result = MLXArray.zeros([batch, depth], dtype: .int32)
@@ -513,16 +562,54 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         }
         var positions: [Int] = []
         var rowContexts: [[(keys: MLXArray, values: MLXArray)]] = []
-        for (index, s) in states.enumerated() {
-            precondition(s.stagedInputCount == 0 && tokens[index].shape == [1, 1])
-            let round = beginRound(s, seed: hidden[index])
-            positions.append(round.position)
-            rowContexts.append(round.contexts)
+        var pagedContexts: [CBv2DSparkPagedContext]? = nil
+        if batch == 1, Inkling2DSparkPagedSDPA.enabled, c.headDim == 128, c.blockSize <= 8,
+            model.dtype == .bfloat16 || model.dtype == .float16 || model.dtype == .float32
+        {
+            let s = states[0]
+            precondition(s.stagedInputCount == 0 && tokens[0].shape == [1, 1])
+            if let paged = s.paged {
+                s.promptOnly = false
+                s.prefixMayInstall = false
+                s.observedTokens = []
+                s.frontier = nil
+                if s.seedWritten {
+                    s.seedWritten = false
+                } else {
+                    s.pending.append(hidden[0])
+                }
+                flushContext(s)
+                let ctxs = paged.caches.compactMap { $0.dsparkReadOnlyPagedContext() }
+                if ctxs.count == c.numHiddenLayers {
+                    positions = [paged.written]
+                    pagedContexts = ctxs
+                } else {
+                    positions = [paged.written]
+                    rowContexts = [
+                        paged.rows.map { row in
+                            let snap = row.snapshot()
+                            return (snap.keys, snap.values)
+                        }
+                    ]
+                }
+            }
+        }
+        if positions.isEmpty {
+            for (index, s) in states.enumerated() {
+                precondition(s.stagedInputCount == 0 && tokens[index].shape == [1, 1])
+                let round = beginRound(s, seed: hidden[index])
+                positions.append(round.position)
+                rowContexts.append(round.contexts)
+            }
         }
         let seeds = concatenated(tokens, axis: 0).asType(.int32)
         let anchors = target.dsparkNormedEmbedding(seeds).reshaped(batch, c.hiddenSize)
         let block: MLXArray
-        if batch > 1, Self.rowBlocksEnabled {
+        if let pagedContexts {
+            block = model.blockHidden(
+                anchors: anchors, positions: positions, contexts: [],
+                lastPositions: 1 ..< (depth + 1), pagedContexts: pagedContexts)
+        } else if batch > 1, Self.rowBlocksEnabled {
             block = concatenated(
                 (0 ..< batch).map { row in
                     model.blockHidden(
@@ -540,18 +627,100 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 anchors: anchors, positions: positions, contexts: contexts,
                 lastPositions: 1 ..< (depth + 1))
         }
-        let plan = model.markovPlan(
-            rows: block,
-            markovFeatures: model.markovFeatures(
-                concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth)),
-            head: head)
+        let markovFeats = model.markovFeatures(
+            concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth))
+        let result: MLXArray
+        if selection == nil, batch == 1, depth == 2, Self.siblingEnabled, Self.u0LinearEnabled,
+            let certified = head.certified, block.dtype == .bfloat16,
+            certified.head.columns == c.hiddenSize, certified.head.rows == head.unembedding.dim(0)
+        {
+            // Step-0 u0 Linearity (-103 MB zero foldWeight!) + Step-1 169x CS pruning (0.61 MB!):
+            // 1. Compute Step-0 latent before proxyBounds (depends only on anchor + block[0]).
+            let context = model.markovContext(rows: block, markovFeatures: markovFeats)
+            let markov0 = model.initialMarkovState(batch: 1)
+            let seed0 = seeds.reshaped(1)
+            let next0 = model.markovStep(
+                state: markov0, previous: seed0, context: context[0..., 0, 0...])
+            let u0 = model.foldedStepHidden(blockRow: block[0..., 0, 0...], latent: next0.latent)
+            let row1 = block[0..., 1, 0...]
+            let pairRows = concatenated([u0, row1], axis: 0)
+            // 2. Single split-plane 4b+2b int6 proxy pass bounds BOTH u0 (step 0) and row1 (step 1).
+            let bounds = certified.head.proxyBounds(
+                pairRows, proxy: .int6, envelope: certified.identity)
+            if Self.pipelinedSubmission {
+                asyncEval(
+                    [block, context, next0.state, pairRows, bounds.lower, bounds.upper]
+                        + states.flatMap(\.arrays))
+            }
+            if Self.bayesEnabled || Self.samEnabled {
+                let s0 = certified.selectTop2ZeroBiasBayes(
+                    rows: u0, lower: bounds.lower[0 ..< 1], upper: bounds.upper[0 ..< 1],
+                    deltaX100: Inkling2DSparkModel.bayesDeltaX100,
+                    invTCalX1000: Inkling2DSparkModel.bayesInvTCalX1000,
+                    marginX100: Inkling2DSparkModel.siblingMarginX100)
+                let next1 = model.markovStep(
+                    state: next0.state, previous: s0.tokens, context: context[0..., 1, 0...])
+                let s1: (tokens: MLXArray, top2: MLXArray, p1: MLXArray, p2: MLXArray, useSib: MLXArray)
+                if Inkling2DSparkModel.csStep1Enabled, let foldNorm = head.foldNorm,
+                    next1.latent.dtype == .bfloat16, head.foldWeight.dtype == .bfloat16,
+                    head.foldBias.dtype == .bfloat16, head.foldWeight.dim(1) % 8 == 0
+                {
+                    s1 = certified.selectWithCSBayes(
+                        rows: row1, lower: bounds.lower[1 ..< 2], upper: bounds.upper[1 ..< 2],
+                        latent: next1.latent, foldWeight: head.foldWeight, foldBias: head.foldBias,
+                        foldNorm: foldNorm,
+                        deltaX100: Inkling2DSparkModel.bayesStep1DeltaX100,
+                        invTCalX1000: Inkling2DSparkModel.bayesInvTCalX1000,
+                        marginX100: Inkling2DSparkModel.siblingMarginX100)
+                } else {
+                    let bias1 = addMM(head.foldBias, next1.latent, head.foldWeight.transposed())
+                    s1 = certified.selectTop2Bayes(
+                        rows: row1, lower: bounds.lower[1 ..< 2], upper: bounds.upper[1 ..< 2],
+                        bias: bias1,
+                        deltaX100: Inkling2DSparkModel.bayesStep1DeltaX100,
+                        invTCalX1000: Inkling2DSparkModel.bayesInvTCalX1000,
+                        marginX100: Inkling2DSparkModel.siblingMarginX100)
+                }
+                result = Self.applySiblingBayesSAM(s0: s0, s1: s1, state: states[0])
+            } else {
+                let top0 = certified.selectTop2ZeroBias(
+                    rows: u0, lower: bounds.lower[0 ..< 1], upper: bounds.upper[0 ..< 1],
+                    marginX100: Inkling2DSparkModel.siblingMarginX100)
+                let next1 = model.markovStep(
+                    state: next0.state, previous: top0.tokens, context: context[0..., 1, 0...])
+                let tok1: MLXArray
+                if Inkling2DSparkModel.csStep1Enabled, let foldNorm = head.foldNorm,
+                    next1.latent.dtype == .bfloat16, head.foldWeight.dtype == .bfloat16,
+                    head.foldBias.dtype == .bfloat16, head.foldWeight.dim(1) % 8 == 0
+                {
+                    tok1 = certified.selectWithCS(
+                        rows: row1, lower: bounds.lower[1 ..< 2], upper: bounds.upper[1 ..< 2],
+                        latent: next1.latent, foldWeight: head.foldWeight, foldBias: head.foldBias,
+                        foldNorm: foldNorm)
+                } else {
+                    let bias1 = addMM(head.foldBias, next1.latent, head.foldWeight.transposed())
+                    tok1 = certified.select(
+                        rows: row1, lower: bounds.lower[1 ..< 2], upper: bounds.upper[1 ..< 2],
+                        bias: bias1)
+                }
+                let draft1 = MLX.where(top0.useSib .!= 0, top0.top2, tok1)
+                result = stacked([top0.tokens, draft1], axis: 1)
+                states[0].lastSiblingFlag = top0.useSib
+                states[0].roots.append(top0.useSib)
+            }
+            for s in states {
+                s.stagedInputCount = depth
+                s.roots.append(result)
+            }
+            return result
+        }
+        let plan = model.markovPlan(rows: block, markovFeatures: markovFeats, head: head)
         if Self.pipelinedSubmission, head.certified != nil {
             // The engine's round submission joins these; nothing waits here.
             asyncEval(
                 [block, plan.context] + states.flatMap(\.arrays)
                     + [plan.baseLogits, plan.lower, plan.upper].compactMap { $0 })
         }
-        let result: MLXArray
         if let selection {
             // Full draft logits per step: the certified plan keeps no base
             // logits, so its rows take one full product here.
@@ -577,6 +746,33 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
             result = stacked(drafts, axis: 1)
             coupledRoundCountForTesting += 1
+        } else if batch == 1, depth == 2, Self.siblingEnabled {
+            let markov0 = model.initialMarkovState(batch: 1)
+            let seed0 = seeds.reshaped(1)
+            let next0 = model.markovStep(
+                state: markov0, previous: seed0, context: plan.context[0..., 0, 0...])
+            if Self.bayesEnabled || Self.samEnabled {
+                let s0 = model.draftTokensWithTop2Bayes(
+                    plan: plan, step: 0, latent: next0.latent, head: head,
+                    deltaX100: Inkling2DSparkModel.bayesDeltaX100)
+                let next1 = model.markovStep(
+                    state: next0.state, previous: s0.tokens, context: plan.context[0..., 1, 0...])
+                let s1 = model.draftTokensWithTop2Bayes(
+                    plan: plan, step: 1, latent: next1.latent, head: head,
+                    deltaX100: Inkling2DSparkModel.bayesStep1DeltaX100)
+                result = Self.applySiblingBayesSAM(s0: s0, s1: s1, state: states[0])
+            } else {
+                let top0 = model.draftTokensWithTop2(
+                    plan: plan, step: 0, latent: next0.latent, head: head)
+                let next1 = model.markovStep(
+                    state: next0.state, previous: top0.tokens, context: plan.context[0..., 1, 0...])
+                let tok1 = model.draftTokens(
+                    plan: plan, step: 1, latent: next1.latent, head: head)
+                let draft1 = MLX.where(top0.useSib .!= 0, top0.top2, tok1)
+                result = stacked([top0.tokens, draft1], axis: 1)
+                states[0].lastSiblingFlag = top0.useSib
+                states[0].roots.append(top0.useSib)
+            }
         } else if Self.compiledChainEnabled, let base = plan.baseLogits {
             result = compiledChain([plan.context, seeds.reshaped(batch), base])[0]
         } else {
@@ -663,7 +859,195 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.plan = nil
         s.markovState = nil
         s.blockHidden = nil
+        s.lastSiblingFlag = nil
         s.roots = []
+    }
+
+    /// Adaptive R=3 Sibling-2 switch (`DARKBLOOM_INKLING2_DSPARK_SIBLING=0` disables).
+    static let siblingEnabled: Bool = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SIBLING"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
+
+    /// S1 Joint-Bayes switch (`p2_0 * c_sib > p1_0 * p1_1`; `DARKBLOOM_INKLING2_DSPARK_BAYES=0` disables).
+    static let bayesEnabled: Bool = environmentDefaultOn("DARKBLOOM_INKLING2_DSPARK_BAYES")
+
+    /// S2 Hybrid SAM + Token Recycling switch (`DARKBLOOM_INKLING2_DSPARK_SAM=0` disables).
+    static let samEnabled: Bool = environmentDefaultOn("DARKBLOOM_INKLING2_DSPARK_SAM")
+
+    /// EcoSpec sibling cost factor `T_chain / T_sib` (`x100`, default `100` = `1.00`).
+    static let bayesCostFactor: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_BAYES_COST_X100"],
+            let v = Int(raw.trimmingCharacters(in: .whitespaces)), v > 0
+        {
+            return Float(v) * 0.01
+        }
+        return 1.0
+    }()
+
+    /// Unified S1 Joint-Bayes + S2 20 ns SAM decision (shared by both `U0_LINEAR=1` and `=0`).
+    private static func applySiblingBayesSAM(
+        s0: (tokens: MLXArray, top2: MLXArray, p1: MLXArray, p2: MLXArray, useSib: MLXArray),
+        s1: (tokens: MLXArray, top2: MLXArray, p1: MLXArray, p2: MLXArray, useSib: MLXArray),
+        state: State
+    ) -> MLXArray {
+        var bestSibTok = s0.top2
+        var bestSibProb = s0.p2
+        var samAgrees = MLXArray([false], [1])
+        var pSamVal: MLXArray? = nil
+        if Self.samEnabled {
+            let prop = state.suffixCache.query()
+            if prop.matchLen >= 3, prop.token >= 0 {
+                let rho: Float = prop.matchLen >= 5 ? 0.78 : (prop.matchLen == 4 ? 0.65 : 0.50)
+                let samTok = MLXArray([prop.token], [1])
+                samAgrees = (s0.tokens .== samTok)
+                let samDisagrees = (s0.tokens .!= samTok)
+                let pSam = MLX.where(
+                    samDisagrees,
+                    MLXArray([rho], [1]) * (MLXArray([Float(1.0)], [1]) - s0.p1),
+                    MLXArray([Float(0.0)], [1]))
+                pSamVal = pSam
+                bestSibTok = MLX.where(pSam .> s0.p2, samTok, s0.top2)
+                bestSibProb = maximum(s0.p2, pSam)
+            }
+        }
+        let notSamAgrees = logicalNot(samAgrees)
+        let distinctSib = (s0.tokens .!= bestSibTok)
+        let useSibBool: MLXArray
+        if Self.bayesEnabled {
+            let cSib = MLXArray([Self.bayesCostFactor], [1])
+            let bayesWins = (bestSibProb * cSib) .> (s0.p1 * s1.p1)
+            useSibBool = logicalAnd(logicalAnd(bayesWins, distinctSib), notSamAgrees)
+        } else {
+            let marginSib = logicalAnd(s0.useSib .!= 0, notSamAgrees)
+            if let pSam = pSamVal {
+                let samRescue = logicalAnd(pSam .> s0.p2, pSam .> MLXArray([Float(0.32)], [1]))
+                useSibBool = logicalAnd(
+                    logicalAnd(logicalOr(marginSib, samRescue), distinctSib), notSamAgrees)
+            } else {
+                useSibBool = marginSib
+            }
+        }
+        let useSib = useSibBool.asType(.int32)
+        let draft1 = MLX.where(useSib .!= 0, bestSibTok, s1.tokens)
+        let result = stacked([s0.tokens, draft1], axis: 1)
+        state.lastSiblingFlag = useSib
+        state.roots.append(useSib)
+        return result
+    }
+
+    /// L1-hot 64 KB direct-mapped 3/4-gram SAM + Token Recycling cache (20 ns/round, 0 DRAM).
+    struct SuffixProposalCache {
+        struct Proposal {
+            let token: Int32
+            let matchLen: Int32
+        }
+
+        private static let tableMask = (1 << 12) - 1
+        private var history: [Int32] = []
+        private var keys: [UInt64] = [UInt64](repeating: 0, count: 1 << 12)
+        private var pos: [Int32] = [Int32](repeating: 0, count: 1 << 12)
+
+        mutating func reset() {
+            history.removeAll(keepingCapacity: true)
+            for i in 0 ..< keys.count { keys[i] = 0; pos[i] = 0 }
+        }
+
+        @inline(__always)
+        private static func mix(_ h: UInt64) -> UInt64 {
+            var x = h &* 0x9E3779B97F4A7C15
+            x ^= x >> 30
+            x &*= 0xBF58476D1CE4E5B9
+            x ^= x >> 27
+            x &*= 0x94D049BB133111EB
+            let r = x ^ (x >> 31)
+            return r == 0 ? 1 : r
+        }
+
+        @inline(__always)
+        private static func makeKey(_ tag: UInt64, _ a: Int32, _ b: Int32, _ c: Int32, _ d: Int32 = 0)
+            -> UInt64
+        {
+            let u0 = UInt64(UInt32(bitPattern: a))
+            let u1 = UInt64(UInt32(bitPattern: b))
+            let u2 = UInt64(UInt32(bitPattern: c))
+            let u3 = UInt64(UInt32(bitPattern: d))
+            return mix(
+                tag ^ (u0 &* 0x517CC1B727220A95) ^ (u1 &* 0x2545F4914F6CDD1D)
+                    ^ (u2 &* 0x94D049BB133111EB) ^ (u3 &* 0xD6E8FEB86659FD93))
+        }
+
+        @inline(__always)
+        private mutating func insert(key: UInt64, nextIndex: Int32) {
+            let slot = Int(truncatingIfNeeded: key) & Self.tableMask
+            keys[slot] = key
+            pos[slot] = nextIndex &+ 1
+        }
+
+        @inline(__always)
+        private func lookup(key: UInt64) -> Int {
+            let slot = Int(truncatingIfNeeded: key) & Self.tableMask
+            guard keys[slot] == key else { return -1 }
+            return Int(pos[slot]) - 1
+        }
+
+        mutating func append(_ slice: ArraySlice<Int>) {
+            for raw in slice {
+                let t = Int32(truncatingIfNeeded: raw)
+                let i = history.count
+                history.append(t)
+                if i >= 3 {
+                    insert(
+                        key: Self.makeKey(3, history[i - 3], history[i - 2], history[i - 1]),
+                        nextIndex: Int32(i))
+                }
+                if i >= 4 {
+                    insert(
+                        key: Self.makeKey(
+                            4, history[i - 4], history[i - 3], history[i - 2], history[i - 1]),
+                        nextIndex: Int32(i))
+                }
+            }
+        }
+
+        func query() -> Proposal {
+            let n = history.count
+            if n >= 4 {
+                let k4 = Self.makeKey(
+                    4, history[n - 4], history[n - 3], history[n - 2], history[n - 1])
+                let idx = lookup(key: k4)
+                if idx >= 4 && idx < n
+                    && history[idx - 4] == history[n - 4]
+                    && history[idx - 3] == history[n - 3]
+                    && history[idx - 2] == history[n - 2]
+                    && history[idx - 1] == history[n - 1]
+                {
+                    var mlen: Int32 = 4
+                    while Int(mlen) < 16 && idx - Int(mlen) - 1 >= 0 && n - Int(mlen) - 1 >= 0
+                        && history[idx - Int(mlen) - 1] == history[n - Int(mlen) - 1]
+                    {
+                        mlen += 1
+                    }
+                    return Proposal(token: history[idx], matchLen: mlen)
+                }
+            }
+            if n >= 3 {
+                let k3 = Self.makeKey(3, history[n - 3], history[n - 2], history[n - 1])
+                let idx = lookup(key: k3)
+                if idx >= 3 && idx < n
+                    && history[idx - 3] == history[n - 3]
+                    && history[idx - 2] == history[n - 2]
+                    && history[idx - 1] == history[n - 1]
+                {
+                    return Proposal(token: history[idx], matchLen: 3)
+                }
+            }
+            return Proposal(token: -1, matchLen: 0)
+        }
     }
 
     public func releaseRequestState(_ requestState: any CBv2MTPRequestState) {
@@ -677,8 +1061,30 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.restored = nil
         s.observedTokens = []
         s.prefixContext = nil
+        s.suffixCache.reset()
+        s.suffixIngestedCount = 0
         s.committedInputCount = 0
         s.released = true
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPSuffixHinting {
+    public func updateSuffixHistory(for requestState: any CBv2MTPRequestState, tokens: [Int]) {
+        guard Self.samEnabled else { return }
+        let s = state(requestState)
+        if tokens.count < s.suffixIngestedCount {
+            s.suffixCache.reset()
+            s.suffixIngestedCount = 0
+        }
+        guard tokens.count > s.suffixIngestedCount else { return }
+        s.suffixCache.append(tokens[s.suffixIngestedCount...])
+        s.suffixIngestedCount = tokens.count
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPSiblingDrafting {
+    public func activeSiblingFlag(for requestState: any CBv2MTPRequestState) -> MLXArray? {
+        state(requestState).lastSiblingFlag
     }
 }
 

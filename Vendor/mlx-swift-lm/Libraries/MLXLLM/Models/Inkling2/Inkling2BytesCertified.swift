@@ -45,6 +45,19 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     static let listSimdgroups = 1024
     /// Stage-2 threadgroups of the MMA proxy; list tiles beyond them loop.
     static let listTileGroups = 256
+    /// Zero-dense-buffer compact Stage-2 int8 (`DARKBLOOM_INKLING2_CERTIFIED_COMPACT2=0` off):
+    /// writes only `0..<count1` with `initValue: nil` + 1-TG reduce/compact (kills 9.6 MB/step).
+    static let compactStage2Enabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED_COMPACT2"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
+    nonisolated(unsafe) private static let oneU32: MLXArray = {
+        let a = MLXArray([UInt32(1)])
+        eval(a)
+        return a
+    }()
 
     public struct Selection {
         /// `[R]` int32 tokens.
@@ -351,8 +364,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                             uint hb = as_type<uint>(h);
                             lb = (lb + 0x7FFFu + ((lb >> 16) & 1u)) >> 16;
                             hb = (hb + 0x7FFFu + ((hb >> 16) & 1u)) >> 16;
-                            lo[size_t(v) * N + row] = lower[lb];
-                            hi[size_t(v) * N + row] = upper[hb];
+                            const uint dstRow = (LIST && count_shape[0] > 1) ? (base + uint(tm)) : row;
+                            lo[size_t(v) * N + dstRow] = lower[lb];
+                            hi[size_t(v) * N + dstRow] = upper[hb];
                         }
                     }
                 }
@@ -499,13 +513,62 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     uint hb = as_type<uint>(h);
                     lb = (lb + 0x7FFFu + ((lb >> 16) & 1u)) >> 16;
                     hb = (hb + 0x7FFFu + ((hb >> 16) & 1u)) >> 16;
-                    lo[size_t(c) * N + orow] = lower[lb];
-                    hi[size_t(c) * N + orow] = upper[hb];
+                    const uint dstRow = (LIST && count_shape[0] > 1) ? (tile * 8 + uint(nl)) : orow;
+                    lo[size_t(c) * N + dstRow] = lower[lb];
+                    hi[size_t(c) * N + dstRow] = upper[hb];
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             """,
         header: Inkling2Kernels.header)
+
+    /// 1-TG compact Stage-2 reduce + compact: reads only `0..<count1` of compact `lo8c`/`hi8c`
+    /// (zero `-inf` fill, zero full-vocab max, zero full-vocab compact = kills 9.6 MB/step).
+    private static let stage2CompactFinalizeKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_stage2_compact_finalize",
+        inputNames: ["lo8c", "hi8c", "tau6", "list1", "count1"],
+        outputNames: ["list2", "count2"],
+        source: """
+            constexpr uint NT = 256u;
+            const uint tid = thread_index_in_threadgroup;
+            const int R = int(tau6_shape[0]);
+            const uint total = count1[0];
+            if (tid == 0u) {
+                atomic_store_explicit(&count2[0], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            threadgroup float sTau[64];
+            threadgroup float sRed[NT];
+            for (int r = 0; r < R; r++) {
+                float best = (tid == 0u) ? tau6[r] : -INFINITY;
+                for (uint i = tid; i < total; i += NT) {
+                    best = max(best, lo8c[size_t(r) * uint(N) + i]);
+                }
+                sRed[tid] = best;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint s = NT / 2u; s > 0u; s >>= 1) {
+                    if (tid < s) {
+                        sRed[tid] = max(sRed[tid], sRed[tid + s]);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (tid == 0u) {
+                    sTau[r] = sRed[0];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (uint i = tid; i < total; i += NT) {
+                bool keep = false;
+                for (int r = 0; r < R; r++) {
+                    keep = keep || (hi8c[size_t(r) * uint(N) + i] >= sTau[r]);
+                }
+                if (keep) {
+                    const uint p = atomic_fetch_add_explicit(&count2[0], 1u, memory_order_relaxed);
+                    atomic_store_explicit(&list2[p], list1[i], memory_order_relaxed);
+                }
+            }
+            """,
+        atomicOutputs: true)
 
     /// Exact logits of the listed rows: `rowProduct`'s MMA tile with rows read through the list
     /// (`ink2_mma_tile` with a per-row pointer), split-K partials added in index order, rounded
@@ -735,11 +798,28 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let (list1, count1) = compact(hi6, tau6)
 
         // Stage 2: int8 bounds for the stage-1 rows.
-        let (lo8, hi8) = bounds(
-            codes8, scales8, bound8, bits: 8, hidden, norm, list: list1, count: count1, listed: true
-        )
-        let tau8 = maximum(tau6, lo8.max(axis: -1))
-        let (list2, count2) = compact(hi8, tau8)
+        let list2: MLXArray
+        let count2: MLXArray
+        if Self.compactStage2Enabled {
+            let count1Compact = concatenated([count1, Self.oneU32], axis: 0)
+            let (lo8c, hi8c) = bounds(
+                codes8, scales8, bound8, bits: 8, hidden, norm, list: list1, count: count1Compact,
+                listed: true, compactOut: true)
+            let out2 = Self.launch(
+                Self.stage2CompactFinalizeKernel, "compactKernel",
+                [lo8c, hi8c, tau6, list1, count1],
+                template: [("N", rows)],
+                grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32])
+            list2 = out2[0]
+            count2 = out2[1]
+        } else {
+            let (lo8, hi8) = bounds(
+                codes8, scales8, bound8, bits: 8, hidden, norm, list: list1, count: count1,
+                listed: true)
+            let tau8 = maximum(tau6, lo8.max(axis: -1))
+            (list2, count2) = compact(hi8, tau8)
+        }
 
         // Stage 3: exact logits of the remaining rows; the first maximum.
         let exact = exactLogits(hidden, list: list2, count: count2)
@@ -800,7 +880,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// proxy row once for all of them.
     private func bounds(
         _ codes: MLXArray, _ scales: MLXArray, _ bound: MLXArray, bits: Int, _ x: MLXArray,
-        _ norm: MLXArray, list: MLXArray, count: MLXArray, listed: Bool, envelope: Envelope? = nil
+        _ norm: MLXArray, list: MLXArray, count: MLXArray, listed: Bool, envelope: Envelope? = nil,
+        compactOut: Bool = false
     ) -> (MLXArray, MLXArray) {
         let r = x.dim(0)
         let lowerEnvelope = envelope?.lower ?? self.lowerEnvelope
@@ -808,11 +889,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         if r == 1 {
             return gemvBounds(
                 codes, scales, bound, bits: bits, x, norm, list: list, count: count,
-                listed: listed, lower: lowerEnvelope, upper: upperEnvelope)
+                listed: listed, lower: lowerEnvelope, upper: upperEnvelope, compactOut: compactOut)
         }
         let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
         let sk = Inkling2Kernels.splitK(columns)
         let groups = listed ? Self.listTileGroups : (rows + 7) / 8
+        let fill: Float? = (listed && !compactOut) ? -Float.infinity : nil
         let out = Self.launch(
             Self.proxyTileKernel, "proxyTileKernel",
             [codes, scales, bound, x, norm, lowerEnvelope, upperEnvelope, list, count],
@@ -822,18 +904,19 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             ],
             grid: (groups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
             outputShapes: [[r, rows], [r, rows]], outputDTypes: [.float32, .float32],
-            initValue: listed ? -Float.infinity : nil)
+            initValue: fill)
         return (out[0], out[1])
     }
 
     private func gemvBounds(
         _ codes: MLXArray, _ scales: MLXArray, _ bound: MLXArray, bits: Int, _ x: MLXArray,
         _ norm: MLXArray, list: MLXArray, count: MLXArray, listed: Bool, lower: MLXArray,
-        upper: MLXArray
+        upper: MLXArray, compactOut: Bool = false
     ) -> (MLXArray, MLXArray) {
         let bm = 4
         let groups =
             listed ? Self.listSimdgroups / bm : (rows + 4 * bm - 1) / (4 * bm)
+        let fill: Float? = (listed && !compactOut) ? -Float.infinity : nil
         let out = Self.launch(
             Self.proxyKernel, "proxyKernel",
             [codes, scales, bound, x, norm, lower, upper, list, count],
@@ -844,7 +927,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
             outputShapes: [[x.dim(0), rows], [x.dim(0), rows]],
             outputDTypes: [.float32, .float32],
-            initValue: listed ? -Float.infinity : nil)
+            initValue: fill)
         return (out[0], out[1])
     }
 
@@ -1364,8 +1447,11 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
     /// would use `rowProduct`.
     func certifiedLogits(_ hidden: MLXArray) -> MLXArray? {
         guard let request = CBv2CertifiedTokenRequest.current, !request.isFulfilled,
-            Inkling2RowExact.active, Inkling2Kernels.active,
-            hidden.ndim == 3, hidden.dim(0) * hidden.dim(1) == request.rows,
+            hidden.ndim == 3,
+            (Inkling2RowExact.active
+                || (hidden.dim(0) == 1 && hidden.dim(1) == 1 && request.greedy == [true])),
+            Inkling2Kernels.active,
+            hidden.dim(0) * hidden.dim(1) == request.rows,
             request.rows <= Self.certifiedRowLimit, hidden.dtype == .bfloat16,
             !request.greedy.contains(false) || request.rows <= Self.certifiedRaceRowLimit,
             lmHead.weight.dim(1) == hidden.dim(2),

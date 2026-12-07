@@ -160,6 +160,7 @@ final class CBv2MTPRoundInFlight {
         /// major (`EngineLoopV2.mtpWindowLogprobs`); nil when no verify row
         /// requested logprobs. Finalize slices each row's committed prefix.
         var logprobs: CBv2Logprobs.Gathered? = nil
+        var hasSiblingFlag: Bool = false
 
     }
 

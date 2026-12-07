@@ -409,6 +409,16 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
                 + "more — re-size the ring (PagedKVPool.ringPageCount) or shorten the round.")
     }
 
+    /// On R=3 Sibling-2 Branch-2 accept (`target(0) == d0_top2`):
+    /// promotes the speculative token at `absoluteOffset - 1` (`pos + 2`) into
+    /// `absoluteOffset - 2` (`pos + 1`), leaving `absoluteOffset` at `pos + 2`.
+    public func promoteSiblingBranch2() {
+        precondition(absoluteOffset >= baseOffset + 3, "promoteSiblingBranch2 requires >= 3 tokens")
+        let (k2, v2) = gatherRange(start: absoluteOffset - 1, count: 1)
+        rollback(2)
+        write(keys: k2.squeezed(axis: 0), values: v2.squeezed(axis: 0))
+    }
+
     public func rollback(_ n: Int) {
         if pool.usesStepOwnedAttention, speculativeBase != nil,
             nativeSpeculationOwner?.permitsFinalization(self) != true

@@ -1005,3 +1005,29 @@ public struct CBv2MTPRoundAuditLog: Sendable {
         return Array(storage[head...]) + Array(storage[..<head])
     }
 }
+
+/// Task-local GPU `[1]` int32 flag for zero-host-sync R=3 Adaptive Sibling-2 verification.
+/// When non-nil and `flag[0] != 0`, row 2 verifies sibling `d0_top2` at logical position `P + 1`
+/// with parent row 0 (skipping row 1 in ShortConv, DynamicShortConv, and PagedAttention).
+public enum CBv2MTPSiblingVerify {
+    public final class Box: @unchecked Sendable {
+        public let value: MLXArray
+        public init(_ value: MLXArray) { self.value = value }
+    }
+    @TaskLocal public static var box: Box? = nil
+    public static var flag: MLXArray? { box?.value }
+    public static func withFlag<T>(_ flag: MLXArray?, operation: () throws -> T) rethrows -> T {
+        try $box.withValue(flag.map(Box.init), operation: operation)
+    }
+}
+
+/// Optional drafter capability exposing a GPU-resident `[1]` int32 flag indicating
+/// whether the most recently drafted single-row depth-2 block used Sibling-2 `[d0_top1, d0_top2]`.
+public protocol CBv2MTPSiblingDrafting: AnyObject {
+    func activeSiblingFlag(for requestState: any CBv2MTPRequestState) -> MLXArray?
+}
+
+/// Optional zero-host-sync CPU suffix-history hook for hybrid SAM + Token Recycling proposals.
+public protocol CBv2MTPSuffixHinting: AnyObject {
+    func updateSuffixHistory(for requestState: any CBv2MTPRequestState, tokens: [Int])
+}

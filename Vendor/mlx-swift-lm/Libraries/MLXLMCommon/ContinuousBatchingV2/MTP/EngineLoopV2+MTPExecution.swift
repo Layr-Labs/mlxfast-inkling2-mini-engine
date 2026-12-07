@@ -467,12 +467,37 @@ extension EngineLoopV2 {
                 }
                 let positions = rec.request.positionState?.promptSlice(
                     row.start ..< row.start + row.count)
-                let forward = try withQwen4PositionScope(ids: [rec.id], positionIds: positions) {
-                    try checkedModelForward(phase: .prefill) {
-                        recurrentModel.forwardWithHiddenForPrefill(
-                            tokens: inputs, caches: caches, recurrentState: [evaluation],
-                            positionIds: positions, requirement: requirement)
+                let certifiedPrefillReq: CBv2CertifiedTokenRequest? = {
+                    guard CBv2CertifiedTokenRequest.enabled,
+                        row.samples, requirement == .lastPositionLogits,
+                        !prefillCarryMargins,
+                        logitDiagnostic == nil, prefillFrontierCapture() == nil,
+                        rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+                        rec.request.sampling.topLogprobs == 0,
+                        rec.request.tokenConstraint == nil,
+                        !CBv2MTPVerifyPenalties.appliesAny(rec.request.sampling),
+                        rec.request.sampling.logitBias.isEmpty,
+                        let certifying = mtp.model as? any CBv2CertifiedTokenModel,
+                        certifying.cbv2SupportsCertifiedTokens
+                    else { return nil }
+                    return CBv2CertifiedTokenRequest(
+                        vocabularySize: certifying.cbv2CertifiedVocabularySize,
+                        greedy: [true], temperature: nil, noise: nil)
+                }()
+                let forward = try CBv2CertifiedTokenRequest.$current.withValue(certifiedPrefillReq) {
+                    try withQwen4PositionScope(ids: [rec.id], positionIds: positions) {
+                        try checkedModelForward(phase: .prefill) {
+                            recurrentModel.forwardWithHiddenForPrefill(
+                                tokens: inputs, caches: caches, recurrentState: [evaluation],
+                                positionIds: positions, requirement: requirement)
+                        }
                     }
+                }
+                if let cert = certifiedPrefillReq, cert.isFulfilled,
+                    let certTokens = cert.tokens, let certNonFinite = cert.nonFinite
+                {
+                    prefillSampled[rec.id] = certTokens.reshaped([1])
+                    prefillNonFinite[rec.id] = certNonFinite.reshaped([1])
                 }
                 output = narrowPrefillOutput(forward.logits, requirement: requirement)
                 observedHidden = forward.lastHidden
@@ -534,27 +559,29 @@ extension EngineLoopV2 {
             }
             cacheInnerState.append(contentsOf: eagerCacheInnerState(caches))
             if row.samples {
-                if logitDiagnostic != nil,
-                    let packet = makeLogitDiagnostic(
-                        logits: output[0], requestID: rec.id, outputIndex: rec.generatedTokenCount,
-                        phase: "prefill", batchIndex: 0, batchSize: 1,
-                        seedToken: slice.last, cacheOffset: diagnosticOffset)
-                {
-                    diagnostics.append(packet)
-                }
-                if let capture = prefillFrontierCapture() {
-                    capture(rec.id, output[0])
-                }
-                prefillNonFinite[rec.id] = CBv2NonFiniteLogits.flags(output)
-                prefillSampled[rec.id] = sampler.sample(
-                    logits: output,
-                    params: [rec.request.sampling],
-                    requestIDs: [rec.id],
-                    stepIndex: stepCount,
-                    pendingSampledTokens: nil,
-                    rowContext: { [Self.samplerRow(rec)] })
-                if let stepLogprobs = sampler.takeStepLogprobs() {
-                    logprobSegments.append(stepLogprobs)
+                if prefillSampled[rec.id] == nil {
+                    if logitDiagnostic != nil,
+                        let packet = makeLogitDiagnostic(
+                            logits: output[0], requestID: rec.id, outputIndex: rec.generatedTokenCount,
+                            phase: "prefill", batchIndex: 0, batchSize: 1,
+                            seedToken: slice.last, cacheOffset: diagnosticOffset)
+                    {
+                        diagnostics.append(packet)
+                    }
+                    if let capture = prefillFrontierCapture() {
+                        capture(rec.id, output[0])
+                    }
+                    prefillNonFinite[rec.id] = CBv2NonFiniteLogits.flags(output)
+                    prefillSampled[rec.id] = sampler.sample(
+                        logits: output,
+                        params: [rec.request.sampling],
+                        requestIDs: [rec.id],
+                        stepIndex: stepCount,
+                        pendingSampledTokens: nil,
+                        rowContext: { [Self.samplerRow(rec)] })
+                    if let stepLogprobs = sampler.takeStepLogprobs() {
+                        logprobSegments.append(stepLogprobs)
+                    }
                 }
             } else {
                 prefillEvalTargets.append(output)
@@ -822,6 +849,9 @@ extension EngineLoopV2 {
                 return state
             }
             let seeds = (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
+            if batch == 1, let hinter = blockDrafter as? any CBv2MTPSuffixHinting {
+                hinter.updateSuffixHistory(for: states[0], tokens: verifyRows[0].rec.tokens)
+            }
             let ids: MLXArray
             if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
                 let selection = mtpCoupledBlockSelection(
@@ -941,8 +971,17 @@ extension EngineLoopV2 {
         }
         let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
 
-        let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp)
+        let siblingFlag: MLXArray? = (
+            batch == 1 && k == 2
+                && verifyRows[0].rec.request.tokenConstraint == nil
+                && rowMetadata[0].freeSpan == nil
+        ) ? rowMetadata[0].assistantState.flatMap {
+            (mtp.drafter as? any CBv2MTPSiblingDrafting)?.activeSiblingFlag(for: $0)
+        } : nil
+        let target = try CBv2MTPSiblingVerify.withFlag(siblingFlag) {
+            try mtpBuildTargetVerification(
+                columns: targetColumns, rows: verifyRows, driver: mtp)
+        }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {
@@ -955,6 +994,9 @@ extension EngineLoopV2 {
         }
         if let accept = target.accept {
             packetParts.append(accept.asType(.int32).reshaped([-1]))
+        }
+        if let siblingFlag {
+            packetParts.append(siblingFlag.asType(.int32).reshaped([-1]))
         }
         let acceptancePacket = concatenated(packetParts, axis: 0)
         assistantOwnersTransferred = true
@@ -972,6 +1014,7 @@ extension EngineLoopV2 {
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = includesAssistantPrefill
+        result.hasSiblingFlag = (siblingFlag != nil)
         return result
     }
 

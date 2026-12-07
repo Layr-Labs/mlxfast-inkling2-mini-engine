@@ -59,15 +59,35 @@ public final class Inkling2GatheredAttentionCore: Inkling2PagedAttentionCore {
             // at its position would see, with the same shapes.
             let rowInputs = inputs.row(row)
             var columns: [MLXArray] = []
+            let sibFlag = (l == 3 && rowOffsets.count == 1) ? Inkling2SiblingVerify.flag : nil
             for j in 0 ..< l {
                 let position = rowOffsets[row] + j
                 let first = max(viewStart, inputs.window.map { position - $0 + 1 } ?? viewStart)
                 let range = (first - viewStart) ..< (position + 1 - viewStart)
-                columns.append(
-                    Inkling2ReferenceAttention.attend(
-                        rowInputs.column(j), keys: view.keys[0..., 0..., range, 0...],
-                        values: view.values[0..., 0..., range, 0...],
-                        keyPositions: MLXArray((first ... position).map { Int32($0) })))
+                let colLin = Inkling2ReferenceAttention.attend(
+                    rowInputs.column(j), keys: view.keys[0..., 0..., range, 0...],
+                    values: view.values[0..., 0..., range, 0...],
+                    keyPositions: MLXArray((first ... position).map { Int32($0) }))
+                if j == 2, let sib = sibFlag {
+                    let sibPos = rowOffsets[row] + 1
+                    let sibFirst = max(viewStart, inputs.window.map { sibPos - $0 + 1 } ?? viewStart)
+                    let preRange = (sibFirst - viewStart) ..< (rowOffsets[row] + 1 - viewStart)
+                    let selfIdx = (rowOffsets[row] + 2) - viewStart
+                    let sibK = concatenated([
+                        view.keys[0..., 0..., preRange, 0...],
+                        view.keys[0..., 0..., selfIdx ..< (selfIdx + 1), 0...],
+                    ], axis: 2)
+                    let sibV = concatenated([
+                        view.values[0..., 0..., preRange, 0...],
+                        view.values[0..., 0..., selfIdx ..< (selfIdx + 1), 0...],
+                    ], axis: 2)
+                    let sibKeyPos = MLXArray((sibFirst ... sibPos).map { Int32($0) })
+                    let colSib = Inkling2ReferenceAttention.attend(
+                        rowInputs.column(j), keys: sibK, values: sibV, keyPositions: sibKeyPos)
+                    columns.append(MLX.where(sib.reshaped(1, 1, 1) .!= 0, colSib, colLin))
+                } else {
+                    columns.append(colLin)
+                }
             }
             rows.append(concatenated(columns, axis: 1))
         }
@@ -100,6 +120,11 @@ extension Inkling2AttentionInputs {
 
 /// One CBv2 step: positions from the slot caches' host offsets, conv states
 /// gathered from and staged into the rows' recurrent transactions.
+/// Task-local GPU `[1]` int32 flag for zero-host-sync R=3 Adaptive Sibling-2 verification.
+/// When non-nil and `flag[0] != 0`, row 2 verifies sibling `d0_top2` at logical position `P + 1`
+/// with parent row 0 (skipping row 1 in ShortConv, DynamicShortConv, and PagedAttention).
+public typealias Inkling2SiblingVerify = CBv2MTPSiblingVerify
+
 final class Inkling2EngineStepState: Inkling2StepState {
     let positions: MLXArray
     let caches: [any CBv2AttendingLayerCache]
@@ -133,13 +158,19 @@ final class Inkling2EngineStepState: Inkling2StepState {
         precondition(
             recurrentState.count == rowOffsets.count,
             "Inkling2 CBv2 recurrent rows \(recurrentState.count) != batch \(rowOffsets.count)")
+        let basePositions: MLXArray
         if let positionIds, positionIds.ndim == 2 {
-            positions = positionIds.asType(.int32)
+            basePositions = positionIds.asType(.int32)
         } else {
             let rows = rowOffsets.map { offset in
                 (0 ..< length).map { Int32(offset + $0) }
             }
-            positions = MLXArray(rows.flatMap { $0 }, [rowOffsets.count, length])
+            basePositions = MLXArray(rows.flatMap { $0 }, [rowOffsets.count, length])
+        }
+        if capturesPositions, rowOffsets.count == 1, length == 3, let sib = Inkling2SiblingVerify.flag {
+            positions = basePositions - sib.asType(.int32).reshaped(1, 1) * MLXArray([Int32(0), 0, 1], [1, 3])
+        } else {
+            positions = basePositions
         }
     }
 
@@ -242,10 +273,18 @@ final class Inkling2EngineStepState: Inkling2StepState {
         let ssm = concatenated([context(.postAttention), context(.postMLP)], axis: -1)
         let positions = conv.dim(1) - keep
         for (row, evaluation) in recurrentState.enumerated() {
+            let sibFlag = (rowOffsets.count == 1 && positions == 3) ? Inkling2SiblingVerify.flag : nil
             func stack(_ x: MLXArray) -> MLXArray {
-                concatenated(
-                    (0 ..< positions).map { s in x[row ..< row + 1, (s + 1) ..< (s + 1 + keep)] },
-                    axis: 0)
+                var slices = (0 ..< positions).map { s in x[row ..< row + 1, (s + 1) ..< (s + 1 + keep)] }
+                if let sib = sibFlag, keep == 3 {
+                    // For sibling branch 2, conv state is [h_-1, x_0, x_2] = indices [2, 3, 5] of [prev(0..2), x(3..5)].
+                    let sibState = concatenated([
+                        x[row ..< row + 1, 2 ..< 4],
+                        x[row ..< row + 1, 5 ..< 6],
+                    ], axis: 1)
+                    slices[2] = MLX.where(sib.reshaped(1, 1, 1) .!= 0, sibState, slices[2])
+                }
+                return concatenated(slices, axis: 0)
             }
             try evaluation.stageCaptured(
                 modelLayerIndex: slot, conv: stack(conv), ssm: stack(ssm), positions: positions)

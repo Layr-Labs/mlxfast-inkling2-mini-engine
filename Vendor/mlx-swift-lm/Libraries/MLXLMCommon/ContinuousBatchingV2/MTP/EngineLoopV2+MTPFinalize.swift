@@ -266,6 +266,7 @@ extension EngineLoopV2 {
             var naturalEmitted: Int
             var constraintFailure: String? = nil
             var nonFiniteAfterPrefix = false
+            var siblingBranch2 = false
         }
 
         // Resolve each row's natural target-authoritative prefix, then choose
@@ -322,21 +323,39 @@ extension EngineLoopV2 {
                 continue
             }
 
+            let isSiblingRound = verify.hasSiblingFlag && verify.rows.count == 1 && k == 2
+                && (host.last ?? 0) != 0 && metadata.freeSpan == nil && acceptBase == nil
             var accepted = 0
-            if let span = metadata.freeSpan {
-                while accepted < k, targets[accepted] == drafts[accepted],
-                    span.continues(with: drafts[accepted])
-                {
-                    accepted += 1
-                }
-            } else if let acceptBase {
-                while accepted < k, host[acceptBase + batchIndex * k + accepted] != 0 {
-                    accepted += 1
+            var siblingBranch2 = false
+            let committed: [Int]
+            if isSiblingRound {
+                if targets[0] == drafts[0] {
+                    accepted = 1
+                    committed = [drafts[0], targets[1], targets[2]]
+                } else if targets[0] == drafts[1] {
+                    accepted = 1
+                    siblingBranch2 = true
+                    committed = [drafts[1], targets[2], targets[2]]
+                } else {
+                    accepted = 0
+                    committed = [targets[0], targets[1], targets[2]]
                 }
             } else {
-                while accepted < k, targets[accepted] == drafts[accepted] { accepted += 1 }
+                if let span = metadata.freeSpan {
+                    while accepted < k, targets[accepted] == drafts[accepted],
+                        span.continues(with: drafts[accepted])
+                    {
+                        accepted += 1
+                    }
+                } else if let acceptBase {
+                    while accepted < k, host[acceptBase + batchIndex * k + accepted] != 0 {
+                        accepted += 1
+                    }
+                } else {
+                    while accepted < k, targets[accepted] == drafts[accepted] { accepted += 1 }
+                }
+                committed = (0 ..< targetWidth).map { $0 < accepted ? drafts[$0] : targets[$0] }
             }
-            let committed = (0 ..< targetWidth).map { $0 < accepted ? drafts[$0] : targets[$0] }
             var naturalEmitted = accepted + 1
             naturalEmitted = min(
                 naturalEmitted,
@@ -365,7 +384,8 @@ extension EngineLoopV2 {
                     targets: targets,
                     committed: committed,
                     accepted: accepted,
-                    naturalEmitted: naturalEmitted))
+                    naturalEmitted: naturalEmitted,
+                    siblingBranch2: siblingBranch2))
         }
 
         if let logits = verify.constraintLogits {
@@ -532,7 +552,8 @@ extension EngineLoopV2 {
                     // tokens restore the pre-verify snapshot by rollback.
                     do {
                         if confirmed > 0 {
-                            try evaluations[0].commit(keepPositions: confirmed)
+                            let keepPos = (outcome.siblingBranch2 && confirmed == 2) ? 3 : confirmed
+                            try evaluations[0].commit(keepPositions: keepPos)
                         } else {
                             try evaluations[0].rollback()
                         }
@@ -557,7 +578,16 @@ extension EngineLoopV2 {
                     }
                 }
             }
-            if rejected > 0 {
+            if outcome.siblingBranch2 && confirmed == 2 {
+                for sequence in metadata.storageRows {
+                    if let pagedSeq = sequence as? PagedSequenceKV {
+                        pagedSeq.promoteSiblingBranch2()
+                    } else {
+                        sequence.rollback(rejected)
+                    }
+                }
+                anyRejected = true
+            } else if rejected > 0 {
                 for sequence in metadata.storageRows { sequence.rollback(rejected) }
                 anyRejected = true
             }
@@ -572,9 +602,9 @@ extension EngineLoopV2 {
                 stateful.finalizeRound(
                     requestState: state,
                     confirmedInputTokens: 1 + committedDraftCount,
-                    committedDraftTokens: verify.draftIDs[
-                        batchIndex ..< batchIndex + 1,
-                        0 ..< committedDraftCount],
+                    committedDraftTokens: (outcome.siblingBranch2 && committedDraftCount == 1)
+                        ? verify.draftIDs[batchIndex ..< batchIndex + 1, 1 ..< 2]
+                        : verify.draftIDs[batchIndex ..< batchIndex + 1, 0 ..< committedDraftCount],
                     committedTargetHidden: verify.lastHidden[
                         batchIndex ..< batchIndex + 1,
                         0 ..< committedDraftCount,
@@ -697,8 +727,10 @@ extension EngineLoopV2 {
                 // `finalize`, after this round). Lease expiry is evaluated
                 // centrally in `processLeaseExpiry` — identical typed-terminal
                 // semantics to the ordinary decode path.
-                let hiddenColumn = CBv2MTPHiddenIndex.carryColumn(
-                    targetOutputIndex: confirmed - 1, draftDepth: k)
+                let hiddenColumn = (outcome.siblingBranch2 && confirmed == 2)
+                    ? 2
+                    : CBv2MTPHiddenIndex.carryColumn(
+                        targetOutputIndex: confirmed - 1, draftDepth: k)
                 // Shortlist coverage gate: hand the accepted position's
                 // target top-K ids to the next draft only when their
                 // probability mass (packet tail, parts-per-million) clears

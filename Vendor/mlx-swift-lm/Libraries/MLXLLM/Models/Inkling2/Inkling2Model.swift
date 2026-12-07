@@ -107,6 +107,48 @@ public final class Inkling2TextModel: Module {
     /// Visits between early GPU submissions of the partial trunk.
     static let earlyEvaluationStride = 8
 
+    /// Early-eval schedule mode (`DARKBLOOM_INKLING2_EARLY_EVAL`):
+    ///   0 = b503138 baseline ({8, 16, 24, 32, 40}) decode & prefill
+    ///   1 = geometric rho~2 ({1, 3, 7, 15, 31}) decode + front-only ({1}) prefill [default]
+    ///   2 = geometric dense ({1, 2, 4, 8, 16, 32}) decode + front-only ({1}) prefill
+    ///   3 = mid-front ({4, 8, 16, 24, 32, 40}) decode + ({4}) prefill
+    ///   4 = b503138 decode ({8, 16, 24, 32, 40}) + front-only ({8}) prefill
+    ///   5 = win1 ({1, 8, 16, 24, 32, 40}) for direct isolation A/B
+    static let earlyEvaluationMode: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EARLY_EVAL"],
+            let v = Int(raw.trimmingCharacters(in: .whitespaces)), (0 ... 5).contains(v)
+        else { return 1 }
+        return v
+    }()
+
+    static let earlyEvalDecodeMask: UInt64 = {
+        func mask(_ visits: [Int]) -> UInt64 {
+            visits.reduce(UInt64(0)) { $0 | (UInt64(1) << $1) }
+        }
+        switch earlyEvaluationMode {
+        case 0, 4: return mask([8, 16, 24, 32, 40])
+        case 1: return mask([1, 3, 7, 15, 31])
+        case 2: return mask([1, 2, 4, 8, 16, 32])
+        case 3: return mask([4, 8, 16, 24, 32, 40])
+        case 5: return mask([1, 8, 16, 24, 32, 40])
+        default: return mask([1, 3, 7, 15, 31])
+        }
+    }()
+
+    static let earlyEvalPrefillMask: UInt64 = {
+        func mask(_ visits: [Int]) -> UInt64 {
+            visits.reduce(UInt64(0)) { $0 | (UInt64(1) << $1) }
+        }
+        switch earlyEvaluationMode {
+        case 0: return mask([8, 16, 24, 32, 40])
+        case 1, 2: return mask([1])
+        case 3: return mask([4])
+        case 4: return mask([8])
+        case 5: return mask([1, 8, 16, 24, 32, 40])
+        default: return mask([1])
+        }
+    }()
+
     /// `visitOutput` receives each visit's output as it is produced.
     public func callAsFunction(
         embeddings inputs: MLXArray, state: Inkling2StepState, capture: Set<Int> = [],
@@ -117,6 +159,7 @@ public final class Inkling2TextModel: Module {
         var visit = 0
         var hidden = inputs
         var blocks: [MLXArray] = []
+        let evalMask = Inkling2RowExact.active ? Self.earlyEvalDecodeMask : Self.earlyEvalPrefillMask
 
         func run(_ layer: Int, pass: Int, messages: MLXArray?) {
             if capture.contains(visit) { captured[visit] = hidden }
@@ -128,9 +171,9 @@ public final class Inkling2TextModel: Module {
             hidden = next
             visitOutput?(visit, next)
             visit += 1
-            // Hand the partial trunk to the GPU every few visits while the
+            // Hand the partial trunk to the GPU on the configured schedule while the
             // host builds the rest of the graph. Evaluation order only.
-            if visit % Self.earlyEvaluationStride == 0, visit < c.visitCount {
+            if visit < c.visitCount, visit < 64, ((evalMask >> visit) & 1) != 0 {
                 asyncEval(hidden)
             }
         }

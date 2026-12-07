@@ -31,6 +31,9 @@ public struct Inkling2AttentionInputs {
     /// A prompt chunk (`Inkling2Model.cbv2RecurrentPrefill`), whatever its
     /// length; false for decode steps and verify windows.
     public var isPrefill: Bool = false
+    /// Optional fused output-gate epilogue (`products[b*L + i, offset + h*D + d]`):
+    /// applies `T(float(T(att)) * sigmoid(gate))` inside paged attention's final write.
+    public var outputGate: (products: MLXArray, offset: Int)? = nil
 }
 
 /// Set while `cbv2RecurrentPrefill` runs, so every attention call of a

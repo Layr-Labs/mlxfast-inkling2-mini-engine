@@ -108,6 +108,25 @@ final class Inkling2ShortConvolution: Module {
         let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
         let previous = state ?? MLXArray.zeros([b, kernel - 1, c], dtype: x.dtype)
         let taps = weight.reshaped(c, kernel).asType(.float32)
+        if l == 3, b == 1, let sib = Inkling2SiblingVerify.flag {
+            // GPU-predicated sibling-2 ShortConv: row 2 uses [h_-2, h_-1, x_0, x_2] when sib != 0.
+            let ctx = concatenated([previous.asType(.float32), x.asType(.float32)], axis: 1)
+            let w0 = ctx[0..., 0 ..< 4, 0...]
+            let w1 = ctx[0..., 1 ..< 5, 0...]
+            let w2Lin = ctx[0..., 2 ..< 6, 0...]
+            let w2Sib = concatenated([ctx[0..., 1 ..< 4, 0...], ctx[0..., 5 ..< 6, 0...]], axis: 1)
+            let w2 = MLX.where(sib.reshaped(1, 1, 1) .!= 0, w2Sib, w2Lin)
+            let wins = stacked([w0, w1, w2], axis: 1)
+            var out = wins[0..., 0..., 0, 0...] * taps[0..., 0]
+            for j in 1 ..< kernel {
+                out = out + wins[0..., 0..., j, 0...] * taps[0..., j]
+            }
+            let y = (out + x.asType(.float32)) / sqrt(Float(kernel + 1))
+            let nextLin = concatenated([previous, x], axis: 1)[0..., 3 ..< 6, 0...]
+            let nextSib = concatenated([previous[0..., 2 ..< 3, 0...], x[0..., 0 ..< 1, 0...], x[0..., 2 ..< 3, 0...]], axis: 1)
+            let next = MLX.where(sib.reshaped(1, 1, 1) .!= 0, nextSib, nextLin)
+            return (y.asType(x.dtype), next)
+        }
         if Inkling2Fused.active {
             return Inkling2Fused.shortConvolution(previous, x, taps: taps)
         }
@@ -152,6 +171,25 @@ final class Inkling2DynamicShortConvolution: Module {
         let taps =
             staticWeight.asType(.float32).T.reshaped(heads, c / heads, kernel) + dynamic
         let previous = state ?? MLXArray.zeros([b, kernel - 1, c], dtype: x.dtype)
+        if l == 3, b == 1, let sib = Inkling2SiblingVerify.flag {
+            let ctx = concatenated([previous.asType(.float32), x.asType(.float32)], axis: 1)
+            let w0 = ctx[0..., 0 ..< 4, 0...]
+            let w1 = ctx[0..., 1 ..< 5, 0...]
+            let w2Lin = ctx[0..., 2 ..< 6, 0...]
+            let w2Sib = concatenated([ctx[0..., 1 ..< 4, 0...], ctx[0..., 5 ..< 6, 0...]], axis: 1)
+            let w2 = MLX.where(sib.reshaped(1, 1, 1) .!= 0, w2Sib, w2Lin)
+            let wins = stacked([w0, w1, w2], axis: 1)
+            var out: MLXArray? = nil
+            for lag in 0 ..< kernel {
+                let term = wins[0..., 0..., kernel - 1 - lag, 0...] * taps[.ellipsis, lag].reshaped(b, l, c)
+                out = out.map { $0 + term } ?? term
+            }
+            let y = (out! + x.asType(.float32)) / sqrt(Float(2 * kernel + 1))
+            let nextLin = concatenated([previous, x], axis: 1)[0..., 3 ..< 6, 0...]
+            let nextSib = concatenated([previous[0..., 2 ..< 3, 0...], x[0..., 0 ..< 1, 0...], x[0..., 2 ..< 3, 0...]], axis: 1)
+            let next = MLX.where(sib.reshaped(1, 1, 1) .!= 0, nextSib, nextLin)
+            return (y.asType(x.dtype), next)
+        }
         if Inkling2Fused.active {
             return Inkling2Fused.dynamicConvolution(previous, x, taps: taps)
         }
