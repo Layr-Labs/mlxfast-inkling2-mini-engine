@@ -390,20 +390,24 @@ enum Inkling2PagedAttentionMetal {
                 }
             }
             // Relative bias for distances dbase .. dbase + 23 (block rows span at
-            // most 8 positions, keys 16).
+            // most 8 positions, keys 16). When all rows in the block share one
+            // position (L=1 decode and single-query verify blocks), max distance
+            // offset is 15 < 16 so u == 2 is dead (saves 33% of bias MMAs & loads).
             const int dbase = blk.qpos_first - kp0 - 15;
             float bv[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
             if (BIAS == 1 && dbase < REL) {
+                const bool need_u2 = blk.qpos_last > blk.qpos_first;
                 frag a[3];
-                _Pragma("clang loop unroll(full)")
-                for (int u = 0; u < 3; u++) a[u] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                a[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                a[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                if (need_u2) a[2] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 _Pragma("clang loop unroll(full)")
                 for (int kc = 0; kc < 2; kc++) {
                     // Rows past DREL (zero-padded relative states) read nothing.
                     const bool live = kc * 8 + fc.y < DREL;
                     const device PT* pr = proj + min(kc * 8 + fc.y, DREL - 1) * REL;
                     _Pragma("clang loop unroll(full)")
-                    for (int u = 0; u < 3; u++) {
+                    for (int u = 0; u < 2; u++) {
                         const int d = dbase + u * 8 + fc.x;
                         frag pf;
                         set_frag(
@@ -411,11 +415,23 @@ enum Inkling2PagedAttentionMetal {
                             (live && d + 1 >= 0 && d + 1 < REL) ? float(pr[d + 1]) : 0.0f);
                         simdgroup_multiply_accumulate(a[u], blk.r[kc], pf, a[u]);
                     }
+                    if (need_u2) {
+                        const int d = dbase + 16 + fc.x;
+                        frag pf;
+                        set_frag(
+                            pf, (live && d >= 0 && d < REL) ? float(pr[d]) : 0.0f,
+                            (live && d + 1 >= 0 && d + 1 < REL) ? float(pr[d + 1]) : 0.0f);
+                        simdgroup_multiply_accumulate(a[2], blk.r[kc], pf, a[2]);
+                    }
                 }
                 _Pragma("clang loop unroll(full)")
-                for (int u = 0; u < 3; u++) {
+                for (int u = 0; u < 2; u++) {
                     scratch[fc.y * 24 + u * 8 + fc.x] = a[u].thread_elements()[0];
                     scratch[fc.y * 24 + u * 8 + fc.x + 1] = a[u].thread_elements()[1];
+                }
+                if (need_u2) {
+                    scratch[fc.y * 24 + 16 + fc.x] = a[2].thread_elements()[0];
+                    scratch[fc.y * 24 + 16 + fc.x + 1] = a[2].thread_elements()[1];
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 _Pragma("clang loop unroll(full)")
@@ -427,7 +443,6 @@ enum Inkling2PagedAttentionMetal {
                             ? scratch[fc.y * 24 + clamp(d - dbase, 0, 23)] : 0.0f;
                     }
                 }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
             float sv[2][2];
             _Pragma("clang loop unroll(full)")
@@ -482,17 +497,35 @@ enum Inkling2PagedAttentionMetal {
             const device T* knew, const device T* vnew, const device int32_t* table, int tlen,
             int qstart, thread const Pages& pages, uint tid)
         {
-            for (int idx = (int)tid; idx < (i1 - i0 + 1) * D; idx += TGT) {
-                const int i = i0 + idx / D;
-                const int e = idx % D;
-                const int pos = qstart + i;
-                const int entry = table[(pos / S) % tlen];
-                if (!pages.holds(entry)) continue;
-                const int slot = pos % S;
-                const size_t dst = ((size_t)kvh * S + slot) * D + e;
-                const size_t src = (size_t)io_row<TM>(b, kvh, i, KVH, L) * D + e;
-                const_cast<device T*>(pages.key_page(entry))[dst] = knew[src];
-                const_cast<device T*>(pages.value_page(entry))[dst] = vnew[src];
+            if (D % 4 == 0) {
+                constexpr int D4 = D / 4;
+                for (int idx = (int)tid; idx < (i1 - i0 + 1) * D4; idx += TGT) {
+                    const int i = i0 + idx / D4;
+                    const int e = (idx % D4) * 4;
+                    const int pos = qstart + i;
+                    const int entry = table[(pos / S) % tlen];
+                    if (!pages.holds(entry)) continue;
+                    const int slot = pos % S;
+                    const size_t dst = ((size_t)kvh * S + slot) * D + e;
+                    const size_t src = (size_t)io_row<TM>(b, kvh, i, KVH, L) * D + e;
+                    *reinterpret_cast<device vec<T, 4>*>(const_cast<device T*>(pages.key_page(entry)) + dst)
+                        = *reinterpret_cast<const device vec<T, 4>*>(knew + src);
+                    *reinterpret_cast<device vec<T, 4>*>(const_cast<device T*>(pages.value_page(entry)) + dst)
+                        = *reinterpret_cast<const device vec<T, 4>*>(vnew + src);
+                }
+            } else {
+                for (int idx = (int)tid; idx < (i1 - i0 + 1) * D; idx += TGT) {
+                    const int i = i0 + idx / D;
+                    const int e = idx % D;
+                    const int pos = qstart + i;
+                    const int entry = table[(pos / S) % tlen];
+                    if (!pages.holds(entry)) continue;
+                    const int slot = pos % S;
+                    const size_t dst = ((size_t)kvh * S + slot) * D + e;
+                    const size_t src = (size_t)io_row<TM>(b, kvh, i, KVH, L) * D + e;
+                    const_cast<device T*>(pages.key_page(entry))[dst] = knew[src];
+                    const_cast<device T*>(pages.value_page(entry))[dst] = vnew[src];
+                }
             }
         }
 
@@ -628,7 +661,7 @@ enum Inkling2PagedAttentionMetal {
                     const int own_first = (hlo / S) * S;
                     for (int j = 0; j < steps; j++) {
                         const int kp0 = (ulo / S) * S + j * S;
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (j > 0 || h > half_index) threadgroup_barrier(mem_flags::mem_threadgroup);
                         if (j < upages) {
                             const int page = ink2::page_of(table, kp0, S, tlen, qstart, base);
                             const size_t head = (size_t)kvh * S * D;
@@ -647,10 +680,11 @@ enum Inkling2PagedAttentionMetal {
                     }
                     continue;
                 }
-                for (int kp0 = (hlo / S) * S; active && kp0 <= hhi; kp0 += S) {
+                const int kp0_first = (hlo / S) * S;
+                for (int kp0 = kp0_first; active && kp0 <= hhi; kp0 += S) {
                     const int page = ink2::page_of(table, kp0, S, tlen, qstart, base);
                     const size_t head = (size_t)kvh * S * D;
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    if (kp0 > kp0_first) simdgroup_barrier(mem_flags::mem_threadgroup);
                     ink2::stage_page<T, S, D, 0, RS, 32, false>(
                         kp0, qstart, base, L, pages.key_page(page) + head,
                         pages.value_page(page) + head, kn, vn, dense_stride, ks, vs, (int)lane);
@@ -937,8 +971,10 @@ enum Inkling2PagedAttentionMetal {
     static let prefillBody = #"""
             constexpr int NF = D / 16;          // dim fragments
             constexpr int BK = 32;              // keys per tile
+            constexpr bool STAGE_KV = (NS >= 2) && (D <= 128) && (D % 4 == 0);
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = thread_position_in_threadgroup.x;
             const int L = TM ? q_shape[1] : q_shape[2];
             const int QH = TM ? q_shape[2] : q_shape[1];
             const int KVH = TM ? knew_shape[2] : knew_shape[1];
@@ -961,8 +997,16 @@ enum Inkling2PagedAttentionMetal {
                 && thread_position_in_grid.z == 0) {
                 fence[0] = wfence[0] + 1;
             }
+            const device int32_t* table = tables + (size_t)b * maxp;
+            if (HAS_WRITE) {
+                ink2::write_new_tokens<T, S, D, 32 * NS, TM>(
+                    b, kvh, KVH, L, i0, i1, knew, vnew, table, tlen, qstart, pages, tid);
+            }
             const int pair0 = (int)sg * 16;
-            if (pair0 >= pairs) return;
+            const bool active_sg = (pair0 < pairs);
+            if (!STAGE_KV) {
+                if (!active_sg) return;
+            }
             const short2 fc = na::coord(lane);
             // This lane's two rows (fm, fm + 8).
             int qpos[2], lo[2], hrow[2], irow[2];
@@ -970,25 +1014,37 @@ enum Inkling2PagedAttentionMetal {
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < 2; r++) {
                 const int pair = pair0 + fc.y + r * 8;
-                present[r] = pair < pairs;
-                irow[r] = i0 + pair / GQA;
-                hrow[r] = kvh * GQA + pair % GQA;
+                present[r] = active_sg && (pair < pairs);
+                irow[r] = present[r] ? (i0 + pair / GQA) : i0;
+                hrow[r] = present[r] ? (kvh * GQA + pair % GQA) : (kvh * GQA);
                 qpos[r] = present[r] ? qstart + irow[r] : -1;
                 lo[r] = present[r] ? ink2::lowest_key(qpos[r], base, window) : 0x7fffffff;
             }
             // Block range: the union of the rows' key ranges.
             const int last_pair = min(pair0 + 15, pairs - 1);
-            const int qfirst = qstart + i0 + pair0 / GQA;
-            const int qlast = qstart + i0 + last_pair / GQA;
+            const int qfirst = active_sg ? (qstart + i0 + pair0 / GQA) : (qstart + i0);
+            const int qlast = active_sg ? (qstart + i0 + last_pair / GQA) : (qstart + i0 - 1);
             const int kmin = ink2::lowest_key(qfirst, base, window);
+            const int tg_kmin = ink2::lowest_key(qstart + i0, base, window);
+            const int tg_qlast = qstart + i1;
+            const int tg_k0_first = (tg_kmin / BK) * BK;
+            const int sg_k0_first = (kmin / BK) * BK;
             // Keys every present row attends: tiles inside need no masking.
-            const int kall_lo = ink2::lowest_key(qlast, base, window);
+            const int kall_lo = active_sg ? ink2::lowest_key(qlast, base, window) : 0x7fffffff;
             const int kall_hi = qfirst;
-            // Queries (bf16) and relative states (bf16), one fragment per 16 dims.
-            const device T* qrow[2];
+            // Queries (bf16) hoisted once into registers before the k0 tile loop
+            // (eliminates 15x redundant Q loads per query tile; 100% bit-identical).
+            vec<T, 8> qf[NF];
             _Pragma("clang loop unroll(full)")
-            for (int r = 0; r < 2; r++) {
-                qrow[r] = present[r] ? q + (size_t)ink2::io_row<TM>(b, hrow[r], irow[r], QH, L) * D : nullptr;
+            for (int c = 0; c < NF; c++) {
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < 2; r++) {
+                    const device T* qr = present[r]
+                        ? q + (size_t)ink2::io_row<TM>(b, hrow[r], irow[r], QH, L) * D : nullptr;
+                    const vec<T, 4> x = qr ? *reinterpret_cast<const device vec<T, 4>*>(qr + c * 16 + fc.x) : vec<T, 4>(0);
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < 4; e++) qf[c][r * 4 + e] = x[e];
+                }
             }
             vec<T, 8> rf;
             _Pragma("clang loop unroll(full)")
@@ -1005,106 +1061,221 @@ enum Inkling2PagedAttentionMetal {
             for (int c = 0; c < NF; c++) o[c] = 0.0f;
             float m[2] = {-FLT_MAX, -FLT_MAX};
             float l[2] = {0.0f, 0.0f};
-            threadgroup float scratch_all[NS * 16 * 64];
-            threadgroup float* scratch = scratch_all + sg * 16 * 64;
-            const device int32_t* table = tables + (size_t)b * maxp;
+            constexpr int SCOLS = (GQA >= 2 && REL % 4 == 0) ? 48 : 64;
+            constexpr int RS = D + 8;
+            constexpr int STAGE_ELEMS = BK * RS;
+            constexpr int SCRATCH_FLOATS = NS * 16 * SCOLS;
+            constexpr int SHARED_F2 = STAGE_KV
+                ? ((SCRATCH_FLOATS + 1) / 2 > (int)((STAGE_ELEMS * sizeof(T) + 7) / 8)
+                    ? (SCRATCH_FLOATS + 1) / 2 : (int)((STAGE_ELEMS * sizeof(T) + 7) / 8))
+                : (SCRATCH_FLOATS + 1) / 2;
+            threadgroup float2 shared_ks_scratch[SHARED_F2];
+            threadgroup vec<T, 4> vs_stage_v[STAGE_KV ? (STAGE_ELEMS / 4) : 1];
+            threadgroup T* ks_stage = reinterpret_cast<threadgroup T*>(shared_ks_scratch);
+            threadgroup T* vs_stage = reinterpret_cast<threadgroup T*>(vs_stage_v);
+            threadgroup float* scratch = reinterpret_cast<threadgroup float*>(shared_ks_scratch) + sg * 16 * SCOLS;
             const size_t head = (size_t)kvh * S * D;
             const int dense_stride = TM ? KVH * D : D;
             const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
-            for (int k0 = (kmin / BK) * BK; k0 <= qlast; k0 += BK) {
-                const bool interior = k0 >= kall_lo && k0 >= base && k0 + BK - 1 <= kall_hi;
-                // Row pointers of this lane's four key rows (k0 + fm, + 8, + 16, + 24); null reads zero.
-                const device T* kp[4];
-                const device T* vp[4];
-                // Keys below `kmin` are masked for every row of the block; they
-                // read as zero (a ring slot below the window may hold a page
-                // whose newer positions were never written, and a masked key's
-                // value still meets P x V), as the decode kernels stage them.
-                if (k0 >= kmin && k0 + BK - 1 < qstart) {
-                    // Two whole pages: one table read each for the simdgroup.
-                    const int ea = table[(k0 / S) % tlen];
-                    const int eb = table[(k0 / S + 1) % tlen];
-                    kp[0] = pages.key_page(ea) + head + fc.y * D;
-                    vp[0] = pages.value_page(ea) + head + fc.y * D;
-                    kp[2] = pages.key_page(eb) + head + fc.y * D;
-                    vp[2] = pages.value_page(eb) + head + fc.y * D;
-                    kp[1] = kp[0] + 8 * D;
-                    vp[1] = vp[0] + 8 * D;
-                    kp[3] = kp[2] + 8 * D;
-                    vp[3] = vp[2] + 8 * D;
+            const int loop_start = STAGE_KV ? tg_k0_first : sg_k0_first;
+            const int loop_end = STAGE_KV ? tg_qlast : qlast;
+            for (int k0 = loop_start; k0 <= loop_end; k0 += BK) {
+                const device T* kp[4] = {nullptr, nullptr, nullptr, nullptr};
+                const device T* vp[4] = {nullptr, nullptr, nullptr, nullptr};
+                if (STAGE_KV) {
+                    if (k0 > tg_k0_first) threadgroup_barrier(mem_flags::mem_threadgroup);
+                    constexpr int D4 = D / 4;
+                    constexpr int RS4 = RS / 4;
+                    constexpr int N4 = BK * D4;
+                    constexpr int TGT = 32 * NS;
+                    const bool all_dense = (k0 >= qstart && k0 + BK - 1 < qstart + L);
+                    const bool all_pages = (!all_dense) && (k0 >= tg_kmin && k0 + BK - 1 < qstart);
+                    const int ea = all_pages ? table[(k0 / S) % tlen] : 0;
+                    const int eb = all_pages ? table[(k0 / S + 1) % tlen] : 0;
+                    const device T* kpa = all_pages ? (pages.key_page(ea) + head) : nullptr;
+                    const device T* vpa = all_pages ? (pages.value_page(ea) + head) : nullptr;
+                    const device T* kpb = all_pages ? (pages.key_page(eb) + head) : nullptr;
+                    const device T* vpb = all_pages ? (pages.value_page(eb) + head) : nullptr;
+                    for (int idx = (int)tid; idx < N4; idx += TGT) {
+                        const int t = idx / D4;
+                        const int c4 = idx % D4;
+                        const int col = c4 * 4;
+                        vec<T, 4> kv(0);
+                        vec<T, 4> vv(0);
+                        if (all_dense) {
+                            const size_t off = (size_t)(k0 + t - qstart) * dense_stride + col;
+                            kv = *reinterpret_cast<const device vec<T, 4>*>(kn + off);
+                            vv = *reinterpret_cast<const device vec<T, 4>*>(vn + off);
+                        } else if (all_pages) {
+                            const device T* ksrc = (t < S) ? (kpa + t * D + col) : (kpb + (t - S) * D + col);
+                            const device T* vsrc = (t < S) ? (vpa + t * D + col) : (vpb + (t - S) * D + col);
+                            kv = *reinterpret_cast<const device vec<T, 4>*>(ksrc);
+                            vv = *reinterpret_cast<const device vec<T, 4>*>(vsrc);
+                        } else {
+                            const int pos = k0 + t;
+                            if (pos >= tg_kmin && pos < qstart + L) {
+                                if (pos >= qstart) {
+                                    const size_t off = (size_t)(pos - qstart) * dense_stride + col;
+                                    kv = *reinterpret_cast<const device vec<T, 4>*>(kn + off);
+                                    vv = *reinterpret_cast<const device vec<T, 4>*>(vn + off);
+                                } else {
+                                    const int entry = table[(pos / S) % tlen];
+                                    const size_t poff = head + (size_t)(pos % S) * D + col;
+                                    kv = *reinterpret_cast<const device vec<T, 4>*>(pages.key_page(entry) + poff);
+                                    vv = *reinterpret_cast<const device vec<T, 4>*>(pages.value_page(entry) + poff);
+                                }
+                            }
+                        }
+                        *reinterpret_cast<threadgroup vec<T, 4>*>(ks_stage + t * RS + col) = kv;
+                        vs_stage_v[t * RS4 + c4] = vv;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 } else {
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < 4; j++) {
-                        const int pos = k0 + fc.y + j * 8;
-                        kp[j] = nullptr;
-                        vp[j] = nullptr;
-                        if (pos >= kmin && pos < qstart + L) {
-                            if (pos >= qstart) {
-                                kp[j] = kn + (size_t)(pos - qstart) * dense_stride;
-                                vp[j] = vn + (size_t)(pos - qstart) * dense_stride;
-                            } else {
-                                const int entry = table[(pos / S) % tlen];
-                                kp[j] = pages.key_page(entry) + head + (pos % S) * D;
-                                vp[j] = pages.value_page(entry) + head + (pos % S) * D;
+                    // Row pointers of this lane's four key rows (k0 + fm, + 8, + 16, + 24); null reads zero.
+                    if (k0 >= kmin && k0 + BK - 1 < qstart) {
+                        const int ea = table[(k0 / S) % tlen];
+                        const int eb = table[(k0 / S + 1) % tlen];
+                        kp[0] = pages.key_page(ea) + head + fc.y * D;
+                        vp[0] = pages.value_page(ea) + head + fc.y * D;
+                        kp[2] = pages.key_page(eb) + head + fc.y * D;
+                        vp[2] = pages.value_page(eb) + head + fc.y * D;
+                        kp[1] = kp[0] + 8 * D;
+                        vp[1] = vp[0] + 8 * D;
+                        kp[3] = kp[2] + 8 * D;
+                        vp[3] = vp[2] + 8 * D;
+                    } else {
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < 4; j++) {
+                            const int pos = k0 + fc.y + j * 8;
+                            if (pos >= kmin && pos < qstart + L) {
+                                if (pos >= qstart) {
+                                    kp[j] = kn + (size_t)(pos - qstart) * dense_stride;
+                                    vp[j] = vn + (size_t)(pos - qstart) * dense_stride;
+                                } else {
+                                    const int entry = table[(pos / S) % tlen];
+                                    kp[j] = pages.key_page(entry) + head + (pos % S) * D;
+                                    vp[j] = pages.value_page(entry) + head + (pos % S) * D;
+                                }
                             }
                         }
                     }
                 }
+                const bool run_tile = (!STAGE_KV) || (active_sg && k0 >= sg_k0_first && k0 <= qlast);
                 // S = Q K^T over 32 keys.
                 vec<float, 8> s0 = 0.0f, s1 = 0.0f;
-                _Pragma("clang loop unroll(full)")
-                for (int c = 0; c < NF; c++) {
-                    vec<T, 8> ka, kb;
+                if (run_tile) {
                     _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < 2; r++) {
-                        const vec<T, 4> x = kp[r] ? *reinterpret_cast<const device vec<T, 4>*>(kp[r] + c * 16 + fc.x) : vec<T, 4>(0);
-                        const vec<T, 4> y = kp[2 + r] ? *reinterpret_cast<const device vec<T, 4>*>(kp[2 + r] + c * 16 + fc.x) : vec<T, 4>(0);
+                    for (int c = 0; c < NF; c++) {
+                        vec<T, 8> ka, kb;
                         _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) { ka[r * 4 + e] = x[e]; kb[r * 4 + e] = y[e]; }
+                        for (int r = 0; r < 2; r++) {
+                            vec<T, 4> x, y;
+                            if (STAGE_KV) {
+                                x = *reinterpret_cast<const threadgroup vec<T, 4>*>(ks_stage + (fc.y + r * 8) * RS + c * 16 + fc.x);
+                                y = *reinterpret_cast<const threadgroup vec<T, 4>*>(ks_stage + (fc.y + (2 + r) * 8) * RS + c * 16 + fc.x);
+                            } else {
+                                x = kp[r] ? *reinterpret_cast<const device vec<T, 4>*>(kp[r] + c * 16 + fc.x) : vec<T, 4>(0);
+                                y = kp[2 + r] ? *reinterpret_cast<const device vec<T, 4>*>(kp[2 + r] + c * 16 + fc.x) : vec<T, 4>(0);
+                            }
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) { ka[r * 4 + e] = x[e]; kb[r * 4 + e] = y[e]; }
+                        }
+                        na::mma<float, T, T, true>(s0, s1, qf[c], ka, kb);
                     }
-                    vec<T, 8> qc;
-                    _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < 2; r++) {
-                        const vec<T, 4> x = qrow[r] ? *reinterpret_cast<const device vec<T, 4>*>(qrow[r] + c * 16 + fc.x) : vec<T, 4>(0);
-                        _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) qc[r * 4 + e] = x[e];
-                    }
-                    na::mma<float, T, T, true>(s0, s1, qc, ka, kb);
                 }
+                // Wait for all simdgroups to finish reading ks_stage before aliasing scratch for BIAS.
+                if (STAGE_KV) {
+                    if (BIAS == 1 && (qstart + i0 - (k0 + BK - 1) - 3) < REL) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                if (!run_tile) continue;
+                const bool interior = k0 >= kall_lo && k0 >= base && k0 + BK - 1 <= kall_hi;
                 // Scores in log2 units, in place.
                 s0 *= scale_log2e;
                 s1 *= scale_log2e;
-                // Relative bias for distances dbase .. dbase + 63 (rows span <= 6 positions, keys 32).
-                const int dbase = qfirst - (k0 + BK - 1);
+                // Relative bias for distances dbase .. dbase + SCOLS - 1.
+                // When GQA >= 2 && REL % 4 == 0, rounding dbase down to a multiple of 4
+                // guarantees 100% 8-byte alignment for vec<T, 4> proj loads while keeping
+                // dspan <= 7 + 31 + 3 = 41 < 48 (a3 stays 100% dead and scratch shrinks 25%).
+                const int dbase_raw = qfirst - (k0 + BK - 1);
+                const int dbase = (GQA >= 2 && REL % 4 == 0) ? (dbase_raw & ~3) : dbase_raw;
+                const int dspan = qlast - k0 - dbase;
                 if (BIAS == 1 && dbase < REL) {
+                    const bool need_h1 = (dspan >= 32) && (dbase + 32 < REL);
+                    const bool need_a3 = (SCOLS == 64) && (dspan >= 48) && (dbase + 48 < REL);
                     vec<float, 8> a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    _Pragma("clang loop unroll(full)")
-                    for (int hh = 0; hh < 2; hh++) {
+                    {
                         vec<T, 8> p0, p1;
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
                             const int t = fc.y + r * 8;
-                            _Pragma("clang loop unroll(full)")
-                            for (int e = 0; e < 4; e++) {
-                                const int d0 = dbase + hh * 32 + fc.x + e;
-                                const int d1 = d0 + 16;
-                                p0[r * 4 + e] = (t < DREL && d0 >= 0 && d0 < REL) ? proj[t * REL + d0] : T(0);
-                                p1[r * 4 + e] = (t < DREL && d1 >= 0 && d1 < REL) ? proj[t * REL + d1] : T(0);
+                            const int d0 = dbase + fc.x;
+                            const int d1 = d0 + 16;
+                            if (t < DREL && d0 >= 0 && d0 + 3 < REL && ((d0 & 3) == 0)) {
+                                const vec<T, 4> v0 = *(const device vec<T, 4>*)(proj + t * REL + d0);
+                                _Pragma("clang loop unroll(full)")
+                                for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
+                            } else {
+                                _Pragma("clang loop unroll(full)")
+                                for (int e = 0; e < 4; e++) p0[r * 4 + e] = (t < DREL && d0 + e >= 0 && d0 + e < REL) ? proj[t * REL + d0 + e] : T(0);
+                            }
+                            if (t < DREL && d1 >= 0 && d1 + 3 < REL && ((d1 & 3) == 0)) {
+                                const vec<T, 4> v1 = *(const device vec<T, 4>*)(proj + t * REL + d1);
+                                _Pragma("clang loop unroll(full)")
+                                for (int e = 0; e < 4; e++) p1[r * 4 + e] = v1[e];
+                            } else {
+                                _Pragma("clang loop unroll(full)")
+                                for (int e = 0; e < 4; e++) p1[r * 4 + e] = (t < DREL && d1 + e >= 0 && d1 + e < REL) ? proj[t * REL + d1 + e] : T(0);
                             }
                         }
-                        if (hh == 0) na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
-                        else na::mma<float, T, T, false>(a2, a3, rf, p0, p1);
+                        na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
+                    }
+                    if (need_h1) {
+                        vec<T, 8> p0, p1;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; r++) {
+                            const int t = fc.y + r * 8;
+                            const int d0 = dbase + 32 + fc.x;
+                            const int d1 = d0 + 16;
+                            if (t < DREL && d0 >= 0 && d0 + 3 < REL && ((d0 & 3) == 0)) {
+                                const vec<T, 4> v0 = *(const device vec<T, 4>*)(proj + t * REL + d0);
+                                _Pragma("clang loop unroll(full)")
+                                for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
+                            } else {
+                                _Pragma("clang loop unroll(full)")
+                                for (int e = 0; e < 4; e++) p0[r * 4 + e] = (t < DREL && d0 + e >= 0 && d0 + e < REL) ? proj[t * REL + d0 + e] : T(0);
+                            }
+                            if (need_a3) {
+                                if (t < DREL && d1 >= 0 && d1 + 3 < REL && ((d1 & 3) == 0)) {
+                                    const vec<T, 4> v1 = *(const device vec<T, 4>*)(proj + t * REL + d1);
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int e = 0; e < 4; e++) p1[r * 4 + e] = v1[e];
+                                } else {
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int e = 0; e < 4; e++) p1[r * 4 + e] = (t < DREL && d1 + e >= 0 && d1 + e < REL) ? proj[t * REL + d1 + e] : T(0);
+                                }
+                            } else {
+                                _Pragma("clang loop unroll(full)")
+                                for (int e = 0; e < 4; e++) p1[r * 4 + e] = T(0);
+                            }
+                        }
+                        na::mma<float, T, T, false>(a2, a3, rf, p0, p1);
                     }
                     _Pragma("clang loop unroll(full)")
                     for (int r = 0; r < 2; r++) {
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) {
                             const int row = fc.y + r * 8;
-                            scratch[row * 64 + fc.x + e] = a0[r * 4 + e];
-                            scratch[row * 64 + 16 + fc.x + e] = a1[r * 4 + e];
-                            scratch[row * 64 + 32 + fc.x + e] = a2[r * 4 + e];
-                            scratch[row * 64 + 48 + fc.x + e] = a3[r * 4 + e];
+                            scratch[row * SCOLS + fc.x + e] = a0[r * 4 + e];
+                            scratch[row * SCOLS + 16 + fc.x + e] = a1[r * 4 + e];
+                            if (need_h1) {
+                                scratch[row * SCOLS + 32 + fc.x + e] = a2[r * 4 + e];
+                                if (SCOLS == 64) {
+                                    if (need_a3) scratch[row * SCOLS + 48 + fc.x + e] = a3[r * 4 + e];
+                                }
+                            }
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1114,8 +1285,8 @@ enum Inkling2PagedAttentionMetal {
                         for (int e = 0; e < 4; e++) {
                             const int dA = qpos[r] - (k0 + fc.x + e);
                             const int dB = dA - 16;
-                            if (dA >= 0 && dA < REL) s0[r * 4 + e] += scratch[(fc.y + r * 8) * 64 + clamp(dA - dbase, 0, 63)] * na::kLog2e;
-                            if (dB >= 0 && dB < REL) s1[r * 4 + e] += scratch[(fc.y + r * 8) * 64 + clamp(dB - dbase, 0, 63)] * na::kLog2e;
+                            if (dA >= 0 && dA < REL) s0[r * 4 + e] += scratch[(fc.y + r * 8) * SCOLS + clamp(dA - dbase, 0, SCOLS - 1)] * na::kLog2e;
+                            if (dB >= 0 && dB < REL) s1[r * 4 + e] += scratch[(fc.y + r * 8) * SCOLS + clamp(dB - dbase, 0, SCOLS - 1)] * na::kLog2e;
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1175,9 +1346,16 @@ enum Inkling2PagedAttentionMetal {
                         vec<T, 8> va, vb;
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
-                            const device T* src = vp[kh * 2 + r];
-                            const vec<T, 4> x = src ? *reinterpret_cast<const device vec<T, 4>*>(src + c * 16 + fc.x) : vec<T, 4>(0);
-                            const vec<T, 4> y = src ? *reinterpret_cast<const device vec<T, 4>*>(src + (c + 1) * 16 + fc.x) : vec<T, 4>(0);
+                            vec<T, 4> x, y;
+                            if (STAGE_KV) {
+                                const threadgroup T* src = vs_stage + (fc.y + (kh * 2 + r) * 8) * RS;
+                                x = *reinterpret_cast<const threadgroup vec<T, 4>*>(src + c * 16 + fc.x);
+                                y = *reinterpret_cast<const threadgroup vec<T, 4>*>(src + (c + 1) * 16 + fc.x);
+                            } else {
+                                const device T* src = vp[kh * 2 + r];
+                                x = src ? *reinterpret_cast<const device vec<T, 4>*>(src + c * 16 + fc.x) : vec<T, 4>(0);
+                                y = src ? *reinterpret_cast<const device vec<T, 4>*>(src + (c + 1) * 16 + fc.x) : vec<T, 4>(0);
+                            }
                             _Pragma("clang loop unroll(full)")
                             for (int e = 0; e < 4; e++) { va[r * 4 + e] = x[e]; vb[r * 4 + e] = y[e]; }
                         }
@@ -1185,6 +1363,7 @@ enum Inkling2PagedAttentionMetal {
                     }
                 }
             }
+            if (!active_sg) return;
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < 2; r++) {
                 if (!present[r]) continue;

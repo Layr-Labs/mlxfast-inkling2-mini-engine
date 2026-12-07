@@ -947,7 +947,7 @@ extension Inkling2Kernels {
         else { return nil }
         let (b, l, h) = (partial.dim(0), partial.dim(1), partial.dim(2))
         let (layers, nq) = (queries.dim(0), queries.dim(1))
-        guard queries.dim(2) == h, nq <= 4, l <= 16 else { return nil }
+        guard queries.dim(2) == h, nq <= 4, b * l <= 4096 else { return nil }
         let rows = b * l
         let s = blocks.count + 1
         let dtype = partial.dtype
