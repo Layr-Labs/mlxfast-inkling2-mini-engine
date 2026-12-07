@@ -28,8 +28,8 @@ enum Inkling2ExactFP32 {
             constexpr int BM = 64;
             constexpr int BN = 64;
             constexpr int BK = 16;
-            threadgroup float xs[BK][BM];
-            threadgroup float ws[BK][BN];
+            threadgroup float xs[BK][BM + 1];
+            threadgroup float ws[BK][BN + 1];
             const int M = x_shape[0];
             const int K = x_shape[1];
             const int N = w_shape[0];
@@ -39,36 +39,59 @@ enum Inkling2ExactFP32 {
             const int m0 = threadgroup_position_in_grid.y * BM;
             const int n0 = threadgroup_position_in_grid.x * BN;
             float acc[4][4];
+            #pragma unroll
             for (int i = 0; i < 4; ++i) {
+                #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     acc[i][j] = 0.0f;
                 }
             }
+            const bool kVec = (K & 3) == 0;
             for (int k0 = 0; k0 < K; k0 += BK) {
-                for (int e = tid; e < BM * BK; e += 256) {
-                    const int r = e / BK;
-                    const int c = e % BK;
+                if (kVec && k0 + BK <= K) {
+                    const int r = tid >> 2;
+                    const int c = (tid & 3) << 2;
                     const int gm = m0 + r;
-                    const int gk = k0 + c;
-                    xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
-                }
-                for (int e = tid; e < BN * BK; e += 256) {
-                    const int r = e / BK;
-                    const int c = e % BK;
+                    const float4 vx = gm < M ? *(const device float4*)(x + size_t(gm) * K + k0 + c) : float4(0.0f);
+                    xs[c + 0][r] = vx.x;
+                    xs[c + 1][r] = vx.y;
+                    xs[c + 2][r] = vx.z;
+                    xs[c + 3][r] = vx.w;
                     const int gn = n0 + r;
-                    const int gk = k0 + c;
-                    ws[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
+                    const float4 vw = gn < N ? *(const device float4*)(w + size_t(gn) * K + k0 + c) : float4(0.0f);
+                    ws[c + 0][r] = vw.x;
+                    ws[c + 1][r] = vw.y;
+                    ws[c + 2][r] = vw.z;
+                    ws[c + 3][r] = vw.w;
+                } else {
+                    for (int e = tid; e < BM * BK; e += 256) {
+                        const int r = e / BK;
+                        const int c = e % BK;
+                        const int gm = m0 + r;
+                        const int gk = k0 + c;
+                        xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                    }
+                    for (int e = tid; e < BN * BK; e += 256) {
+                        const int r = e / BK;
+                        const int c = e % BK;
+                        const int gn = n0 + r;
+                        const int gk = k0 + c;
+                        ws[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
                 for (int kk = 0; kk < kmax; ++kk) {
                     float a[4];
                     float b[4];
+                    #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         a[i] = xs[kk][ty * 4 + i];
                         b[i] = ws[kk][tx * 4 + i];
                     }
+                    #pragma unroll
                     for (int i = 0; i < 4; ++i) {
+                        #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             acc[i][j] = fma(a[i], b[j], acc[i][j]);
                         }
@@ -178,8 +201,8 @@ enum Inkling2ExactFP32 {
             constexpr int TX = BN / RN;
             constexpr int TY = BM / RM;
             constexpr int NT = TX * TY;
-            threadgroup float xs[BK][BM];
-            threadgroup float ws[BK][BN];
+            threadgroup float xs[BK][BM + 1];
+            threadgroup float ws[BK][BN + 1];
             const int M = x_shape[0];
             const int K = x_shape[1];
             const int N = w_shape[0];
@@ -189,38 +212,69 @@ enum Inkling2ExactFP32 {
             const int m0 = threadgroup_position_in_grid.y * BM;
             const int n0 = threadgroup_position_in_grid.x * BN;
             float acc[RM][RN];
+            #pragma unroll
             for (int i = 0; i < RM; ++i) {
+                #pragma unroll
                 for (int j = 0; j < RN; ++j) {
                     acc[i][j] = 0.0f;
                 }
             }
+            const bool kVec = (K & 3) == 0 && (BK & 3) == 0;
             for (int k0 = 0; k0 < K; k0 += BK) {
-                for (int e = tid; e < BM * BK; e += NT) {
-                    const int r = e / BK;
-                    const int c = e % BK;
-                    const int gm = m0 + r;
-                    const int gk = k0 + c;
-                    xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
-                }
-                for (int e = tid; e < BN * BK; e += NT) {
-                    const int r = e / BK;
-                    const int c = e % BK;
-                    const int gn = n0 + r;
-                    const int gk = k0 + c;
-                    ws[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
+                if (kVec && k0 + BK <= K) {
+                    constexpr int BK4 = BK / 4;
+                    for (int e = tid; e < BM * BK4; e += NT) {
+                        const int r = e / BK4;
+                        const int c = (e % BK4) << 2;
+                        const int gm = m0 + r;
+                        const float4 vx = gm < M ? *(const device float4*)(x + size_t(gm) * K + k0 + c) : float4(0.0f);
+                        xs[c + 0][r] = vx.x;
+                        xs[c + 1][r] = vx.y;
+                        xs[c + 2][r] = vx.z;
+                        xs[c + 3][r] = vx.w;
+                    }
+                    for (int e = tid; e < BN * BK4; e += NT) {
+                        const int r = e / BK4;
+                        const int c = (e % BK4) << 2;
+                        const int gn = n0 + r;
+                        const float4 vw = gn < N ? *(const device float4*)(w + size_t(gn) * K + k0 + c) : float4(0.0f);
+                        ws[c + 0][r] = vw.x;
+                        ws[c + 1][r] = vw.y;
+                        ws[c + 2][r] = vw.z;
+                        ws[c + 3][r] = vw.w;
+                    }
+                } else {
+                    for (int e = tid; e < BM * BK; e += NT) {
+                        const int r = e / BK;
+                        const int c = e % BK;
+                        const int gm = m0 + r;
+                        const int gk = k0 + c;
+                        xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                    }
+                    for (int e = tid; e < BN * BK; e += NT) {
+                        const int r = e / BK;
+                        const int c = e % BK;
+                        const int gn = n0 + r;
+                        const int gk = k0 + c;
+                        ws[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
                 for (int kk = 0; kk < kmax; ++kk) {
                     float a[RM];
                     float b[RN];
+                    #pragma unroll
                     for (int i = 0; i < RM; ++i) {
                         a[i] = xs[kk][ty * RM + i];
                     }
+                    #pragma unroll
                     for (int j = 0; j < RN; ++j) {
                         b[j] = ws[kk][tx * RN + j];
                     }
+                    #pragma unroll
                     for (int i = 0; i < RM; ++i) {
+                        #pragma unroll
                         for (int j = 0; j < RN; ++j) {
                             acc[i][j] = fma(a[i], b[j], acc[i][j]);
                         }
@@ -228,12 +282,20 @@ enum Inkling2ExactFP32 {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
+            const bool nVec = (RN == 4) && (N & 3) == 0 && (n0 + tx * RN + 3 < N);
+            #pragma unroll
             for (int i = 0; i < RM; ++i) {
                 const int gm = m0 + ty * RM + i;
-                for (int j = 0; j < RN; ++j) {
-                    const int gn = n0 + tx * RN + j;
-                    if (gm < M && gn < N) {
-                        y[size_t(gm) * N + gn] = acc[i][j];
+                if (gm >= M) continue;
+                if (nVec) {
+                    *(device float4*)(y + size_t(gm) * N + n0 + tx * 4) =
+                        float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+                } else {
+                    for (int j = 0; j < RN; ++j) {
+                        const int gn = n0 + tx * RN + j;
+                        if (gn < N) {
+                            y[size_t(gm) * N + gn] = acc[i][j];
+                        }
                     }
                 }
             }
