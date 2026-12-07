@@ -415,7 +415,7 @@ extension Inkling2Kernels {
     /// one-row GEMV keeps its own choice (`expertUpRowsPerLane`).
     /// `DARKBLOOM_INKLING2_EXPERT_GROUP_UP_ROWS`.
     nonisolated(unsafe) static var expertGroupUpRowsPerLane = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_GROUP_UP_ROWS", default: 1)
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_UP_ROWS", default: 2)
     /// Steps of 9 to 32 rows (a drafter verify window of several streams runs
     /// streams x window rows whose consecutive tokens share experts) run the
     /// mixed launches by default: planned grouped GEMVs that take each
@@ -2224,7 +2224,7 @@ extension Inkling2Kernels {
     /// Router outputs per threadgroup of the fused router (2 or 4; same bits).
     /// `DARKBLOOM_INKLING2_ROUTER_OPG`.
     nonisolated(unsafe) static var fusedRouterOutputsPerGroup =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_OPG"] ?? "") ?? 2
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_OPG"] ?? "") ?? 4
     /// The fused router's select: 1 a rank select over the threadgroup, 0 the
     /// select kernel's simdgroup rounds; same results.
     /// `DARKBLOOM_INKLING2_ROUTER_RANK`.

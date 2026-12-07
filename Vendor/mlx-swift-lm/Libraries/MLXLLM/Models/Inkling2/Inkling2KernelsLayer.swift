@@ -1958,15 +1958,22 @@ extension Inkling2Kernels {
                 input: products[0..., vo ..< vo + kvWidth].reshaped(b, l, kvWidth))
         }
         let relativeStates = prepared[3].reshaped(b, l, heads, rel)
+        // The kernel attention core takes the relative bias from its factors
+        // (`relativeStates`, `relativeProjection`) and never reads the product;
+        // only other cores (the gathered reference) get it built.
+        let relativeLogits =
+            engine?.core is Inkling2KernelAttentionCore
+            ? relativeStates
+            : Inkling2RowExact.matmul(
+                relativeStates, transposedWeight: attention.relativeProjection.proj.T
+            ).transposed(0, 2, 1, 3)
         let attended = state.attend(
             slot: slot,
             Inkling2AttentionInputs(
                 queries: prepared[0].reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
                 keys: prepared[1].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
                 values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
-                relativeLogits: Inkling2RowExact.matmul(
-                    relativeStates, transposedWeight: attention.relativeProjection.proj.T
-                ).transposed(0, 2, 1, 3),
+                relativeLogits: relativeLogits,
                 relativeStates: relativeStates,
                 relativeProjection: attention.relativeProjection.proj,
                 sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
