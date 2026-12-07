@@ -96,7 +96,7 @@ enum Inkling2StageFusion {
     }
 
     /// A message gate after its rank-`r` input `g`: the FP32 products with
-    /// `fused` = `[forget; gain]` (`[2 * hidden, r]`), then
+    /// `fused` = `[forget; gain]` (`[2 * hidden, r]`, FP32 or exact BF16), then
     /// `(1 - tanh(f)) * h + tanh(g) * m`. `g` `[..., r]`, `h` and `m`
     /// `[..., hidden]`, all FP32. Returns `h`'s shape in FP32, or nil when the
     /// chain would not take `Inkling2ExactFP32`'s kernel and the compiled tail.
@@ -104,23 +104,30 @@ enum Inkling2StageFusion {
         -> MLXArray?
     {
         guard active, !Inkling2RowExact.active, Inkling2ExactFP32.active, fused.ndim == 2,
-            g.dtype == .float32, fused.dtype == .float32, h.dtype == .float32,
-            m.dtype == .float32, h.shape == m.shape
+            g.dtype == .float32, (fused.dtype == .float32 || fused.dtype == .bfloat16),
+            h.dtype == .float32, m.dtype == .float32, h.shape == m.shape
         else { return nil }
         let (rank, hidden) = (fused.dim(1), fused.dim(0) / 2)
         let rows = h.size / max(h.dim(-1), 1)
         guard fused.dim(0) == 2 * hidden, fused.dim(0) >= 16, h.dim(-1) == hidden,
             g.dim(-1) == rank, rank > 0, rows > 0, g.size == rows * rank
         else { return nil }
-        let key = Key(kind: 1, types: [.float32], values: [rows, hidden, rank])
+        let weight = Inkling2ExactFP32.exactWeight(fused)
+        let key = Key(kind: 1, types: [weight.dtype], values: [rows, hidden, rank])
         let launch = launches.launch(key) {
             messageGateKernel.prepare(
+                template: [("WT", weight.dtype)],
                 grid: (((hidden + 63) / 64) * 16, ((rows + 63) / 64) * 16, 1),
                 threadGroup: (16, 16, 1), outputShapes: [[rows, hidden]],
                 outputDTypes: [.float32])
         }
+        func view2D(_ a: MLXArray, cols: Int) -> MLXArray {
+            if a.ndim == 2 { return a }
+            if a.ndim == 3 && a.dim(0) == 1 { return a.squeezed(axis: 0) }
+            return a.reshaped(rows, cols)
+        }
         let y = launch([
-            g.reshaped(rows, rank), fused, h.reshaped(rows, hidden), m.reshaped(rows, hidden),
+            view2D(g, cols: rank), weight, view2D(h, cols: hidden), view2D(m, cols: hidden),
         ])[0]
         return y.reshaped(h.shape)
     }
@@ -266,15 +273,18 @@ enum Inkling2StageFusion {
                     const int c = e % BK;
                     const int gm = m0 + r;
                     const int gk = k0 + c;
-                    xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                    xs[c][r] = (gm < M && gk < K)
+                        ? x[int64_t(gm) * x_strides[0] + int64_t(gk) * x_strides[1]] : 0.0f;
                 }
                 for (int e = tid; e < BN * BK; e += 256) {
                     const int r = e / BK;
                     const int c = e % BK;
                     const int gn = n0 + r;
                     const int gk = k0 + c;
-                    wf[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
-                    wg[c][r] = (gn < N && gk < K) ? w[size_t(N + gn) * K + gk] : 0.0f;
+                    wf[c][r] = (gn < N && gk < K)
+                        ? static_cast<float>(w[int64_t(gn) * w_strides[0] + int64_t(gk) * w_strides[1]]) : 0.0f;
+                    wg[c][r] = (gn < N && gk < K)
+                        ? static_cast<float>(w[int64_t(N + gn) * w_strides[0] + int64_t(gk) * w_strides[1]]) : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
@@ -301,8 +311,8 @@ enum Inkling2StageFusion {
                 for (int j = 0; j < 4; ++j) {
                     const int gn = n0 + tx * 4 + j;
                     if (gm < M && gn < N) {
-                        const float hv = h[size_t(gm) * N + gn];
-                        const float mv = m[size_t(gm) * N + gn];
+                        const float hv = h[int64_t(gm) * h_strides[0] + int64_t(gn) * h_strides[1]];
+                        const float mv = m[int64_t(gm) * m_strides[0] + int64_t(gn) * m_strides[1]];
                         const float keep = 1.0f - metal::precise::tanh(af[i][j]);
                         const float gain = metal::precise::tanh(ag[i][j]);
                         const float left = keep * hv;
@@ -312,5 +322,5 @@ enum Inkling2StageFusion {
                 }
             }
             """#,
-        ensureRowContiguous: true)
+        ensureRowContiguous: false)
 }

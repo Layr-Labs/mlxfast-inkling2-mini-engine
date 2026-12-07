@@ -57,7 +57,7 @@ enum Inkling2ExactFP32 {
                     const int c = e % BK;
                     const int gn = n0 + r;
                     const int gk = k0 + c;
-                    ws[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
+                    ws[c][r] = (gn < N && gk < K) ? static_cast<float>(w[size_t(gn) * K + gk]) : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
@@ -207,7 +207,7 @@ enum Inkling2ExactFP32 {
                     const int c = e % BK;
                     const int gn = n0 + r;
                     const int gk = k0 + c;
-                    ws[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
+                    ws[c][r] = (gn < N && gk < K) ? static_cast<float>(w[size_t(gn) * K + gk]) : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
@@ -245,6 +245,42 @@ enum Inkling2ExactFP32 {
         let tile: Tile
         let rows: Int
         let outputs: Int
+        let weightType: DType
+    }
+
+    /// BF16 copies of already-evaluated FP32 weights whose values round-trip
+    /// through BF16 bit-identically (checkpoint router and message-gate weights
+    /// are stored in BF16 and widened at load). Reading BF16 halves weight DRAM
+    /// traffic while widening back to the exact same FP32 bits on load.
+    private final class ExactWeightCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [ObjectIdentifier: (source: MLXArray, copy: MLXArray)] = [:]
+        static let capacity = 512
+
+        func copy(_ w: MLXArray) -> MLXArray {
+            guard w.dtype == .float32 else { return w }
+            let id = ObjectIdentifier(w)
+            if let hit = lock.withLock({ entries[id] }) { return hit.copy }
+            guard (try? w.evaluatedBufferInfo()) != nil else { return w }
+            let half = w.asType(.bfloat16)
+            eval(half)
+            let exact = arrayEqual(half.asType(.float32), w).item(Bool.self)
+            let chosen = exact ? half : w
+            lock.withLock {
+                if entries.count >= Self.capacity { entries.removeAll() }
+                entries[id] = (w, chosen)
+            }
+            return chosen
+        }
+    }
+
+    private static let exactWeights = ExactWeightCache()
+
+    /// Returns a BF16 copy of `w` when `w` is an evaluated FP32 array whose
+    /// values are exact in BF16; returns `w` unchanged otherwise (including
+    /// when `w` is already `.bfloat16`).
+    static func exactWeight(_ w: MLXArray) -> MLXArray {
+        exactWeights.copy(w)
     }
 
     private final class Launches: @unchecked Sendable {
@@ -268,16 +304,20 @@ enum Inkling2ExactFP32 {
 
     private static let launches = Launches()
 
-    /// `matmul` on `tile`: the same bits as the 64 x 64 kernel.
+    /// `matmul` on `tile`: the same bits as the 64 x 64 kernel. Accepts `.float32`
+    /// or exact `.bfloat16` weights (widened to FP32 on load).
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray, tile: Tile) -> MLXArray {
+        let weight = exactWeight(w)
         let m = x.dim(0)
-        let n = w.dim(0)
+        let n = weight.dim(0)
         let (tx, ty) = tile.threads
-        let launch = launches.launch(LaunchKey(tile: tile, rows: m, outputs: n)) {
+        let launch = launches.launch(
+            LaunchKey(tile: tile, rows: m, outputs: n, weightType: weight.dtype)
+        ) {
             tiledKernel.prepare(
                 template: [
                     ("BM", tile.rows), ("BN", tile.columns), ("BK", tile.depth),
-                    ("RM", tile.threadRows), ("RN", tile.threadColumns),
+                    ("RM", tile.threadRows), ("RN", tile.threadColumns), ("WT", weight.dtype),
                 ],
                 grid: (
                     ((n + tile.columns - 1) / tile.columns) * tx,
@@ -285,10 +325,10 @@ enum Inkling2ExactFP32 {
                 ),
                 threadGroup: (tx, ty, 1), outputShapes: [[m, n]], outputDTypes: [.float32])
         }
-        return launch([x, w])[0]
+        return launch([x, weight])[0]
     }
 
-    /// `x` `[M, K]`, `w` `[N, K]`, both FP32. Returns `[M, N]` FP32.
+    /// `x` `[M, K]` FP32, `w` `[N, K]` FP32 or exact BF16. Returns `[M, N]` FP32.
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray {
         let m = x.dim(0)
         let n = w.dim(0)
@@ -296,8 +336,10 @@ enum Inkling2ExactFP32 {
             let chosen = Self.tile(outputs: n)
             if chosen.valid { return matmul(x, transposedWeight: w, tile: chosen) }
         }
+        let weight = exactWeight(w)
         return kernel(
-            [x, w],
+            [x, weight],
+            template: [("WT", weight.dtype)],
             grid: (((n + 63) / 64) * 16, ((m + 63) / 64) * 16, 1), threadGroup: (16, 16, 1),
             outputShapes: [[m, n]], outputDTypes: [.float32]
         )[0]

@@ -55,6 +55,14 @@ public protocol Inkling2StepState: AnyObject {
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray
 }
 
+extension Inkling2StepState {
+    /// Whether `attend` consumes `inputs.relativeLogits` rather than factoring
+    /// `relativeStates @ relativeProjection` in-kernel.
+    var needsRelativeLogits: Bool {
+        !((self as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore)
+    }
+}
+
 public enum Inkling2ReferenceAttention {
     /// `eager_attention_forward` with the relative bias (distance `< extent` only),
     /// the causal/window mask and the sink column, over explicit keys. FP32
@@ -375,9 +383,12 @@ final class Inkling2Attention: Module {
         let relativeStates =
             Inkling2ProjectionFusion.clip(relativeProducts, relativeClip, tau: tau)
             ?? logScaled(relativeClip(relativeProducts.reshaped(b, l, heads, -1)))
-        let relativeLogits = Inkling2RowExact.matmul(
-            relativeStates, transposedWeight: relativeProjection.proj.T
-        ).transposed(0, 2, 1, 3)
+        let relativeLogits =
+            state.needsRelativeLogits
+            ? Inkling2RowExact.matmul(
+                relativeStates, transposedWeight: relativeProjection.proj.T
+            ).transposed(0, 2, 1, 3)
+            : relativeStates
 
         let keyProducts = products?.key ?? project(keyProjection, keyInput)
         let keys =

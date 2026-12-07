@@ -64,12 +64,19 @@ public enum Inkling2Kernels {
 
     /// Superblock loads in flight per MMA tile (`ink2_mma_tile`'s PF): 4 for
     /// launches of fewer than `prefetchThreadgroups` threadgroups (small grids
-    /// wait on DRAM latency), else 1. Bits never change (same MMAs, same order).
+    /// wait on DRAM latency), else `prefetchLarge` (default 2: double-buffered).
+    /// Bits never change (same MMAs, same order).
     /// `DARKBLOOM_INKLING2_PREFETCH`: small (default) | none | all.
+    /// `DARKBLOOM_INKLING2_PREFETCH_LARGE`: 1, 2 (default) or 4.
     static let prefetchPolicy: String =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH"] ?? "small"
     static let prefetchThreadgroups =
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_TG"] ?? "") ?? 64
+    static let prefetchLarge: Int = {
+        let v =
+            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_LARGE"] ?? "") ?? 2
+        return [1, 2, 4].contains(v) ? v : 2
+    }()
     /// Largest MMA row block (8-column tiles) a launch over `rows` input rows
     /// can use: sizes the threadgroup result buffer (64 rows per work item).
     static func maxRB(_ rows: Int) -> Int {
@@ -81,7 +88,7 @@ public enum Inkling2Kernels {
         switch prefetchPolicy {
         case "none": return 1
         case "all": return 4
-        default: return threadgroups < prefetchThreadgroups ? 4 : 1
+        default: return threadgroups < prefetchThreadgroups ? 4 : prefetchLarge
         }
     }
 
@@ -352,13 +359,36 @@ public enum Inkling2Kernels {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
+        // Plain contiguous/indexed input loader for ink2_mma_tile_x: returns
+        // elements kx + pick + {0, 2, 4, 6} of input row `row` in OPT.
+        // When T == OPT and sizeof(OPT) == 2 (bfloat/half), loads directly from
+        // uint4 without unpacking through FP32.
+        template <typename T, typename OPT, int K>
+        struct ink2_mma_xl_plain {
+            const device T* x;
+            inline vec<OPT, 4> load4(int row, int kx, int pick) const {
+                const device T* p = x + size_t(row) * K + kx;
+                if constexpr (metal::is_same_v<T, OPT> && sizeof(OPT) == 2) {
+                    const uint4 u = *((const device uint4*)p);
+                    const vec<OPT, 4> lo = as_type<vec<OPT, 4>>(u.xy);
+                    const vec<OPT, 4> hi = as_type<vec<OPT, 4>>(u.zw);
+                    return pick ? vec<OPT, 4>(lo.y, lo.w, hi.y, hi.w)
+                                : vec<OPT, 4>(lo.x, lo.z, hi.x, hi.z);
+                } else {
+                    const ink2_v8 u = ink2_load8<T>(p);
+                    return pick ? vec<OPT, 4>(OPT(u.lo.y), OPT(u.lo.w), OPT(u.hi.y), OPT(u.hi.w))
+                                : vec<OPT, 4>(OPT(u.lo.x), OPT(u.lo.z), OPT(u.hi.x), OPT(u.hi.z));
+                }
+            }
+        };
+
         // OPT is the MMA operand type: bfloat or half when every input and
         // weight value is exact in it (the products and FP32 accumulation are
         // then those of FP32 operands), float otherwise.
         // One simdgroup's product of 8 weight rows (from `row0`) with up to
-        // 8 * RB input rows, accumulated over this simdgroup's K superblocks
-        // (32 values: s = ks, ks + SK, ...) with 8x8x8 FP32 MMAs, stored to
-        // `buf` as RB row-major 8 (outputs) x 8 (rows) tiles.
+        // 8 * RB input rows (read via `xl`), accumulated over this simdgroup's K
+        // superblocks (32 values: s = ks, ks + SK, ...) with 8x8x8 FP32 MMAs,
+        // stored to `buf` as RB row-major 8 (outputs) x 8 (rows) tiles.
         //
         // Lane (fm, fn) of the 8x8 fragment holds elements (fm, fn), (fm, fn + 1).
         // In superblock s, k-slot c of sub-block j (0..3) is the stored element
@@ -368,20 +398,20 @@ public enum Inkling2Kernels {
         // on K and SK alone. Column `col` reads input row xrow(col); columns past
         // `count` repeat the last row and are never stored.
         template <
-            typename T, typename WT, int FMT, int K, int SK, int RB, bool TBL = false,
-            typename OPT = float, int PF = 1, typename XR>
-        inline void ink2_mma_tile(
-            const device T* x, XR xrow, int count, const device WT* row0,
+            typename WT, int FMT, int K, int SK, int RB, bool TBL = false,
+            typename OPT = float, int PF = 1, typename XL, typename XR>
+        inline void ink2_mma_tile_x(
+            XL xl, XR xrow, int count, const device WT* row0,
             const device uchar* srow0, size_t rowStride, size_t scaleStride, uint lane, int ks,
             threadgroup float* buf, int rowsValid = 8, threadgroup const float2* lut = nullptr) {
             const int qid = int(lane) / 4;
             const int fm = (qid & 4) + ((int(lane) / 2) % 4);
             const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
-            uint xo[2 * RB];
+            int rowsIdx[2 * RB];
             #pragma unroll
             for (int t = 0; t < RB; t++) {
-                xo[2 * t] = uint(xrow(min(t * 8 + fn, count - 1)) * K);
-                xo[2 * t + 1] = uint(xrow(min(t * 8 + fn + 1, count - 1)) * K);
+                rowsIdx[2 * t] = xrow(min(t * 8 + fn, count - 1));
+                rowsIdx[2 * t + 1] = xrow(min(t * 8 + fn + 1, count - 1));
             }
             simdgroup_float8x8 acc[RB];
             #pragma unroll
@@ -395,8 +425,8 @@ public enum Inkling2Kernels {
             const device uchar* sr = srow0 + (FMT == 0 ? size_t(0) : size_t(wr) * scaleStride);
             const int pick = fm & 1;
             // PF > 1: PF superblocks' loads in flight before their decodes and
-            // MMAs (latency hiding for small grids; every accumulator sees the
-            // same MMAs in the same order as one superblock at a time).
+            // MMAs (latency hiding; every accumulator sees the same MMAs in the
+            // same order as one superblock at a time).
             int s = ks;
             for (; PF > 1 && s + (PF - 1) * SK < K / 32; s += PF * SK) {
                 ink2_raw8 raw[PF];
@@ -406,30 +436,45 @@ public enum Inkling2Kernels {
                 }
                 #pragma unroll
                 for (int j = 0; j < PF; j++) {
-                    const ink2_v8 a = ink2_decode_raw8<WT, FMT, TBL>(raw[j], lut);
                     simdgroup_matrix<OPT, 8, 8> A0, A1, A2, A3;
-                    A0.thread_elements()[0] = OPT(a.lo.x);
-                    A0.thread_elements()[1] = OPT(a.lo.y);
-                    A1.thread_elements()[0] = OPT(a.lo.z);
-                    A1.thread_elements()[1] = OPT(a.lo.w);
-                    A2.thread_elements()[0] = OPT(a.hi.x);
-                    A2.thread_elements()[1] = OPT(a.hi.y);
-                    A3.thread_elements()[0] = OPT(a.hi.z);
-                    A3.thread_elements()[1] = OPT(a.hi.w);
+                    if constexpr (FMT == 0 && metal::is_same_v<WT, OPT> && sizeof(OPT) == 2) {
+                        const vec<OPT, 4> lo = as_type<vec<OPT, 4>>(raw[j].a.xy);
+                        const vec<OPT, 4> hi = as_type<vec<OPT, 4>>(raw[j].a.zw);
+                        A0.thread_elements()[0] = lo.x;
+                        A0.thread_elements()[1] = lo.y;
+                        A1.thread_elements()[0] = lo.z;
+                        A1.thread_elements()[1] = lo.w;
+                        A2.thread_elements()[0] = hi.x;
+                        A2.thread_elements()[1] = hi.y;
+                        A3.thread_elements()[0] = hi.z;
+                        A3.thread_elements()[1] = hi.w;
+                    } else {
+                        const ink2_v8 a = ink2_decode_raw8<WT, FMT, TBL>(raw[j], lut);
+                        A0.thread_elements()[0] = OPT(a.lo.x);
+                        A0.thread_elements()[1] = OPT(a.lo.y);
+                        A1.thread_elements()[0] = OPT(a.lo.z);
+                        A1.thread_elements()[1] = OPT(a.lo.w);
+                        A2.thread_elements()[0] = OPT(a.hi.x);
+                        A2.thread_elements()[1] = OPT(a.hi.y);
+                        A3.thread_elements()[0] = OPT(a.hi.z);
+                        A3.thread_elements()[1] = OPT(a.hi.w);
+                    }
                     const int kx = (s + j * SK) * 32 + (fm / 2) * 8;
                     #pragma unroll
                     for (int t = 0; t < RB; t++) {
-                        const ink2_v8 u = ink2_load8<T>(x + xo[2 * t] + kx);
-                        const ink2_v8 v = ink2_load8<T>(x + xo[2 * t + 1] + kx);
+                        const int r0 = rowsIdx[2 * t];
+                        const int r1 = rowsIdx[2 * t + 1];
+                        const vec<OPT, 4> u = xl.load4(r0, kx, pick);
+                        const vec<OPT, 4> v = (r1 == r0) ? u : xl.load4(r1, kx, pick);
                         simdgroup_matrix<OPT, 8, 8> B0, B1, B2, B3;
-                        B0.thread_elements()[0] = OPT(pick ? u.lo.y : u.lo.x);
-                        B0.thread_elements()[1] = OPT(pick ? v.lo.y : v.lo.x);
-                        B1.thread_elements()[0] = OPT(pick ? u.lo.w : u.lo.z);
-                        B1.thread_elements()[1] = OPT(pick ? v.lo.w : v.lo.z);
-                        B2.thread_elements()[0] = OPT(pick ? u.hi.y : u.hi.x);
-                        B2.thread_elements()[1] = OPT(pick ? v.hi.y : v.hi.x);
-                        B3.thread_elements()[0] = OPT(pick ? u.hi.w : u.hi.z);
-                        B3.thread_elements()[1] = OPT(pick ? v.hi.w : v.hi.z);
+                        B0.thread_elements()[0] = u.x;
+                        B0.thread_elements()[1] = v.x;
+                        B1.thread_elements()[0] = u.y;
+                        B1.thread_elements()[1] = v.y;
+                        B2.thread_elements()[0] = u.z;
+                        B2.thread_elements()[1] = v.z;
+                        B3.thread_elements()[0] = u.w;
+                        B3.thread_elements()[1] = v.w;
                         simdgroup_multiply_accumulate(acc[t], A0, B0, acc[t]);
                         simdgroup_multiply_accumulate(acc[t], A1, B1, acc[t]);
                         simdgroup_multiply_accumulate(acc[t], A2, B2, acc[t]);
@@ -438,30 +483,46 @@ public enum Inkling2Kernels {
                 }
             }
             for (; s < K / 32; s += SK) {
-                const ink2_v8 a = ink2_dequant8<WT, FMT, TBL>(wrow, sr, s * 32 + (fn / 2) * 8, lut);
                 simdgroup_matrix<OPT, 8, 8> A0, A1, A2, A3;
-                A0.thread_elements()[0] = OPT(a.lo.x);
-                A0.thread_elements()[1] = OPT(a.lo.y);
-                A1.thread_elements()[0] = OPT(a.lo.z);
-                A1.thread_elements()[1] = OPT(a.lo.w);
-                A2.thread_elements()[0] = OPT(a.hi.x);
-                A2.thread_elements()[1] = OPT(a.hi.y);
-                A3.thread_elements()[0] = OPT(a.hi.z);
-                A3.thread_elements()[1] = OPT(a.hi.w);
+                if constexpr (FMT == 0 && metal::is_same_v<WT, OPT> && sizeof(OPT) == 2) {
+                    const uint4 rawA = *((const device uint4*)(wrow + s * 32 + (fn / 2) * 8));
+                    const vec<OPT, 4> lo = as_type<vec<OPT, 4>>(rawA.xy);
+                    const vec<OPT, 4> hi = as_type<vec<OPT, 4>>(rawA.zw);
+                    A0.thread_elements()[0] = lo.x;
+                    A0.thread_elements()[1] = lo.y;
+                    A1.thread_elements()[0] = lo.z;
+                    A1.thread_elements()[1] = lo.w;
+                    A2.thread_elements()[0] = hi.x;
+                    A2.thread_elements()[1] = hi.y;
+                    A3.thread_elements()[0] = hi.z;
+                    A3.thread_elements()[1] = hi.w;
+                } else {
+                    const ink2_v8 a = ink2_dequant8<WT, FMT, TBL>(wrow, sr, s * 32 + (fn / 2) * 8, lut);
+                    A0.thread_elements()[0] = OPT(a.lo.x);
+                    A0.thread_elements()[1] = OPT(a.lo.y);
+                    A1.thread_elements()[0] = OPT(a.lo.z);
+                    A1.thread_elements()[1] = OPT(a.lo.w);
+                    A2.thread_elements()[0] = OPT(a.hi.x);
+                    A2.thread_elements()[1] = OPT(a.hi.y);
+                    A3.thread_elements()[0] = OPT(a.hi.z);
+                    A3.thread_elements()[1] = OPT(a.hi.w);
+                }
                 const int kx = s * 32 + (fm / 2) * 8;
                 #pragma unroll
                 for (int t = 0; t < RB; t++) {
-                    const ink2_v8 u = ink2_load8<T>(x + xo[2 * t] + kx);
-                    const ink2_v8 v = ink2_load8<T>(x + xo[2 * t + 1] + kx);
+                    const int r0 = rowsIdx[2 * t];
+                    const int r1 = rowsIdx[2 * t + 1];
+                    const vec<OPT, 4> u = xl.load4(r0, kx, pick);
+                    const vec<OPT, 4> v = (r1 == r0) ? u : xl.load4(r1, kx, pick);
                     simdgroup_matrix<OPT, 8, 8> B0, B1, B2, B3;
-                    B0.thread_elements()[0] = OPT(pick ? u.lo.y : u.lo.x);
-                    B0.thread_elements()[1] = OPT(pick ? v.lo.y : v.lo.x);
-                    B1.thread_elements()[0] = OPT(pick ? u.lo.w : u.lo.z);
-                    B1.thread_elements()[1] = OPT(pick ? v.lo.w : v.lo.z);
-                    B2.thread_elements()[0] = OPT(pick ? u.hi.y : u.hi.x);
-                    B2.thread_elements()[1] = OPT(pick ? v.hi.y : v.hi.x);
-                    B3.thread_elements()[0] = OPT(pick ? u.hi.w : u.hi.z);
-                    B3.thread_elements()[1] = OPT(pick ? v.hi.w : v.hi.z);
+                    B0.thread_elements()[0] = u.x;
+                    B0.thread_elements()[1] = v.x;
+                    B1.thread_elements()[0] = u.y;
+                    B1.thread_elements()[1] = v.y;
+                    B2.thread_elements()[0] = u.z;
+                    B2.thread_elements()[1] = v.z;
+                    B3.thread_elements()[0] = u.w;
+                    B3.thread_elements()[1] = v.w;
                     simdgroup_multiply_accumulate(acc[t], A0, B0, acc[t]);
                     simdgroup_multiply_accumulate(acc[t], A1, B1, acc[t]);
                     simdgroup_multiply_accumulate(acc[t], A2, B2, acc[t]);
@@ -472,6 +533,18 @@ public enum Inkling2Kernels {
             for (int t = 0; t < RB; t++) {
                 simdgroup_store(acc[t], buf + t * 64, 8);
             }
+        }
+
+        template <
+            typename T, typename WT, int FMT, int K, int SK, int RB, bool TBL = false,
+            typename OPT = float, int PF = 1, typename XR>
+        inline void ink2_mma_tile(
+            const device T* x, XR xrow, int count, const device WT* row0,
+            const device uchar* srow0, size_t rowStride, size_t scaleStride, uint lane, int ks,
+            threadgroup float* buf, int rowsValid = 8, threadgroup const float2* lut = nullptr) {
+            ink2_mma_tile_x<WT, FMT, K, SK, RB, TBL, OPT, PF>(
+                ink2_mma_xl_plain<T, OPT, K>{x}, xrow, count, row0, srow0, rowStride, scaleStride,
+                lane, ks, buf, rowsValid, lut);
         }
 
         // One output of ink2_mma_tile computed by one thread: the same FMA

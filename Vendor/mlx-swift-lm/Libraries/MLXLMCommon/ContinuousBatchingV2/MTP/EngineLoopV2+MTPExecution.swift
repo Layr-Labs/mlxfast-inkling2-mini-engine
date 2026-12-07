@@ -760,6 +760,7 @@ extension EngineLoopV2 {
         for row in verifyRows {
             let state = kvStates[row.rec.id]!
             let carry = row.carry!
+            let storageRows = state.compactMap { $0 }
             if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
@@ -783,12 +784,12 @@ extension EngineLoopV2 {
                 captured.append((slidingRow, slidingSnapshot.keys, slidingSnapshot.values))
             } else {
                 precondition(
-                    state.compactMap { $0 }.allSatisfy { $0.absoluteOffset == carry.kvOffset },
+                    storageRows.allSatisfy { $0.absoluteOffset == carry.kvOffset },
                     "CBv2 request-stateful MTP target KV is not aligned with its carry")
             }
             rowMetadata.append(
                 CBv2MTPRoundInFlight.VerifyRow(
-                    id: row.rec.id, storageRows: state.compactMap { $0 },
+                    id: row.rec.id, storageRows: storageRows,
                     assistantState:
                         mtp.usesRequestStatefulDrafter
                         ? mtp.takeAssistantState(for: row.rec.id) : nil,
@@ -841,6 +842,10 @@ extension EngineLoopV2 {
             asyncEval(evalTargets)
             try nativeWorkSubmitted()
             mtp.recordEarlyDraftSubmission()
+            // GPU is now crunching `draftBlock`: overlap the previous round's
+            // deferred audit record, detokenizer dispatch, history-event
+            // release, and lease refresh right here before target graph build.
+            flushPendingMTPPostFinalize()
             assistantEvalTargets.append(contentsOf: evalTargets)
             for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
         } else if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
@@ -886,6 +891,9 @@ extension EngineLoopV2 {
                     asyncEval(stepEvalTargets)
                     try nativeWorkSubmitted()
                     mtp.recordEarlyDraftSubmission()
+                    if draftIndex == 0 {
+                        flushPendingMTPPostFinalize()
+                    }
                 }
                 assistantEvalTargets.append(contentsOf: stepEvalTargets)
                 let stepTokens = concatenated(nextRows, axis: 0)

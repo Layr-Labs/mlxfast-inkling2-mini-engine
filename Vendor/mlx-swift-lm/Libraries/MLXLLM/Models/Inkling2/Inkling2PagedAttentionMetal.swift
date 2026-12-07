@@ -786,31 +786,39 @@ enum Inkling2PagedAttentionMetal {
                     pl = atomic_load_explicit(
                         src + (size_t)lane * (D + 2) + D + 1, memory_order_relaxed);
                 }
-                float pv[FUSED_PARTS][EPT];
-                _Pragma("clang loop unroll(full)")
-                for (int k = 0; k < FUSED_PARTS; k++) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < EPT; e++) {
-                        pv[k][e] = k < np
-                            ? atomic_load_explicit(
-                                src + (size_t)k * (D + 2) + lane * EPT + e, memory_order_relaxed)
-                            : 0.0f;
-                    }
-                }
                 float m = -FLT_MAX;
                 float l = 0.0f;
                 float o[EPT];
                 _Pragma("clang loop unroll(full)")
                 for (int e = 0; e < EPT; e++) o[e] = 0.0f;
-                _Pragma("clang loop unroll(full)")
-                for (int k = 0; k < FUSED_PARTS; k++) {
-                    if (k < np) {
-                        float a;
-                        float w;
-                        ink2::merge_partition_scalars(
-                            m, l, simd_shuffle(pm, ushort(k)), simd_shuffle(pl, ushort(k)), a, w);
+                // Chunked 4-partition merge: exact 0 ..< np order at 16 regs/thread
+                // instead of 64 (FUSED_PARTS * EPT).
+                constexpr int CHUNK = FUSED_PARTS < 4 ? FUSED_PARTS : 4;
+                const int limit = min(np, FUSED_PARTS);
+                for (int k0 = 0; k0 < limit; k0 += CHUNK) {
+                    float pv[CHUNK][EPT];
+                    _Pragma("clang loop unroll(full)")
+                    for (int k = 0; k < CHUNK; k++) {
                         _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < EPT; e++) o[e] = ink2::merge_value(o[e], pv[k][e], a, w);
+                        for (int e = 0; e < EPT; e++) {
+                            pv[k][e] = k0 + k < limit
+                                ? atomic_load_explicit(
+                                    src + (size_t)(k0 + k) * (D + 2) + lane * EPT + e,
+                                    memory_order_relaxed)
+                                : 0.0f;
+                        }
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int k = 0; k < CHUNK; k++) {
+                        if (k0 + k < limit) {
+                            float a;
+                            float w;
+                            ink2::merge_partition_scalars(
+                                m, l, simd_shuffle(pm, ushort(k0 + k)),
+                                simd_shuffle(pl, ushort(k0 + k)), a, w);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < EPT; e++) o[e] = ink2::merge_value(o[e], pv[k][e], a, w);
+                        }
                     }
                 }
                 const float2 f =
