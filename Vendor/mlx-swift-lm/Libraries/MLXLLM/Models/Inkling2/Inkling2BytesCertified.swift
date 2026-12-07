@@ -1358,13 +1358,14 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
     }
 
     /// Placeholder logits when this forward's `CBv2CertifiedTokenRequest` is fulfilled from
-    /// `hidden` (`[B, 1, K]`); nil when the full product must run. The full product it stands in
+    /// `hidden` (`[B, W, K]`: decode steps, `W` 1, and greedy verify windows, one request row per
+    /// window position in row-major order); nil when the full product must run. The full product it stands in
     /// for is `softcap(rowProduct(hidden, lm_head))`, so the offer is taken only where `logits`
     /// would use `rowProduct`.
     func certifiedLogits(_ hidden: MLXArray) -> MLXArray? {
         guard let request = CBv2CertifiedTokenRequest.current, !request.isFulfilled,
             Inkling2RowExact.active, Inkling2Kernels.active,
-            hidden.ndim == 3, hidden.dim(1) == 1, hidden.dim(0) == request.rows,
+            hidden.ndim == 3, hidden.dim(0) * hidden.dim(1) == request.rows,
             request.rows <= Self.certifiedRowLimit, hidden.dtype == .bfloat16,
             !request.greedy.contains(false) || request.rows <= Self.certifiedRaceRowLimit,
             lmHead.weight.dim(1) == hidden.dim(2),
@@ -1372,11 +1373,11 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
             let head = certifiedHeadIfSupported()
         else { return nil }
         let selection = head.select(
-            hidden[0..., 0, 0...], greedy: request.greedy, temperature: request.temperature,
-            noise: request.noise)
+            hidden.dim(1) == 1 ? hidden[0..., 0, 0...] : hidden.reshaped(request.rows, hidden.dim(2)),
+            greedy: request.greedy, temperature: request.temperature, noise: request.noise)
         request.fulfill(
             tokens: selection.tokens, nonFinite: selection.nonFinite,
             candidateCounts: selection.candidateCounts)
-        return MLXArray.zeros([hidden.dim(0), 1, 1], dtype: .float32)
+        return MLXArray.zeros([hidden.dim(0), hidden.dim(1), 1], dtype: .float32)
     }
 }
