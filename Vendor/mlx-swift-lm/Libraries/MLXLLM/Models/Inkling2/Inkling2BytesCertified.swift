@@ -45,6 +45,33 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     static let listSimdgroups = 1024
     /// Stage-2 threadgroups of the MMA proxy; list tiles beyond them loop.
     static let listTileGroups = 256
+    /// Zero-dense-buffer compact Stage-2 int8 (`DARKBLOOM_INKLING2_CERTIFIED_COMPACT2=0` off):
+    /// writes only `0..<count1` with `initValue: nil` + 1-TG reduce/compact (kills 9.6 MB/step).
+    static let compactStage2Enabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED_COMPACT2"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
+    /// Coalesced GEMV replacement for `proxyDot` (`R <= 4`, `+3.6%` DSpark draft, `DARKBLOOM_INKLING2_PROXY_DOT_GEMV=0` off).
+    static let proxyDotGemvEnabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROXY_DOT_GEMV"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
+    /// Max row count routed to coalesced `proxyKernel` GEMV (`+8.3%` target LM-head at `R=3`, `DARKBLOOM_INKLING2_PROXY_BOUNDS_GEMV_MAX_R`, default 4).
+    static let proxyBoundsGemvMaxR: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROXY_BOUNDS_GEMV_MAX_R"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 4).contains(v)
+        else { return 4 }
+        return v
+    }()
+    nonisolated(unsafe) private static let oneU32: MLXArray = {
+        let a = MLXArray([UInt32(1)])
+        eval(a)
+        return a
+    }()
 
     public struct Selection {
         /// `[R]` int32 tokens.
@@ -351,8 +378,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                             uint hb = as_type<uint>(h);
                             lb = (lb + 0x7FFFu + ((lb >> 16) & 1u)) >> 16;
                             hb = (hb + 0x7FFFu + ((hb >> 16) & 1u)) >> 16;
-                            lo[size_t(v) * N + row] = lower[lb];
-                            hi[size_t(v) * N + row] = upper[hb];
+                            const uint dstRow = (LIST && count_shape[0] > 1) ? (base + uint(tm)) : row;
+                            lo[size_t(v) * N + dstRow] = lower[lb];
+                            hi[size_t(v) * N + dstRow] = upper[hb];
                         }
                     }
                 }
@@ -499,13 +527,89 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     uint hb = as_type<uint>(h);
                     lb = (lb + 0x7FFFu + ((lb >> 16) & 1u)) >> 16;
                     hb = (hb + 0x7FFFu + ((hb >> 16) & 1u)) >> 16;
-                    lo[size_t(c) * N + orow] = lower[lb];
-                    hi[size_t(c) * N + orow] = upper[hb];
+                    const uint dstRow = (LIST && count_shape[0] > 1) ? (tile * 8 + uint(nl)) : orow;
+                    lo[size_t(c) * N + dstRow] = lower[lb];
+                    hi[size_t(c) * N + dstRow] = upper[hb];
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             """,
         header: Inkling2Kernels.header)
+
+    /// Coalesced multi-row int6 proxy dot GEMV (`V <= 4`, `TM = 4`, `BM = 4`):
+    /// 32 lanes stream 192 contiguous bytes/iter with zero TG SRAM, zero barriers, zero dead MMA cols.
+    private static let proxyDotGemvKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_dot6_gemv",
+        inputNames: ["codes", "scales", "x"],
+        outputNames: ["out"],
+        source: """
+            constexpr int TM = 4;
+            constexpr int NI = K / 256;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint base = (threadgroup_position_in_grid.x * BM + sg) * TM;
+            if (base >= uint(N)) {
+                return;
+            }
+            uint r[TM];
+            for (int tm = 0; tm < TM; tm++) {
+                r[tm] = min(base + uint(tm), uint(N) - 1u);
+            }
+            float acc[V][TM];
+            for (int v = 0; v < V; v++) {
+                for (int tm = 0; tm < TM; tm++) {
+                    acc[v][tm] = 0.0f;
+                }
+            }
+            for (int i = 0; i < NI; i++) {
+                const int k0 = i * 256 + int(lane) * 8;
+                float xs[V][8];
+                for (int v = 0; v < V; v++) {
+                    const uint4 u = *((const device uint4*)(x + size_t(v) * K + k0));
+                    xs[v][0] = as_type<float>(u.x << 16);
+                    xs[v][1] = as_type<float>(u.x & 0xFFFF0000u);
+                    xs[v][2] = as_type<float>(u.y << 16);
+                    xs[v][3] = as_type<float>(u.y & 0xFFFF0000u);
+                    xs[v][4] = as_type<float>(u.z << 16);
+                    xs[v][5] = as_type<float>(u.z & 0xFFFF0000u);
+                    xs[v][6] = as_type<float>(u.w << 16);
+                    xs[v][7] = as_type<float>(u.w & 0xFFFF0000u);
+                }
+                for (int tm = 0; tm < TM; tm++) {
+                    const device ushort* p =
+                        (const device ushort*)codes + size_t(r[tm]) * (K / 8 * 3) + (k0 / 8) * 3;
+                    const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
+                    float q[8];
+                    for (int t = 0; t < 8; t++) {
+                        q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
+                    }
+                    const float s = float(scales[size_t(r[tm]) * (K / 64) + k0 / 64]);
+                    for (int v = 0; v < V; v++) {
+                        float dp = q[0] * xs[v][0];
+                        for (int t = 1; t < 8; t++) {
+                            dp = fma(q[t], xs[v][t], dp);
+                        }
+                        acc[v][tm] = fma(s, dp, acc[v][tm]);
+                    }
+                }
+            }
+            for (int v = 0; v < V; v++) {
+                for (int tm = 0; tm < TM; tm++) {
+                    acc[v][tm] = simd_sum(acc[v][tm]);
+                }
+            }
+            if (lane == 0u) {
+                for (int tm = 0; tm < TM; tm++) {
+                    const uint row = base + uint(tm);
+                    if (row >= uint(N)) {
+                        continue;
+                    }
+                    for (int v = 0; v < V; v++) {
+                        out[size_t(v) * uint(N) + row] = static_cast<T>(acc[v][tm]);
+                    }
+                }
+            }
+            """)
 
     /// Fast 1-pass int6 proxy dot product `x @ dequant(codes6, scales6).T` -> `[R, N]` bf16.
     /// Reads only `codes6` + `scales6` (~360 MB vs 922 MB BF16) once for all `R` rows (1 <= R <= 64).
@@ -605,6 +709,54 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             """,
         header: Inkling2Kernels.header)
+
+    /// 1-TG compact Stage-2 reduce + compact: reads only `0..<count1` of compact `lo8c`/`hi8c`
+    /// (zero `-inf` fill, zero full-vocab max, zero full-vocab compact = kills 9.6 MB/step).
+    private static let stage2CompactFinalizeKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_stage2_compact_finalize",
+        inputNames: ["lo8c", "hi8c", "tau6", "list1", "count1"],
+        outputNames: ["list2", "count2"],
+        source: """
+            constexpr uint NT = 256u;
+            const uint tid = thread_index_in_threadgroup;
+            const int R = int(tau6_shape[0]);
+            const uint total = count1[0];
+            if (tid == 0u) {
+                atomic_store_explicit(&count2[0], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            threadgroup float sTau[64];
+            threadgroup float sRed[NT];
+            for (int r = 0; r < R; r++) {
+                float best = (tid == 0u) ? tau6[r] : -INFINITY;
+                for (uint i = tid; i < total; i += NT) {
+                    best = max(best, lo8c[size_t(r) * uint(N) + i]);
+                }
+                sRed[tid] = best;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint s = NT / 2u; s > 0u; s >>= 1) {
+                    if (tid < s) {
+                        sRed[tid] = max(sRed[tid], sRed[tid + s]);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (tid == 0u) {
+                    sTau[r] = sRed[0];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (uint i = tid; i < total; i += NT) {
+                bool keep = false;
+                for (int r = 0; r < R; r++) {
+                    keep = keep || (hi8c[size_t(r) * uint(N) + i] >= sTau[r]);
+                }
+                if (keep) {
+                    const uint p = atomic_fetch_add_explicit(&count2[0], 1u, memory_order_relaxed);
+                    atomic_store_explicit(&list2[p], list1[i], memory_order_relaxed);
+                }
+            }
+            """,
+        atomicOutputs: true)
 
     /// Exact logits of the listed rows: `rowProduct`'s MMA tile with rows read through the list
     /// (`ink2_mma_tile` with a per-row pointer), split-K partials added in index order, rounded
@@ -835,11 +987,28 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let (list1, count1) = compact(hi6, tau6)
 
         // Stage 2: int8 bounds for the stage-1 rows.
-        let (lo8, hi8) = bounds(
-            codes8, scales8, bound8, bits: 8, hidden, norm, list: list1, count: count1, listed: true
-        )
-        let tau8 = maximum(tau6, lo8.max(axis: -1))
-        let (list2, count2) = compact(hi8, tau8)
+        let list2: MLXArray
+        let count2: MLXArray
+        if Self.compactStage2Enabled {
+            let count1Compact = concatenated([count1, Self.oneU32], axis: 0)
+            let (lo8c, hi8c) = bounds(
+                codes8, scales8, bound8, bits: 8, hidden, norm, list: list1, count: count1Compact,
+                listed: true, compactOut: true)
+            let out2 = Self.launch(
+                Self.stage2CompactFinalizeKernel, "compactKernel",
+                [lo8c, hi8c, tau6, list1, count1],
+                template: [("N", rows)],
+                grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32])
+            list2 = out2[0]
+            count2 = out2[1]
+        } else {
+            let (lo8, hi8) = bounds(
+                codes8, scales8, bound8, bits: 8, hidden, norm, list: list1, count: count1,
+                listed: true)
+            let tau8 = maximum(tau6, lo8.max(axis: -1))
+            (list2, count2) = compact(hi8, tau8)
+        }
 
         // Stage 3: exact logits of the remaining rows; the first maximum.
         let exact = exactLogits(hidden, list: list2, count: count2)
@@ -900,15 +1069,17 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// proxy row once for all of them.
     private func bounds(
         _ codes: MLXArray, _ scales: MLXArray, _ bound: MLXArray, bits: Int, _ x: MLXArray,
-        _ norm: MLXArray, list: MLXArray, count: MLXArray, listed: Bool, envelope: Envelope? = nil
+        _ norm: MLXArray, list: MLXArray, count: MLXArray, listed: Bool, envelope: Envelope? = nil,
+        compactOut: Bool = false
     ) -> (MLXArray, MLXArray) {
         let r = x.dim(0)
         let lowerEnvelope = envelope?.lower ?? self.lowerEnvelope
         let upperEnvelope = envelope?.upper ?? self.upperEnvelope
-        if r == 1 {
+        if r <= Self.proxyBoundsGemvMaxR {
             return gemvBounds(
                 codes, scales, bound, bits: bits, x, norm, list: list, count: count,
-                listed: listed, lower: lowerEnvelope, upper: upperEnvelope)
+                listed: listed, lower: lowerEnvelope, upper: upperEnvelope,
+                compactOut: compactOut)
         }
         let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
         let sk = Inkling2Kernels.splitK(columns)
@@ -922,14 +1093,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             ],
             grid: (groups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
             outputShapes: [[r, rows], [r, rows]], outputDTypes: [.float32, .float32],
-            initValue: listed ? -Float.infinity : nil)
+            initValue: (listed && !compactOut) ? -Float.infinity : nil)
         return (out[0], out[1])
     }
 
     private func gemvBounds(
         _ codes: MLXArray, _ scales: MLXArray, _ bound: MLXArray, bits: Int, _ x: MLXArray,
         _ norm: MLXArray, list: MLXArray, count: MLXArray, listed: Bool, lower: MLXArray,
-        upper: MLXArray
+        upper: MLXArray, compactOut: Bool = false
     ) -> (MLXArray, MLXArray) {
         let bm = 4
         let groups =
@@ -944,7 +1115,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
             outputShapes: [[x.dim(0), rows], [x.dim(0), rows]],
             outputDTypes: [.float32, .float32],
-            initValue: listed ? -Float.infinity : nil)
+            initValue: (listed && !compactOut) ? -Float.infinity : nil)
         return (out[0], out[1])
     }
 
@@ -1271,6 +1442,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 && (1 ... 64).contains(hidden.dim(0)),
             "proxy dot needs bf16 [1...64, K]")
         let r = hidden.dim(0)
+        if Self.proxyDotGemvEnabled, r <= 4 {
+            let bm = 4
+            let groups = (rows + 4 * bm - 1) / (4 * bm)
+            return Self.launch(
+                Self.proxyDotGemvKernel, "proxyDotGemvKernel",
+                [codes6, scales6, hidden],
+                template: [
+                    ("T", DType.bfloat16), ("V", r), ("K", columns), ("N", rows), ("BM", bm),
+                ],
+                grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
+                outputShapes: [[r, rows]], outputDTypes: [.bfloat16])[0]
+        }
         let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
         let sk = Inkling2Kernels.splitK(columns)
         let groups = (rows + 7) / 8

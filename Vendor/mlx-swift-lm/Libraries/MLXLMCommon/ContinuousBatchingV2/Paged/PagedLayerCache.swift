@@ -2731,3 +2731,88 @@ package final class CBv2ModelAttentionBucketCache {
     var rows: [UInt64: RowItems] = [:]
     var plan: Plan?
 }
+
+/// Zero-copy read-only paged context handle exposed by `PagedLayerCache` for
+/// Inkling 2 DSpark (`H-SYS-2A`), avoiding `row.snapshot()` gathers and KV copies.
+public struct CBv2DSparkPagedContext {
+    public let seg0: MLXArray
+    public let seg1: MLXArray
+    public let tables: MLXArray
+    public let voff0: Int32
+    public let voff1: Int32
+    public let writeFence: MLXArray
+    public let ctxStart: Int
+    public let ctxLen: Int
+    public let tableLen: Int
+    public let kvHeads: Int
+
+    public init(
+        seg0: MLXArray, seg1: MLXArray, tables: MLXArray,
+        voff0: Int32, voff1: Int32, writeFence: MLXArray,
+        ctxStart: Int, ctxLen: Int, tableLen: Int, kvHeads: Int
+    ) {
+        self.seg0 = seg0
+        self.seg1 = seg1
+        self.tables = tables
+        self.voff0 = voff0
+        self.voff1 = voff1
+        self.writeFence = writeFence
+        self.ctxStart = ctxStart
+        self.ctxLen = ctxLen
+        self.tableLen = tableLen
+        self.kvHeads = kvHeads
+    }
+}
+
+extension PagedLayerCache {
+    /// Exposes a single row's live segmented KV pages read-only for `Inkling2DSparkPagedSDPA`.
+    /// Returns nil when empty, multi-row, unsegmented, or spanning more than 2 segments.
+    public func dsparkReadOnlyPagedContext() -> CBv2DSparkPagedContext? {
+        guard pagedRows.count == 1 else { return nil }
+        let row = pagedRows[0]
+        let ctxLen = row.retainedCount
+        guard ctxLen > 0, !row.isReleased else { return nil }
+        let group = pool.group(row.groupKey)
+        guard let layout = group.segmentLayout else { return nil }
+        let fp = (serial: row.serial, tableVersion: row.tableVersion)
+        let segmentTables: CBv2ModelAttentionSegmentTables
+        if let cached = modelAttentionSegmentTables,
+            cached.fingerprint.count == 1, cached.fingerprint[0] == fp
+        {
+            segmentTables = cached
+        } else {
+            var ids = Set<Int>()
+            for p in row.table { ids.insert(layout.segmentIndex(page: p)) }
+            let order = ids.sorted()
+            guard !order.isEmpty, order.count <= 2,
+                order.allSatisfy({ group.segments[$0] != nil })
+            else { return nil }
+            let width = max(8, row.table.count)
+            let binding = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+            guard
+                let flat = Self.modelAttentionSegmentEntries(
+                    tables: [row.table], width: width,
+                    binding: { binding[layout.segmentIndex(page: $0)]! },
+                    localPage: { layout.localPage($0) })
+            else { return nil }
+            let tables = MLXArray(flat, [1, width])
+            segmentTables = CBv2ModelAttentionSegmentTables(
+                fingerprint: [fp], order: order, binding: binding, tables: tables)
+            modelAttentionSegmentTables = segmentTables
+        }
+        guard let tables = segmentTables.tables, !segmentTables.order.isEmpty,
+            segmentTables.order.count <= 2,
+            let seg0 = group.segments[segmentTables.order[0]]?.storage
+        else { return nil }
+        let seg1 = segmentTables.order.count > 1
+            ? (group.segments[segmentTables.order[1]]?.storage ?? seg0) : seg0
+        let v0 = seg0.size / 2
+        let v1 = seg1.size / 2
+        guard v0 <= Int(Int32.max), v1 <= Int(Int32.max) else { return nil }
+        return CBv2DSparkPagedContext(
+            seg0: seg0, seg1: seg1, tables: tables,
+            voff0: Int32(v0), voff1: Int32(v1), writeFence: group.writeFence,
+            ctxStart: row.absoluteOffset - ctxLen, ctxLen: ctxLen,
+            tableLen: max(1, row.decodeTableLength), kvHeads: row.groupKey.kvHeads)
+    }
+}

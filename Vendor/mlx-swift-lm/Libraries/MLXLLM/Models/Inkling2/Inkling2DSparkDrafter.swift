@@ -46,6 +46,16 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    /// Step-0 algebraic linearity (`u0 = bf16(block[0] + hiddenOut(latent_0))`), eliminating
+    /// Step-0's `foldWeight` projection + `base + bias` add AND 4-bit noise on `d0_1`
+    /// (`DARKBLOOM_INKLING2_DSPARK_U0_LINEAR=0` disables).
+    static let u0LinearEnabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_U0_LINEAR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
+
     /// Opt-in switches: "1", "true", "on" or "yes" turn one on; unset is off.
     static func environmentSwitch(_ name: String) -> Bool {
         let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
@@ -510,16 +520,58 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         }
         var positions: [Int] = []
         var rowContexts: [[(keys: MLXArray, values: MLXArray)]] = []
-        for (index, s) in states.enumerated() {
-            precondition(s.stagedInputCount == 0 && tokens[index].shape == [1, 1])
-            let round = beginRound(s, seed: hidden[index])
-            positions.append(round.position)
-            rowContexts.append(round.contexts)
+        var pagedContexts: [CBv2DSparkPagedContext]? = nil
+        if batch == 1, Inkling2DSparkPagedSDPA.enabled {
+            let s = states[0]
+            precondition(s.stagedInputCount == 0 && tokens[0].shape == [1, 1])
+            if let paged = s.paged {
+                precondition(
+                    hidden[0].shape == [1, 1, c.featureWidth],
+                    "Inkling2 DSpark seed hidden \(hidden[0].shape) is not [1, 1, features]")
+                s.promptOnly = false
+                s.prefixMayInstall = false
+                s.observedTokens = []
+                s.frontier = nil
+                if s.seedWritten {
+                    s.seedWritten = false
+                } else {
+                    s.pending.append(hidden[0])
+                }
+                flushContext(s)
+                let ctxs = paged.caches.compactMap { $0.dsparkReadOnlyPagedContext() }
+                if c.headDim == 128, (1 ... 8).contains(c.blockSize),
+                    ctxs.count == paged.caches.count,
+                    ctxs.allSatisfy({ $0.ctxLen > 0 && $0.seg0.dtype == model.dtype })
+                {
+                    positions = [paged.written]
+                    pagedContexts = ctxs
+                } else {
+                    positions = [paged.written]
+                    rowContexts = [
+                        paged.rows.map { row in
+                            let snap = row.snapshot()
+                            return (snap.keys, snap.values)
+                        }
+                    ]
+                }
+            }
+        }
+        if positions.isEmpty {
+            for (index, s) in states.enumerated() {
+                precondition(s.stagedInputCount == 0 && tokens[index].shape == [1, 1])
+                let round = beginRound(s, seed: hidden[index])
+                positions.append(round.position)
+                rowContexts.append(round.contexts)
+            }
         }
         let seeds = concatenated(tokens, axis: 0).asType(.int32)
         let anchors = target.dsparkNormedEmbedding(seeds).reshaped(batch, c.hiddenSize)
         let block: MLXArray
-        if batch > 1, Self.rowBlocksEnabled {
+        if let pagedContexts {
+            block = model.blockHidden(
+                anchors: anchors, positions: positions, contexts: [],
+                lastPositions: 1 ..< (depth + 1), pagedContexts: pagedContexts)
+        } else if batch > 1, Self.rowBlocksEnabled {
             block = concatenated(
                 (0 ..< batch).map { row in
                     model.blockHidden(
@@ -537,11 +589,52 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 anchors: anchors, positions: positions, contexts: contexts,
                 lastPositions: 1 ..< (depth + 1))
         }
-        let plan = model.markovPlan(
-            rows: block,
-            markovFeatures: model.markovFeatures(
-                concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth)),
-            head: head)
+        let markovFeats = model.markovFeatures(
+            concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth))
+        if selection == nil, Self.u0LinearEnabled, head.certified == nil, !Self.compiledChainEnabled {
+            // ALGO-1 Step-0 u0 Linearity on 7e37847's 1-pass proxyDot (or baseProduct):
+            // pre-folds latent_0 in FP32 into u0 before proxyDot([u0, row1, ...]),
+            // eliminating Step-0's foldWeight projection + bias add AND 4-bit noise on d0_1.
+            let context = model.markovContext(rows: block, markovFeatures: markovFeats)
+            var markov = model.initialMarkovState(batch: batch)
+            let next0 = model.markovStep(
+                state: markov, previous: seeds.reshaped(batch), context: context[0..., 0, 0...])
+            markov = next0.state
+            let u0 = model.foldedStepHidden(blockRow: block[0..., 0, 0...], latent: next0.latent)
+            let foldedRows: MLXArray
+            if depth > 1 {
+                foldedRows = concatenated(
+                    [u0.expandedDimensions(axis: 1), block[0..., 1 ..< depth, 0...]], axis: 1)
+            } else {
+                foldedRows = u0.expandedDimensions(axis: 1)
+            }
+            let base = model.markovBaseLogits(rows: foldedRows, head: head)
+            if Self.pipelinedSubmission {
+                asyncEval([block, context, next0.state, base] + states.flatMap(\.arrays))
+            }
+            let vocab = c.vocabularySize
+            let step0Logits = base[0..., 0, 0...]
+            let sliced0 = step0Logits.dim(1) == vocab ? step0Logits : step0Logits[0..., 0 ..< vocab]
+            var previous = argMax(sliced0, axis: -1).asType(.int32)
+            var drafts: [MLXArray] = [previous]
+            if depth > 1 {
+                for step in 1 ..< depth {
+                    let next = model.markovStep(
+                        state: markov, previous: previous, context: context[0..., step, 0...])
+                    markov = next.state
+                    previous = model.draftTokens(
+                        base: base[0..., step, 0...], latent: next.latent, head: head)
+                    drafts.append(previous)
+                }
+            }
+            let result = stacked(drafts, axis: 1)
+            for s in states {
+                s.stagedInputCount = depth
+                s.roots.append(result)
+            }
+            return result
+        }
+        let plan = model.markovPlan(rows: block, markovFeatures: markovFeats, head: head)
         if Self.pipelinedSubmission {
             // The engine's round submission joins these; nothing waits here.
             asyncEval(

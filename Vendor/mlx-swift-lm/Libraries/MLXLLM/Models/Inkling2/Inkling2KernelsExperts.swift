@@ -2217,6 +2217,146 @@ extension Inkling2Kernels {
         return max(1, min(v, 8))
     }()
 
+    /// 1-wave weight-shared multi-row (`2...8`) fused router: stages ONLY `ink2_w` (9.2 KB) +
+    /// `ink2_sel`/`ink2_score` (1.0 KB) = `10.2 KB <= 16 KB` (2 TGs/core on AGX!), L1-streams
+    /// `x[0..<ROWS]`, and reads router weights ONCE (-56.6 MB/round, 0 u16_diff).
+    private static let routerFusedMRKernel = MLXFast.metalKernel(
+        name: "inkling2_router_fused_mr",
+        inputNames: ["x", "w", "bias", "params", "counters"],
+        outputNames: ["indices", "weights", "selection", "logits"],
+        source: """
+            constexpr int G = E / OPG;
+            constexpr int RQ = K * int(sizeof(WT)) / 16;
+            threadgroup uint4 ink2_w[OPG * RQ];
+            threadgroup uint ink2_arrival[1];
+            threadgroup float ink2_sel[E];
+            threadgroup float ink2_score[E];
+            threadgroup float ink2_pick[TOPK];
+            threadgroup uint ink2_top[TOPK];
+            const uint tid = thread_index_in_threadgroup;
+            const uint grp = threadgroup_position_in_grid.x;
+            const device uint4* wsrc = (const device uint4*)(w + size_t(grp) * OPG * K);
+            constexpr int WPT = (OPG * RQ + NT - 1) / NT;
+            uint4 wl[WPT];
+            #pragma unroll
+            for (int j = 0; j < WPT; j++) {
+                const uint i = tid + uint(j * NT);
+                wl[j] = i < uint(OPG * RQ) ? wsrc[i] : uint4(0);
+            }
+            const float myBias = tid < uint(E) ? bias[tid] : 0.0f;
+            #pragma unroll
+            for (int j = 0; j < WPT; j++) {
+                const uint i = tid + uint(j * NT);
+                if (i < uint(OPG * RQ)) {
+                    ink2_w[i] = wl[j];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            device atomic_float* lgAll = reinterpret_cast<device atomic_float*>(logits);
+            if (tid < uint(OPG * SK)) {
+                const int o = int(tid) / SK;
+                const int sub = int(tid) % SK;
+                const threadgroup uint4* wq = ink2_w + o * RQ;
+                float a[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    a[r] = 0.0f;
+                }
+                for (int s = sub; s < K / 32; s += SK) {
+                    float wv[32];
+                    #pragma unroll
+                    for (int b = 0; b < 4; b++) {
+                        ink2e_unpack8<WT>(wq[s * 4 + b], wv + b * 8);
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; r++) {
+                        const device uint4* xq = (const device uint4*)(x + size_t(r) * K);
+                        float xv[32];
+                        #pragma unroll
+                        for (int b = 0; b < 4; b++) {
+                            ink2e_unpack8<T>(xq[s * 4 + b], xv + b * 8);
+                        }
+                        float acc = a[r];
+                        #pragma unroll
+                        for (int j = 0; j < 4; j++) {
+                            #pragma unroll
+                            for (int c = 0; c < 8; c++) {
+                                const int k = (c / 2) * 8 + 2 * j + (c & 1);
+                                acc = fma(wv[k], xv[k], acc);
+                            }
+                        }
+                        a[r] = acc;
+                    }
+                }
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    const float total = ink2e_chain_total<SK>(a[r]);
+                    if (sub == 0) {
+                        atomic_store_explicit(
+                            &lgAll[size_t(r) * E + grp * OPG + o], total, memory_order_relaxed);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
+            if (tid == 0) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                ink2_arrival[0] = atomic_fetch_add_explicit(&both[uint(SLOT) * 8u], 1u, memory_order_relaxed);
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (ink2_arrival[0] != uint(G - 1)) {
+                return;
+            }
+            if (tid == 0) {
+                atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
+                atomic_store_explicit(&both[8u], 0u, memory_order_relaxed);
+            }
+            for (int r = 0; r < ROWS; r++) {
+                if (tid < uint(E)) {
+                    const float xval = atomic_load_explicit(&lgAll[size_t(r) * E + tid], memory_order_relaxed);
+                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xval)));
+                    const float score = xval < 0.0f ? y : 1.0f - y;
+                    const float sel = score + myBias;
+                    selection[size_t(r) * E + tid] = sel;
+                    ink2_sel[tid] = metal::isnan(sel) ? -INFINITY : sel;
+                    ink2_score[tid] = score;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < uint(E)) {
+                    const float v = ink2_sel[tid];
+                    int rank = 0;
+                    for (int j = 0; j < E; j++) {
+                        const float u = ink2_sel[j];
+                        rank += (u > v || (u == v && j < int(tid))) ? 1 : 0;
+                    }
+                    if (rank < TOPK) {
+                        ink2_top[rank] = tid;
+                        ink2_pick[rank] = ink2_score[tid];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0) {
+                    float total = 0.0f;
+                    for (int k = 0; k < TOPK; k++) {
+                        total += ink2_pick[k];
+                    }
+                    total += params[1];
+                    for (int k = 0; k < TOPK; k++) {
+                        indices[size_t(r) * TOPK + k] = ink2_top[k];
+                        weights[size_t(r) * TOPK + k] = ink2_pick[k] / total * params[0];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """,
+        header: expertsGemvHeader,
+        mutableInputs: ["counters"])
+
+    /// Weight-shared 1-wave multi-row fused router (`DARKBLOOM_INKLING2_ROUTER_MR=0` off).
+    nonisolated(unsafe) static var fusedRouterMultiRow =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_MR"] != "0"
+
     /// `DARKBLOOM_INKLING2_FUSED_ROUTER=0` keeps the router product plus the
     /// select kernel at one row.
     nonisolated(unsafe) static var fusedRouter =
@@ -2293,6 +2433,27 @@ extension Inkling2Kernels {
         else { return nil }
         let threads = max(128, (experts + 31) / 32 * 32)
         let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+        if fusedRouterMultiRow && rows >= 2 && rank {
+            var mrKey = LaunchKey(
+                kernel: 57, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
+            mrKey.d = 2 * opg + 100 * slot + 1000 * rows
+            let mrLaunch = launches.launch(mrKey) {
+                routerFusedMRKernel.prepare(
+                    template: [
+                        ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
+                        ("TOPK", topK), ("OPG", opg), ("NT", threads), ("SLOT", slot),
+                        ("ROWS", rows),
+                    ],
+                    grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
+                    outputShapes: [[rows, topK], [rows, topK], [rows, experts], [rows, experts]],
+                    outputDTypes: [.uint32, .float32, .float32, .float32])
+            }
+            let out = mrLaunch([
+                x, w, router.bias.asType(.float32), constants.routeParams(router.routeScale),
+                counters,
+            ])
+            return (out[0], out[1], out[2])
+        }
         var key = LaunchKey(
             kernel: 52, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
         key.d = (rank ? 1 : 0) + 2 * opg + 100 * slot + 1000 * rows
