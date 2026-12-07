@@ -69,7 +69,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     package func advanceGLM5NextOffsets(by count: Int) {
         precondition(glm5NextModelBinding != nil)
-        cachedPositionOffsets = cachedPositionOffsets + Int32(count)
+        if let cached = cachedPositionOffsets {
+            cachedPositionOffsets = cached + Int32(count)
+        }
     }
     /// Optional attention-logit soft cap. Not part of the contract's
     /// `updateAndAttend` signature, so it is layer-cache configuration
@@ -83,22 +85,25 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     private var pagedRows: [PagedSequenceKV] = []
 
-    // Per-row absolute RoPE offsets `[B]` (int32, device array). REBUILT from
-    // host integers only on membership changes (`setRows`); ADVANCED
-    // on-device (`+ L`) inside `updateAndAttend`, mirroring `CBv2LayerCache`.
-    // The step loop therefore never uploads a fresh host array per layer per
-    // step, and never syncs — the model reads this each step and feeds it
-    // into the forward graph, which the step's `asyncEval` collapses so the
-    // lazy `+ L` chain cannot grow O(steps).
-    private var cachedPositionOffsets: MLXArray = MLXArray([] as [Int32])
+    // Per-row absolute RoPE offsets `[B]` (int32, device array). Lazily
+    // materialized on first read of `positionOffsets` so models that read
+    // host offsets directly (such as Inkling 2) pay zero host uploads and zero
+    // per-layer GPU `+ L` kernels. When materialized, advances on-device in
+    // lockstep with `hostPositionOffsets` and resets to nil on `setRows`.
+    private var cachedPositionOffsets: MLXArray? = nil
     /// Item 25: the host values `cachedPositionOffsets` holds once evaluated,
     /// advanced in lockstep with every device advance. A per-step frontier
     /// check reads these instead of syncing the device array per layer.
     public private(set) var hostPositionOffsets: [Int32] = []
 
     private func advancePositionOffsets(by length: Int) {
-        cachedPositionOffsets = cachedPositionOffsets + Int32(length)
-        hostPositionOffsets = hostPositionOffsets.map { $0 + Int32(length) }
+        if let cached = cachedPositionOffsets {
+            cachedPositionOffsets = cached + Int32(length)
+        }
+        let delta = Int32(length)
+        for index in hostPositionOffsets.indices {
+            hostPositionOffsets[index] &+= delta
+        }
     }
     /// Times `positionOffsets` was rebuilt from host integers (test hook);
     /// must only move on batch membership changes, never inside the step loop.
@@ -312,6 +317,15 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// join = append a row object, leave = drop it — no storage moves.
     /// (Contract `CBv2AttendingLayerCache.setRows` — the canonical binding.)
     public func setRows(_ rows: [CBv2SequenceKV]) {
+        if kind.headDim == kind.valueHeadDim, kind.sharesKVWithLayer == nil,
+            rows.count == 1, pagedRows.count == 1, rows[0] === pagedRows[0],
+            prefillMirrors.isEmpty, qwen4IndexKeys == nil, pagedRows[0].qwen4IndexKeys == nil
+        {
+            retainedQuantizedViews = []
+            retainedPrefillKV = []
+            rebuildPositionOffsets()
+            return
+        }
         if kind.headDim != kind.valueHeadDim {
             let valid = rows.allSatisfy { row in
                 guard let row = row as? PagedSequenceKV else { return false }
@@ -367,13 +381,22 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// the tokens about to be processed (snapshot semantics). KV-shared
     /// layers own no rows, so their own value is empty (they reuse the
     /// source layer's pre-update capture).
-    public var positionOffsets: MLXArray { cachedPositionOffsets }
+    public var positionOffsets: MLXArray {
+        if let cached = cachedPositionOffsets { return cached }
+        let built = MLXArray(hostPositionOffsets)
+        cachedPositionOffsets = built
+        return built
+    }
 
     private func rebuildPositionOffsets() {
         positionOffsetsHostRebuilds += 1
         CBv2CoreInstrumentation.recordPositionOffsetsHostRebuild()
-        hostPositionOffsets = pagedRows.map { Int32($0.absoluteOffset) }
-        cachedPositionOffsets = MLXArray(hostPositionOffsets)
+        hostPositionOffsets.removeAll(keepingCapacity: true)
+        hostPositionOffsets.reserveCapacity(pagedRows.count)
+        for row in pagedRows {
+            hostPositionOffsets.append(Int32(row.absoluteOffset))
+        }
+        cachedPositionOffsets = nil
     }
 
     // MARK: - Attention
@@ -451,7 +474,11 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     }
 
     private func finishAttentionCall(_ output: MLXArray) -> MLXArray {
-        pool.activeAttentionWork?.retainRoots([output, cachedPositionOffsets])
+        if let offsets = cachedPositionOffsets {
+            pool.activeAttentionWork?.retainRoots([output, offsets])
+        } else {
+            pool.activeAttentionWork?.retainRoots([output])
+        }
         return output
     }
 
@@ -482,6 +509,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             roots.append(k)
             roots.append(v)
         }
+        pool.group(pool.groupKey(forLayer: layerIndex)).lastWriteLayerIndex = layerIndex
         rebuildPositionOffsets()
         retainedPrefillKV = []
         // The slab mutation is represented by the group's write fence, not
@@ -694,6 +722,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             let rowValues = b == 1 ? values : values[index ..< (index + 1)]
             row.write(keys: rowKeys.squeezed(axis: 0), values: rowValues.squeezed(axis: 0))
         }
+        pool.group(pool.groupKey(forLayer: layerIndex)).lastWriteLayerIndex = layerIndex
         retainedPrefillKV = []
         kvOnlyPromptWritesForTesting += 1
         advancePositionOffsets(by: keys.dim(2))
@@ -735,6 +764,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 views.append((kv.keys, kv.values))
             }
         }
+        pool.group(pool.groupKey(forLayer: layerIndex)).lastWriteLayerIndex = layerIndex
         advancePositionOffsets(by: length)
         return views
     }
@@ -1050,6 +1080,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 seqinfoCache: segmentDecodeReference ? nil : pool.segmentSeqinfo
             ).expandedDimensions(axis: 2)
             let output = result.dtype == queries.dtype ? result : result.asType(queries.dtype)
+            group.lastWriteLayerIndex = layerIndex
             metadata?.finishPaged(
                 group: group, kernelOutputDType: result.dtype, output: output,
                 dispatch: "paged_segmented_decode")
@@ -1096,6 +1127,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         // gathers) consume it and order after this dispatch's writes.
         if let nextFence {
             group.writeFence = nextFence
+            group.lastWriteLayerIndex = layerIndex
         }
         // [B, QH, D] -> [B, QH, 1, D], back in the model dtype.
         var result = out.expandedDimensions(axis: 2)
@@ -1413,6 +1445,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     private func prefillKVWritingChunk(
         row: PagedSequenceKV, chunkKeys: MLXArray, chunkValues: MLXArray, dtype: DType
     ) -> PrefillKV {
+        pool.group(row.groupKey).lastWriteLayerIndex = layerIndex
         let queryStart = row.absoluteOffset
         let chunkLength = chunkKeys.dim(2)
         let rowKeys = chunkKeys.squeezed(axis: 0)
@@ -1866,11 +1899,21 @@ extension PagedLayerCache: KVCache {
     public func innerState() -> [MLXArray] {
         guard !pool.writeValidation.isFaulted else { return [] }
         guard kind.sharesKVWithLayer == nil, !pagedRows.isEmpty else {
-            return [cachedPositionOffsets]
+            return cachedPositionOffsets.map { [$0] } ?? []
         }
-        var arrays = [
-            cachedPositionOffsets, pool.group(pool.groupKey(forLayer: layerIndex)).writeFence,
-        ]
+        let groupKey = pool.groupKey(forLayer: layerIndex)
+        let group = pool.group(groupKey)
+        let ownsFence =
+            group.lastWriteLayerIndex == layerIndex
+            || (group.lastWriteLayerIndex < 0 && pool.isFirstLayer(layerIndex, forGroup: groupKey))
+        if cachedPositionOffsets == nil, prefillMirrors.isEmpty, pagedRows.count == 1,
+            pagedRows[0].nativeRecentEvaluationRoots.isEmpty
+        {
+            return ownsFence ? [group.writeFence] : []
+        }
+        var arrays: [MLXArray] = []
+        if let offsets = cachedPositionOffsets { arrays.append(offsets) }
+        if ownsFence { arrays.append(group.writeFence) }
         // The mirror's in-place writes ride the step evaluation, as a
         // contiguous row's buffer does, so the next chunk's update can donate.
         for mirror in prefillMirrors.values {
@@ -1952,7 +1995,7 @@ extension PagedLayerCache: CBv2Qwen4BatchScopeProviding {
             view.setRetainsChunkForBorrowers(retainsChunkForBorrowers)
             view.mtpSerializesRectangularAttention = mtpSerializesRectangularAttention
             view.pagedRows = [row]
-            view.cachedPositionOffsets = cachedPositionOffsets[index ..< index + 1]
+            view.cachedPositionOffsets = cachedPositionOffsets.map { $0[index ..< index + 1] }
             view.hostPositionOffsets = [hostPositionOffsets[index]]
             _ = CBv2Qwen4IndexerBind.restore(view, from: row)
             return view
@@ -2259,14 +2302,19 @@ extension PagedLayerCache {
         var gatheredWrite = false
         let pages: CBv2ModelAttentionPages
         if let layout = group.segmentLayout {
-            let fingerprint = rows.map { (serial: $0.serial, tableVersion: $0.tableVersion) }
             let segmentTables: CBv2ModelAttentionSegmentTables
             if let cached = modelAttentionSegmentTables,
-                cached.fingerprint.count == fingerprint.count,
-                zip(cached.fingerprint, fingerprint).allSatisfy({ $0 == $1 })
+                cached.fingerprint.count == rows.count,
+                (rows.count == 1
+                    ? (cached.fingerprint[0].serial == rows[0].serial
+                        && cached.fingerprint[0].tableVersion == rows[0].tableVersion)
+                    : zip(cached.fingerprint, rows).allSatisfy({
+                        $0.serial == $1.serial && $0.tableVersion == $1.tableVersion
+                    }))
             {
                 segmentTables = cached
             } else {
+                let fingerprint = rows.map { (serial: $0.serial, tableVersion: $0.tableVersion) }
                 // The segments the rows' pages live in. A fused write's slot is
                 // in one of those pages (checked against the tables above); the
                 // union with the write targets makes their segments explicit.
@@ -2293,7 +2341,14 @@ extension PagedLayerCache {
                     fingerprint: fingerprint, order: order, binding: binding, tables: tables)
                 modelAttentionSegmentTables = segmentTables
             }
-            let storages = segmentTables.order.compactMap { group.segments[$0]?.storage }
+            let storages: [MLXArray]
+            if segmentTables.order.count == 1,
+                let sole = group.segments[segmentTables.order[0]]?.storage
+            {
+                storages = [sole]
+            } else {
+                storages = segmentTables.order.compactMap { group.segments[$0]?.storage }
+            }
             if let tables = segmentTables.tables, storages.count == segmentTables.order.count {
                 pages = CBv2ModelAttentionPages(
                     storage: .segments(storages), tables: tables, rows: descriptors,
@@ -2332,6 +2387,7 @@ extension PagedLayerCache {
 
         let result = kernel(pages)
         group.writeFence = result.writeFence
+        group.lastWriteLayerIndex = layerIndex
         if gatheredWrite {
             // Slots were reserved but the kernel read a gathered copy: scatter the
             // tokens into their reserved pages behind the kernel's fence.
@@ -2432,6 +2488,27 @@ extension PagedLayerCache {
         let s = pool.config.pageSize
         let kvHeads = group.key.kvHeads
         let headDim = group.key.headDim
+        if rows.count == 1 {
+            let row = rows[0]
+            let start = starts[0]
+            let lowest = window.map { max(row.baseOffset, start - $0 + 1) } ?? row.baseOffset
+            if start <= lowest {
+                let cached: (slab: MLXArray, tables: MLXArray)
+                if let existing = group.emptyGatheredSlab {
+                    cached = existing
+                } else {
+                    let slab = MLXArray.zeros([2, kvHeads, s, headDim], dtype: group.dtype)
+                    let tables = MLXArray([Int32(1), 0, 0, 0, 0, 0, 0, 0], [1, 8])
+                    cached = (slab, tables)
+                    group.emptyGatheredSlab = cached
+                }
+                return CBv2ModelAttentionPages(
+                    storage: .slab(keys: cached.slab, values: cached.slab),
+                    tables: cached.tables,
+                    rows: [.init(queryStart: start, base: row.baseOffset, tableLength: 1)],
+                    window: window, writeFence: group.writeFence, writesTokens: false)
+            }
+        }
         let zeroPage = MLXArray.zeros([1, kvHeads, s, headDim], dtype: group.dtype)
         var keyPages: [MLXArray] = [zeroPage]
         var valuePages: [MLXArray] = [zeroPage]

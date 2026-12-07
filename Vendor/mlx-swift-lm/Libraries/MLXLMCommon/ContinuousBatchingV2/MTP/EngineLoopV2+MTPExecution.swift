@@ -71,6 +71,7 @@ extension EngineLoopV2 {
         demoteAllRounds: Bool,
         launchNanos: UInt64
     ) -> [CBv2MTPRowWork] {
+        if demoteAllRounds { mtp.discardPrelaunchedDraft() }
         // Native page growth evaluates real buffers. Resolve it BEFORE the
         // metadata commit, then classify only successful rows under that lock.
         var preparedNativeRows: Set<CBv2RequestID>?
@@ -424,6 +425,13 @@ extension EngineLoopV2 {
                 tokens: row.count, packed: false, vision: visionChunk,
                 stripe: !visionChunk && row.count > scheduler.config.prefillChunkSize,
                 launchNanos: launchNanos)
+            let certified: CBv2CertifiedTokenRequest? =
+                row.samples && !visionChunk
+                ? prefillCertifiedTokenRequest(
+                    for: rec,
+                    otherLogitReaders: prefillCarryMargins
+                        && !mtp.requiresTargetOnlyMedia(rec.request))
+                : nil
             if visionChunk, let multimodal {
                 let forward = try multimodalChunkForward(
                     tokens: inputs, start: row.start, count: row.count,
@@ -439,20 +447,24 @@ extension EngineLoopV2 {
                 // work too; they cannot start a partial assistant history.
                 if recurrentPrefill {
                     // Exactly `executeMixed`'s recurrent prompt chunk.
-                    let forward = try targetForward(
-                        tokens: inputs, caches: caches, ids: [rec.id],
-                        positionIds: rec.request.positionState?.promptSlice(
-                            row.start ..< row.start + row.count),
-                        requirement: requirement)
+                    let forward = try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        try targetForward(
+                            tokens: inputs, caches: caches, ids: [rec.id],
+                            positionIds: rec.request.positionState?.promptSlice(
+                                row.start ..< row.start + row.count),
+                            requirement: requirement)
+                    }
                     output = forward.logits
                     cacheInnerState.append(contentsOf: forward.innerState)
                     recurrentEvaluations.merge(forward.recurrent) { _, _ in
                         preconditionFailure("duplicate recurrent evaluation")
                     }
                 } else {
-                    output = try prefillOutput(
-                        tokens: inputs, inputEmbeddings: nil, caches: caches,
-                        requirement: requirement)
+                    output = try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        try prefillOutput(
+                            tokens: inputs, inputEmbeddings: nil, caches: caches,
+                            requirement: requirement)
+                    }
                 }
             } else if mtp.tracksPersistentHistory,
                 let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
@@ -468,10 +480,12 @@ extension EngineLoopV2 {
                 let positions = rec.request.positionState?.promptSlice(
                     row.start ..< row.start + row.count)
                 let forward = try withQwen4PositionScope(ids: [rec.id], positionIds: positions) {
-                    try checkedModelForward(phase: .prefill) {
-                        recurrentModel.forwardWithHiddenForPrefill(
-                            tokens: inputs, caches: caches, recurrentState: [evaluation],
-                            positionIds: positions, requirement: requirement)
+                    try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        try checkedModelForward(phase: .prefill) {
+                            recurrentModel.forwardWithHiddenForPrefill(
+                                tokens: inputs, caches: caches, recurrentState: [evaluation],
+                                positionIds: positions, requirement: requirement)
+                        }
                     }
                 }
                 output = narrowPrefillOutput(forward.logits, requirement: requirement)
@@ -486,9 +500,11 @@ extension EngineLoopV2 {
             } else if recurrentPrefill {
                 let positions = rec.request.positionState?.promptSlice(
                     row.start ..< row.start + row.count)
-                let forward = try targetForward(
-                    tokens: inputs, caches: caches, ids: [rec.id],
-                    positionIds: positions, phase: .prefill)
+                let forward = try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                    try targetForward(
+                        tokens: inputs, caches: caches, ids: [rec.id],
+                        positionIds: positions, phase: .prefill)
+                }
                 output = narrowPrefillOutput(forward.logits, requirement: requirement)
                 cacheInnerState.append(contentsOf: forward.innerState)
                 recurrentEvaluations.merge(forward.recurrent) { _, _ in
@@ -496,12 +512,14 @@ extension EngineLoopV2 {
                 }
             } else if mtp.tracksPersistentHistory {
                 let prefill = mtp.model as? any CBv2MTPPrefillSteppableModel
-                let forward = try checkedModelForward(phase: .prefill) {
-                    if let prefill {
-                        return prefill.forwardWithHiddenForPrefill(
-                            tokens: inputs, caches: caches, requirement: requirement)
+                let forward = try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                    try checkedModelForward(phase: .prefill) {
+                        if let prefill {
+                            return prefill.forwardWithHiddenForPrefill(
+                                tokens: inputs, caches: caches, requirement: requirement)
+                        }
+                        return mtp.model.forwardWithHidden(tokens: inputs, caches: caches)
                     }
-                    return mtp.model.forwardWithHidden(tokens: inputs, caches: caches)
                 }
                 // The opt-in seam projects only the required rows already.
                 // Legacy targets still return full [B,L,vocab] logits.
@@ -511,9 +529,11 @@ extension EngineLoopV2 {
                     : forward.logits
                 observedHidden = forward.lastHidden
             } else {
-                output = try prefillOutput(
-                    tokens: inputs, inputEmbeddings: nil, caches: caches,
-                    requirement: requirement)
+                output = try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                    try prefillOutput(
+                        tokens: inputs, inputEmbeddings: nil, caches: caches,
+                        requirement: requirement)
+                }
             }
             if let observedHidden,
                 try observeCommittedTarget(row: row, tokens: inputs, hidden: observedHidden),
@@ -534,27 +554,33 @@ extension EngineLoopV2 {
             }
             cacheInnerState.append(contentsOf: eagerCacheInnerState(caches))
             if row.samples {
-                if logitDiagnostic != nil,
-                    let packet = makeLogitDiagnostic(
-                        logits: output[0], requestID: rec.id, outputIndex: rec.generatedTokenCount,
-                        phase: "prefill", batchIndex: 0, batchSize: 1,
-                        seedToken: slice.last, cacheOffset: diagnosticOffset)
-                {
-                    diagnostics.append(packet)
-                }
-                if let capture = prefillFrontierCapture() {
-                    capture(rec.id, output[0])
-                }
-                prefillNonFinite[rec.id] = CBv2NonFiniteLogits.flags(output)
-                prefillSampled[rec.id] = sampler.sample(
-                    logits: output,
-                    params: [rec.request.sampling],
-                    requestIDs: [rec.id],
-                    stepIndex: stepCount,
-                    pendingSampledTokens: nil,
-                    rowContext: { [Self.samplerRow(rec)] })
-                if let stepLogprobs = sampler.takeStepLogprobs() {
-                    logprobSegments.append(stepLogprobs)
+                if let certified, let tokens = certified.tokens, let flags = certified.nonFinite {
+                    prefillSampled[rec.id] = tokens
+                    prefillNonFinite[rec.id] = flags
+                    noteCertifiedStep(certified)
+                } else {
+                    if logitDiagnostic != nil,
+                        let packet = makeLogitDiagnostic(
+                            logits: output[0], requestID: rec.id, outputIndex: rec.generatedTokenCount,
+                            phase: "prefill", batchIndex: 0, batchSize: 1,
+                            seedToken: slice.last, cacheOffset: diagnosticOffset)
+                    {
+                        diagnostics.append(packet)
+                    }
+                    if let capture = prefillFrontierCapture() {
+                        capture(rec.id, output[0])
+                    }
+                    prefillNonFinite[rec.id] = CBv2NonFiniteLogits.flags(output)
+                    prefillSampled[rec.id] = sampler.sample(
+                        logits: output,
+                        params: [rec.request.sampling],
+                        requestIDs: [rec.id],
+                        stepIndex: stepCount,
+                        pendingSampledTokens: nil,
+                        rowContext: { [Self.samplerRow(rec)] })
+                    if let stepLogprobs = sampler.takeStepLogprobs() {
+                        logprobSegments.append(stepLogprobs)
+                    }
                 }
             } else {
                 prefillEvalTargets.append(output)
@@ -563,6 +589,7 @@ extension EngineLoopV2 {
 
         try CBv2NativePagedMTPWork.current?.finishOrdinaryConstruction()
         let verifyRows = work.filter { $0.carry != nil }
+        if verifyRows.isEmpty { mtp.discardPrelaunchedDraft() }
         let verify = try mtpBuildVerifyGraph(
             verifyRows, driver: mtp, cacheInnerState: &cacheInnerState)
 
@@ -760,6 +787,7 @@ extension EngineLoopV2 {
         for row in verifyRows {
             let state = kvStates[row.rec.id]!
             let carry = row.carry!
+            let storageRows = state.compactMap { $0 }
             if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
@@ -783,18 +811,18 @@ extension EngineLoopV2 {
                 captured.append((slidingRow, slidingSnapshot.keys, slidingSnapshot.values))
             } else {
                 precondition(
-                    state.compactMap { $0 }.allSatisfy { $0.absoluteOffset == carry.kvOffset },
+                    storageRows.allSatisfy { $0.absoluteOffset == carry.kvOffset },
                     "CBv2 request-stateful MTP target KV is not aligned with its carry")
             }
             rowMetadata.append(
                 CBv2MTPRoundInFlight.VerifyRow(
-                    id: row.rec.id, storageRows: state.compactMap { $0 },
+                    id: row.rec.id, storageRows: storageRows,
                     assistantState:
                         mtp.usesRequestStatefulDrafter
                         ? mtp.takeAssistantState(for: row.rec.id) : nil,
                     freeSpan: mtpFreeSpan(row.rec)))
             if let assistantState = rowMetadata.last?.assistantState,
-                let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
+                mtp.drafter is any CBv2MTPRequestStatefulDrafter
             {
                 retainNativeWork([], owners: [assistantState])
                 try mtp.configureAssistantState(
@@ -814,6 +842,7 @@ extension EngineLoopV2 {
         var draftSteps: [MLXArray] = []
         draftSteps.reserveCapacity(k)
         var assistantEvalTargets: [MLXArray] = []
+        let prelaunchedDraftIDs: MLXArray?
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states = rowMetadata.map { row -> any CBv2MTPRequestState in
                 guard let state = row.assistantState else {
@@ -821,29 +850,45 @@ extension EngineLoopV2 {
                 }
                 return state
             }
-            let seeds = (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
-            let ids: MLXArray
-            if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
-                let selection = mtpCoupledBlockSelection(
-                    verifyRows, rowMetadata: rowMetadata, driver: mtp)
+            let detachedStates = zip(rowMetadata, states).map { (id: $0.id, state: $1) }
+            if let prelaunched = mtp.takePrelaunchedDraft(
+                rowIDs: rowMetadata.map(\.id), seedTokens: seedTokens, k: k,
+                detachedStates: detachedStates)
             {
-                ids = coupled.draftBlock(
-                    tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k,
-                    selection: selection)
+                // Draft block was already submitted to the GPU at the top of
+                // the previous round's finalize; consume it directly.
+                prelaunchedDraftIDs = prelaunched.draftIDs
+                draftSteps = prelaunched.draftSteps
+                assistantEvalTargets.append(contentsOf: prelaunched.evalTargets)
+                mtp.recordEarlyDraftSubmission()
             } else {
-                ids = blockDrafter.draftBlock(
-                    tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
+                prelaunchedDraftIDs = nil
+                let seeds = (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
+                let ids: MLXArray
+                if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
+                    let selection = mtpCoupledBlockSelection(
+                        verifyRows, rowMetadata: rowMetadata, driver: mtp)
+                {
+                    ids = coupled.draftBlock(
+                        tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k,
+                        selection: selection)
+                } else {
+                    ids = blockDrafter.draftBlock(
+                        tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
+                }
+                let evalTargets =
+                    [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
+                retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
+                try requireNativeWork()
+                asyncEval(evalTargets)
+                try nativeWorkSubmitted()
+                mtp.recordEarlyDraftSubmission()
+                assistantEvalTargets.append(contentsOf: evalTargets)
+                for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
             }
-            let evalTargets =
-                [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
-            retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
-            try requireNativeWork()
-            asyncEval(evalTargets)
-            try nativeWorkSubmitted()
-            mtp.recordEarlyDraftSubmission()
-            assistantEvalTargets.append(contentsOf: evalTargets)
-            for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
         } else if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
+            prelaunchedDraftIDs = nil
+            mtp.discardPrelaunchedDraft()
             var currentTokens = (0 ..< batch).map {
                 seedColumn[$0 ..< $0 + 1, 0...]
             }
@@ -894,6 +939,8 @@ extension EngineLoopV2 {
                 currentHidden = nextHiddens
             }
         } else {
+            prelaunchedDraftIDs = nil
+            mtp.discardPrelaunchedDraft()
             let prepared = mtp.drafter.prepare(rows: captures)
             let coupled = (mtp.drafter as? any CBv2MTPCoupledStepDrafter).flatMap { drafter in
                 mtpCoupledBlockSelection(verifyRows, rowMetadata: rowMetadata, driver: mtp)
@@ -926,7 +973,7 @@ extension EngineLoopV2 {
                 draftHidden = nextHidden
             }
         }
-        let draftIDs = stacked(draftSteps, axis: 1)
+        let draftIDs = prelaunchedDraftIDs ?? stacked(draftSteps, axis: 1)
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
                 "v2.mtp.draft.build", seconds: CFAbsoluteTimeGetCurrent() - draftStart)

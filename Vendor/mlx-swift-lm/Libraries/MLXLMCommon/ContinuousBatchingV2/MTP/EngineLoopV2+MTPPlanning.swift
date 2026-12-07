@@ -182,7 +182,10 @@ extension EngineLoopV2 {
     /// Every storage-owning row must support value-exact multi-token writes
     /// and rollback. Kept internal for backend contract tests.
     static func mtpStorageEligible(_ state: [CBv2SequenceKV?]) -> Bool {
-        state.allSatisfy { $0?.supportsSpeculativeWrites ?? true }
+        for row in state {
+            if let sequence = row, !sequence.supportsSpeculativeWrites { return false }
+        }
+        return true
     }
 
     private enum CBv2MTPPlanAction {
@@ -386,6 +389,15 @@ extension EngineLoopV2 {
                     }.min() ?? 0
             }
             lower(to: marginalDepth, reason: "marginal_policy")
+        }
+        if depth > 0, mtp.usesAdaptiveFixedDepth, !eligibleRows.isEmpty {
+            let adaptive = mtp.selectAdaptiveFixedDepth(
+                for: eligibleRows.map(\.id),
+                offeredDepth: depth,
+                remainingTokens: eligibleRows.map {
+                    $0.request.maxTokens - $0.generatedTokenCount
+                })
+            lower(to: adaptive, reason: "adaptive_fixed")
         }
         if depth > 0 {
             lower(

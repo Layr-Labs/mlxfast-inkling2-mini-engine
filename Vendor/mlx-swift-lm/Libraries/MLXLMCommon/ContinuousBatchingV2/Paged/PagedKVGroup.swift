@@ -39,6 +39,13 @@ final class PagedKVGroup {
     /// Latest fence of the group's bulk-write chain (`[1]` int32). Gathers
     /// consume it so page reads order after every prior bulk write.
     var writeFence: MLXArray
+    /// Most recent layer index that mutated `writeFence` (or `-1` if none yet),
+    /// so `PagedLayerCache.innerState()` emits each group's fence once instead
+    /// of once per layer sharing the group.
+    var lastWriteLayerIndex: Int = -1
+    /// Cached empty gathered slab & table for single-row fresh prefill chunks
+    /// (`start == baseOffset`), avoiding 48x zero-fill + concat allocations.
+    var emptyGatheredSlab: (slab: MLXArray, tables: MLXArray)?
     /// Free pages and the choice of the next one (`PagedKVFreePages`).
     private var freePages: PagedKVFreePages
     var freeList: [Int32] { freePages.elements }
