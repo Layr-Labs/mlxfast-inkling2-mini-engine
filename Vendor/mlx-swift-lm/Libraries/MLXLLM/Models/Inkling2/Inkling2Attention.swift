@@ -55,6 +55,14 @@ public protocol Inkling2StepState: AnyObject {
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray
 }
 
+extension Inkling2StepState {
+    /// Whether `attend` consumes `inputs.relativeLogits` rather than factoring
+    /// `relativeStates @ relativeProjection` in-kernel.
+    var needsRelativeLogits: Bool {
+        !((self as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore)
+    }
+}
+
 public enum Inkling2ReferenceAttention {
     /// `eager_attention_forward` with the relative bias (distance `< extent` only),
     /// the causal/window mask and the sink column, over explicit keys. FP32
@@ -375,10 +383,8 @@ final class Inkling2Attention: Module {
         let relativeStates =
             Inkling2ProjectionFusion.clip(relativeProducts, relativeClip, tau: tau)
             ?? logScaled(relativeClip(relativeProducts.reshaped(b, l, heads, -1)))
-        let needsRelLogits =
-            !((state as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore)
         let relativeLogits =
-            needsRelLogits
+            state.needsRelativeLogits
             ? Inkling2RowExact.matmul(
                 relativeStates, transposedWeight: relativeProjection.proj.T
             ).transposed(0, 2, 1, 3)
@@ -420,10 +426,11 @@ final class Inkling2Attention: Module {
                 isPrefill: Inkling2PrefillStep.active))
         let gateLogits = products?.gate ?? project(outputGate, x)
         let gated =
-            Inkling2Fused.active
-            ? Inkling2Fused.outputGate(attended, gate: gateLogits)
-            : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
-                .asType(attended.dtype)
+            Inkling2StageFusion.outputGate(attended, gate: gateLogits)
+            ?? (Inkling2Fused.active
+                ? Inkling2Fused.outputGate(attended, gate: gateLogits)
+                : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
+                    .asType(attended.dtype))
         return project(outputProjection, gated)
     }
 

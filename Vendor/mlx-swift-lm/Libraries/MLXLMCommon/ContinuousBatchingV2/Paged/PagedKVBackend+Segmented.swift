@@ -33,7 +33,8 @@ extension PagedKVBackend {
                 segmentSizeBytes: servingSegmentBytes,
                 layerDTypes: layerDTypes,
                 quantization: quantization,
-                nativeLayerIndices: nativeLayerIndices),
+                nativeLayerIndices: nativeLayerIndices,
+                hostZeroedSegments: true),
             slabCommitment: .atFirstAdmission,
             residentPrefixCache: residentPrefixCache)
     }

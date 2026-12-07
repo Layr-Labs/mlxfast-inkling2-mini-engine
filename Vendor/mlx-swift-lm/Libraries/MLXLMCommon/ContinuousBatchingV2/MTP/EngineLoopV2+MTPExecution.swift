@@ -4,6 +4,26 @@
 
 import Foundation
 import MLX
+import MLXFast
+
+/// Fuses non-finite target invalidation (`flags[j] != 0 ? -1 : targets[j]`) and
+/// `[drafts, targets]` concatenation into one op so the acceptance packet rides
+/// the final target command buffer instead of splitting a tiny trailing CB.
+private let cbv2MTPAcceptancePacketKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_acceptance_packet",
+    inputNames: ["drafts", "targets", "flags"],
+    outputNames: ["packet"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]);
+        if (i < d) {
+            packet[i] = drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            packet[i] = flags[j] != 0 ? -1 : targets[j];
+        }
+        """)
 
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
@@ -156,7 +176,8 @@ extension EngineLoopV2 {
 
         // Plain and seed rows share one eager [B, 1] target batch. Seed rows
         // retain the pre-norm hidden; logits remain identical to plain eager.
-        let decodeRows = work.filter(\.isDecode)
+        let singleVerify = work.count == 1 && work[0].carry != nil
+        let decodeRows: [CBv2MTPRowWork] = singleVerify ? [] : work.filter(\.isDecode)
         var decodeSampled: MLXArray?
         var decodeNonFinite: MLXArray?
         var seedRows: [(id: CBv2RequestID, decodeIndex: Int)] = []
@@ -401,9 +422,9 @@ extension EngineLoopV2 {
         // A prompt finishing with no other row decoding decodes alone next
         // plan, where its first round's depth policy reads this margin.
         let prefillCarryMargins =
-            mtp.usesMarginalPolicy && decodeRows.isEmpty
+            !singleVerify && mtp.usesMarginalPolicy && decodeRows.isEmpty
             && work.filter { !$0.isDecode && $0.samples }.count == 1
-        for row in work where !row.isDecode && row.carry == nil {
+        for row in work where !singleVerify && !row.isDecode && row.carry == nil {
             let rec = row.rec
             let slice = rec.tokens[row.start ..< row.start + row.count]
             let inputs = MLXArray(slice.map(Int32.init)).reshaped([1, row.count])
@@ -562,7 +583,7 @@ extension EngineLoopV2 {
         }
 
         try CBv2NativePagedMTPWork.current?.finishOrdinaryConstruction()
-        let verifyRows = work.filter { $0.carry != nil }
+        let verifyRows = singleVerify ? work : work.filter { $0.carry != nil }
         let verify = try mtpBuildVerifyGraph(
             verifyRows, driver: mtp, cacheInnerState: &cacheInnerState)
 
@@ -572,16 +593,18 @@ extension EngineLoopV2 {
         var flagPieces: [MLXArray] = []
         var sampledRows: [CBv2RequestID] = []
         var decodeIndex = 0
-        for row in work {
-            if row.isDecode {
-                pieces.append(decodeSampled![decodeIndex ..< decodeIndex + 1])
-                flagPieces.append(decodeNonFinite![decodeIndex ..< decodeIndex + 1])
-                decodeIndex += 1
-                sampledRows.append(row.rec.id)
-            } else if let sampled = prefillSampled[row.rec.id] {
-                pieces.append(sampled)
-                flagPieces.append(prefillNonFinite[row.rec.id]!)
-                sampledRows.append(row.rec.id)
+        if !singleVerify {
+            for row in work {
+                if row.isDecode {
+                    pieces.append(decodeSampled![decodeIndex ..< decodeIndex + 1])
+                    flagPieces.append(decodeNonFinite![decodeIndex ..< decodeIndex + 1])
+                    decodeIndex += 1
+                    sampledRows.append(row.rec.id)
+                } else if let sampled = prefillSampled[row.rec.id] {
+                    pieces.append(sampled)
+                    flagPieces.append(prefillNonFinite[row.rec.id]!)
+                    sampledRows.append(row.rec.id)
+                }
             }
         }
         let sampledTokens: MLXArray? =
@@ -728,12 +751,18 @@ extension EngineLoopV2 {
     ) throws -> CBv2MTPRoundInFlight.Verify? {
         guard !verifyRows.isEmpty else { return nil }
         let draftStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-        let depths = Set(verifyRows.compactMap { mtp.roundMark(for: $0.rec.id) })
-        precondition(depths.count == 1, "CBv2 MTP: one plan must use one uniform depth")
-        let k = depths.first!
+        let k: Int
+        if verifyRows.count == 1 {
+            k = mtp.roundMark(for: verifyRows[0].rec.id)!
+        } else {
+            let depths = Set(verifyRows.compactMap { mtp.roundMark(for: $0.rec.id) })
+            precondition(depths.count == 1, "CBv2 MTP: one plan must use one uniform depth")
+            k = depths.first!
+        }
         let batch = verifyRows.count
         var captures: [CBv2MTPRowCapture] = []
         var rowMetadata: [CBv2MTPRoundInFlight.VerifyRow] = []
+        rowMetadata.reserveCapacity(batch)
         var assistantOwnersTransferred = false
         defer {
             if !assistantOwnersTransferred {
@@ -750,16 +779,21 @@ extension EngineLoopV2 {
             }
         }
         var seedTokens: [Int32] = []
+        seedTokens.reserveCapacity(batch)
         var carryHiddens: [MLXArray] = []
+        carryHiddens.reserveCapacity(batch)
         // Each capture paired with the row it was gathered from, so
         // `mtpFreezeCaptures` can fence it against that row's own storage.
         var captured: [(row: CBv2SequenceKV, keys: MLXArray, values: MLXArray)] = []
-        captures.reserveCapacity(batch)
-        captured.reserveCapacity(2 * batch)
+        if mtp.captureLayers != nil && !mtp.usesRequestStatefulDrafter {
+            captures.reserveCapacity(batch)
+            captured.reserveCapacity(2 * batch)
+        }
 
         for row in verifyRows {
             let state = kvStates[row.rec.id]!
             let carry = row.carry!
+            let storageRows = state.compactMap { $0 }
             if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
@@ -783,12 +817,12 @@ extension EngineLoopV2 {
                 captured.append((slidingRow, slidingSnapshot.keys, slidingSnapshot.values))
             } else {
                 precondition(
-                    state.compactMap { $0 }.allSatisfy { $0.absoluteOffset == carry.kvOffset },
+                    storageRows.allSatisfy { $0.absoluteOffset == carry.kvOffset },
                     "CBv2 request-stateful MTP target KV is not aligned with its carry")
             }
             rowMetadata.append(
                 CBv2MTPRoundInFlight.VerifyRow(
-                    id: row.rec.id, storageRows: state.compactMap { $0 },
+                    id: row.rec.id, storageRows: storageRows,
                     assistantState:
                         mtp.usesRequestStatefulDrafter
                         ? mtp.takeAssistantState(for: row.rec.id) : nil,
@@ -809,19 +843,24 @@ extension EngineLoopV2 {
         let includesAssistantPrefill = rowMetadata.contains {
             $0.assistantState?.hasPendingPrefillForCostAccounting == true
         }
-        try mtpFreezeCaptures(captured)
-        let seedColumn = MLXArray(seedTokens).reshaped([batch, 1])
+        if !captured.isEmpty { try mtpFreezeCaptures(captured) }
+        let seedColumn = MLXArray(seedTokens, [batch, 1])
         var draftSteps: [MLXArray] = []
-        draftSteps.reserveCapacity(k)
+        var blockDraftIDs: MLXArray?
+        var blockDraftColumns: [MLXArray]?
         var assistantEvalTargets: [MLXArray] = []
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
-            let states = rowMetadata.map { row -> any CBv2MTPRequestState in
-                guard let state = row.assistantState else {
-                    preconditionFailure("CBv2 block MTP assistant state missing for \(row.id)")
+            let states: [any CBv2MTPRequestState] =
+                batch == 1
+                ? [rowMetadata[0].assistantState!]
+                : rowMetadata.map {
+                    guard let st = $0.assistantState else {
+                        preconditionFailure("CBv2 block MTP assistant state missing for \($0.id)")
+                    }
+                    return st
                 }
-                return state
-            }
-            let seeds = (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
+            let seeds =
+                batch == 1 ? [seedColumn] : (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
             let ids: MLXArray
             if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
                 let selection = mtpCoupledBlockSelection(
@@ -834,16 +873,25 @@ extension EngineLoopV2 {
                 ids = blockDrafter.draftBlock(
                     tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
             }
-            let evalTargets =
-                [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
-            retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
+            var evalTargets: [MLXArray] = [ids]
+            for st in states { evalTargets.append(contentsOf: blockDrafter.evaluationTargets(for: st)) }
+            retainNativeWork(
+                evalTargets,
+                owners: batch == 1 ? [states[0] as AnyObject] : states.map { $0 as AnyObject })
             try requireNativeWork()
             asyncEval(evalTargets)
             try nativeWorkSubmitted()
             mtp.recordEarlyDraftSubmission()
+            flushPendingMTPPostFinalize()
             assistantEvalTargets.append(contentsOf: evalTargets)
-            for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
+            if ids.ndim == 2 && ids.dim(0) == batch && ids.dim(1) == k {
+                blockDraftIDs = ids
+                blockDraftColumns = (0 ..< k).map { ids[0..., $0 ..< $0 + 1] }
+            } else {
+                for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
+            }
         } else if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
+            draftSteps.reserveCapacity(k)
             var currentTokens = (0 ..< batch).map {
                 seedColumn[$0 ..< $0 + 1, 0...]
             }
@@ -886,6 +934,9 @@ extension EngineLoopV2 {
                     asyncEval(stepEvalTargets)
                     try nativeWorkSubmitted()
                     mtp.recordEarlyDraftSubmission()
+                    if draftIndex == 0 {
+                        flushPendingMTPPostFinalize()
+                    }
                 }
                 assistantEvalTargets.append(contentsOf: stepEvalTargets)
                 let stepTokens = concatenated(nextRows, axis: 0)
@@ -926,7 +977,7 @@ extension EngineLoopV2 {
                 draftHidden = nextHidden
             }
         }
-        let draftIDs = stacked(draftSteps, axis: 1)
+        let draftIDs = blockDraftIDs ?? stacked(draftSteps, axis: 1)
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
                 "v2.mtp.draft.build", seconds: CFAbsoluteTimeGetCurrent() - draftStart)
@@ -939,7 +990,8 @@ extension EngineLoopV2 {
         for metadata in rowMetadata {
             for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
         }
-        let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
+        let targetColumns =
+            [seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) })
 
         let target = try mtpBuildTargetVerification(
             columns: targetColumns, rows: verifyRows, driver: mtp)
@@ -949,14 +1001,33 @@ extension EngineLoopV2 {
             CBv2StepProfiler.record(
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
-        var packetParts = [draftIDs.reshaped([-1]), target.scores.reshaped([-1])]
-        if let shortlist = target.shortlist {
-            packetParts.append(shortlist.massScaled.reshaped([-1]))
+        let acceptancePacket: MLXArray
+        if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
+            draftIDs.ndim == 2, draftIDs.dtype == .int32,
+            target.scores.ndim == 1, target.scores.dtype == .int32,
+            flags.ndim == 1, flags.dtype == .int32
+        {
+            let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
+            acceptancePacket = cbv2MTPAcceptancePacketKernel(
+                [draftIDs, target.scores, flags],
+                grid: (total, 1, 1),
+                threadGroup: (min(total, 256), 1, 1),
+                outputShapes: [[total]],
+                outputDTypes: [.int32])[0]
+        } else {
+            let targetScores =
+                target.nonFinite.map {
+                    CBv2NonFiniteLogits.invalidatingTargets(target.scores, flags: $0)
+                } ?? target.scores
+            var packetParts = [draftIDs.reshaped([-1]), targetScores.reshaped([-1])]
+            if let shortlist = target.shortlist {
+                packetParts.append(shortlist.massScaled.reshaped([-1]))
+            }
+            if let accept = target.accept {
+                packetParts.append(accept.asType(.int32).reshaped([-1]))
+            }
+            acceptancePacket = concatenated(packetParts, axis: 0)
         }
-        if let accept = target.accept {
-            packetParts.append(accept.asType(.int32).reshaped([-1]))
-        }
-        let acceptancePacket = concatenated(packetParts, axis: 0)
         assistantOwnersTransferred = true
         var result = CBv2MTPRoundInFlight.Verify(
             k: k,
