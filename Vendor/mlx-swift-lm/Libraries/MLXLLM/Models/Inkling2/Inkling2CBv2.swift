@@ -377,17 +377,27 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
         return capabilities
     }
 
+    /// A whole-prompt forward (more than `promptHeadRows` positions) returns
+    /// the logits of its last position only, `[B, 1, vocabulary]`: its callers
+    /// (the teacher-forced stepper, an engine prompt step without narrowing)
+    /// read that row and nothing else. Decode steps and verify windows keep
+    /// one row per position.
     public func cbv2Forward(
         _ tokens: MLXArray, caches: [KVCache], recurrentState: [CBv2RecurrentStateEvaluation]
     ) -> MLXArray {
         Inkling2RowExact.$active.withValue(Self.rowExact(tokens, nil)) {
-            logits(
-                cbv2Hidden(
-                    tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
-                    positionIds: nil
-                ).hidden)
+            let hidden = cbv2Hidden(
+                tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
+                positionIds: nil
+            ).hidden
+            return hidden.dim(1) > Self.promptHeadRows ? lastPromptLogits(hidden) : logits(hidden)
         }
     }
+
+    /// Rows of the vocabulary product behind a prompt's last position: enough
+    /// that MLX keeps the matrix kernel of the whole-prompt product (a lone
+    /// row would take the matrix-vector kernel).
+    static let promptHeadRows = 64
 
     public func cbv2Forward(
         _ tokens: MLXArray, caches: [KVCache], recurrentState: [CBv2RecurrentStateEvaluation],
