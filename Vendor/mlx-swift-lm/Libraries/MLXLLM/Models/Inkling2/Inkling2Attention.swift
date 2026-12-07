@@ -375,9 +375,14 @@ final class Inkling2Attention: Module {
         let relativeStates =
             Inkling2ProjectionFusion.clip(relativeProducts, relativeClip, tau: tau)
             ?? logScaled(relativeClip(relativeProducts.reshaped(b, l, heads, -1)))
-        let relativeLogits = Inkling2RowExact.matmul(
-            relativeStates, transposedWeight: relativeProjection.proj.T
-        ).transposed(0, 2, 1, 3)
+        // The kernel attention core never reads the product (it takes
+        // `relativeStates` and `relativeProjection`); other cores get it built.
+        let relativeLogits =
+            (state as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore
+            ? relativeStates
+            : Inkling2RowExact.matmul(
+                relativeStates, transposedWeight: relativeProjection.proj.T
+            ).transposed(0, 2, 1, 3)
 
         let keyProducts = products?.key ?? project(keyProjection, keyInput)
         let keys =

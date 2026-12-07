@@ -502,7 +502,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     /// A whole number of operations; 0 or less is nil (MLX's defaults); unset
     /// or anything else is 400.
     static func commandBufferOperations(_ raw: String?) -> Int? {
-        guard let raw, let value = Int(raw) else { return 400 }
+        guard let raw, let value = Int(raw) else { return 1000 }
         return value > 0 ? value : nil
     }
 }
