@@ -220,26 +220,31 @@ final class CBv2NativePagedMTPWork {
             throw CBv2NativeShutdownError.unsupportedConsumer
         }
         var checked: [UInt64: (row: PagedSequenceKV, range: Range<Int>)] = [:]
+        var updatedVerification: [(id: CBv2RequestID, range: Range<Int>)] = []
+        updatedVerification.reserveCapacity(verification.count)
         for (item, planned) in zip(rows, verification) {
-            guard item.id == planned.id, planned.range.count == depth + 1,
+            guard item.id == planned.id, planned.range.count >= depth + 1,
                 let original = states[item.id], original.count == item.storageRows.count
             else {
                 throw CBv2NativeShutdownError.unsupportedConsumer
             }
+            let activeRange = planned.range.lowerBound ..< (planned.range.lowerBound + depth + 1)
+            updatedVerification.append((id: planned.id, range: activeRange))
             for (index, value) in item.storageRows.enumerated() {
                 guard let row = value as? PagedSequenceKV, original[index] === row,
                     row.pool === backend.pool, !row.isReleased, row.speculativeBase == nil,
-                    row.absoluteOffset == planned.range.lowerBound,
-                    row.maxLength >= planned.range.upperBound,
+                    row.absoluteOffset == activeRange.lowerBound,
+                    row.maxLength >= activeRange.upperBound,
                     row.speculativeHeadroom
                         >= (binding.isGLM5Next
                             ? depth + 1 : CBv2PagedSpeculation.maxSpeculativeSpan),
                     checked[row.serial] == nil
                 else { throw CBv2NativeShutdownError.unsupportedConsumer }
                 _ = try binding.metadata(row: row, layer: index)
-                checked[row.serial] = (row, planned.range)
+                checked[row.serial] = (row, activeRange)
             }
         }
+        verification = updatedVerification
         expectedRows = checked
         verifiedWidth = depth + 1
     }

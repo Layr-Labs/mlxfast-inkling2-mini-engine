@@ -232,6 +232,7 @@ extension EngineLoopV2 {
                 }
             })
         else { return }
+        engineWorkInterval.hostWorkBegan()
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
                 "v2.mtp.acceptance.readback", seconds: CFAbsoluteTimeGetCurrent() - acceptanceStart)
@@ -681,8 +682,21 @@ extension EngineLoopV2 {
                 acceptedDepth: observedAccepted,
                 rejectionObserved: rejectionObserved,
                 endedByTruncation: acceptanceTruncated)
+            if let confs = verify.draftConfidences, batchIndex < confs.count {
+                let elapsedNanos =
+                    step.readbackDoneNanos > step.wallStartedNanos
+                    ? (step.readbackDoneNanos - step.wallStartedNanos) : 0
+                mtp.observeConfidenceRound(
+                    id: id,
+                    rawConfidences: confs[batchIndex],
+                    verifyDepth: k,
+                    acceptedDepth: observedAccepted,
+                    emittedTokens: confirmed,
+                    durationMs: Double(elapsedNanos) / 1_000_000.0)
+            }
 
             if let finishReason {
+                mtp.dropConfidenceRequest(id)
                 if let state = metadata.assistantState {
                     mtp.releaseDetachedAssistantState(state)
                 }

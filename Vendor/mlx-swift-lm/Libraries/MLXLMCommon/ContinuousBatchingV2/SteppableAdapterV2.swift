@@ -35,6 +35,10 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
         (model as? CBv2DecodeCommandBufferLimitsProviding)?.speculativeCommandBufferLimits
     }
 
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        (model as? CBv2DecodeCommandBufferLimitsProviding)?.prefillCommandBufferLimits
+    }
+
     public func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
         precondition(
             !(model is any CBv2RecurrentLanguageModelForwardable),
@@ -501,5 +505,20 @@ extension CBv2SteppableLanguageModelAdapter: CBv2HistoricalAttentionCheckpointPr
     public var cbv2SupportsHistoricalAttentionCheckpoint: Bool {
         (model as? any CBv2HistoricalAttentionCheckpointProviding)?
             .cbv2SupportsHistoricalAttentionCheckpoint == true
+    }
+}
+
+extension CBv2SteppableLanguageModelAdapter: CBv2ResidentParametersProviding, CBv2KernelPrewarming {
+    public var residentParameterKey: ObjectIdentifier {
+        (model as? any CBv2ResidentParametersProviding)?.residentParameterKey
+            ?? ObjectIdentifier(model as AnyObject)
+    }
+
+    public func residentParameterArrays() -> [MLXArray] {
+        (model as? any CBv2ResidentParametersProviding)?.residentParameterArrays() ?? []
+    }
+
+    public func prewarmVerifyPipelines() {
+        (model as? any CBv2KernelPrewarming)?.prewarmVerifyPipelines()
     }
 }

@@ -121,6 +121,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         commitsAcceptedPrefixPerRow: Bool = false, maximumSpeculativeBatch: Int? = nil
     ) {
         self.model = model
+        model.quantizeDrafterIfNeeded()
         self.target = target
         var folded = head ?? model.foldHead(unembedding: target.dsparkUnembedWeight)
         if folded.certified == nil, Self.certifiedUnembedEnabled,
@@ -444,13 +445,24 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// all rows (contexts padded and masked) and one Markov chain whose base
     /// logits read the unembedding once. Each state stages `depth` inputs, as
     /// `depth` calls of `draftStep` would. Returns [rows, depth] int32.
+    /// Drafts `depth` tokens and per-step top-1 confidence probabilities `[B, depth]` fp32.
+    public func draftBlockWithConfidence(
+        tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
+        depth: Int
+    ) -> (ids: MLXArray, confidences: MLXArray) {
+        let out = draftBlockInternal(
+            tokens: tokens, hidden: hidden, requestStates: requestStates, depth: depth,
+            coupled: nil, returnConfidence: true)
+        return (out.ids, out.confidences!)
+    }
+
     public func draftBlock(
         tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
         depth: Int
     ) -> MLXArray {
-        draftBlock(
+        draftBlockInternal(
             tokens: tokens, hidden: hidden, requestStates: requestStates, depth: depth,
-            coupled: nil)
+            coupled: nil, returnConfidence: false).ids
     }
 
     /// `draftBlock` whose proposals come from `selection` (coupled drafting,
@@ -462,18 +474,19 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
         depth: Int, selection: CBv2MTPBlockProposalSelection
     ) -> MLXArray {
-        draftBlock(
+        draftBlockInternal(
             tokens: tokens, hidden: hidden, requestStates: requestStates, depth: depth,
-            coupled: selection)
+            coupled: selection, returnConfidence: false).ids
     }
 
     /// Rounds drafted with a coupled selection (tests).
     var coupledRoundCountForTesting = 0
 
-    private func draftBlock(
+    private func draftBlockInternal(
         tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
-        depth: Int, coupled selection: CBv2MTPBlockProposalSelection?
-    ) -> MLXArray {
+        depth: Int, coupled selection: CBv2MTPBlockProposalSelection?,
+        returnConfidence: Bool
+    ) -> (ids: MLXArray, confidences: MLXArray?) {
         let c = configuration
         let batch = requestStates.count
         precondition(
@@ -483,12 +496,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if benchmarkNullDrafts {
             // No context writes, block forward or Markov chain: drafter cost zero.
             let result = MLXArray.zeros([batch, depth], dtype: .int32)
+            let conf = returnConfidence
+                ? MLXArray.full([batch, depth], values: MLXArray(Float(1.0)), dtype: .float32)
+                : nil
             for s in states {
                 precondition(s.stagedInputCount == 0)
                 s.stagedInputCount = depth
                 s.roots.append(result)
             }
-            return result
+            return (result, conf)
         }
         var positions: [Int] = []
         var rowContexts: [[(keys: MLXArray, values: MLXArray)]] = []
@@ -528,6 +544,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     + [plan.baseLogits, plan.lower, plan.upper].compactMap { $0 })
         }
         let result: MLXArray
+        var confResult: MLXArray? = nil
         if let selection {
             // Full draft logits per step: the certified plan keeps no base
             // logits, so its rows take one full product here.
@@ -553,27 +570,39 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
             result = stacked(drafts, axis: 1)
             coupledRoundCountForTesting += 1
-        } else if Self.compiledChainEnabled, let base = plan.baseLogits {
+        } else if !returnConfidence, Self.compiledChainEnabled, let base = plan.baseLogits {
             result = compiledChain([plan.context, seeds.reshaped(batch), base])[0]
         } else {
             var markov = model.initialMarkovState(batch: batch)
             var previous = seeds.reshaped(batch)
             var drafts: [MLXArray] = []
+            var stepProbs: [MLXArray] = []
             for step in 0 ..< depth {
                 let next = model.markovStep(
                     state: markov, previous: previous, context: plan.context[0..., step, 0...])
                 markov = next.state
-                previous = model.draftTokens(
-                    plan: plan, step: step, latent: next.latent, head: head)
+                if returnConfidence {
+                    let out = model.draftTokensWithConfidence(
+                        plan: plan, step: step, latent: next.latent, head: head)
+                    previous = out.tokens
+                    stepProbs.append(out.confidence[0..., 0])
+                } else {
+                    previous = model.draftTokens(
+                        plan: plan, step: step, latent: next.latent, head: head)
+                }
                 drafts.append(previous)
             }
             result = stacked(drafts, axis: 1)
+            if returnConfidence {
+                confResult = stacked(stepProbs, axis: 1)
+            }
         }
         for s in states {
             s.stagedInputCount = depth
             s.roots.append(result)
+            if let confResult { s.roots.append(confResult) }
         }
-        return result
+        return (result, confResult)
     }
 
     /// Right-pads per-row context K/V to one length and masks the padding.
@@ -658,7 +687,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     }
 }
 
-extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
+extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter, CBv2MTPConfidenceBlockDrafter {
     /// The engine configuration the drafter ships with: on, up to the
     /// checkpoint's full block (7 drafts), up to eight speculating rows, one
     /// verify window per round. `adaptive` lets the engine's marginal policy
@@ -681,5 +710,33 @@ extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
             costCurveDepthSelection: true,
             speculativeBatchLimit: maxSpeculativeRows,
             coupledProposals: coupledProposals)
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2ResidentParametersProviding, CBv2KernelPrewarming {
+    public var residentParameterKey: ObjectIdentifier { ObjectIdentifier(model) }
+
+    public func residentParameterArrays() -> [MLXArray] {
+        var arrays = model.parameters().flattened().map(\.1) + [head.foldWeight, head.foldBias]
+        if let u = head.draftUnembedding { arrays.append(u) }
+        if let q8 = head.foldWeightQ8 { arrays.append(q8) }
+        if let sc = head.foldScaleQ8 { arrays.append(sc) }
+        if let fb = head.foldBiasDraft { arrays.append(fb) }
+        return arrays
+    }
+
+    /// Eagerly compiles the fused Markov GRU state + Q8 confidence argmax
+    /// pipelines during untimed init so the first draft round pays zero compile.
+    public func prewarmVerifyPipelines() {
+        let r = configuration.markovRank
+        let v = head.draftVocabSize ?? configuration.vocabularySize
+        guard r > 0, v > 0 else { return }
+        let state = model.initialMarkovState(batch: 1)
+        let prev = MLXArray.zeros([1], dtype: .int32)
+        let ctx = MLXArray.zeros([1, 3 * r], dtype: .float32)
+        let stepped = model.markovStep(state: state, previous: prev, context: ctx)
+        let base = MLXArray.zeros([1, v], dtype: model.dtype)
+        let out = model.draftTokensWithConfidence(base: base, latent: stepped.latent, head: head)
+        eval(out.tokens, out.confidence)
     }
 }

@@ -40,6 +40,31 @@ final class Inkling2DSparkAttention: Module {
         _kNorm.wrappedValue = RMSNorm(dimensions: c.headDim, eps: c.rmsNormEps)
         _kNormContext.wrappedValue = RMSNorm(dimensions: c.headDim, eps: c.rmsNormEps)
     }
+
+    func quantizeProjections(bits: Int, groupSize: Int, activationDType: DType) {
+        var updates: [(String, Module)] = []
+        if let q = Inkling2DSparkModel.quantizeLinear(qProj, bits: bits, groupSize: groupSize, activationDType: activationDType) {
+            updates.append(("q_proj", q))
+        }
+        if let k = Inkling2DSparkModel.quantizeLinear(kProj, bits: bits, groupSize: groupSize, activationDType: activationDType) {
+            updates.append(("k_proj", k))
+        }
+        if let v = Inkling2DSparkModel.quantizeLinear(vProj, bits: bits, groupSize: groupSize, activationDType: activationDType) {
+            updates.append(("v_proj", v))
+        }
+        if let o = Inkling2DSparkModel.quantizeLinear(oProj, bits: bits, groupSize: groupSize, activationDType: activationDType) {
+            updates.append(("o_proj", o))
+        }
+        if let kc = Inkling2DSparkModel.quantizeLinear(kProjContext, bits: bits, groupSize: groupSize, activationDType: activationDType) {
+            updates.append(("k_proj_ctx", kc))
+        }
+        if let vc = Inkling2DSparkModel.quantizeLinear(vProjContext, bits: bits, groupSize: groupSize, activationDType: activationDType) {
+            updates.append(("v_proj_ctx", vc))
+        }
+        if !updates.isEmpty {
+            update(modules: ModuleChildren.unflattened(updates))
+        }
+    }
 }
 
 final class Inkling2DSparkMLP: Module {
@@ -58,6 +83,22 @@ final class Inkling2DSparkMLP: Module {
         let up = upProj(x).asType(.float32)
         // silu(gate) * up in fp32, rounded once.
         return downProj((gate / (1 + exp(-gate)) * up).asType(x.dtype))
+    }
+
+    func quantizeProjections(bits: Int, groupSize: Int, activationDType: DType) {
+        var updates: [(String, Module)] = []
+        if let g = Inkling2DSparkModel.quantizeLinear(gateProj, bits: bits, groupSize: groupSize, activationDType: activationDType) {
+            updates.append(("gate_proj", g))
+        }
+        if let u = Inkling2DSparkModel.quantizeLinear(upProj, bits: bits, groupSize: groupSize, activationDType: activationDType) {
+            updates.append(("up_proj", u))
+        }
+        if let d = Inkling2DSparkModel.quantizeLinear(downProj, bits: bits, groupSize: groupSize, activationDType: activationDType) {
+            updates.append(("down_proj", d))
+        }
+        if !updates.isEmpty {
+            update(modules: ModuleChildren.unflattened(updates))
+        }
     }
 }
 
@@ -144,6 +185,13 @@ public struct Inkling2DSparkFoldedHead {
     public let unembedding: MLXArray
     public let foldWeight: MLXArray
     public let foldBias: MLXArray
+    /// Prefix-screened unembedding `[draftVocab, hidden]` (nil = use `unembedding`).
+    public var draftUnembedding: MLXArray? = nil
+    /// Row-wise symmetric int8 quantized `foldWeight[0 ..< draftVocab]` and per-row fp32 scales.
+    public var foldWeightQ8: MLXArray? = nil
+    public var foldScaleQ8: MLXArray? = nil
+    public var foldBiasDraft: MLXArray? = nil
+    public var draftVocabSize: Int? = nil
     /// Certified base logits (nil: every round reads the full unembedding).
     public var certified: Inkling2DSparkCertifiedUnembed? = nil
 }
@@ -308,6 +356,7 @@ public final class Inkling2DSparkModel: Module {
     private(set) var fuseAlpha: MLXArray?
     private(set) var ropeFrequencies: MLXArray?
     private var rnnStateWeight: MLXArray?
+    private var rnnStateWeightRowMajor: MLXArray?
     private var rnnContextWeight: MLXArray?
     private var rnnBias: MLXArray?
 
@@ -338,14 +387,328 @@ public final class Inkling2DSparkModel: Module {
             / Float(c.headDim)
         ropeFrequencies = pow(MLXArray(c.ropeTheta), exponents)
         let weight = markovHead.rnnProjection.weight.asType(.float32)
-        rnnStateWeight = weight[0..., 0 ..< (2 * r)].transposed()
+        let stateRowMajor = contiguous(weight[0..., 0 ..< (2 * r)])
+        rnnStateWeightRowMajor = stateRowMajor
+        rnnStateWeight = stateRowMajor.transposed()
         rnnContextWeight = weight[0..., (2 * r)...].transposed()
         rnnBias = markovHead.rnnProjection.bias!.asType(.float32)
-        eval(fuseAlpha!, ropeFrequencies!, rnnStateWeight!, rnnContextWeight!, rnnBias!)
+        eval(fuseAlpha!, ropeFrequencies!, stateRowMajor, rnnStateWeight!, rnnContextWeight!, rnnBias!)
     }
 
+    /// Prefix draft vocabulary size (tiktoken BPE frequency prefix).
+    /// `DARKBLOOM_INKLING2_DSPARK_DRAFT_VOCAB`: 0 disables (full vocabulary); default 98304 (~49%).
+    /// Exact by construction: drafts are always valid IDs and target verification scores full vocab.
+    static let draftVocabLimit: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_DRAFT_VOCAB"],
+            let v = Int(raw.trimmingCharacters(in: .whitespaces))
+        else { return 98_304 }
+        return max(0, v)
+    }()
+
+    /// Affine quantization bit-width for the 3-layer DSpark drafter MLP (381 MB BF16 -> ~108 MB at
+    /// 4-bit gs=64, saving ~273 MB/round; drafts only propose, target verifies bit-identically).
+    /// `DARKBLOOM_INKLING2_DSPARK_MLP_BITS`: default 4; 8 = conservative; 0 = off (BF16).
+    static let drafterMLPBits: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_MLP_BITS"],
+            let v = Int(raw.trimmingCharacters(in: .whitespaces))
+        else { return 4 }
+        return [0, 4, 8].contains(v) ? v : 4
+    }()
+
+    /// Affine quantization bit-width for the 3-layer DSpark drafter attention projections
+    /// (141 MB BF16 -> ~71 MB at 8-bit gs=64, saving ~70 MB/round; bit-exact target verification).
+    /// `DARKBLOOM_INKLING2_DSPARK_ATTN_BITS`: default 8; 4 = aggressive; 0 = off (BF16).
+    static let drafterAttentionBits: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_ATTN_BITS"],
+            let v = Int(raw.trimmingCharacters(in: .whitespaces))
+        else { return 8 }
+        return [0, 4, 8].contains(v) ? v : 8
+    }()
+
+    static func quantizeLinear(
+        _ linear: Linear, bits: Int, groupSize: Int = 64, activationDType: DType
+    ) -> QuantizedLinear? {
+        guard bits > 0, !(linear is QuantizedLinear), linear.bias == nil else { return nil }
+        let w = linear.weight
+        guard w.ndim == 2, w.dim(1) >= groupSize, w.dim(1) % groupSize == 0,
+            (w.dim(1) * bits) % 32 == 0,
+            [.bfloat16, .float16, .float32].contains(w.dtype)
+        else { return nil }
+        let (packed, scales, biases) = MLX.quantized(
+            w, groupSize: groupSize, bits: bits, mode: .affine)
+        guard let biases else { return nil }
+        let q = QuantizedLinear(
+            weight: packed, bias: nil, scales: scales.asType(activationDType),
+            biases: biases.asType(activationDType), groupSize: groupSize, bits: bits,
+            mode: .affine)
+        q.freeze()
+        eval(q.parameters())
+        return q
+    }
+
+    /// Quantizes the 3-layer DSpark drafter MLP (4-bit) and attention (8-bit) projections in place
+    /// during untimed initialization (idempotent; skips already-quantized or small test shapes).
+    public func quantizeDrafterIfNeeded() {
+        let mlpBits = Self.drafterMLPBits
+        let attnBits = Self.drafterAttentionBits
+        guard mlpBits > 0 || attnBits > 0 else { return }
+        let actType = dtype
+        for layer in layers {
+            if mlpBits > 0 {
+                layer.mlp.quantizeProjections(
+                    bits: mlpBits, groupSize: 64, activationDType: actType)
+            }
+            if attnBits > 0 {
+                layer.attention.quantizeProjections(
+                    bits: attnBits, groupSize: 64, activationDType: actType)
+            }
+        }
+    }
+
+    /// Fused single-kernel Markov GRU state step (`DARKBLOOM_INKLING2_DSPARK_FUSED_STATE=0` disables).
+    /// Collapses token gather + concat + 768x512 GEMV + context add + sigmoid/tanh/mix into 1 launch.
+    static let fusedMarkovStateEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSED_STATE"]?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    static let fusedMarkovStateKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_markov_state",
+        inputNames: ["state", "previous", "context", "tokenEmbed", "wState"],
+        outputNames: ["nextState", "latent"],
+        source: """
+            const uint group = threadgroup_position_in_grid.x;
+            const uint b = threadgroup_position_in_grid.y;
+            const uint tid = thread_index_in_threadgroup;
+            const uint sg = tid >> 5;
+            const uint lane = tid & 31u;
+            const uint tok = uint(previous[b]);
+            threadgroup float s_in[2 * R];
+            for (uint j = tid; j < uint(R); j += 256u) {
+                s_in[j] = float(state[size_t(b) * uint(R) + j]);
+                s_in[uint(R) + j] = float(tokenEmbed[size_t(tok) * uint(R) + j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint i = group * 8u + sg;
+            if (i >= uint(R)) {
+                return;
+            }
+            const device float *wg = wState + size_t(i) * uint(2 * R);
+            const device float *wc = wState + size_t(uint(R) + i) * uint(2 * R);
+            const device float *wo = wState + size_t(uint(2 * R) + i) * uint(2 * R);
+            float accG = 0.0f;
+            float accC = 0.0f;
+            float accO = 0.0f;
+            for (uint j = lane; j < uint(2 * R); j += 32u) {
+                const float xv = s_in[j];
+                accG = fma(xv, wg[j], accG);
+                accC = fma(xv, wc[j], accC);
+                accO = fma(xv, wo[j], accO);
+            }
+            const float dotG = simd_sum(accG);
+            const float dotC = simd_sum(accC);
+            const float dotO = simd_sum(accO);
+            if (lane == 0u) {
+                const size_t cBase = size_t(b) * uint(3 * R);
+                const float rg = float(static_cast<T>(context[cBase + i] + dotG));
+                const float rc = float(static_cast<T>(context[cBase + uint(R) + i] + dotC));
+                const float ro = float(static_cast<T>(context[cBase + uint(2 * R) + i] + dotO));
+                const float g = float(static_cast<T>(1.0f / (1.0f + metal::exp(-rg))));
+                const float c = float(static_cast<T>(metal::tanh(rc)));
+                const float l = float(static_cast<T>(metal::tanh(ro)));
+                nextState[size_t(b) * uint(R) + i] = static_cast<T>(g * s_in[i] + (1.0f - g) * c);
+                latent[size_t(b) * uint(R) + i] = static_cast<T>(l);
+            }
+            """)
+
+    /// Symmetric per-row int8 fused Markov argmax (`DARKBLOOM_INKLING2_DSPARK_MARKOV_Q8=0` disables).
+    static let q8MarkovEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_MARKOV_Q8"]?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Stage 1: fused int8 Markov fold dot + base/bias add + argmax + 3-register online
+    /// softmax confidence partials (zero [V] DRAM writes, exact same token IDs as argmax).
+    static let q8MarkovPartialKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_markov_q8_partial",
+        inputNames: ["base", "latent", "foldQ8", "foldScale", "foldBias"],
+        outputNames: ["partVal", "partIdx", "partCMax", "partSecond", "partSumExp"],
+        source: """
+            const uint group = threadgroup_position_in_grid.x;
+            const uint b = threadgroup_position_in_grid.y;
+            const uint tid = thread_index_in_threadgroup;
+            const uint sg = tid >> 5;
+            const uint lane = tid & 31u;
+            threadgroup float s_lat[R];
+            for (uint j = tid; j < uint(R); j += 256u) {
+                s_lat[j] = float(latent[size_t(b) * uint(R) + j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const float softcap = float(CAP_X100) * 0.01f;
+            const float invCap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
+            float best = -INFINITY;
+            uint bestIdx = 0u;
+            float cBest = -INFINITY;
+            float second = -INFINITY;
+            float sumExp = 0.0f;
+            const size_t baseRow = size_t(b) * uint(base_shape[1]);
+            for (uint v = group * 8u + sg; v < uint(V); v += uint(GROUPS) * 8u) {
+                const device int8_t *wrow = foldQ8 + size_t(v) * uint(R);
+                float acc = 0.0f;
+                for (uint j = lane * 4u; j < uint(R); j += 128u) {
+                    const char4 q = *(const device char4 *)(wrow + j);
+                    acc += float(q.x) * s_lat[j]
+                         + float(q.y) * s_lat[j + 1u]
+                         + float(q.z) * s_lat[j + 2u]
+                         + float(q.w) * s_lat[j + 3u];
+                }
+                const float dot = simd_sum(acc);
+                if (lane == 0u) {
+                    const float val = float(base[baseRow + v])
+                        + float(foldBias[v]) + dot * foldScale[v];
+                    if (!isnan(val)) {
+                        if (val > best || (val == best && v < bestIdx)) {
+                            best = val;
+                            bestIdx = v;
+                        }
+                        const float c = softcap > 0.0f ? softcap * metal::tanh(val * invCap) : val;
+                        if (sumExp == 0.0f) {
+                            cBest = c;
+                            sumExp = 1.0f;
+                        } else if (c > cBest) {
+                            sumExp = sumExp * metal::exp(cBest - c) + 1.0f;
+                            second = cBest;
+                            cBest = c;
+                        } else {
+                            sumExp += metal::exp(c - cBest);
+                            second = metal::max(second, c);
+                        }
+                    }
+                }
+            }
+
+            threadgroup float sgVal[8];
+            threadgroup uint sgIdx[8];
+            threadgroup float sgCMax[8];
+            threadgroup float sgSec[8];
+            threadgroup float sgSum[8];
+            if (lane == 0u) {
+                sgVal[sg] = best;
+                sgIdx[sg] = bestIdx;
+                sgCMax[sg] = cBest;
+                sgSec[sg] = second;
+                sgSum[sg] = sumExp;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float gb = sgVal[0];
+                uint gi = sgIdx[0];
+                float gc = sgCMax[0];
+                float gs = sgSec[0];
+                float ge = sgSum[0];
+                for (uint s = 1u; s < 8u; ++s) {
+                    const float sv = sgVal[s];
+                    const uint si = sgIdx[s];
+                    if (sv > gb || (sv == gb && si < gi)) {
+                        gb = sv;
+                        gi = si;
+                    }
+                    const float oc = sgCMax[s];
+                    const float os = sgSec[s];
+                    const float oe = sgSum[s];
+                    if (oe > 0.0f) {
+                        if (ge == 0.0f) {
+                            gc = oc;
+                            gs = os;
+                            ge = oe;
+                        } else if (oc > gc) {
+                            gs = metal::max(gc, os);
+                            ge = ge * metal::exp(gc - oc) + oe;
+                            gc = oc;
+                        } else {
+                            gs = metal::max(gs, oc);
+                            ge = ge + oe * metal::exp(oc - gc);
+                        }
+                    }
+                }
+                const size_t outAt = size_t(b) * uint(GROUPS) + group;
+                partVal[outAt] = gb;
+                partIdx[outAt] = gi;
+                partCMax[outAt] = gc;
+                partSecond[outAt] = gs;
+                partSumExp[outAt] = ge;
+            }
+            """)
+
+    /// Stage 2: reduce `GROUPS` (128) partial argmax + online-softmax entries to
+    /// `[B]` int32 draft token ids and `[B, 2]` fp32 `(p1 = 1/sumExp, margin = cMax - second)`.
+    static let q8MarkovFinalizeKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_markov_q8_finalize",
+        inputNames: ["partVal", "partIdx", "partCMax", "partSecond", "partSumExp"],
+        outputNames: ["token", "conf"],
+        source: """
+            const uint b = threadgroup_position_in_grid.x;
+            const uint tid = thread_index_in_threadgroup;
+            const size_t off = size_t(b) * uint(GROUPS) + tid;
+            threadgroup float vals[GROUPS];
+            threadgroup uint idxs[GROUPS];
+            threadgroup float cmaxs[GROUPS];
+            threadgroup float secs[GROUPS];
+            threadgroup float sums[GROUPS];
+            vals[tid] = partVal[off];
+            idxs[tid] = partIdx[off];
+            cmaxs[tid] = partCMax[off];
+            secs[tid] = partSecond[off];
+            sums[tid] = partSumExp[off];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint stride = uint(GROUPS) >> 1; stride > 0u; stride >>= 1) {
+                if (tid < stride) {
+                    const float ov = vals[tid + stride];
+                    const uint oi = idxs[tid + stride];
+                    if (ov > vals[tid] || (ov == vals[tid] && oi < idxs[tid])) {
+                        vals[tid] = ov;
+                        idxs[tid] = oi;
+                    }
+                    const float oc = cmaxs[tid + stride];
+                    const float os = secs[tid + stride];
+                    const float oe = sums[tid + stride];
+                    if (oe > 0.0f) {
+                        const float mc = cmaxs[tid];
+                        const float ms = secs[tid];
+                        const float me = sums[tid];
+                        if (me == 0.0f) {
+                            cmaxs[tid] = oc;
+                            secs[tid] = os;
+                            sums[tid] = oe;
+                        } else if (oc > mc) {
+                            secs[tid] = metal::max(mc, os);
+                            sums[tid] = me * metal::exp(mc - oc) + oe;
+                            cmaxs[tid] = oc;
+                        } else {
+                            secs[tid] = metal::max(ms, oc);
+                            sums[tid] = me + oe * metal::exp(oc - mc);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0u) {
+                token[b] = int(idxs[0]);
+                const float se = sums[0];
+                const float p1 = se > 0.0f ? (1.0f / se) : 0.0f;
+                const float margin = isfinite(secs[0]) ? (cmaxs[0] - secs[0]) : 30.0f;
+                conf[size_t(b) * 2u] = p1;
+                conf[size_t(b) * 2u + 1u] = margin;
+            }
+            """)
+
     /// Folds `hidden_out` into the unembedding in fp32 chunks (the reference
-    /// folds in fp64; both round once to bf16).
+    /// folds in fp64; both round once to bf16), and precomputes the SLC-friendly
+    /// prefix-screened symmetric int8 fold matrix for fused Markov argmax.
     public func foldHead(unembedding: MLXArray, chunk: Int = 16384) -> Inkling2DSparkFoldedHead {
         let projection = markovHead.hiddenOut.weight.asType(.float32)
         let bias = markovHead.hiddenOut.bias!.asType(.float32)
@@ -363,7 +726,37 @@ public final class Inkling2DSparkModel: Module {
         let foldWeight = concatenated(weights, axis: 0)
         let foldBias = concatenated(biases, axis: 0)
         eval(foldWeight, foldBias)
-        return .init(unembedding: unembedding, foldWeight: foldWeight, foldBias: foldBias)
+
+        let fullVocab = min(configuration.vocabularySize, rows)
+        let limit = Self.draftVocabLimit
+        let draftVocab = (limit > 0 && limit < fullVocab) ? limit : fullVocab
+        // Zero-copy row-major prefix view avoids a redundant ~453 MB resident copy.
+        let draftUnembed: MLXArray? =
+            draftVocab < rows ? unembedding[0 ..< draftVocab] : nil
+        let draftBias: MLXArray? =
+            draftVocab < rows ? contiguous(foldBias[0 ..< draftVocab]) : nil
+
+        var q8Weight: MLXArray? = nil
+        var q8Scale: MLXArray? = nil
+        let rank = foldWeight.dim(1)
+        if Self.q8MarkovEnabled, rank % 4 == 0, rank <= 512 {
+            let sub = foldWeight[0 ..< draftVocab].asType(.float32)
+            let amax = abs(sub).max(axis: -1)
+            let scale = maximum(amax / Float(127.0), MLXArray(Float(1e-8)))
+            let quantized = clip(
+                round(sub / scale.expandedDimensions(axis: -1)), min: -127, max: 127
+            ).asType(.int8)
+            q8Weight = contiguous(quantized)
+            q8Scale = contiguous(scale)
+            eval(q8Weight!, q8Scale!)
+        }
+        if let draftUnembed { eval(draftUnembed) }
+        if let draftBias { eval(draftBias) }
+
+        return .init(
+            unembedding: unembedding, foldWeight: foldWeight, foldBias: foldBias,
+            draftUnembedding: draftUnembed, foldWeightQ8: q8Weight, foldScaleQ8: q8Scale,
+            foldBiasDraft: draftBias, draftVocabSize: draftVocab)
     }
 
     // MARK: Features
@@ -508,7 +901,8 @@ public final class Inkling2DSparkModel: Module {
                 lower: bounds.lower.reshaped(batch, steps, -1),
                 upper: bounds.upper.reshaped(batch, steps, -1))
         }
-        let base = Self.baseProduct(flat, head.unembedding).reshaped(batch, steps, -1)
+        let baseHead = head.draftUnembedding ?? head.unembedding
+        let base = Self.baseProduct(flat, baseHead).reshaped(batch, steps, -1)
         return .init(baseLogits: base, context: context)
     }
 
@@ -526,6 +920,24 @@ public final class Inkling2DSparkModel: Module {
         state: MLXArray, latent: MLXArray
     ) {
         let r = configuration.markovRank
+        if Self.fusedMarkovStateEnabled,
+            let wRow = rnnStateWeightRowMajor,
+            r <= 512,
+            state.dtype == markovHead.tokenEmbedding.weight.dtype,
+            context.dtype == .float32
+        {
+            let batch = state.dim(0)
+            let groups = (r + 7) / 8
+            let prev = previous.reshaped(batch).asType(.int32)
+            let out = Self.fusedMarkovStateKernel(
+                [state, prev, context, markovHead.tokenEmbedding.weight, wRow],
+                template: [("T", state.dtype), ("R", r)],
+                grid: (groups * 256, batch, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[batch, r], [batch, r]],
+                outputDTypes: [state.dtype, state.dtype])
+            return (out[0], out[1])
+        }
         let embedded = markovHead.tokenEmbedding(previous.reshaped(-1))
         let inputs = concatenated([state, embedded], axis: -1).asType(.float32)
         let raw = context + matmul(inputs, rnnStateWeight!)
@@ -536,25 +948,102 @@ public final class Inkling2DSparkModel: Module {
         return (next, tanh(out))
     }
 
-    /// Softcapped draft logits over the unpadded vocabulary [B, vocabulary].
+    /// Softcapped draft logits over the unpadded (or prefix-sliced) vocabulary [B, V].
     func draftLogits(base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead)
         -> MLXArray
     {
         let c = configuration
-        let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())
+        let cols = base.dim(-1)
+        let foldW = cols < head.foldWeight.dim(0) ? head.foldWeight[0 ..< cols] : head.foldWeight
+        let foldB = cols < head.foldBias.dim(0) ? head.foldBias[0 ..< cols] : head.foldBias
+        let bias = addMM(foldB, latent, foldW.transposed())
         var logits = (base + bias).asType(.float32)
         if c.finalLogitSoftcapping > 0 {
             let cap = c.finalLogitSoftcapping
             logits = tanh(logits / cap) * cap
         }
-        return logits.asType(dtype)[0..., 0 ..< c.vocabularySize]
+        return logits.asType(dtype)[0..., 0 ..< min(c.vocabularySize, cols)]
     }
 
-    /// Greedy draft ids [B] int32.
+    /// Greedy draft ids `[B]` int32 and draft confidence `[B, 2]` fp32 (`(p1, margin)`).
+    /// Uses fused int8 Markov argmax + 3-register online softmax (zero [V] DRAM writes)
+    /// when `head.foldWeightQ8` is built; falls back to plain argMax + softmax otherwise.
+    func draftTokensWithConfidence(
+        base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead
+    ) -> (tokens: MLXArray, confidence: MLXArray) {
+        if Self.q8MarkovEnabled,
+            let q8 = head.foldWeightQ8,
+            let scale = head.foldScaleQ8,
+            let v = head.draftVocabSize,
+            v > 0, base.dim(-1) >= v,
+            latent.dim(-1) == q8.dim(1), q8.dim(1) % 4 == 0
+        {
+            let batch = base.dim(0)
+            let rank = q8.dim(1)
+            let groups = 128
+            let capX100 = max(0, Int((configuration.finalLogitSoftcapping * 100.0).rounded()))
+            let bias = head.foldBiasDraft ?? head.foldBias
+            let partials = Self.q8MarkovPartialKernel(
+                [base, latent, q8, scale, bias],
+                template: [("V", v), ("R", rank), ("GROUPS", groups), ("CAP_X100", capX100)],
+                grid: (groups * 256, batch, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [
+                    [batch, groups], [batch, groups], [batch, groups], [batch, groups],
+                    [batch, groups],
+                ],
+                outputDTypes: [.float32, .uint32, .float32, .float32, .float32])
+            let finalized = Self.q8MarkovFinalizeKernel(
+                partials,
+                template: [("GROUPS", groups)],
+                grid: (batch * groups, 1, 1),
+                threadGroup: (groups, 1, 1),
+                outputShapes: [[batch], [batch, 2]],
+                outputDTypes: [.int32, .float32])
+            return (finalized[0], finalized[1])
+        }
+        let v = min(head.draftVocabSize ?? configuration.vocabularySize, base.dim(-1))
+        let foldW =
+            v < head.foldWeight.dim(0) ? head.foldWeight[0 ..< v] : head.foldWeight
+        let foldB =
+            head.foldBiasDraft
+            ?? (v < head.foldBias.dim(0) ? head.foldBias[0 ..< v] : head.foldBias)
+        let bias = addMM(foldB, latent, foldW.transposed())
+        let raw = (base[0..., 0 ..< v] + bias).asType(.float32)
+        let ids = argMax(raw, axis: -1).asType(.int32)
+        let cap = configuration.finalLogitSoftcapping
+        let capped = cap > 0 ? tanh(raw / cap) * cap : raw
+        let maxVal = capped.max(axis: -1, keepDims: true)
+        let p1 = 1.0 / sum(exp(capped - maxVal), axis: -1, keepDims: true)
+        let conf = concatenated([p1, MLXArray.zeros(p1.shape, dtype: .float32)], axis: -1)
+        return (ids, conf)
+    }
+
+    /// Greedy draft ids `[B]` int32.
     func draftTokens(base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead)
         -> MLXArray
     {
-        argMax(draftLogits(base: base, latent: latent, head: head), axis: -1).asType(.int32)
+        draftTokensWithConfidence(base: base, latent: latent, head: head).tokens
+    }
+
+    /// Greedy draft ids `[B]` int32 and confidence `[B, 2]` fp32 of Markov step `step`.
+    func draftTokensWithConfidence(
+        plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
+        head: Inkling2DSparkFoldedHead
+    ) -> (tokens: MLXArray, confidence: MLXArray) {
+        guard let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
+            let rows = plan.rows
+        else {
+            return draftTokensWithConfidence(
+                base: plan.baseLogits![0..., step, 0...], latent: latent, head: head)
+        }
+        let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())
+        let ids = certified.select(
+            rows: rows[0..., step, 0...], lower: lower[0..., step, 0...],
+            upper: upper[0..., step, 0...], bias: bias)
+        let batch = ids.dim(0)
+        let neutral = MLXArray.full([batch, 2], values: MLXArray(Float(1.0)), dtype: .float32)
+        return (ids, neutral)
     }
 
     /// Greedy draft ids [B] int32 of Markov step `step`: the full product's
