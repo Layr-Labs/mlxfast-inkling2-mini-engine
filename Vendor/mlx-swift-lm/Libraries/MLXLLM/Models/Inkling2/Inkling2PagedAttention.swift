@@ -375,7 +375,8 @@ public enum Inkling2PagedAttention {
         if write, let window = plan.window {
             for row in plan.rows {
                 precondition(
-                    l + window - 1 <= row.tableLength * pageSize,
+                    row.queryStart + l <= row.tableLength * pageSize
+                        || l + window - 1 <= row.tableLength * pageSize,
                     "a fused ring write of \(l) tokens would overwrite attended history")
             }
         }
@@ -442,7 +443,6 @@ public enum Inkling2PagedAttention {
         case .prefill:
             precondition(
                 neuralAcceleratorsAvailable, "the prefill kernel needs the M5 neural accelerators")
-            precondition(!write, "the prefill kernel does not write pages")
             precondition(
                 dtype == .bfloat16 || dtype == .float16,
                 "the prefill kernel takes bfloat16 or float16 K/V")
@@ -867,7 +867,7 @@ public enum Inkling2PagedAttention {
                 return [
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
-                    ("BIAS", 1), ("TM", tokenMajor),
+                    ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [

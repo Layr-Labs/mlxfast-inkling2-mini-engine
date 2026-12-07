@@ -448,11 +448,16 @@ extension Inkling2Kernels {
     /// `DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT`.
     nonisolated(unsafe) static var expertGroupTileAt = expertGroupKnob(
         "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 4)
+    static let expertGroupTileAtOverridden =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT"] != nil
     /// Fewest rows of a step the blocked grouped GEMVs take: smaller steps
-    /// keep the grouped GEMVs without blocks (measured as good or better up
-    /// to 8 rows). `DARKBLOOM_INKLING2_EXPERT_GROUP_FROM`.
+    /// keep the grouped GEMVs without blocks for MXFP8, while NVFP4 R=2..8
+    /// wins +5.3% from BF=2, TA=0 (GRU=1, GRD=1).
+    /// `DARKBLOOM_INKLING2_EXPERT_GROUP_FROM`.
     nonisolated(unsafe) static var expertGroupBlockFrom = expertGroupKnob(
         "DARKBLOOM_INKLING2_EXPERT_GROUP_FROM", default: 9)
+    static let expertGroupBlockFromOverridden =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_FROM"] != nil
     /// Most rows of a step the blocked grouped GEMVs take (the tiles take
     /// larger steps). `DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS`.
     nonisolated(unsafe) static var expertGroupBlockRows = expertGroupKnob(
@@ -1763,9 +1768,16 @@ extension Inkling2Kernels {
 
         // Steps of 2 to 8 rows: grouped GEMVs (same bits as the tiles). Blocks of pairs
         // (planned items only) lift their row limit: the mixed launches of 9 to 32 rows.
+        // For NVFP4 at R = 2..8 (mtp2 R=3), BF=2 + TA=0 (IO=4 shared decoded weights,
+        // GRU=1, GRD=1) wins +5.3% with 0 bit diff while MXFP8 keeps BF=9 (0 regression).
+        let isNVFP4Bank = gateUp.formatCode == 1 && down.formatCode == 1
+        let effectiveBlockFrom =
+            (!expertGroupBlockFromOverridden && isNVFP4Bank) ? 2 : expertGroupBlockFrom
+        let effectiveTileAt =
+            (!expertGroupTileAtOverridden && isNVFP4Bank && rows <= 8) ? 0 : expertGroupTileAt
         let block =
             expertGroupPlanned && (1 ... (blockForm == 1 ? 8 : 4)).contains(expertGroupBlock)
-                && rows >= expertGroupBlockFrom
+                && rows >= effectiveBlockFrom
             ? expertGroupBlock : 0
         let groupRows =
             block > 0 ? max(expertGroupMaxRows, expertGroupBlockRows) : expertGroupMaxRows
@@ -1779,8 +1791,8 @@ extension Inkling2Kernels {
             let groupPlanned = expertGroupPlanned
             // Items of `tileAt` pairs or more as MMA tiles (threadgroups of eight simdgroups).
             let tileAt =
-                block > 0 && expertGroupTileAt >= 2 && expertSK(hidden) == 8
-                    && expertSK(intermediate) == 8 ? min(expertGroupTileAt, 99) : 0
+                block > 0 && effectiveTileAt >= 2 && expertSK(hidden) == 8
+                    && expertSK(intermediate) == 8 ? min(effectiveTileAt, 99) : 0
             let maxPairs =
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]

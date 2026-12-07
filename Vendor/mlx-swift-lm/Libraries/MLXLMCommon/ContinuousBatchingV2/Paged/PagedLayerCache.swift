@@ -2222,8 +2222,10 @@ extension PagedLayerCache {
             l <= fusedWriteTokens
             && rows.allSatisfy { row in
                 row.absoluteOffset >= row.frozenHighWater
-                    && (row.windowSize.map { l + $0 - 1 <= (row.ringPages ?? 0) * pageSize }
-                        ?? true)
+                    && (row.windowSize.map {
+                        (row.absoluteOffset + l <= (row.ringPages ?? 0) * pageSize)
+                            || (l + $0 - 1 <= (row.ringPages ?? 0) * pageSize)
+                    } ?? true)
             }
         var targets: [(page: Int32, slot: Int)] = []
         if fused {
