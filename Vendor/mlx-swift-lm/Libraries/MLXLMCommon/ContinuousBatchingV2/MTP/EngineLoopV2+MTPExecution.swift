@@ -760,6 +760,7 @@ extension EngineLoopV2 {
         for row in verifyRows {
             let state = kvStates[row.rec.id]!
             let carry = row.carry!
+            let storageRows = state.compactMap { $0 }
             if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
@@ -783,12 +784,12 @@ extension EngineLoopV2 {
                 captured.append((slidingRow, slidingSnapshot.keys, slidingSnapshot.values))
             } else {
                 precondition(
-                    state.compactMap { $0 }.allSatisfy { $0.absoluteOffset == carry.kvOffset },
+                    storageRows.allSatisfy { $0.absoluteOffset == carry.kvOffset },
                     "CBv2 request-stateful MTP target KV is not aligned with its carry")
             }
             rowMetadata.append(
                 CBv2MTPRoundInFlight.VerifyRow(
-                    id: row.rec.id, storageRows: state.compactMap { $0 },
+                    id: row.rec.id, storageRows: storageRows,
                     assistantState:
                         mtp.usesRequestStatefulDrafter
                         ? mtp.takeAssistantState(for: row.rec.id) : nil,
@@ -813,6 +814,8 @@ extension EngineLoopV2 {
         let seedColumn = MLXArray(seedTokens).reshaped([batch, 1])
         var draftSteps: [MLXArray] = []
         draftSteps.reserveCapacity(k)
+        var blockDraftIDs: MLXArray?
+        var blockDraftColumns: [MLXArray]?
         var assistantEvalTargets: [MLXArray] = []
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states = rowMetadata.map { row -> any CBv2MTPRequestState in
@@ -821,7 +824,8 @@ extension EngineLoopV2 {
                 }
                 return state
             }
-            let seeds = (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
+            let seeds =
+                batch == 1 ? [seedColumn] : (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
             let ids: MLXArray
             if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
                 let selection = mtpCoupledBlockSelection(
@@ -841,8 +845,17 @@ extension EngineLoopV2 {
             asyncEval(evalTargets)
             try nativeWorkSubmitted()
             mtp.recordEarlyDraftSubmission()
+            // GPU is now crunching `draftBlock`: overlap the previous round's
+            // deferred audit record, detokenizer dispatch, history-event
+            // release, and lease refresh right here before target graph build.
+            flushPendingMTPPostFinalize()
             assistantEvalTargets.append(contentsOf: evalTargets)
-            for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
+            if ids.ndim == 2 && ids.dim(0) == batch && ids.dim(1) == k {
+                blockDraftIDs = ids
+                blockDraftColumns = (0 ..< k).map { ids[0..., $0 ..< $0 + 1] }
+            } else {
+                for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
+            }
         } else if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
             var currentTokens = (0 ..< batch).map {
                 seedColumn[$0 ..< $0 + 1, 0...]
@@ -886,6 +899,9 @@ extension EngineLoopV2 {
                     asyncEval(stepEvalTargets)
                     try nativeWorkSubmitted()
                     mtp.recordEarlyDraftSubmission()
+                    if draftIndex == 0 {
+                        flushPendingMTPPostFinalize()
+                    }
                 }
                 assistantEvalTargets.append(contentsOf: stepEvalTargets)
                 let stepTokens = concatenated(nextRows, axis: 0)
@@ -926,7 +942,7 @@ extension EngineLoopV2 {
                 draftHidden = nextHidden
             }
         }
-        let draftIDs = stacked(draftSteps, axis: 1)
+        let draftIDs = blockDraftIDs ?? stacked(draftSteps, axis: 1)
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
                 "v2.mtp.draft.build", seconds: CFAbsoluteTimeGetCurrent() - draftStart)
@@ -939,7 +955,8 @@ extension EngineLoopV2 {
         for metadata in rowMetadata {
             for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
         }
-        let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
+        let targetColumns =
+            [seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) })
 
         let target = try mtpBuildTargetVerification(
             columns: targetColumns, rows: verifyRows, driver: mtp)

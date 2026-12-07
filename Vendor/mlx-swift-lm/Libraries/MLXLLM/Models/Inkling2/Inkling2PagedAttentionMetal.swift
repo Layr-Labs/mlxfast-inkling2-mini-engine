@@ -271,69 +271,91 @@ enum Inkling2PagedAttentionMetal {
             }
         };
 
-        // One page of K/V staged row-major in the slab dtype (`k[key * RS + dim]`).
-        // Same values as `StagedRows`; only the read pattern differs.
-        template <typename T, int RS>
-        struct StagedRowMajor {
-            threadgroup const T* k;
-            threadgroup const T* v;
-            float2 key2(int j, int dim) const {
-                return float2(float(k[j * RS + dim]), float(k[(j + 1) * RS + dim]));
-            }
-            float2 value2(int j, int dim) const {
-                return float2(*reinterpret_cast<threadgroup const vec<T, 2>*>(v + j * RS + dim));
-            }
+        template <typename T, int D>
+        struct StagedSwizzled {
+            threadgroup const T* k; threadgroup const T* v;
+            static inline int swz(int j, int d) { return j * D + (((d >> 3) ^ (j & 7)) << 3) + (d & 7); }
+            float2 key2(int j, int d) const { return float2(float(k[swz(j, d)]), float(k[swz(j + 1, d)])); }
+            float2 value2(int j, int d) const { return float2(*reinterpret_cast<threadgroup const vec<T, 2>*>(v + swz(j, d))); }
         };
 
-        // Stage the page at `pg0` for one kv head: keys transposed into `ks`
-        // (`[D][KS]`), values row-major into `vs` (`[S][RS]`), in the slab dtype.
-        // Positions below `qstart` come from the slab page, positions in
-        // [qstart, qstart + L) from the call's dense tiles; anything outside
-        // [base, qstart + L) is staged as zero so a masked key never carries a
-        // non-finite value into the products.
-        template <typename T, int S, int D, int KS, int RS, int STEP, bool KT = true>
+        template <typename T, int S, int D, int STEP>
+        inline void fetch_half_page(
+            int pg0, int qstart, int base, int L,
+            const device T* page_ptr, const device T* dense_ptr, int dense_stride,
+            thread uint4* reg, int first)
+        {
+            constexpr int V = sizeof(T) == 2 ? 8 : 4, DV = D / V, N = S * DV, ITERS = (N + STEP - 1) / STEP;
+            if (pg0 >= base && pg0 + S <= qstart) {
+                const device uint4* p4 = reinterpret_cast<const device uint4*>(page_ptr);
+                _Pragma("clang loop unroll(full)")
+                for (int it = 0; it < ITERS; it++) { const int idx = first + it * STEP; if (N % STEP == 0 || idx < N) reg[it] = p4[idx]; }
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int it = 0; it < ITERS; it++) {
+                    const int idx = first + it * STEP;
+                    reg[it] = uint4(0u);
+                    if (N % STEP != 0 && idx >= N) continue;
+                    const int t = idx / DV, col = (idx % DV) * V, pos = pg0 + t;
+                    if (pos >= base && pos < qstart + L)
+                        reg[it] = *reinterpret_cast<const device uint4*>(pos >= qstart ? dense_ptr + (size_t)(pos - qstart) * dense_stride + col : page_ptr + t * D + col);
+                }
+            }
+        }
+
+        template <typename T, int S, int D, int STEP>
+        inline void store_half_page_swz(threadgroup T* dst, thread const uint4* reg, int first) {
+            constexpr int V = sizeof(T) == 2 ? 8 : 4, DV = D / V, N = S * DV, ITERS = (N + STEP - 1) / STEP;
+            _Pragma("clang loop unroll(full)")
+            for (int it = 0; it < ITERS; it++) {
+                const int idx = first + it * STEP;
+                if (N % STEP != 0 && idx >= N) continue;
+                const int t = idx / DV, col = (idx % DV) * V;
+                *reinterpret_cast<threadgroup uint4*>(dst + t * D + (((col >> 3) ^ (t & 7)) << 3) + (col & 7)) = reg[it];
+            }
+        }
+
+        template <typename T, int S, int D, int KS, int RS, int STEP>
         inline void stage_page(
             int pg0, int qstart, int base, int L,
             const device T* kpage, const device T* vpage,
             const device T* kn, const device T* vn, int dense_stride,
             threadgroup T* ks, threadgroup T* vs, int first)
         {
-            // Fixed trip count, fully unrolled: every load of the page is issued
-            // before the first threadgroup store.
             constexpr int N = S * D / 4;
             constexpr int ITERS = (N + STEP - 1) / STEP;
-            vec<T, 4> kv[ITERS];
-            vec<T, 4> vv[ITERS];
+            vec<T, 4> kv[ITERS], vv[ITERS];
+            const bool all_cached = pg0 >= base && pg0 + S <= qstart;
             _Pragma("clang loop unroll(full)")
             for (int it = 0; it < ITERS; it++) {
                 const int idx = first + it * STEP;
-                const int t = idx / (D / 4);
-                const int col = (idx % (D / 4)) * 4;
-                const int pos = pg0 + t;
                 kv[it] = vec<T, 4>(0);
                 vv[it] = vec<T, 4>(0);
-                if (idx >= N || pos < base || pos >= qstart + L) {
-                } else if (pos >= qstart) {
-                    const size_t off = (size_t)(pos - qstart) * dense_stride + col;
-                    kv[it] = *reinterpret_cast<const device vec<T, 4>*>(kn + off);
-                    vv[it] = *reinterpret_cast<const device vec<T, 4>*>(vn + off);
+                if (N % STEP != 0 && idx >= N) continue;
+                if (all_cached) {
+                    kv[it] = reinterpret_cast<const device vec<T, 4>*>(kpage)[idx];
+                    vv[it] = reinterpret_cast<const device vec<T, 4>*>(vpage)[idx];
                 } else {
-                    kv[it] = *reinterpret_cast<const device vec<T, 4>*>(kpage + t * D + col);
-                    vv[it] = *reinterpret_cast<const device vec<T, 4>*>(vpage + t * D + col);
+                    const int t = idx / (D / 4), col = (idx % (D / 4)) * 4, pos = pg0 + t;
+                    if (pos >= base && pos < qstart + L) {
+                        if (pos >= qstart) {
+                            const size_t off = (size_t)(pos - qstart) * dense_stride + col;
+                            kv[it] = *reinterpret_cast<const device vec<T, 4>*>(kn + off);
+                            vv[it] = *reinterpret_cast<const device vec<T, 4>*>(vn + off);
+                        } else {
+                            kv[it] = *reinterpret_cast<const device vec<T, 4>*>(kpage + t * D + col);
+                            vv[it] = *reinterpret_cast<const device vec<T, 4>*>(vpage + t * D + col);
+                        }
+                    }
                 }
             }
             _Pragma("clang loop unroll(full)")
             for (int it = 0; it < ITERS; it++) {
                 const int idx = first + it * STEP;
-                if (idx >= N) continue;
-                const int t = idx / (D / 4);
-                const int col = (idx % (D / 4)) * 4;
-                if (KT) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 4; e++) ks[(col + e) * KS + t] = kv[it][e];
-                } else {
-                    *reinterpret_cast<threadgroup vec<T, 4>*>(ks + t * RS + col) = kv[it];
-                }
+                if (N % STEP != 0 && idx >= N) continue;
+                const int t = idx / (D / 4), col = (idx % (D / 4)) * 4;
+                _Pragma("clang loop unroll(full)")
+                for (int e = 0; e < 4; e++) ks[(col + e) * KS + t] = kv[it][e];
                 *reinterpret_cast<threadgroup vec<T, 4>*>(vs + t * RS + col) = vv[it];
             }
         }
@@ -361,153 +383,137 @@ enum Inkling2PagedAttentionMetal {
             }
         };
 
-        // One 16-key tile (keys kp0 .. kp0 + 15, one page) for one block. Every
-        // row keeps its own online softmax; keys outside [lo, qpos] of a row add
-        // exactly nothing to it. With BIAS, the relative bias of distances below
-        // REL is computed here from the rows' relative states and `proj`; tiles
-        // whose distances are all >= REL skip it, so a chunk's bias cost does not
-        // grow with its offset. `scratch` is this simdgroup's 8 x 24 floats.
+        // Phase 1: QK^T, zero-scratch relative bias (direct when qpos_first == qpos_last,
+        // else register simd_shuffle), and online softmax -> `pf`, `corr`.
         template <int NF, int REL, int DREL, int BIAS, typename Rows, typename PT, typename Queries>
-        inline void tile_update(
+        inline void tile_scores_softmax(
             thread Block<NF>& blk, thread const Rows& rows, int kp0,
-            const device PT* proj, threadgroup float* scratch, uint lane,
-            thread const Queries& queries)
+            const device PT* proj, uint lane, thread const Queries& queries,
+            thread frag* pf, thread float& corr)
         {
             const short2 fc = frag_coord(lane);
-            // Scores: two 8-key halves.
-            frag s[2];
-            s[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            s[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            frag s[2] = {make_filled_simdgroup_matrix<float, 8, 8>(0.0f), make_filled_simdgroup_matrix<float, 8, 8>(0.0f)};
             _Pragma("clang loop unroll(full)")
             for (int c = 0; c < NF; c++) {
                 const frag qc = queries.get(c);
                 _Pragma("clang loop unroll(full)")
                 for (int t = 0; t < 2; t++) {
-                    frag kt;
-                    const float2 kk = rows.key2(t * 8 + fc.x, c * 8 + fc.y);
-                    set_frag(kt, kk.x, kk.y);
-                    simdgroup_multiply_accumulate(s[t], qc, kt, s[t]);
+                    frag kt; const float2 kk = rows.key2(t * 8 + fc.x, c * 8 + fc.y);
+                    set_frag(kt, kk.x, kk.y); simdgroup_multiply_accumulate(s[t], qc, kt, s[t]);
                 }
             }
-            // Relative bias for distances dbase .. dbase + 23 (block rows span at
-            // most 8 positions, keys 16). When all rows in the block share one
-            // position (L=1 decode and single-query verify blocks), max distance
-            // offset is 15 < 16 so u == 2 is dead (saves 33% of bias MMAs & loads).
             const int dbase = blk.qpos_first - kp0 - 15;
             float bv[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};
             if (BIAS == 1 && dbase < REL) {
-                const bool need_u2 = blk.qpos_last > blk.qpos_first;
-                frag a[3];
-                a[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                a[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                if (need_u2) a[2] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                _Pragma("clang loop unroll(full)")
-                for (int kc = 0; kc < 2; kc++) {
-                    // Rows past DREL (zero-padded relative states) read nothing.
-                    const bool live = kc * 8 + fc.y < DREL;
-                    const device PT* pr = proj + min(kc * 8 + fc.y, DREL - 1) * REL;
+                if (blk.qpos_first == blk.qpos_last) {
+                    frag a[2] = {make_filled_simdgroup_matrix<float, 8, 8>(0.0f), make_filled_simdgroup_matrix<float, 8, 8>(0.0f)};
                     _Pragma("clang loop unroll(full)")
-                    for (int u = 0; u < 2; u++) {
-                        const int d = dbase + u * 8 + fc.x;
-                        frag pf;
-                        set_frag(
-                            pf, (live && d >= 0 && d < REL) ? float(pr[d]) : 0.0f,
-                            (live && d + 1 >= 0 && d + 1 < REL) ? float(pr[d + 1]) : 0.0f);
-                        simdgroup_multiply_accumulate(a[u], blk.r[kc], pf, a[u]);
+                    for (int kc = 0; kc < 2; kc++) {
+                        const bool live = kc * 8 + fc.y < DREL;
+                        const device PT* pr = proj + min(kc * 8 + fc.y, DREL - 1) * REL;
+                        _Pragma("clang loop unroll(full)")
+                        for (int t = 0; t < 2; t++) {
+                            const int d0 = blk.qpos_first - (kp0 + t * 8 + fc.x), d1 = d0 - 1;
+                            frag pfr; set_frag(pfr, (live && d0 >= 0 && d0 < REL) ? float(pr[d0]) : 0.0f, (live && d1 >= 0 && d1 < REL) ? float(pr[d1]) : 0.0f);
+                            simdgroup_multiply_accumulate(a[t], blk.r[kc], pfr, a[t]);
+                        }
                     }
-                    if (need_u2) {
-                        const int d = dbase + 16 + fc.x;
-                        frag pf;
-                        set_frag(
-                            pf, (live && d >= 0 && d < REL) ? float(pr[d]) : 0.0f,
-                            (live && d + 1 >= 0 && d + 1 < REL) ? float(pr[d + 1]) : 0.0f);
-                        simdgroup_multiply_accumulate(a[2], blk.r[kc], pf, a[2]);
-                    }
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int u = 0; u < 2; u++) {
-                    scratch[fc.y * 24 + u * 8 + fc.x] = a[u].thread_elements()[0];
-                    scratch[fc.y * 24 + u * 8 + fc.x + 1] = a[u].thread_elements()[1];
-                }
-                if (need_u2) {
-                    scratch[fc.y * 24 + 16 + fc.x] = a[2].thread_elements()[0];
-                    scratch[fc.y * 24 + 16 + fc.x + 1] = a[2].thread_elements()[1];
-                }
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                _Pragma("clang loop unroll(full)")
-                for (int t = 0; t < 2; t++) {
                     _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 2; e++) {
+                    for (int t = 0; t < 2; t++) _Pragma("clang loop unroll(full)") for (int e = 0; e < 2; e++) {
                         const int d = blk.qpos - (kp0 + t * 8 + fc.x + e);
-                        bv[t][e] = (d >= 0 && d < REL)
-                            ? scratch[fc.y * 24 + clamp(d - dbase, 0, 23)] : 0.0f;
+                        bv[t][e] = (d >= 0 && d < REL) ? a[t].thread_elements()[e] : 0.0f;
+                    }
+                } else {
+                    frag a[3]; _Pragma("clang loop unroll(full)") for (int u = 0; u < 3; u++) a[u] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    _Pragma("clang loop unroll(full)")
+                    for (int kc = 0; kc < 2; kc++) {
+                        const bool live = kc * 8 + fc.y < DREL;
+                        const device PT* pr = proj + min(kc * 8 + fc.y, DREL - 1) * REL;
+                        _Pragma("clang loop unroll(full)")
+                        for (int u = 0; u < 3; u++) {
+                            const int d = dbase + u * 8 + fc.x;
+                            frag pfr; set_frag(pfr, (live && d >= 0 && d < REL) ? float(pr[d]) : 0.0f, (live && d + 1 >= 0 && d + 1 < REL) ? float(pr[d + 1]) : 0.0f);
+                            simdgroup_multiply_accumulate(a[u], blk.r[kc], pfr, a[u]);
+                        }
+                    }
+                    const ushort rb = ushort(lane & ~9u);
+                    const float2 v0(a[0].thread_elements()[0], a[0].thread_elements()[1]);
+                    const float2 v1(a[1].thread_elements()[0], a[1].thread_elements()[1]);
+                    const float2 v2(a[2].thread_elements()[0], a[2].thread_elements()[1]);
+                    _Pragma("clang loop unroll(full)")
+                    for (int t = 0; t < 2; t++) _Pragma("clang loop unroll(full)") for (int e = 0; e < 2; e++) {
+                        const int d = blk.qpos - (kp0 + t * 8 + fc.x + e), idx = clamp(d - dbase, 0, 23);
+                        const ushort sl = rb | ushort((idx & 2) >> 1) | ushort((idx & 4) << 1);
+                        const float2 pA = simd_shuffle(t == 0 ? v1 : v0, sl), pB = simd_shuffle(t == 0 ? v2 : v1, sl);
+                        const float2 pk = ((idx >> 3) == (t == 0 ? 1 : 0)) ? pA : pB;
+                        bv[t][e] = (d >= 0 && d < REL) ? ((idx & 1) ? pk.y : pk.x) : 0.0f;
                     }
                 }
             }
             float sv[2][2];
             _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < 2; t++) {
-                _Pragma("clang loop unroll(full)")
-                for (int e = 0; e < 2; e++) {
-                    const int k = kp0 + t * 8 + fc.x + e;
-                    const bool valid = blk.qpos >= 0 && k >= blk.lo && k <= blk.qpos;
-                    sv[t][e] = valid ? s[t].thread_elements()[e] + bv[t][e] : -INFINITY;
-                }
+            for (int t = 0; t < 2; t++) _Pragma("clang loop unroll(full)") for (int e = 0; e < 2; e++) {
+                const int k = kp0 + t * 8 + fc.x + e;
+                sv[t][e] = (blk.qpos >= 0 && k >= blk.lo && k <= blk.qpos) ? s[t].thread_elements()[e] + bv[t][e] : -INFINITY;
             }
-            // Online softmax per row (4 lanes share a row).
             float tmax = max(max(sv[0][0], sv[0][1]), max(sv[1][0], sv[1][1]));
             tmax = max(tmax, simd_shuffle_xor(tmax, ushort(1)));
             tmax = max(tmax, simd_shuffle_xor(tmax, ushort(8)));
             const float mn = max(blk.m, tmax);
-            const float corr = exp2(blk.m - mn);
-            frag pf[2];
+            corr = exp2(blk.m - mn);
             _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < 2; t++) {
-                set_frag(pf[t], exp2(sv[t][0] - mn), exp2(sv[t][1] - mn));
-            }
-            float ps = (pf[0].thread_elements()[0] + pf[0].thread_elements()[1])
-                + (pf[1].thread_elements()[0] + pf[1].thread_elements()[1]);
-            ps = ps + simd_shuffle_xor(ps, ushort(1));
-            ps = ps + simd_shuffle_xor(ps, ushort(8));
+            for (int t = 0; t < 2; t++) set_frag(pf[t], exp2(sv[t][0] - mn), exp2(sv[t][1] - mn));
+            float ps = (pf[0].thread_elements()[0] + pf[0].thread_elements()[1]) + (pf[1].thread_elements()[0] + pf[1].thread_elements()[1]);
+            ps += simd_shuffle_xor(ps, ushort(1));
+            ps += simd_shuffle_xor(ps, ushort(8));
             blk.l = fma(blk.l, corr, ps);
             blk.m = mn;
+        }
+
+        template <int NF, typename Rows>
+        inline void tile_pv(thread Block<NF>& blk, thread const Rows& rows, thread const frag* pf, float corr, uint lane) {
+            const short2 fc = frag_coord(lane);
             _Pragma("clang loop unroll(full)")
             for (int c = 0; c < NF; c++) {
-                blk.o[c].thread_elements()[0] *= corr;
-                blk.o[c].thread_elements()[1] *= corr;
+                blk.o[c].thread_elements()[0] *= corr; blk.o[c].thread_elements()[1] *= corr;
                 _Pragma("clang loop unroll(full)")
                 for (int t = 0; t < 2; t++) {
-                    frag vf;
-                    const float2 vv = rows.value2(t * 8 + fc.y, c * 8 + fc.x);
-                    set_frag(vf, vv.x, vv.y);
-                    simdgroup_multiply_accumulate(blk.o[c], pf[t], vf, blk.o[c]);
+                    frag vf; const float2 vv = rows.value2(t * 8 + fc.y, c * 8 + fc.x);
+                    set_frag(vf, vv.x, vv.y); simdgroup_multiply_accumulate(blk.o[c], pf[t], vf, blk.o[c]);
                 }
             }
         }
 
-        // Fused write of queries [i0, i1] of row b, kv head kvh, into their page
-        // slots: position `qstart + i` goes to slot `pos % S` of the page its
-        // table entry `(pos / S) % tlen` names (the host reserved exactly
-        // these). Single writer per byte: only the threadgroup that owns those
-        // queries in the first partition (split) or its query tile (sequential)
-        // writes them.
+        template <int NF, int REL, int DREL, int BIAS, typename Rows, typename PT, typename Queries>
+        inline void tile_update(thread Block<NF>& blk, thread const Rows& rows, int kp0, const device PT* proj, uint lane, thread const Queries& queries) {
+            frag pf[2]; float corr;
+            tile_scores_softmax<NF, REL, DREL, BIAS>(blk, rows, kp0, proj, lane, queries, pf, corr);
+            tile_pv<NF>(blk, rows, pf, corr, lane);
+        }
+
+        // Fused 128-bit vectorized write of queries [i0, i1] into their page slots.
         template <typename T, int S, int D, int TGT, bool TM, typename Pages>
         inline void write_new_tokens(
             int b, int kvh, int KVH, int L, int i0, int i1,
             const device T* knew, const device T* vnew, const device int32_t* table, int tlen,
             int qstart, thread const Pages& pages, uint tid)
         {
-            for (int idx = (int)tid; idx < (i1 - i0 + 1) * D; idx += TGT) {
-                const int i = i0 + idx / D;
-                const int e = idx % D;
+            constexpr int V = sizeof(T) == 2 ? 8 : 4;
+            constexpr int DV = D / V;
+            const int total = (i1 - i0 + 1) * DV;
+            for (int idx = (int)tid; idx < total; idx += TGT) {
+                const int i = i0 + idx / DV;
+                const int e = (idx % DV) * V;
                 const int pos = qstart + i;
                 const int entry = table[(pos / S) % tlen];
                 if (!pages.holds(entry)) continue;
                 const int slot = pos % S;
                 const size_t dst = ((size_t)kvh * S + slot) * D + e;
                 const size_t src = (size_t)io_row<TM>(b, kvh, i, KVH, L) * D + e;
-                const_cast<device T*>(pages.key_page(entry))[dst] = knew[src];
-                const_cast<device T*>(pages.value_page(entry))[dst] = vnew[src];
+                *reinterpret_cast<device uint4*>(const_cast<device T*>(pages.key_page(entry)) + dst) =
+                    *reinterpret_cast<const device uint4*>(knew + src);
+                *reinterpret_cast<device uint4*>(const_cast<device T*>(pages.value_page(entry)) + dst) =
+                    *reinterpret_cast<const device uint4*>(vnew + src);
             }
         }
 
@@ -582,37 +588,33 @@ enum Inkling2PagedAttentionMetal {
             }
             active = active && klo <= khi;
             if (active) blk.reset();
-            constexpr int RS = D + 4;
             constexpr int HALF = PTOK / 2;
-            // Several blocks (verification windows) share one staged page per
-            // half: the half's NB simdgroups stage it together and each block
-            // takes the pages of its own range, so the threadgroup reads a page
-            // once and fits all its queries.
             constexpr bool SHARE = NB > 1;
-            // The group's keys in this partition: from its first query's lowest
-            // key to its last query.
             const int gklo = max(p * PTOK, ink2::lowest_key(qstart + i0, base, window));
             const int gkhi = min((p + 1) * PTOK - 1, qstart + i1);
-            threadgroup float scratch_all[NB * PSUB * 192];
-            threadgroup float* scratch = scratch_all + sg * 192;
-            // With two halves the shared pages also carry every block's hand-off
-            // (below), so they are at least that large.
-            constexpr int STAGE_T = (SHARE ? PSUB : NB * PSUB) * 2 * S * RS;
-            constexpr int XFER_T = SHARE && PSUB == 2
-                ? (NB * (NF * 2 + 2) * 32 * 4 + (int)sizeof(T) - 1) / (int)sizeof(T) : 0;
-            threadgroup T stage_all[STAGE_T > XFER_T ? STAGE_T : XFER_T];
-            threadgroup T* ks = stage_all + (SHARE ? half_index : (int)sg) * 2 * S * RS;
-            threadgroup T* vs = ks + S * RS;
+            // Unified TG allocation: exact 16,384 bytes for PSUB=2, D=128, bf16
+            // (zero scratch, XOR-swizzled [S][D], zero hold bytes when PSUB=2).
+            constexpr int HOLD = (NF * 2 + 2) * 32;
+            constexpr int STAGE_BYTES = (SHARE ? PSUB : NB * PSUB) * 2 * S * D * (int)sizeof(T);
+            constexpr int XFER_BYTES = (SHARE && PSUB == 2) ? NB * HOLD * 4 : 0;
+            constexpr int BASE_BYTES = STAGE_BYTES > XFER_BYTES ? STAGE_BYTES : XFER_BYTES;
+            constexpr int HOLD_BYTES = (PSUB == 1) ? NB * HOLD * 4 : 0;
+            constexpr int TG_Q = (BASE_BYTES + HOLD_BYTES + 15) / 16;
+            threadgroup uint4 tg_buf[TG_Q];
+            threadgroup T* stage_all = reinterpret_cast<threadgroup T*>(tg_buf);
+            threadgroup T* ks = stage_all + (SHARE ? half_index : (int)sg) * 2 * S * D;
+            threadgroup T* vs = ks + S * D;
+            threadgroup float* hold_all = reinterpret_cast<threadgroup float*>(
+                reinterpret_cast<threadgroup uchar*>(tg_buf) + BASE_BYTES);
+            threadgroup float* hold = hold_all + (PSUB == 1 ? (int)sg * HOLD : 0);
             const device int32_t* table = tables + (size_t)b * maxp;
             const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const int dense_stride = TM ? KVH * D : D;
-            // First half's state while the same simdgroup takes the second (PSUB
-            // 1), held in threadgroup memory (each lane its own slots) rather than
-            // registers through the second half's page loop.
-            constexpr int HOLD = (NF * 2 + 2) * 32;
-            threadgroup float hold_all[PSUB == 1 ? NB * HOLD : 1];
-            threadgroup float* hold = hold_all + (PSUB == 1 ? (int)sg * HOLD : 0);
+            const size_t head = (size_t)kvh * S * D;
+            constexpr int V_ELEM = sizeof(T) == 2 ? 8 : 4;
+            constexpr int STEP_T = SHARE ? 32 * NB : 32;
+            constexpr int HALF_ITERS = (S * D / V_ELEM + STEP_T - 1) / STEP_T;
             for (int h = half_index; h < (PSUB == 2 ? half_index + 1 : 2); h++) {
                 if (PSUB == 1 && h == 1 && active) {
                     _Pragma("clang loop unroll(full)")
@@ -627,10 +629,6 @@ enum Inkling2PagedAttentionMetal {
                 const int hlo = max(klo, p * PTOK + h * HALF);
                 const int hhi = min(khi, p * PTOK + (h + 1) * HALF - 1);
                 if (SHARE) {
-                    // The group's pages of this half, staged once; a block updates
-                    // with the pages its own loop below would take, in the same
-                    // order. Every simdgroup takes the same number of steps (with
-                    // two halves, the larger half's pages) so the barriers line up.
                     const int ulo = max(gklo, p * PTOK + h * HALF);
                     const int uhi = min(gkhi, p * PTOK + (h + 1) * HALF - 1);
                     const int upages = ulo <= uhi ? uhi / S - ulo / S + 1 : 0;
@@ -641,40 +639,72 @@ enum Inkling2PagedAttentionMetal {
                         steps = max(steps, olo <= ohi ? ohi / S - olo / S + 1 : 0);
                     }
                     const int own_first = (hlo / S) * S;
+                    const int ubase = (ulo / S) * S;
+                    const int st_tid = bi * 32 + (int)lane;
+                    const ink2::StagedSwizzled<T, D> rows{ks, vs};
+                    const ink2::RegisterQueries<NF> queries{blk.q};
+                    // Software-pipelined K/V staging: V(j) overlaps QK^T(j) + bias + softmax,
+                    // K(j+1) overlaps PV(j); zero extra TG memory.
+                    uint4 reg_buf[HALF_ITERS];
+                    if (0 < upages) {
+                        const int page0 = ink2::page_of(table, ubase, S, tlen, qstart, base);
+                        ink2::fetch_half_page<T, S, D, STEP_T>(
+                            ubase, qstart, base, L, pages.key_page(page0) + head, kn,
+                            dense_stride, reg_buf, st_tid);
+                        ink2::store_half_page_swz<T, S, D, STEP_T>(ks, reg_buf, st_tid);
+                    }
+                    if (steps > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
                     for (int j = 0; j < steps; j++) {
-                        const int kp0 = (ulo / S) * S + j * S;
-                        if (j > 0 || h > half_index) threadgroup_barrier(mem_flags::mem_threadgroup);
+                        const int kp0 = ubase + j * S;
                         if (j < upages) {
-                            const int page = ink2::page_of(table, kp0, S, tlen, qstart, base);
-                            const size_t head = (size_t)kvh * S * D;
-                            ink2::stage_page<T, S, D, 0, RS, 32 * NB, false>(
-                                kp0, qstart, base, L, pages.key_page(page) + head,
-                                pages.value_page(page) + head, kn, vn, dense_stride, ks, vs,
-                                bi * 32 + (int)lane);
+                            const int pcur = ink2::page_of(table, kp0, S, tlen, qstart, base);
+                            ink2::fetch_half_page<T, S, D, STEP_T>(
+                                kp0, qstart, base, L, pages.value_page(pcur) + head, vn,
+                                dense_stride, reg_buf, st_tid);
+                        }
+                        const bool do_tile = active && j < upages && kp0 >= own_first && kp0 <= hhi;
+                        ink2::frag pf_tile[2];
+                        float corr_tile = 1.0f;
+                        if (do_tile) {
+                            ink2::tile_scores_softmax<NF, REL, DREL, BIAS>(
+                                blk, rows, kp0, proj, lane, queries, pf_tile, corr_tile);
+                        }
+                        if (j < upages) {
+                            ink2::store_half_page_swz<T, S, D, STEP_T>(vs, reg_buf, st_tid);
                         }
                         threadgroup_barrier(mem_flags::mem_threadgroup);
-                        if (active && j < upages && kp0 >= own_first && kp0 <= hhi) {
-                            const ink2::StagedRowMajor<T, RS> rows{ks, vs};
-                            const ink2::RegisterQueries<NF> queries{blk.q};
-                            ink2::tile_update<NF, REL, DREL, BIAS>(
-                                blk, rows, kp0, proj, scratch, lane, queries);
+                        if (j + 1 < upages) {
+                            const int kp_n = kp0 + S;
+                            const int pnxt = ink2::page_of(table, kp_n, S, tlen, qstart, base);
+                            ink2::fetch_half_page<T, S, D, STEP_T>(
+                                kp_n, qstart, base, L, pages.key_page(pnxt) + head, kn,
+                                dense_stride, reg_buf, st_tid);
                         }
+                        if (do_tile) ink2::tile_pv<NF>(blk, rows, pf_tile, corr_tile, lane);
+                        if (j + 1 < upages) {
+                            ink2::store_half_page_swz<T, S, D, STEP_T>(ks, reg_buf, st_tid);
+                        }
+                        if (j + 1 < steps) threadgroup_barrier(mem_flags::mem_threadgroup);
                     }
                     continue;
                 }
-                const int kp0_first = (hlo / S) * S;
-                for (int kp0 = kp0_first; active && kp0 <= hhi; kp0 += S) {
+                for (int kp0 = (hlo / S) * S; active && kp0 <= hhi; kp0 += S) {
                     const int page = ink2::page_of(table, kp0, S, tlen, qstart, base);
-                    const size_t head = (size_t)kvh * S * D;
-                    if (kp0 > kp0_first) simdgroup_barrier(mem_flags::mem_threadgroup);
-                    ink2::stage_page<T, S, D, 0, RS, 32, false>(
-                        kp0, qstart, base, L, pages.key_page(page) + head,
-                        pages.value_page(page) + head, kn, vn, dense_stride, ks, vs, (int)lane);
+                    uint4 reg_buf[HALF_ITERS];
                     simdgroup_barrier(mem_flags::mem_threadgroup);
-                    const ink2::StagedRowMajor<T, RS> rows{ks, vs};
+                    ink2::fetch_half_page<T, S, D, STEP_T>(
+                        kp0, qstart, base, L, pages.key_page(page) + head, kn, dense_stride,
+                        reg_buf, (int)lane);
+                    ink2::store_half_page_swz<T, S, D, STEP_T>(ks, reg_buf, (int)lane);
+                    ink2::fetch_half_page<T, S, D, STEP_T>(
+                        kp0, qstart, base, L, pages.value_page(page) + head, vn, dense_stride,
+                        reg_buf, (int)lane);
+                    ink2::store_half_page_swz<T, S, D, STEP_T>(vs, reg_buf, (int)lane);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    const ink2::StagedSwizzled<T, D> rows{ks, vs};
                     const ink2::RegisterQueries<NF> queries{blk.q};
                     ink2::tile_update<NF, REL, DREL, BIAS>(
-                        blk, rows, kp0, proj, scratch, lane, queries);
+                        blk, rows, kp0, proj, lane, queries);
                 }
             }
             if (PSUB == 1 && active) {
@@ -699,7 +729,7 @@ enum Inkling2PagedAttentionMetal {
                 // the finished shared pages.
                 threadgroup float* xfer = SHARE
                     ? reinterpret_cast<threadgroup float*>(stage_all) + bi * (NF * 2 + 2) * 32
-                    : reinterpret_cast<threadgroup float*>(stage_all + (bi + NB) * 2 * S * RS);
+                    : reinterpret_cast<threadgroup float*>(stage_all + (bi + NB) * 2 * S * D);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (half_index == 1 && active) {
                     _Pragma("clang loop unroll(full)")
@@ -770,7 +800,8 @@ enum Inkling2PagedAttentionMetal {
                 }
             }
             // Count in; only the group's last threadgroup to arrive continues.
-            threadgroup uint arrival[1];
+            // Reuse finished `tg_buf` to keep total TG memory at exact 16 KB.
+            threadgroup uint* arrival = reinterpret_cast<threadgroup uint*>(tg_buf);
             device atomic_uint* counter = reinterpret_cast<device atomic_uint*>(counters) + gid;
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             if (tid == 0) {
@@ -802,31 +833,39 @@ enum Inkling2PagedAttentionMetal {
                     pl = atomic_load_explicit(
                         src + (size_t)lane * (D + 2) + D + 1, memory_order_relaxed);
                 }
-                float pv[FUSED_PARTS][EPT];
-                _Pragma("clang loop unroll(full)")
-                for (int k = 0; k < FUSED_PARTS; k++) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < EPT; e++) {
-                        pv[k][e] = k < np
-                            ? atomic_load_explicit(
-                                src + (size_t)k * (D + 2) + lane * EPT + e, memory_order_relaxed)
-                            : 0.0f;
-                    }
-                }
                 float m = -FLT_MAX;
                 float l = 0.0f;
                 float o[EPT];
                 _Pragma("clang loop unroll(full)")
                 for (int e = 0; e < EPT; e++) o[e] = 0.0f;
-                _Pragma("clang loop unroll(full)")
-                for (int k = 0; k < FUSED_PARTS; k++) {
-                    if (k < np) {
-                        float a;
-                        float w;
-                        ink2::merge_partition_scalars(
-                            m, l, simd_shuffle(pm, ushort(k)), simd_shuffle(pl, ushort(k)), a, w);
+                // Chunked 4-partition merge: exact 0 ..< np order at 16 regs/thread
+                // instead of 64 (FUSED_PARTS * EPT).
+                constexpr int CHUNK = FUSED_PARTS < 4 ? FUSED_PARTS : 4;
+                const int limit = min(np, FUSED_PARTS);
+                for (int k0 = 0; k0 < limit; k0 += CHUNK) {
+                    float pv[CHUNK][EPT];
+                    _Pragma("clang loop unroll(full)")
+                    for (int k = 0; k < CHUNK; k++) {
                         _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < EPT; e++) o[e] = ink2::merge_value(o[e], pv[k][e], a, w);
+                        for (int e = 0; e < EPT; e++) {
+                            pv[k][e] = k0 + k < limit
+                                ? atomic_load_explicit(
+                                    src + (size_t)(k0 + k) * (D + 2) + lane * EPT + e,
+                                    memory_order_relaxed)
+                                : 0.0f;
+                        }
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int k = 0; k < CHUNK; k++) {
+                        if (k0 + k < limit) {
+                            float a;
+                            float w;
+                            ink2::merge_partition_scalars(
+                                m, l, simd_shuffle(pm, ushort(k0 + k)),
+                                simd_shuffle(pl, ushort(k0 + k)), a, w);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < EPT; e++) o[e] = ink2::merge_value(o[e], pv[k][e], a, w);
+                        }
                     }
                 }
                 const float2 f =
@@ -1000,19 +1039,11 @@ enum Inkling2PagedAttentionMetal {
             // Keys every present row attends: tiles inside need no masking.
             const int kall_lo = ink2::lowest_key(qlast, base, window);
             const int kall_hi = qfirst;
-            // Queries (bf16) hoisted once into registers before the k0 tile loop
-            // (eliminates 15x redundant Q loads per query tile; 100% bit-identical).
-            vec<T, 8> qf[NF];
+            // Queries (bf16) and relative states (bf16), one fragment per 16 dims.
+            const device T* qrow[2];
             _Pragma("clang loop unroll(full)")
-            for (int c = 0; c < NF; c++) {
-                _Pragma("clang loop unroll(full)")
-                for (int r = 0; r < 2; r++) {
-                    const device T* qr = present[r]
-                        ? q + (size_t)ink2::io_row<TM>(b, hrow[r], irow[r], QH, L) * D : nullptr;
-                    const vec<T, 4> x = qr ? *reinterpret_cast<const device vec<T, 4>*>(qr + c * 16 + fc.x) : vec<T, 4>(0);
-                    _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 4; e++) qf[c][r * 4 + e] = x[e];
-                }
+            for (int r = 0; r < 2; r++) {
+                qrow[r] = present[r] ? q + (size_t)ink2::io_row<TM>(b, hrow[r], irow[r], QH, L) * D : nullptr;
             }
             vec<T, 8> rf;
             _Pragma("clang loop unroll(full)")
@@ -1029,9 +1060,8 @@ enum Inkling2PagedAttentionMetal {
             for (int c = 0; c < NF; c++) o[c] = 0.0f;
             float m[2] = {-FLT_MAX, -FLT_MAX};
             float l[2] = {0.0f, 0.0f};
-            constexpr int SCOLS = (GQA >= 2 && REL % 4 == 0) ? 48 : 64;
-            threadgroup float scratch_all[NS * 16 * SCOLS];
-            threadgroup float* scratch = scratch_all + sg * 16 * SCOLS;
+            threadgroup float scratch_all[NS * 16 * 48];
+            threadgroup float* scratch = scratch_all + sg * 16 * 48;
             const device int32_t* table = tables + (size_t)b * maxp;
             const size_t head = (size_t)kvh * S * D;
             const int dense_stride = TM ? KVH * D : D;
@@ -1039,15 +1069,10 @@ enum Inkling2PagedAttentionMetal {
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             for (int k0 = (kmin / BK) * BK; k0 <= qlast; k0 += BK) {
                 const bool interior = k0 >= kall_lo && k0 >= base && k0 + BK - 1 <= kall_hi;
-                // Row pointers of this lane's four key rows (k0 + fm, + 8, + 16, + 24); null reads zero.
                 const device T* kp[4];
                 const device T* vp[4];
-                // Keys below `kmin` are masked for every row of the block; they
-                // read as zero (a ring slot below the window may hold a page
-                // whose newer positions were never written, and a masked key's
-                // value still meets P x V), as the decode kernels stage them.
+                bool all_valid = false;
                 if (k0 >= kmin && k0 + BK - 1 < qstart) {
-                    // Two whole pages: one table read each for the simdgroup.
                     const int ea = table[(k0 / S) % tlen];
                     const int eb = table[(k0 / S + 1) % tlen];
                     kp[0] = pages.key_page(ea) + head + fc.y * D;
@@ -1058,6 +1083,19 @@ enum Inkling2PagedAttentionMetal {
                     vp[1] = vp[0] + 8 * D;
                     kp[3] = kp[2] + 8 * D;
                     vp[3] = vp[2] + 8 * D;
+                    all_valid = true;
+                } else if (k0 >= max(kmin, qstart) && k0 + BK - 1 < qstart + L) {
+                    const size_t off0 = (size_t)(k0 - qstart + fc.y) * dense_stride;
+                    const size_t step8 = (size_t)8 * dense_stride;
+                    kp[0] = kn + off0;
+                    vp[0] = vn + off0;
+                    kp[1] = kp[0] + step8;
+                    vp[1] = vp[0] + step8;
+                    kp[2] = kp[1] + step8;
+                    vp[2] = vp[1] + step8;
+                    kp[3] = kp[2] + step8;
+                    vp[3] = vp[2] + step8;
+                    all_valid = true;
                 } else {
                     _Pragma("clang loop unroll(full)")
                     for (int j = 0; j < 4; j++) {
@@ -1083,97 +1121,65 @@ enum Inkling2PagedAttentionMetal {
                     vec<T, 8> ka, kb;
                     _Pragma("clang loop unroll(full)")
                     for (int r = 0; r < 2; r++) {
-                        const vec<T, 4> x = kp[r] ? *reinterpret_cast<const device vec<T, 4>*>(kp[r] + c * 16 + fc.x) : vec<T, 4>(0);
-                        const vec<T, 4> y = kp[2 + r] ? *reinterpret_cast<const device vec<T, 4>*>(kp[2 + r] + c * 16 + fc.x) : vec<T, 4>(0);
+                        const vec<T, 4> x = (all_valid || kp[r]) ? *reinterpret_cast<const device vec<T, 4>*>(kp[r] + c * 16 + fc.x) : vec<T, 4>(0);
+                        const vec<T, 4> y = (all_valid || kp[2 + r]) ? *reinterpret_cast<const device vec<T, 4>*>(kp[2 + r] + c * 16 + fc.x) : vec<T, 4>(0);
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) { ka[r * 4 + e] = x[e]; kb[r * 4 + e] = y[e]; }
                     }
-                    na::mma<float, T, T, true>(s0, s1, qf[c], ka, kb);
+                    vec<T, 8> qc;
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < 2; r++) {
+                        const vec<T, 4> x = qrow[r] ? *reinterpret_cast<const device vec<T, 4>*>(qrow[r] + c * 16 + fc.x) : vec<T, 4>(0);
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) qc[r * 4 + e] = x[e];
+                    }
+                    na::mma<float, T, T, true>(s0, s1, qc, ka, kb);
                 }
                 // Scores in log2 units, in place.
                 s0 *= scale_log2e;
                 s1 *= scale_log2e;
-                // Relative bias for distances dbase .. dbase + SCOLS - 1.
-                // When GQA >= 2 && REL % 4 == 0, rounding dbase down to a multiple of 4
-                // guarantees 100% 8-byte alignment for vec<T, 4> proj loads while keeping
-                // dspan <= 7 + 31 + 3 = 41 < 48 (a3 stays 100% dead and scratch shrinks 25%).
-                const int dbase_raw = qfirst - (k0 + BK - 1);
-                const int dbase = (GQA >= 2 && REL % 4 == 0) ? (dbase_raw & ~3) : dbase_raw;
-                const int dspan = qlast - k0 - dbase;
+                // Relative bias for distances dbase .. dbase + 47 (16 rows span <= 15, keys 32 -> max 46 < 48).
+                const int dbase = qfirst - (k0 + BK - 1);
                 if (BIAS == 1 && dbase < REL) {
-                    const bool need_h1 = (dspan >= 32) && (dbase + 32 < REL);
-                    const bool need_a3 = (SCOLS == 64) && (dspan >= 48) && (dbase + 48 < REL);
                     vec<float, 8> a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                     {
                         vec<T, 8> p0, p1;
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
                             const int t = fc.y + r * 8;
-                            const int d0 = dbase + fc.x;
-                            const int d1 = d0 + 16;
-                            if (t < DREL && d0 >= 0 && d0 + 3 < REL && ((d0 & 3) == 0)) {
-                                const vec<T, 4> v0 = *(const device vec<T, 4>*)(proj + t * REL + d0);
-                                _Pragma("clang loop unroll(full)")
-                                for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
-                            } else {
-                                _Pragma("clang loop unroll(full)")
-                                for (int e = 0; e < 4; e++) p0[r * 4 + e] = (t < DREL && d0 + e >= 0 && d0 + e < REL) ? proj[t * REL + d0 + e] : T(0);
-                            }
-                            if (t < DREL && d1 >= 0 && d1 + 3 < REL && ((d1 & 3) == 0)) {
-                                const vec<T, 4> v1 = *(const device vec<T, 4>*)(proj + t * REL + d1);
-                                _Pragma("clang loop unroll(full)")
-                                for (int e = 0; e < 4; e++) p1[r * 4 + e] = v1[e];
-                            } else {
-                                _Pragma("clang loop unroll(full)")
-                                for (int e = 0; e < 4; e++) p1[r * 4 + e] = (t < DREL && d1 + e >= 0 && d1 + e < REL) ? proj[t * REL + d1 + e] : T(0);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                const int d0 = dbase + fc.x + e;
+                                const int d1 = d0 + 16;
+                                p0[r * 4 + e] = (t < DREL && d0 >= 0 && d0 < REL) ? proj[t * REL + d0] : T(0);
+                                p1[r * 4 + e] = (t < DREL && d1 >= 0 && d1 < REL) ? proj[t * REL + d1] : T(0);
                             }
                         }
                         na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
                     }
-                    if (need_h1) {
-                        vec<T, 8> p0, p1;
+                    const bool need_hi = dbase + 32 < REL;
+                    if (need_hi) {
+                        vec<T, 8> p0;
+                        const vec<T, 8> z0 = vec<T, 8>(T(0));
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
                             const int t = fc.y + r * 8;
-                            const int d0 = dbase + 32 + fc.x;
-                            const int d1 = d0 + 16;
-                            if (t < DREL && d0 >= 0 && d0 + 3 < REL && ((d0 & 3) == 0)) {
-                                const vec<T, 4> v0 = *(const device vec<T, 4>*)(proj + t * REL + d0);
-                                _Pragma("clang loop unroll(full)")
-                                for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
-                            } else {
-                                _Pragma("clang loop unroll(full)")
-                                for (int e = 0; e < 4; e++) p0[r * 4 + e] = (t < DREL && d0 + e >= 0 && d0 + e < REL) ? proj[t * REL + d0 + e] : T(0);
-                            }
-                            if (need_a3) {
-                                if (t < DREL && d1 >= 0 && d1 + 3 < REL && ((d1 & 3) == 0)) {
-                                    const vec<T, 4> v1 = *(const device vec<T, 4>*)(proj + t * REL + d1);
-                                    _Pragma("clang loop unroll(full)")
-                                    for (int e = 0; e < 4; e++) p1[r * 4 + e] = v1[e];
-                                } else {
-                                    _Pragma("clang loop unroll(full)")
-                                    for (int e = 0; e < 4; e++) p1[r * 4 + e] = (t < DREL && d1 + e >= 0 && d1 + e < REL) ? proj[t * REL + d1 + e] : T(0);
-                                }
-                            } else {
-                                _Pragma("clang loop unroll(full)")
-                                for (int e = 0; e < 4; e++) p1[r * 4 + e] = T(0);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                const int d0 = dbase + 32 + fc.x + e;
+                                p0[r * 4 + e] = (t < DREL && d0 >= 0 && d0 < REL) ? proj[t * REL + d0] : T(0);
                             }
                         }
-                        na::mma<float, T, T, false>(a2, a3, rf, p0, p1);
+                        na::mma<float, T, T, false>(a2, a3, rf, p0, z0);
                     }
                     _Pragma("clang loop unroll(full)")
                     for (int r = 0; r < 2; r++) {
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) {
                             const int row = fc.y + r * 8;
-                            scratch[row * SCOLS + fc.x + e] = a0[r * 4 + e];
-                            scratch[row * SCOLS + 16 + fc.x + e] = a1[r * 4 + e];
-                            if (need_h1) {
-                                scratch[row * SCOLS + 32 + fc.x + e] = a2[r * 4 + e];
-                                if constexpr (SCOLS == 64) {
-                                    if (need_a3) scratch[row * SCOLS + 48 + fc.x + e] = a3[r * 4 + e];
-                                }
-                            }
+                            scratch[row * 48 + fc.x + e] = a0[r * 4 + e];
+                            scratch[row * 48 + 16 + fc.x + e] = a1[r * 4 + e];
+                            if (need_hi) scratch[row * 48 + 32 + fc.x + e] = a2[r * 4 + e];
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1183,8 +1189,8 @@ enum Inkling2PagedAttentionMetal {
                         for (int e = 0; e < 4; e++) {
                             const int dA = qpos[r] - (k0 + fc.x + e);
                             const int dB = dA - 16;
-                            if (dA >= 0 && dA < REL) s0[r * 4 + e] += scratch[(fc.y + r * 8) * SCOLS + clamp(dA - dbase, 0, SCOLS - 1)] * na::kLog2e;
-                            if (dB >= 0 && dB < REL) s1[r * 4 + e] += scratch[(fc.y + r * 8) * SCOLS + clamp(dB - dbase, 0, SCOLS - 1)] * na::kLog2e;
+                            if (dA >= 0 && dA < REL) s0[r * 4 + e] += scratch[(fc.y + r * 8) * 48 + clamp(dA - dbase, 0, 47)] * na::kLog2e;
+                            if (dB >= 0 && dB < REL) s1[r * 4 + e] += scratch[(fc.y + r * 8) * 48 + clamp(dB - dbase, 0, 47)] * na::kLog2e;
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1245,8 +1251,8 @@ enum Inkling2PagedAttentionMetal {
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
                             const device T* src = vp[kh * 2 + r];
-                            const vec<T, 4> x = src ? *reinterpret_cast<const device vec<T, 4>*>(src + c * 16 + fc.x) : vec<T, 4>(0);
-                            const vec<T, 4> y = src ? *reinterpret_cast<const device vec<T, 4>*>(src + (c + 1) * 16 + fc.x) : vec<T, 4>(0);
+                            const vec<T, 4> x = (all_valid || src) ? *reinterpret_cast<const device vec<T, 4>*>(src + c * 16 + fc.x) : vec<T, 4>(0);
+                            const vec<T, 4> y = (all_valid || src) ? *reinterpret_cast<const device vec<T, 4>*>(src + (c + 1) * 16 + fc.x) : vec<T, 4>(0);
                             _Pragma("clang loop unroll(full)")
                             for (int e = 0; e < 4; e++) { va[r * 4 + e] = x[e]; vb[r * 4 + e] = y[e]; }
                         }
@@ -1261,8 +1267,10 @@ enum Inkling2PagedAttentionMetal {
                 device T* orow = out + ((size_t)(b * L + irow[r]) * QH + hrow[r]) * D;
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
+                    vec<T, 4> ov;
                     _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 4; e++) orow[c * 16 + fc.x + e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
             }
         """#
@@ -1313,12 +1321,16 @@ enum Inkling2PagedAttentionMetal {
             const short2 fc = ink2::frag_coord(lane);
             // The tile's queries, one D-row per (query, head) pair, zero past `pairs`.
             threadgroup T q_tg[NB * 8 * D];
-            for (int idx = (int)tid; idx < NB * 8 * D; idx += 32 * NB) {
-                const int pair = idx / D;
+            constexpr int D4 = D / 4;
+            for (int idx = (int)tid; idx < NB * 8 * D4; idx += 32 * NB) {
+                const int pair = idx / D4;
+                const int c4 = (idx % D4) * 4;
                 const int i = i0 + pair / GQA;
                 const int h = kvh * GQA + pair % GQA;
-                q_tg[idx] =
-                    pair < pairs ? q[(size_t)ink2::io_row<TM>(b, h, i, QH, L) * D + idx % D] : T(0);
+                *reinterpret_cast<threadgroup vec<T, 4>*>(q_tg + pair * D + c4) =
+                    pair < pairs
+                    ? *reinterpret_cast<const device vec<T, 4>*>(q + (size_t)ink2::io_row<TM>(b, h, i, QH, L) * D + c4)
+                    : vec<T, 4>(0);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const ink2::StagedQueries<T> queries{
@@ -1331,8 +1343,6 @@ enum Inkling2PagedAttentionMetal {
             for (int c = 0; c < NF * 2; c++) ro[c] = 0.0f;
             threadgroup T ks[D * KS];
             threadgroup T vs[S * RS];
-            threadgroup float scratch_all[NB * 192];
-            threadgroup float* scratch = scratch_all + sg * 192;
             const device int32_t* table = tables + (size_t)b * maxp;
             const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
@@ -1372,7 +1382,7 @@ enum Inkling2PagedAttentionMetal {
                         if (has_block && pg0 + S - 1 >= blo && pg0 <= bhi) {
                             const ink2::StagedRows<T, KS, RS> rows{ks, vs};
                             ink2::tile_update<NF, REL, DREL, BIAS>(
-                                blk, rows, pg0, proj, scratch, lane, queries);
+                                blk, rows, pg0, proj, lane, queries);
                         }
                     }
                 }
