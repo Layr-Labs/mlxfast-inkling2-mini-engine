@@ -415,7 +415,7 @@ extension Inkling2Kernels {
     /// one-row GEMV keeps its own choice (`expertUpRowsPerLane`).
     /// `DARKBLOOM_INKLING2_EXPERT_GROUP_UP_ROWS`.
     nonisolated(unsafe) static var expertGroupUpRowsPerLane = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_GROUP_UP_ROWS", default: 1)
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_UP_ROWS", default: 2)
     /// Steps of 9 to 32 rows (a drafter verify window of several streams runs
     /// streams x window rows whose consecutive tokens share experts) run the
     /// mixed launches by default: planned grouped GEMVs that take each
@@ -447,12 +447,12 @@ extension Inkling2Kernels {
     /// for one to eight pairs, a GEMV grows with each pair.
     /// `DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT`.
     nonisolated(unsafe) static var expertGroupTileAt = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 4)
-    /// Fewest rows of a step the blocked grouped GEMVs take: smaller steps
-    /// keep the grouped GEMVs without blocks (measured as good or better up
-    /// to 8 rows). `DARKBLOOM_INKLING2_EXPERT_GROUP_FROM`.
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 0)
+    /// Fewest rows of a step the blocked grouped GEMVs take: lowered to 2 so
+    /// verify windows of 2 to 8 rows run `IO = 4` shared NVFP4 decode instead
+    /// of per-pair re-decode (`IO = 1`). `DARKBLOOM_INKLING2_EXPERT_GROUP_FROM`.
     nonisolated(unsafe) static var expertGroupBlockFrom = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_GROUP_FROM", default: 9)
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_FROM", default: 2)
     /// Most rows of a step the blocked grouped GEMVs take (the tiles take
     /// larger steps). `DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS`.
     nonisolated(unsafe) static var expertGroupBlockRows = expertGroupKnob(
