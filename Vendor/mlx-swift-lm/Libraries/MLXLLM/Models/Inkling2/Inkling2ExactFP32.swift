@@ -28,8 +28,8 @@ enum Inkling2ExactFP32 {
             constexpr int BM = 64;
             constexpr int BN = 64;
             constexpr int BK = 16;
-            threadgroup float xs[BK][BM + 1];
-            threadgroup float ws[BK][BN + 1];
+            threadgroup float xs[BK][BM];
+            threadgroup float ws[BK][BN];
             const int M = x_shape[0];
             const int K = x_shape[1];
             const int N = w_shape[0];
@@ -39,59 +39,36 @@ enum Inkling2ExactFP32 {
             const int m0 = threadgroup_position_in_grid.y * BM;
             const int n0 = threadgroup_position_in_grid.x * BN;
             float acc[4][4];
-            #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     acc[i][j] = 0.0f;
                 }
             }
-            const bool kVec = (K & 3) == 0;
             for (int k0 = 0; k0 < K; k0 += BK) {
-                if (kVec && k0 + BK <= K) {
-                    const int r = tid >> 2;
-                    const int c = (tid & 3) << 2;
+                for (int e = tid; e < BM * BK; e += 256) {
+                    const int r = e / BK;
+                    const int c = e % BK;
                     const int gm = m0 + r;
-                    const float4 vx = gm < M ? *(const device float4*)(x + size_t(gm) * K + k0 + c) : float4(0.0f);
-                    xs[c + 0][r] = vx.x;
-                    xs[c + 1][r] = vx.y;
-                    xs[c + 2][r] = vx.z;
-                    xs[c + 3][r] = vx.w;
+                    const int gk = k0 + c;
+                    xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                }
+                for (int e = tid; e < BN * BK; e += 256) {
+                    const int r = e / BK;
+                    const int c = e % BK;
                     const int gn = n0 + r;
-                    const float4 vw = gn < N ? *(const device float4*)(w + size_t(gn) * K + k0 + c) : float4(0.0f);
-                    ws[c + 0][r] = vw.x;
-                    ws[c + 1][r] = vw.y;
-                    ws[c + 2][r] = vw.z;
-                    ws[c + 3][r] = vw.w;
-                } else {
-                    for (int e = tid; e < BM * BK; e += 256) {
-                        const int r = e / BK;
-                        const int c = e % BK;
-                        const int gm = m0 + r;
-                        const int gk = k0 + c;
-                        xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
-                    }
-                    for (int e = tid; e < BN * BK; e += 256) {
-                        const int r = e / BK;
-                        const int c = e % BK;
-                        const int gn = n0 + r;
-                        const int gk = k0 + c;
-                        ws[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
-                    }
+                    const int gk = k0 + c;
+                    ws[c][r] = (gn < N && gk < K) ? static_cast<float>(w[size_t(gn) * K + gk]) : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
                 for (int kk = 0; kk < kmax; ++kk) {
                     float a[4];
                     float b[4];
-                    #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         a[i] = xs[kk][ty * 4 + i];
                         b[i] = ws[kk][tx * 4 + i];
                     }
-                    #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             acc[i][j] = fma(a[i], b[j], acc[i][j]);
                         }
@@ -139,6 +116,8 @@ enum Inkling2ExactFP32 {
         /// product is a few thousand long folds, so eight outputs a thread keep
         /// each thread's chain short and put more threads on the GPU.
         static let wide = Tile(rows: 32, columns: 64, depth: 16, threadRows: 2, threadColumns: 4)
+        /// High-occupancy router tile (64 TGs at M=512, N=128; BK=32 halves barriers).
+        static let routerWide = Tile(rows: 16, columns: 64, depth: 32, threadRows: 2, threadColumns: 4)
         /// Many outputs and a short K (message gates).
         static let tall = Tile(rows: 64, columns: 64, depth: 16, threadRows: 8, threadColumns: 4)
 
@@ -186,120 +165,110 @@ enum Inkling2ExactFP32 {
     /// 128 outputs, tall for a gate's 4,608 (measured inside a chunk, where
     /// each product waits for the one before it).
     static func tile(outputs: Int) -> Tile {
-        tileOverride ?? environmentTile ?? (outputs <= 256 ? .wide : .tall)
+        tileOverride ?? environmentTile ?? (outputs <= 256 ? .routerWide : .tall)
     }
 
-    /// The fold of `kernel` on a tile given as template values: a threadgroup
-    /// of (BN / RN) x (BM / RM) threads stages BK columns of its BM rows of
-    /// `x` and BN rows of `w`; each thread folds RM x RN outputs, k ascending,
-    /// one `fma` per term from zero.
+    /// Tiled exact FP32 matmul: padded TG buffers, coalesced thread mapping,
+    /// double-buffered register prefetch when budget allows.
     private static let tiledKernel = MLXFast.metalKernel(
         name: "inkling2_exact_fp32_matmul_tiled",
         inputNames: ["x", "w"],
         outputNames: ["y"],
         source: """
-            constexpr int TX = BN / RN;
-            constexpr int TY = BM / RM;
-            constexpr int NT = TX * TY;
-            threadgroup float xs[BK][BM + 1];
-            threadgroup float ws[BK][BN + 1];
-            const int M = x_shape[0];
-            const int K = x_shape[1];
-            const int N = w_shape[0];
-            const int tx = thread_position_in_threadgroup.x;
-            const int ty = thread_position_in_threadgroup.y;
-            const int tid = ty * TX + tx;
-            const int m0 = threadgroup_position_in_grid.y * BM;
-            const int n0 = threadgroup_position_in_grid.x * BN;
-            float acc[RM][RN];
-            #pragma unroll
-            for (int i = 0; i < RM; ++i) {
-                #pragma unroll
-                for (int j = 0; j < RN; ++j) {
-                    acc[i][j] = 0.0f;
+        constexpr int TX = BN / RN, TY = BM / RM, NT = TX * TY;
+        constexpr int PAD = ((BM + 1 + BN + 1) * BK * 4 <= 32768) ? 1 : 0;
+        constexpr int DBUF = ((BM + PAD + BN + PAD) * BK * 4 * 2 <= 32768) ? 2 : 1;
+        constexpr int RX = (BM * BK + NT - 1) / NT, RW = (BN * BK + NT - 1) / NT;
+        constexpr bool PREF = (DBUF == 2 && RX + RW <= 24);
+        threadgroup float xs[DBUF][BK][BM + PAD], ws[DBUF][BK][BN + PAD];
+        const int M = x_shape[0], K = x_shape[1], N = w_shape[0];
+        const int tx = thread_position_in_threadgroup.x, ty = thread_position_in_threadgroup.y;
+        const int tid = ty * TX + tx, m0 = threadgroup_position_in_grid.y * BM, n0 = threadgroup_position_in_grid.x * BN;
+        float acc[RM][RN];
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < RM; ++i) _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) acc[i][j] = 0.0f;
+        if (PREF) {
+            if (K > 0) {
+                for (int idx = 0; idx < RX; ++idx) {
+                    const int e = tid + idx * NT;
+                    if (BM * BK % NT == 0 || e < BM * BK) {
+                        const int r = e / BK, c = e % BK, gm = m0 + r;
+                        xs[0][c][r] = (gm < M && c < K) ? x[size_t(gm) * K + c] : 0.0f;
+                    }
+                }
+                for (int idx = 0; idx < RW; ++idx) {
+                    const int e = tid + idx * NT;
+                    if (BN * BK % NT == 0 || e < BN * BK) {
+                        const int r = e / BK, c = e % BK, gn = n0 + r;
+                        ws[0][c][r] = (gn < N && c < K) ? static_cast<float>(w[size_t(gn) * K + c]) : 0.0f;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (int kb = 0, k0 = 0; k0 < K; ++kb, k0 += BK) {
+                const int cur = kb & 1, nxt = cur ^ 1, kn = k0 + BK;
+                float rx[RX]; WT rw[RW];
+                if (kn < K) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int idx = 0; idx < RX; ++idx) {
+                        const int e = tid + idx * NT;
+                        if (BM * BK % NT == 0 || e < BM * BK) {
+                            const int r = e / BK, c = e % BK, gm = m0 + r, gk = kn + c;
+                            rx[idx] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                        }
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int idx = 0; idx < RW; ++idx) {
+                        const int e = tid + idx * NT;
+                        if (BN * BK % NT == 0 || e < BN * BK) {
+                            const int r = e / BK, c = e % BK, gn = n0 + r, gk = kn + c;
+                            rw[idx] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : WT(0);
+                        }
+                    }
+                }
+                const int kmax = min(BK, K - k0);
+                _Pragma("clang loop unroll_count(4)")
+                for (int kk = 0; kk < kmax; ++kk) {
+                    float a[RM], b[RN];
+                    _Pragma("clang loop unroll(full)") for (int i = 0; i < RM; ++i) a[i] = xs[cur][kk][ty + i * TY];
+                    _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) b[j] = ws[cur][kk][tx + j * TX];
+                    _Pragma("clang loop unroll(full)") for (int i = 0; i < RM; ++i)
+                        _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) acc[i][j] = fma(a[i], b[j], acc[i][j]);
+                }
+                if (kn < K) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int idx = 0; idx < RX; ++idx) { const int e = tid + idx * NT; if (BM * BK % NT == 0 || e < BM * BK) xs[nxt][e % BK][e / BK] = rx[idx]; }
+                    _Pragma("clang loop unroll(full)")
+                    for (int idx = 0; idx < RW; ++idx) { const int e = tid + idx * NT; if (BN * BK % NT == 0 || e < BN * BK) ws[nxt][e % BK][e / BK] = static_cast<float>(rw[idx]); }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
-            const bool kVec = (K & 3) == 0 && (BK & 3) == 0;
+        } else {
             for (int k0 = 0; k0 < K; k0 += BK) {
-                if (kVec && k0 + BK <= K) {
-                    constexpr int BK4 = BK / 4;
-                    for (int e = tid; e < BM * BK4; e += NT) {
-                        const int r = e / BK4;
-                        const int c = (e % BK4) << 2;
-                        const int gm = m0 + r;
-                        const float4 vx = gm < M ? *(const device float4*)(x + size_t(gm) * K + k0 + c) : float4(0.0f);
-                        xs[c + 0][r] = vx.x;
-                        xs[c + 1][r] = vx.y;
-                        xs[c + 2][r] = vx.z;
-                        xs[c + 3][r] = vx.w;
-                    }
-                    for (int e = tid; e < BN * BK4; e += NT) {
-                        const int r = e / BK4;
-                        const int c = (e % BK4) << 2;
-                        const int gn = n0 + r;
-                        const float4 vw = gn < N ? *(const device float4*)(w + size_t(gn) * K + k0 + c) : float4(0.0f);
-                        ws[c + 0][r] = vw.x;
-                        ws[c + 1][r] = vw.y;
-                        ws[c + 2][r] = vw.z;
-                        ws[c + 3][r] = vw.w;
-                    }
-                } else {
-                    for (int e = tid; e < BM * BK; e += NT) {
-                        const int r = e / BK;
-                        const int c = e % BK;
-                        const int gm = m0 + r;
-                        const int gk = k0 + c;
-                        xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
-                    }
-                    for (int e = tid; e < BN * BK; e += NT) {
-                        const int r = e / BK;
-                        const int c = e % BK;
-                        const int gn = n0 + r;
-                        const int gk = k0 + c;
-                        ws[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
-                    }
-                }
+                for (int e = tid; e < BM * BK; e += NT) { const int r = e / BK, c = e % BK, gm = m0 + r, gk = k0 + c; xs[0][c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f; }
+                for (int e = tid; e < BN * BK; e += NT) { const int r = e / BK, c = e % BK, gn = n0 + r, gk = k0 + c; ws[0][c][r] = (gn < N && gk < K) ? static_cast<float>(w[size_t(gn) * K + gk]) : 0.0f; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
+                _Pragma("clang loop unroll_count(4)")
                 for (int kk = 0; kk < kmax; ++kk) {
-                    float a[RM];
-                    float b[RN];
-                    #pragma unroll
-                    for (int i = 0; i < RM; ++i) {
-                        a[i] = xs[kk][ty * RM + i];
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < RN; ++j) {
-                        b[j] = ws[kk][tx * RN + j];
-                    }
-                    #pragma unroll
-                    for (int i = 0; i < RM; ++i) {
-                        #pragma unroll
-                        for (int j = 0; j < RN; ++j) {
-                            acc[i][j] = fma(a[i], b[j], acc[i][j]);
-                        }
-                    }
+                    float a[RM], b[RN];
+                    _Pragma("clang loop unroll(full)") for (int i = 0; i < RM; ++i) a[i] = xs[0][kk][ty + i * TY];
+                    _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) b[j] = ws[0][kk][tx + j * TX];
+                    _Pragma("clang loop unroll(full)") for (int i = 0; i < RM; ++i)
+                        _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) acc[i][j] = fma(a[i], b[j], acc[i][j]);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            const bool nVec = (RN == 4) && (N & 3) == 0 && (n0 + tx * RN + 3 < N);
-            #pragma unroll
-            for (int i = 0; i < RM; ++i) {
-                const int gm = m0 + ty * RM + i;
-                if (gm >= M) continue;
-                if (nVec) {
-                    *(device float4*)(y + size_t(gm) * N + n0 + tx * 4) =
-                        float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
-                } else {
-                    for (int j = 0; j < RN; ++j) {
-                        const int gn = n0 + tx * RN + j;
-                        if (gn < N) {
-                            y[size_t(gm) * N + gn] = acc[i][j];
-                        }
-                    }
-                }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < RM; ++i) {
+            const int gm = m0 + ty + i * TY;
+            if (gm < M) _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) {
+                const int gn = n0 + tx + j * TX;
+                if (gn < N) y[size_t(gm) * N + gn] = acc[i][j];
             }
-            """,
+        }
+        """,
         ensureRowContiguous: true
     )
 
@@ -307,6 +276,42 @@ enum Inkling2ExactFP32 {
         let tile: Tile
         let rows: Int
         let outputs: Int
+        let weightType: DType
+    }
+
+    /// BF16 copies of already-evaluated FP32 weights whose values round-trip
+    /// through BF16 bit-identically (checkpoint router and message-gate weights
+    /// are stored in BF16 and widened at load). Reading BF16 halves weight DRAM
+    /// traffic while widening back to the exact same FP32 bits on load.
+    private final class ExactWeightCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [ObjectIdentifier: (source: MLXArray, copy: MLXArray)] = [:]
+        static let capacity = 512
+
+        func copy(_ w: MLXArray) -> MLXArray {
+            guard w.dtype == .float32 else { return w }
+            let id = ObjectIdentifier(w)
+            if let hit = lock.withLock({ entries[id] }) { return hit.copy }
+            guard (try? w.evaluatedBufferInfo()) != nil else { return w }
+            let half = w.asType(.bfloat16)
+            eval(half)
+            let exact = arrayEqual(half.asType(.float32), w).item(Bool.self)
+            let chosen = exact ? half : w
+            lock.withLock {
+                if entries.count >= Self.capacity { entries.removeAll() }
+                entries[id] = (w, chosen)
+            }
+            return chosen
+        }
+    }
+
+    private static let exactWeights = ExactWeightCache()
+
+    /// Returns a BF16 copy of `w` when `w` is an evaluated FP32 array whose
+    /// values are exact in BF16; returns `w` unchanged otherwise (including
+    /// when `w` is already `.bfloat16`).
+    static func exactWeight(_ w: MLXArray) -> MLXArray {
+        exactWeights.copy(w)
     }
 
     private final class Launches: @unchecked Sendable {
@@ -330,16 +335,20 @@ enum Inkling2ExactFP32 {
 
     private static let launches = Launches()
 
-    /// `matmul` on `tile`: the same bits as the 64 x 64 kernel.
+    /// `matmul` on `tile`: the same bits as the 64 x 64 kernel. Accepts `.float32`
+    /// or exact `.bfloat16` weights (widened to FP32 on load).
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray, tile: Tile) -> MLXArray {
+        let weight = exactWeight(w)
         let m = x.dim(0)
-        let n = w.dim(0)
+        let n = weight.dim(0)
         let (tx, ty) = tile.threads
-        let launch = launches.launch(LaunchKey(tile: tile, rows: m, outputs: n)) {
+        let launch = launches.launch(
+            LaunchKey(tile: tile, rows: m, outputs: n, weightType: weight.dtype)
+        ) {
             tiledKernel.prepare(
                 template: [
                     ("BM", tile.rows), ("BN", tile.columns), ("BK", tile.depth),
-                    ("RM", tile.threadRows), ("RN", tile.threadColumns),
+                    ("RM", tile.threadRows), ("RN", tile.threadColumns), ("WT", weight.dtype),
                 ],
                 grid: (
                     ((n + tile.columns - 1) / tile.columns) * tx,
@@ -347,10 +356,10 @@ enum Inkling2ExactFP32 {
                 ),
                 threadGroup: (tx, ty, 1), outputShapes: [[m, n]], outputDTypes: [.float32])
         }
-        return launch([x, w])[0]
+        return launch([x, weight])[0]
     }
 
-    /// `x` `[M, K]`, `w` `[N, K]`, both FP32. Returns `[M, N]` FP32.
+    /// `x` `[M, K]` FP32, `w` `[N, K]` FP32 or exact BF16. Returns `[M, N]` FP32.
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray {
         let m = x.dim(0)
         let n = w.dim(0)
@@ -358,8 +367,10 @@ enum Inkling2ExactFP32 {
             let chosen = Self.tile(outputs: n)
             if chosen.valid { return matmul(x, transposedWeight: w, tile: chosen) }
         }
+        let weight = exactWeight(w)
         return kernel(
-            [x, w],
+            [x, weight],
+            template: [("WT", weight.dtype)],
             grid: (((n + 63) / 64) * 16, ((m + 63) / 64) * 16, 1), threadGroup: (16, 16, 1),
             outputShapes: [[m, n]], outputDTypes: [.float32]
         )[0]

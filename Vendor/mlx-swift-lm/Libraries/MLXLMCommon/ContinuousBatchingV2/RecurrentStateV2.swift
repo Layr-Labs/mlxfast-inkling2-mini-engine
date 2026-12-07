@@ -265,12 +265,59 @@ public struct CBv2RecurrentPrefixReplayStage {
     }
 }
 
+/// Pre-computed dense slot layout for a request's declared recurrent layers.
+/// Eliminates per-step `Set<Int>`, `.sorted()`, and dictionary allocations in
+/// `bind()`, `inputState()`, `stage*()`, `evaluate()`, and `commit()`.
+fileprivate final class CBv2RecurrentLayerLayout {
+    /// Unique declared model layer indices in ascending order.
+    let sortedLayerIndices: [Int]
+    let count: Int
+    /// O(1) direct lookup table for non-negative layer indices `< 4096`
+    /// (`-1` means undeclared).
+    let directSlot: [Int]
+    /// Fallback map for negative or `>= 4096` layer indices.
+    let fallbackSlot: [Int: Int]
+
+    init(spec: CBv2RecurrentStateSpec) {
+        let sorted = spec.layers.map(\.modelLayerIndex).sorted()
+        self.sortedLayerIndices = sorted
+        self.count = sorted.count
+        if let minIdx = sorted.first, let maxIdx = sorted.last,
+            minIdx >= 0, maxIdx < 4096
+        {
+            var table = [Int](repeating: -1, count: maxIdx + 1)
+            for (slot, layerIndex) in sorted.enumerated() {
+                table[layerIndex] = slot
+            }
+            self.directSlot = table
+            self.fallbackSlot = [:]
+        } else {
+            self.directSlot = []
+            var map: [Int: Int] = [:]
+            map.reserveCapacity(sorted.count)
+            for (slot, layerIndex) in sorted.enumerated() {
+                map[layerIndex] = slot
+            }
+            self.fallbackSlot = map
+        }
+    }
+
+    @inline(__always)
+    func slot(for modelLayerIndex: Int) -> Int? {
+        if modelLayerIndex >= 0 && modelLayerIndex < directSlot.count {
+            let s = directSlot[modelLayerIndex]
+            return s >= 0 ? s : nil
+        }
+        return fallbackSlot[modelLayerIndex]
+    }
+}
+
 /// One request's recurrent state. Mutated only by the engine thread.
 public final class CBv2RecurrentRequestState {
     public let spec: CBv2RecurrentStateSpec
     public let byteCount: Int
-    private let requiredLayerSet: Set<Int>
-    private let sortedLayerIndices: [Int]
+    private let layout: CBv2RecurrentLayerLayout
+
     public var materializedByteCount: Int {
         var total = committed.isEmpty ? 0 : byteCount
         let (retainedTotal, retainedOverflow) = total.addingReportingOverflow(
@@ -280,7 +327,7 @@ public final class CBv2RecurrentRequestState {
         for generation in pending {
             let generationBytes: Int
             if let replay = generation.prefixReplay {
-                generationBytes = replay.values.reduce(0) { partial, stage in
+                generationBytes = replay.reduce(0) { partial, stage in
                     let (sum, overflow) = partial.addingReportingOverflow(
                         stage.materializedByteCount)
                     return overflow ? Int.max : sum
@@ -300,7 +347,9 @@ public final class CBv2RecurrentRequestState {
 
     private struct Generation {
         let id: UInt64
-        let layers: [Int: CBv2RecurrentLayerState]
+        /// Dense slot-indexed layer states (`count == layout.count`), aligned
+        /// with `layout.sortedLayerIndices`.
+        let layers: [CBv2RecurrentLayerState]
         /// Non-nil marks a CAPTURED verify-window generation: every layer's
         /// conv/ssm array carries a leading per-position axis of this length
         /// (`[S, ...]` instead of the spec's `[1, ...]`). Such a generation
@@ -309,11 +358,13 @@ public final class CBv2RecurrentRequestState {
         let capturedPositions: Int?
         /// Non-nil marks a compact replay verify generation. It is mutually
         /// exclusive with `capturedPositions`; `layers` contains its final
-        /// full-window states.
-        let prefixReplay: [Int: CBv2RecurrentPrefixReplayStage]?
+        /// full-window states. Dense slot-indexed (`count == layout.count`).
+        let prefixReplay: [CBv2RecurrentPrefixReplayStage]?
     }
 
-    private var committed: [Int: CBv2RecurrentLayerState] = [:]
+    /// Empty until the first generation commits; otherwise dense slot-indexed
+    /// (`count == layout.count`).
+    private var committed: [CBv2RecurrentLayerState] = []
     private var committedTransitionGeneration: UInt64?
     private var committedTransitionRetainedByteCount = 0
     private var committedTransitionRetainedRoots: [MLXArray] = []
@@ -330,8 +381,7 @@ public final class CBv2RecurrentRequestState {
     public init(spec: CBv2RecurrentStateSpec) throws {
         self.spec = spec
         self.byteCount = try spec.fixedBytesPerRequest()
-        self.requiredLayerSet = Set(spec.modelLayerIndices)
-        self.sortedLayerIndices = spec.modelLayerIndices.sorted()
+        self.layout = CBv2RecurrentLayerLayout(spec: spec)
     }
 
     public init(
@@ -340,9 +390,10 @@ public final class CBv2RecurrentRequestState {
     ) throws {
         self.spec = spec
         self.byteCount = try spec.fixedBytesPerRequest()
-        self.requiredLayerSet = Set(spec.modelLayerIndices)
-        self.sortedLayerIndices = spec.modelLayerIndices.sorted()
-        var adopted: [Int: CBv2RecurrentLayerState] = [:]
+        let layout = CBv2RecurrentLayerLayout(spec: spec)
+        self.layout = layout
+        var adopted = [CBv2RecurrentLayerState?](repeating: nil, count: layout.count)
+        var adoptedCount = 0
         for layer in spec.layers {
             guard let state = layers[layer.modelLayerIndex] else {
                 throw CBv2RecurrentStateError.invalidSpec(
@@ -363,13 +414,21 @@ public final class CBv2RecurrentRequestState {
                         + "\(layer.ssmShape)/\(layer.ssmDType) "
                         + "at layer \(layer.modelLayerIndex)")
             }
-            adopted[layer.modelLayerIndex] = state
+            if let slot = layout.slot(for: layer.modelLayerIndex) {
+                adopted[slot] = state
+                adoptedCount += 1
+            }
         }
-        guard adopted.count == spec.layers.count else {
+        guard adoptedCount == spec.layers.count else {
             throw CBv2RecurrentStateError.invalidSpec(
                 "adopted recurrent state layer count mismatch")
         }
-        self.committed = adopted
+        var dense: [CBv2RecurrentLayerState] = []
+        dense.reserveCapacity(layout.count)
+        for slot in 0 ..< layout.count {
+            dense.append(adopted[slot]!)
+        }
+        self.committed = dense
     }
 
     /// The latest CONFIRMED per-layer state, or nil when none exists.
@@ -392,7 +451,12 @@ public final class CBv2RecurrentRequestState {
     /// from the scheduler's optimistically advanced token cursor.
     public func confirmedStateSnapshot() -> [Int: CBv2RecurrentLayerState]? {
         guard !isReleased, !committed.isEmpty else { return nil }
-        return committed
+        var snapshot: [Int: CBv2RecurrentLayerState] = [:]
+        snapshot.reserveCapacity(layout.count)
+        for (slot, layerIndex) in layout.sortedLayerIndices.enumerated() {
+            snapshot[layerIndex] = committed[slot]
+        }
+        return snapshot
     }
 
     /// Bind the latest visible generation for a target forward. A chained
@@ -417,16 +481,15 @@ public final class CBv2RecurrentRequestState {
         bindingOpen = true
         let input = last?.layers ?? committed
         let evaluation = CBv2RecurrentStateEvaluation(
-            owner: self, generation: nextGeneration, input: input,
-            requiredLayers: requiredLayerSet, sortedLayerIndices: sortedLayerIndices)
+            owner: self, generation: nextGeneration, layout: layout, input: input)
         nextGeneration &+= 1
         return evaluation
     }
 
     fileprivate func evaluate(
-        generation: UInt64, layers: [Int: CBv2RecurrentLayerState],
+        generation: UInt64, layers: [CBv2RecurrentLayerState],
         capturedPositions: Int?,
-        prefixReplay: [Int: CBv2RecurrentPrefixReplayStage]?
+        prefixReplay: [CBv2RecurrentPrefixReplayStage]?
     ) throws {
         guard bindingOpen, !isReleased else {
             throw CBv2RecurrentStateError.lifecycleViolation("evaluate without an active binding")
@@ -466,25 +529,41 @@ public final class CBv2RecurrentRequestState {
                         + "(got \(String(describing: keepPositions)))")
             }
             clearOlderTransitionRetention()
-            committed = first.layers.mapValues { layer in
-                CBv2RecurrentLayerState(
-                    conv: layer.conv.map { $0[(keep - 1) ..< keep] },
-                    ssm: layer.ssm.map { $0[(keep - 1) ..< keep] })
-            }
-            // MLX slices share their allocation: selecting one prefix does
-            // not release the other positions in the captured backing stack.
-            // Preserve that obligation through rollback of later work, until
-            // a newer committed generation replaces these views or release.
+            let sliceRange = (keep - 1) ..< keep
+            let layerCount = first.layers.count
+            var nextCommitted: [CBv2RecurrentLayerState] = []
+            nextCommitted.reserveCapacity(layerCount)
             if captured > 1 {
+                var retainedRoots: [MLXArray] = []
+                retainedRoots.reserveCapacity(layerCount * 2)
+                for layer in first.layers {
+                    nextCommitted.append(
+                        CBv2RecurrentLayerState(
+                            conv: layer.conv.map { $0[sliceRange] },
+                            ssm: layer.ssm.map { $0[sliceRange] }))
+                    if let conv = layer.conv { retainedRoots.append(conv) }
+                    if let ssm = layer.ssm { retainedRoots.append(ssm) }
+                }
+                committed = nextCommitted
+                // MLX slices share their allocation: selecting one prefix does
+                // not release the other positions in the captured backing stack.
+                // Preserve that obligation through rollback of later work, until
+                // a newer committed generation replaces these views or release.
                 let (retained, overflow) = byteCount.multipliedReportingOverflow(by: captured - 1)
                 committedTransitionGeneration = generation
                 committedTransitionRetainedByteCount = overflow ? Int.max : retained
-                committedTransitionRetainedRoots = first.layers.values.flatMap {
-                    [$0.conv, $0.ssm].compactMap { $0 }
+                committedTransitionRetainedRoots = retainedRoots
+            } else {
+                for layer in first.layers {
+                    nextCommitted.append(
+                        CBv2RecurrentLayerState(
+                            conv: layer.conv.map { $0[sliceRange] },
+                            ssm: layer.ssm.map { $0[sliceRange] }))
                 }
+                committed = nextCommitted
             }
         } else if let replay = first.prefixReplay {
-            guard let positions = replay.values.first?.positions,
+            guard let positions = replay.first?.positions,
                 let keep = keepPositions, (1 ... positions).contains(keep)
             else {
                 throw CBv2RecurrentStateError.lifecycleViolation(
@@ -492,17 +571,16 @@ public final class CBv2RecurrentRequestState {
             }
             clearOlderTransitionRetention()
             let fullAcceptance = keep == positions
-            if fullAcceptance {
-                committed = replay.mapValues { stage in
-                    stage.fullAcceptance?() ?? stage.finalState
-                }
-            } else {
-                committed = replay.mapValues { $0.replay(keep) }
-            }
+            var nextCommitted: [CBv2RecurrentLayerState] = []
+            nextCommitted.reserveCapacity(replay.count)
             var retainedBytes = 0
             var retainedRoots: [MLXArray] = []
-            for index in replay.keys.sorted() {
-                guard let stage = replay[index] else { continue }
+            for stage in replay {
+                if fullAcceptance {
+                    nextCommitted.append(stage.fullAcceptance?() ?? stage.finalState)
+                } else {
+                    nextCommitted.append(stage.replay(keep))
+                }
                 let stageBytes =
                     fullAcceptance
                     ? stage.fullAcceptanceRetainedByteCount
@@ -514,6 +592,7 @@ public final class CBv2RecurrentRequestState {
                         ? stage.fullAcceptanceRetainedRoots
                         : stage.strictReplayRetainedRoots)
             }
+            committed = nextCommitted
             if retainedBytes > 0 || !retainedRoots.isEmpty {
                 committedTransitionGeneration = generation
                 committedTransitionRetainedByteCount = retainedBytes
@@ -540,7 +619,11 @@ public final class CBv2RecurrentRequestState {
 
     /// Test/integration inspection of the latest visible state.
     public func state(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
-        pending.last?.layers[modelLayerIndex] ?? committed[modelLayerIndex]
+        guard let slot = layout.slot(for: modelLayerIndex) else { return nil }
+        if let last = pending.last {
+            return last.layers[slot]
+        }
+        return committed.isEmpty ? nil : committed[slot]
     }
 
     /// The engine has stopped and synchronized a failed planned cohort. No
@@ -571,12 +654,17 @@ public final class CBv2RecurrentRequestState {
 public final class CBv2RecurrentStateEvaluation {
     private unowned let owner: CBv2RecurrentRequestState
     private let generation: UInt64
-    private let input: [Int: CBv2RecurrentLayerState]
-    private let requiredLayers: Set<Int>
-    private let sortedLayerIndices: [Int]
-    private var staged: [Int: CBv2RecurrentLayerState] = [:]
+    private let layout: CBv2RecurrentLayerLayout
+    /// Dense slot-indexed input states (empty before first committed generation).
+    private var input: [CBv2RecurrentLayerState]
+    /// Dense slot-indexed staged states (`count == layout.count`).
+    private var staged: [CBv2RecurrentLayerState?]
+    private var stagedCount = 0
     private var stagedCapturedPositions: Int?
-    private var stagedPrefixReplay: [Int: CBv2RecurrentPrefixReplayStage] = [:]
+    /// Allocated lazily only when `stagePrefixReplay` is used.
+    private var stagedPrefixReplay: [CBv2RecurrentPrefixReplayStage?]?
+    private var stagedPrefixReplayCount = 0
+    private var stagedPrefixReplayPositions: Int?
     private var evaluated = false
     private var finalized = false
 
@@ -584,20 +672,18 @@ public final class CBv2RecurrentStateEvaluation {
     /// (MTP capture-verify) and must be finalized via
     /// `commit(keepPositions:)` or `rollback()`.
     public var isCaptured: Bool {
-        stagedCapturedPositions != nil || !stagedPrefixReplay.isEmpty
+        stagedCapturedPositions != nil || stagedPrefixReplayCount > 0
     }
 
     fileprivate init(
         owner: CBv2RecurrentRequestState, generation: UInt64,
-        input: [Int: CBv2RecurrentLayerState], requiredLayers: Set<Int>,
-        sortedLayerIndices: [Int]
+        layout: CBv2RecurrentLayerLayout, input: [CBv2RecurrentLayerState]
     ) {
         self.owner = owner
         self.generation = generation
+        self.layout = layout
         self.input = input
-        self.requiredLayers = requiredLayers
-        self.sortedLayerIndices = sortedLayerIndices
-        self.staged.reserveCapacity(requiredLayers.count)
+        self.staged = [CBv2RecurrentLayerState?](repeating: nil, count: layout.count)
     }
 
     deinit {
@@ -605,11 +691,12 @@ public final class CBv2RecurrentStateEvaluation {
     }
 
     public func inputState(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
-        input[modelLayerIndex]
+        guard !input.isEmpty, let slot = layout.slot(for: modelLayerIndex) else { return nil }
+        return input[slot]
     }
 
     public func stage(modelLayerIndex: Int, conv: MLXArray, ssm: MLXArray) throws {
-        guard stagedCapturedPositions == nil, stagedPrefixReplay.isEmpty else {
+        guard stagedCapturedPositions == nil, stagedPrefixReplayCount == 0 else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "cannot mix captured, compact replay, and plain recurrent stages")
         }
@@ -617,15 +704,16 @@ public final class CBv2RecurrentStateEvaluation {
     }
 
     private func stageRaw(modelLayerIndex: Int, conv: MLXArray, ssm: MLXArray) throws {
-        guard !evaluated, requiredLayers.contains(modelLayerIndex) else {
+        guard !evaluated, let slot = layout.slot(for: modelLayerIndex) else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "stage for undeclared or already-evaluated recurrent layer \(modelLayerIndex)")
         }
-        guard staged[modelLayerIndex] == nil else {
+        guard staged[slot] == nil else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "duplicate recurrent stage for layer \(modelLayerIndex)")
         }
-        staged[modelLayerIndex] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        staged[slot] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        stagedCount += 1
     }
 
     /// Stage one layer's CAPTURED per-position states for an MTP verify
@@ -647,7 +735,7 @@ public final class CBv2RecurrentStateEvaluation {
                     + "(\(existing) -> \(positions))")
         }
         if stagedCapturedPositions == nil,
-            !staged.isEmpty || !stagedPrefixReplay.isEmpty
+            stagedCount > 0 || stagedPrefixReplayCount > 0
         {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "cannot mix captured, compact replay, and plain recurrent stages")
@@ -677,23 +765,23 @@ public final class CBv2RecurrentStateEvaluation {
         fullAcceptance: (() -> CBv2RecurrentLayerState)? = nil,
         replay: @escaping (Int) -> CBv2RecurrentLayerState
     ) throws {
-        guard !evaluated, stagedCapturedPositions == nil, staged.isEmpty else {
+        guard !evaluated, stagedCapturedPositions == nil, stagedCount == 0 else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "cannot mix compact replay with captured or plain recurrent stages")
         }
-        guard requiredLayers.contains(modelLayerIndex),
-            stagedPrefixReplay[modelLayerIndex] == nil
+        guard let slot = layout.slot(for: modelLayerIndex),
+            stagedPrefixReplay?[slot] == nil
         else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "compact replay stage for undeclared, duplicate, or evaluated layer "
                     + "\(modelLayerIndex)")
         }
-        if let width = stagedPrefixReplay.values.first?.positions, width != positions {
+        if let width = stagedPrefixReplayPositions, width != positions {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "compact replay position count changed mid-transaction "
                     + "(\(width) -> \(positions))")
         }
-        stagedPrefixReplay[modelLayerIndex] = try CBv2RecurrentPrefixReplayStage(
+        let stage = try CBv2RecurrentPrefixReplayStage(
             positions: positions,
             finalConv: finalConv,
             finalSSM: finalSSM,
@@ -705,49 +793,68 @@ public final class CBv2RecurrentStateEvaluation {
             fullAcceptanceRetainedRoots: fullAcceptanceRetainedRoots,
             fullAcceptance: fullAcceptance,
             replay: replay)
+        if stagedPrefixReplay == nil {
+            stagedPrefixReplay = [CBv2RecurrentPrefixReplayStage?](
+                repeating: nil, count: layout.count)
+        }
+        stagedPrefixReplay![slot] = stage
+        stagedPrefixReplayCount += 1
+        stagedPrefixReplayPositions = positions
     }
 
     @discardableResult
     public func evaluate() throws -> [MLXArray] {
-        let replayMode = !stagedPrefixReplay.isEmpty
-        let stagedLayers =
-            replayMode
-            ? stagedPrefixReplay.mapValues(\.finalState)
-            : staged
-        guard !evaluated, stagedLayers.count == requiredLayers.count else {
+        let replayMode = stagedPrefixReplayCount > 0
+        let count = layout.count
+        guard !evaluated, (replayMode ? stagedPrefixReplayCount : stagedCount) == count else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "recurrent evaluation did not stage every declared layer")
         }
-        try owner.evaluate(
-            generation: generation, layers: stagedLayers,
-            capturedPositions: stagedCapturedPositions,
-            prefixReplay: replayMode ? stagedPrefixReplay : nil)
-        evaluated = true
+        var denseLayers: [CBv2RecurrentLayerState] = []
+        denseLayers.reserveCapacity(count)
+        var denseReplay: [CBv2RecurrentPrefixReplayStage]?
         var roots: [MLXArray] = []
-        roots.reserveCapacity(sortedLayerIndices.count * 2)
-        for index in sortedLayerIndices {
-            guard let layer = stagedLayers[index] else { continue }
-            if let conv = layer.conv { roots.append(conv) }
-            if let ssm = layer.ssm { roots.append(ssm) }
-        }
-        if replayMode {
-            for index in sortedLayerIndices {
-                if let stage = stagedPrefixReplay[index] {
-                    roots.append(contentsOf: stage.evaluationRoots)
-                }
+        roots.reserveCapacity(count * 2)
+        if replayMode, let replaySlots = stagedPrefixReplay {
+            var unwrappedReplay: [CBv2RecurrentPrefixReplayStage] = []
+            unwrappedReplay.reserveCapacity(count)
+            for slot in 0 ..< count {
+                let stage = replaySlots[slot]!
+                unwrappedReplay.append(stage)
+                let finalState = stage.finalState
+                denseLayers.append(finalState)
+                if let conv = finalState.conv { roots.append(conv) }
+                if let ssm = finalState.ssm { roots.append(ssm) }
+            }
+            for stage in unwrappedReplay {
+                roots.append(contentsOf: stage.evaluationRoots)
+            }
+            denseReplay = unwrappedReplay
+        } else {
+            for slot in 0 ..< count {
+                let layer = staged[slot]!
+                denseLayers.append(layer)
+                if let conv = layer.conv { roots.append(conv) }
+                if let ssm = layer.ssm { roots.append(ssm) }
             }
         }
+        try owner.evaluate(
+            generation: generation, layers: denseLayers,
+            capturedPositions: stagedCapturedPositions,
+            prefixReplay: denseReplay)
+        evaluated = true
         return roots
     }
 
     public func commit() throws {
         guard evaluated, !finalized, stagedCapturedPositions == nil,
-            stagedPrefixReplay.isEmpty
+            stagedPrefixReplayCount == 0
         else {
             throw CBv2RecurrentStateError.lifecycleViolation("invalid recurrent commit")
         }
         try owner.commit(generation: generation)
         finalized = true
+        input.removeAll(keepingCapacity: false)
         staged.removeAll(keepingCapacity: false)
     }
 
@@ -756,15 +863,16 @@ public final class CBv2RecurrentStateEvaluation {
     /// length including the seed column).
     public func commit(keepPositions: Int) throws {
         guard evaluated, !finalized,
-            stagedCapturedPositions != nil || !stagedPrefixReplay.isEmpty
+            stagedCapturedPositions != nil || stagedPrefixReplayCount > 0
         else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "captured commit on a non-captured recurrent transaction")
         }
         try owner.commit(generation: generation, keepPositions: keepPositions)
         finalized = true
+        input.removeAll(keepingCapacity: false)
         staged.removeAll(keepingCapacity: false)
-        stagedPrefixReplay.removeAll(keepingCapacity: false)
+        stagedPrefixReplay = nil
     }
 
     public func rollback() throws {
@@ -773,8 +881,9 @@ public final class CBv2RecurrentStateEvaluation {
         }
         try owner.rollback(generation: generation)
         finalized = true
+        input.removeAll(keepingCapacity: false)
         staged.removeAll(keepingCapacity: false)
-        stagedPrefixReplay.removeAll(keepingCapacity: false)
+        stagedPrefixReplay = nil
     }
 }
 

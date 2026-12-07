@@ -75,79 +75,6 @@ struct CBv2MTPCarry {
     let kvOffset: Int
 }
 
-/// Next round's `draftBlock` launched at the top of the preceding round's
-/// `finalizeMTPRound` (immediately after the acceptance-packet readback) so
-/// the GPU executes the drafter while the CPU finishes finalize bookkeeping,
-/// KV rollback, recurrent commit, planning, and begins target graph build.
-struct CBv2MTPPrelaunchedDraft {
-    let rowIDs: [CBv2RequestID]
-    let seedTokens: [Int32]
-    let k: Int
-    let draftIDs: MLXArray
-    let draftSteps: [MLXArray]
-    let evalTargets: [MLXArray]
-}
-
-/// Optional host-only adaptive depth selector for fixed-depth benchmark runs
-/// (`DARKBLOOM_CBV2_MTP_ADAPTIVE_FIXED=1`, off by default). Uses only the
-/// round's already-readback acceptance counts (zero extra GPU kernels or syncs)
-/// to pick `d in minDepth ... maxDepth` maximizing `(1 + E[accepted(d)]) / (1 + alpha * d)`.
-struct CBv2MTPAdaptiveFixedDepth {
-    static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_ADAPTIVE_FIXED"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
-    }()
-    static let minDepth: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_ADAPTIVE_MIN_DEPTH"]
-        return raw.flatMap(Int.init).map { max(1, min($0, CBv2MTPConfig.testedMaxDraftTokens)) } ?? 2
-    }()
-    static let stepCostSlope: Double = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_ADAPTIVE_ALPHA"]
-        return raw.flatMap(Double.init).map { max(0.01, min($0, 1.0)) } ?? 0.08
-    }()
-    private static let ewmaAlpha = 0.2
-
-    private var positionAcceptance: [Double] = (0 ..< CBv2MTPConfig.testedMaxDraftTokens).map {
-        0.85 * pow(0.95, Double($0))
-    }
-
-    mutating func observe(drafted: Int, accepted: Int, rejectionObserved: Bool) {
-        let limit = min(max(drafted, 0), positionAcceptance.count)
-        let kept = min(max(accepted, 0), limit)
-        for pos in 0 ..< kept {
-            positionAcceptance[pos] += Self.ewmaAlpha * (1.0 - positionAcceptance[pos])
-        }
-        if rejectionObserved, kept < limit {
-            positionAcceptance[kept] += Self.ewmaAlpha * (0.0 - positionAcceptance[kept])
-        } else if !rejectionObserved, kept == limit, limit > 0, limit < positionAcceptance.count {
-            positionAcceptance[limit] += Self.ewmaAlpha * (0.9 - positionAcceptance[limit])
-        }
-    }
-
-    func selectDepth(maxDepth: Int, remainingTokens: Int) -> Int {
-        let cap = min(maxDepth, min(positionAcceptance.count, max(0, remainingTokens - 1)))
-        guard cap > 0 else { return 0 }
-        let floorDepth = min(Self.minDepth, cap)
-        var best = floorDepth
-        var bestGoodput = -1.0
-        var reach = 1.0
-        var expected = 0.0
-        for d in 1 ... cap {
-            reach *= min(max(positionAcceptance[d - 1], 0.0), 1.0)
-            expected += reach
-            if d >= floorDepth {
-                let goodput = (1.0 + expected) / (1.0 + Self.stepCostSlope * Double(d))
-                if goodput > bestGoodput {
-                    bestGoodput = goodput
-                    best = d
-                }
-            }
-        }
-        return best
-    }
-}
-
 /// Scalar-only observation of an actual stored carry. No arrays, state owners
 /// or replacement values escape through this test seam.
 struct CBv2MTPCarryObservationForTesting {
@@ -392,8 +319,6 @@ final class CBv2MTPRoundDriver {
     // Engine-thread confined.
     private var carries: [CBv2RequestID: CBv2MTPCarry] = [:]
     private var assistantStates: [CBv2RequestID: any CBv2MTPRequestState] = [:]
-    private var prelaunchedDraft: CBv2MTPPrelaunchedDraft?
-    private var adaptiveFixedStates: [CBv2RequestID: CBv2MTPAdaptiveFixedDepth] = [:]
     var admittedMTPBindingIssuer: CBv2MTPAdmissionIssuer?
     /// Immutable request-lifetime exclusion, not the lifetime of evaluated
     /// feature arrays. Kept through preemption; cleared at actual finish.
@@ -401,6 +326,8 @@ final class CBv2MTPRoundDriver {
     /// Qwen acceptance is request-owned; raw nonchained wall cost is shared
     /// only within a compatible decode-row bucket.
     private var requestAcceptance: [CBv2RequestID: CBv2MTPRequestAcceptanceState] = [:]
+    /// Per-request zero-sync fast-adapting Beta-EWMA state (`usesFastAdaptiveDepth`).
+    private var fastAdaptiveStates: [CBv2RequestID: CBv2MTPFastAdaptiveRequestState] = [:]
     private var rawCostEstimators: [Int: CBv2MTPRawCostEstimator] = [:]
 
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
@@ -588,12 +515,14 @@ final class CBv2MTPRoundDriver {
         plannedDecodeRows: Int, canSpeculate: Bool,
         rowIDs: [CBv2RequestID]? = nil
     ) {
+        var controllerMetricsDirty = false
         if let rowIDs, depthController.usesCommittedDecodeBaseline {
             let changedCohort = Set(rowIDs) != Set(goodputPlanRows)
             if changedCohort {
                 workloadGeneration &+= 1
                 committedDecodeClock = CBv2MTPCommittedDecodeClock()
                 pendingSeedCosts.removeAll()
+                controllerMetricsDirty = true
             }
             if !canSpeculate || changedCohort {
                 committedGoodputClock.reset()
@@ -618,7 +547,9 @@ final class CBv2MTPRoundDriver {
         metrics.decodeRowBucket = planDecision.decodeRowBucket
         metrics.depthSelections[planDecision.depth, default: 0] += 1
         metrics.controllerFallbacks[planDecision.reason, default: 0] += 1
-        refreshControllerMetricsLocked()
+        if controllerMetricsDirty {
+            refreshControllerMetricsLocked()
+        }
         metricsLock.unlock()
     }
 
@@ -963,6 +894,68 @@ final class CBv2MTPRoundDriver {
             && usesRequestStatefulDrafter && config.fixedDraftTokens == nil
     }
 
+    /// Opt-in zero-sync fast-adapting cost-curve depth selector. Operates when
+    /// `usesMarginalPolicy` is off (so the certified verify head stays enabled
+    /// and zero `cbv2TopTwoRows` host syncs occur) and `maxDraftTokens >= 2`.
+    var usesFastAdaptiveDepth: Bool {
+        usesRequestStatefulDrafter && !usesMarginalPolicy
+            && CBv2MTPFastAdaptiveConfig.effectiveEnabled(maxDraftTokens: config.maxDraftTokens)
+    }
+
+    func fastAdaptiveDepth(
+        singleRowID id: CBv2RequestID,
+        remainingTokens: Int,
+        offeredDepth: Int,
+        verificationLimit: Int
+    ) -> Int {
+        guard usesFastAdaptiveDepth else {
+            return min(max(offeredDepth, 0), config.maxDraftTokens)
+        }
+        let state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
+        return state.selectDepthSingleRow(
+            offeredDepth: min(offeredDepth, config.maxDraftTokens),
+            remainingTokens: remainingTokens,
+            verificationLimit: verificationLimit)
+    }
+
+    func fastAdaptiveDepth(
+        rows: [(id: CBv2RequestID, remainingTokens: Int)],
+        offeredDepth: Int,
+        verificationLimit: Int
+    ) -> Int {
+        guard usesFastAdaptiveDepth else {
+            return min(max(offeredDepth, 0), config.maxDraftTokens)
+        }
+        let cap = min(offeredDepth, config.maxDraftTokens)
+        if rows.count == 1 {
+            return fastAdaptiveDepth(
+                singleRowID: rows[0].id,
+                remainingTokens: rows[0].remainingTokens,
+                offeredDepth: cap,
+                verificationLimit: verificationLimit)
+        }
+        return CBv2MTPFastAdaptiveRequestState.selectDepth(
+            states: rows.map { fastAdaptiveStates[$0.id] ?? CBv2MTPFastAdaptiveRequestState() },
+            offeredDepth: cap,
+            remainingTokens: rows.map(\.remainingTokens),
+            verificationLimit: verificationLimit)
+    }
+
+    func observeFastAdaptiveAcceptance(
+        id: CBv2RequestID,
+        draftedDepth: Int,
+        acceptedDepth: Int,
+        endedByTruncation: Bool
+    ) {
+        guard usesFastAdaptiveDepth else { return }
+        var state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
+        state.observe(
+            drafted: draftedDepth,
+            accepted: acceptedDepth,
+            endedByTruncation: endedByTruncation)
+        fastAdaptiveStates[id] = state
+    }
+
     var shouldApplyMarginalPolicyToPlan: Bool {
         usesMarginalPolicy && !planDecision.isExploration
     }
@@ -1142,71 +1135,6 @@ final class CBv2MTPRoundDriver {
         return carry
     }
 
-    func storePrelaunchedDraft(_ draft: CBv2MTPPrelaunchedDraft) {
-        if prelaunchedDraft != nil { discardPrelaunchedDraft() }
-        prelaunchedDraft = draft
-    }
-
-    func takePrelaunchedDraft(
-        rowIDs: [CBv2RequestID], seedTokens: [Int32], k: Int,
-        detachedStates: [(id: CBv2RequestID, state: any CBv2MTPRequestState)] = []
-    ) -> CBv2MTPPrelaunchedDraft? {
-        guard let draft = prelaunchedDraft else { return nil }
-        if draft.k == k && draft.rowIDs == rowIDs && draft.seedTokens == seedTokens {
-            prelaunchedDraft = nil
-            return draft
-        }
-        discardPrelaunchedDraft(detachedStates: detachedStates)
-        return nil
-    }
-
-    /// Safely drain and clear any pre-launched draft that will not be consumed
-    /// by the next verify step (cancellation, demotion, mismatch, or shutdown).
-    func discardPrelaunchedDraft(
-        detachedStates: [(id: CBv2RequestID, state: any CBv2MTPRequestState)] = []
-    ) {
-        guard let draft = prelaunchedDraft else { return }
-        prelaunchedDraft = nil
-        if !draft.evalTargets.isEmpty {
-            eval(draft.evalTargets)
-        }
-        if let stateful = drafter as? any CBv2MTPRequestStatefulDrafter {
-            let detachedByID = Dictionary(
-                uniqueKeysWithValues: detachedStates.map { ($0.id, $0.state) })
-            for id in draft.rowIDs {
-                if let state = assistantStates[id] ?? detachedByID[id] {
-                    stateful.discardRound(requestState: state)
-                }
-            }
-        }
-    }
-
-    var usesAdaptiveFixedDepth: Bool {
-        CBv2MTPAdaptiveFixedDepth.enabled && config.fixedDraftTokens != nil
-            && config.maxDraftTokens > 1 && usesRequestStatefulDrafter
-    }
-
-    func observeAdaptiveFixedAcceptance(
-        id: CBv2RequestID, drafted: Int, accepted: Int, rejectionObserved: Bool
-    ) {
-        guard usesAdaptiveFixedDepth else { return }
-        var state = adaptiveFixedStates[id] ?? CBv2MTPAdaptiveFixedDepth()
-        state.observe(drafted: drafted, accepted: accepted, rejectionObserved: rejectionObserved)
-        adaptiveFixedStates[id] = state
-    }
-
-    func selectAdaptiveFixedDepth(
-        for ids: [CBv2RequestID], offeredDepth: Int, remainingTokens: [Int]
-    ) -> Int {
-        guard usesAdaptiveFixedDepth, !ids.isEmpty, offeredDepth > 0 else { return offeredDepth }
-        var selected = offeredDepth
-        for (id, remaining) in zip(ids, remainingTokens) {
-            let state = adaptiveFixedStates[id] ?? CBv2MTPAdaptiveFixedDepth()
-            selected = min(selected, state.selectDepth(maxDepth: offeredDepth, remainingTokens: remaining))
-        }
-        return selected
-    }
-
     func takeAssistantState(for id: CBv2RequestID) -> (any CBv2MTPRequestState)? {
         assistantStates.removeValue(forKey: id)
     }
@@ -1271,18 +1199,16 @@ final class CBv2MTPRoundDriver {
     /// catch these lazily, but dropping eagerly keeps no stale device
     /// arrays alive.
     func invalidateCarry(_ id: CBv2RequestID) {
-        if prelaunchedDraft?.rowIDs.contains(id) == true { discardPrelaunchedDraft() }
         carries.removeValue(forKey: id)
         releaseAssistantState(id)
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
-        adaptiveFixedStates.removeValue(forKey: id)
+        fastAdaptiveStates.removeValue(forKey: id)
     }
 
     /// The request left the engine for good — ids are legally reusable, so
     /// every per-id trace must go (a reused id must never inherit a carry).
     func requestDidFinish(_ id: CBv2RequestID) {
-        if prelaunchedDraft?.rowIDs.contains(id) == true { discardPrelaunchedDraft() }
         targetOnlyMediaRequests.remove(id)
         if goodputPlanRows.contains(id) { invalidateWorkload() }
         carries.removeValue(forKey: id)
@@ -1291,7 +1217,7 @@ final class CBv2MTPRoundDriver {
         seedMarks.remove(id)
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
-        adaptiveFixedStates.removeValue(forKey: id)
+        fastAdaptiveStates.removeValue(forKey: id)
     }
 
     /// Invalidate only adaptive stateless learning. Other live rows retain
@@ -1329,7 +1255,6 @@ final class CBv2MTPRoundDriver {
     /// Drain/shutdown drops every request trace and adaptive workload while
     /// retaining cumulative metrics for a final poll.
     func removeAllRequestState() {
-        discardPrelaunchedDraft()
         invalidateWorkload()
         carries.removeAll(keepingCapacity: false)
         rawCostEstimators.removeAll(keepingCapacity: false)
@@ -1338,11 +1263,12 @@ final class CBv2MTPRoundDriver {
         seedMarks.removeAll(keepingCapacity: false)
         pendingSeedCosts.removeAll()
         requestAcceptance.removeAll(keepingCapacity: false)
-        adaptiveFixedStates.removeAll(keepingCapacity: false)
+        fastAdaptiveStates.removeAll(keepingCapacity: false)
     }
 
     var requestStateCountForTesting: Int {
         carries.count + assistantStates.count + requestAcceptance.count
+            + fastAdaptiveStates.count
             + roundMarks.count + seedMarks.count + pendingSeedCosts.count
     }
 
