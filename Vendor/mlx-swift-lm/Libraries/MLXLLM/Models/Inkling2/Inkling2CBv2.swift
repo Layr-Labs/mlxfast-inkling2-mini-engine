@@ -473,6 +473,21 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
         }
     }
 
+    /// Prefill chunks commit every 128 operations (bit-neutral; avoids per-layer
+    /// command buffer stalls across 48 visits while bounding temporaries).
+    /// `DARKBLOOM_INKLING2_PREFILL_CB_OPS` overrides it; 0 keeps MLX's defaults.
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        Self.prefillCommandBufferOperations.map {
+            GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
+        }
+    }
+
+    static let prefillCommandBufferOperations: Int? = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_CB_OPS"]
+        guard let raw, let value = Int(raw) else { return 128 }
+        return value > 0 ? value : nil
+    }()
+
     /// Operations per decode command buffer: 400 (M5 Max: 400 and 1000 decode
     /// ~10 % faster than 100 at one and eight streams).
     /// `DARKBLOOM_INKLING2_DECODE_CB_OPS` overrides it; 0 keeps MLX's defaults.
@@ -494,5 +509,51 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static func commandBufferOperations(_ raw: String?) -> Int? {
         guard let raw, let value = Int(raw) else { return 400 }
         return value > 0 ? value : nil
+    }
+}
+
+extension Inkling2Model: CBv2ResidentParametersProviding, CBv2KernelPrewarming {
+    public var residentParameterKey: ObjectIdentifier { ObjectIdentifier(self) }
+
+    public func residentParameterArrays() -> [MLXArray] {
+        parameters().flattened().map(\.1)
+    }
+
+    /// Eagerly compiles R = 1...transformedMaxRows multi-row router and
+    /// output-gate transformed-GEMV pipelines during untimed engine init so
+    /// variable-width confidence verify rounds never compile inside timed steps.
+    public func prewarmVerifyPipelines() {
+        guard Inkling2Kernels.fusedLayerActive, let layer = model.layers.first else { return }
+        let dtype = model.embedding.weight.dtype
+        let h = configuration.text.hiddenSize
+        let attn = layer.attention
+        let wo = attn.outputProjection.weight
+        let width = wo.dim(1)
+        let go =
+            attn.queryProjection.weight.dim(0)
+            + attn.relativeLinear.weight.dim(0)
+            + attn.sinkProjection.weight.dim(0)
+        let ntot =
+            go + attn.outputGate.weight.dim(0)
+            + attn.keyProjection.weight.dim(0)
+            + attn.valueProjection.weight.dim(0)
+        guard wo.dtype == dtype, width > 0, h > 0, go % 8 == 0, go + width <= ntot else { return }
+        var warmed: [MLXArray] = []
+        for rows in 1 ... Inkling2Kernels.transformedMaxRows {
+            let x = MLXArray.zeros([rows, h], dtype: dtype)
+            if let rOut = Inkling2Kernels.routerSelect(layer.mlp.router, x) {
+                warmed.append(rOut.0)
+            }
+            let att = MLXArray.zeros([rows, width], dtype: dtype)
+            let prod = MLXArray.zeros([rows, ntot], dtype: dtype)
+            if let oOut = Inkling2Kernels.transformedProduct(
+                .outputGate(attended: att, products: prod, offset: go),
+                [Inkling2Kernels.Segment(input: 0, weight: wo)], k: width, dtype: dtype,
+                outType: dtype)
+            {
+                warmed.append(oOut)
+            }
+        }
+        if !warmed.isEmpty { eval(warmed) }
     }
 }

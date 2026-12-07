@@ -83,14 +83,26 @@ extension EngineLoopV2 {
                     "v2.mtp.build", seconds: CFAbsoluteTimeGetCurrent() - graphStart)
             }
             scheduler.markPendingSamples(ids: graph.sampledRows)
+            var verifyWidths: [CBv2RequestID: Int] = [:]
             if let verify = graph.verify {
+                let width = 1 + verify.k
+                for row in verify.rows { verifyWidths[row.id] = width }
                 scheduler.markPendingSamples(
-                    counts: verify.rows.map { (id: $0.id, count: 1 + verify.k) })
+                    counts: verify.rows.map { (id: $0.id, count: width) })
+                // If confidence-windowing trimmed verify.k below the planned count,
+                // refund the unused planned tokens to scheduler.numComputedTokens now.
+                for row in work {
+                    if let actual = verifyWidths[row.rec.id], actual < row.count {
+                        scheduler.rollbackComputed(id: row.rec.id, tokens: row.count - actual)
+                    }
+                }
             }
             mtp.recordSeedSteps(graph.seedRows.count)
 
             let step = CBv2InFlightStep(
-                assignments: work.map { (id: $0.rec.id, numTokens: $0.count) },
+                assignments: work.map {
+                    (id: $0.rec.id, numTokens: verifyWidths[$0.rec.id] ?? $0.count)
+                },
                 participants: Set(work.map(\.rec.id)),
                 sampledRows: graph.sampledRows,
                 sampledTokens: graph.sampledTokens,
@@ -98,7 +110,8 @@ extension EngineLoopV2 {
                 evalTargets: graph.prefillEvalTargets,
                 computedRanges: Dictionary(
                     uniqueKeysWithValues: work.map {
-                        ($0.rec.id, $0.start ..< ($0.start + $0.count))
+                        let c = verifyWidths[$0.rec.id] ?? $0.count
+                        return ($0.rec.id, $0.start ..< ($0.start + c))
                     }),
                 wallStartedNanos: wallStartedNanos)
             step.logprobSegments = graph.logprobSegments

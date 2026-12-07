@@ -489,6 +489,14 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// executing in the background; the process-level owner decides
     /// whether to exit.
     public var shutdownTimeout: TimeInterval
+    /// Early layer submission stride for steps that do not chain
+    /// (`CBv2LayerSubmission`): 0 is off, N > 0 submits at every N-th layer.
+    /// nil takes `DARKBLOOM_CBV2_LAYER_SUBMIT` (unset: default 4).
+    public var layerSubmissionStride: Int? = nil
+    /// Whether early layer submission also runs in steps that carry prompt
+    /// work. false keeps it to decode work (MTP rounds, decode-only steps).
+    /// nil takes `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL` (unset: false; `1`: true).
+    public var layerSubmissionIncludesPrefill: Bool? = nil
 
     public init(
         requestTimeout: TimeInterval = 120, stepTimeout: TimeInterval = 30,
@@ -1035,8 +1043,19 @@ public final class EngineLoopV2: @unchecked Sendable {
     let config: CBv2EngineLoopConfig
     let gauges: CBv2EngineGauges
 
+    private static let interactiveEngineQoS: Bool = {
+        let raw = ProcessInfo.processInfo.environment["CBV2_ENGINE_QOS_INTERACTIVE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+
     private let engineQueue = DispatchQueue(
-        label: "com.eigen.cbv2.engine", qos: .userInitiated)
+        label: "com.eigen.cbv2.engine",
+        qos: EngineLoopV2.interactiveEngineQoS ? .userInteractive : .userInitiated)
+    /// Keeps decode/MTP round host work on a performance core (`CBv2EngineWorkInterval`)
+    /// without elevating pure prefill steps (avoids prefill cap regressions).
+    let engineWorkInterval = CBv2EngineWorkInterval()
+    private var lastStepWasDecode = false
     private let nativePrefixQueueKey = DispatchSpecificKey<UInt8>()
     private let watchdogQueue = DispatchQueue(
         label: "com.eigen.cbv2.watchdog", qos: .utility)
@@ -1174,6 +1193,10 @@ public final class EngineLoopV2: @unchecked Sendable {
 
     public private(set) var stepCount = 0
     public private(set) var chainedStepCount = 0
+    /// Unchained steps whose graph ran inside a layer-submission scope, and
+    /// steps with prompt work that decode-only submission kept whole-graph.
+    public internal(set) var layerSubmissionScopeSteps = 0
+    public internal(set) var layerSubmissionPromptStepsKept = 0
     /// Chained constrained successors redrawn because the predecessor's
     /// confirmed token changed a row's mask.
     public private(set) var constrainedChainRedrawCount = 0
@@ -3107,6 +3130,8 @@ public final class EngineLoopV2: @unchecked Sendable {
     // MARK: The step loop
 
     private func engineStep() {
+        var joinedWorkInterval = lastStepWasDecode ? engineWorkInterval.stepBegan() : false
+        defer { if joinedWorkInterval { engineWorkInterval.stepEnded() } }
         guard running else { return }
         guard nativeShutdownState?.mayExecute != false else { return }
         nativeShutdownState?.captureStreams()
@@ -3367,6 +3392,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         nativeNextIdleReleaseNanos = 0
 
         let planStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
+        if joinedWorkInterval { engineWorkInterval.hostWorkBegan() }
         CBv2StepProfiler.time("v2.plan.mtp") { beginMTPPlan() }
         // Snapshot the waiting set BEFORE plan() so re-admissions (rows this
         // plan moves waiting→running) are distinguishable from continuing
@@ -3399,9 +3425,22 @@ public final class EngineLoopV2: @unchecked Sendable {
         let plannedEnds = plan.assignments.map { scheduler.record(for: $0.id)?.numComputedTokens }
         releaseNativeCommit()
         do {
+            let promptWork = planCarriesPromptWork(plan)
+            if promptWork {
+                if joinedWorkInterval {
+                    engineWorkInterval.stepEnded()
+                    joinedWorkInterval = false
+                }
+            } else if !joinedWorkInterval {
+                joinedWorkInterval = engineWorkInterval.stepBegan()
+                if joinedWorkInterval { engineWorkInterval.hostWorkBegan() }
+            }
+            lastStepWasDecode = !promptWork
             let speculative = mtpRoundNeeded(plan)
             let launched = try withDecodeCommandBuffers(plan, speculative: speculative) {
-                try (speculative ? executeMTPRound(plan) : executeMixed(plan))
+                try withLayerSubmission(promptWork: promptWork) {
+                    try (speculative ? executeMTPRound(plan) : executeMixed(plan))
+                }
             }
             if let launched, let handle = retainNativeWork([], owners: [launched]) {
                 launched.nativeRootIDs.append(handle)
@@ -5350,9 +5389,11 @@ public final class EngineLoopV2: @unchecked Sendable {
                 (host, nonFiniteIndices) = CBv2NonFiniteLogits.split(
                     readback.asArray(Int32.self), rows: step.sampledRows.count)
                 CBv2CoreInstrumentation.recordHostSync()
+                engineWorkInterval.hostWorkBegan()
             } else if !step.evalTargets.isEmpty {
                 eval(step.evalTargets)
                 CBv2CoreInstrumentation.recordHostSync()
+                engineWorkInterval.hostWorkBegan()
             }
         }
         var pagedAttentionFailure: Error?

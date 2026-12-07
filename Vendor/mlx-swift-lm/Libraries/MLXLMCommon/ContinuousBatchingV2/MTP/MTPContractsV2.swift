@@ -486,6 +486,18 @@ public protocol CBv2MTPBatchedBlockDrafter: CBv2MTPRequestStatefulDrafter {
     ) -> MLXArray
 }
 
+/// Optional refinement for block drafters that emit per-draft top-1 confidence
+/// probabilities alongside draft token ids so the engine can choose a tighter
+/// exact-acceptance verify window (`1 ... depth`) per round.
+public protocol CBv2MTPConfidenceBlockDrafter: CBv2MTPBatchedBlockDrafter {
+    /// - Returns: `(ids: [rows, depth] int32, confidences: [rows, depth] float32)`
+    ///   where `confidences[b, j]` is the raw top-1 softmax probability in `[0, 1]`.
+    func draftBlockWithConfidence(
+        tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
+        depth: Int
+    ) -> (ids: MLXArray, confidences: MLXArray)
+}
+
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
 /// given draft index `step`'s draft logits `[rows, vocab]` for the round's
 /// rows in order, each sampled row's proposal is the keyed race the target's

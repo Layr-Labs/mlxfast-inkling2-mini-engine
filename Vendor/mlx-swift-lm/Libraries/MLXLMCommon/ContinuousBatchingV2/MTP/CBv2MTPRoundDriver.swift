@@ -160,7 +160,9 @@ final class CBv2MTPRoundInFlight {
         /// major (`EngineLoopV2.mtpWindowLogprobs`); nil when no verify row
         /// requested logprobs. Finalize slices each row's committed prefix.
         var logprobs: CBv2Logprobs.Gathered? = nil
-
+        /// Per-row raw draft top-1 probabilities `[B][k]` captured before
+        /// verification for online confidence-window calibration.
+        var draftConfidences: [[Float]]? = nil
     }
 
     /// nil when this round only seeded (no row had a valid carry yet).
@@ -1438,6 +1440,153 @@ final class CBv2MTPRoundDriver {
             metrics.serialVerificationRounds += 1
         }
         metricsLock.unlock()
+    }
+
+    /// Online per-request confidence-window policy (Dinkelbach renewal-reward +
+    /// 8-bin probability calibrator) that picks the optimal exact-acceptance
+    /// verify width `1 ... offeredDepth` per round, even under fixed-depth config.
+    private final class ConfidenceWindowState {
+        static let enabled: Bool = {
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_CONFIDENCE_WINDOW"]?
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            return !["0", "false", "off", "no"].contains(raw ?? "")
+        }()
+
+        struct RequestCalibrator {
+            // 8 uniform bins over [0, 1], Beta prior centered at bin midpoint (weight 4.0)
+            var alpha: [Double]
+            var beta: [Double]
+            var rateTokPerMs: Double
+            var rounds: Int
+            var medianMs: Double
+
+            init() {
+                self.alpha = (0 ..< 8).map { (Double($0) + 0.5) / 8.0 * 4.0 }
+                self.beta = (0 ..< 8).map { (1.0 - (Double($0) + 0.5) / 8.0) * 4.0 }
+                self.rateTokPerMs = 0.095  // ~95 tok/s initial prior (~0.33 survival threshold)
+                self.rounds = 0
+                self.medianMs = 24.0
+            }
+
+            func calibrated(_ rawP: Float) -> Double {
+                let p = min(max(Double(rawP), 0.0), 1.0)
+                let idx = min(7, max(0, Int(p * 8.0)))
+                return alpha[idx] / (alpha[idx] + beta[idx])
+            }
+
+            mutating func observe(rawP: Float, accepted: Bool) {
+                let p = min(max(Double(rawP), 0.0), 1.0)
+                let idx = min(7, max(0, Int(p * 8.0)))
+                // Mild exponential forgetting keeps adaptation snappy across prompt shifts
+                let decay = 0.96
+                alpha[idx] = alpha[idx] * decay + (accepted ? 1.0 : 0.0)
+                beta[idx] = beta[idx] * decay + (accepted ? 0.0 : 1.0)
+            }
+        }
+
+        private var byRequest: [CBv2RequestID: RequestCalibrator] = [:]
+        // Measured EWMA round wall time (ms) per verify depth k = 1..8
+        private var costMsByDepth: [Int: Double] = [:]
+
+        private func expectedCostMs(depth m: Int) -> Double {
+            if let measured = costMsByDepth[m] { return measured }
+            // Anchor to any observed depth using physical slope (0.28 * base per extra verify row)
+            if let anchor = costMsByDepth.sorted(by: { $0.key < $1.key }).first {
+                let base = anchor.value / (1.0 + 0.28 * Double(anchor.key))
+                return base * (1.0 + 0.28 * Double(m))
+            }
+            return 16.0 * (1.0 + 0.28 * Double(m))
+        }
+
+        func selectWindow(
+            rowIDs: [CBv2RequestID], offeredDepth: Int, rawConfidences: [Float]
+        ) -> Int {
+            guard offeredDepth > 1, rawConfidences.count >= rowIDs.count * offeredDepth else {
+                return offeredDepth
+            }
+            var chosen = 1
+            for (b, id) in rowIDs.enumerated() {
+                let cal = byRequest[id] ?? RequestCalibrator()
+                let lambda = max(cal.rateTokPerMs, 0.01)
+                var bestK = 1
+                var bestScore = -Double.infinity
+                var survival = 1.0
+                var expectedEmitted = 1.0
+                for m in 1 ... offeredDepth {
+                    let p = cal.calibrated(rawConfidences[b * offeredDepth + (m - 1)])
+                    survival *= p
+                    expectedEmitted += survival
+                    let score = expectedEmitted - lambda * expectedCostMs(depth: m)
+                    if score > bestScore {
+                        bestScore = score
+                        bestK = m
+                    }
+                }
+                if bestK > chosen { chosen = bestK }
+            }
+            return min(max(chosen, 1), offeredDepth)
+        }
+
+        func observeRound(
+            id: CBv2RequestID, rawConfidences: [Float], verifyDepth: Int,
+            acceptedDepth: Int, emittedTokens: Int, durationMs: Double
+        ) {
+            var cal = byRequest[id] ?? RequestCalibrator()
+            let observed = min(verifyDepth, min(rawConfidences.count, acceptedDepth + 1))
+            for j in 0 ..< observed {
+                cal.observe(rawP: rawConfidences[j], accepted: j < acceptedDepth)
+            }
+            // Ignore cold pipeline-compile spikes (>3x running median) on cost/rate updates
+            if durationMs > 0.1 && durationMs < 2000.0
+                && (cal.rounds == 0 || durationMs <= cal.medianMs * 3.0)
+            {
+                let a = cal.rounds < 4 ? 0.45 : 0.20
+                if let prev = costMsByDepth[verifyDepth] {
+                    costMsByDepth[verifyDepth] = prev * (1.0 - a) + durationMs * a
+                } else {
+                    costMsByDepth[verifyDepth] = durationMs
+                }
+                let instRate = Double(max(emittedTokens, 1)) / durationMs
+                cal.rateTokPerMs = cal.rounds == 0 ? instRate : (cal.rateTokPerMs * 0.8 + instRate * 0.2)
+                cal.medianMs = cal.rounds == 0 ? durationMs : (cal.medianMs * 0.8 + durationMs * 0.2)
+                cal.rounds += 1
+            }
+            byRequest[id] = cal
+        }
+
+        func removeRequest(_ id: CBv2RequestID) {
+            byRequest.removeValue(forKey: id)
+        }
+    }
+
+    private let confidenceWindow = ConfidenceWindowState()
+
+    var usesConfidenceVerifyWindow: Bool {
+        ConfidenceWindowState.enabled
+            && config.acceptance == .exact
+            && config.verificationMode == .rectangular
+            && drafter is any CBv2MTPConfidenceBlockDrafter
+    }
+
+    func selectConfidenceVerifyWindow(
+        rowIDs: [CBv2RequestID], offeredDepth: Int, rawConfidences: [Float]
+    ) -> Int {
+        guard usesConfidenceVerifyWindow else { return offeredDepth }
+        return confidenceWindow.selectWindow(
+            rowIDs: rowIDs, offeredDepth: offeredDepth, rawConfidences: rawConfidences)
+    }
+
+    func observeConfidenceRound(
+        id: CBv2RequestID, rawConfidences: [Float], verifyDepth: Int,
+        acceptedDepth: Int, emittedTokens: Int, durationMs: Double
+    ) {
+        confidenceWindow.observeRound(
+            id: id, rawConfidences: rawConfidences, verifyDepth: verifyDepth,
+            acceptedDepth: acceptedDepth, emittedTokens: emittedTokens, durationMs: durationMs)
+    }
+
+    func dropConfidenceRequest(_ id: CBv2RequestID) {
+        confidenceWindow.removeRequest(id)
     }
 
     private func refreshControllerMetricsLocked() {

@@ -225,6 +225,11 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// Telemetry/test hooks.
     public var stepCount: Int { loop.stepCount }
     public var chainedStepCount: Int { loop.chainedStepCount }
+    /// Early layer submission (`CBv2LayerSubmission`): unchained steps that
+    /// ran inside a scope, and steps with prompt work that decode-only
+    /// submission kept whole-graph. Read at quiescent points.
+    public var layerSubmissionScopeSteps: Int { loop.layerSubmissionScopeSteps }
+    public var layerSubmissionPromptStepsKept: Int { loop.layerSubmissionPromptStepsKept }
     public var preemptionCount: Int { loop.preemptionCount }
     /// Decode steps and rows whose tokens came through `CBv2CertifiedTokenRequest`.
     public var certifiedTokenSteps: Int { loop.certifiedTokenSteps }
@@ -343,6 +348,12 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         let modelCapabilities =
             (model as? any CBv2ModelCapabilityProviding)?.cbv2Capabilities ?? .attentionOnly
         self.modelCapabilities = modelCapabilities
+        let residentOwners =
+            [model as AnyObject] + (mtpDrafter.map { [$0 as AnyObject] } ?? [])
+        CBv2ParameterResidency.prepare(residentOwners)
+        CBv2ParameterResidency.prewarm(residentOwners)
+        // Untimed GPU clock wake commit so GPU clocks ramp before the first timed window.
+        asyncEval(MLXArray.zeros([1], dtype: .float32))
         if let violation = Self.backendCapabilityViolation(
             capabilities: modelCapabilities, backend: backend)
         {

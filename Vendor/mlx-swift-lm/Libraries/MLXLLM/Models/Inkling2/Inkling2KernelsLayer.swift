@@ -338,16 +338,19 @@ extension Inkling2Kernels {
             };
         """
 
-    /// One-row segmented products whose input is computed on load (same
+    /// Multi-row (1..8) segmented products whose input is computed on load (same
     /// values as the kernels that would have produced it): XMODE 1, a gate
     /// tail's output `T(nw * (vals * scale))` with the scale from its 32
     /// simdgroup totals (input index = gate plane); XMODE 2, the output gate
     /// `T(att * sigmoid(gate))` with the gate at column GO of `prod`. SK lanes
-    /// per output, chains added in order. Each threadgroup computes its input
-    /// values once into threadgroup memory (in T: the values are T-rounded, so
-    /// the chains read the same values; XPAD elements of padding after every
-    /// 32 spread the lanes' reads over the banks); a threadgroup whose outputs
-    /// read more than one gate plane computes them per lane on load.
+    /// per output, chains added in order; `threadgroup_position_in_grid.y`
+    /// selects row `r` in `0..<ROWS`, so every row executes the exact same
+    /// instruction sequence as `ROWS == 1` (100% bit-identical). Each
+    /// threadgroup computes its row's input values once into threadgroup memory
+    /// (in T: the values are T-rounded, so the chains read the same values;
+    /// XPAD elements of padding after every 32 spread the lanes' reads over the
+    /// banks); a threadgroup whose outputs read more than one gate plane
+    /// computes them per lane on load.
     private static let transformedGemvKernel = MLXFast.metalKernel(
         name: "inkling2_segmented_xgemv",
         inputNames: [
@@ -358,6 +361,7 @@ extension Inkling2Kernels {
         source: """
             const int g0 = int(thread_position_in_grid.x);
             const int tid = int(thread_position_in_threadgroup.x);
+            const int r = int(threadgroup_position_in_grid.y);
             const int sub = g0 % SK;
             const int gid = g0 / SK;
             const bool valid = gid < NTOT;
@@ -393,15 +397,18 @@ extension Inkling2Kernels {
                 tgPlane = mixed ? -1 : lo;
             }
             const int plane = XMODE == 1 ? (tgPlane >= 0 ? tgPlane : sources[seg]) : 0;
+            const size_t planeRow = size_t(plane) * ROWS + size_t(r);
             const device NWT* nw = plane == 0 ? nw0 : plane == 1 ? nw1 : nw2;
             float scale = 0.0f;
             if (XMODE == 1) {
                 float t = 0.0f;
                 for (int s = 0; s < 32; s++) {
-                    t += parts[plane * 32 + s];
+                    t += parts[planeRow * 32 + s];
                 }
                 scale = metal::precise::rsqrt(t / float(K) + prm[0]);
             }
+            const device T* attRow = att + size_t(r) * K;
+            const device T* prodRow = prod + size_t(r) * PROD_STRIDE + GO;
             constexpr int KP = K / 32 * (32 + XPAD);
             threadgroup uint4 xs4[STAGE ? (KP * sizeof(T) + 15) / 16 : 1];
             threadgroup T* xs = (threadgroup T*)xs4;
@@ -409,8 +416,8 @@ extension Inkling2Kernels {
             if (STAGE && (XMODE == 2 || tgPlane >= 0)) {
                 for (int e = tid * 8; e < K; e += TG * 8) {
                     const ink2_v8 u = XMODE == 1
-                        ? ink2_xl_tail<T, NWT>{vals + size_t(plane) * K, nw, scale}.load8(e)
-                        : ink2_xl_gate<T>{att, prod + GO}.load8(e);
+                        ? ink2_xl_tail<T, NWT>{vals + planeRow * K, nw, scale}.load8(e)
+                        : ink2_xl_gate<T>{attRow, prodRow}.load8(e);
                     threadgroup T* p = xs + e + (e / 32) * XPAD;
                     p[0] = static_cast<T>(u.lo.x);
                     p[1] = static_cast<T>(u.lo.y);
@@ -426,18 +433,18 @@ extension Inkling2Kernels {
                     ink2_xl_staged<T, XPAD>{xs}, wsel + size_t(col) * K, nullptr, sub);
             } else if (XMODE == 1) {
                 v = ink2_row_chain_x<WT, 0, K, SK, OPT>(
-                    ink2_xl_tail<T, NWT>{vals + size_t(plane) * K, nw, scale},
+                    ink2_xl_tail<T, NWT>{vals + planeRow * K, nw, scale},
                     wsel + size_t(col) * K, nullptr, sub);
             } else {
                 v = ink2_row_chain_x<WT, 0, K, SK, OPT>(
-                    ink2_xl_gate<T>{att, prod + GO}, wsel + size_t(col) * K, nullptr, sub);
+                    ink2_xl_gate<T>{attRow, prodRow}, wsel + size_t(col) * K, nullptr, sub);
             }
             float total = v;
             for (int i = 1; i < SK; i++) {
                 total += simd_shuffle_down(v, ushort(i));
             }
             if (valid && sub == 0) {
-                out[gid] = static_cast<OT>(total);
+                out[size_t(r) * NTOT + gid] = static_cast<OT>(total);
             }
             """,
         header: rowHeader + stagedLoaderHeader + """
@@ -535,15 +542,23 @@ extension Inkling2Kernels {
     static let stagedInputs: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_XSTAGE"] != "0"
 
+    /// Maximum row count eligible for `transformedGemvKernel` (default 8 so
+    /// MTP verify windows R <= 8 fuse `.gateTails` and `.outputGate` on load
+    /// with 100% bit-exactness). Override with `DARKBLOOM_INKLING2_XMAX_ROWS`.
+    static let transformedMaxRows: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_XMAX_ROWS"] ?? "") ?? 8
+        return max(1, min(v, 16))
+    }()
+
     enum TransformedInput {
-        /// Gate-tail values `[nn, 1, H]`, totals `[nn, 1, 32]`, norm weights, eps.
+        /// Gate-tail values `[nn, R, H]`, totals `[nn, R, 32]`, norm weights, eps.
         case gateTails(vals: MLXArray, parts: MLXArray, norms: [MLXArray], eps: Float)
-        /// The attention output `[1, W]` and the products row holding the gate at `offset`.
+        /// The attention output `[R, W]` and the products rows holding the gate at `offset`.
         case outputGate(attended: MLXArray, products: MLXArray, offset: Int)
     }
 
-    /// The one-row segmented product of `segments` with the input computed on
-    /// load; nil unless one row, exact operands, and the seg GEMV site is on.
+    /// Multi-row (`1...transformedMaxRows`) segmented product of `segments` with
+    /// the input computed on load; nil unless exact operands and seg GEMV site on.
     static func transformedProduct(
         _ input: TransformedInput, _ segments: [Segment], k: Int, dtype: DType, outType: DType
     ) -> MLXArray? {
@@ -560,21 +575,29 @@ extension Inkling2Kernels {
         let mode: Int
         let normType: DType
         let go: Int
+        let rows: Int
+        let prodStride: Int
         var arrays: [MLXArray]
         let dummyF = layerConstants.dummy(.float32)
         let dummyT = layerConstants.dummy(dtype)
         switch input {
         case .gateTails(let vals, let parts, let norms, _):
-            guard vals.dim(1) == 1, vals.dim(2) == k else { return nil }
+            rows = vals.dim(1)
+            guard rows >= 1, rows <= transformedMaxRows, vals.dim(2) == k,
+                parts.dim(1) == rows
+            else { return nil }
             mode = 1
             normType = norms[0].dtype
             go = 0
+            prodStride = 0
             arrays =
                 [vals, parts] + (0 ..< 3).map { norms[min($0, norms.count - 1)] }
                 + [dummyT, dummyT]
         case .outputGate(let attended, let products, let offset):
-            guard attended.dim(0) == 1, attended.dim(1) == k, products.dim(0) == 1,
-                offset % 8 == 0, offset + k <= products.dim(1)
+            rows = attended.dim(0)
+            prodStride = products.dim(1)
+            guard rows >= 1, rows <= transformedMaxRows, attended.dim(1) == k,
+                products.dim(0) == rows, offset % 8 == 0, offset + k <= prodStride
             else { return nil }
             mode = 2
             normType = dtype
@@ -595,21 +618,23 @@ extension Inkling2Kernels {
         var key = LaunchKey(kernel: 44, dtype: dtype, weightType: wt, a: k, b: total, c: mode)
         key.d = sizes.enumerated().reduce(0) { $0 &* 131 &+ $1.element &* 7 &+ $1.offset }
         key.e = segments.reduce(0) { $0 * 4 + $1.input } &* 31 &+ go
-        key.f = (outType == .float32 ? 1 : 0) + (normType == .float32 ? 2 : 0)
+        key.f =
+            (outType == .float32 ? 1 : 0) + (normType == .float32 ? 2 : 0)
+            + rows * 4 + prodStride * 128
         let launch = launches.launch(key) {
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("WT", wt), ("OT", outType), ("NWT", normType), ("K", k),
                 ("SK", sk), ("NSEG", segments.count), ("NTOT", total), ("OPT", opt),
                 ("XMODE", mode), ("GO", go), ("TG", tg), ("XPAD", stagedInputPadding),
-                ("STAGE", stagedInputs),
+                ("STAGE", stagedInputs), ("ROWS", rows), ("PROD_STRIDE", prodStride),
             ]
             for i in 0 ..< 8 {
                 template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
                 template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
             }
             return transformedGemvKernel.prepare(
-                template: template, grid: ((total * sk + tg - 1) / tg * tg, 1, 1),
-                threadGroup: (tg, 1, 1), outputShapes: [[1, total]], outputDTypes: [outType])
+                template: template, grid: ((total * sk + tg - 1) / tg * tg, rows, 1),
+                threadGroup: (tg, 1, 1), outputShapes: [[rows, total]], outputDTypes: [outType])
         }
         let ws = (0 ..< 8).map {
             $0 < segments.count ? segments[$0].weight : layerConstants.dummy(wt)
@@ -997,21 +1022,19 @@ extension Inkling2Kernels {
         return s.replacingOccurrences(of: old, with: new)
     }
 
-    /// One-row mix + message-gate down projections in one launch: every
-    /// threadgroup runs the whole row mix (the same code and reduction order
-    /// as the mix kernel, so the same values), keeps the gate inputs of its
-    /// gate in threadgroup memory, and computes OUTS down-projection outputs
-    /// with SK lanes each (the split GEMV's chains, added in order).
-    /// Threadgroup 0 writes the row outputs (h for the gate tails, and the
-    /// residual and conv states after a convolved mix).
+    /// Multi-row (`1...transformedMaxRows`) mix + message-gate down projections
+    /// in one launch: every threadgroup runs its row `r = threadgroup_position_in_grid.y`
+    /// with the exact same reduction order and rounding points as `rows == 1`,
+    /// keeps the gate inputs in threadgroup memory, and computes OUTS down outputs.
     private static func mixDownKernel(convolved: Bool) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = ["hg", "dn"] + (convolved ? ["res", "an"] : [])
         var head = replacingOnce(
-            mixPartial, "const int r = int(threadgroup_position_in_grid.x);", "const int r = 0;")
+            mixPartial, "const int r = int(threadgroup_position_in_grid.x);",
+            "const int r = int(threadgroup_position_in_grid.y);")
         head = replacingOnce(
             head, "const int rowsTotal = int(threadgroups_per_grid.x);",
-            "const int rowsTotal = 1;\n    const bool writer = threadgroup_position_in_grid.x == 0;"
+            "const int rowsTotal = ROWS;\n    const bool writer = threadgroup_position_in_grid.x == 0;"
         )
         var conv = replacingOnce(
             mixPartialConvolved, "res[size_t(r) * H + e] = v;",
@@ -1046,7 +1069,7 @@ extension Inkling2Kernels {
                     const int e = tid + NT * i;
                     if (e < H) {
                         if (writer) {
-                            hg[size_t(g) * H + e] = mix[q][i];
+                            hg[(size_t(g) * rowsTotal + size_t(r)) * H + e] = mix[q][i];
                         }
                         if (g == gsel) {
                             xs[e] = static_cast<PO>(mix[q][i] * hs);
@@ -1068,7 +1091,7 @@ extension Inkling2Kernels {
                     total += simd_shuffle_down(v, ushort(i));
                 }
                 if (sub == 0) {
-                    dn[o] = static_cast<DOT>(total);
+                    dn[size_t(r) * (NN * RANK) + o] = static_cast<DOT>(total);
                 }
             }
             """
@@ -1115,7 +1138,7 @@ extension Inkling2Kernels {
         capture: Bool = false
     ) -> [MLXArray]? {
         let nn = norms.count
-        guard mixDownEnabled, rows == 1, !capture, gates.count == nn, nn <= 3,
+        guard mixDownEnabled, rows >= 1, rows <= transformedMaxRows, gates.count == nn, nn <= 3,
             let dw = gates.first?.down, dw.ndim == 2, dw.dim(1) == 2 * hidden,
             gates.allSatisfy({ $0.down.shape == dw.shape && $0.down.dtype == dw.dtype })
         else { return nil }
@@ -1139,6 +1162,7 @@ extension Inkling2Kernels {
             (convolved == nil ? 0 : 1) + (convolved?.boundary == true ? 4 : 0)
             + (partialType == .float32 ? 8 : 0) + (normType == .float32 ? 16 : 0)
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
+            + (capture ? 128 : 0) + rows * 256
         key.e = (convolved?.tokens ?? 0) + 1000 * (convolved?.weight.dim(-1) ?? 0)
         key.f = outs
         let kernel = mixDownKernels[convolved == nil ? 0 : 1]
@@ -1147,24 +1171,26 @@ extension Inkling2Kernels {
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq),
                 ("NN", nn), ("MSG0", msg0), ("MT", messages.dtype), ("PO", gateInputType),
                 ("DWT", dw.dtype), ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt),
-                ("DOT", downType),
+                ("DOT", downType), ("ROWS", rows),
             ]
             if let convolved {
                 template += [
                     ("KS", convolved.weight.dim(-1)), ("LC", convolved.tokens == 1 ? 1 : 0),
                     ("RR", referenceRounding),
-                    ("BOUNDARY", convolved.boundary), ("CAP", false),
+                    ("BOUNDARY", convolved.boundary), ("CAP", capture),
                 ]
             } else {
                 template.append(("PT", partialType))
             }
             let outputs: [[Int]] =
-                [[nn, 1, hidden], [1, nn * rank]]
-                + (convolved.map { [[1, hidden], [1, $0.state.dim(1), hidden]] } ?? [])
+                [[nn, rows, hidden], [rows, nn * rank]]
+                + (convolved.map {
+                    [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]]
+                } ?? [])
             let types: [DType] =
                 [.float32, downType] + (convolved == nil ? [] : [.float32, dtype])
             return kernel.prepare(
-                template: template, grid: (rowThreads * (nn * rank / outs), 1, 1),
+                template: template, grid: (rowThreads * (nn * rank / outs), rows, 1),
                 threadGroup: (rowThreads, 1, 1), outputShapes: outputs, outputDTypes: types)
         }
         let dummyT = layerConstants.dummy(dtype)
@@ -1848,8 +1874,8 @@ extension Inkling2Kernels {
                     down: fusedDown?[1], hg: fusedDown?[0] ?? prep[1], messages: msg, msg0: 0,
                     norms: tailNorms, dtype: dtype, rows: rows, hidden: h)
             else { return nil }
-            if rows == 1 {
-                // One row: the projections compute the gate tails' outputs on load.
+            if rows <= transformedMaxRows {
+                // Up to transformedMaxRows (default 8): projections compute gate tails on load.
                 tailInputs = (partial, tailNorms)
                 normed = partial[0]
             } else {
@@ -1879,22 +1905,25 @@ extension Inkling2Kernels {
         if let dynamicWeights {
             segments.append(Segment(input: distinct ? 2 : 0, weight: dynamicWeights.1))
         }
-        var transformed: MLXArray?
-        if let tail = tailInputs {
-            transformed = transformedProduct(
+        let products: MLXArray
+        if let tail = tailInputs,
+            let transformed = transformedProduct(
                 .gateTails(
                     vals: tail.partial[0], parts: tail.partial[1], norms: tail.norms, eps: eps),
                 segments, k: h, dtype: dtype, outType: dtype)
-        }
-        let viaScale =
-            tailInputs.map {
-                gateTailScale(
-                    $0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h)
-            } ?? normed
-        let inputs = distinct ? (0 ..< 3).map { plane(viaScale, $0) } : [plane(viaScale, 0)]
-        guard let products = transformed ?? segmentedProduct(inputs, segments, outType: dtype)
-        else {
-            preconditionFailure("Inkling2 fused layer: projection shapes changed after the check")
+        {
+            products = transformed
+        } else {
+            let viaScale =
+                tailInputs.map {
+                    gateTailScale(
+                        $0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h)
+                } ?? normed
+            let inputs = distinct ? (0 ..< 3).map { plane(viaScale, $0) } : [plane(viaScale, 0)]
+            guard let segmented = segmentedProduct(inputs, segments, outType: dtype) else {
+                preconditionFailure("Inkling2 fused layer: projection shapes changed after the check")
+            }
+            products = segmented
         }
         let qo = 0
         let ro = wq.dim(0)
@@ -1986,17 +2015,17 @@ extension Inkling2Kernels {
                 grid: ((rows * width + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[rows, width]], outputDTypes: [dtype])
         }
-        // One row: the output projection computes the gate on load.
-        let oneRowProjected =
-            rows == 1
+        // Up to transformedMaxRows (default 8): output projection computes the gate on load.
+        let transformedProjected =
+            rows <= transformedMaxRows
             ? transformedProduct(
                 .outputGate(
                     attended: attended.reshaped(rows, width), products: products, offset: go),
                 [Segment(input: 0, weight: wo)], k: width, dtype: dtype, outType: dtype)
             : nil
         let projected: MLXArray
-        if let oneRowProjected {
-            projected = oneRowProjected
+        if let transformedProjected {
+            projected = transformedProjected
         } else {
             let gated = gateLaunch([attended.reshaped(rows, width), products])[0]
             // The output projection as a one-segment product (split K eight ways).
@@ -2079,7 +2108,9 @@ extension Inkling2Kernels {
                     [Segment(input: 0, weight: halfCopies.copy(router.weight))], k: h,
                     dtype: dtype, outType: .float32)
             } : nil
-        if routerOnLoad == nil, rows == 1, let fused = routerSelectOneRow(router, mlpInput) {
+        if routerOnLoad == nil, rows <= transformedMaxRows,
+            let fused = routerSelect(router, mlpInput)
+        {
             (indices, routeWeights, selection) = fused
         } else {
             guard
