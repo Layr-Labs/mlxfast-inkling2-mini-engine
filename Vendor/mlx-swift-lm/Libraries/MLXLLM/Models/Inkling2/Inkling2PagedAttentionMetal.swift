@@ -984,11 +984,24 @@ enum Inkling2PagedAttentionMetal {
             // Keys every present row attends: tiles inside need no masking.
             const int kall_lo = ink2::lowest_key(qlast, base, window);
             const int kall_hi = qfirst;
-            // Queries (bf16) and relative states (bf16), one fragment per 16 dims.
-            const device T* qrow[2];
-            _Pragma("clang loop unroll(full)")
-            for (int r = 0; r < 2; r++) {
-                qrow[r] = present[r] ? q + (size_t)ink2::io_row<TM>(b, hrow[r], irow[r], QH, L) * D : nullptr;
+            // Queries (bf16) hoisted out of the k0 loop into registers (8 x vec<bf16, 8>)
+            // and relative states (bf16), one fragment per 16 dims.
+            vec<T, 8> qf[NF];
+            {
+                const device T* qrow[2];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < 2; r++) {
+                    qrow[r] = present[r] ? q + (size_t)ink2::io_row<TM>(b, hrow[r], irow[r], QH, L) * D : nullptr;
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < 2; r++) {
+                        const vec<T, 4> x = qrow[r] ? *reinterpret_cast<const device vec<T, 4>*>(qrow[r] + c * 16 + fc.x) : vec<T, 4>(0);
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) qf[c][r * 4 + e] = x[e];
+                    }
+                }
             }
             vec<T, 8> rf;
             _Pragma("clang loop unroll(full)")
@@ -1063,14 +1076,7 @@ enum Inkling2PagedAttentionMetal {
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) { ka[r * 4 + e] = x[e]; kb[r * 4 + e] = y[e]; }
                     }
-                    vec<T, 8> qc;
-                    _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < 2; r++) {
-                        const vec<T, 4> x = qrow[r] ? *reinterpret_cast<const device vec<T, 4>*>(qrow[r] + c * 16 + fc.x) : vec<T, 4>(0);
-                        _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) qc[r * 4 + e] = x[e];
-                    }
-                    na::mma<float, T, T, true>(s0, s1, qc, ka, kb);
+                    na::mma<float, T, T, true>(s0, s1, qf[c], ka, kb);
                 }
                 // Scores in log2 units, in place.
                 s0 *= scale_log2e;

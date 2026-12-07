@@ -56,20 +56,48 @@ enum Inkling2MoEPrefill {
         }
     }
 
+    /// Compact tile for small-to-medium prefill (`pairs / experts <= 48`,
+    /// e.g. T = 512, topK = 8, E = 128 where mean pairs/expert is 32):
+    /// 128 threads, 10 KB threadgroup memory (3 TGs/core on M5 Max vs 1),
+    /// 0% dead sm=2,3 simdgroups, exact same 16x32x16 NAX MMA sequence.
+    static let compactTile = Tile(
+        rows: 64, columns: 64, depth: 32, rowGroups: 2, columnGroups: 2, padding: 8)
+
     /// Bench and test hook: overrides `defaultTile` for the current task.
     @TaskLocal static var tileOverride: Tile? = nil
 
-    /// The tuned tile, or `DARKBLOOM_INKLING2_MOE_PREFILL_TILE` =
-    /// `rows,columns,depth,rowGroups,columnGroups,padding` when it is valid.
-    static let defaultTile: Tile = {
+    /// Environment override when `DARKBLOOM_INKLING2_MOE_PREFILL_TILE` is set and valid.
+    static let environmentTile: Tile? = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_TILE"]
         let v = raw?.split(separator: ",").compactMap { Int($0) } ?? []
-        guard v.count == 6 else { return Tile() }
+        guard v.count == 6 else { return nil }
         let tile = Tile(
             rows: v[0], columns: v[1], depth: v[2], rowGroups: v[3], columnGroups: v[4],
             padding: v[5])
-        return tile.valid ? tile : Tile()
+        return tile.valid ? tile : nil
     }()
+
+    /// The tuned tile, or `DARKBLOOM_INKLING2_MOE_PREFILL_TILE` =
+    /// `rows,columns,depth,rowGroups,columnGroups,padding` when it is valid.
+    static let defaultTile: Tile = environmentTile ?? Tile()
+
+    /// Choose the tile for a call: explicit overrides win; otherwise small-to-medium
+    /// prefill (`pairs <= experts * 48`) uses `compactTile` when covered, keeping
+    /// `BM = 128` for large prompts so high-occupancy big batches never regress.
+    static func selectedTile(
+        rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank
+    ) -> Tile {
+        if let tileOverride { return tileOverride }
+        if let environmentTile { return environmentTile }
+        if rows * topK <= gateUp.experts * 48,
+            covers(
+                rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down,
+                tile: compactTile)
+        {
+            return compactTile
+        }
+        return defaultTile
+    }
 
     /// One expert bank as the kernels read it.
     struct Bank {
@@ -142,6 +170,50 @@ enum Inkling2MoEPrefill {
             && gateUp.stored(dtype: dtype) && down.stored(dtype: dtype)
     }
 
+    /// Uncombined per-pair expert outputs registered lazily for `Inkling2StageFusion`
+    /// to fuse `combineKernel` into the immediately following `postMLP` convolution.
+    struct PendingCombine: @unchecked Sendable {
+        let projected: MLXArray
+        let indices: MLXArray
+        let weights: MLXArray
+        let topK: Int
+    }
+
+    private final class PendingCombines: @unchecked Sendable {
+        private struct Entry {
+            weak var output: MLXArray?
+            let pending: PendingCombine
+        }
+
+        private let lock = NSLock()
+        private var entries: [ObjectIdentifier: Entry] = [:]
+
+        func put(_ output: MLXArray, _ pending: PendingCombine) {
+            lock.withLock {
+                if entries.count >= 64 {
+                    entries = entries.filter { $0.value.output != nil }
+                    if entries.count >= 64 { entries.removeAll() }
+                }
+                entries[ObjectIdentifier(output)] = Entry(output: output, pending: pending)
+            }
+        }
+
+        func take(_ output: MLXArray) -> PendingCombine? {
+            lock.withLock {
+                guard let entry = entries.removeValue(forKey: ObjectIdentifier(output)),
+                    entry.output === output
+                else { return nil }
+                return entry.pending
+            }
+        }
+    }
+
+    private static let pendingCombines = PendingCombines()
+
+    static func takePendingCombine(for array: MLXArray) -> PendingCombine? {
+        pendingCombines.take(array)
+    }
+
     /// `Inkling2SparseMoE` for a prefill call: the module's router, then the
     /// grouped kernels. Nil when the kernels are off or do not cover the call.
     static func sparseMoE(_ moe: Inkling2SparseMoE, _ x: MLXArray) -> MLXArray? {
@@ -149,7 +221,9 @@ enum Inkling2MoEPrefill {
         else { return nil }
         let shape = x.shape
         let flat = x.reshaped(-1, shape.last!)
-        let tile = tileOverride ?? defaultTile
+        let tile = selectedTile(
+            rows: flat.dim(0), hidden: flat.dim(1), dtype: x.dtype, topK: moe.router.topK,
+            gateUp: gateUp, down: down)
         guard
             covers(
                 rows: flat.dim(0), hidden: flat.dim(1), dtype: x.dtype, topK: moe.router.topK,
@@ -157,10 +231,20 @@ enum Inkling2MoEPrefill {
         else { return nil }
         let (indices, weights) = moe.router(flat)
         Inkling2Diagnostics.section?("router", [indices, weights])
-        return experts(
+        let (projected, flatIndices, w) = expertsProjected(
             flat, indices: indices, weights: weights, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile)
+        let combined = combineProjected(
+            projected, indices: flatIndices, weights: w, rows: flat.dim(0), hidden: flat.dim(1),
+            topK: moe.router.topK, dtype: x.dtype, tile: tile
         ).reshaped(shape)
+        if Inkling2StageFusion.active, Inkling2Diagnostics.section == nil {
+            pendingCombines.put(
+                combined,
+                PendingCombine(
+                    projected: projected, indices: flatIndices, weights: w, topK: moe.router.topK))
+        }
+        return combined
     }
 
     /// The routed experts of `x` `[R, H]` for `indices` `[R, topK]` (distinct
@@ -170,10 +254,23 @@ enum Inkling2MoEPrefill {
         _ x: MLXArray, indices: MLXArray, weights: MLXArray, gateUp: Bank, down: Bank,
         gateCap: Float, upCap: Float, tile: Tile
     ) -> MLXArray {
-        let (rows, hidden, topK) = (x.dim(0), x.dim(1), indices.dim(1))
+        let (projected, flatIndices, w) = expertsProjected(
+            x, indices: indices, weights: weights, gateUp: gateUp, down: down,
+            gateCap: gateCap, upCap: upCap, tile: tile)
+        return combineProjected(
+            projected, indices: flatIndices, weights: w, rows: x.dim(0), hidden: x.dim(1),
+            topK: indices.dim(1), dtype: x.dtype, tile: tile)
+    }
+
+    private static func expertsProjected(
+        _ x: MLXArray, indices: MLXArray, weights: MLXArray, gateUp: Bank, down: Bank,
+        gateCap: Float, upCap: Float, tile: Tile
+    ) -> (projected: MLXArray, flatIndices: MLXArray, weights: MLXArray) {
+        let (rows, topK) = (x.dim(0), indices.dim(1))
         let pairs = rows * topK
         let experts = gateUp.experts
-        let maximumTiles = pairs / tile.rows + min(experts, pairs)
+        let activeUpper = min(experts, pairs)
+        let maximumTiles = activeUpper + (pairs - activeUpper) / tile.rows
         let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32))
             .reshaped(pairs)
 
@@ -216,17 +313,23 @@ enum Inkling2MoEPrefill {
         Inkling2Diagnostics.section?("moe-gate-up+act", [activated])
         let projected = product(activated, down, up: false)
         Inkling2Diagnostics.section?("moe-down", [projected])
+        let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
+        return (projected, flatIndices, w)
+    }
 
+    private static func combineProjected(
+        _ projected: MLXArray, indices: MLXArray, weights: MLXArray, rows: Int, hidden: Int,
+        topK: Int, dtype: DType, tile: Tile
+    ) -> MLXArray {
         let combine = launches.launch(
             Key(kind: 3, format: 0, n: hidden, k: 0, experts: 0, topK: topK, rows: rows, tile: tile)
         ) {
             combineKernel.prepare(
-                template: [("T", x.dtype), ("N", hidden), ("TOPK", topK)],
+                template: [("T", dtype), ("N", hidden), ("TOPK", topK)],
                 grid: ((hidden / 4 + 63) / 64 * 64, rows, 1), threadGroup: (64, 1, 1),
-                outputShapes: [[rows, hidden]], outputDTypes: [x.dtype])
+                outputShapes: [[rows, hidden]], outputDTypes: [dtype])
         }
-        let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
-        return combine([projected, flatIndices, w])[0]
+        return combine([projected, indices, weights])[0]
     }
 
     // MARK: - Launches
@@ -509,8 +612,10 @@ enum Inkling2MoEPrefill {
                         (void)compiler_barrier;
                     }
                 }
-                if (more) moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (more) {
+                    moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
             }
             const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
             _Pragma("clang loop unroll(full)")
@@ -696,11 +801,10 @@ enum Inkling2MoEPrefill {
                     for (int b = 0; b < 8; b++) {
                         const uint word = b < 4 ? u[j].d.x : u[j].d.y;
                         const uint sh = (b & 3) * 8;
-                        const uint c0 = (word >> sh) & 15u;
-                        const uint c1 = (word >> (sh + 4)) & 15u;
-                        const float lo = float(as_type<half>(ushort(((c0 & 7u) << 9) | ((c0 & 8u) << 12)))) * s14;
-                        const float hi = float(as_type<half>(ushort(((c1 & 7u) << 9) | ((c1 & 8u) << 12)))) * s14;
-                        p[b] = pack2(lo, hi);
+                        const uint byte = (word >> sh) & 0xFFu;
+                        const uint h = ((byte * 0x00200200u) & 0x0E000E00u) | ((byte * 0x01001000u) & 0x80008000u);
+                        const float2 v = float2(as_type<half2>(h)) * s14;
+                        p[b] = pack2(v.x, v.y);
                     }
                     dst[0] = uint4(p[0], p[1], p[2], p[3]);
                     dst[1] = uint4(p[4], p[5], p[6], p[7]);
