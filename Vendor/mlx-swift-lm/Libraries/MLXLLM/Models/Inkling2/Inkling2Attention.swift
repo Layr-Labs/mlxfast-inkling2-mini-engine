@@ -372,48 +372,68 @@ final class Inkling2Attention: Module {
 
         let project: (Linear, MLXArray) -> MLXArray = { Inkling2RowExact.linear($0, $1) }
         let products = concatenatedProducts(query: x, key: keyInput, value: valueInput)
-        // Prefill: Inkling2ProjectionFusion computes the same bits in one pass per output.
+        // Prefill: fuse Q/R clip + K/V conv-clip/norm into 1 launch when covered
+        // (bit-identical to Inkling2ProjectionFusion, cutting 144 launches per prefill).
         let queryProducts = products?.query ?? project(queryProjection, x)
-        let queries =
-            (Inkling2ProjectionFusion.clip(queryProducts, queryClip, tau: tau)
-            ?? logScaled(queryClip(queryProducts.reshaped(b, l, heads, headDim))))
-            .transposed(0, 2, 1, 3)
         let relativeProducts = products?.relative ?? project(relativeLinear, x)
-        let relativeStates =
-            Inkling2ProjectionFusion.clip(relativeProducts, relativeClip, tau: tau)
-            ?? logScaled(relativeClip(relativeProducts.reshaped(b, l, heads, -1)))
+        let keyProducts = products?.key ?? project(keyProjection, keyInput)
+        let valueProducts = products?.value ?? project(valueProjection, valueInput)
+        let queries: MLXArray
+        let relativeStates: MLXArray
+        let keys: MLXArray
+        let values: MLXArray
+        if let prep = Inkling2StageFusion.attentionPrep(
+            qProducts: queryProducts, rProducts: relativeProducts,
+            kProducts: keyProducts, vProducts: valueProducts,
+            queryClip: queryClip, relativeClip: relativeClip, tau: tau,
+            keyConvolution: keyConvolution, valueConvolution: valueConvolution,
+            keyInput: keyInput, valueInput: valueInput,
+            keyDynamic: products?.keyDynamic, valueDynamic: products?.valueDynamic,
+            kvHeads: kvHeads, qkThreshold: qkThreshold, eps: eps,
+            slot: slot, state: state)
+        {
+            queries = prep.queries.transposed(0, 2, 1, 3)
+            relativeStates = prep.relativeStates
+            keys = prep.keys.transposed(0, 2, 1, 3)
+            values = prep.values.transposed(0, 2, 1, 3)
+        } else {
+            queries =
+                (Inkling2ProjectionFusion.clip(queryProducts, queryClip, tau: tau)
+                ?? logScaled(queryClip(queryProducts.reshaped(b, l, heads, headDim))))
+                .transposed(0, 2, 1, 3)
+            relativeStates =
+                Inkling2ProjectionFusion.clip(relativeProducts, relativeClip, tau: tau)
+                ?? logScaled(relativeClip(relativeProducts.reshaped(b, l, heads, -1)))
+            keys =
+                (Inkling2ProjectionFusion.convolution(
+                    keyConvolution, keyProducts, input: keyInput, projected: products?.keyDynamic,
+                    heads: kvHeads, tail: .clip(qkThreshold), dtype: dtype, slot: slot, kind: .key,
+                    state: state)
+                ?? Inkling2Math.l2Clip(
+                    convolve(
+                        keyConvolution, keyProducts, input: keyInput, slot: slot, kind: .key,
+                        state: state, projected: products?.keyDynamic
+                    ).reshaped(b, l, kvHeads, headDim), threshold: qkThreshold
+                ).asType(dtype)).transposed(0, 2, 1, 3)
+            values =
+                (Inkling2ProjectionFusion.convolution(
+                    valueConvolution, valueProducts, input: valueInput,
+                    projected: products?.valueDynamic,
+                    heads: kvHeads, tail: .norm(eps), dtype: dtype, slot: slot, kind: .value,
+                    state: state)
+                ?? Inkling2Math.unweightedRMSNorm(
+                    convolve(
+                        valueConvolution, valueProducts, input: valueInput, slot: slot,
+                        kind: .value, state: state, projected: products?.valueDynamic
+                    ).reshaped(b, l, kvHeads, headDim), eps: eps
+                ).asType(dtype)).transposed(0, 2, 1, 3)
+        }
         let relativeLogits =
             state.needsRelativeLogits
             ? Inkling2RowExact.matmul(
                 relativeStates, transposedWeight: relativeProjection.proj.T
             ).transposed(0, 2, 1, 3)
             : relativeStates
-
-        let keyProducts = products?.key ?? project(keyProjection, keyInput)
-        let keys =
-            (Inkling2ProjectionFusion.convolution(
-                keyConvolution, keyProducts, input: keyInput, projected: products?.keyDynamic,
-                heads: kvHeads, tail: .clip(qkThreshold), dtype: dtype, slot: slot, kind: .key,
-                state: state)
-            ?? Inkling2Math.l2Clip(
-                convolve(
-                    keyConvolution, keyProducts, input: keyInput, slot: slot, kind: .key,
-                    state: state, projected: products?.keyDynamic
-                ).reshaped(b, l, kvHeads, headDim), threshold: qkThreshold
-            ).asType(dtype)).transposed(0, 2, 1, 3)
-        let valueProducts = products?.value ?? project(valueProjection, valueInput)
-        let values =
-            (Inkling2ProjectionFusion.convolution(
-                valueConvolution, valueProducts, input: valueInput,
-                projected: products?.valueDynamic,
-                heads: kvHeads, tail: .norm(eps), dtype: dtype, slot: slot, kind: .value,
-                state: state)
-            ?? Inkling2Math.unweightedRMSNorm(
-                convolve(
-                    valueConvolution, valueProducts, input: valueInput, slot: slot,
-                    kind: .value, state: state, projected: products?.valueDynamic
-                ).reshaped(b, l, kvHeads, headDim), eps: eps
-            ).asType(dtype)).transposed(0, 2, 1, 3)
         let sinks = (products?.sink ?? project(sinkProjection, x)).transposed(0, 2, 1)
 
         let attended = state.attend(
