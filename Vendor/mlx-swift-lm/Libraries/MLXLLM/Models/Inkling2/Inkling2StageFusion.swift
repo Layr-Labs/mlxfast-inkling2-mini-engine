@@ -238,12 +238,13 @@ enum Inkling2StageFusion {
         name: "inkling2_stage_message_gate", inputNames: ["x", "w", "h", "m"],
         outputNames: ["y"],
         source: #"""
+            #pragma clang fp contract(off)
             constexpr int BM = 64;
             constexpr int BN = 64;
             constexpr int BK = 16;
-            threadgroup float xs[BK][BM];
-            threadgroup float wf[BK][BN];
-            threadgroup float wg[BK][BN];
+            threadgroup float xs[BK][BM + 1];
+            threadgroup float wf[BK][BN + 1];
+            threadgroup float wg[BK][BN + 1];
             const int M = x_shape[0];
             const int K = x_shape[1];
             const int N = w_shape[0] / 2;
@@ -254,27 +255,52 @@ enum Inkling2StageFusion {
             const int n0 = threadgroup_position_in_grid.x * BN;
             float af[4][4];
             float ag[4][4];
+            #pragma unroll
             for (int i = 0; i < 4; ++i) {
+                #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     af[i][j] = 0.0f;
                     ag[i][j] = 0.0f;
                 }
             }
+            const bool kVec = (K & 3) == 0;
             for (int k0 = 0; k0 < K; k0 += BK) {
-                for (int e = tid; e < BM * BK; e += 256) {
-                    const int r = e / BK;
-                    const int c = e % BK;
+                if (kVec && k0 + BK <= K) {
+                    const int r = tid >> 2;
+                    const int c = (tid & 3) << 2;
                     const int gm = m0 + r;
-                    const int gk = k0 + c;
-                    xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
-                }
-                for (int e = tid; e < BN * BK; e += 256) {
-                    const int r = e / BK;
-                    const int c = e % BK;
+                    const float4 vx = gm < M ? *(const device float4*)(x + size_t(gm) * K + k0 + c) : float4(0.0f);
+                    xs[c + 0][r] = vx.x;
+                    xs[c + 1][r] = vx.y;
+                    xs[c + 2][r] = vx.z;
+                    xs[c + 3][r] = vx.w;
                     const int gn = n0 + r;
-                    const int gk = k0 + c;
-                    wf[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
-                    wg[c][r] = (gn < N && gk < K) ? w[size_t(N + gn) * K + gk] : 0.0f;
+                    const float4 vwf = gn < N ? *(const device float4*)(w + size_t(gn) * K + k0 + c) : float4(0.0f);
+                    wf[c + 0][r] = vwf.x;
+                    wf[c + 1][r] = vwf.y;
+                    wf[c + 2][r] = vwf.z;
+                    wf[c + 3][r] = vwf.w;
+                    const float4 vwg = gn < N ? *(const device float4*)(w + size_t(N + gn) * K + k0 + c) : float4(0.0f);
+                    wg[c + 0][r] = vwg.x;
+                    wg[c + 1][r] = vwg.y;
+                    wg[c + 2][r] = vwg.z;
+                    wg[c + 3][r] = vwg.w;
+                } else {
+                    for (int e = tid; e < BM * BK; e += 256) {
+                        const int r = e / BK;
+                        const int c = e % BK;
+                        const int gm = m0 + r;
+                        const int gk = k0 + c;
+                        xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                    }
+                    for (int e = tid; e < BN * BK; e += 256) {
+                        const int r = e / BK;
+                        const int c = e % BK;
+                        const int gn = n0 + r;
+                        const int gk = k0 + c;
+                        wf[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
+                        wg[c][r] = (gn < N && gk < K) ? w[size_t(N + gn) * K + gk] : 0.0f;
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
@@ -282,12 +308,15 @@ enum Inkling2StageFusion {
                     float a[4];
                     float bf[4];
                     float bg[4];
+                    #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         a[i] = xs[kk][ty * 4 + i];
                         bf[i] = wf[kk][tx * 4 + i];
                         bg[i] = wg[kk][tx * 4 + i];
                     }
+                    #pragma unroll
                     for (int i = 0; i < 4; ++i) {
+                        #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             af[i][j] = fma(a[i], bf[j], af[i][j]);
                             ag[i][j] = fma(a[i], bg[j], ag[i][j]);
@@ -296,18 +325,33 @@ enum Inkling2StageFusion {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
+            const bool nVec = (N & 3) == 0 && (n0 + tx * 4 + 3 < N);
+            #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int gm = m0 + ty * 4 + i;
-                for (int j = 0; j < 4; ++j) {
-                    const int gn = n0 + tx * 4 + j;
-                    if (gm < M && gn < N) {
-                        const float hv = h[size_t(gm) * N + gn];
-                        const float mv = m[size_t(gm) * N + gn];
-                        const float keep = 1.0f - metal::precise::tanh(af[i][j]);
-                        const float gain = metal::precise::tanh(ag[i][j]);
-                        const float left = keep * hv;
-                        const float right = gain * mv;
-                        y[size_t(gm) * N + gn] = left + right;
+                if (gm >= M) continue;
+                if (nVec) {
+                    const size_t off = size_t(gm) * N + (n0 + tx * 4);
+                    const float4 hv = *(const device float4*)(h + off);
+                    const float4 mv = *(const device float4*)(m + off);
+                    float4 outv;
+                    outv.x = (1.0f - metal::precise::tanh(af[i][0])) * hv.x + metal::precise::tanh(ag[i][0]) * mv.x;
+                    outv.y = (1.0f - metal::precise::tanh(af[i][1])) * hv.y + metal::precise::tanh(ag[i][1]) * mv.y;
+                    outv.z = (1.0f - metal::precise::tanh(af[i][2])) * hv.z + metal::precise::tanh(ag[i][2]) * mv.z;
+                    outv.w = (1.0f - metal::precise::tanh(af[i][3])) * hv.w + metal::precise::tanh(ag[i][3]) * mv.w;
+                    *(device float4*)(y + off) = outv;
+                } else {
+                    for (int j = 0; j < 4; ++j) {
+                        const int gn = n0 + tx * 4 + j;
+                        if (gn < N) {
+                            const float hv = h[size_t(gm) * N + gn];
+                            const float mv = m[size_t(gm) * N + gn];
+                            const float keep = 1.0f - metal::precise::tanh(af[i][j]);
+                            const float gain = metal::precise::tanh(ag[i][j]);
+                            const float left = keep * hv;
+                            const float right = gain * mv;
+                            y[size_t(gm) * N + gn] = left + right;
+                        }
                     }
                 }
             }
