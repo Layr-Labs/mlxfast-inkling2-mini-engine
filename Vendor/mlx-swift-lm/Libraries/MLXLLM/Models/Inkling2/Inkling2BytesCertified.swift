@@ -507,6 +507,105 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             """,
         header: Inkling2Kernels.header)
 
+    /// Direct int6 proxy products through 8x8 MMA tiles for drafter base logits:
+    /// reads rows `0..<N` of `codes6` and `scales6` once across `R <= 64` rows,
+    /// writing `[R, N]` BF16 without bound/envelope overhead (0.375x BF16 DRAM traffic).
+    private static let proxyProductsKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_products",
+        inputNames: ["codes", "scales", "x"],
+        outputNames: ["out"],
+        source: """
+            const int R = int(x_shape[0]);
+            const uint lane = thread_index_in_simdgroup;
+            const int sg = int(simdgroup_index_in_threadgroup);
+            const int ks = sg % SK;
+            threadgroup float buf[SK * 8 * 64];
+            threadgroup float* mine = buf + ks * 8 * 64;
+            const uint tile = threadgroup_position_in_grid.x;
+            const uint baseRow = tile * 8u;
+            if (baseRow >= uint(N)) {
+                return;
+            }
+            const int valid = int(min(8u, uint(N) - baseRow));
+            const int qid = int(lane) / 4;
+            const int fm = (qid & 4) + ((int(lane) / 2) % 4);
+            const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+            const int pick = fm & 1;
+            uint xo[2 * RB];
+            for (int t = 0; t < RB; t++) {
+                xo[2 * t] = uint(min(t * 8 + fn, R - 1) * K);
+                xo[2 * t + 1] = uint(min(t * 8 + fn + 1, R - 1) * K);
+            }
+            const uint row = baseRow + uint(min(fm, valid - 1));
+            simdgroup_float8x8 acc[RB];
+            for (int t = 0; t < RB; t++) {
+                acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+            for (int s = ks; s < K / 32; s += SK) {
+                const int k0 = s * 32 + (fn / 2) * 8;
+                float q[8];
+                const device ushort* p =
+                    (const device ushort*)codes + size_t(row) * (K / 8 * 3) + (k0 / 8) * 3;
+                const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
+                for (int t = 0; t < 8; t++) {
+                    q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
+                }
+                const float sc = float(scales[size_t(row) * (K / 64) + (s * 32) / 64]);
+                simdgroup_float8x8 A0, A1, A2, A3;
+                A0.thread_elements()[0] = q[0];
+                A0.thread_elements()[1] = q[1];
+                A1.thread_elements()[0] = q[2];
+                A1.thread_elements()[1] = q[3];
+                A2.thread_elements()[0] = q[4];
+                A2.thread_elements()[1] = q[5];
+                A3.thread_elements()[0] = q[6];
+                A3.thread_elements()[1] = q[7];
+                const int kx = s * 32 + (fm / 2) * 8;
+                for (int t = 0; t < RB; t++) {
+                    const ink2_v8 u = ink2_load8<T>(x + xo[2 * t] + kx);
+                    const ink2_v8 v = ink2_load8<T>(x + xo[2 * t + 1] + kx);
+                    simdgroup_float8x8 B0, B1, B2, B3;
+                    B0.thread_elements()[0] = pick ? u.lo.y : u.lo.x;
+                    B0.thread_elements()[1] = pick ? v.lo.y : v.lo.x;
+                    B1.thread_elements()[0] = pick ? u.lo.w : u.lo.z;
+                    B1.thread_elements()[1] = pick ? v.lo.w : v.lo.z;
+                    B2.thread_elements()[0] = pick ? u.hi.y : u.hi.x;
+                    B2.thread_elements()[1] = pick ? v.hi.y : v.hi.x;
+                    B3.thread_elements()[0] = pick ? u.hi.w : u.hi.z;
+                    B3.thread_elements()[1] = pick ? v.hi.w : v.hi.z;
+                    simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    simdgroup_multiply_accumulate(part, A0, B0, part);
+                    simdgroup_multiply_accumulate(part, A1, B1, part);
+                    simdgroup_multiply_accumulate(part, A2, B2, part);
+                    simdgroup_multiply_accumulate(part, A3, B3, part);
+                    acc[t].thread_elements()[0] =
+                        fma(sc, part.thread_elements()[0], acc[t].thread_elements()[0]);
+                    acc[t].thread_elements()[1] =
+                        fma(sc, part.thread_elements()[1], acc[t].thread_elements()[1]);
+                }
+            }
+            for (int t = 0; t < RB; t++) {
+                simdgroup_store(acc[t], mine + t * 64, 8);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int cols = RB * 8;
+            for (int e = int(thread_index_in_threadgroup); e < cols * 8;
+                 e += int(threads_per_threadgroup.x)) {
+                const int nl = e % 8;
+                const int c = (e / 8) % cols;
+                if (c >= R || nl >= valid) {
+                    continue;
+                }
+                const int at = ((c / 8) * 8 + nl) * 8 + (c % 8);
+                float a = buf[at];
+                for (int s = 1; s < SK; s++) {
+                    a += buf[s * 8 * 64 + at];
+                }
+                out[size_t(c) * N + (baseRow + uint(nl))] = static_cast<T>(a);
+            }
+            """,
+        header: Inkling2Kernels.header)
+
     /// Exact logits of the listed rows: `rowProduct`'s MMA tile with rows read through the list
     /// (`ink2_mma_tile` with a per-row pointer), split-K partials added in index order, rounded
     /// to T. Writes `[c, row]`.
@@ -1145,6 +1244,29 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// above 1e30 in magnitude gets the envelope's extremes (the map's minimum and maximum over
     /// every non-NaN bf16 value: -inf and +inf for the identity), so every vocabulary row stays in
     /// reach of `candidates`.
+    /// Approximate `[R, limit]` BF16 base products for speculative drafting over prefix rows
+    /// `0..<limit` using the already-resident int6 proxy (`codes6`, `scales6`). Never modifies
+    /// target weights or target verification; cuts drafter base-logit traffic by 62.5%.
+    public func proxyProducts(_ hidden: MLXArray, limit: Int? = nil) -> MLXArray {
+        let n = min(limit ?? rows, rows)
+        precondition(
+            hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
+                && (1 ... 64).contains(hidden.dim(0)) && n > 0,
+            "proxy products need bf16 [1...64, K] and positive limit")
+        let r = hidden.dim(0)
+        let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
+        let sk = Inkling2Kernels.splitK(columns)
+        let tiles = (n + 7) / 8
+        return Self.launch(
+            Self.proxyProductsKernel, "proxyProductsKernel",
+            [codes6, scales6, hidden],
+            template: [
+                ("T", DType.bfloat16), ("K", columns), ("N", n), ("RB", rb), ("SK", sk),
+            ],
+            grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+            outputShapes: [[r, n]], outputDTypes: [.bfloat16])[0]
+    }
+
     public func proxyBounds(
         _ hidden: MLXArray, proxy: Proxy = .int6, envelope: Envelope? = nil,
         rows list: (indices: MLXArray, count: MLXArray)? = nil
@@ -1358,23 +1480,28 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
     }
 
     /// Placeholder logits when this forward's `CBv2CertifiedTokenRequest` is fulfilled from
-    /// `hidden` (`[B, W, K]`: decode steps, `W` 1, and greedy verify windows, one request row per
-    /// window position in row-major order); nil when the full product must run. The full product it stands in
-    /// for is `softcap(rowProduct(hidden, lm_head))`, so the offer is taken only where `logits`
+    /// `hidden` (`[B, W, K]`, covering both decode `W = 1` and verify windows `B * W <= 64`);
+    /// nil when the full product must run. The full product it stands in for is
+    /// `softcap(rowProduct(hidden, lm_head))`, so the offer is taken only where `logits`
     /// would use `rowProduct`.
     func certifiedLogits(_ hidden: MLXArray) -> MLXArray? {
         guard let request = CBv2CertifiedTokenRequest.current, !request.isFulfilled,
             Inkling2RowExact.active, Inkling2Kernels.active,
-            hidden.ndim == 3, hidden.dim(0) * hidden.dim(1) == request.rows,
+            hidden.ndim == 3,
+            hidden.dim(0) * hidden.dim(1) == request.rows,
             request.rows <= Self.certifiedRowLimit, hidden.dtype == .bfloat16,
             !request.greedy.contains(false) || request.rows <= Self.certifiedRaceRowLimit,
             lmHead.weight.dim(1) == hidden.dim(2),
             request.vocabularySize == lmHead.weight.dim(0),
             let head = certifiedHeadIfSupported()
         else { return nil }
+        let flatHidden =
+            hidden.dim(1) == 1
+            ? hidden[0..., 0, 0...]
+            : hidden.reshaped(request.rows, hidden.dim(2))
         let selection = head.select(
-            hidden.dim(1) == 1 ? hidden[0..., 0, 0...] : hidden.reshaped(request.rows, hidden.dim(2)),
-            greedy: request.greedy, temperature: request.temperature, noise: request.noise)
+            flatHidden, greedy: request.greedy, temperature: request.temperature,
+            noise: request.noise)
         request.fulfill(
             tokens: selection.tokens, nonFinite: selection.nonFinite,
             candidateCounts: selection.candidateCounts)

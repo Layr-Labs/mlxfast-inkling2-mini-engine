@@ -486,6 +486,28 @@ public protocol CBv2MTPBatchedBlockDrafter: CBv2MTPRequestStatefulDrafter {
     ) -> MLXArray
 }
 
+/// Optional post-verify device-outcome speculation for request-stateful drafters.
+/// Right after a round's verify graph is submitted, the drafter can enqueue the
+/// next round's draft directly behind the verify on the GPU using device-computed
+/// acceptance (`accepted = prefix_match(draftTokens, targetTokens)`), eliminating
+/// host round-trip bubbles and hiding drafter latency behind verify completion.
+public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
+    /// Builds lazy next-round draft outputs directly from the in-flight verify's
+    /// `[1, k+1]` target tokens, `[1, k+1, hidden]` target hidden, and `[1, k]`
+    /// draft tokens. Returns arrays to submit immediately via `asyncEval`.
+    func speculateNextRound(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> [MLXArray]
+
+    /// Confirms the speculated draft once host finalization validates exact acceptance.
+    func confirmSpeculation(
+        acceptedDrafts: Int, carryTokenIsTarget: Bool, requestState: any CBv2MTPRequestState)
+
+    /// Drops any pending speculation so the next round drafts normally.
+    func dropSpeculation(requestState: any CBv2MTPRequestState)
+}
+
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
 /// given draft index `step`'s draft logits `[rows, vocab]` for the round's
 /// rows in order, each sampled row's proposal is the keyed race the target's
