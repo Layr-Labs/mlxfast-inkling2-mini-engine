@@ -147,6 +147,9 @@ extension EngineLoopV2 {
             }
             pagedMTPWork?.publish()
             try nativeWorkSubmitted()
+            if let verify = graph.verify {
+                mtpSpeculateAfterVerify(verify, driver: mtp)
+            }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(
                     "v2.mtp.launch.total", seconds: CFAbsoluteTimeGetCurrent() - buildStart)
