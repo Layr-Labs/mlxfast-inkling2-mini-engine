@@ -1,8 +1,23 @@
+import Foundation
 import MLX
 
 extension PagedKVBackend {
     /// Backing grows in segments of this many bytes as admitted demand grows.
     public static let servingSegmentBytes = PagedKVSegmentLayout.defaultTargetBytes
+
+    /// New segments wrap zero-fill-on-demand host pages
+    /// (`PagedKVPoolConfig.hostZeroedSegments`): admission allocates no device
+    /// buffer, runs no zero fill and waits on no stream fence, and the pages
+    /// still read as zeros. `DARKBLOOM_PAGED_HOST_ZEROED_SEGMENTS=0` keeps the
+    /// device zero fill.
+    static let hostZeroedSegments: Bool = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_PAGED_HOST_ZEROED_SEGMENTS"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
 
     /// The serving pool, built one way for every owner (the provider's engine
     /// and the cluster's stage hosts). The caller has already admitted this
@@ -33,7 +48,8 @@ extension PagedKVBackend {
                 segmentSizeBytes: servingSegmentBytes,
                 layerDTypes: layerDTypes,
                 quantization: quantization,
-                nativeLayerIndices: nativeLayerIndices),
+                nativeLayerIndices: nativeLayerIndices,
+                hostZeroedSegments: hostZeroedSegments),
             slabCommitment: .atFirstAdmission,
             residentPrefixCache: residentPrefixCache)
     }
