@@ -22,8 +22,9 @@ extension Inkling2Model {
     }
 
     func dsparkFeatures(_ captured: Inkling2CapturedHidden) -> MLXArray {
-        concatenated(
-            dsparkVisits.map { visit in
+        let visitIds = dsparkVisits
+        return concatenated(
+            visitIds.map { visit in
                 guard let row = captured[visit] else {
                     preconditionFailure("Inkling2 DSpark: visit \(visit) was not captured")
                 }
