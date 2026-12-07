@@ -536,14 +536,15 @@ extension Inkling2Kernels {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_XSTAGE"] != "0"
 
     enum TransformedInput {
-        /// Gate-tail values `[nn, 1, H]`, totals `[nn, 1, 32]`, norm weights, eps.
+        /// Gate-tail values `[nn, rows, H]`, totals `[nn, rows, 32]`, norm weights, eps.
         case gateTails(vals: MLXArray, parts: MLXArray, norms: [MLXArray], eps: Float)
         /// The attention output `[1, W]` and the products row holding the gate at `offset`.
         case outputGate(attended: MLXArray, products: MLXArray, offset: Int)
     }
 
-    /// The one-row segmented product of `segments` with the input computed on
-    /// load; nil unless one row, exact operands, and the seg GEMV site is on.
+    /// Segmented products with the input computed on load: gate tails of up
+    /// to eight rows, or a one-row output gate. Nil unless exact operands and
+    /// the seg GEMV site are available.
     static func transformedProduct(
         _ input: TransformedInput, _ segments: [Segment], k: Int, dtype: DType, outType: DType
     ) -> MLXArray? {
@@ -564,8 +565,14 @@ extension Inkling2Kernels {
         let dummyF = layerConstants.dummy(.float32)
         let dummyT = layerConstants.dummy(dtype)
         switch input {
-        case .gateTails(let vals, let parts, let norms, _):
-            guard vals.dim(1) == 1, vals.dim(2) == k else { return nil }
+        case .gateTails(let vals, let parts, let norms, let eps):
+            guard vals.ndim == 3, vals.dim(2) == k else { return nil }
+            if vals.dim(1) > 1 {
+                return gateTailRowsProduct(
+                    vals: vals, parts: parts, norms: norms, segments: segments,
+                    k: k, dtype: dtype, outType: outType, params: layerConstants.params([eps]))
+            }
+            guard vals.dim(1) == 1 else { return nil }
             mode = 1
             normType = norms[0].dtype
             go = 0
@@ -1844,8 +1851,8 @@ extension Inkling2Kernels {
                     down: fusedDown?[1], hg: fusedDown?[0] ?? prep[1], messages: msg, msg0: 0,
                     norms: tailNorms, dtype: dtype, rows: rows, hidden: h)
             else { return nil }
-            if rows == 1 {
-                // One row: the projections compute the gate tails' outputs on load.
+            if rows == 1 || (gateTailRowsEnabled && rows <= 8) {
+                // Small windows compute the gate tails' outputs in the projections.
                 tailInputs = (partial, tailNorms)
                 normed = partial[0]
             } else {
@@ -1882,15 +1889,21 @@ extension Inkling2Kernels {
                     vals: tail.partial[0], parts: tail.partial[1], norms: tail.norms, eps: eps),
                 segments, k: h, dtype: dtype, outType: dtype)
         }
-        let viaScale =
-            tailInputs.map {
-                gateTailScale(
-                    $0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h)
-            } ?? normed
-        let inputs = distinct ? (0 ..< 3).map { plane(viaScale, $0) } : [plane(viaScale, 0)]
-        guard let products = transformed ?? segmentedProduct(inputs, segments, outType: dtype)
-        else {
-            preconditionFailure("Inkling2 fused layer: projection shapes changed after the check")
+        let products: MLXArray
+        if let transformed {
+            products = transformed
+        } else {
+            let viaScale =
+                tailInputs.map {
+                    gateTailScale(
+                        $0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h)
+                } ?? normed
+            let inputs = distinct ? (0 ..< 3).map { plane(viaScale, $0) } : [plane(viaScale, 0)]
+            guard let product = segmentedProduct(inputs, segments, outType: dtype) else {
+                preconditionFailure(
+                    "Inkling2 fused layer: projection shapes changed after the check")
+            }
+            products = product
         }
         let qo = 0
         let ro = wq.dim(0)
