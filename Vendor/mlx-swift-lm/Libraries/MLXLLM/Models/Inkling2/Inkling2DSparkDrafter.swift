@@ -29,15 +29,22 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     var refusesPrefixCaptureForTesting = false
     /// Certified draft selection over the target's certified head
     /// (`Inkling2DSparkCertifiedUnembed`): the full product's drafts from the
-    /// int6 proxy and the rows in reach. Alone it saved about 0.6 ms of GPU per
-    /// round but added more host build than that to the exposed draft build, so
-    /// rounds were not faster (M5 Max, 2026-11-21); it now runs with
-    /// `pipelinedSubmission`. On unless `DARKBLOOM_INKLING2_DSPARK_CERTIFIED` is
-    /// 0, off, false or no. Tests set `certifiedOverride`.
+    /// int6 proxy and the rows in reach. Off unless
+    /// `DARKBLOOM_INKLING2_DSPARK_CERTIFIED=1`: it saves about 0.6 ms of GPU
+    /// per round but adds more host build than that to the exposed draft
+    /// build, so rounds were not faster (M5 Max, 2026-11-21). Tests set
+    /// `certifiedOverride`.
     @TaskLocal static var certifiedOverride: Bool? = nil
-    static let certifiedFromEnvironment = environmentDefaultOn(
-        "DARKBLOOM_INKLING2_DSPARK_CERTIFIED")
+    static let certifiedFromEnvironment = environmentSwitch("DARKBLOOM_INKLING2_DSPARK_CERTIFIED")
     static var certifiedUnembedEnabled: Bool { certifiedOverride ?? certifiedFromEnvironment }
+
+    /// 1-pass `codes6` proxy dot product for DSpark base logits (~360 MB vs 922 MB BF16).
+    /// Target verification stays 100% bit-exact (`DARKBLOOM_INKLING2_DSPARK_PROXY_BASE=0` disables).
+    static let proxyBaseEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_PROXY_BASE"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     /// Opt-in switches: "1", "true", "on" or "yes" turn one on; unset is off.
     static func environmentSwitch(_ name: String) -> Bool {
@@ -45,20 +52,12 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }
 
-    /// Opt-out switches: unset or empty is on; "0", "false", "off" or "no" turn one off.
-    static func environmentDefaultOn(_ name: String) -> Bool {
-        guard let raw = ProcessInfo.processInfo.environment[name]?.lowercased(), !raw.isEmpty
-        else { return true }
-        return !["0", "false", "off", "no"].contains(raw)
-    }
-
-    /// Certified rounds submit their context writes, block forward and base-logit
-    /// bounds before building the Markov chain, so the GPU starts them while the
-    /// host builds the rest. Values are unchanged; only submission order moves.
-    /// Measured alone: rounds were not faster (M5 Max and M3 Ultra, 2026-11-21;
-    /// slower at depth 7). On unless `DARKBLOOM_INKLING2_DSPARK_PIPELINED` is 0,
-    /// off, false or no; the full (uncertified) path never pipelines.
-    static let pipelinedSubmission = environmentDefaultOn("DARKBLOOM_INKLING2_DSPARK_PIPELINED")
+    /// Submit the round's context writes, block forward and base-logit bounds
+    /// before building the Markov chain, so the GPU starts them while the host
+    /// builds the rest. Values are unchanged; only submission order moves.
+    /// Off unless `DARKBLOOM_INKLING2_DSPARK_PIPELINED=1`: rounds were not
+    /// faster (M5 Max and M3 Ultra, 2026-11-21; slower at depth 7).
+    static let pipelinedSubmission = environmentSwitch("DARKBLOOM_INKLING2_DSPARK_PIPELINED")
 
     /// The full path's Markov chain (`markovStep` then `draftTokens`, per
     /// step) as one compiled function: the same ops at their traced dtypes
@@ -137,17 +136,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             certified.rows == folded.unembedding.dim(0),
             certified.columns == folded.unembedding.dim(1)
         {
-            let unembed = Inkling2DSparkCertifiedUnembed(
+            folded.certified = .init(
                 head: certified, cap: model.configuration.finalLogitSoftcapping,
                 vocabularySize: model.configuration.vocabularySize, dtype: model.dtype)
-            folded.certified = unembed
-            // Compile the per-step reach and select kernels at load, not in a timed round.
-            eval(
-                unembed.select(
-                    rows: MLXArray.zeros([1, certified.columns], dtype: .bfloat16),
-                    lower: MLXArray.zeros([1, certified.rows], dtype: .float32),
-                    upper: MLXArray.zeros([1, certified.rows], dtype: .float32),
-                    bias: MLXArray.zeros([1, certified.rows], dtype: .bfloat16)))
+        } else if folded.certified == nil, folded.proxyHead == nil, Self.proxyBaseEnabled,
+            let certified = target.dsparkCertifiedHead(),
+            certified.rows == folded.unembedding.dim(0),
+            certified.columns == folded.unembedding.dim(1)
+        {
+            folded.proxyHead = certified
         }
         self.head = folded
         self.compiledChain = compile(inputs: [], outputs: [], shapeless: false) {
@@ -545,7 +542,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             markovFeatures: model.markovFeatures(
                 concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth)),
             head: head)
-        if Self.pipelinedSubmission, head.certified != nil {
+        if Self.pipelinedSubmission {
             // The engine's round submission joins these; nothing waits here.
             asyncEval(
                 [block, plan.context] + states.flatMap(\.arrays)

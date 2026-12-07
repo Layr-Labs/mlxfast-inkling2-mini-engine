@@ -3911,7 +3911,38 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// of unevaluated graph — the DAR-325 bug class (legacy `BatchKVCache`
     /// had exactly this). Empty for caches that vend no inner state (mocks).
     func eagerCacheInnerState(_ caches: [CBv2AttendingLayerCache]) -> [MLXArray] {
-        caches.flatMap { ($0 as? KVCache)?.innerState() ?? [] }
+        var result: [MLXArray] = []
+        result.reserveCapacity(4)
+        for cache in caches {
+            guard let kv = cache as? KVCache else { continue }
+            let state = kv.innerState()
+            if !state.isEmpty { result.append(contentsOf: state) }
+        }
+        return result
+    }
+
+    /// Offers the certified greedy head on a single-row sampling prefill chunk
+    /// when nothing reads the full vocabulary logits (`logitDiagnostic`,
+    /// `prefillFrontierCapture`, logprobs, constraints, penalties, bias, or
+    /// stochastic sampling). Models that do not accept or cannot certify
+    /// simply leave the request unfulfilled and return normal logits.
+    func prefillCertifiedTokenRequest(
+        for rec: CBv2ScheduledRequest, otherLogitReaders: Bool
+    ) -> CBv2CertifiedTokenRequest? {
+        guard CBv2CertifiedTokenRequest.enabled, !otherLogitReaders,
+            logitDiagnostic == nil, prefillFrontierCapture() == nil,
+            rec.request.tokenConstraint == nil,
+            rec.request.sampling.topLogprobs == 0,
+            rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            !CBv2MTPVerifyPenalties.appliesAny(rec.request.sampling),
+            rec.request.sampling.logitBias.isEmpty,
+            sampler is CBv2DefaultSampler || sampler is CBv2GreedySampler,
+            let certifying = model as? any CBv2CertifiedTokenModel,
+            certifying.cbv2SupportsCertifiedTokens
+        else { return nil }
+        return CBv2CertifiedTokenRequest(
+            vocabularySize: certifying.cbv2CertifiedVocabularySize,
+            greedy: [true], temperature: nil, noise: nil)
     }
 
     /// Build one target forward with explicit row-aligned recurrent
@@ -5006,6 +5037,10 @@ public final class EngineLoopV2: @unchecked Sendable {
                 tokens: row.count, packed: false, vision: visionChunk,
                 stripe: !visionChunk && row.count > scheduler.config.prefillChunkSize,
                 launchNanos: wallStartedNanos)
+            let certified: CBv2CertifiedTokenRequest? =
+                row.samples && !visionChunk
+                ? prefillCertifiedTokenRequest(for: rec, otherLogitReaders: false)
+                : nil
             if visionChunk, let multimodal {
                 // Vision chunk (contains image spans): the NEW pinned path —
                 // spliced input embeddings + span attention masks. Chunks of
@@ -5026,45 +5061,55 @@ public final class EngineLoopV2: @unchecked Sendable {
                 if (model as? any CBv2RecurrentSteppableModel)?.recurrentStateSpec != nil
                     || positions != nil
                 {
-                    let forward = try targetForward(
-                        tokens: inputs, caches: caches, ids: [rec.id],
-                        positionIds: positions, requirement: requirement)
+                    let forward = try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        try targetForward(
+                            tokens: inputs, caches: caches, ids: [rec.id],
+                            positionIds: positions, requirement: requirement)
+                    }
                     output = forward.logits  // already narrowed by targetForward
                     cacheInnerState.append(contentsOf: forward.innerState)
                     recurrentEvaluations.merge(forward.recurrent) { _, _ in
                         preconditionFailure("duplicate recurrent evaluation")
                     }
                 } else {
-                    output = try prefillOutput(
-                        tokens: inputs, inputEmbeddings: nil, caches: caches,
-                        requirement: requirement)
+                    output = try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        try prefillOutput(
+                            tokens: inputs, inputEmbeddings: nil, caches: caches,
+                            requirement: requirement)
+                    }
                 }
             }
             cacheInnerState.append(contentsOf: eagerCacheInnerState(caches))
             if row.samples {
-                if logitDiagnostic != nil,
-                    let packet = makeLogitDiagnostic(
-                        logits: output[0], requestID: rec.id,
-                        outputIndex: rec.generatedTokenCount, phase: "prefill",
-                        batchIndex: 0, batchSize: 1,
-                        seedToken: rec.tokens[row.start + row.count - 1],
-                        cacheOffset: diagnosticOffset)
-                {
-                    logitDiagnostics.append(packet)
-                }
-                if let capture = prefillFrontierCapture() {
-                    capture(rec.id, output[0])
-                }
-                prefillNonFinite[rec.id] = CBv2NonFiniteLogits.flags(output)
-                prefillSampled[rec.id] = sampler.sample(
-                    logits: output,
-                    params: [rec.request.sampling],
-                    requestIDs: [rec.id],
-                    stepIndex: stepCount,
-                    pendingSampledTokens: nil,
-                    rowContext: { [Self.samplerRow(rec)] })
-                if let stepLogprobs = sampler.takeStepLogprobs() {
-                    logprobSegments.append(stepLogprobs)
+                if let certified, let tokens = certified.tokens, let flags = certified.nonFinite {
+                    prefillSampled[rec.id] = tokens
+                    prefillNonFinite[rec.id] = flags
+                    noteCertifiedStep(certified)
+                } else {
+                    if logitDiagnostic != nil,
+                        let packet = makeLogitDiagnostic(
+                            logits: output[0], requestID: rec.id,
+                            outputIndex: rec.generatedTokenCount, phase: "prefill",
+                            batchIndex: 0, batchSize: 1,
+                            seedToken: rec.tokens[row.start + row.count - 1],
+                            cacheOffset: diagnosticOffset)
+                    {
+                        logitDiagnostics.append(packet)
+                    }
+                    if let capture = prefillFrontierCapture() {
+                        capture(rec.id, output[0])
+                    }
+                    prefillNonFinite[rec.id] = CBv2NonFiniteLogits.flags(output)
+                    prefillSampled[rec.id] = sampler.sample(
+                        logits: output,
+                        params: [rec.request.sampling],
+                        requestIDs: [rec.id],
+                        stepIndex: stepCount,
+                        pendingSampledTokens: nil,
+                        rowContext: { [Self.samplerRow(rec)] })
+                    if let stepLogprobs = sampler.takeStepLogprobs() {
+                        logprobSegments.append(stepLogprobs)
+                    }
                 }
             } else {
                 // Cheap handle that forces this chunk's graph (incl. KV

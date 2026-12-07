@@ -269,6 +269,8 @@ public struct CBv2RecurrentPrefixReplayStage {
 public final class CBv2RecurrentRequestState {
     public let spec: CBv2RecurrentStateSpec
     public let byteCount: Int
+    private let requiredLayerSet: Set<Int>
+    private let sortedLayerIndices: [Int]
     public var materializedByteCount: Int {
         var total = committed.isEmpty ? 0 : byteCount
         let (retainedTotal, retainedOverflow) = total.addingReportingOverflow(
@@ -328,6 +330,8 @@ public final class CBv2RecurrentRequestState {
     public init(spec: CBv2RecurrentStateSpec) throws {
         self.spec = spec
         self.byteCount = try spec.fixedBytesPerRequest()
+        self.requiredLayerSet = Set(spec.modelLayerIndices)
+        self.sortedLayerIndices = spec.modelLayerIndices.sorted()
     }
 
     public init(
@@ -336,6 +340,8 @@ public final class CBv2RecurrentRequestState {
     ) throws {
         self.spec = spec
         self.byteCount = try spec.fixedBytesPerRequest()
+        self.requiredLayerSet = Set(spec.modelLayerIndices)
+        self.sortedLayerIndices = spec.modelLayerIndices.sorted()
         var adopted: [Int: CBv2RecurrentLayerState] = [:]
         for layer in spec.layers {
             guard let state = layers[layer.modelLayerIndex] else {
@@ -412,7 +418,7 @@ public final class CBv2RecurrentRequestState {
         let input = last?.layers ?? committed
         let evaluation = CBv2RecurrentStateEvaluation(
             owner: self, generation: nextGeneration, input: input,
-            requiredLayers: Set(spec.modelLayerIndices))
+            requiredLayers: requiredLayerSet, sortedLayerIndices: sortedLayerIndices)
         nextGeneration &+= 1
         return evaluation
     }
@@ -567,6 +573,7 @@ public final class CBv2RecurrentStateEvaluation {
     private let generation: UInt64
     private let input: [Int: CBv2RecurrentLayerState]
     private let requiredLayers: Set<Int>
+    private let sortedLayerIndices: [Int]
     private var staged: [Int: CBv2RecurrentLayerState] = [:]
     private var stagedCapturedPositions: Int?
     private var stagedPrefixReplay: [Int: CBv2RecurrentPrefixReplayStage] = [:]
@@ -582,12 +589,15 @@ public final class CBv2RecurrentStateEvaluation {
 
     fileprivate init(
         owner: CBv2RecurrentRequestState, generation: UInt64,
-        input: [Int: CBv2RecurrentLayerState], requiredLayers: Set<Int>
+        input: [Int: CBv2RecurrentLayerState], requiredLayers: Set<Int>,
+        sortedLayerIndices: [Int]
     ) {
         self.owner = owner
         self.generation = generation
         self.input = input
         self.requiredLayers = requiredLayers
+        self.sortedLayerIndices = sortedLayerIndices
+        self.staged.reserveCapacity(requiredLayers.count)
     }
 
     deinit {
@@ -704,7 +714,7 @@ public final class CBv2RecurrentStateEvaluation {
             replayMode
             ? stagedPrefixReplay.mapValues(\.finalState)
             : staged
-        guard !evaluated, Set(stagedLayers.keys) == requiredLayers else {
+        guard !evaluated, stagedLayers.count == requiredLayers.count else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "recurrent evaluation did not stage every declared layer")
         }
@@ -713,11 +723,19 @@ public final class CBv2RecurrentStateEvaluation {
             capturedPositions: stagedCapturedPositions,
             prefixReplay: replayMode ? stagedPrefixReplay : nil)
         evaluated = true
-        var roots = stagedLayers.keys.sorted().flatMap { index in
-            [stagedLayers[index]!.conv, stagedLayers[index]!.ssm].compactMap { $0 }
+        var roots: [MLXArray] = []
+        roots.reserveCapacity(sortedLayerIndices.count * 2)
+        for index in sortedLayerIndices {
+            guard let layer = stagedLayers[index] else { continue }
+            if let conv = layer.conv { roots.append(conv) }
+            if let ssm = layer.ssm { roots.append(ssm) }
         }
-        for index in stagedPrefixReplay.keys.sorted() {
-            roots.append(contentsOf: stagedPrefixReplay[index]!.evaluationRoots)
+        if replayMode {
+            for index in sortedLayerIndices {
+                if let stage = stagedPrefixReplay[index] {
+                    roots.append(contentsOf: stage.evaluationRoots)
+                }
+            }
         }
         return roots
     }
