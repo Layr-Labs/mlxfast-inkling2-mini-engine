@@ -1484,6 +1484,10 @@ extension Inkling2Kernels {
             const int b = r / L;
             const int t = r % L;
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
+            // Hoisted per-token: order[live taps] depends only on idx (token), not on e.
+            // Computed once per thread before its element loop; reused for every hidden
+            // element and for the captured state, preserving the same accumulation
+            // order and cast points as the one-row path.
             int order[KS][TOPK];
             bool live[KS];
             for (int j = 0; j < KS; j++) {
@@ -1507,13 +1511,13 @@ extension Inkling2Kernels {
                 if (e >= H) {
                     continue;
                 }
-                float acc = 0.0f;
-                float now = 0.0f;
+                // Per-element expert combines for the KS taps, T-rounded once.
+                // Reused for both the convolution and the captured state to avoid
+                // a second y/wts load + ordered reduction for the same token.
+                T tap[KS];
                 for (int j = 0; j < KS; j++) {
-                    const int src = t - (KS - 1) + j;
-                    float xv;
                     if (live[j]) {
-                        const int row = b * L + src;
+                        const int row = b * L + (t - (KS - 1) + j);
                         // Loads first (they do not depend on the id order), then
                         // the same products added in expert-id order.
                         float yl[TOPK];
@@ -1527,10 +1531,16 @@ extension Inkling2Kernels {
                             const int s = order[j][k];
                             sum += yl[s] * wl[s];
                         }
-                        xv = float(static_cast<T>(sum));
+                        tap[j] = static_cast<T>(sum);
                     } else {
-                        xv = float(mp[b * mp_strides[0] + (KS - 1 + src) * mp_strides[1] + e * mp_strides[2]]);
+                        const int src = t - (KS - 1) + j;
+                        tap[j] = mp[b * mp_strides[0] + (KS - 1 + src) * mp_strides[1] + e * mp_strides[2]];
                     }
+                }
+                float acc = 0.0f;
+                float now = 0.0f;
+                for (int j = 0; j < KS; j++) {
+                    float xv = float(tap[j]);
                     acc = fma(xv, cw[size_t(e) * KS + j], acc);
                     now = xv;
                 }
@@ -1548,22 +1558,8 @@ extension Inkling2Kernels {
                     const size_t base = size_t(CAP ? r : b) * (KS - 1);
                     for (int j = 0; j < KS - 1; j++) {
                         const int jj = j + 1;
-                        const int src = t - (KS - 1) + jj;
-                        T val;
-                        if (src >= 0) {
-                            const int row = b * L + src;
-                            float sum = 0.0f;
-                            for (int k = 0; k < TOPK; k++) {
-                                const int s = order[jj][k];
-                                sum += float(y[size_t(row * TOPK + s) * H + e]) * wts[row * TOPK + s];
-                            }
-                            val = static_cast<T>(sum);
-                        } else {
-                            val = mp[b * mp_strides[0] + (KS - 1 + src) * mp_strides[1]
-                                + e * mp_strides[2]];
-                        }
                         sn[(base + j) * (2 * H) + e] = an[(base + j) * H + e];
-                        sn[(base + j) * (2 * H) + H + e] = val;
+                        sn[(base + j) * (2 * H) + H + e] = tap[jj];
                     }
                 }
             }

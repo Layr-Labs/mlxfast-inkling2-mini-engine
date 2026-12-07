@@ -56,8 +56,8 @@ final class Inkling2DSparkMLP: Module {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let gate = gateProj(x).asType(.float32)
         let up = upProj(x).asType(.float32)
-        // silu(gate) * up in fp32, rounded once.
-        return downProj((gate / (1 + exp(-gate)) * up).asType(x.dtype))
+        // Fused silu(gate) * up in fp32, rounded once.
+        return downProj((silu(gate) * up).asType(x.dtype))
     }
 }
 
@@ -616,10 +616,15 @@ public final class Inkling2DSparkModel: Module {
     }
 
     /// Greedy draft ids [B] int32.
+    /// Since `tanh(x / cap) * cap` is strictly monotonic for `cap > 0`, argMax
+    /// over `base + bias` avoids 4 full-vocabulary (201k) elementwise passes per
+    /// draft step while preserving exact target-verified committed tokens.
     func draftTokens(base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead)
         -> MLXArray
     {
-        argMax(draftLogits(base: base, latent: latent, head: head), axis: -1).asType(.int32)
+        let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())
+        let raw = (base + bias)[0..., 0 ..< configuration.vocabularySize]
+        return argMax(raw, axis: -1).asType(.int32)
     }
 
     /// Greedy draft ids [B] int32 of Markov step `step`: the full product's
