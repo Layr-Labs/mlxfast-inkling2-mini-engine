@@ -59,6 +59,16 @@ enum Inkling2MoEPrefill {
     /// Bench and test hook: overrides `defaultTile` for the current task.
     @TaskLocal static var tileOverride: Tile? = nil
 
+    /// Load-time bit-checked autotuned tiles per expert format & phase (nil = use `defaultTile`).
+    /// Ignored if `DARKBLOOM_INKLING2_MOE_PREFILL_TILE` is explicitly set in the environment.
+    nonisolated(unsafe) static var nvfp4AutotunedTile: Tile? = nil
+    nonisolated(unsafe) static var nvfp4DownAutotunedTile: Tile? = nil
+    nonisolated(unsafe) static var mxfp8AutotunedTile: Tile? = nil
+    nonisolated(unsafe) static var mxfp8DownAutotunedTile: Tile? = nil
+
+    static let hasEnvironmentTile: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_TILE"] != nil
+
     /// The tuned tile, or `DARKBLOOM_INKLING2_MOE_PREFILL_TILE` =
     /// `rows,columns,depth,rowGroups,columnGroups,padding` when it is valid.
     static let defaultTile: Tile = {
@@ -149,17 +159,33 @@ enum Inkling2MoEPrefill {
         else { return nil }
         let shape = x.shape
         let flat = x.reshaped(-1, shape.last!)
-        let tile = tileOverride ?? defaultTile
+        let tunedTile: Tile? =
+            hasEnvironmentTile
+            ? nil
+            : (gateUp.format == .nvfp4
+                ? nvfp4AutotunedTile : (gateUp.format == .mxfp8 ? mxfp8AutotunedTile : nil))
+        let tunedDown: Tile? =
+            hasEnvironmentTile
+            ? nil
+            : (down.format == .nvfp4
+                ? (nvfp4DownAutotunedTile ?? nvfp4AutotunedTile)
+                : (down.format == .mxfp8 ? (mxfp8DownAutotunedTile ?? mxfp8AutotunedTile) : nil))
+        let tile = tileOverride ?? tunedTile ?? defaultTile
+        let downTile = tileOverride ?? tunedDown ?? tile
         guard
             covers(
                 rows: flat.dim(0), hidden: flat.dim(1), dtype: x.dtype, topK: moe.router.topK,
-                gateUp: gateUp, down: down, tile: tile)
+                gateUp: gateUp, down: down, tile: tile),
+            downTile == tile
+                || covers(
+                    rows: flat.dim(0), hidden: flat.dim(1), dtype: x.dtype, topK: moe.router.topK,
+                    gateUp: gateUp, down: down, tile: downTile)
         else { return nil }
         let (indices, weights) = moe.router(flat)
         Inkling2Diagnostics.section?("router", [indices, weights])
         return experts(
             flat, indices: indices, weights: weights, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, downTile: downTile
         ).reshaped(shape)
     }
 
@@ -168,8 +194,9 @@ enum Inkling2MoEPrefill {
     /// The caller checks `covers`.
     static func experts(
         _ x: MLXArray, indices: MLXArray, weights: MLXArray, gateUp: Bank, down: Bank,
-        gateCap: Float, upCap: Float, tile: Tile
+        gateCap: Float, upCap: Float, tile: Tile, downTile: Tile? = nil
     ) -> MLXArray {
+        let dt = downTile ?? tile
         let (rows, hidden, topK) = (x.dim(0), x.dim(1), indices.dim(1))
         let pairs = rows * topK
         let experts = gateUp.experts
@@ -189,32 +216,56 @@ enum Inkling2MoEPrefill {
         }([flatIndices])
         Inkling2Diagnostics.section?("moe-sort", plan)
 
-        func product(_ input: MLXArray, _ bank: Bank, up: Bool) -> MLXArray {
+        let downPlan: [MLXArray]
+        let downMaxTiles: Int
+        if dt.rows == tile.rows {
+            downPlan = plan
+            downMaxTiles = maximumTiles
+        } else {
+            downMaxTiles = pairs / dt.rows + min(experts, pairs)
+            downPlan = launches.launch(
+                Key(
+                    kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
+                    tile: dt)
+            ) {
+                planKernel.prepare(
+                    template: [("E", experts), ("BM", dt.rows), ("MAXT", downMaxTiles)],
+                    grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                    outputShapes: [[downMaxTiles * 4], [pairs]], outputDTypes: [.int32, .int32])
+            }([flatIndices])
+        }
+
+        func product(
+            _ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile, usePlan: [MLXArray],
+            maxT: Int
+        ) -> MLXArray {
             let (n, k) = (bank.outputs, bank.inputs)
             let key = Key(
                 kind: up ? 1 : 2, format: bank.formatCode, n: n, k: k, experts: experts,
-                topK: topK, rows: rows, tile: tile)
+                topK: topK, rows: rows, tile: useTile)
             let launch = launches.launch(key) {
                 gemmKernel.prepare(
                     template: [
                         ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
-                        ("E", experts), ("TOPK", topK), ("BM", tile.rows), ("BN", tile.columns),
-                        ("BK", tile.depth), ("WM", tile.rowGroups), ("WN", tile.columnGroups),
-                        ("PAD", tile.padding), ("RELAX", true), ("UP", up),
+                        ("E", experts), ("TOPK", topK), ("BM", useTile.rows),
+                        ("BN", useTile.columns), ("BK", useTile.depth),
+                        ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
+                        ("PAD", useTile.padding), ("RELAX", true), ("UP", up),
                     ],
-                    grid: (n / tile.columns * tile.threads, maximumTiles, 1),
-                    threadGroup: (tile.threads, 1, 1),
+                    grid: (n / useTile.columns * useTile.threads, maxT, 1),
+                    threadGroup: (useTile.threads, 1, 1),
                     outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
             }
             return launch([
-                input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
+                input, usePlan[0], usePlan[1], bank.weight, bank.scales ?? constants.bytes,
                 bank.globalScale ?? constants.ones, constants.caps(gateCap, upCap),
             ])[0]
         }
 
-        let activated = product(x, gateUp, up: true)
+        let activated = product(x, gateUp, up: true, useTile: tile, usePlan: plan, maxT: maximumTiles)
         Inkling2Diagnostics.section?("moe-gate-up+act", [activated])
-        let projected = product(activated, down, up: false)
+        let projected = product(
+            activated, down, up: false, useTile: dt, usePlan: downPlan, maxT: downMaxTiles)
         Inkling2Diagnostics.section?("moe-down", [projected])
 
         let combine = launches.launch(
@@ -561,23 +612,27 @@ enum Inkling2MoEPrefill {
             #pragma clang fp contract(off)
             const int t = int(thread_position_in_grid.y);
             const int n = int(thread_position_in_grid.x) * 4;
-            if (n >= N) return;
-            uint e[TOPK];
-            int ord[TOPK];
-            _Pragma("clang loop unroll(full)")
-            for (int s = 0; s < TOPK; s++) e[s] = idx[t * TOPK + s];
-            _Pragma("clang loop unroll(full)")
-            for (int s = 0; s < TOPK; s++) {
+            const uint tid = thread_index_in_threadgroup;
+            threadgroup int s_ord[TOPK];
+            threadgroup float s_wt[TOPK];
+            if (tid < uint(TOPK)) {
+                const uint myE = idx[t * TOPK + tid];
                 int rank = 0;
                 _Pragma("clang loop unroll(full)")
-                for (int q = 0; q < TOPK; q++) rank += (e[q] < e[s] || (e[q] == e[s] && q < s)) ? 1 : 0;
-                ord[rank] = s;
+                for (int q = 0; q < TOPK; q++) {
+                    const uint eq = idx[t * TOPK + q];
+                    rank += (eq < myE || (eq == myE && q < int(tid))) ? 1 : 0;
+                }
+                s_ord[rank] = int(tid);
+                s_wt[rank] = wts[t * TOPK + tid];
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (n >= N) return;
             float4 sum = 0.0f;
             for (int k = 0; k < TOPK; k++) {
-                const int s = ord[k];
+                const int s = s_ord[k];
                 const vec<T, 4> v = *(const device vec<T, 4>*)(y + size_t(t * TOPK + s) * N + n);
-                const float wt = wts[t * TOPK + s];
+                const float wt = s_wt[k];
                 float4 p;
                 p.x = float(v[0]) * wt;
                 p.y = float(v[1]) * wt;

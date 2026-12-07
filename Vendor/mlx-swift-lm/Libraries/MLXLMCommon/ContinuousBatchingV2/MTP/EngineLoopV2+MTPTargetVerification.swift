@@ -374,26 +374,28 @@ extension EngineLoopV2 {
                 }
             }
             let tokens = concatenated(columns, axis: 1)
-            // A native paged rectangular step plans the whole window as one
-            // attention owner; its reads must finish construction before sealing.
-            let nativePagedWork = CBv2NativePagedMTPWork.current
-            let windowWork = try nativePagedWork?.prepareWindow()
-            // Every position of this window is scored by the plain argmax and
-            // nothing else reads its logits: offer the model the certified
-            // head, as ordinary greedy decode does (`CBv2CertifiedTokens`).
-            let certified: CBv2CertifiedTokenRequest? = {
-                guard CBv2CertifiedTokenRequest.enabled, recurrentModel != nil,
-                    !useTargetPrefix, spanSampler == nil, !hasConstraints, logprobK == 0,
-                    logitDiagnostic == nil, !mtp.usesMarginalPolicy,
+            // Offer certified greedy token selection on rectangular verify windows when no
+            // downstream consumer needs raw logits (all-greedy, no constraints/logprobs/
+            // diagnostics/shortlist). Eliminates full BF16 unembedding reads & top-2 sync.
+            let verifyBatch = tokens.dim(0)
+            let verifyWidth = tokens.dim(1)
+            let certifiedVerifyRequest: CBv2CertifiedTokenRequest? = {
+                guard CBv2CertifiedTokenRequest.enabled,
+                    !useTargetPrefix, !hasConstraints, logprobK == 0,
+                    spanSampler == nil, logitDiagnostic == nil,
                     (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?.draftShortlistSize == nil,
-                    let certifying = model as? any CBv2CertifiedTokenModel,
+                    let certifying = mtp.model as? any CBv2CertifiedTokenModel,
                     certifying.cbv2SupportsCertifiedTokens
                 else { return nil }
                 return CBv2CertifiedTokenRequest(
                     vocabularySize: certifying.cbv2CertifiedVocabularySize,
-                    greedy: Array(repeating: true, count: tokens.dim(0) * tokens.dim(1)),
+                    greedy: Array(repeating: true, count: verifyBatch * verifyWidth),
                     temperature: nil, noise: nil)
             }()
+            // A native paged rectangular step plans the whole window as one
+            // attention owner; its reads must finish construction before sealing.
+            let nativePagedWork = CBv2NativePagedMTPWork.current
+            let windowWork = try nativePagedWork?.prepareWindow()
             let output: (logits: MLXArray, lastHidden: MLXArray)
             if let recurrentModel {
                 // Capture-verify: ONE transaction per row spans the whole
@@ -415,10 +417,10 @@ extension EngineLoopV2 {
                     states: rows.map(\.rec.request.positionState),
                     cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
                     length: tokens.dim(1))
-                output = try withQwen4PositionScope(
-                    ids: rows.map(\.rec.id), positionIds: positionIds
-                ) {
-                    try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                output = try CBv2CertifiedTokenRequest.$current.withValue(certifiedVerifyRequest) {
+                    try withQwen4PositionScope(
+                        ids: rows.map(\.rec.id), positionIds: positionIds
+                    ) {
                         try checkedModelForward(phase: .mtpVerification) {
                             recurrentModel.forwardWithHiddenCaptured(
                                 tokens: tokens, caches: caches, recurrentState: evaluations,
@@ -439,22 +441,25 @@ extension EngineLoopV2 {
                     recurrent[row.rec.id] = [evaluation]
                 }
             } else {
-                output = try checkedModelForward(phase: .mtpVerification) {
-                    mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                output = try CBv2CertifiedTokenRequest.$current.withValue(certifiedVerifyRequest) {
+                    try checkedModelForward(phase: .mtpVerification) {
+                        mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                    }
                 }
             }
             if let nativePagedWork, let windowWork {
                 try nativePagedWork.closeWindow(windowWork)
             }
-            if hasConstraints { constraintLogits = output.logits }
-            if logprobK > 0 { windowLogits = output.logits }
-            if let certified, let targets = certified.tokens, let flags = certified.nonFinite {
-                // `output.logits` is a placeholder; tokens and flags are the
-                // full product's, one per window position.
-                let window = [tokens.dim(0), tokens.dim(1)]
-                scores = targets.reshaped(window)
-                nonFinite = flags.reshaped(window)
+            if let cert = certifiedVerifyRequest, cert.isFulfilled,
+                let certTokens = cert.tokens, let certNonFinite = cert.nonFinite
+            {
+                nonFinite = certNonFinite.reshaped([verifyBatch, verifyWidth])
+                scores = certTokens.reshaped([verifyBatch, verifyWidth])
+                noteCertifiedStep(cert)
+                hidden = output.lastHidden
             } else {
+                if hasConstraints { constraintLogits = output.logits }
+                if logprobK > 0 { windowLogits = output.logits }
                 // Flag the model's logits before a host sampler sees them.
                 nonFinite = CBv2NonFiniteLogits.flags(output.logits, keptAxes: 2)
                 if mtp.usesRequestStatefulDrafter {
@@ -485,18 +490,19 @@ extension EngineLoopV2 {
                     scores = argMax(output.logits, axis: -1).asType(.int32)
                 }
                 captureDiagnostics(
-                    output.logits, columnOffset: 0, phase: "rectangular_verify", topTwo: policyTopTwo)
-            }
-            hidden = output.lastHidden
-            // Draft-head shortlist (rectangular only; the serial oracle stays
-            // byte-identical to the shipped path): each verify position's
-            // target top-K ids feed the NEXT round's shortlisted draft, and
-            // the captured probability mass rides the acceptance packet so
-            // finalize can gate coverage without an extra host sync.
-            if let size = (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?
-                .draftShortlistSize
-            {
-                shortlist = Self.mtpDraftShortlist(logits: output.logits, size: size)
+                    output.logits, columnOffset: 0, phase: "rectangular_verify",
+                    topTwo: policyTopTwo)
+                hidden = output.lastHidden
+                // Draft-head shortlist (rectangular only; the serial oracle stays
+                // byte-identical to the shipped path): each verify position's
+                // target top-K ids feed the NEXT round's shortlisted draft, and
+                // the captured probability mass rides the acceptance packet so
+                // finalize can gate coverage without an extra host sync.
+                if let size = (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?
+                    .draftShortlistSize
+                {
+                    shortlist = Self.mtpDraftShortlist(logits: output.logits, size: size)
+                }
             }
         }
 

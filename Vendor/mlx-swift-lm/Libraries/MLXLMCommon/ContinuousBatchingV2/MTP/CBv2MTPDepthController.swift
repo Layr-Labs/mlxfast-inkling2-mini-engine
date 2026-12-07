@@ -48,11 +48,11 @@ struct CBv2MTPStepMeasurement {
 final class CBv2MTPDepthController {
     private static let costAlpha = 0.3
     private static let costClampFraction = 0.25
-    private static let acceptanceAlpha = 0.1
-    private static let acceptanceMinSamples = 10
+    private static let acceptanceAlpha = 0.22
+    private static let acceptanceMinSamples = 4
     private static let hysteresisFraction = 0.05
-    private static let baseProbeInterval = 8
-    private static let maxProbeInterval = 256
+    private static let baseProbeInterval = 6
+    private static let maxProbeInterval = 128
     private static let committedBaselineMinSamples = 3
 
     private struct CostState {
@@ -64,6 +64,10 @@ final class CBv2MTPDepthController {
             guard nanos > 0 else { return }
             let sample = Double(nanos)
             if samples == 0 {
+                ewmaNanos = sample
+            } else if samples == 1, sample < 0.75 * ewmaNanos {
+                // Discard a cold warm-up first sample instead of clamping at -25%
+                // (prevents cold-cache plain baseline from forcing over-deep drafting).
                 ewmaNanos = sample
             } else {
                 let limit = SelfLimit.fraction * ewmaNanos
@@ -222,7 +226,10 @@ final class CBv2MTPDepthController {
         guard bucket > 0 else { return }
         let previous = buckets[bucket] ?? BucketState()
         var fresh = BucketState()
-        fresh.costs[0] = previous.costs[0]
+        // Only carry over plain baseline if it was observed at least twice (not a lone cold warmup step).
+        if let prev0 = previous.costs[0], prev0.samples >= 2 {
+            fresh.costs[0] = prev0
+        }
         buckets[bucket] = fresh
     }
 

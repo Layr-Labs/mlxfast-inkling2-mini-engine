@@ -391,8 +391,15 @@ public enum Inkling2PagedAttention {
 
         // Simdgroups per partition of the split family (same bits either way),
         // then queries per threadgroup; each simdgroup holds 8 (query, head) pairs.
+        let effectiveSubPartitions: Int? =
+            subPartitions
+            ?? (b == 1
+                ? (l == 1
+                    ? Self.autotunedDecodeSubPartitions
+                    : (l <= splitMaximumQueries ? Self.autotunedVerifySubPartitions : nil))
+                : nil)
         var psub = subPartitionCount(
-            requested: subPartitions, b: b, kvHeads: kvHeads, queries: l, gqa: gqa,
+            requested: effectiveSubPartitions, b: b, kvHeads: kvHeads, queries: l, gqa: gqa,
             maxPartitions: plan.maxPartitions, headDim: headDim, elementSize: dtype.size)
         var splitQPT = queriesPerThreadgroup(
             split: true, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size,
@@ -778,6 +785,11 @@ public enum Inkling2PagedAttention {
 
     /// Rows from which the one-dispatch kernel runs one simdgroup per block.
     public static let fusedOneSimdgroupRows = 3
+
+    /// Load-time bit-checked autotuned `psub` (1 or 2) for single-stream decode (`L == 1`)
+    /// and verify (`2 <= L <= splitMaximumQueries`). Same bits either way.
+    nonisolated(unsafe) static var autotunedDecodeSubPartitions: Int? = nil
+    nonisolated(unsafe) static var autotunedVerifySubPartitions: Int? = nil
 
     /// Simdgroups per block for a split-family call: `requested` (1 or 2), else
     /// 2 (one stream: sliding 8K 38.1 -> 28.1 us, full 99.9 -> 92.7 on the M5

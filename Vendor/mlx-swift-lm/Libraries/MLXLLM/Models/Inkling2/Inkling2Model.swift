@@ -208,18 +208,6 @@ public final class Inkling2Model: Module, LLMModel {
         }
     }
 
-    /// `logits(hidden)` at the last position, `[B, 1, vocabulary]`, from the
-    /// product of the last `promptHeadRows` positions.
-    func lastPromptLogits(_ hidden: MLXArray) -> MLXArray {
-        Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
-            let tail = hidden[0..., (hidden.dim(1) - Self.promptHeadRows)..., 0...]
-            let product = Inkling2RowExact.linear(lmHead, tail, prefillBlockRows: 64)
-            return Inkling2Math.softcap(
-                product[0..., (Self.promptHeadRows - 1)..., 0...].asType(.float32),
-                configuration.text.finalLogitSoftcap)
-        }
-    }
-
     /// `embed_norm(embed(tokens))` in the model dtype: the hidden state entering layer 0.
     public func scaledInputEmbeddings(_ tokens: MLXArray) -> MLXArray {
         model.embed(tokens)

@@ -813,6 +813,8 @@ extension EngineLoopV2 {
         let seedColumn = MLXArray(seedTokens).reshaped([batch, 1])
         var draftSteps: [MLXArray] = []
         draftSteps.reserveCapacity(k)
+        var verifyK = k
+        var roundDraftConfidences: [[Float]]? = nil
         var assistantEvalTargets: [MLXArray] = []
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states = rowMetadata.map { row -> any CBv2MTPRequestState in
@@ -830,19 +832,51 @@ extension EngineLoopV2 {
                 ids = coupled.draftBlock(
                     tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k,
                     selection: selection)
+                let evalTargets =
+                    [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
+                retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
+                try requireNativeWork()
+                asyncEval(evalTargets)
+                try nativeWorkSubmitted()
+                mtp.recordEarlyDraftSubmission()
+                assistantEvalTargets.append(contentsOf: evalTargets)
+            } else if k > 1, mtp.usesConfidenceVerifyWindow,
+                let confDrafter = blockDrafter as? any CBv2MTPConfidenceBlockDrafter
+            {
+                let drafted = confDrafter.draftBlockWithConfidence(
+                    tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
+                let evalTargets =
+                    [drafted.ids, drafted.confidences]
+                    + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
+                retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
+                try requireNativeWork()
+                // Blocking readback of tiny [B, k] confidence packet eliminates any host/device
+                // timing race and lets the engine clamp the verify window to the optimal k* >= 1.
+                eval(evalTargets)
+                let confHost = drafted.confidences.asArray(Float.self)
+                CBv2CoreInstrumentation.recordHostSync()
+                try nativeWorkSubmitted()
+                mtp.recordEarlyDraftSubmission()
+                assistantEvalTargets.append(contentsOf: evalTargets)
+                verifyK = mtp.selectConfidenceVerifyWindow(
+                    rowIDs: rowMetadata.map(\.id), offeredDepth: k, rawConfidences: confHost)
+                ids = verifyK < k ? drafted.ids[0..., 0 ..< verifyK] : drafted.ids
+                roundDraftConfidences = (0 ..< batch).map { b in
+                    Array(confHost[(b * k) ..< (b * k + verifyK)])
+                }
             } else {
                 ids = blockDrafter.draftBlock(
                     tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
+                let evalTargets =
+                    [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
+                retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
+                try requireNativeWork()
+                asyncEval(evalTargets)
+                try nativeWorkSubmitted()
+                mtp.recordEarlyDraftSubmission()
+                assistantEvalTargets.append(contentsOf: evalTargets)
             }
-            let evalTargets =
-                [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
-            retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
-            try requireNativeWork()
-            asyncEval(evalTargets)
-            try nativeWorkSubmitted()
-            mtp.recordEarlyDraftSubmission()
-            assistantEvalTargets.append(contentsOf: evalTargets)
-            for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
+            for column in 0 ..< verifyK { draftSteps.append(ids[0..., column]) }
         } else if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
             var currentTokens = (0 ..< batch).map {
                 seedColumn[$0 ..< $0 + 1, 0...]
@@ -935,7 +969,7 @@ extension EngineLoopV2 {
         // Windowed rows stage provisional writes; other supported storage
         // backends implement the transaction hooks as exact no-ops/rollback.
         let verifyStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-        try CBv2NativePagedMTPWork.current?.beginVerification(rowMetadata, depth: k)
+        try CBv2NativePagedMTPWork.current?.beginVerification(rowMetadata, depth: verifyK)
         for metadata in rowMetadata {
             for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
         }
@@ -959,7 +993,7 @@ extension EngineLoopV2 {
         let acceptancePacket = concatenated(packetParts, axis: 0)
         assistantOwnersTransferred = true
         var result = CBv2MTPRoundInFlight.Verify(
-            k: k,
+            k: verifyK,
             rows: rowMetadata,
             acceptancePacket: acceptancePacket,
             draftIDs: draftIDs,
@@ -972,6 +1006,7 @@ extension EngineLoopV2 {
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = includesAssistantPrefill
+        result.draftConfidences = roundDraftConfidences
         return result
     }
 

@@ -26,15 +26,37 @@ enum Inkling2PrefillGEMM {
         (override ?? enabled) && Inkling2PagedAttention.neuralAcceleratorsAvailable
     }
 
+    struct Geometry: Hashable, Sendable {
+        var rowFragments: Int = 2
+        var columnPairs: Int = 1
+        var rowGroups: Int = 2
+        var columnGroups: Int = 4
+
+        var tileRows: Int { 16 * rowFragments * rowGroups }
+        var tileColumns: Int { 32 * columnPairs * columnGroups }
+        var threads: Int { 32 * rowGroups * columnGroups }
+        var valid: Bool {
+            rowFragments > 0 && columnPairs > 0 && rowGroups > 0 && columnGroups > 0
+                && threads <= 1024
+        }
+    }
+
+    /// Default geometry (64 x 128, 8 simdgroups); autotuner may override if
+    /// bitwise identical and >= 3% faster on real M5 Max NAX weights.
+    static let defaultGeometry = Geometry()
+    nonisolated(unsafe) static var autotunedGeometry: Geometry? = nil
+
+    static var activeGeometry: Geometry { autotunedGeometry ?? defaultGeometry }
+
     /// Fragments of 16 rows per simdgroup, pairs of 16-column fragments per
     /// simdgroup, and simdgroups along the rows and the columns.
-    static let rowFragments = 2
-    static let columnPairs = 1
-    static let rowGroups = 2
-    static let columnGroups = 4
-    static var tileRows: Int { 16 * rowFragments * rowGroups }
-    static var tileColumns: Int { 32 * columnPairs * columnGroups }
-    static var threads: Int { 32 * rowGroups * columnGroups }
+    static var rowFragments: Int { activeGeometry.rowFragments }
+    static var columnPairs: Int { activeGeometry.columnPairs }
+    static var rowGroups: Int { activeGeometry.rowGroups }
+    static var columnGroups: Int { activeGeometry.columnGroups }
+    static var tileRows: Int { activeGeometry.tileRows }
+    static var tileColumns: Int { activeGeometry.tileColumns }
+    static var threads: Int { activeGeometry.threads }
 
     /// Whether the kernel takes `x` `[..., K]` times `w` `[N, K]`.
     static func covers(_ x: MLXArray, transposedWeight w: MLXArray) -> Bool {
@@ -54,17 +76,18 @@ enum Inkling2PrefillGEMM {
         let k = shape.last!
         let rows = x.size / k
         let n = w.dim(0)
-        let launch = launches.launch(Key(n: n, k: k, rows: rows, dtype: x.dtype)) {
+        let geom = activeGeometry
+        let launch = launches.launch(Key(n: n, k: k, rows: rows, dtype: x.dtype, geometry: geom)) {
             kernel.prepare(
                 template: [
-                    ("T", x.dtype), ("N", n), ("K", k), ("TM", rowFragments),
-                    ("TP", columnPairs), ("WM", rowGroups), ("WN", columnGroups),
+                    ("T", x.dtype), ("N", n), ("K", k), ("TM", geom.rowFragments),
+                    ("TP", geom.columnPairs), ("WM", geom.rowGroups), ("WN", geom.columnGroups),
                 ],
                 grid: (
-                    (n + tileColumns - 1) / tileColumns * threads,
-                    (rows + tileRows - 1) / tileRows, 1
+                    (n + geom.tileColumns - 1) / geom.tileColumns * geom.threads,
+                    (rows + geom.tileRows - 1) / geom.tileRows, 1
                 ),
-                threadGroup: (threads, 1, 1), outputShapes: [[rows, n]],
+                threadGroup: (geom.threads, 1, 1), outputShapes: [[rows, n]],
                 outputDTypes: [x.dtype])
         }
         return launch([x.reshaped(rows, k), w])[0].reshaped(Array(shape.dropLast()) + [n])
@@ -75,6 +98,7 @@ enum Inkling2PrefillGEMM {
         let k: Int
         let rows: Int
         let dtype: DType
+        let geometry: Geometry
     }
 
     final class Launches: @unchecked Sendable {
