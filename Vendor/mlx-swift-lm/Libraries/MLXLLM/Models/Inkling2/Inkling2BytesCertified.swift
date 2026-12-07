@@ -303,10 +303,19 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                         if (QB == 6) {
                             const device ushort* p =
                                 (const device ushort*)codes + size_t(r[tm]) * (K / 8 * 3) + (k0 / 8) * 3;
-                            const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
-                            for (int t = 0; t < 8; t++) {
-                                q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
-                            }
+                            const uint w0 = uint(p[0]);
+                            const uint w1 = uint(p[1]);
+                            const uint w2 = uint(p[2]);
+                            const uint lo24 = w0 | ((w1 & 0xFFu) << 16);
+                            const uint hi24 = (w1 >> 8) | (w2 << 8);
+                            q[0] = float(int(lo24 & 63u) - 32);
+                            q[1] = float(int((lo24 >> 6) & 63u) - 32);
+                            q[2] = float(int((lo24 >> 12) & 63u) - 32);
+                            q[3] = float(int((lo24 >> 18) & 63u) - 32);
+                            q[4] = float(int(hi24 & 63u) - 32);
+                            q[5] = float(int((hi24 >> 6) & 63u) - 32);
+                            q[6] = float(int((hi24 >> 12) & 63u) - 32);
+                            q[7] = float(int((hi24 >> 18) & 63u) - 32);
                         } else {
                             const uint2 b = *((const device uint2*)((const device char*)codes
                                 + size_t(r[tm]) * K + k0));
@@ -366,126 +375,214 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         outputNames: ["list", "count"],
         source: """
             const uint j = thread_position_in_grid.x;
-            if (j >= uint(N)) {
-                return;
-            }
             const int R = int(tau_shape[0]);
             bool keep = false;
-            for (int r = 0; r < R; r++) {
-                keep = keep || hi[size_t(r) * N + j] >= tau[r];
+            if (j < uint(N)) {
+                for (int r = 0; r < R; r++) {
+                    keep = keep || hi[size_t(r) * N + j] >= tau[r];
+                }
             }
-            if (keep) {
-                const uint p = atomic_fetch_add_explicit(&count[0], 1u, memory_order_relaxed);
-                atomic_store_explicit(&list[p], j, memory_order_relaxed);
+            const uint vote = keep ? 1u : 0u;
+            const uint total = simd_sum(vote);
+            if (total > 0u) {
+                const uint off = simd_prefix_exclusive_sum(vote);
+                uint base = 0u;
+                if (thread_index_in_simdgroup == 0u) {
+                    base = atomic_fetch_add_explicit(&count[0], total, memory_order_relaxed);
+                }
+                base = simd_broadcast_first(base);
+                if (keep) {
+                    atomic_store_explicit(&list[base + off], j, memory_order_relaxed);
+                }
             }
             """,
         atomicOutputs: true)
 
-    /// Proxy bounds through 8x8 MMA tiles: each proxy row is read once for up to 64 input rows.
-    /// Products of integer codes and bf16 inputs are exact; a superblock's partial sum is scaled by
-    /// the row's group scale (the lane's own fragment row) and added. All rows (LIST 0, one tile per
-    /// threadgroup) or the rows of a device list (LIST 1, grid stride). Writes `[c, row]`.
+    /// Proxy bounds through 8x8 bfloat MMA tiles: each proxy row is read once for up to 64 input
+    /// rows. Integer codes in [-128, 127] and bf16 inputs are exact in bfloat16, so products and
+    /// FP32 accumulation are exact; each 64-element scale group's partial sum is scaled by the
+    /// row's group scale and added. All rows (LIST 0, NSG=2 tiles per threadgroup) or the rows of
+    /// a device list (LIST 1, NSG=1, grid stride). Writes `[c, row]`.
     private static let proxyTileKernel = MLXFast.metalKernel(
         name: "inkling2_certified_proxy_tile",
         inputNames: ["codes", "scales", "bound", "x", "norm", "lower", "upper", "list", "count"],
         outputNames: ["lo", "hi"],
         source: """
+            constexpr int NSG = LIST ? 1 : 2;
             const int R = int(x_shape[0]);
             const uint lane = thread_index_in_simdgroup;
             const int sg = int(simdgroup_index_in_threadgroup);
             const int ks = sg % SK;
-            threadgroup float buf[SK * 8 * 64];
-            threadgroup float* mine = buf + ks * 8 * 64;
+            const int ns = sg / SK;
+            threadgroup float buf[SK * NSG * RB * 64];
+            threadgroup float* mine = buf + (ks * NSG + ns) * RB * 64;
             const uint total = LIST ? count[0] : uint(N);
-            const uint tiles = (total + 7) / 8;
-            const uint step = LIST ? uint(TILEGROUPS) : tiles;
+            const uint tiles = (total + 7u) / 8u;
+            const uint groups = (tiles + uint(NSG) - 1u) / uint(NSG);
+            const uint stepGroups = LIST ? uint(TILEGROUPS) : groups;
             const int qid = int(lane) / 4;
             const int fm = (qid & 4) + ((int(lane) / 2) % 4);
             const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
-            const int pick = fm & 1;
-            for (uint tile = threadgroup_position_in_grid.x; tile < tiles; tile += step) {
-                const int valid = int(min(8u, total - tile * 8));
-                uint xo[2 * RB];
-                for (int t = 0; t < RB; t++) {
-                    xo[2 * t] = uint(min(t * 8 + fn, R - 1) * K);
-                    xo[2 * t + 1] = uint(min(t * 8 + fn + 1, R - 1) * K);
-                }
-                const uint at_row = tile * 8 + uint(min(fm, valid - 1));
-                const uint row = LIST ? list[at_row] : at_row;
-                simdgroup_float8x8 acc[RB];
-                for (int t = 0; t < RB; t++) {
-                    acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                }
-                for (int s = ks; s < K / 32; s += SK) {
-                    const int k0 = s * 32 + (fn / 2) * 8;
-                    float q[8];
-                    if (QB == 6) {
-                        const device ushort* p =
-                            (const device ushort*)codes + size_t(row) * (K / 8 * 3) + (k0 / 8) * 3;
-                        const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
-                        for (int t = 0; t < 8; t++) {
-                            q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
+            const uint sh = uint(fm & 1) * 16u;
+            uint xo[2 * RB];
+            #pragma unroll
+            for (int t = 0; t < RB; t++) {
+                xo[2 * t] = uint(min(t * 8 + fn, R - 1) * K);
+                xo[2 * t + 1] = uint(min(t * 8 + fn + 1, R - 1) * K);
+            }
+            for (uint gIdx = threadgroup_position_in_grid.x; gIdx < groups; gIdx += stepGroups) {
+                const uint tile = gIdx * uint(NSG) + uint(ns);
+                const int valid = tile < tiles ? int(min(8u, total - tile * 8u)) : 0;
+                if (valid > 0) {
+                    const uint at_row = tile * 8u + uint(min(fm, valid - 1));
+                    const uint row = LIST ? list[at_row] : at_row;
+                    simdgroup_float8x8 acc[RB];
+                    #pragma unroll
+                    for (int t = 0; t < RB; t++) {
+                        acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    }
+                    if (RB == 1) {
+                        for (int grp = ks; grp < K / 64; grp += SK) {
+                            const float sc = float(scales[size_t(row) * (K / 64) + grp]);
+                            simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                            #pragma unroll
+                            for (int half_ = 0; half_ < 2; half_++) {
+                                const int s = grp * 2 + half_;
+                                const int k0 = s * 32 + (fn / 2) * 8;
+                                simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
+                                if (QB == 6) {
+                                    const device ushort* p =
+                                        (const device ushort*)codes + size_t(row) * (K / 8 * 3) + (k0 / 8) * 3;
+                                    const uint w0 = uint(p[0]);
+                                    const uint w1 = uint(p[1]);
+                                    const uint w2 = uint(p[2]);
+                                    const uint lo24 = w0 | ((w1 & 0xFFu) << 16);
+                                    const uint hi24 = (w1 >> 8) | (w2 << 8);
+                                    A0.thread_elements()[0] = static_cast<T>(int(lo24 & 63u) - 32);
+                                    A0.thread_elements()[1] = static_cast<T>(int((lo24 >> 6) & 63u) - 32);
+                                    A1.thread_elements()[0] = static_cast<T>(int((lo24 >> 12) & 63u) - 32);
+                                    A1.thread_elements()[1] = static_cast<T>(int((lo24 >> 18) & 63u) - 32);
+                                    A2.thread_elements()[0] = static_cast<T>(int(hi24 & 63u) - 32);
+                                    A2.thread_elements()[1] = static_cast<T>(int((hi24 >> 6) & 63u) - 32);
+                                    A3.thread_elements()[0] = static_cast<T>(int((hi24 >> 12) & 63u) - 32);
+                                    A3.thread_elements()[1] = static_cast<T>(int((hi24 >> 18) & 63u) - 32);
+                                } else {
+                                    const uint2 b = *((const device uint2*)((const device char*)codes
+                                        + size_t(row) * K + k0));
+                                    A0.thread_elements()[0] = static_cast<T>(int(b.x << 24) >> 24);
+                                    A0.thread_elements()[1] = static_cast<T>(int(b.x << 16) >> 24);
+                                    A1.thread_elements()[0] = static_cast<T>(int(b.x << 8) >> 24);
+                                    A1.thread_elements()[1] = static_cast<T>(int(b.x) >> 24);
+                                    A2.thread_elements()[0] = static_cast<T>(int(b.y << 24) >> 24);
+                                    A2.thread_elements()[1] = static_cast<T>(int(b.y << 16) >> 24);
+                                    A3.thread_elements()[0] = static_cast<T>(int(b.y << 8) >> 24);
+                                    A3.thread_elements()[1] = static_cast<T>(int(b.y) >> 24);
+                                }
+                                const int kx = s * 32 + (fm / 2) * 8;
+                                const uint4 u = *((const device uint4*)(x + xo[0] + kx));
+                                const uint4 v = *((const device uint4*)(x + xo[1] + kx));
+                                simdgroup_matrix<T, 8, 8> B0, B1, B2, B3;
+                                B0.thread_elements()[0] = as_type<T>(ushort(u.x >> sh));
+                                B0.thread_elements()[1] = as_type<T>(ushort(v.x >> sh));
+                                B1.thread_elements()[0] = as_type<T>(ushort(u.y >> sh));
+                                B1.thread_elements()[1] = as_type<T>(ushort(v.y >> sh));
+                                B2.thread_elements()[0] = as_type<T>(ushort(u.z >> sh));
+                                B2.thread_elements()[1] = as_type<T>(ushort(v.z >> sh));
+                                B3.thread_elements()[0] = as_type<T>(ushort(u.w >> sh));
+                                B3.thread_elements()[1] = as_type<T>(ushort(v.w >> sh));
+                                simdgroup_multiply_accumulate(part, A0, B0, part);
+                                simdgroup_multiply_accumulate(part, A1, B1, part);
+                                simdgroup_multiply_accumulate(part, A2, B2, part);
+                                simdgroup_multiply_accumulate(part, A3, B3, part);
+                            }
+                            acc[0].thread_elements()[0] =
+                                fma(sc, part.thread_elements()[0], acc[0].thread_elements()[0]);
+                            acc[0].thread_elements()[1] =
+                                fma(sc, part.thread_elements()[1], acc[0].thread_elements()[1]);
                         }
                     } else {
-                        const uint2 b = *((const device uint2*)((const device char*)codes
-                            + size_t(row) * K + k0));
-                        for (int t = 0; t < 4; t++) {
-                            q[t] = float(int(b.x << (24 - 8 * t)) >> 24);
-                            q[t + 4] = float(int(b.y << (24 - 8 * t)) >> 24);
+                        for (int s = ks; s < K / 32; s += SK) {
+                            const int k0 = s * 32 + (fn / 2) * 8;
+                            simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
+                            if (QB == 6) {
+                                const device ushort* p =
+                                    (const device ushort*)codes + size_t(row) * (K / 8 * 3) + (k0 / 8) * 3;
+                                const uint w0 = uint(p[0]);
+                                const uint w1 = uint(p[1]);
+                                const uint w2 = uint(p[2]);
+                                const uint lo24 = w0 | ((w1 & 0xFFu) << 16);
+                                const uint hi24 = (w1 >> 8) | (w2 << 8);
+                                A0.thread_elements()[0] = static_cast<T>(int(lo24 & 63u) - 32);
+                                A0.thread_elements()[1] = static_cast<T>(int((lo24 >> 6) & 63u) - 32);
+                                A1.thread_elements()[0] = static_cast<T>(int((lo24 >> 12) & 63u) - 32);
+                                A1.thread_elements()[1] = static_cast<T>(int((lo24 >> 18) & 63u) - 32);
+                                A2.thread_elements()[0] = static_cast<T>(int(hi24 & 63u) - 32);
+                                A2.thread_elements()[1] = static_cast<T>(int((hi24 >> 6) & 63u) - 32);
+                                A3.thread_elements()[0] = static_cast<T>(int((hi24 >> 12) & 63u) - 32);
+                                A3.thread_elements()[1] = static_cast<T>(int((hi24 >> 18) & 63u) - 32);
+                            } else {
+                                const uint2 b = *((const device uint2*)((const device char*)codes
+                                    + size_t(row) * K + k0));
+                                A0.thread_elements()[0] = static_cast<T>(int(b.x << 24) >> 24);
+                                A0.thread_elements()[1] = static_cast<T>(int(b.x << 16) >> 24);
+                                A1.thread_elements()[0] = static_cast<T>(int(b.x << 8) >> 24);
+                                A1.thread_elements()[1] = static_cast<T>(int(b.x) >> 24);
+                                A2.thread_elements()[0] = static_cast<T>(int(b.y << 24) >> 24);
+                                A2.thread_elements()[1] = static_cast<T>(int(b.y << 16) >> 24);
+                                A3.thread_elements()[0] = static_cast<T>(int(b.y << 8) >> 24);
+                                A3.thread_elements()[1] = static_cast<T>(int(b.y) >> 24);
+                            }
+                            const float sc = float(scales[size_t(row) * (K / 64) + (s * 32) / 64]);
+                            const int kx = s * 32 + (fm / 2) * 8;
+                            #pragma unroll
+                            for (int t = 0; t < RB; t++) {
+                                const uint4 u = *((const device uint4*)(x + xo[2 * t] + kx));
+                                const uint4 v = *((const device uint4*)(x + xo[2 * t + 1] + kx));
+                                simdgroup_matrix<T, 8, 8> B0, B1, B2, B3;
+                                B0.thread_elements()[0] = as_type<T>(ushort(u.x >> sh));
+                                B0.thread_elements()[1] = as_type<T>(ushort(v.x >> sh));
+                                B1.thread_elements()[0] = as_type<T>(ushort(u.y >> sh));
+                                B1.thread_elements()[1] = as_type<T>(ushort(v.y >> sh));
+                                B2.thread_elements()[0] = as_type<T>(ushort(u.z >> sh));
+                                B2.thread_elements()[1] = as_type<T>(ushort(v.z >> sh));
+                                B3.thread_elements()[0] = as_type<T>(ushort(u.w >> sh));
+                                B3.thread_elements()[1] = as_type<T>(ushort(v.w >> sh));
+                                simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                                simdgroup_multiply_accumulate(part, A0, B0, part);
+                                simdgroup_multiply_accumulate(part, A1, B1, part);
+                                simdgroup_multiply_accumulate(part, A2, B2, part);
+                                simdgroup_multiply_accumulate(part, A3, B3, part);
+                                acc[t].thread_elements()[0] =
+                                    fma(sc, part.thread_elements()[0], acc[t].thread_elements()[0]);
+                                acc[t].thread_elements()[1] =
+                                    fma(sc, part.thread_elements()[1], acc[t].thread_elements()[1]);
+                            }
                         }
                     }
-                    const float sc = float(scales[size_t(row) * (K / 64) + (s * 32) / 64]);
-                    simdgroup_float8x8 A0, A1, A2, A3;
-                    A0.thread_elements()[0] = q[0];
-                    A0.thread_elements()[1] = q[1];
-                    A1.thread_elements()[0] = q[2];
-                    A1.thread_elements()[1] = q[3];
-                    A2.thread_elements()[0] = q[4];
-                    A2.thread_elements()[1] = q[5];
-                    A3.thread_elements()[0] = q[6];
-                    A3.thread_elements()[1] = q[7];
-                    const int kx = s * 32 + (fm / 2) * 8;
+                    #pragma unroll
                     for (int t = 0; t < RB; t++) {
-                        const ink2_v8 u = ink2_load8<T>(x + xo[2 * t] + kx);
-                        const ink2_v8 v = ink2_load8<T>(x + xo[2 * t + 1] + kx);
-                        simdgroup_float8x8 B0, B1, B2, B3;
-                        B0.thread_elements()[0] = pick ? u.lo.y : u.lo.x;
-                        B0.thread_elements()[1] = pick ? v.lo.y : v.lo.x;
-                        B1.thread_elements()[0] = pick ? u.lo.w : u.lo.z;
-                        B1.thread_elements()[1] = pick ? v.lo.w : v.lo.z;
-                        B2.thread_elements()[0] = pick ? u.hi.y : u.hi.x;
-                        B2.thread_elements()[1] = pick ? v.hi.y : v.hi.x;
-                        B3.thread_elements()[0] = pick ? u.hi.w : u.hi.z;
-                        B3.thread_elements()[1] = pick ? v.hi.w : v.hi.z;
-                        simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                        simdgroup_multiply_accumulate(part, A0, B0, part);
-                        simdgroup_multiply_accumulate(part, A1, B1, part);
-                        simdgroup_multiply_accumulate(part, A2, B2, part);
-                        simdgroup_multiply_accumulate(part, A3, B3, part);
-                        acc[t].thread_elements()[0] =
-                            fma(sc, part.thread_elements()[0], acc[t].thread_elements()[0]);
-                        acc[t].thread_elements()[1] =
-                            fma(sc, part.thread_elements()[1], acc[t].thread_elements()[1]);
+                        simdgroup_store(acc[t], mine + t * 64, 8);
                     }
-                }
-                for (int t = 0; t < RB; t++) {
-                    simdgroup_store(acc[t], mine + t * 64, 8);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int cols = RB * 8;
-                for (int e = int(thread_index_in_threadgroup); e < cols * 8;
+                const int totalOut = NSG * cols * 8;
+                for (int e = int(thread_index_in_threadgroup); e < totalOut;
                      e += int(threads_per_threadgroup.x)) {
                     const int nl = e % 8;
                     const int c = (e / 8) % cols;
-                    if (c >= R || nl >= valid) {
+                    const int sn = e / (8 * cols);
+                    const uint tileSn = gIdx * uint(NSG) + uint(sn);
+                    const int validSn = tileSn < tiles ? int(min(8u, total - tileSn * 8u)) : 0;
+                    if (c >= R || nl >= validSn) {
                         continue;
                     }
                     const int at = ((c / 8) * 8 + nl) * 8 + (c % 8);
-                    float a = buf[at];
+                    float a = buf[(0 * NSG + sn) * RB * 64 + at];
                     for (int s = 1; s < SK; s++) {
-                        a += buf[s * 8 * 64 + at];
+                        a += buf[(s * NSG + sn) * RB * 64 + at];
                     }
-                    const uint orow = LIST ? list[tile * 8 + uint(nl)] : tile * 8 + uint(nl);
+                    const uint orow = LIST ? list[tileSn * 8u + uint(nl)] : tileSn * 8u + uint(nl);
                     float l = -INFINITY;
                     float h = INFINITY;
                     const float hn = norm[c];
@@ -505,10 +602,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             """,
-        header: Inkling2Kernels.header)
+        header: "#include <metal_simdgroup_matrix>\n")
 
-    /// Exact logits of the listed rows: `rowProduct`'s MMA tile with rows read through the list
-    /// (`ink2_mma_tile` with a per-row pointer), split-K partials added in index order, rounded
+    /// Exact logits of the listed rows: `rowProduct`'s bfloat MMA tile with rows read through the
+    /// list (`ink2_mma_tile` with `OPT = bfloat`), split-K partials added in index order, rounded
     /// to T. Writes `[c, row]`.
     private static let exactKernel = MLXFast.metalKernel(
         name: "inkling2_certified_exact",
@@ -519,57 +616,61 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const uint lane = thread_index_in_simdgroup;
             const int sg = int(simdgroup_index_in_threadgroup);
             const int ks = sg % SK;
-            threadgroup float buf[SK * 8 * 64];
-            threadgroup float* mine = buf + ks * 8 * 64;
+            threadgroup float buf[SK * RB * 64];
+            threadgroup float* mine = buf + ks * RB * 64;
             const uint total = count[0];
-            const uint tiles = (total + 7) / 8;
+            const uint tiles = (total + 7u) / 8u;
             const int qid = int(lane) / 4;
             const int fm = (qid & 4) + ((int(lane) / 2) % 4);
             const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
-            const int pick = fm & 1;
+            const uint sh = uint(fm & 1) * 16u;
+            uint xo[2 * RB];
+            #pragma unroll
+            for (int t = 0; t < RB; t++) {
+                xo[2 * t] = uint(min(t * 8 + fn, R - 1) * K);
+                xo[2 * t + 1] = uint(min(t * 8 + fn + 1, R - 1) * K);
+            }
             for (uint tile = threadgroup_position_in_grid.x; tile < tiles; tile += TILEGROUPS) {
-                const int valid = int(min(8u, total - tile * 8));
-                uint xo[2 * RB];
-                for (int t = 0; t < RB; t++) {
-                    xo[2 * t] = uint(min(t * 8 + fn, R - 1) * K);
-                    xo[2 * t + 1] = uint(min(t * 8 + fn + 1, R - 1) * K);
-                }
+                const int valid = int(min(8u, total - tile * 8u));
                 simdgroup_float8x8 acc[RB];
+                #pragma unroll
                 for (int t = 0; t < RB; t++) {
                     acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 }
                 const int wr = min(fm, valid - 1);
-                const device T* wrow = w + size_t(list[tile * 8 + uint(wr)]) * K;
+                const device T* wrow = w + size_t(list[tile * 8u + uint(wr)]) * K;
                 for (int s = ks; s < K / 32; s += SK) {
-                    const ink2_v8 a = ink2_dequant8<T, 0, false>(wrow, nullptr, s * 32 + (fn / 2) * 8, nullptr);
-                    simdgroup_float8x8 A0, A1, A2, A3;
-                    A0.thread_elements()[0] = a.lo.x;
-                    A0.thread_elements()[1] = a.lo.y;
-                    A1.thread_elements()[0] = a.lo.z;
-                    A1.thread_elements()[1] = a.lo.w;
-                    A2.thread_elements()[0] = a.hi.x;
-                    A2.thread_elements()[1] = a.hi.y;
-                    A3.thread_elements()[0] = a.hi.z;
-                    A3.thread_elements()[1] = a.hi.w;
+                    const uint4 aw = *((const device uint4*)(wrow + s * 32 + (fn / 2) * 8));
+                    simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
+                    A0.thread_elements()[0] = as_type<T>(ushort(aw.x));
+                    A0.thread_elements()[1] = as_type<T>(ushort(aw.x >> 16));
+                    A1.thread_elements()[0] = as_type<T>(ushort(aw.y));
+                    A1.thread_elements()[1] = as_type<T>(ushort(aw.y >> 16));
+                    A2.thread_elements()[0] = as_type<T>(ushort(aw.z));
+                    A2.thread_elements()[1] = as_type<T>(ushort(aw.z >> 16));
+                    A3.thread_elements()[0] = as_type<T>(ushort(aw.w));
+                    A3.thread_elements()[1] = as_type<T>(ushort(aw.w >> 16));
                     const int kx = s * 32 + (fm / 2) * 8;
+                    #pragma unroll
                     for (int t = 0; t < RB; t++) {
-                        const ink2_v8 u = ink2_load8<T>(x + xo[2 * t] + kx);
-                        const ink2_v8 v = ink2_load8<T>(x + xo[2 * t + 1] + kx);
-                        simdgroup_float8x8 B0, B1, B2, B3;
-                        B0.thread_elements()[0] = pick ? u.lo.y : u.lo.x;
-                        B0.thread_elements()[1] = pick ? v.lo.y : v.lo.x;
-                        B1.thread_elements()[0] = pick ? u.lo.w : u.lo.z;
-                        B1.thread_elements()[1] = pick ? v.lo.w : v.lo.z;
-                        B2.thread_elements()[0] = pick ? u.hi.y : u.hi.x;
-                        B2.thread_elements()[1] = pick ? v.hi.y : v.hi.x;
-                        B3.thread_elements()[0] = pick ? u.hi.w : u.hi.z;
-                        B3.thread_elements()[1] = pick ? v.hi.w : v.hi.z;
+                        const uint4 u = *((const device uint4*)(x + xo[2 * t] + kx));
+                        const uint4 v = *((const device uint4*)(x + xo[2 * t + 1] + kx));
+                        simdgroup_matrix<T, 8, 8> B0, B1, B2, B3;
+                        B0.thread_elements()[0] = as_type<T>(ushort(u.x >> sh));
+                        B0.thread_elements()[1] = as_type<T>(ushort(v.x >> sh));
+                        B1.thread_elements()[0] = as_type<T>(ushort(u.y >> sh));
+                        B1.thread_elements()[1] = as_type<T>(ushort(v.y >> sh));
+                        B2.thread_elements()[0] = as_type<T>(ushort(u.z >> sh));
+                        B2.thread_elements()[1] = as_type<T>(ushort(v.z >> sh));
+                        B3.thread_elements()[0] = as_type<T>(ushort(u.w >> sh));
+                        B3.thread_elements()[1] = as_type<T>(ushort(v.w >> sh));
                         simdgroup_multiply_accumulate(acc[t], A0, B0, acc[t]);
                         simdgroup_multiply_accumulate(acc[t], A1, B1, acc[t]);
                         simdgroup_multiply_accumulate(acc[t], A2, B2, acc[t]);
                         simdgroup_multiply_accumulate(acc[t], A3, B3, acc[t]);
                     }
                 }
+                #pragma unroll
                 for (int t = 0; t < RB; t++) {
                     simdgroup_store(acc[t], mine + t * 64, 8);
                 }
@@ -585,14 +686,254 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     const int at = ((c / 8) * 8 + nl) * 8 + (c % 8);
                     float value = buf[at];
                     for (int s = 1; s < SK; s++) {
-                        value += buf[s * 8 * 64 + at];
+                        value += buf[s * RB * 64 + at];
                     }
-                    out[size_t(c) * N + list[tile * 8 + uint(nl)]] = static_cast<T>(value);
+                    out[size_t(c) * N + list[tile * 8u + uint(nl)]] = static_cast<T>(value);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             """,
-        header: Inkling2Kernels.header)
+        header: "#include <metal_simdgroup_matrix>\n")
+
+    /// Single-pass int6/int8 approximate unembedding for DSpark drafter (`V == 1`, GEMV path).
+    /// Reads existing `codes6`/`scales6` (`QB == 6`) or `codes8`/`scales8` (`QB == 8`) read-only
+    /// and writes `[1, N]` bf16 logits directly.
+    private static let dsparkBaseGemvKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_base_gemv",
+        inputNames: ["codes", "scales", "x"],
+        outputNames: ["out"],
+        source: """
+            constexpr int TM = 4;
+            constexpr int NI = K / 256;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint base = (threadgroup_position_in_grid.x * BM + sg) * TM;
+            if (base >= uint(N)) {
+                return;
+            }
+            uint r[TM];
+            #pragma unroll
+            for (int tm = 0; tm < TM; tm++) {
+                r[tm] = min(base + uint(tm), uint(N - 1));
+            }
+            float acc[TM] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int i = 0; i < NI; i++) {
+                const int k0 = i * 256 + int(lane) * 8;
+                const uint4 u = *((const device uint4*)(x + k0));
+                const float x0 = as_type<float>(u.x << 16);
+                const float x1 = as_type<float>(u.x & 0xFFFF0000u);
+                const float x2 = as_type<float>(u.y << 16);
+                const float x3 = as_type<float>(u.y & 0xFFFF0000u);
+                const float x4 = as_type<float>(u.z << 16);
+                const float x5 = as_type<float>(u.z & 0xFFFF0000u);
+                const float x6 = as_type<float>(u.w << 16);
+                const float x7 = as_type<float>(u.w & 0xFFFF0000u);
+                #pragma unroll
+                for (int tm = 0; tm < TM; tm++) {
+                    float dp;
+                    if (QB == 6) {
+                        const device ushort* p =
+                            (const device ushort*)codes + size_t(r[tm]) * (K / 8 * 3) + (k0 / 8) * 3;
+                        const uint w0 = uint(p[0]);
+                        const uint w1 = uint(p[1]);
+                        const uint w2 = uint(p[2]);
+                        const uint lo24 = w0 | ((w1 & 0xFFu) << 16);
+                        const uint hi24 = (w1 >> 8) | (w2 << 8);
+                        dp = float(int(lo24 & 63u) - 32) * x0;
+                        dp = fma(float(int((lo24 >> 6) & 63u) - 32), x1, dp);
+                        dp = fma(float(int((lo24 >> 12) & 63u) - 32), x2, dp);
+                        dp = fma(float(int((lo24 >> 18) & 63u) - 32), x3, dp);
+                        dp = fma(float(int(hi24 & 63u) - 32), x4, dp);
+                        dp = fma(float(int((hi24 >> 6) & 63u) - 32), x5, dp);
+                        dp = fma(float(int((hi24 >> 12) & 63u) - 32), x6, dp);
+                        dp = fma(float(int((hi24 >> 18) & 63u) - 32), x7, dp);
+                    } else {
+                        const uint2 b = *((const device uint2*)((const device char*)codes
+                            + size_t(r[tm]) * K + k0));
+                        dp = float(int(b.x << 24) >> 24) * x0;
+                        dp = fma(float(int(b.x << 16) >> 24), x1, dp);
+                        dp = fma(float(int(b.x << 8) >> 24), x2, dp);
+                        dp = fma(float(int(b.x) >> 24), x3, dp);
+                        dp = fma(float(int(b.y << 24) >> 24), x4, dp);
+                        dp = fma(float(int(b.y << 16) >> 24), x5, dp);
+                        dp = fma(float(int(b.y << 8) >> 24), x6, dp);
+                        dp = fma(float(int(b.y) >> 24), x7, dp);
+                    }
+                    const float s = float(scales[size_t(r[tm]) * (K / 64) + k0 / 64]);
+                    acc[tm] = fma(s, dp, acc[tm]);
+                }
+            }
+            #pragma unroll
+            for (int tm = 0; tm < TM; tm++) {
+                acc[tm] = simd_sum(acc[tm]);
+            }
+            if (lane == 0u) {
+                #pragma unroll
+                for (int tm = 0; tm < TM; tm++) {
+                    if (base + uint(tm) < uint(N)) {
+                        out[base + uint(tm)] = static_cast<bfloat16_t>(acc[tm]);
+                    }
+                }
+            }
+            """)
+
+    private static let dsparkBaseTileHeader = """
+        #include <metal_simdgroup_matrix>
+        template <int QB, int K, typename T, typename C>
+        static inline void dspark_load_a(
+            const device C* codes, uint row, int k0, thread simdgroup_matrix<T, 8, 8> A[4]) {
+            if (QB == 6) {
+                const device ushort* p =
+                    (const device ushort*)codes + size_t(row) * (K / 8 * 3) + (k0 / 8) * 3;
+                const uint lo24 = uint(p[0]) | ((uint(p[1]) & 0xFFu) << 16);
+                const uint hi24 = (uint(p[1]) >> 8) | (uint(p[2]) << 8);
+                A[0].thread_elements()[0] = static_cast<T>(int(lo24 & 63u) - 32);
+                A[0].thread_elements()[1] = static_cast<T>(int((lo24 >> 6) & 63u) - 32);
+                A[1].thread_elements()[0] = static_cast<T>(int((lo24 >> 12) & 63u) - 32);
+                A[1].thread_elements()[1] = static_cast<T>(int((lo24 >> 18) & 63u) - 32);
+                A[2].thread_elements()[0] = static_cast<T>(int(hi24 & 63u) - 32);
+                A[2].thread_elements()[1] = static_cast<T>(int((hi24 >> 6) & 63u) - 32);
+                A[3].thread_elements()[0] = static_cast<T>(int((hi24 >> 12) & 63u) - 32);
+                A[3].thread_elements()[1] = static_cast<T>(int((hi24 >> 18) & 63u) - 32);
+            } else {
+                const uint2 b = *((const device uint2*)((const device char*)codes + size_t(row) * K + k0));
+                A[0].thread_elements()[0] = static_cast<T>(int(b.x << 24) >> 24);
+                A[0].thread_elements()[1] = static_cast<T>(int(b.x << 16) >> 24);
+                A[1].thread_elements()[0] = static_cast<T>(int(b.x << 8) >> 24);
+                A[1].thread_elements()[1] = static_cast<T>(int(b.x) >> 24);
+                A[2].thread_elements()[0] = static_cast<T>(int(b.y << 24) >> 24);
+                A[2].thread_elements()[1] = static_cast<T>(int(b.y << 16) >> 24);
+                A[3].thread_elements()[0] = static_cast<T>(int(b.y << 8) >> 24);
+                A[3].thread_elements()[1] = static_cast<T>(int(b.y) >> 24);
+            }
+        }
+        """ + "\n"
+
+    /// Single-pass int6/int8 approximate unembedding for DSpark drafter (`V = 2...64`, bfloat MMA).
+    /// Reads existing `codes6`/`scales6` (`QB == 6`) or `codes8`/`scales8` (`QB == 8`) ONCE
+    /// across all `V` rows and writes `[V, N]` bf16.
+    private static let dsparkBaseTileKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_base",
+        inputNames: ["codes", "scales", "x"],
+        outputNames: ["out"],
+        source: """
+            constexpr int NSG = 2;
+            const int R = int(x_shape[0]);
+            const uint lane = thread_index_in_simdgroup;
+            const int sg = int(simdgroup_index_in_threadgroup);
+            const int ks = sg % SK;
+            const int ns = sg / SK;
+            threadgroup float buf[SK * NSG * RB * 64];
+            threadgroup float* mine = buf + (ks * NSG + ns) * RB * 64;
+            const uint tiles = (uint(N) + 7u) / 8u;
+            const uint gIdx = threadgroup_position_in_grid.x;
+            const uint tile = gIdx * uint(NSG) + uint(ns);
+            const int valid = tile < tiles ? int(min(8u, uint(N) - tile * 8u)) : 0;
+            const int qid = int(lane) / 4;
+            const int fm = (qid & 4) + ((int(lane) / 2) % 4);
+            const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+            const uint sh = uint(fm & 1) * 16u;
+            if (valid > 0) {
+                uint xo[2 * RB];
+                #pragma unroll
+                for (int t = 0; t < RB; t++) {
+                    xo[2 * t] = uint(min(t * 8 + fn, R - 1) * K);
+                    xo[2 * t + 1] = uint(min(t * 8 + fn + 1, R - 1) * K);
+                }
+                const uint row = tile * 8u + uint(min(fm, valid - 1));
+                simdgroup_float8x8 acc[RB];
+                #pragma unroll
+                for (int t = 0; t < RB; t++) {
+                    acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                }
+                if (RB == 1) {
+                    for (int grp = ks; grp < K / 64; grp += SK) {
+                        const float sc = float(scales[size_t(row) * (K / 64) + grp]);
+                        simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                        #pragma unroll
+                        for (int half_ = 0; half_ < 2; half_++) {
+                            const int s = grp * 2 + half_;
+                            simdgroup_matrix<T, 8, 8> A[4], B0, B1, B2, B3;
+                            dspark_load_a<QB, K, T>(codes, row, s * 32 + (fn / 2) * 8, A);
+                            const int kx = s * 32 + (fm / 2) * 8;
+                            const uint4 u = *((const device uint4*)(x + xo[0] + kx));
+                            const uint4 v = *((const device uint4*)(x + xo[1] + kx));
+                            B0.thread_elements()[0] = as_type<T>(ushort(u.x >> sh));
+                            B0.thread_elements()[1] = as_type<T>(ushort(v.x >> sh));
+                            B1.thread_elements()[0] = as_type<T>(ushort(u.y >> sh));
+                            B1.thread_elements()[1] = as_type<T>(ushort(v.y >> sh));
+                            B2.thread_elements()[0] = as_type<T>(ushort(u.z >> sh));
+                            B2.thread_elements()[1] = as_type<T>(ushort(v.z >> sh));
+                            B3.thread_elements()[0] = as_type<T>(ushort(u.w >> sh));
+                            B3.thread_elements()[1] = as_type<T>(ushort(v.w >> sh));
+                            simdgroup_multiply_accumulate(part, A[0], B0, part);
+                            simdgroup_multiply_accumulate(part, A[1], B1, part);
+                            simdgroup_multiply_accumulate(part, A[2], B2, part);
+                            simdgroup_multiply_accumulate(part, A[3], B3, part);
+                        }
+                        acc[0].thread_elements()[0] =
+                            fma(sc, part.thread_elements()[0], acc[0].thread_elements()[0]);
+                        acc[0].thread_elements()[1] =
+                            fma(sc, part.thread_elements()[1], acc[0].thread_elements()[1]);
+                    }
+                } else {
+                    for (int s = ks; s < K / 32; s += SK) {
+                        simdgroup_matrix<T, 8, 8> A[4];
+                        dspark_load_a<QB, K, T>(codes, row, s * 32 + (fn / 2) * 8, A);
+                        const float sc = float(scales[size_t(row) * (K / 64) + (s * 32) / 64]);
+                        const int kx = s * 32 + (fm / 2) * 8;
+                        #pragma unroll
+                        for (int t = 0; t < RB; t++) {
+                            const uint4 u = *((const device uint4*)(x + xo[2 * t] + kx));
+                            const uint4 v = *((const device uint4*)(x + xo[2 * t + 1] + kx));
+                            simdgroup_matrix<T, 8, 8> B0, B1, B2, B3;
+                            B0.thread_elements()[0] = as_type<T>(ushort(u.x >> sh));
+                            B0.thread_elements()[1] = as_type<T>(ushort(v.x >> sh));
+                            B1.thread_elements()[0] = as_type<T>(ushort(u.y >> sh));
+                            B1.thread_elements()[1] = as_type<T>(ushort(v.y >> sh));
+                            B2.thread_elements()[0] = as_type<T>(ushort(u.z >> sh));
+                            B2.thread_elements()[1] = as_type<T>(ushort(v.z >> sh));
+                            B3.thread_elements()[0] = as_type<T>(ushort(u.w >> sh));
+                            B3.thread_elements()[1] = as_type<T>(ushort(v.w >> sh));
+                            simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                            simdgroup_multiply_accumulate(part, A[0], B0, part);
+                            simdgroup_multiply_accumulate(part, A[1], B1, part);
+                            simdgroup_multiply_accumulate(part, A[2], B2, part);
+                            simdgroup_multiply_accumulate(part, A[3], B3, part);
+                            acc[t].thread_elements()[0] =
+                                fma(sc, part.thread_elements()[0], acc[t].thread_elements()[0]);
+                            acc[t].thread_elements()[1] =
+                                fma(sc, part.thread_elements()[1], acc[t].thread_elements()[1]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int t = 0; t < RB; t++) {
+                    simdgroup_store(acc[t], mine + t * 64, 8);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int cols = RB * 8;
+            const int totalOut = NSG * cols * 8;
+            for (int e = int(thread_index_in_threadgroup); e < totalOut;
+                 e += int(threads_per_threadgroup.x)) {
+                const int nl = e % 8;
+                const int c = (e / 8) % cols;
+                const int sn = e / (8 * cols);
+                const uint tileSn = gIdx * uint(NSG) + uint(sn);
+                const int validSn = tileSn < tiles ? int(min(8u, uint(N) - tileSn * 8u)) : 0;
+                if (c >= R || nl >= validSn) {
+                    continue;
+                }
+                const int at = ((c / 8) * 8 + nl) * 8 + (c % 8);
+                float a = buf[(0 * NSG + sn) * RB * 64 + at];
+                for (int s = 1; s < SK; s++) {
+                    a += buf[(s * NSG + sn) * RB * 64 + at];
+                }
+                out[size_t(c) * N + tileSn * 8u + uint(nl)] = static_cast<T>(a);
+            }
+            """,
+        header: dsparkBaseTileHeader)
 
     /// Per row r over the listed rows: the non-finite flag (a NaN softcapped logit), and the token
     /// MLX's `argMax` gives: the first NaN if any, else the first index of the maximum. One
@@ -812,7 +1153,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }
         let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
         let sk = Inkling2Kernels.splitK(columns)
-        let groups = listed ? Self.listTileGroups : (rows + 7) / 8
+        let nsg = listed ? 1 : 2
+        let groups = listed ? Self.listTileGroups : (rows + 8 * nsg - 1) / (8 * nsg)
+        let threads = 32 * sk * nsg
         let out = Self.launch(
             Self.proxyTileKernel, "proxyTileKernel",
             [codes, scales, bound, x, norm, lowerEnvelope, upperEnvelope, list, count],
@@ -820,7 +1163,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 ("T", DType.bfloat16), ("QB", bits), ("K", columns), ("N", rows), ("RB", rb),
                 ("SK", sk), ("LIST", listed), ("TILEGROUPS", Self.listTileGroups),
             ],
-            grid: (groups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+            grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
             outputShapes: [[r, rows], [r, rows]], outputDTypes: [.float32, .float32],
             initValue: listed ? -Float.infinity : nil)
         return (out[0], out[1])
@@ -1188,6 +1531,68 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 && indices.dtype == .uint32 && count.shape == [1] && count.dtype == .uint32,
             "exact products need bf16 [1...64, K], a [N] uint32 list and a [1] uint32 count")
         return exactLogits(hidden, list: indices, count: count)
+    }
+
+    /// Single-pass approximate unembedding `rows @ W_q^T` (`[V, N]` bf16) for the DSpark
+    /// drafter, reusing the already-built `codes6`/`scales6` (`bits == 6`) or
+    /// `codes8`/`scales8` (`bits == 8`) read-only with zero new copies of `lm_head` and zero
+    /// reach/candidate/exact stages.
+    public func approximateBaseLogits(_ inputRows: MLXArray, bits: Int = 6) -> MLXArray {
+        precondition(
+            (bits == 6 || bits == 8) && inputRows.ndim == 2 && inputRows.dim(1) == columns
+                && inputRows.dtype == .bfloat16 && inputRows.dim(0) > 0,
+            "approximateBaseLogits needs bits 6 or 8 and bf16 [V, K]")
+        let (codes, scales) = bits == 8 ? (codes8, scales8) : (codes6, scales6)
+        let v = inputRows.dim(0)
+        if v == 1 {
+            let bm = 4
+            let groups = (rows + 4 * bm - 1) / (4 * bm)
+            return Self.dsparkBaseGemvKernel(
+                [codes, scales, inputRows],
+                template: [("QB", bits), ("K", columns), ("N", rows), ("BM", bm)],
+                grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
+                outputShapes: [[1, rows]], outputDTypes: [.bfloat16])[0]
+        }
+        if v <= 64 {
+            return approximateBaseLogitsChunk(inputRows, codes: codes, scales: scales, bits: bits)
+        }
+        var chunks: [MLXArray] = []
+        for start in stride(from: 0, to: v, by: 64) {
+            chunks.append(
+                approximateBaseLogitsChunk(
+                    inputRows[start ..< min(start + 64, v)], codes: codes, scales: scales,
+                    bits: bits))
+        }
+        return concatenated(chunks, axis: 0)
+    }
+
+    /// Single-pass int6 approximate unembedding `rows @ W_int6^T` (`[V, N]` bf16).
+    public func approximateBaseLogitsInt6(_ inputRows: MLXArray) -> MLXArray {
+        approximateBaseLogits(inputRows, bits: 6)
+    }
+
+    /// Single-pass int8 approximate unembedding `rows @ W_int8^T` (`[V, N]` bf16).
+    public func approximateBaseLogitsInt8(_ inputRows: MLXArray) -> MLXArray {
+        approximateBaseLogits(inputRows, bits: 8)
+    }
+
+    private func approximateBaseLogitsChunk(
+        _ x: MLXArray, codes: MLXArray, scales: MLXArray, bits: Int
+    ) -> MLXArray {
+        let r = x.dim(0)
+        let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
+        let sk = Inkling2Kernels.splitK(columns)
+        let nsg = 2
+        let groups = (rows + 8 * nsg - 1) / (8 * nsg)
+        let threads = 32 * sk * nsg
+        return Self.dsparkBaseTileKernel(
+            [codes, scales, x],
+            template: [
+                ("T", DType.bfloat16), ("QB", bits), ("K", columns), ("N", rows), ("RB", rb),
+                ("SK", sk),
+            ],
+            grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+            outputShapes: [[r, rows]], outputDTypes: [.bfloat16])[0]
     }
 
     // MARK: Research check
