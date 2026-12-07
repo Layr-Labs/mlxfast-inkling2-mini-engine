@@ -328,6 +328,37 @@ public final class Inkling2DSparkModel: Module {
     var eps: Float { configuration.rmsNormEps }
     var dtype: DType { maskEmbedding.dtype }
 
+    // MARK: In-memory quantization
+
+    /// `DARKBLOOM_INKLING2_DSPARK_QUANT`: unset means on; "0","off","false","no" means off.
+    static let dsparkQuantEnabled: Bool = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_QUANT"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return true }
+        return !["0", "off", "false", "no"].contains(raw)
+    }()
+
+    /// Quantize the drafter's own projections in place: MLP gate/up/down → 4-bit,
+    /// attention q/k/v/o and k_proj_ctx/v_proj_ctx → 8-bit, group 64, affine.
+    func applyDSparkQuantization() {
+        quantize(model: self) { path, _ in
+            if path.hasSuffix("gate_proj") || path.hasSuffix("up_proj")
+                || path.hasSuffix("down_proj")
+            {
+                return (groupSize: 64, bits: 4, mode: .affine)
+            }
+            if path.hasSuffix("q_proj") || path.hasSuffix("k_proj")
+                || path.hasSuffix("v_proj") || path.hasSuffix("o_proj")
+                || path.hasSuffix("k_proj_ctx") || path.hasSuffix("v_proj_ctx")
+            {
+                return (groupSize: 64, bits: 8, mode: .affine)
+            }
+            return nil
+        }
+    }
+
     /// Weights derived from loaded parameters. Call after every weight update.
     public func prepareDerivedWeights() {
         let c = configuration
@@ -633,6 +664,11 @@ public final class Inkling2DSparkModel: Module {
         let model = Inkling2DSparkModel(configuration)
         let weights = try loadArrays(url: directory.appending(component: "mtp.safetensors"))
         try model.load(weights: weights)
+        if Self.dsparkQuantEnabled {
+            model.applyDSparkQuantization()
+            // Evaluate packed quantized parameters once so no request pays.
+            eval(model.parameters())
+        }
         return model
     }
 }
