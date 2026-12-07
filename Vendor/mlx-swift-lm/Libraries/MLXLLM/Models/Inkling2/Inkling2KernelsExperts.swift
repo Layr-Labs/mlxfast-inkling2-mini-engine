@@ -2224,7 +2224,7 @@ extension Inkling2Kernels {
     /// Router outputs per threadgroup of the fused router (2 or 4; same bits).
     /// `DARKBLOOM_INKLING2_ROUTER_OPG`.
     nonisolated(unsafe) static var fusedRouterOutputsPerGroup =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_OPG"] ?? "") ?? 2
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_OPG"] ?? "") ?? 4
     /// The fused router's select: 1 a rank select over the threadgroup, 0 the
     /// select kernel's simdgroup rounds; same results.
     /// `DARKBLOOM_INKLING2_ROUTER_RANK`.
