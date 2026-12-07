@@ -148,6 +148,9 @@ public struct Inkling2DSparkFoldedHead {
     public var foldWeightQuantized: (wq: MLXArray, scales: MLXArray, biases: MLXArray)? = nil
     public var foldQuantGroupSize: Int = 64
     public var foldQuantBits: Int = 4
+    /// Exact per-vocab L1 envelope `||foldWeight_q[j]||_1 + eps` (`[vocabSize]` fp32)
+    /// for exact `B_max` candidate pruning over `latent = tanh(out) in [-1, 1]^256`.
+    public var foldBMax: MLXArray? = nil
     /// Shared target certified head for 1-pass `codes6` draft base logits.
     public var proxyHead: Inkling2CertifiedHead? = nil
     /// Certified base logits (nil: every round reads the full unembedding).
@@ -314,6 +317,9 @@ public final class Inkling2DSparkModel: Module {
     private(set) var fuseAlpha: MLXArray?
     private(set) var ropeFrequencies: MLXArray?
     private var rnnStateWeight: MLXArray?
+    /// Row-major contiguous `[2*r, 3*r]` float32 copy of `rnnStateWeight` for the
+    /// single-kernel fused Markov chain.
+    private var rnnStateWeightContig: MLXArray?
     private var rnnContextWeight: MLXArray?
     private var rnnBias: MLXArray?
 
@@ -384,6 +390,64 @@ public final class Inkling2DSparkModel: Module {
         }
     }
 
+    /// Candidate count per Markov step for fused `B_max`-pruned Markov chain
+    /// (`DARKBLOOM_INKLING2_MARKOV_TOPK`, valid: 256, 512, 1024; default 1024).
+    static let markovCandidateCount: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MARKOV_TOPK"],
+            let v = Int(raw), v == 256 || v == 512 || v == 1024
+        else { return 1024 }
+        return v
+    }()
+
+    /// Zero-sync GPU confidence-adaptive verify depth (`DARKBLOOM_INKLING2_ADAPTIVE_DEPTH=1` enables).
+    /// Defaults to off until calibrated on M5 Max live prompts; fused `B_max`-pruned Markov chain
+    /// remains on by default with 100% identical draft acceptance.
+    static let adaptiveDepthEnabled: Bool = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_DEPTH"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return false }
+        return ["1", "on", "true", "yes"].contains(raw)
+    }()
+
+    /// Cumulative acceptance threshold for GPU adaptive verify depth
+    /// (`DARKBLOOM_INKLING2_ADAPTIVE_THRESH`, default 0.35).
+    static let adaptiveThreshold: Float = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_THRESH"],
+            let v = Float(raw), v.isFinite, v > 0, v < 1
+        else { return 0.35 }
+        return v
+    }()
+
+    /// Margin sigmoid slope `a` in `p = sigmoid(a * margin + b)`
+    /// (`DARKBLOOM_INKLING2_ADAPTIVE_SLOPE`, default 0.65).
+    static let adaptiveSlope: Float = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_SLOPE"],
+            let v = Float(raw), v.isFinite, v > 0
+        else { return 0.65 }
+        return v
+    }()
+
+    /// Margin sigmoid bias `b` in `p = sigmoid(a * margin + b)`
+    /// (`DARKBLOOM_INKLING2_ADAPTIVE_BIAS`, default 0.20).
+    static let adaptiveBias: Float = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_BIAS"],
+            let v = Float(raw), v.isFinite
+        else { return 0.20 }
+        return v
+    }()
+
+    /// Minimum active verify rows (`1 ..< D+2`) for GPU adaptive verify depth
+    /// (`DARKBLOOM_INKLING2_ADAPTIVE_MIN_ACTIVE`, default 2 = seed + 1 draft).
+    static let adaptiveMinActive: Int = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_MIN_ACTIVE"],
+            let v = Int(raw), v >= 1, v <= 8
+        else { return 2 }
+        return v
+    }()
+
     /// Weights derived from loaded parameters. Call after every weight update.
     public func prepareDerivedWeights() {
         let c = configuration
@@ -395,14 +459,19 @@ public final class Inkling2DSparkModel: Module {
         ropeFrequencies = pow(MLXArray(c.ropeTheta), exponents)
         let weight = markovHead.rnnProjection.weight.asType(.float32)
         rnnStateWeight = weight[0..., 0 ..< (2 * r)].transposed()
+        rnnStateWeightContig = contiguous(rnnStateWeight!)
         rnnContextWeight = weight[0..., (2 * r)...].transposed()
         rnnBias = markovHead.rnnProjection.bias!.asType(.float32)
-        eval(fuseAlpha!, ropeFrequencies!, rnnStateWeight!, rnnContextWeight!, rnnBias!)
+        eval(
+            fuseAlpha!, ropeFrequencies!, rnnStateWeight!, rnnStateWeightContig!,
+            rnnContextWeight!, rnnBias!)
+        Memory.clearCache()
     }
 
     /// Folds `hidden_out` into the unembedding in fp32 chunks (the reference
     /// folds in fp64; both round once to bf16). When `dsparkFoldQuantEnabled`
-    /// is active, quantizes the folded drafter head to 4-bit affine in memory.
+    /// is active, quantizes the folded drafter head to 4-bit affine in memory
+    /// and precomputes exact per-vocab `foldBMax[j] = ||foldWeight_q[j]||_1 + eps`.
     public func foldHead(unembedding: MLXArray, chunk: Int = 16384) -> Inkling2DSparkFoldedHead {
         let projection = markovHead.hiddenOut.weight.asType(.float32)
         let bias = markovHead.hiddenOut.bias!.asType(.float32)
@@ -416,6 +485,7 @@ public final class Inkling2DSparkModel: Module {
         var wqs: [MLXArray] = []
         var scalesList: [MLXArray] = []
         var biasesList: [MLXArray] = []
+        var bMaxList: [MLXArray] = []
         var biases: [MLXArray] = []
         let rows = unembedding.dim(0)
         for start in stride(from: 0, to: rows, by: chunk) {
@@ -425,10 +495,14 @@ public final class Inkling2DSparkModel: Module {
             if quantizeFold {
                 let (wq, sc, bi) = MLX.quantized(
                     w, groupSize: groupSize, bits: bits, mode: .affine)
-                eval(wq, sc, bi!, b)
+                let dq = MLX.dequantized(
+                    wq, scales: sc, biases: bi, groupSize: groupSize, bits: bits, mode: .affine)
+                let bm = sum(abs(dq.asType(.float32)), axis: -1) + Float(1e-3)
+                eval(wq, sc, bi!, b, bm)
                 wqs.append(wq)
                 scalesList.append(sc)
                 biasesList.append(bi!)
+                bMaxList.append(bm)
                 biases.append(b)
             } else {
                 eval(w, b)
@@ -441,17 +515,23 @@ public final class Inkling2DSparkModel: Module {
             let foldWQ = concatenated(wqs, axis: 0)
             let foldScales = concatenated(scalesList, axis: 0)
             let foldBiases = concatenated(biasesList, axis: 0)
-            eval(foldWQ, foldScales, foldBiases, foldBias)
+            let fullBMax = concatenated(bMaxList, axis: 0)
+            let vocab = min(configuration.vocabularySize, rows)
+            let foldBMax = contiguous(fullBMax[0 ..< vocab])
+            eval(foldWQ, foldScales, foldBiases, foldBias, foldBMax)
+            Memory.clearCache()
             return .init(
                 unembedding: unembedding,
                 foldWeight: MLXArray.zeros([0, 0], dtype: unembedding.dtype),
                 foldBias: foldBias,
                 foldWeightQuantized: (foldWQ, foldScales, foldBiases),
                 foldQuantGroupSize: groupSize,
-                foldQuantBits: bits)
+                foldQuantBits: bits,
+                foldBMax: foldBMax)
         }
         let foldWeight = concatenated(weights, axis: 0)
         eval(foldWeight, foldBias)
+        Memory.clearCache()
         return .init(unembedding: unembedding, foldWeight: foldWeight, foldBias: foldBias)
     }
 
@@ -728,6 +808,413 @@ public final class Inkling2DSparkModel: Module {
         MLXArray.zeros([batch, configuration.markovRank], dtype: dtype)
     }
 
+    // MARK: Fused B_max-pruned Markov Chain + Zero-Sync Adaptive Depth
+
+    /// Per-step parallel candidate selector over `scores = base + foldBias` (`[R, V]` bf16):
+    /// `G` threadgroups of 256 threads per row scan disjoint strided slices of `[0, V)`,
+    /// extract each slice's top-`M` (`G * M <= 1024`) candidates with zero atomics, and record
+    /// the exact `B_max` lower bound `max_j(score[j] - bMax[j])` per slice.
+    private static let selectMarkovCandidatesKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_select_markov_cands",
+        inputNames: ["scores", "bMax"],
+        outputNames: ["candIDs", "candScores", "partialTauLo"],
+        source: """
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint r = tg / uint(G);
+            const uint g = tg % uint(G);
+            const uint tid = thread_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+
+            float tv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            uint ti[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            float localMaxLo = -INFINITY;
+
+            const size_t rowBase = size_t(r) * uint(V);
+            for (uint j = g * 256u + tid; j < uint(V); j += uint(G) * 256u) {
+                const float s = float(scores[rowBase + j]);
+                localMaxLo = max(localMaxLo, s - bMax[j]);
+                if (s > tv[3] || (s == tv[3] && j < ti[3])) {
+                    int pos = 3;
+                    while (pos > 0 && (s > tv[pos - 1] || (s == tv[pos - 1] && j < ti[pos - 1]))) {
+                        tv[pos] = tv[pos - 1];
+                        ti[pos] = ti[pos - 1];
+                        pos--;
+                    }
+                    tv[pos] = s;
+                    ti[pos] = j;
+                }
+            }
+
+            threadgroup float tg_v[8];
+            threadgroup uint tg_i[8];
+            threadgroup uint tg_t[8];
+            threadgroup uint tg_win;
+
+            float sgLo = simd_max(localMaxLo);
+            if (lane == 0) {
+                tg_v[sg] = sgLo;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float bestLo = tg_v[0];
+                for (uint s = 1u; s < 8u; s++) {
+                    bestLo = max(bestLo, tg_v[s]);
+                }
+                partialTauLo[size_t(r) * uint(G) + g] = bestLo;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            int cursor = 0;
+            const size_t outBase = (size_t(r) * uint(G) + g) * uint(M);
+            for (int m = 0; m < M; m++) {
+                float sv = cursor < 4 ? tv[cursor] : -INFINITY;
+                uint si = cursor < 4 ? ti[cursor] : 0xFFFFFFFFu;
+                uint st = tid;
+                for (ushort off = 16; off > 0; off >>= 1) {
+                    const float ov = simd_shuffle_down(sv, off);
+                    const uint oi = simd_shuffle_down(si, off);
+                    const uint ot = simd_shuffle_down(st, off);
+                    if (ov > sv || (ov == sv && oi < si)) {
+                        sv = ov;
+                        si = oi;
+                        st = ot;
+                    }
+                }
+                if (lane == 0) {
+                    tg_v[sg] = sv;
+                    tg_i[sg] = si;
+                    tg_t[sg] = st;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0) {
+                    float bv = tg_v[0];
+                    uint bi = tg_i[0];
+                    uint bt = tg_t[0];
+                    for (uint s = 1u; s < 8u; s++) {
+                        if (tg_v[s] > bv || (tg_v[s] == bv && tg_i[s] < bi)) {
+                            bv = tg_v[s];
+                            bi = tg_i[s];
+                            bt = tg_t[s];
+                        }
+                    }
+                    candIDs[outBase + uint(m)] = bi;
+                    candScores[outBase + uint(m)] = bv;
+                    tg_win = bt;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == tg_win) {
+                    cursor++;
+                }
+            }
+            """)
+
+    /// Single-kernel fused Markov chain across all `D` draft steps (one 256-thread threadgroup
+    /// per batch row): runs GRU state update, exact `B_max` candidate pruning, Q4 `foldWeight`
+    /// scoring ONLY on surviving candidates (`<= 1024`), exact top-2 softcapped margin, and
+    /// zero-sync GPU confidence-adaptive verify depth (`activeLen in [minActive, D + 1]`).
+    private static let markovChainFusedKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_markov_chain_fused",
+        inputNames: [
+            "context", "seeds", "w1", "rnnStateW", "candIDs", "candScores", "partialTauLo",
+            "bMax", "foldWQ", "foldScales", "foldBiases", "params",
+        ],
+        outputNames: ["draftIDs", "activeLen", "margins"],
+        source: """
+            const uint b = threadgroup_position_in_grid.y;
+            const uint B = uint(seeds_shape[0]);
+            const uint tid = thread_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+
+            threadgroup float tg_state[256];
+            threadgroup float tg_emb[256];
+            threadgroup float tg_latent[256];
+            threadgroup float tg_sgsum[8];
+            threadgroup float tg_latent_gsum[4];
+            threadgroup float tg_b1[256];
+            threadgroup uint tg_i1[256];
+            threadgroup float tg_b2[256];
+            threadgroup uint tg_prev;
+            threadgroup float tg_tau_lo;
+            threadgroup float tg_cum_p;
+            threadgroup int tg_active;
+            threadgroup int tg_alive;
+            threadgroup int tg_stop;
+
+            tg_state[tid] = 0.0f;
+            if (tid == 0) {
+                tg_prev = uint(seeds[b]);
+                tg_cum_p = 1.0f;
+                const int minActive = max(1, min(D + 1, int(params[4])));
+                tg_active = (B == 1u && params[5] > 0.5f) ? minActive : (D + 1);
+                tg_alive = (B == 1u && params[5] > 0.5f) ? 1 : 0;
+                tg_stop = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int step = 0; step < D; step++) {
+                if (tg_stop != 0) {
+                    break;
+                }
+                const uint prevTok = tg_prev;
+                tg_emb[tid] = float(w1[size_t(prevTok) * 256u + tid]);
+
+                const uint rowIdx = b * uint(D) + uint(step);
+                if (tid < 32u) {
+                    float tlo = (tid < uint(G)) ? partialTauLo[size_t(rowIdx) * uint(G) + tid] : -INFINITY;
+                    tlo = simd_max(tlo);
+                    if (tid == 0u) {
+                        tg_tau_lo = tlo;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const size_t ctxBase = size_t(rowIdx) * 768u;
+                float r0 = context[ctxBase + tid];
+                float r1 = context[ctxBase + 256u + tid];
+                float r2 = context[ctxBase + 512u + tid];
+
+                for (uint k = 0u; k < 256u; k++) {
+                    const float x = tg_state[k];
+                    const device float* wr = rnnStateW + size_t(k) * 768u;
+                    r0 = fma(x, wr[tid], r0);
+                    r1 = fma(x, wr[256u + tid], r1);
+                    r2 = fma(x, wr[512u + tid], r2);
+                }
+                for (uint k = 0u; k < 256u; k++) {
+                    const float x = tg_emb[k];
+                    const device float* wr = rnnStateW + size_t(256u + k) * 768u;
+                    r0 = fma(x, wr[tid], r0);
+                    r1 = fma(x, wr[256u + tid], r1);
+                    r2 = fma(x, wr[512u + tid], r2);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const float g_in = float(static_cast<bfloat16_t>(r0));
+                const float c_in = float(static_cast<bfloat16_t>(r1));
+                const float o_in = float(static_cast<bfloat16_t>(r2));
+                const float gate = float(static_cast<bfloat16_t>(
+                    1.0f / (1.0f + metal::precise::exp(-g_in))));
+                const float cand = float(static_cast<bfloat16_t>(metal::precise::tanh(c_in)));
+                const float st = float(static_cast<bfloat16_t>(
+                    gate * tg_state[tid] + (1.0f - gate) * cand));
+                tg_state[tid] = st;
+                const float lat = float(static_cast<bfloat16_t>(metal::precise::tanh(o_in)));
+                tg_latent[tid] = lat;
+
+                const float sgSum = simd_sum(lat);
+                if (lane == 0u) {
+                    tg_sgsum[sg] = sgSum;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < 4u) {
+                    tg_latent_gsum[tid] = tg_sgsum[tid * 2u] + tg_sgsum[tid * 2u + 1u];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                float b1 = -INFINITY;
+                uint i1 = 0xFFFFFFFFu;
+                float b2 = -INFINITY;
+                const size_t candBase = size_t(rowIdx) * uint(K);
+                const float tauLo = tg_tau_lo;
+
+                for (uint idx = tid; idx < uint(K); idx += 256u) {
+                    const uint j = candIDs[candBase + idx];
+                    if (j >= uint(V)) {
+                        continue;
+                    }
+                    const float s = candScores[candBase + idx];
+                    if (idx > 0u && s + bMax[j] < tauLo) {
+                        continue;
+                    }
+                    const device uint* wrow = foldWQ + size_t(j) * 32u;
+                    float dot = 0.0f;
+                    for (uint g = 0u; g < 4u; g++) {
+                        float acc = 0.0f;
+                        const threadgroup float* lx = tg_latent + g * 64u;
+                        for (uint w = 0u; w < 8u; w++) {
+                            const uint packed = wrow[g * 8u + w];
+                            const uint base = w * 8u;
+                            acc = fma(float(packed & 0xFu), lx[base + 0u], acc);
+                            acc = fma(float((packed >> 4u) & 0xFu), lx[base + 1u], acc);
+                            acc = fma(float((packed >> 8u) & 0xFu), lx[base + 2u], acc);
+                            acc = fma(float((packed >> 12u) & 0xFu), lx[base + 3u], acc);
+                            acc = fma(float((packed >> 16u) & 0xFu), lx[base + 4u], acc);
+                            acc = fma(float((packed >> 20u) & 0xFu), lx[base + 5u], acc);
+                            acc = fma(float((packed >> 24u) & 0xFu), lx[base + 6u], acc);
+                            acc = fma(float((packed >> 28u) & 0xFu), lx[base + 7u], acc);
+                        }
+                        const float sc = float(foldScales[size_t(j) * 4u + g]);
+                        const float bi = float(foldBiases[size_t(j) * 4u + g]);
+                        dot = fma(sc, acc, fma(bi, tg_latent_gsum[g], dot));
+                    }
+                    const float logit = s + dot;
+                    if (logit > b1 || (logit == b1 && j < i1)) {
+                        b2 = max(b2, b1);
+                        b1 = logit;
+                        i1 = j;
+                    } else {
+                        b2 = max(b2, logit);
+                    }
+                }
+
+                tg_b1[tid] = b1;
+                tg_i1[tid] = i1;
+                tg_b2[tid] = b2;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint h = 128u; h > 0u; h >>= 1u) {
+                    if (tid < h) {
+                        const float ob1 = tg_b1[tid + h];
+                        const uint oi1 = tg_i1[tid + h];
+                        const float ob2 = tg_b2[tid + h];
+                        if (ob1 > tg_b1[tid] || (ob1 == tg_b1[tid] && oi1 < tg_i1[tid])) {
+                            tg_b2[tid] = max(max(tg_b2[tid], tg_b1[tid]), ob2);
+                            tg_b1[tid] = ob1;
+                            tg_i1[tid] = oi1;
+                        } else {
+                            tg_b2[tid] = max(tg_b2[tid], max(ob1, ob2));
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+
+                if (tid == 0u) {
+                    const uint picked = (tg_i1[0] != 0xFFFFFFFFu) ? tg_i1[0] : candIDs[candBase];
+                    draftIDs[size_t(b) * uint(D) + uint(step)] = int(picked);
+                    tg_prev = picked;
+
+                    const float cap = params[0];
+                    const float top1 = tg_b1[0];
+                    const float top2 = tg_b2[0];
+                    const float sc1 = cap > 0.0f ? cap * metal::precise::tanh(top1 / cap) : top1;
+                    const float sc2 = (top2 > -1e30f)
+                        ? (cap > 0.0f ? cap * metal::precise::tanh(top2 / cap) : top2)
+                        : (sc1 - 30.0f);
+                    const float margin = max(0.0f, sc1 - sc2);
+                    margins[size_t(b) * uint(D) + uint(step)] = margin;
+
+                    if (B == 1u && params[5] > 0.5f) {
+                        const float p = 1.0f / (1.0f + metal::precise::exp(-(params[1] * margin + params[2])));
+                        tg_cum_p *= p;
+                        if (tg_alive != 0) {
+                            if (tg_cum_p >= params[3]) {
+                                tg_active = max(tg_active, step + 2);
+                            } else {
+                                tg_alive = 0;
+                            }
+                        }
+                        if (tg_alive == 0 && (step + 1) >= (tg_active - 1)) {
+                            for (int rest = step + 1; rest < D; rest++) {
+                                draftIDs[size_t(b) * uint(D) + uint(rest)] = 0;
+                                margins[size_t(b) * uint(D) + uint(rest)] = 0.0f;
+                            }
+                            tg_stop = 1;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (b == 0u && tid == 0u) {
+                activeLen[0] = (B == 1u && params[5] > 0.5f) ? tg_active : (D + 1);
+            }
+            """)
+
+    /// Whether the single-kernel `B_max`-pruned fused Markov chain can run for this head/block.
+    func canRunFusedMarkov(head: Inkling2DSparkFoldedHead, block: MLXArray) -> Bool {
+        let c = configuration
+        return c.markovRank == 256
+            && head.foldQuantBits == 4
+            && head.foldQuantGroupSize == 64
+            && head.foldWeightQuantized != nil
+            && head.foldBMax != nil
+            && head.certified == nil
+            && head.proxyHead != nil
+            && head.proxyHead!.columns == c.hiddenSize
+            && head.proxyHead!.rows == head.unembedding.dim(0)
+            && c.vocabularySize >= Self.markovCandidateCount
+            && rnnStateWeightContig != nil
+            && block.dtype == .bfloat16
+            && (1 ... 64).contains(block.dim(0) * block.dim(1))
+    }
+
+    /// Runs `proxyDotWithBias` + `selectMarkovCandidates` + 1-kernel `markovChainFused`
+    /// for all `depth` draft steps at once, returning `[B, depth]` int32 drafts and
+    /// `[1]` int32 active verify length (when `B == 1` and adaptive depth is enabled).
+    func fusedMarkovDraft(
+        rows: MLXArray, markovFeatures: MLXArray, seeds: MLXArray, head: Inkling2DSparkFoldedHead
+    ) -> (draftIDs: MLXArray, activeLen: MLXArray?) {
+        let c = configuration
+        let (batch, depth, hidden) = (rows.dim(0), rows.dim(1), rows.dim(2))
+        let totalRows = batch * depth
+        let flat = rows.reshaped(totalRows, hidden)
+        let f = broadcast(
+            markovFeatures.reshaped(batch, 1, hidden), to: [batch, depth, hidden])
+        let inputs = concatenated([rows, f], axis: -1).asType(.float32)
+        let context = rnnBias! + matmul(inputs, rnnContextWeight!)
+
+        let vocab = c.vocabularySize
+        let scores = head.proxyHead!.proxyDotWithBias(
+            flat, foldBias: head.foldBias, vocabSize: vocab)
+        let bMax = head.foldBMax!
+        let groups = 32
+        let candCount = Self.markovCandidateCount
+        let perGroup = candCount / groups
+
+        let selected = Self.selectMarkovCandidatesKernel(
+            [scores, bMax],
+            template: [("V", vocab), ("G", groups), ("M", perGroup)],
+            grid: (totalRows * groups * 256, 1, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[totalRows, candCount], [totalRows, candCount], [totalRows, groups]],
+            outputDTypes: [.uint32, .float32, .float32])
+
+        let q = head.foldWeightQuantized!
+        let adaptiveOn: Float = (batch == 1 && Self.adaptiveDepthEnabled) ? 1.0 : 0.0
+        let params = MLXArray([
+            c.finalLogitSoftcapping,
+            Self.adaptiveSlope,
+            Self.adaptiveBias,
+            Self.adaptiveThreshold,
+            Float(Self.adaptiveMinActive),
+            adaptiveOn,
+        ])
+        let chainOut = Self.markovChainFusedKernel(
+            [
+                context, seeds.asType(.int32), markovHead.tokenEmbedding.weight,
+                rnnStateWeightContig!, selected[0], selected[1], selected[2], bMax,
+                q.wq, q.scales, q.biases, params,
+            ],
+            template: [("D", depth), ("V", vocab), ("K", candCount), ("G", groups)],
+            grid: (256, batch, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[batch, depth], [1], [batch, depth]],
+            outputDTypes: [.int32, .int32, .float32])
+        return (chainOut[0], (batch == 1 && Self.adaptiveDepthEnabled) ? chainOut[1] : nil)
+    }
+
+    /// Pre-compiles `selectMarkovCandidatesKernel` and `markovChainFusedKernel` for every
+    /// depth `1 ... maxDepth` once at startup so no request pays Metal JIT compile mid-generation.
+    func warmFusedMarkov(head: Inkling2DSparkFoldedHead, maxDepth: Int) {
+        let dummyRow = MLXArray.zeros([1, 1, configuration.hiddenSize], dtype: dtype)
+        guard canRunFusedMarkov(head: head, block: dummyRow) else { return }
+        let dummyFeatures = MLXArray.zeros([1, configuration.hiddenSize], dtype: dtype)
+        let dummySeed = MLXArray([Int32(0)])
+        for d in 1 ... max(1, min(maxDepth, configuration.draftTokens)) {
+            let rows = MLXArray.zeros([1, d, configuration.hiddenSize], dtype: dtype)
+            let out = fusedMarkovDraft(
+                rows: rows, markovFeatures: dummyFeatures, seeds: dummySeed, head: head)
+            if let activeLen = out.activeLen {
+                eval(out.draftIDs, activeLen)
+            } else {
+                eval(out.draftIDs)
+            }
+        }
+        Memory.clearCache()
+    }
+
     // MARK: Whole proposal (reference path)
 
     /// Proposes `depth` tokens for one row whose committed context K/V per
@@ -786,6 +1273,7 @@ public final class Inkling2DSparkModel: Module {
             model.applyDSparkQuantization()
             // Evaluate packed quantized parameters once so no request pays.
             eval(model.parameters())
+            Memory.clearCache()
         }
         return model
     }

@@ -381,6 +381,29 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             """,
         atomicOutputs: true)
 
+    /// Active-row masked variant of `compactKernel`: unions only rows `0 ..< activeLen[0]`
+    /// so pruned MTP tail rows never contribute candidates or trigger full-vocab fallback.
+    private static let compactActiveKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_compact_active",
+        inputNames: ["hi", "tau", "activeLen"],
+        outputNames: ["list", "count"],
+        source: """
+            const uint j = thread_position_in_grid.x;
+            if (j >= uint(N)) {
+                return;
+            }
+            const int R = max(1, min(int(tau_shape[0]), activeLen[0]));
+            bool keep = false;
+            for (int r = 0; r < R; r++) {
+                keep = keep || hi[size_t(r) * N + j] >= tau[r];
+            }
+            if (keep) {
+                const uint p = atomic_fetch_add_explicit(&count[0], 1u, memory_order_relaxed);
+                atomic_store_explicit(&list[p], j, memory_order_relaxed);
+            }
+            """,
+        atomicOutputs: true)
+
     /// Proxy bounds through 8x8 MMA tiles: each proxy row is read once for up to 64 input rows.
     /// Products of integer codes and bf16 inputs are exact; a superblock's partial sum is scaled by
     /// the row's group scale (the lane's own fragment row) and added. All rows (LIST 0, one tile per
@@ -606,6 +629,106 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             """,
         header: Inkling2Kernels.header)
 
+    /// Fast 1-pass int6 proxy dot product fused with `+ foldBias[row]` over `[0, V)`,
+    /// outputting `[R, V]` bf16 directly for Markov candidate selection.
+    private static let proxyDotWithBiasKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_dot6_bias",
+        inputNames: ["codes", "scales", "x", "foldBias"],
+        outputNames: ["out"],
+        source: """
+            const int R = int(x_shape[0]);
+            const uint lane = thread_index_in_simdgroup;
+            const int sg = int(simdgroup_index_in_threadgroup);
+            const int ks = sg % SK;
+            threadgroup float buf[SK * 8 * 64];
+            threadgroup float* mine = buf + ks * 8 * 64;
+            const uint tile = threadgroup_position_in_grid.x;
+            const uint total = uint(V);
+            if (tile * 8 >= total) {
+                return;
+            }
+            const int valid = int(min(8u, total - tile * 8));
+            const int qid = int(lane) / 4;
+            const int fm = (qid & 4) + ((int(lane) / 2) % 4);
+            const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+            const int pick = fm & 1;
+            uint xo[2 * RB];
+            for (int t = 0; t < RB; t++) {
+                xo[2 * t] = uint(min(t * 8 + fn, R - 1) * K);
+                xo[2 * t + 1] = uint(min(t * 8 + fn + 1, R - 1) * K);
+            }
+            const uint row = tile * 8 + uint(min(fm, valid - 1));
+            simdgroup_float8x8 acc[RB];
+            for (int t = 0; t < RB; t++) {
+                acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+            for (int s = ks; s < K / 32; s += SK) {
+                const int k0 = s * 32 + (fn / 2) * 8;
+                const device ushort* p =
+                    (const device ushort*)codes + size_t(row) * (K / 8 * 3) + (k0 / 8) * 3;
+                const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
+                float q[8];
+                for (int t = 0; t < 8; t++) {
+                    q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
+                }
+                const float sc = float(scales[size_t(row) * (K / 64) + (s * 32) / 64]);
+                simdgroup_float8x8 A0, A1, A2, A3;
+                A0.thread_elements()[0] = q[0];
+                A0.thread_elements()[1] = q[1];
+                A1.thread_elements()[0] = q[2];
+                A1.thread_elements()[1] = q[3];
+                A2.thread_elements()[0] = q[4];
+                A2.thread_elements()[1] = q[5];
+                A3.thread_elements()[0] = q[6];
+                A3.thread_elements()[1] = q[7];
+                const int kx = s * 32 + (fm / 2) * 8;
+                for (int t = 0; t < RB; t++) {
+                    const ink2_v8 u = ink2_load8<T>(x + xo[2 * t] + kx);
+                    const ink2_v8 v = ink2_load8<T>(x + xo[2 * t + 1] + kx);
+                    simdgroup_float8x8 B0, B1, B2, B3;
+                    B0.thread_elements()[0] = pick ? u.lo.y : u.lo.x;
+                    B0.thread_elements()[1] = pick ? v.lo.y : v.lo.x;
+                    B1.thread_elements()[0] = pick ? u.lo.w : u.lo.z;
+                    B1.thread_elements()[1] = pick ? v.lo.w : v.lo.z;
+                    B2.thread_elements()[0] = pick ? u.hi.y : u.hi.x;
+                    B2.thread_elements()[1] = pick ? v.hi.y : v.hi.x;
+                    B3.thread_elements()[0] = pick ? u.hi.w : u.hi.z;
+                    B3.thread_elements()[1] = pick ? v.hi.w : v.hi.z;
+                    simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    simdgroup_multiply_accumulate(part, A0, B0, part);
+                    simdgroup_multiply_accumulate(part, A1, B1, part);
+                    simdgroup_multiply_accumulate(part, A2, B2, part);
+                    simdgroup_multiply_accumulate(part, A3, B3, part);
+                    acc[t].thread_elements()[0] =
+                        fma(sc, part.thread_elements()[0], acc[t].thread_elements()[0]);
+                    acc[t].thread_elements()[1] =
+                        fma(sc, part.thread_elements()[1], acc[t].thread_elements()[1]);
+                }
+            }
+            for (int t = 0; t < RB; t++) {
+                simdgroup_store(acc[t], mine + t * 64, 8);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int cols = RB * 8;
+            for (int e = int(thread_index_in_threadgroup); e < cols * 8;
+                 e += int(threads_per_threadgroup.x)) {
+                const int nl = e % 8;
+                const int c = (e / 8) % cols;
+                if (c >= R || nl >= valid) {
+                    continue;
+                }
+                const int at = ((c / 8) * 8 + nl) * 8 + (c % 8);
+                float a = buf[at];
+                for (int s = 1; s < SK; s++) {
+                    a += buf[s * 8 * 64 + at];
+                }
+                const uint outRow = tile * 8 + uint(nl);
+                const float biased = float(static_cast<T>(a)) + float(foldBias[outRow]);
+                out[size_t(c) * uint(V) + outRow] = static_cast<T>(biased);
+            }
+            """,
+        header: Inkling2Kernels.header)
+
     /// Exact logits of the listed rows: `rowProduct`'s MMA tile with rows read through the list
     /// (`ink2_mma_tile` with a per-row pointer), split-K partials added in index order, rounded
     /// to T. Writes `[c, row]`.
@@ -746,6 +869,63 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             """)
 
+    /// Active-row masked variant of `selectKernel`: rows `>= activeLen[0]` return token 0, flag 0.
+    private static let selectActiveKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_select_active",
+        inputNames: ["logits", "table", "list", "count", "activeLen"],
+        outputNames: ["token", "flag"],
+        source: """
+            const uint r = threadgroup_position_in_grid.x;
+            const uint tid = thread_index_in_threadgroup;
+            const uint activeR = uint(max(1, min(int(logits_shape[0]), activeLen[0])));
+            if (r >= activeR) {
+                if (tid == 0) {
+                    token[r] = 0;
+                    flag[r] = 0;
+                }
+                return;
+            }
+            const uint total = count[0];
+            float best = -INFINITY;
+            uint index = 0xFFFFFFFFu;
+            uint firstNaN = 0xFFFFFFFFu;
+            for (uint i = tid; i < total; i += THREADS) {
+                const uint j = list[i];
+                const ushort b = as_type<ushort>(logits[size_t(r) * N + j]);
+                const float f = table[b];
+                if (isnan(f)) {
+                    firstNaN = min(firstNaN, j);
+                } else if (f > best || (f == best && j < index)) {
+                    best = f;
+                    index = j;
+                }
+            }
+            threadgroup float bests[THREADS];
+            threadgroup uint indices[THREADS];
+            threadgroup uint nans[THREADS];
+            bests[tid] = best;
+            indices[tid] = index;
+            nans[tid] = firstNaN;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint half_ = THREADS / 2; half_ > 0; half_ >>= 1) {
+                if (tid < half_) {
+                    const float ob = bests[tid + half_];
+                    const uint oi = indices[tid + half_];
+                    if (ob > bests[tid] || (ob == bests[tid] && oi < indices[tid])) {
+                        bests[tid] = ob;
+                        indices[tid] = oi;
+                    }
+                    nans[tid] = min(nans[tid], nans[tid + half_]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0) {
+                const bool bad = nans[0] != 0xFFFFFFFFu;
+                token[r] = int(bad ? nans[0] : indices[0]);
+                flag[r] = bad ? 1 : 0;
+            }
+            """)
+
     // MARK: Launches
 
     /// Research and tests: when true, every launch records the MLX library it needs in
@@ -806,17 +986,30 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             let b8 = proxyBounds(hidden, proxy: .int8)
             let b6 = proxyBounds(hidden, proxy: .int6, rows: (all, n))
             let d6 = proxyDot(hidden)
-            eval(g.tokens, g.nonFinite, race.tokens, race.nonFinite, b8.lower, b6.upper, d6)
+            if r <= 8 {
+                let zeroBias = MLXArray.zeros([rows], dtype: .bfloat16)
+                let d6b = proxyDotWithBias(hidden, foldBias: zeroBias, vocabSize: rows)
+                let gActive = greedy(hidden, activeRows: MLXArray([Int32(r)]))
+                eval(
+                    g.tokens, g.nonFinite, gActive.tokens, gActive.nonFinite, race.tokens,
+                    race.nonFinite, b8.lower, b6.upper, d6, d6b)
+            } else {
+                eval(g.tokens, g.nonFinite, race.tokens, race.nonFinite, b8.lower, b6.upper, d6)
+            }
         }
     }
 
     // MARK: Selection
 
     /// `hidden`: `[R, K]` bf16 final-norm rows (1 <= R <= 64). Greedy tokens of the full product.
-    public func greedy(_ hidden: MLXArray) -> Selection { greedyDetailed(hidden).selection }
+    /// When `activeRows` (`[1]` int32) is provided, rows `>= activeRows[0]` are excluded from
+    /// candidate compaction and return token 0 / flag 0 cleanly.
+    public func greedy(_ hidden: MLXArray, activeRows: MLXArray? = nil) -> Selection {
+        greedyDetailed(hidden, activeRows: activeRows).selection
+    }
 
     /// `greedy` plus the exact-stage logits `[R, N]` (valid at the listed rows) and that list.
-    func greedyDetailed(_ hidden: MLXArray) -> (
+    func greedyDetailed(_ hidden: MLXArray, activeRows: MLXArray? = nil) -> (
         selection: Selection, exact: MLXArray, list: MLXArray, count: MLXArray
     ) {
         precondition(
@@ -832,18 +1025,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             codes6, scales6, bound6, bits: 6, hidden, norm, list: empty, count: empty, listed: false
         )
         let tau6 = lo6.max(axis: -1)
-        let (list1, count1) = compact(hi6, tau6)
+        let (list1, count1) = compact(hi6, tau6, activeRows: activeRows)
 
         // Stage 2: int8 bounds for the stage-1 rows.
         let (lo8, hi8) = bounds(
             codes8, scales8, bound8, bits: 8, hidden, norm, list: list1, count: count1, listed: true
         )
         let tau8 = maximum(tau6, lo8.max(axis: -1))
-        let (list2, count2) = compact(hi8, tau8)
+        let (list2, count2) = compact(hi8, tau8, activeRows: activeRows)
 
         // Stage 3: exact logits of the remaining rows; the first maximum.
         let exact = exactLogits(hidden, list: list2, count: count2)
-        let picked = firstMaximum(exact, list: list2, count: count2)
+        let picked = firstMaximum(exact, list: list2, count: count2, activeRows: activeRows)
         let selection = Selection(
             tokens: picked.tokens, nonFinite: picked.flags,
             candidateCounts: concatenated([count1, count2], axis: 0))
@@ -870,16 +1063,28 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     }
 
     /// Per row: the first maximum of the softcapped listed logits and the non-finite flag.
-    private func firstMaximum(_ exact: MLXArray, list: MLXArray, count: MLXArray) -> (
+    private func firstMaximum(
+        _ exact: MLXArray, list: MLXArray, count: MLXArray, activeRows: MLXArray? = nil
+    ) -> (
         tokens: MLXArray, flags: MLXArray
     ) {
         let r = exact.dim(0)
-        let out = Self.launch(
-            Self.selectKernel, "selectKernel",
-            [exact, softcapTable, list, count],
-            template: [("N", rows), ("THREADS", 256)],
-            grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[r], [r]], outputDTypes: [.int32, .int32])
+        let out: [MLXArray]
+        if let activeRows {
+            out = Self.launch(
+                Self.selectActiveKernel, "selectActiveKernel",
+                [exact, softcapTable, list, count, activeRows],
+                template: [("N", rows), ("THREADS", 256)],
+                grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[r], [r]], outputDTypes: [.int32, .int32])
+        } else {
+            out = Self.launch(
+                Self.selectKernel, "selectKernel",
+                [exact, softcapTable, list, count],
+                template: [("N", rows), ("THREADS", 256)],
+                grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[r], [r]], outputDTypes: [.int32, .int32])
+        }
         return (out[0], out[1])
     }
 
@@ -948,13 +1153,25 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         return (out[0], out[1])
     }
 
-    private func compact(_ hi: MLXArray, _ tau: MLXArray) -> (MLXArray, MLXArray) {
-        let out = Self.launch(
-            Self.compactKernel, "compactKernel",
-            [hi, tau],
-            template: [("N", rows)],
-            grid: ((rows + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32], initValue: 0)
+    private func compact(
+        _ hi: MLXArray, _ tau: MLXArray, activeRows: MLXArray? = nil
+    ) -> (MLXArray, MLXArray) {
+        let out: [MLXArray]
+        if let activeRows {
+            out = Self.launch(
+                Self.compactActiveKernel, "compactActiveKernel",
+                [hi, tau, activeRows],
+                template: [("N", rows)],
+                grid: ((rows + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32], initValue: 0)
+        } else {
+            out = Self.launch(
+                Self.compactKernel, "compactKernel",
+                [hi, tau],
+                template: [("N", rows)],
+                grid: ((rows + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32], initValue: 0)
+        }
         return (out[0], out[1])
     }
 
@@ -1284,6 +1501,29 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             outputShapes: [[r, rows]], outputDTypes: [.bfloat16])[0]
     }
 
+    /// Single-pass int6 proxy dot product fused with `+ foldBias[row]` over `[0, vocabSize)`,
+    /// outputting `[R, vocabSize]` bf16 for fused Markov candidate selection.
+    public func proxyDotWithBias(
+        _ hidden: MLXArray, foldBias: MLXArray, vocabSize: Int
+    ) -> MLXArray {
+        precondition(
+            hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
+                && (1 ... 64).contains(hidden.dim(0)) && vocabSize > 0 && vocabSize <= rows,
+            "proxyDotWithBias needs bf16 [1...64, K] and valid vocabSize")
+        let r = hidden.dim(0)
+        let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
+        let sk = Inkling2Kernels.splitK(columns)
+        let groups = (vocabSize + 7) / 8
+        return Self.launch(
+            Self.proxyDotWithBiasKernel, "proxyDotWithBiasKernel",
+            [codes6, scales6, hidden, foldBias],
+            template: [
+                ("T", DType.bfloat16), ("K", columns), ("V", vocabSize), ("RB", rb), ("SK", sk),
+            ],
+            grid: (groups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+            outputShapes: [[r, vocabSize]], outputDTypes: [.bfloat16])[0]
+    }
+
     /// The vocabulary rows j with `upper[r, j] >= threshold[r]` for some row r (`[R, N]` and `[R]`
     /// float32), as a device list: `indices` `[N]` uint32 (any order; the first `count[0]` are
     /// valid) and `count` `[1]` uint32. No host round trip.
@@ -1493,9 +1733,19 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
             request.vocabularySize == lmHead.weight.dim(0),
             let head = certifiedHeadIfSupported()
         else { return nil }
-        let selection = head.select(
-            hidden.dim(1) == 1 ? hidden[0..., 0, 0...] : hidden.reshaped(request.rows, hidden.dim(2)),
-            greedy: request.greedy, temperature: request.temperature, noise: request.noise)
+        let flatHidden =
+            hidden.dim(1) == 1
+            ? hidden[0..., 0, 0...] : hidden.reshaped(request.rows, hidden.dim(2))
+        let selection: Inkling2CertifiedHead.Selection
+        if !request.greedy.contains(false), let activeRows = CBv2MTPActiveVerifyLength.current?.value,
+            request.rows >= 2
+        {
+            selection = head.greedy(flatHidden, activeRows: activeRows)
+        } else {
+            selection = head.select(
+                flatHidden, greedy: request.greedy, temperature: request.temperature,
+                noise: request.noise)
+        }
         request.fulfill(
             tokens: selection.tokens, nonFinite: selection.nonFinite,
             candidateCounts: selection.candidateCounts)

@@ -46,6 +46,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    /// Single-kernel `B_max`-pruned fused Markov chain + zero-sync adaptive verify depth
+    /// (`DARKBLOOM_INKLING2_DSPARK_FUSED_MARKOV=0` disables).
+    static let fusedMarkovEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSED_MARKOV"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     /// Opt-in switches: "1", "true", "on" or "yes" turn one on; unset is off.
     static func environmentSwitch(_ name: String) -> Bool {
         let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
@@ -160,6 +168,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         self.verificationMode = requiredVerificationMode
         self.perRowCommit = commitsAcceptedPrefixPerRow
         self.speculativeBatch = maximumSpeculativeBatch
+        if Self.fusedMarkovEnabled {
+            model.warmFusedMarkov(head: folded, maxDepth: self.draftLimit)
+        }
     }
 
     var configuration: Inkling2DSparkConfiguration { model.configuration }
@@ -266,6 +277,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var plan: Inkling2DSparkMarkovPlan?
         var markovState: MLXArray?
         var blockHidden: MLXArray?
+        var lastActiveVerifyLength: MLXArray?
         var roots: [MLXArray] = []
         /// Set by `discardRound`: the cache already holds the seed's position.
         var seedWritten = false
@@ -537,58 +549,72 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 anchors: anchors, positions: positions, contexts: contexts,
                 lastPositions: 1 ..< (depth + 1))
         }
-        let plan = model.markovPlan(
-            rows: block,
-            markovFeatures: model.markovFeatures(
-                concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth)),
-            head: head)
-        if Self.pipelinedSubmission {
-            // The engine's round submission joins these; nothing waits here.
-            asyncEval(
-                [block, plan.context] + states.flatMap(\.arrays)
-                    + [plan.baseLogits, plan.lower, plan.upper].compactMap { $0 })
-        }
+        let markovFeatures = model.markovFeatures(
+            concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth))
         let result: MLXArray
-        if let selection {
-            // Full draft logits per step: the certified plan keeps no base
-            // logits, so its rows take one full product here.
-            let base =
-                plan.baseLogits
-                ?? Inkling2DSparkModel.baseProduct(
-                    block.reshaped(batch * depth, c.hiddenSize),
-                    head.unembedding
-                ).reshaped(batch, depth, -1)
-            var markov = model.initialMarkovState(batch: batch)
-            var previous = seeds.reshaped(batch)
-            var drafts: [MLXArray] = []
-            for step in 0 ..< depth {
-                let next = model.markovStep(
-                    state: markov, previous: previous, context: plan.context[0..., step, 0...])
-                markov = next.state
-                let logits = model.draftLogits(
-                    base: base[0..., step, 0...], latent: next.latent, head: head)
-                previous =
-                    selection.propose(logits, step: step)?.asType(.int32)
-                    ?? argMax(logits, axis: -1).asType(.int32)
-                drafts.append(previous)
+        if selection == nil, Self.fusedMarkovEnabled,
+            model.canRunFusedMarkov(head: head, block: block)
+        {
+            let fused = model.fusedMarkovDraft(
+                rows: block, markovFeatures: markovFeatures, seeds: seeds.reshaped(batch),
+                head: head)
+            result = fused.draftIDs
+            for s in states { s.lastActiveVerifyLength = nil }
+            if batch == 1, let activeLen = fused.activeLen {
+                states[0].lastActiveVerifyLength = activeLen
+                states[0].roots.append(activeLen)
             }
-            result = stacked(drafts, axis: 1)
-            coupledRoundCountForTesting += 1
-        } else if Self.compiledChainEnabled, let base = plan.baseLogits {
-            result = compiledChain([plan.context, seeds.reshaped(batch), base])[0]
         } else {
-            var markov = model.initialMarkovState(batch: batch)
-            var previous = seeds.reshaped(batch)
-            var drafts: [MLXArray] = []
-            for step in 0 ..< depth {
-                let next = model.markovStep(
-                    state: markov, previous: previous, context: plan.context[0..., step, 0...])
-                markov = next.state
-                previous = model.draftTokens(
-                    plan: plan, step: step, latent: next.latent, head: head)
-                drafts.append(previous)
+            for s in states { s.lastActiveVerifyLength = nil }
+            let plan = model.markovPlan(
+                rows: block, markovFeatures: markovFeatures, head: head)
+            if Self.pipelinedSubmission {
+                // The engine's round submission joins these; nothing waits here.
+                asyncEval(
+                    [block, plan.context] + states.flatMap(\.arrays)
+                        + [plan.baseLogits, plan.lower, plan.upper].compactMap { $0 })
             }
-            result = stacked(drafts, axis: 1)
+            if let selection {
+                // Full draft logits per step: the certified plan keeps no base
+                // logits, so its rows take one full product here.
+                let base =
+                    plan.baseLogits
+                    ?? Inkling2DSparkModel.baseProduct(
+                        block.reshaped(batch * depth, c.hiddenSize),
+                        head.unembedding
+                    ).reshaped(batch, depth, -1)
+                var markov = model.initialMarkovState(batch: batch)
+                var previous = seeds.reshaped(batch)
+                var drafts: [MLXArray] = []
+                for step in 0 ..< depth {
+                    let next = model.markovStep(
+                        state: markov, previous: previous, context: plan.context[0..., step, 0...])
+                    markov = next.state
+                    let logits = model.draftLogits(
+                        base: base[0..., step, 0...], latent: next.latent, head: head)
+                    previous =
+                        selection.propose(logits, step: step)?.asType(.int32)
+                        ?? argMax(logits, axis: -1).asType(.int32)
+                    drafts.append(previous)
+                }
+                result = stacked(drafts, axis: 1)
+                coupledRoundCountForTesting += 1
+            } else if Self.compiledChainEnabled, let base = plan.baseLogits {
+                result = compiledChain([plan.context, seeds.reshaped(batch), base])[0]
+            } else {
+                var markov = model.initialMarkovState(batch: batch)
+                var previous = seeds.reshaped(batch)
+                var drafts: [MLXArray] = []
+                for step in 0 ..< depth {
+                    let next = model.markovStep(
+                        state: markov, previous: previous, context: plan.context[0..., step, 0...])
+                    markov = next.state
+                    previous = model.draftTokens(
+                        plan: plan, step: step, latent: next.latent, head: head)
+                    drafts.append(previous)
+                }
+                result = stacked(drafts, axis: 1)
+            }
         }
         for s in states {
             s.stagedInputCount = depth
@@ -660,6 +686,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.plan = nil
         s.markovState = nil
         s.blockHidden = nil
+        s.lastActiveVerifyLength = nil
         s.roots = []
     }
 
@@ -676,6 +703,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.prefixContext = nil
         s.committedInputCount = 0
         s.released = true
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPAdaptiveVerifyLengthDrafter {
+    public func activeVerifyLength(for requestStates: [any CBv2MTPRequestState]) -> MLXArray? {
+        guard requestStates.count == 1 else { return nil }
+        return state(requestStates[0]).lastActiveVerifyLength
     }
 }
 
