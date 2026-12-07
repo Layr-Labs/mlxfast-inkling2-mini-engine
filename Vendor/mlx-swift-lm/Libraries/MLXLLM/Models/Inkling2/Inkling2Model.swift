@@ -101,7 +101,25 @@ public final class Inkling2TextModel: Module {
 
     /// `norm(final_input(blocks, hidden))` in the model dtype of `hidden`.
     public func finalNorm(blocks: [MLXArray], hidden: MLXArray, dtype: DType) -> MLXArray {
-        norm(finalInput(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...]).asType(dtype)
+        if Inkling2RowExact.active, Inkling2Kernels.fusedLayerActive,
+            hidden.ndim >= 2, Inkling2Kernels.supportsActivation(dtype),
+            Inkling2Kernels.supportsActivation(norm.weight.dtype),
+            (hidden.dtype == dtype || hidden.dtype == .float32),
+            blocks.count <= 6, blocks.allSatisfy({ $0.dtype == dtype && $0.shape == hidden.shape })
+        {
+            let h = hidden.dim(-1)
+            let rows = hidden.size / h
+            if h % 32 == 0, rows > 0 {
+                let out = Inkling2Kernels.rowMix(
+                    partial: hidden.reshaped(rows, h), convolved: nil,
+                    blocks: blocks.map { $0.reshaped(rows, h) },
+                    queries: finalInput.query.asType(.float32),
+                    norms: [norm.weight], gates: false, messages: nil, msg0: 0,
+                    eps: norm.eps, dtype: dtype, rows: rows, hidden: h)[0]
+                return out.squeezed(axis: 0).reshaped(hidden.shape)
+            }
+        }
+        return norm(finalInput(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...]).asType(dtype)
     }
 
     /// `visitOutput` receives each visit's output as it is produced.
@@ -138,16 +156,29 @@ public final class Inkling2TextModel: Module {
             hidden = preLoopHidden
             blocks = preLoopBlocks
             // Row-exact steps take every loop layer's messages from one kernel
-            // launch per pass (decode kernels); otherwise each layer's messages when it
-            // runs (bit-identical to slicing all of them).
+            // launch per pass (decode kernels). Prefill chunks up to 1024 tokens
+            // also compute all loop layers' messages in one batched
+            // Inkling2ResidualMix launch (bit-identical to per-layer calls,
+            // reading and normalizing the previous states once instead of 12x).
             let precomputed =
                 Inkling2RowExact.active
                 ? Inkling2Kernels.loopMessages(
                     queries: messageInput.query, blocks: previousBlocks, partial: previousHidden)
                 : nil
+            let tokenCount = inputs.dim(0) * inputs.dim(1)
+            let precomputedPrefill: MLXArray? =
+                (precomputed == nil && !Inkling2RowExact.active
+                    && tokenCount > 16 && tokenCount <= 1024
+                    && Inkling2ResidualMix.supported(
+                        queries: messageInput.query, states: previousBlocks + [previousHidden]))
+                ? messageInput(blocks: previousBlocks, partial: previousHidden)
+                : nil
             for (i, layer) in (c.loop.coreStart ..< c.loop.coreEnd).enumerated() {
                 let messages =
                     precomputed.map { Inkling2Kernels.plane($0, i) }
+                    ?? precomputedPrefill.map {
+                        $0[.ellipsis, i ..< i + 1, 0..., 0...].squeezed(axis: -3)
+                    }
                     ?? messageInput(layer: i, blocks: previousBlocks, partial: previousHidden)
                 run(layer, pass: pass, messages: messages)
             }
@@ -208,18 +239,6 @@ public final class Inkling2Model: Module, LLMModel {
         }
     }
 
-    /// `logits(hidden)` at the last position, `[B, 1, vocabulary]`, from the
-    /// product of the last `promptHeadRows` positions.
-    func lastPromptLogits(_ hidden: MLXArray) -> MLXArray {
-        Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
-            let tail = hidden[0..., (hidden.dim(1) - Self.promptHeadRows)..., 0...]
-            let product = Inkling2RowExact.linear(lmHead, tail, prefillBlockRows: 64)
-            return Inkling2Math.softcap(
-                product[0..., (Self.promptHeadRows - 1)..., 0...].asType(.float32),
-                configuration.text.finalLogitSoftcap)
-        }
-    }
-
     /// `embed_norm(embed(tokens))` in the model dtype: the hidden state entering layer 0.
     public func scaledInputEmbeddings(_ tokens: MLXArray) -> MLXArray {
         model.embed(tokens)
@@ -263,9 +282,13 @@ public final class Inkling2Model: Module, LLMModel {
     public func newCache(parameters: GenerateParameters?) -> [KVCache] { [] }
 
     /// `LanguageModel.prepare()`: concatenated attention projections and
-    /// message gates per layer (`Inkling2DecoderLayer.prepareForInference`).
+    /// message gates per layer (`Inkling2DecoderLayer.prepareForInference`),
+    /// plus exact BF16 router weight copies for prefill.
     public func prepare() throws {
-        for layer in model.layers { layer.prepareForInference() }
+        for layer in model.layers {
+            layer.prepareForInference()
+            _ = Inkling2ExactFP32.exactWeight(layer.mlp.router.weight)
+        }
     }
 
     /// A parameter update anywhere below drops the concatenated projections

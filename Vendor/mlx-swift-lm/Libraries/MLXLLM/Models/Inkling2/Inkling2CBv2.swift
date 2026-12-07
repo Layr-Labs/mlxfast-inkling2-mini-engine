@@ -113,6 +113,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
     let capturesPositions: Bool
     private var inputs: [Int: [MLXArray]] = [:]
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
+    private(set) var stagedRoots: [MLXArray] = []
 
     init(
         configuration: Inkling2TextConfiguration, caches: [any CBv2AttendingLayerCache],
@@ -192,12 +193,18 @@ final class Inkling2EngineStepState: Inkling2StepState {
             for (row, evaluation) in recurrentState.enumerated() {
                 if capturesPositions {
                     let rows = (row * length) ..< ((row + 1) * length)
+                    let c = conv[rows]
+                    let s = ssm[rows]
+                    stagedRoots.append(c)
+                    stagedRoots.append(s)
                     try evaluation.stageCaptured(
-                        modelLayerIndex: slot, conv: conv[rows], ssm: ssm[rows], positions: length)
+                        modelLayerIndex: slot, conv: c, ssm: s, positions: length)
                 } else {
-                    try evaluation.stage(
-                        modelLayerIndex: slot, conv: conv[row ..< row + 1],
-                        ssm: ssm[row ..< row + 1])
+                    let c = conv[row ..< row + 1]
+                    let s = ssm[row ..< row + 1]
+                    stagedRoots.append(c)
+                    stagedRoots.append(s)
+                    try evaluation.stage(modelLayerIndex: slot, conv: c, ssm: s)
                 }
             }
         } catch {
@@ -221,8 +228,11 @@ final class Inkling2EngineStepState: Inkling2StepState {
                 [all[.postAttention]!.state, all[.postMLP]!.state], axis: -1
             ).asType(dtype)
             for (row, evaluation) in recurrentState.enumerated() {
-                try evaluation.stage(
-                    modelLayerIndex: slot, conv: conv[row ..< row + 1], ssm: ssm[row ..< row + 1])
+                let c = conv[row ..< row + 1]
+                let s = ssm[row ..< row + 1]
+                stagedRoots.append(c)
+                stagedRoots.append(s)
+                try evaluation.stage(modelLayerIndex: slot, conv: c, ssm: s)
             }
         } catch {
             preconditionFailure("Inkling2 CBv2 recurrent stage failed at slot \(slot): \(error)")
@@ -318,14 +328,42 @@ extension Inkling2Model {
         let embeddings = inputEmbedding ?? model.embed(tokens)
         Inkling2Diagnostics.step(
             self, Inkling2PrefillStep.active ? "prefill" : "forward", embeddings.dim(1))
+        let attending = attendingCaches(cache)
         let state = Inkling2EngineStepState(
-            configuration: configuration.text, caches: attendingCaches(cache),
+            configuration: configuration.text, caches: attending,
             recurrentState: recurrentState, length: embeddings.dim(1), positionIds: positionIds,
             core: pagedAttentionCore, dtype: activationDType,
             capturesPositions: capturesPositions)
-        return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
+        let result = Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
             model(embeddings: embeddings, state: state, capture: capture)
         }
+        // Commit prefill by operation count instead of MLX's default 50 MB
+        // distinct-input cap (each MoE layer's NVFP4 weights are ~650 MB, which
+        // otherwise flushes a command buffer on almost every layer and stalls on
+        // the in-flight buffer limit). Submitting asynchronously here covers
+        // cbv2RecurrentPrefill, cbv2ForwardWithHiddenForPrefill, and cbv2Forward.
+        if Inkling2PrefillStep.active, embeddings.dim(1) > 16, Inkling2Diagnostics.section == nil,
+            let limits = Self.prefillCommandBufferLimits,
+            !attending.contains(where: {
+                ($0 as? any CBv2Qwen4GatheredCache)?.qwen4HasWriteFault == true
+            })
+        {
+            var roots: [MLXArray] = [result.hidden]
+            roots.reserveCapacity(1 + result.captured.count + state.stagedRoots.count + 4)
+            roots.append(contentsOf: result.captured.values)
+            roots.append(contentsOf: state.stagedRoots)
+            var seen = Set<ObjectIdentifier>()
+            for layerCache in attending {
+                guard let kv = layerCache as? any KVCache else { continue }
+                for arr in kv.innerState() where seen.insert(ObjectIdentifier(arr)).inserted {
+                    roots.append(arr)
+                }
+            }
+            GPU.withCommandBufferLimits(limits) {
+                asyncEval(roots)
+            }
+        }
+        return result
     }
 
     /// The drafter's view of a CBv2 step: logits plus the hidden states of
@@ -377,38 +415,27 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
         return capabilities
     }
 
-    /// A whole-prompt forward (more than `promptHeadRows` positions) returns
-    /// the logits of its last position only, `[B, 1, vocabulary]`: its callers
-    /// (the teacher-forced stepper, an engine prompt step without narrowing)
-    /// read that row and nothing else. Decode steps and verify windows keep
-    /// one row per position.
     public func cbv2Forward(
         _ tokens: MLXArray, caches: [KVCache], recurrentState: [CBv2RecurrentStateEvaluation]
     ) -> MLXArray {
-        Inkling2RowExact.$active.withValue(Self.rowExact(tokens, nil)) {
-            let hidden = cbv2Hidden(
-                tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
-                positionIds: nil
-            ).hidden
-            return hidden.dim(1) > Self.promptHeadRows ? lastPromptLogits(hidden) : logits(hidden)
-        }
+        cbv2Forward(tokens, caches: caches, recurrentState: recurrentState, positionIds: nil)
     }
-
-    /// Rows of the vocabulary product behind a prompt's last position: enough
-    /// that MLX keeps the matrix kernel of the whole-prompt product (a lone
-    /// row would take the matrix-vector kernel).
-    static let promptHeadRows = 64
 
     public func cbv2Forward(
         _ tokens: MLXArray, caches: [KVCache], recurrentState: [CBv2RecurrentStateEvaluation],
         positionIds: MLXArray?
     ) -> MLXArray {
-        Inkling2RowExact.$active.withValue(Self.rowExact(tokens, nil)) {
-            logits(
-                cbv2Hidden(
+        let isRowExact = Self.rowExact(tokens, nil)
+        let isPrefill = !isRowExact
+        return Inkling2RowExact.$active.withValue(isRowExact) {
+            Inkling2PrefillStep.$active.withValue(isPrefill) {
+                let hidden = cbv2Hidden(
                     tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
                     positionIds: positionIds
-                ).hidden)
+                ).hidden
+                return logits(
+                    isPrefill ? hidden[0..., (hidden.dim(1) - 1)..., 0...] : hidden)
+            }
         }
     }
 
@@ -498,6 +525,23 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     /// `DARKBLOOM_INKLING2_MTP_CB_OPS` overrides it; 0 keeps MLX's defaults.
     static let mtpCommandBufferOperations = commandBufferOperations(
         ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey])
+
+    static let prefillCommandBufferOperationsKey = "DARKBLOOM_INKLING2_PREFILL_CB_OPS"
+
+    /// Operations per prefill command buffer: 128 (~7 layers per commit,
+    /// ignoring the 50 MB distinct-input cap that otherwise commits every MoE
+    /// layer). `DARKBLOOM_INKLING2_PREFILL_CB_OPS` overrides it; 0 disables.
+    static let prefillCommandBufferOperations: Int? = {
+        let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey]
+        guard let raw, let value = Int(raw) else { return 128 }
+        return value > 0 ? value : nil
+    }()
+
+    static var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        prefillCommandBufferOperations.map {
+            GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
+        }
+    }
 
     /// A whole number of operations; 0 or less is nil (MLX's defaults); unset
     /// or anything else is 400.

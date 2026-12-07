@@ -448,11 +448,12 @@ extension Inkling2Kernels {
     /// `DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT`.
     nonisolated(unsafe) static var expertGroupTileAt = expertGroupKnob(
         "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 4)
-    /// Fewest rows of a step the blocked grouped GEMVs take: smaller steps
-    /// keep the grouped GEMVs without blocks (measured as good or better up
-    /// to 8 rows). `DARKBLOOM_INKLING2_EXPERT_GROUP_FROM`.
+    /// Fewest rows of a step the blocked grouped GEMVs take: 2 (default, so
+    /// verify windows of 2 to 8 rows share NVFP4/MXFP8 weight decodes across
+    /// colliding pairs and dispatch >= tileAt pairs as MMA tiles).
+    /// `DARKBLOOM_INKLING2_EXPERT_GROUP_FROM`.
     nonisolated(unsafe) static var expertGroupBlockFrom = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_GROUP_FROM", default: 9)
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_FROM", default: 2)
     /// Most rows of a step the blocked grouped GEMVs take (the tiles take
     /// larger steps). `DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS`.
     nonisolated(unsafe) static var expertGroupBlockRows = expertGroupKnob(
@@ -772,10 +773,177 @@ extension Inkling2Kernels {
                 ink2e_inorder_pairs<3, 3, T, WT, R, NB>(xr, cur, sa, sb, acc);
             }
 
+            // Two E4M3 bytes for k-slot pair (J, Q) of one MXFP8 superblock as
+            // FP32 times 2^-8 (ink2e_decode's values before the E8M0 block scale).
+            template <int J, int Q, typename WT>
+            inline float2 ink2e_mxfp8_pair(thread const ink2e_sb<WT, 2>& sb) {
+                constexpr int QVEC = Q / 2;
+                constexpr int QCOMP = (Q & 1) * 2 + (J / 2);
+                const uint w = ink2e_word<QCOMP>(sb.q[QVEC]);
+                const uint u16 = (J & 1) ? (w >> 16) : w;
+                const uint packed = (u16 & 0x00FFu) | ((u16 & 0xFF00u) << 8);
+                return ink2_e4m3_pair(packed);
+            }
+
+            // K-slot pair (J, Q) of one MXFP8 superblock for R rows against one
+            // input row: ink2e_decode's values and the two FMAs per row in order.
+            template <int J, int Q, typename T, typename WT, int R>
+            inline void ink2e_mxfp8_inorder_pair(
+                uint4 xq, thread const ink2e_sb<WT, 2>* cur, thread const float* sc,
+                thread float* acc) {
+                const float2 xv = ink2e_pair<T>(ink2e_word<J>(xq));
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+                    const float2 w = ink2e_mxfp8_pair<J, Q, WT>(cur[r]) * sc[r];
+                    acc[r] = fma(w.x, xv.x, acc[r]);
+                    acc[r] = fma(w.y, xv.y, acc[r]);
+                }
+            }
+
+            // One MXFP8 superblock of R chains decoded in k-slot order: the same
+            // FMAs as decode-first without keeping wv[R][32] or xv[32].
+            template <typename T, typename WT, int R>
+            inline void ink2e_mxfp8_inorder_step(
+                thread const uint4* xr, thread const ink2e_sb<WT, 2>* cur, thread float* acc) {
+                float sc[R];
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+                    sc[r] = as_type<float>((cur[r].s + 8u) << 23);
+                }
+                ink2e_mxfp8_inorder_pair<0, 0, T, WT, R>(xr[0], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<0, 1, T, WT, R>(xr[1], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<0, 2, T, WT, R>(xr[2], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<0, 3, T, WT, R>(xr[3], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<1, 0, T, WT, R>(xr[0], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<1, 1, T, WT, R>(xr[1], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<1, 2, T, WT, R>(xr[2], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<1, 3, T, WT, R>(xr[3], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<2, 0, T, WT, R>(xr[0], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<2, 1, T, WT, R>(xr[1], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<2, 2, T, WT, R>(xr[2], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<2, 3, T, WT, R>(xr[3], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<3, 0, T, WT, R>(xr[0], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<3, 1, T, WT, R>(xr[1], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<3, 2, T, WT, R>(xr[2], cur, sc, acc);
+                ink2e_mxfp8_inorder_pair<3, 3, T, WT, R>(xr[3], cur, sc, acc);
+            }
+
+            // K-slot pair (J, Q) of one MXFP8 superblock for R rows against NB
+            // input rows in registers: each weight pair decoded once.
+            template <int J, int Q, typename T, typename WT, int R, int NB>
+            inline void ink2e_mxfp8_inorder_pairs(
+                thread const uint4* xr, thread const ink2e_sb<WT, 2>* cur, thread const float* sc,
+                thread float* acc) {
+                float2 w[R];
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+                    w[r] = ink2e_mxfp8_pair<J, Q, WT>(cur[r]) * sc[r];
+                }
+                #pragma unroll
+                for (int p = 0; p < NB; p++) {
+                    const float2 xv = ink2e_pair<T>(ink2e_word<J>(xr[p * 4 + Q]));
+                    #pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        acc[p * R + r] = fma(w[r].x, xv.x, acc[p * R + r]);
+                        acc[p * R + r] = fma(w[r].y, xv.y, acc[p * R + r]);
+                    }
+                }
+            }
+
+            template <typename T, typename WT, int R, int NB>
+            inline void ink2e_mxfp8_inorder_block(
+                thread const uint4* xr, thread const ink2e_sb<WT, 2>* cur, thread float* acc) {
+                float sc[R];
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+                    sc[r] = as_type<float>((cur[r].s + 8u) << 23);
+                }
+                ink2e_mxfp8_inorder_pairs<0, 0, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<0, 1, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<0, 2, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<0, 3, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<1, 0, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<1, 1, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<1, 2, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<1, 3, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<2, 0, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<2, 1, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<2, 2, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<2, 3, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<3, 0, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<3, 1, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<3, 2, T, WT, R, NB>(xr, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs<3, 3, T, WT, R, NB>(xr, cur, sc, acc);
+            }
+
+            // K-slot pair (J, Q) of one MXFP8 superblock for R rows against NB
+            // input rows read from memory: each weight pair decoded once.
+            template <int J, int Q, typename T, typename WT, int R, int NB>
+            inline void ink2e_mxfp8_inorder_pairs_mem(
+                const device T* x, thread const uint* xo, thread const ink2e_sb<WT, 2>* cur,
+                thread const float* sc, thread float* acc) {
+                float2 w[R];
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+                    w[r] = ink2e_mxfp8_pair<J, Q, WT>(cur[r]) * sc[r];
+                }
+                #pragma unroll
+                for (int p = 0; p < NB; p++) {
+                    const float2 xv =
+                        ink2e_pair<T>(((const device uint*)(x + xo[p]))[Q * 4 + J]);
+                    #pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        acc[p * R + r] = fma(w[r].x, xv.x, acc[p * R + r]);
+                        acc[p * R + r] = fma(w[r].y, xv.y, acc[p * R + r]);
+                    }
+                }
+            }
+
+            template <typename T, typename WT, int R, int NB>
+            inline void ink2e_mxfp8_memory_block(
+                const device T* x, thread const uint* xo, thread const ink2e_sb<WT, 2>* cur,
+                thread float* acc) {
+                float sc[R];
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+                    sc[r] = as_type<float>((cur[r].s + 8u) << 23);
+                }
+                ink2e_mxfp8_inorder_pairs_mem<0, 0, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<0, 1, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<0, 2, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<0, 3, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<1, 0, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<1, 1, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<1, 2, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<1, 3, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<2, 0, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<2, 1, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<2, 2, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<2, 3, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<3, 0, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<3, 1, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<3, 2, T, WT, R, NB>(x, xo, cur, sc, acc);
+                ink2e_mxfp8_inorder_pairs_mem<3, 3, T, WT, R, NB>(x, xo, cur, sc, acc);
+            }
+
+            // Sub-block J of one 16-bit superblock dot product in k-slot order
+            // (matches ink2_row_chain / ink2_mma_tile bit for bit).
+            template <int J, typename T, typename WT>
+            inline float ink2e_router_j(thread const uint4* w4, thread const uint4* x4, float a) {
+                #pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const float2 wv = ink2e_pair<WT>(ink2e_word<J>(w4[q]));
+                    const float2 xv = ink2e_pair<T>(ink2e_word<J>(x4[q]));
+                    a = fma(wv.x, xv.x, a);
+                    a = fma(wv.y, xv.y, a);
+                }
+                return a;
+            }
+
             // Chain `ks` of R consecutive stored rows (from `row0`) against one
             // input row: acc[r] gets ink2_row_chain's value for row r. The next
             // superblock's loads are issued before this one's FMAs. IO 1 (NVFP4
-            // weights, two-byte inputs): the in-order decode; same FMAs.
+            // or MXFP8 weights, two-byte inputs): the in-order decode; same FMAs.
             template <typename T, typename XL, typename WT, int FMT, int K, int SK, int R, int IO>
             inline void ink2e_chains(
                 XL xl, const device WT* row0, const device uchar* srow0, int ks, thread float* acc) {
@@ -804,6 +972,10 @@ extension Inkling2Kernels {
                         uint4 xr[4];
                         xl.raw32(s, xr);
                         ink2e_inorder_step<T, WT, R>(xr, cur, acc);
+                    } else if constexpr (IO == 1 && FMT == 2 && sizeof(T) == 2) {
+                        uint4 xr[4];
+                        xl.raw32(s, xr);
+                        ink2e_mxfp8_inorder_step<T, WT, R>(xr, cur, acc);
                     } else {
                         float xv[32];
                         xl.load32(s, xv);
@@ -985,11 +1157,15 @@ extension Inkling2Kernels {
                     for (int r = 0; r < R; r++) {
                         nxt[r] = ink2e_load<WT, FMT>(row0 + r * rs, srow0 + r * ss, sn);
                     }
-                    if constexpr (IO == 4 && FMT == 1 && sizeof(T) == 2) {
+                    if constexpr (IO == 4 && (FMT == 1 || FMT == 2) && sizeof(T) == 2) {
                         if (np == 1) {
                             uint4 xr[4];
                             ink2e_xdev<T>{x + size_t(int(list[0]) / DIV) * K}.raw32(s, xr);
-                            ink2e_inorder_block<T, WT, R, 1>(xr, cur, acc);
+                            if constexpr (FMT == 1) {
+                                ink2e_inorder_block<T, WT, R, 1>(xr, cur, acc);
+                            } else {
+                                ink2e_mxfp8_inorder_block<T, WT, R, 1>(xr, cur, acc);
+                            }
                         } else {
                             // Pairs past np repeat the last one and are not run.
                             uint xo[MAXP];
@@ -1000,29 +1176,45 @@ extension Inkling2Kernels {
                             }
                             if constexpr (MAXP >= 2) {
                                 if (np == 2) {
-                                    ink2e_memory_block<T, WT, R, 2>(x, xo, cur, acc);
+                                    if constexpr (FMT == 1) {
+                                        ink2e_memory_block<T, WT, R, 2>(x, xo, cur, acc);
+                                    } else {
+                                        ink2e_mxfp8_memory_block<T, WT, R, 2>(x, xo, cur, acc);
+                                    }
                                 }
                             }
                             if constexpr (MAXP >= 3) {
                                 if (np == 3) {
-                                    ink2e_memory_block<T, WT, R, 3>(x, xo, cur, acc);
+                                    if constexpr (FMT == 1) {
+                                        ink2e_memory_block<T, WT, R, 3>(x, xo, cur, acc);
+                                    } else {
+                                        ink2e_mxfp8_memory_block<T, WT, R, 3>(x, xo, cur, acc);
+                                    }
                                 }
                             }
                             if constexpr (MAXP >= 4) {
                                 if (np == 4) {
-                                    ink2e_memory_block<T, WT, R, 4>(x, xo, cur, acc);
+                                    if constexpr (FMT == 1) {
+                                        ink2e_memory_block<T, WT, R, 4>(x, xo, cur, acc);
+                                    } else {
+                                        ink2e_mxfp8_memory_block<T, WT, R, 4>(x, xo, cur, acc);
+                                    }
                                 }
                             }
                         }
-                    } else if constexpr (IO == 3 && FMT == 1 && sizeof(T) == 2) {
+                    } else if constexpr (IO == 3 && (FMT == 1 || FMT == 2) && sizeof(T) == 2) {
                         if (np == 1) {
                             uint4 xr[4];
                             ink2e_xdev<T>{x + size_t(int(list[0]) / DIV) * K}.raw32(s, xr);
-                            ink2e_inorder_block<T, WT, R, 1>(xr, cur, acc);
+                            if constexpr (FMT == 1) {
+                                ink2e_inorder_block<T, WT, R, 1>(xr, cur, acc);
+                            } else {
+                                ink2e_mxfp8_inorder_block<T, WT, R, 1>(xr, cur, acc);
+                            }
                         } else {
                             ink2e_first_block<T, WT, FMT, K, R, MAXP, DIV>(x, list, np, s, cur, acc);
                         }
-                    } else if constexpr (IO == 2 && FMT == 1 && sizeof(T) == 2) {
+                    } else if constexpr (IO == 2 && (FMT == 1 || FMT == 2) && sizeof(T) == 2) {
                         uint4 xr[MAXP * 4];
                         #pragma unroll
                         for (int p = 0; p < MAXP; p++) {
@@ -1032,30 +1224,50 @@ extension Inkling2Kernels {
                             }
                         }
                         if (np == 1) {
-                            ink2e_inorder_block<T, WT, R, 1>(xr, cur, acc);
+                            if constexpr (FMT == 1) {
+                                ink2e_inorder_block<T, WT, R, 1>(xr, cur, acc);
+                            } else {
+                                ink2e_mxfp8_inorder_block<T, WT, R, 1>(xr, cur, acc);
+                            }
                         }
                         if constexpr (MAXP >= 2) {
                             if (np == 2) {
-                                ink2e_inorder_block<T, WT, R, 2>(xr, cur, acc);
+                                if constexpr (FMT == 1) {
+                                    ink2e_inorder_block<T, WT, R, 2>(xr, cur, acc);
+                                } else {
+                                    ink2e_mxfp8_inorder_block<T, WT, R, 2>(xr, cur, acc);
+                                }
                             }
                         }
                         if constexpr (MAXP >= 3) {
                             if (np == 3) {
-                                ink2e_inorder_block<T, WT, R, 3>(xr, cur, acc);
+                                if constexpr (FMT == 1) {
+                                    ink2e_inorder_block<T, WT, R, 3>(xr, cur, acc);
+                                } else {
+                                    ink2e_mxfp8_inorder_block<T, WT, R, 3>(xr, cur, acc);
+                                }
                             }
                         }
                         if constexpr (MAXP >= 4) {
                             if (np == 4) {
-                                ink2e_inorder_block<T, WT, R, 4>(xr, cur, acc);
+                                if constexpr (FMT == 1) {
+                                    ink2e_inorder_block<T, WT, R, 4>(xr, cur, acc);
+                                } else {
+                                    ink2e_mxfp8_inorder_block<T, WT, R, 4>(xr, cur, acc);
+                                }
                             }
                         }
-                    } else if constexpr (IO == 1 && FMT == 1 && sizeof(T) == 2) {
+                    } else if constexpr (IO == 1 && (FMT == 1 || FMT == 2) && sizeof(T) == 2) {
                         #pragma unroll
                         for (int p = 0; p < MAXP; p++) {
                             if (p < np) {
                                 uint4 xr[4];
                                 ink2e_xdev<T>{x + size_t(int(list[p]) / DIV) * K}.raw32(s, xr);
-                                ink2e_inorder_step<T, WT, R>(xr, cur, acc + p * R);
+                                if constexpr (FMT == 1) {
+                                    ink2e_inorder_step<T, WT, R>(xr, cur, acc + p * R);
+                                } else {
+                                    ink2e_mxfp8_inorder_step<T, WT, R>(xr, cur, acc + p * R);
+                                }
                             }
                         }
                     } else {
@@ -1658,9 +1870,9 @@ extension Inkling2Kernels {
         let flags =
             (nvfp4Table ? 100 : 0) + (narrowOperands ? 1000 : 0)
             + (expertInOrderDecode ? 100_000 : 0)
-        // The in-order NVFP4 decode reads the inputs as raw words: two-byte types.
+        // The in-order NVFP4 / MXFP8 decode reads the inputs as raw words: two-byte types.
         func inOrder(_ bank: Inkling2ExpertWeights) -> Bool {
-            expertInOrderDecode && bank.format == .nvfp4
+            expertInOrderDecode && (bank.format == .nvfp4 || bank.format == .mxfp8)
                 && (x.dtype == .bfloat16 || x.dtype == .float16)
         }
 
@@ -1778,9 +1990,12 @@ extension Inkling2Kernels {
             // Work items: gathered in every threadgroup, or once by the `plan` launch.
             let groupPlanned = expertGroupPlanned
             // Items of `tileAt` pairs or more as MMA tiles (threadgroups of eight simdgroups).
+            // Skip the mixed MMA branch when `rows < expertGroupTileAt` (distinct experts per row
+            // guarantees every expert has at most `rows` pairs, avoiding dead TG memory & regs).
             let tileAt =
-                block > 0 && expertGroupTileAt >= 2 && expertSK(hidden) == 8
-                    && expertSK(intermediate) == 8 ? min(expertGroupTileAt, 99) : 0
+                block > 0 && expertGroupTileAt >= 2 && expertGroupTileAt <= rows
+                    && expertSK(hidden) == 8 && expertSK(intermediate) == 8
+                ? min(expertGroupTileAt, 99) : 0
             let maxPairs =
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]
@@ -1858,7 +2073,7 @@ extension Inkling2Kernels {
         let upPF = prefetch(threadgroups: upTiles * slots)
         let upKey = LaunchKey(
             kernel: (planned ? 5 : 4) + (nvfp4Table ? 100 : 0) + (narrowOperands ? 1000 : 0)
-                + (upPF > 1 ? 10_000 : 0),
+                + upPF * 10_000,
             dtype: x.dtype,
             weightType: gateUp.weight.dtype,
             a: gateUp.formatCode, b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
@@ -1877,7 +2092,7 @@ extension Inkling2Kernels {
         let downPF = prefetch(threadgroups: downTiles * slots)
         let downKey = LaunchKey(
             kernel: (planned ? 7 : 6) + (nvfp4Table ? 100 : 0) + (narrowOperands ? 1000 : 0)
-                + (downPF > 1 ? 10_000 : 0),
+                + downPF * 10_000,
             dtype: x.dtype,
             weightType: down.weight.dtype,
             a: down.formatCode, b: hidden, c: intermediate, d: experts, e: topK, f: rows)
@@ -2072,16 +2287,14 @@ extension Inkling2Kernels {
             constexpr int XQ = K * int(sizeof(T)) / 16;
             threadgroup uint4 ink2_w[OPG * RQ];
             threadgroup uint4 ink2_x[XQ];
-            threadgroup uint ink2_arrival;
+            threadgroup uint ink2_arrival[1];
             threadgroup float ink2_sel[RANK ? E : 1];
             threadgroup float ink2_score[RANK ? E : 1];
             threadgroup float ink2_pick[TOPK];
             threadgroup uint ink2_top[TOPK];
             const uint tid = thread_index_in_threadgroup;
             const uint grp = threadgroup_position_in_grid.x;
-            const uint r = threadgroup_position_in_grid.y;
             const device uint4* wsrc = (const device uint4*)(w + size_t(grp) * OPG * K);
-            const device uint4* xsrc = (const device uint4*)(x + size_t(r) * K);
             // Every load of this thread is issued before any store.
             constexpr int WPT = (OPG * RQ + NT - 1) / NT;
             constexpr int XPT = (XQ + NT - 1) / NT;
@@ -2095,7 +2308,7 @@ extension Inkling2Kernels {
             #pragma unroll
             for (int j = 0; j < XPT; j++) {
                 const uint i = tid + uint(j * NT);
-                xl[j] = i < uint(XQ) ? xsrc[i] : uint4(0);
+                xl[j] = i < uint(XQ) ? ((const device uint4*)x)[i] : uint4(0);
             }
             const float myBias = tid < uint(E) ? bias[tid] : 0.0f;
             #pragma unroll
@@ -2113,7 +2326,7 @@ extension Inkling2Kernels {
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            device atomic_float* lg = reinterpret_cast<device atomic_float*>(logits + size_t(r) * E);
+            device atomic_float* lg = reinterpret_cast<device atomic_float*>(logits);
             if (tid < uint(OPG * SK)) {
                 const int o = int(tid) / SK;
                 const int sub = int(tid) % SK;
@@ -2141,22 +2354,23 @@ extension Inkling2Kernels {
                     atomic_store_explicit(&lg[grp * OPG + o], total, memory_order_relaxed);
                 }
             }
-            // Count this threadgroup in per row r; only row r's last group continues.
+            // Count this threadgroup in; only the last to arrive continues.
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
             if (tid == 0) {
                 atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                ink2_arrival = atomic_fetch_add_explicit(&both[uint(SLOT) * 8u + r], 1u, memory_order_relaxed);
+                ink2_arrival[0] = atomic_fetch_add_explicit(&both[SLOT], 1u, memory_order_relaxed);
                 atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            if (ink2_arrival != uint(G - 1)) {
+            if (ink2_arrival[0] != uint(G - 1)) {
                 return;
             }
             if (tid == 0) {
-                // Every arrival for row r is counted: zero both slots for row r.
-                atomic_store_explicit(&both[r], 0u, memory_order_relaxed);
-                atomic_store_explicit(&both[8u + r], 0u, memory_order_relaxed);
+                // Every arrival is counted: zero for the next launch on this
+                // workspace (and the other slot, after a launch that never ended).
+                atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
+                atomic_store_explicit(&both[1], 0u, memory_order_relaxed);
             }
             if (RANK) {
                 // Rank select: thread e's rank among (selection desc, expert asc)
@@ -2168,7 +2382,7 @@ extension Inkling2Kernels {
                     const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
                     const float score = x < 0.0f ? y : 1.0f - y;
                     const float sel = score + myBias;
-                    selection[size_t(r) * E + tid] = sel;
+                    selection[tid] = sel;
                     ink2_sel[tid] = metal::isnan(sel) ? -INFINITY : sel;
                     ink2_score[tid] = score;
                 }
@@ -2193,8 +2407,8 @@ extension Inkling2Kernels {
                     }
                     total += params[1];
                     for (int k = 0; k < TOPK; k++) {
-                        indices[size_t(r) * TOPK + k] = ink2_top[k];
-                        weights[size_t(r) * TOPK + k] = ink2_pick[k] / total * params[0];
+                        indices[k] = ink2_top[k];
+                        weights[k] = ink2_pick[k] / total * params[0];
                     }
                 }
                 return;
@@ -2210,17 +2424,209 @@ extension Inkling2Kernels {
         header: expertsGemvHeader,
         mutableInputs: ["counters"])
 
-    /// Verify window rows eligible for the fused router (default 8; 1 restores
-    /// the old one-row path for windows). `DARKBLOOM_INKLING2_ROUTER_ROWS`.
-    static let routerMaxRows: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_ROWS"] ?? "") ?? 8
-        return max(1, min(v, 8))
-    }()
+    /// Multi-row router (`ROWS = 2..8`) in one launch over `E / OPG`
+    /// threadgroups: each stages its `OPG` weight rows ONCE in threadgroup
+    /// memory, computes the `SK` split-K chains for all `ROWS` input rows in
+    /// parallel across the threadgroup's threads (same FMA and chain order as
+    /// `routerFusedKernel` / `segmentedKernel`, reading each weight row once),
+    /// and the last arriving threadgroup runs the top-k select for all `ROWS`
+    /// rows using the same alternating-slot workspace counter as the 1-row
+    /// fused router.
+    private static let routerFusedMultiKernel = MLXFast.metalKernel(
+        name: "inkling2_router_fused_multi",
+        inputNames: ["x", "w", "bias", "params", "counters"],
+        outputNames: ["indices", "weights", "selection", "logits"],
+        source: """
+            constexpr int G = E / OPG;
+            constexpr int RQ = K * int(sizeof(WT)) / 16;
+            constexpr int R_BATCH = NT / (OPG * SK);
+            threadgroup uint4 ink2_w[OPG * RQ];
+            threadgroup uint ink2_arrival[1];
+            threadgroup float ink2_sel[RANK ? E : 1];
+            threadgroup float ink2_score[RANK ? E : 1];
+            threadgroup float ink2_pick[TOPK];
+            threadgroup uint ink2_top[TOPK];
+            const uint tid = thread_index_in_threadgroup;
+            const uint grp = threadgroup_position_in_grid.x;
+            const device uint4* wsrc = (const device uint4*)(w + size_t(grp) * OPG * K);
+            // Issue every weight load before storing into threadgroup memory.
+            constexpr int WPT = (OPG * RQ + NT - 1) / NT;
+            uint4 wl[WPT];
+            #pragma unroll
+            for (int j = 0; j < WPT; j++) {
+                const uint i = tid + uint(j * NT);
+                wl[j] = i < uint(OPG * RQ) ? wsrc[i] : uint4(0);
+            }
+            const float myBias = tid < uint(E) ? bias[tid] : 0.0f;
+            #pragma unroll
+            for (int j = 0; j < WPT; j++) {
+                const uint i = tid + uint(j * NT);
+                if (i < uint(OPG * RQ)) {
+                    ink2_w[i] = wl[j];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            device atomic_float* lg = reinterpret_cast<device atomic_float*>(logits);
+            const int rLocal = int(tid) / (OPG * SK);
+            const int o = (int(tid) / SK) % OPG;
+            const int sub = int(tid) % SK;
+            const threadgroup uint4* wq = ink2_w + o * RQ;
+            for (int r0 = 0; r0 < ROWS; r0 += R_BATCH) {
+                const int r = r0 + rLocal;
+                float a = 0.0f;
+                if (r < ROWS) {
+                    const device uint4* xq = (const device uint4*)(x + size_t(r) * K);
+                    for (int s = sub; s < K / 32; s += SK) {
+                        uint4 w4[4];
+                        uint4 x4[4];
+                        #pragma unroll
+                        for (int b = 0; b < 4; b++) {
+                            w4[b] = wq[s * 4 + b];
+                            x4[b] = xq[s * 4 + b];
+                        }
+                        a = ink2e_router_j<0, T, WT>(w4, x4, a);
+                        a = ink2e_router_j<1, T, WT>(w4, x4, a);
+                        a = ink2e_router_j<2, T, WT>(w4, x4, a);
+                        a = ink2e_router_j<3, T, WT>(w4, x4, a);
+                    }
+                }
+                const float total = ink2e_chain_total<SK>(a);
+                if (r < ROWS && sub == 0) {
+                    atomic_store_explicit(
+                        &lg[size_t(r) * E + grp * OPG + o], total, memory_order_relaxed);
+                }
+            }
+            // Count this threadgroup in; only the last to arrive runs selection.
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
+            if (tid == 0) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                ink2_arrival[0] = atomic_fetch_add_explicit(&both[SLOT], 1u, memory_order_relaxed);
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (ink2_arrival[0] != uint(G - 1)) {
+                return;
+            }
+            if (tid == 0) {
+                atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
+                atomic_store_explicit(&both[1], 0u, memory_order_relaxed);
+            }
+            if (RANK) {
+                for (int row = 0; row < ROWS; row++) {
+                    if (tid < uint(E)) {
+                        const float xv =
+                            atomic_load_explicit(&lg[size_t(row) * E + tid], memory_order_relaxed);
+                        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
+                        const float score = xv < 0.0f ? y : 1.0f - y;
+                        const float sel = score + myBias;
+                        selection[size_t(row) * E + tid] = sel;
+                        ink2_sel[tid] = metal::isnan(sel) ? -INFINITY : sel;
+                        ink2_score[tid] = score;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid < uint(E)) {
+                        const float v = ink2_sel[tid];
+                        int rank = 0;
+                        for (int j = 0; j < E; j++) {
+                            const float u = ink2_sel[j];
+                            rank += (u > v || (u == v && j < int(tid))) ? 1 : 0;
+                        }
+                        if (rank < TOPK) {
+                            ink2_top[rank] = tid;
+                            ink2_pick[rank] = ink2_score[tid];
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (tid == 0) {
+                        float total = 0.0f;
+                        for (int k = 0; k < TOPK; k++) {
+                            total += ink2_pick[k];
+                        }
+                        total += params[1];
+                        for (int k = 0; k < TOPK; k++) {
+                            indices[row * TOPK + k] = ink2_top[k];
+                            weights[row * TOPK + k] = ink2_pick[k] / total * params[0];
+                        }
+                    }
+                    if (row + 1 < ROWS) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                return;
+            }
+            // Simdgroup select: up to NT / 32 rows in parallel.
+            {
+                constexpr int EPL = (E + 31) / 32;
+                const int sg = int(simdgroup_index_in_threadgroup);
+                const int nsg = NT / 32;
+                const int lane = int(thread_index_in_simdgroup);
+                for (int row = sg; row < ROWS; row += nsg) {
+                    float score[EPL];
+                    float sel[EPL];
+                    for (int j = 0; j < EPL; j++) {
+                        const int e = lane + 32 * j;
+                        if (e < E) {
+                            const float xv = atomic_load_explicit(
+                                &lg[size_t(row) * E + e], memory_order_relaxed);
+                            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
+                            score[j] = xv < 0.0f ? y : 1.0f - y;
+                            sel[j] = score[j] + bias[e];
+                            selection[size_t(row) * E + e] = sel[j];
+                        } else {
+                            score[j] = 0.0f;
+                            sel[j] = -INFINITY;
+                        }
+                    }
+                    float picked[TOPK];
+                    for (int k = 0; k < TOPK; k++) {
+                        float best = -INFINITY;
+                        int bestE = E;
+                        for (int j = 0; j < EPL; j++) {
+                            const int e = lane + 32 * j;
+                            if (e < E && (sel[j] > best || (sel[j] == best && e < bestE))) {
+                                best = sel[j];
+                                bestE = e;
+                            }
+                        }
+                        const float top = simd_max(best);
+                        const int winner = simd_min(best == top ? bestE : E);
+                        float s = 0.0f;
+                        for (int j = 0; j < EPL; j++) {
+                            if (lane + 32 * j == winner) {
+                                s = score[j];
+                                sel[j] = -INFINITY;
+                            }
+                        }
+                        picked[k] = simd_sum(s);
+                        if (lane == 0) {
+                            indices[row * TOPK + k] = uint(winner);
+                        }
+                    }
+                    if (lane == 0) {
+                        float total = 0.0f;
+                        for (int k = 0; k < TOPK; k++) {
+                            total += picked[k];
+                        }
+                        total += params[1];
+                        for (int k = 0; k < TOPK; k++) {
+                            weights[row * TOPK + k] = picked[k] / total * params[0];
+                        }
+                    }
+                }
+            }
+            """,
+        header: expertsGemvHeader,
+        mutableInputs: ["counters"])
 
     /// `DARKBLOOM_INKLING2_FUSED_ROUTER=0` keeps the router product plus the
     /// select kernel at one row.
     nonisolated(unsafe) static var fusedRouter =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_ROUTER"] != "0"
+    /// `DARKBLOOM_INKLING2_FUSED_ROUTER_MULTI=0` keeps the two-launch router
+    /// for 2..8 rows (A/B runs).
+    nonisolated(unsafe) static var fusedRouterMultiRow =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_ROUTER_MULTI"] != "0"
     /// Router outputs per threadgroup of the fused router (2 or 4; same bits).
     /// `DARKBLOOM_INKLING2_ROUTER_OPG`.
     nonisolated(unsafe) static var fusedRouterOutputsPerGroup =
@@ -2263,7 +2669,7 @@ extension Inkling2Kernels {
                     entries[key] = entry
                     return (entry.counters, Int(entry.launches & 1), false)
                 }
-                let c = MLXArray([UInt32](repeating: 0, count: 16))
+                let c = MLXArray([UInt32](repeating: 0, count: 8))
                 entries[key] = Entry(counters: c, launches: 1, stream: stream)
                 return (c, 1, true)
             }
@@ -2274,28 +2680,27 @@ extension Inkling2Kernels {
 
     private static let routerWorkspaces = RouterWorkspaces()
 
-    /// The fused one-launch router for 1...8 rows (`routerFusedKernel`), or nil
+    /// The fused one-launch router of one row (`routerFusedKernel`), or nil
     /// when it does not cover the shapes.
-    static func routerFused(_ router: Inkling2Router, _ x: MLXArray, weight w: MLXArray)
+    static func routerFusedOneRow(_ router: Inkling2Router, _ x: MLXArray, weight w: MLXArray)
         -> (MLXArray, MLXArray, MLXArray)?
     {
-        let rows = x.dim(0)
         let (experts, k, topK) = (w.dim(0), w.dim(1), router.topK)
         let sk = segmentedSplitK(k, outputs: experts)
         let opg = fusedRouterOutputsPerGroup
-        let rank = fusedRouterRank != 0
-        // Exact 16-bit inputs and weights; multi-row path uses RANK select (default on).
+        // Exact 16-bit inputs and weights; independent of `narrowOperands` (a
+        // test policy for the MMA operand type, which this kernel does not use).
         let exact = x.dtype == w.dtype && (x.dtype == .bfloat16 || x.dtype == .float16)
         let bytes = (opg * w.itemSize + x.itemSize) * k
-        guard exact, rows >= 1, rows <= routerMaxRows, (rank || rows == 1),
-            k % 32 == 0, 32 % sk == 0, opg * sk <= 32, experts % opg == 0,
+        guard exact, k % 32 == 0, 32 % sk == 0, opg * sk <= 32, experts % opg == 0,
             experts >= topK, experts >= 32, experts <= 256, bytes <= 28 * 1024
         else { return nil }
         let threads = max(128, (experts + 31) / 32 * 32)
         let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+        let rank = fusedRouterRank != 0
         var key = LaunchKey(
             kernel: 52, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
-        key.d = (rank ? 1 : 0) + 2 * opg + 100 * slot + 1000 * rows
+        key.d = (rank ? 1 : 0) + 2 * opg + 100 * slot
         let launch = launches.launch(key) {
             routerFusedKernel.prepare(
                 template: [
@@ -2303,8 +2708,8 @@ extension Inkling2Kernels {
                     ("TOPK", topK), ("OPG", opg), ("NT", threads), ("RANK", rank),
                     ("SLOT", slot),
                 ],
-                grid: (experts / opg * threads, rows, 1), threadGroup: (threads, 1, 1),
-                outputShapes: [[rows, topK], [rows, topK], [rows, experts], [rows, experts]],
+                grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[1, topK], [1, topK], [1, experts], [1, experts]],
                 outputDTypes: [.uint32, .float32, .float32, .float32])
         }
         let out = launch([
@@ -2313,24 +2718,47 @@ extension Inkling2Kernels {
         return (out[0], out[1], out[2])
     }
 
-    static func routerFusedOneRow(_ router: Inkling2Router, _ x: MLXArray, weight w: MLXArray)
+    /// The fused one-launch router of 2..8 rows (`routerFusedMultiKernel`), or
+    /// nil when disabled or shapes are not covered.
+    static func routerFusedMultiRow(_ router: Inkling2Router, _ x: MLXArray)
         -> (MLXArray, MLXArray, MLXArray)?
     {
-        guard x.dim(0) == 1 else { return nil }
-        return routerFused(router, x, weight: w)
-    }
-
-    /// Fused router for 1...routerMaxRows rows (multi-threadgroup `routerFused`
-    /// when eligible, falling back to `routerSelectOneRow` at `rows == 1`).
-    static func routerSelect(_ router: Inkling2Router, _ x: MLXArray)
-        -> (MLXArray, MLXArray, MLXArray)?
-    {
+        guard fusedRouter, fusedRouterMultiRow else { return nil }
         let w = halfCopiesForRouter(router.weight)
-        let k = w.dim(1)
-        guard x.ndim == 2, x.dim(0) >= 1, x.dim(0) <= routerMaxRows, x.dim(1) == k, x.dtype == w.dtype
+        let (experts, k, topK) = (w.dim(0), w.dim(1), router.topK)
+        let rows = x.dim(0)
+        let sk = segmentedSplitK(k, outputs: experts)
+        let opg = fusedRouterOutputsPerGroup
+        let exact = x.dtype == w.dtype && (x.dtype == .bfloat16 || x.dtype == .float16)
+        let bytes = opg * w.itemSize * k
+        guard x.ndim == 2, rows >= 2, rows <= 8, x.dim(1) == k, exact, k % 32 == 0, 32 % sk == 0,
+            opg > 0, opg * sk <= 32, 32 % (opg * sk) == 0, experts % opg == 0,
+            experts >= topK, experts >= 32, experts <= 256, bytes <= 28 * 1024
         else { return nil }
-        if fusedRouter, let fused = routerFused(router, x, weight: w) { return fused }
-        return x.dim(0) == 1 ? routerSelectOneRow(router, x) : nil
+        let threads = max(128, (experts + 31) / 32 * 32)
+        let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+        let rank = fusedRouterRank != 0
+        var key = LaunchKey(
+            kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
+        key.d = (rank ? 1 : 0) + 2 * opg + 100 * slot
+        key.e = rows
+        let launch = launches.launch(key) {
+            routerFusedMultiKernel.prepare(
+                template: [
+                    ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
+                    ("TOPK", topK), ("OPG", opg), ("NT", threads), ("RANK", rank),
+                    ("SLOT", slot), ("ROWS", rows),
+                ],
+                grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [
+                    [rows, topK], [rows, topK], [rows, experts], [rows, experts],
+                ],
+                outputDTypes: [.uint32, .float32, .float32, .float32])
+        }
+        let out = launch([
+            x, w, router.bias.asType(.float32), constants.routeParams(router.routeScale), counters,
+        ])
+        return (out[0], out[1], out[2])
     }
 
     /// The router of one row in one launch: the fused multi-threadgroup router

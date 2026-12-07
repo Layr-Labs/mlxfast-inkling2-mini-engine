@@ -59,17 +59,36 @@ enum Inkling2MoEPrefill {
     /// Bench and test hook: overrides `defaultTile` for the current task.
     @TaskLocal static var tileOverride: Tile? = nil
 
-    /// The tuned tile, or `DARKBLOOM_INKLING2_MOE_PREFILL_TILE` =
-    /// `rows,columns,depth,rowGroups,columnGroups,padding` when it is valid.
-    static let defaultTile: Tile = {
+    /// Environment override from `DARKBLOOM_INKLING2_MOE_PREFILL_TILE` =
+    /// `rows,columns,depth,rowGroups,columnGroups,padding`, when valid.
+    static let envTile: Tile? = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_TILE"]
         let v = raw?.split(separator: ",").compactMap { Int($0) } ?? []
-        guard v.count == 6 else { return Tile() }
+        guard v.count == 6 else { return nil }
         let tile = Tile(
             rows: v[0], columns: v[1], depth: v[2], rowGroups: v[3], columnGroups: v[4],
             padding: v[5])
-        return tile.valid ? tile : Tile()
+        return tile.valid ? tile : nil
     }()
+
+    /// The tuned tile for large batches (> 48 avg pairs/expert), or `envTile`.
+    static let defaultTile: Tile = envTile ?? Tile()
+
+    /// Adaptive low-occupancy tile for <= 48 avg pairs/expert (e.g. M = 512
+    /// where avg is 32 pairs/expert): 128 threads (1x4 simdgroups), 100%
+    /// simdgroup utilization for count = 1..64, 20.48 KB double-buffered TG
+    /// memory, 2x fewer A gathers, zero duplicate weight reads up to 64 pairs.
+    static let smallTile = Tile(
+        rows: 64, columns: 128, depth: 32, rowGroups: 1, columnGroups: 4, padding: 8)
+
+    /// Selects the tile for a prefill call: honors `tileOverride` and
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `smallTile` when
+    /// `(rows * topK) / max(experts, 1) <= 48` and `defaultTile` above.
+    static func tileFor(rows: Int, topK: Int, experts: Int) -> Tile {
+        if let explicit = tileOverride ?? envTile { return explicit }
+        if (rows * topK) / max(experts, 1) <= 48 { return smallTile }
+        return defaultTile
+    }
 
     /// One expert bank as the kernels read it.
     struct Bank {
@@ -149,12 +168,22 @@ enum Inkling2MoEPrefill {
         else { return nil }
         let shape = x.shape
         let flat = x.reshaped(-1, shape.last!)
-        let tile = tileOverride ?? defaultTile
-        guard
+        let preferred = tileFor(rows: flat.dim(0), topK: moe.router.topK, experts: gateUp.experts)
+        let tile: Tile
+        if covers(
+            rows: flat.dim(0), hidden: flat.dim(1), dtype: x.dtype, topK: moe.router.topK,
+            gateUp: gateUp, down: down, tile: preferred)
+        {
+            tile = preferred
+        } else if tileOverride == nil, envTile == nil, preferred != defaultTile,
             covers(
                 rows: flat.dim(0), hidden: flat.dim(1), dtype: x.dtype, topK: moe.router.topK,
-                gateUp: gateUp, down: down, tile: tile)
-        else { return nil }
+                gateUp: gateUp, down: down, tile: defaultTile)
+        {
+            tile = defaultTile
+        } else {
+            return nil
+        }
         let (indices, weights) = moe.router(flat)
         Inkling2Diagnostics.section?("router", [indices, weights])
         return experts(
@@ -185,7 +214,8 @@ enum Inkling2MoEPrefill {
             planKernel.prepare(
                 template: [("E", experts), ("BM", tile.rows), ("MAXT", maximumTiles)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-                outputShapes: [[maximumTiles * 4], [pairs]], outputDTypes: [.int32, .int32])
+                outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
+                outputDTypes: [.int32, .int32, .int32])
         }([flatIndices])
         Inkling2Diagnostics.section?("moe-sort", plan)
 
@@ -226,7 +256,7 @@ enum Inkling2MoEPrefill {
                 outputShapes: [[rows, hidden]], outputDTypes: [x.dtype])
         }
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
-        return combine([projected, flatIndices, w])[0]
+        return combine([projected, flatIndices, w, plan[2]])[0]
     }
 
     // MARK: - Launches
@@ -287,10 +317,12 @@ enum Inkling2MoEPrefill {
     // MARK: - Kernels
 
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
-    /// lists the pairs by ascending expert, `tiles` has one (expert, first,
-    /// count, 0) row per tile of at most BM pairs, expert -1 past the last.
+    /// lists the pairs by ascending expert, `inv` maps each pair to its slot
+    /// in plan order, and `tiles` has one (expert, first, count, 0) row per
+    /// tile of at most BM pairs, expert -1 past the last.
     static let planKernel = MLXFast.metalKernel(
-        name: "inkling2_moe_prefill_plan", inputNames: ["idx"], outputNames: ["tiles", "order"],
+        name: "inkling2_moe_prefill_plan", inputNames: ["idx"],
+        outputNames: ["tiles", "order", "inv"],
         source: #"""
             threadgroup atomic_int counts[E];
             threadgroup int first[E];
@@ -340,7 +372,9 @@ enum Inkling2MoEPrefill {
             // Order inside an expert is not fixed: every pair's result depends only on its own row.
             for (int i = tid; i < P; i += nt) {
                 const uint e = idx[i];
-                order[first[e] + atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed)] = i;
+                const int slot = first[e] + atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed);
+                order[slot] = i;
+                inv[i] = slot;
             }
             for (int row = ntiles + tid; row < MAXT; row += nt) {
                 tiles[row * 4] = -1;
@@ -537,7 +571,7 @@ enum Inkling2MoEPrefill {
                             *(device vec<T, 2>*)(orow + n / 2) = o;
                         }
                     } else {
-                        device T* orow = out + size_t(order[start + r]) * N;
+                        device T* orow = out + size_t(start + r) * N;
                         _Pragma("clang loop unroll(full)")
                         for (int t = 0; t < TN; t++) {
                             const int n = n0 + sn * SN + t * 16 + fc.x;
@@ -553,31 +587,42 @@ enum Inkling2MoEPrefill {
         header: header)
 
     /// Each token's rows times their route weights, summed in FP32 in ascending
-    /// expert order from zero, rounded to T. Four columns per thread.
+    /// expert order from zero, rounded to T. Four columns per thread; the sort
+    /// and plan-slot lookup run once per 64-thread threadgroup (shared row `t`).
     static let combineKernel = MLXFast.metalKernel(
-        name: "inkling2_moe_prefill_combine", inputNames: ["y", "idx", "wts"],
+        name: "inkling2_moe_prefill_combine", inputNames: ["y", "idx", "wts", "inv"],
         outputNames: ["out"],
         source: #"""
             #pragma clang fp contract(off)
             const int t = int(thread_position_in_grid.y);
             const int n = int(thread_position_in_grid.x) * 4;
-            if (n >= N) return;
-            uint e[TOPK];
-            int ord[TOPK];
-            _Pragma("clang loop unroll(full)")
-            for (int s = 0; s < TOPK; s++) e[s] = idx[t * TOPK + s];
-            _Pragma("clang loop unroll(full)")
-            for (int s = 0; s < TOPK; s++) {
-                int rank = 0;
+            threadgroup int ord[TOPK];
+            threadgroup int slots[TOPK];
+            threadgroup float rwts[TOPK];
+            if (thread_index_in_threadgroup == 0) {
+                uint e[TOPK];
                 _Pragma("clang loop unroll(full)")
-                for (int q = 0; q < TOPK; q++) rank += (e[q] < e[s] || (e[q] == e[s] && q < s)) ? 1 : 0;
-                ord[rank] = s;
+                for (int s = 0; s < TOPK; s++) e[s] = idx[t * TOPK + s];
+                _Pragma("clang loop unroll(full)")
+                for (int s = 0; s < TOPK; s++) {
+                    int rank = 0;
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < TOPK; q++) rank += (e[q] < e[s] || (e[q] == e[s] && q < s)) ? 1 : 0;
+                    ord[rank] = s;
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int k = 0; k < TOPK; k++) {
+                    const int s = ord[k];
+                    slots[k] = inv[t * TOPK + s];
+                    rwts[k] = wts[t * TOPK + s];
+                }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (n >= N) return;
             float4 sum = 0.0f;
             for (int k = 0; k < TOPK; k++) {
-                const int s = ord[k];
-                const vec<T, 4> v = *(const device vec<T, 4>*)(y + size_t(t * TOPK + s) * N + n);
-                const float wt = wts[t * TOPK + s];
+                const vec<T, 4> v = *(const device vec<T, 4>*)(y + size_t(slots[k]) * N + n);
+                const float wt = rwts[k];
                 float4 p;
                 p.x = float(v[0]) * wt;
                 p.y = float(v[1]) * wt;
@@ -634,6 +679,18 @@ enum Inkling2MoEPrefill {
             return (b & 0x80u) != 0u ? -v : v;
         }
 
+        // Two E2M1 nibbles in the low nibble of each 16-bit half of t, as FP32 pairs times 2^-14 (exact).
+        inline float2 e2m1_pair(uint t) {
+            const uint h = ((t & 0x00080008u) << 12) | ((t & 0x00070007u) << 9);
+            return float2(as_type<half2>(h));
+        }
+
+        // Two E4M3 bytes in the low byte of each 16-bit half of t, as FP32 pairs times 2^-8 (exact; no NaN codes).
+        inline float2 e4m3_pair(uint t) {
+            const uint h = ((t & 0x007F007Fu) << 7) | ((t & 0x00800080u) << 8);
+            return float2(as_type<half2>(h));
+        }
+
         // Two bf16 values (exact products) packed little end first.
         inline uint pack2(float lo, float hi) {
             return (as_type<uint>(hi) & 0xFFFF0000u) | (as_type<uint>(lo) >> 16);
@@ -688,34 +745,39 @@ enum Inkling2MoEPrefill {
                 const int c = q % UPR;
                 threadgroup uint4* dst = (threadgroup uint4*)(ws + row * LDW + c * unit_values<FMT>());
                 if (FMT == 1) {
-                    const float s = e4m3(u[j].s);
-                    // E2M1 code c (3 bits) as half bits c << 9 is c's value / 2^14.
-                    const float s14 = s * 16384.0f;
-                    uint p[8];
-                    _Pragma("clang loop unroll(full)")
-                    for (int b = 0; b < 8; b++) {
-                        const uint word = b < 4 ? u[j].d.x : u[j].d.y;
-                        const uint sh = (b & 3) * 8;
-                        const uint c0 = (word >> sh) & 15u;
-                        const uint c1 = (word >> (sh + 4)) & 15u;
-                        const float lo = float(as_type<half>(ushort(((c0 & 7u) << 9) | ((c0 & 8u) << 12)))) * s14;
-                        const float hi = float(as_type<half>(ushort(((c1 & 7u) << 9) | ((c1 & 8u) << 12)))) * s14;
-                        p[b] = pack2(lo, hi);
-                    }
-                    dst[0] = uint4(p[0], p[1], p[2], p[3]);
-                    dst[1] = uint4(p[4], p[5], p[6], p[7]);
+                    // E4M3 in half bits << 7 is value * 2^-8; E2M1 in half bits << 9 is value * 2^-14.
+                    // Combined factor is 2^22 = 4194304.0f (exact power of two, branchless).
+                    const uint sb = u[j].s;
+                    const float s14 = float(as_type<half>(ushort(((sb & 0x7Fu) << 7) | ((sb & 0x80u) << 8)))) * 4194304.0f;
+                    const uint w0 = u[j].d.x;
+                    const uint w1 = u[j].d.y;
+                    const float2 a0 = e2m1_pair(w0) * s14;
+                    const float2 a1 = e2m1_pair(w0 >> 4) * s14;
+                    const float2 a2 = e2m1_pair(w0 >> 8) * s14;
+                    const float2 a3 = e2m1_pair(w0 >> 12) * s14;
+                    const float2 b0 = e2m1_pair(w1) * s14;
+                    const float2 b1 = e2m1_pair(w1 >> 4) * s14;
+                    const float2 b2 = e2m1_pair(w1 >> 8) * s14;
+                    const float2 b3 = e2m1_pair(w1 >> 12) * s14;
+                    dst[0] = uint4(pack2(a0.x, a1.x), pack2(a2.x, a3.x), pack2(a0.y, a1.y), pack2(a2.y, a3.y));
+                    dst[1] = uint4(pack2(b0.x, b1.x), pack2(b2.x, b3.x), pack2(b0.y, b1.y), pack2(b2.y, b3.y));
                 } else if (FMT == 2) {
-                    const float s = u[j].s != 0u ? as_type<float>(u[j].s << 23) : 5.877471754111438e-39f;
-                    vec<T, 4> o[4];
+                    const uint sb = u[j].s;
+                    const float pre = sb < 247u ? 1.0f : 256.0f;
+                    const float s = sb < 247u
+                        ? as_type<float>((sb + 8u) << 23)
+                        : as_type<float>(sb << 23);
+                    uint p[8];
                     _Pragma("clang loop unroll(full)")
                     for (int q4 = 0; q4 < 4; q4++) {
                         const uint word = q4 == 0 ? u[j].d.x : (q4 == 1 ? u[j].d.y : (q4 == 2 ? u[j].d.z : u[j].d.w));
-                        _Pragma("clang loop unroll(full)")
-                        for (int b = 0; b < 4; b++) o[q4][b] = static_cast<T>(e4m3((word >> (8 * b)) & 255u) * s);
+                        const float2 a0 = (e4m3_pair(word) * pre) * s;
+                        const float2 a1 = (e4m3_pair(word >> 8) * pre) * s;
+                        p[q4 * 2 + 0] = as_type<uint>(vec<T, 2>(static_cast<T>(a0.x), static_cast<T>(a1.x)));
+                        p[q4 * 2 + 1] = as_type<uint>(vec<T, 2>(static_cast<T>(a0.y), static_cast<T>(a1.y)));
                     }
-                    threadgroup vec<T, 4>* dv = (threadgroup vec<T, 4>*)dst;
-                    _Pragma("clang loop unroll(full)")
-                    for (int q4 = 0; q4 < 4; q4++) dv[q4] = o[q4];
+                    dst[0] = uint4(p[0], p[1], p[2], p[3]);
+                    dst[1] = uint4(p[4], p[5], p[6], p[7]);
                 } else {
                     dst[0] = u[j].d;
                 }
