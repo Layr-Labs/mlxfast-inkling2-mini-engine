@@ -2079,7 +2079,9 @@ extension Inkling2Kernels {
             threadgroup uint ink2_top[TOPK];
             const uint tid = thread_index_in_threadgroup;
             const uint grp = threadgroup_position_in_grid.x;
+            const uint r = threadgroup_position_in_grid.y;
             const device uint4* wsrc = (const device uint4*)(w + size_t(grp) * OPG * K);
+            const device uint4* xsrc = (const device uint4*)(x + size_t(r) * K);
             // Every load of this thread is issued before any store.
             constexpr int WPT = (OPG * RQ + NT - 1) / NT;
             constexpr int XPT = (XQ + NT - 1) / NT;
@@ -2093,7 +2095,7 @@ extension Inkling2Kernels {
             #pragma unroll
             for (int j = 0; j < XPT; j++) {
                 const uint i = tid + uint(j * NT);
-                xl[j] = i < uint(XQ) ? ((const device uint4*)x)[i] : uint4(0);
+                xl[j] = i < uint(XQ) ? xsrc[i] : uint4(0);
             }
             const float myBias = tid < uint(E) ? bias[tid] : 0.0f;
             #pragma unroll
@@ -2111,7 +2113,7 @@ extension Inkling2Kernels {
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            device atomic_float* lg = reinterpret_cast<device atomic_float*>(logits);
+            device atomic_float* lg = reinterpret_cast<device atomic_float*>(logits + size_t(r) * E);
             if (tid < uint(OPG * SK)) {
                 const int o = int(tid) / SK;
                 const int sub = int(tid) % SK;
@@ -2139,12 +2141,12 @@ extension Inkling2Kernels {
                     atomic_store_explicit(&lg[grp * OPG + o], total, memory_order_relaxed);
                 }
             }
-            // Count this threadgroup in; only the last to arrive continues.
+            // Count this threadgroup in per row r; only row r's last group continues.
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
             if (tid == 0) {
                 atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                ink2_arrival = atomic_fetch_add_explicit(&both[SLOT], 1u, memory_order_relaxed);
+                ink2_arrival = atomic_fetch_add_explicit(&both[uint(SLOT) * 8u + r], 1u, memory_order_relaxed);
                 atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
@@ -2152,10 +2154,9 @@ extension Inkling2Kernels {
                 return;
             }
             if (tid == 0) {
-                // Every arrival is counted: zero for the next launch on this
-                // workspace (and the other slot, after a launch that never ended).
-                atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
-                atomic_store_explicit(&both[1], 0u, memory_order_relaxed);
+                // Every arrival for row r is counted: zero both slots for row r.
+                atomic_store_explicit(&both[r], 0u, memory_order_relaxed);
+                atomic_store_explicit(&both[8u + r], 0u, memory_order_relaxed);
             }
             if (RANK) {
                 // Rank select: thread e's rank among (selection desc, expert asc)
@@ -2167,7 +2168,7 @@ extension Inkling2Kernels {
                     const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
                     const float score = x < 0.0f ? y : 1.0f - y;
                     const float sel = score + myBias;
-                    selection[tid] = sel;
+                    selection[size_t(r) * E + tid] = sel;
                     ink2_sel[tid] = metal::isnan(sel) ? -INFINITY : sel;
                     ink2_score[tid] = score;
                 }
@@ -2192,8 +2193,8 @@ extension Inkling2Kernels {
                     }
                     total += params[1];
                     for (int k = 0; k < TOPK; k++) {
-                        indices[k] = ink2_top[k];
-                        weights[k] = ink2_pick[k] / total * params[0];
+                        indices[size_t(r) * TOPK + k] = ink2_top[k];
+                        weights[size_t(r) * TOPK + k] = ink2_pick[k] / total * params[0];
                     }
                 }
                 return;
@@ -2208,6 +2209,13 @@ extension Inkling2Kernels {
                 """,
         header: expertsGemvHeader,
         mutableInputs: ["counters"])
+
+    /// Verify window rows eligible for the fused router (default 8; 1 restores
+    /// the old one-row path for windows). `DARKBLOOM_INKLING2_ROUTER_ROWS`.
+    static let routerMaxRows: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_ROWS"] ?? "") ?? 8
+        return max(1, min(v, 8))
+    }()
 
     /// `DARKBLOOM_INKLING2_FUSED_ROUTER=0` keeps the router product plus the
     /// select kernel at one row.
@@ -2255,7 +2263,7 @@ extension Inkling2Kernels {
                     entries[key] = entry
                     return (entry.counters, Int(entry.launches & 1), false)
                 }
-                let c = MLXArray([UInt32](repeating: 0, count: 8))
+                let c = MLXArray([UInt32](repeating: 0, count: 16))
                 entries[key] = Entry(counters: c, launches: 1, stream: stream)
                 return (c, 1, true)
             }
@@ -2266,27 +2274,28 @@ extension Inkling2Kernels {
 
     private static let routerWorkspaces = RouterWorkspaces()
 
-    /// The fused one-launch router of one row (`routerFusedKernel`), or nil
+    /// The fused one-launch router for 1...8 rows (`routerFusedKernel`), or nil
     /// when it does not cover the shapes.
-    static func routerFusedOneRow(_ router: Inkling2Router, _ x: MLXArray, weight w: MLXArray)
+    static func routerFused(_ router: Inkling2Router, _ x: MLXArray, weight w: MLXArray)
         -> (MLXArray, MLXArray, MLXArray)?
     {
+        let rows = x.dim(0)
         let (experts, k, topK) = (w.dim(0), w.dim(1), router.topK)
         let sk = segmentedSplitK(k, outputs: experts)
         let opg = fusedRouterOutputsPerGroup
-        // Exact 16-bit inputs and weights; independent of `narrowOperands` (a
-        // test policy for the MMA operand type, which this kernel does not use).
+        let rank = fusedRouterRank != 0
+        // Exact 16-bit inputs and weights; multi-row path uses RANK select (default on).
         let exact = x.dtype == w.dtype && (x.dtype == .bfloat16 || x.dtype == .float16)
         let bytes = (opg * w.itemSize + x.itemSize) * k
-        guard exact, k % 32 == 0, 32 % sk == 0, opg * sk <= 32, experts % opg == 0,
+        guard exact, rows >= 1, rows <= routerMaxRows, (rank || rows == 1),
+            k % 32 == 0, 32 % sk == 0, opg * sk <= 32, experts % opg == 0,
             experts >= topK, experts >= 32, experts <= 256, bytes <= 28 * 1024
         else { return nil }
         let threads = max(128, (experts + 31) / 32 * 32)
         let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
-        let rank = fusedRouterRank != 0
         var key = LaunchKey(
             kernel: 52, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
-        key.d = (rank ? 1 : 0) + 2 * opg + 100 * slot
+        key.d = (rank ? 1 : 0) + 2 * opg + 100 * slot + 1000 * rows
         let launch = launches.launch(key) {
             routerFusedKernel.prepare(
                 template: [
@@ -2294,14 +2303,34 @@ extension Inkling2Kernels {
                     ("TOPK", topK), ("OPG", opg), ("NT", threads), ("RANK", rank),
                     ("SLOT", slot),
                 ],
-                grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
-                outputShapes: [[1, topK], [1, topK], [1, experts], [1, experts]],
+                grid: (experts / opg * threads, rows, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[rows, topK], [rows, topK], [rows, experts], [rows, experts]],
                 outputDTypes: [.uint32, .float32, .float32, .float32])
         }
         let out = launch([
             x, w, router.bias.asType(.float32), constants.routeParams(router.routeScale), counters,
         ])
         return (out[0], out[1], out[2])
+    }
+
+    static func routerFusedOneRow(_ router: Inkling2Router, _ x: MLXArray, weight w: MLXArray)
+        -> (MLXArray, MLXArray, MLXArray)?
+    {
+        guard x.dim(0) == 1 else { return nil }
+        return routerFused(router, x, weight: w)
+    }
+
+    /// Fused router for 1...routerMaxRows rows (multi-threadgroup `routerFused`
+    /// when eligible, falling back to `routerSelectOneRow` at `rows == 1`).
+    static func routerSelect(_ router: Inkling2Router, _ x: MLXArray)
+        -> (MLXArray, MLXArray, MLXArray)?
+    {
+        let w = halfCopiesForRouter(router.weight)
+        let k = w.dim(1)
+        guard x.ndim == 2, x.dim(0) >= 1, x.dim(0) <= routerMaxRows, x.dim(1) == k, x.dtype == w.dtype
+        else { return nil }
+        if fusedRouter, let fused = routerFused(router, x, weight: w) { return fused }
+        return x.dim(0) == 1 ? routerSelectOneRow(router, x) : nil
     }
 
     /// The router of one row in one launch: the fused multi-threadgroup router

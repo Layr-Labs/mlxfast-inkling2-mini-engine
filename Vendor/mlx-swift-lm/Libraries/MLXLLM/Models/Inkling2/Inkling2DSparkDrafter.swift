@@ -418,12 +418,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if s.stagedInputCount == 0 {
             let (position, contexts) = beginRound(s, seed: hidden)
             let anchors = target.dsparkNormedEmbedding(tokens).reshaped(1, c.hiddenSize)
+            // Rows 1 ... draftLimit are the only ones a round can read: the
+            // plan takes positions 1... and each step returns position step + 1.
             let block = model.blockHidden(
                 anchors: anchors, positions: [position],
-                contexts: contexts.map { (keys: $0.keys, values: $0.values, mask: nil) })
+                contexts: contexts.map { (keys: $0.keys, values: $0.values, mask: nil) },
+                lastPositions: 1 ..< (draftLimit + 1))
             s.blockHidden = block
             s.plan = model.markovPlan(
-                rows: block[0..., 1..., 0...],
+                rows: block,
                 markovFeatures: model.markovFeatures(hidden.reshaped(1, c.featureWidth)),
                 head: head)
             s.markovState = model.initialMarkovState(batch: 1)
@@ -437,7 +440,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let ids = model.draftTokens(plan: plan, step: step, latent: next.latent, head: head)
         s.stagedInputCount += 1
         s.roots += [ids, next.state]
-        return (ids, s.blockHidden![0..., (step + 1) ..< (step + 2), 0...])
+        // `blockHidden` holds positions 1 ... draftLimit from row 0.
+        return (ids, s.blockHidden![0..., step ..< (step + 1), 0...])
     }
 
     /// Drafts `depth` tokens for every row at once: one block forward over
@@ -508,16 +512,19 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         anchors: anchors[row ..< (row + 1)], positions: [positions[row]],
                         contexts: rowContexts[row].map {
                             (keys: $0.keys, values: $0.values, mask: nil)
-                        })
+                        },
+                        lastPositions: 1 ..< (depth + 1))
                 }, axis: 0)
         } else {
             let contexts = (0 ..< c.numHiddenLayers).map { layer in
                 Self.padded(rowContexts.map { $0[layer] }, block: c.blockSize)
             }
-            block = model.blockHidden(anchors: anchors, positions: positions, contexts: contexts)
+            block = model.blockHidden(
+                anchors: anchors, positions: positions, contexts: contexts,
+                lastPositions: 1 ..< (depth + 1))
         }
         let plan = model.markovPlan(
-            rows: block[0..., 1 ... depth, 0...],
+            rows: block,
             markovFeatures: model.markovFeatures(
                 concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth)),
             head: head)
@@ -534,7 +541,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let base =
                 plan.baseLogits
                 ?? Inkling2DSparkModel.baseProduct(
-                    block[0..., 1 ... depth, 0...].reshaped(batch * depth, c.hiddenSize),
+                    block.reshaped(batch * depth, c.hiddenSize),
                     head.unembedding
                 ).reshaped(batch, depth, -1)
             var markov = model.initialMarkovState(batch: batch)

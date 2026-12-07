@@ -2079,7 +2079,9 @@ extension Inkling2Kernels {
                     [Segment(input: 0, weight: halfCopies.copy(router.weight))], k: h,
                     dtype: dtype, outType: .float32)
             } : nil
-        if routerOnLoad == nil, rows == 1, let fused = routerSelectOneRow(router, mlpInput) {
+        if routerOnLoad == nil, rows <= Inkling2Kernels.routerMaxRows,
+            let fused = Inkling2Kernels.routerSelect(router, mlpInput)
+        {
             (indices, routeWeights, selection) = fused
         } else {
             guard

@@ -454,18 +454,28 @@ public final class Inkling2DSparkModel: Module {
         return (inkling2DSparkRMS(sum, weight, eps: eps).asType(dtype), sum.asType(dtype))
     }
 
-    /// Final draft hidden [B, block, hidden] for blocks whose anchors have the
+    /// Final draft hidden [B, N, hidden] for blocks whose anchors have the
     /// normed embeddings `anchors` [B, hidden] and sit at `positions` [B].
     /// `contexts[i]` holds layer i's context K/V [B, kvHeads, T, headDim]
     /// (already window-limited) and an optional additive or boolean mask
-    /// [B, 1, block, T + block] for padded rows.
+    /// [B, 1, block, T + block] for padded rows. `lastPositions` narrows what
+    /// the last layer returns: it still builds that layer's K/V (and the
+    /// context's) for every block position, because block attention is
+    /// bidirectional, but runs Q, the attention output, `o_proj`, the MLP, the
+    /// residual adds and the final norm only for those rows. Earlier layers
+    /// always run all `block` rows. `nil` (the default) keeps every row, so
+    /// `N == block`.
     func blockHidden(
         anchors: MLXArray, positions: [Int],
-        contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)]
+        contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)],
+        lastPositions: Range<Int>? = nil
     ) -> MLXArray {
         let c = configuration
         let batch = anchors.dim(0)
         let block = c.blockSize
+        precondition(
+            lastPositions.map { $0.lowerBound >= 0 && $0.upperBound <= block } ?? true,
+            "blockHidden last rows \(String(describing: lastPositions)) exceed the block")
         let masks = broadcast(
             maskEmbedding.reshaped(1, 1, c.hiddenSize),
             to: [batch, block - 1, c.hiddenSize])
@@ -476,11 +486,19 @@ public final class Inkling2DSparkModel: Module {
         let offsets = MLXArray(positions.map { Int32($0) })
         let scale = 1 / Float(c.headDim).squareRoot()
         for (index, layer) in layers.enumerated() {
+            // Only the last layer may run on a row subset; its K/V must still
+            // cover the whole block. `n` is the row count of this layer's output.
+            let fullRows = 0 ..< block
+            let rows = index == layers.count - 1 ? (lastPositions ?? fullRows) : fullRows
+            let partial = rows.count != block
+            let n = rows.count
             if index > 0 {
                 (h, residual) = addNorm(x, residual, layer.inputNorm.weight)
             }
             let attention = layer.attention
-            var q = attention.qProj(h).reshaped(batch, block, c.numAttentionHeads, c.headDim)
+            // Q follows the row subset; K/V stay [B, kvHeads, block, headDim].
+            var q = attention.qProj(partial ? h[0..., rows, 0...] : h)
+                .reshaped(batch, n, c.numAttentionHeads, c.headDim)
             var k = attention.kProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
             let v = attention.vProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
                 .transposed(0, 2, 1, 3)
@@ -488,21 +506,37 @@ public final class Inkling2DSparkModel: Module {
                 .transposed(0, 2, 1, 3)
             k = inkling2DSparkRMS(k, attention.kNorm.weight, eps: eps).asType(dtype)
                 .transposed(0, 2, 1, 3)
+            // RoPE positions are `offset + arange(T)`, so a row slice has to
+            // start its angle at that row's position.
+            let shift = rows.lowerBound
             if batch == 1 {
-                q = rope(q, offset: positions[0])
+                q = rope(q, offset: positions[0] + shift)
                 k = rope(k, offset: positions[0])
             } else {
-                q = rope(q, offsets: offsets)
+                q = rope(q, offsets: offsets + MLXArray(Int32(shift)))
                 k = rope(k, offsets: offsets)
             }
             let context = contexts[index]
             let keys = concatenated([context.keys, k], axis: 2)
             let values = concatenated([context.values, v], axis: 2)
+            // The mask is [B, 1, block, T + block] (sliced with Q) or
+            // [B, 1, 1, T + block] (padding only, broadcast over Q).
+            var mask = context.mask
+            if partial, let m = mask, m.ndim == 4, m.dim(2) == block {
+                mask = m[0..., 0..., rows, 0...]
+            }
             let output = MLXFast.scaledDotProductAttention(
-                queries: q, keys: keys, values: values, scale: scale, mask: context.mask)
+                queries: q, keys: keys, values: values, scale: scale, mask: mask)
             let attended = attention.oProj(
-                output.transposed(0, 2, 1, 3).reshaped(batch, block, -1))
-            (h, residual) = addNorm(attended, residual, layer.postAttentionNorm.weight)
+                output.transposed(0, 2, 1, 3).reshaped(batch, n, -1))
+            (h, residual) = addNorm(
+                attended, partial ? residual[0..., rows, 0...] : residual,
+                layer.postAttentionNorm.weight)
+            if index == layers.count - 1, partial {
+                // Last layer only: everything past the attention output stays
+                // on the requested rows, so finish here.
+                return addNorm(layer.mlp(h), residual, norm.weight).0
+            }
             x = layer.mlp(h)
         }
         return addNorm(x, residual, norm.weight).0
