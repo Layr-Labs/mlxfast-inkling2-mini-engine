@@ -518,6 +518,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         }
         let seeds = concatenated(tokens, axis: 0).asType(.int32)
         let anchors = target.dsparkNormedEmbedding(seeds).reshaped(batch, c.hiddenSize)
+        let effBlock = min(
+            c.blockSize, max(Inkling2DSparkBlockConfig.minBlockRows, depth + 1))
         let block: MLXArray
         if batch > 1, Self.rowBlocksEnabled {
             block = concatenated(
@@ -527,15 +529,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         contexts: rowContexts[row].map {
                             (keys: $0.keys, values: $0.values, mask: nil)
                         },
-                        lastPositions: 1 ..< (depth + 1))
+                        lastPositions: 1 ..< (depth + 1), activeBlock: effBlock)
                 }, axis: 0)
         } else {
             let contexts = (0 ..< c.numHiddenLayers).map { layer in
-                Self.padded(rowContexts.map { $0[layer] }, block: c.blockSize)
+                Self.padded(rowContexts.map { $0[layer] }, block: effBlock)
             }
             block = model.blockHidden(
                 anchors: anchors, positions: positions, contexts: contexts,
-                lastPositions: 1 ..< (depth + 1))
+                lastPositions: 1 ..< (depth + 1), activeBlock: effBlock)
         }
         let plan = model.markovPlan(
             rows: block,
