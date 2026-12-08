@@ -135,10 +135,10 @@ enum Inkling2ExactFP32 {
         var threadRows: Int
         var threadColumns: Int
 
-        /// Few outputs and a long K (router logits, loop-message scores): the
-        /// product is a few thousand long folds, so eight outputs a thread keep
-        /// each thread's chain short and put more threads on the GPU.
-        static let wide = Tile(rows: 32, columns: 64, depth: 16, threadRows: 2, threadColumns: 4)
+        /// Few outputs and a long K (router logits, loop-message scores): 16x32
+        /// spawns 128 threadgroups at M=512, N=128 (3.2 TGs/core across all 40 M5 Max
+        /// cores instead of 32 TGs leaving 8 cores idle), keeping exact FP32 FMA order.
+        static let wide = Tile(rows: 16, columns: 32, depth: 32, threadRows: 2, threadColumns: 4)
         /// Many outputs and a short K (message gates).
         static let tall = Tile(rows: 64, columns: 64, depth: 16, threadRows: 8, threadColumns: 4)
 
@@ -227,21 +227,51 @@ enum Inkling2ExactFP32 {
                         const int r = e / BK4;
                         const int c = (e % BK4) << 2;
                         const int gm = m0 + r;
-                        const float4 vx = gm < M ? *(const device float4*)(x + size_t(gm) * K + k0 + c) : float4(0.0f);
-                        xs[c + 0][r] = vx.x;
-                        xs[c + 1][r] = vx.y;
-                        xs[c + 2][r] = vx.z;
-                        xs[c + 3][r] = vx.w;
+                        if (gm < M) {
+                            if (XBF16) {
+                                const ushort4 raw = *(const device ushort4*)(x + size_t(gm) * K + k0 + c);
+                                xs[c + 0][r] = as_type<float>(uint(raw.x) << 16);
+                                xs[c + 1][r] = as_type<float>(uint(raw.y) << 16);
+                                xs[c + 2][r] = as_type<float>(uint(raw.z) << 16);
+                                xs[c + 3][r] = as_type<float>(uint(raw.w) << 16);
+                            } else {
+                                const float4 vx = *(const device float4*)(x + size_t(gm) * K + k0 + c);
+                                xs[c + 0][r] = vx.x;
+                                xs[c + 1][r] = vx.y;
+                                xs[c + 2][r] = vx.z;
+                                xs[c + 3][r] = vx.w;
+                            }
+                        } else {
+                            xs[c + 0][r] = 0.0f;
+                            xs[c + 1][r] = 0.0f;
+                            xs[c + 2][r] = 0.0f;
+                            xs[c + 3][r] = 0.0f;
+                        }
                     }
                     for (int e = tid; e < BN * BK4; e += NT) {
                         const int r = e / BK4;
                         const int c = (e % BK4) << 2;
                         const int gn = n0 + r;
-                        const float4 vw = gn < N ? *(const device float4*)(w + size_t(gn) * K + k0 + c) : float4(0.0f);
-                        ws[c + 0][r] = vw.x;
-                        ws[c + 1][r] = vw.y;
-                        ws[c + 2][r] = vw.z;
-                        ws[c + 3][r] = vw.w;
+                        if (gn < N) {
+                            if (WBF16) {
+                                const ushort4 raw = *(const device ushort4*)(w + size_t(gn) * K + k0 + c);
+                                ws[c + 0][r] = as_type<float>(uint(raw.x) << 16);
+                                ws[c + 1][r] = as_type<float>(uint(raw.y) << 16);
+                                ws[c + 2][r] = as_type<float>(uint(raw.z) << 16);
+                                ws[c + 3][r] = as_type<float>(uint(raw.w) << 16);
+                            } else {
+                                const float4 vw = *(const device float4*)(w + size_t(gn) * K + k0 + c);
+                                ws[c + 0][r] = vw.x;
+                                ws[c + 1][r] = vw.y;
+                                ws[c + 2][r] = vw.z;
+                                ws[c + 3][r] = vw.w;
+                            }
+                        } else {
+                            ws[c + 0][r] = 0.0f;
+                            ws[c + 1][r] = 0.0f;
+                            ws[c + 2][r] = 0.0f;
+                            ws[c + 3][r] = 0.0f;
+                        }
                     }
                 } else {
                     for (int e = tid; e < BM * BK; e += NT) {
@@ -249,34 +279,74 @@ enum Inkling2ExactFP32 {
                         const int c = e % BK;
                         const int gm = m0 + r;
                         const int gk = k0 + c;
-                        xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                        if (gm < M && gk < K) {
+                            if (XBF16) {
+                                xs[c][r] = as_type<float>(uint(*((const device ushort*)(x + size_t(gm) * K + gk))) << 16);
+                            } else {
+                                xs[c][r] = x[size_t(gm) * K + gk];
+                            }
+                        } else {
+                            xs[c][r] = 0.0f;
+                        }
                     }
                     for (int e = tid; e < BN * BK; e += NT) {
                         const int r = e / BK;
                         const int c = e % BK;
                         const int gn = n0 + r;
                         const int gk = k0 + c;
-                        ws[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
+                        if (gn < N && gk < K) {
+                            if (WBF16) {
+                                const ushort raw = *((const device ushort*)(w + size_t(gn) * K + gk));
+                                ws[c][r] = as_type<float>(uint(raw) << 16);
+                            } else {
+                                ws[c][r] = w[size_t(gn) * K + gk];
+                            }
+                        } else {
+                            ws[c][r] = 0.0f;
+                        }
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
-                for (int kk = 0; kk < kmax; ++kk) {
-                    float a[RM];
-                    float b[RN];
-                    #pragma unroll
-                    for (int i = 0; i < RM; ++i) {
-                        a[i] = xs[kk][ty * RM + i];
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < RN; ++j) {
-                        b[j] = ws[kk][tx * RN + j];
-                    }
-                    #pragma unroll
-                    for (int i = 0; i < RM; ++i) {
-                        #pragma unroll
+                if (kmax == BK) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int kk = 0; kk < BK; ++kk) {
+                        float a[RM];
+                        float b[RN];
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < RM; ++i) {
+                            a[i] = xs[kk][ty * RM + i];
+                        }
+                        _Pragma("clang loop unroll(full)")
                         for (int j = 0; j < RN; ++j) {
-                            acc[i][j] = fma(a[i], b[j], acc[i][j]);
+                            b[j] = ws[kk][tx * RN + j];
+                        }
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < RM; ++i) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int j = 0; j < RN; ++j) {
+                                acc[i][j] = fma(a[i], b[j], acc[i][j]);
+                            }
+                        }
+                    }
+                } else {
+                    for (int kk = 0; kk < kmax; ++kk) {
+                        float a[RM];
+                        float b[RN];
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < RM; ++i) {
+                            a[i] = xs[kk][ty * RM + i];
+                        }
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < RN; ++j) {
+                            b[j] = ws[kk][tx * RN + j];
+                        }
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < RM; ++i) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int j = 0; j < RN; ++j) {
+                                acc[i][j] = fma(a[i], b[j], acc[i][j]);
+                            }
                         }
                     }
                 }
@@ -303,10 +373,58 @@ enum Inkling2ExactFP32 {
         ensureRowContiguous: true
     )
 
+    /// Lazy per-weight BF16 cache: converts an FP32 weight to BF16 ONCE when every
+    /// element has zero low-16 mantissa bits (lossless bit-exact conversion, halving
+    /// weight DRAM bandwidth). Keyed by ObjectIdentifier with weak source guard.
+    final class BF16WeightCache: @unchecked Sendable {
+        private struct Entry {
+            weak var source: MLXArray?
+            let bf16: MLXArray?
+        }
+
+        private let lock = NSLock()
+        private var entries: [ObjectIdentifier: Entry] = [:]
+
+        func bf16Weight(for w: MLXArray) -> MLXArray? {
+            guard w.dtype == .float32, w.ndim == 2 else { return nil }
+            let id = ObjectIdentifier(w)
+            if let hit: (found: Bool, value: MLXArray?) = lock.withLock({
+                if let entry = entries[id], entry.source === w {
+                    return (true, entry.bf16)
+                }
+                return nil
+            }), hit.found {
+                return hit.value
+            }
+            let wc = contiguous(w)
+            let exact = all((wc.view(dtype: .uint32) & UInt32(0xFFFF)) .== UInt32(0)).item(Bool.self)
+            let converted: MLXArray?
+            if exact {
+                let b = wc.asType(.bfloat16)
+                eval(b)
+                converted = b
+            } else {
+                converted = nil
+            }
+            lock.withLock {
+                if entries.count >= 512 {
+                    entries = entries.filter { $0.value.source != nil }
+                    if entries.count >= 512 { entries.removeAll() }
+                }
+                entries[id] = Entry(source: w, bf16: converted)
+            }
+            return converted
+        }
+    }
+
+    static let bf16Cache = BF16WeightCache()
+
     private struct LaunchKey: Hashable {
         let tile: Tile
         let rows: Int
         let outputs: Int
+        let xBF16: Bool
+        let wBF16: Bool
     }
 
     private final class Launches: @unchecked Sendable {
@@ -335,9 +453,18 @@ enum Inkling2ExactFP32 {
         let m = x.dim(0)
         let n = w.dim(0)
         let (tx, ty) = tile.threads
-        let launch = launches.launch(LaunchKey(tile: tile, rows: m, outputs: n)) {
+        let useXBF16 = x.dtype == .bfloat16
+        let xIn = useXBF16 ? x : (x.dtype == .float32 ? x : x.asType(.float32))
+        let bf16 = bf16Cache.bf16Weight(for: w)
+        let weight = bf16 ?? w
+        let useBF16 = bf16 != nil
+        let launch = launches.launch(
+            LaunchKey(tile: tile, rows: m, outputs: n, xBF16: useXBF16, wBF16: useBF16)
+        ) {
             tiledKernel.prepare(
                 template: [
+                    ("XT", xIn.dtype), ("XBF16", useXBF16),
+                    ("WT", weight.dtype), ("WBF16", useBF16),
                     ("BM", tile.rows), ("BN", tile.columns), ("BK", tile.depth),
                     ("RM", tile.threadRows), ("RN", tile.threadColumns),
                 ],
@@ -347,10 +474,10 @@ enum Inkling2ExactFP32 {
                 ),
                 threadGroup: (tx, ty, 1), outputShapes: [[m, n]], outputDTypes: [.float32])
         }
-        return launch([x, w])[0]
+        return launch([xIn, weight])[0]
     }
 
-    /// `x` `[M, K]`, `w` `[N, K]`, both FP32. Returns `[M, N]` FP32.
+    /// `x` `[M, K]` (BF16 or FP32), `w` `[N, K]` (FP32). Returns `[M, N]` FP32.
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray {
         let m = x.dim(0)
         let n = w.dim(0)
@@ -358,8 +485,9 @@ enum Inkling2ExactFP32 {
             let chosen = Self.tile(outputs: n)
             if chosen.valid { return matmul(x, transposedWeight: w, tile: chosen) }
         }
+        let xf = x.dtype == .float32 ? x : x.asType(.float32)
         return kernel(
-            [x, w],
+            [xf, w],
             grid: (((n + 63) / 64) * 16, ((m + 63) / 64) * 16, 1), threadGroup: (16, 16, 1),
             outputShapes: [[m, n]], outputDTypes: [.float32]
         )[0]

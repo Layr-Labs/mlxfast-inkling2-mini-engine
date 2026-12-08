@@ -115,9 +115,14 @@ public final class Inkling2TextModel: Module {
         operations: 400, megabytes: 1 << 20)
 
     /// `visitOutput` receives each visit's output as it is produced.
+    /// When `lastTokenOnly` is true on a long non-capturing prefill, the final
+    /// visit trims its post-attention MLP + post-MLP convolution to the last
+    /// `convKernelSize` rows (all rows needed for the last token's output and
+    /// the carried `convKernelSize - 1` state, bit-identical under the grouped
+    /// prefill MoE kernels) and `finalNorm` evaluates only the final token.
     public func callAsFunction(
         embeddings inputs: MLXArray, state: Inkling2StepState, capture: Set<Int> = [],
-        visitOutput: ((Int, MLXArray) -> Void)? = nil
+        visitOutput: ((Int, MLXArray) -> Void)? = nil, lastTokenOnly: Bool = false
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
         let c = configuration
         var captured = Inkling2CapturedHidden()
@@ -126,13 +131,26 @@ public final class Inkling2TextModel: Module {
         var blocks: [MLXArray] = []
         let rowExact = Inkling2RowExact.active
         let isLongPrefill = !rowExact && inputs.dim(1) > 16
+        let capturesPositions = (state as? Inkling2EngineStepState)?.capturesPositions ?? false
+        let narrowLastToken =
+            lastTokenOnly && isLongPrefill && !capturesPositions && capture.isEmpty
+            && visitOutput == nil && Inkling2Diagnostics.section == nil
 
         func run(_ layer: Int, pass: Int, messages: MLXArray?) {
             if capture.contains(visit) { captured[visit] = hidden }
             let decoder = layers[layer]
+            let tailRows: Int? =
+                narrowLastToken && visit == c.visitCount - 1
+                && inputs.dim(1) > decoder.postMLPConvolution.kernel
+                && Inkling2MoEPrefill.supportsRows(
+                    decoder.mlp, rows: inputs.dim(0) * decoder.postMLPConvolution.kernel,
+                    hidden: inputs.dim(2), dtype: inputs.dtype)
+                ? decoder.postMLPConvolution.kernel
+                : nil
             let next = decoder(
                 hidden, blocks: blocks, messages: messages,
-                slot: c.slot(layer: layer, pass: pass), state: state)
+                slot: c.slot(layer: layer, pass: pass), state: state,
+                postMLPTailRows: tailRows)
             if decoder.isBlockBoundary { blocks.append(hidden) }
             hidden = next
             visitOutput?(visit, next)
@@ -179,7 +197,15 @@ public final class Inkling2TextModel: Module {
         }
         for layer in c.loop.coreEnd ..< c.hiddenLayers { run(layer, pass: 0, messages: nil) }
 
-        let output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
+        let output: MLXArray
+        if narrowLastToken {
+            output = finalNorm(
+                blocks: blocks.map { $0[0..., ($0.dim(1) - 1)..., 0...] },
+                hidden: hidden[0..., (hidden.dim(1) - 1)..., 0...],
+                dtype: inputs.dtype)
+        } else {
+            output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
+        }
         if capture.contains(c.visitCount) { captured[c.visitCount] = output }
         if isLongPrefill, let engineState = state as? Inkling2EngineStepState {
             // Submit the completed prefill trunk and KV-write fences under the
