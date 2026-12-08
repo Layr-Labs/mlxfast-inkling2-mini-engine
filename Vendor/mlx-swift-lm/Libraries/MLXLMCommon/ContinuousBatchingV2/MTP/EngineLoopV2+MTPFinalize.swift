@@ -161,14 +161,21 @@ extension EngineLoopV2 {
             batch == 1 ? [seedCol] : (0 ..< batch).map { seedCol[$0 ..< ($0 + 1), 0...] }
         let hiddens = batch == 1 ? [rows[0].hidden] : rows.map(\.hidden)
         let states: [any CBv2MTPRequestState] = batch == 1 ? [rows[0].state] : rows.map(\.state)
-        let (ids, evalTargets): (MLXArray, [MLXArray]) = withSpeculativeCommandBuffers {
-            let ids = blockDrafter.draftBlock(
-                tokens: seeds, hidden: hiddens, requestStates: states, depth: nextDepth)
-            var targets: [MLXArray] = [ids]
-            for st in states { targets.append(contentsOf: blockDrafter.evaluationTargets(for: st)) }
-            asyncEval(targets)
-            return (ids, targets)
-        }
+        let (ids, draftMargins, evalTargets): (MLXArray, MLXArray?, [MLXArray]) =
+            withSpeculativeCommandBuffers {
+                let ids = blockDrafter.draftBlock(
+                    tokens: seeds, hidden: hiddens, requestStates: states, depth: nextDepth)
+                let margins: MLXArray? =
+                    (batch == 1
+                        && (mtp.usesConfidenceGatedDepth || CBv2MTPConfidenceGate.logEnabled))
+                    ? (blockDrafter as? any CBv2MTPConfidenceMarginDrafter)?.draftMargins(for: states)
+                    : nil
+                var targets: [MLXArray] = [ids]
+                if let margins { targets.append(margins) }
+                for st in states { targets.append(contentsOf: blockDrafter.evaluationTargets(for: st)) }
+                asyncEval(targets)
+                return (ids, margins, targets)
+            }
         let draftIDs =
             (ids.ndim == 2 && ids.dim(0) == batch && ids.dim(1) == nextDepth)
             ? ids : stacked((0 ..< nextDepth).map { ids[0..., $0] }, axis: 1)
@@ -177,7 +184,8 @@ extension EngineLoopV2 {
             CBv2MTPPrelaunchedDraft(
                 rowIDs: batch == 1 ? [rows[0].id] : rows.map(\.id),
                 seedTokens: seedTokens, k: nextDepth,
-                draftIDs: draftIDs, draftColumns: draftColumns, evalTargets: evalTargets))
+                draftIDs: draftIDs, draftColumns: draftColumns, evalTargets: evalTargets,
+                draftMargins: draftMargins))
         return true
     }
 

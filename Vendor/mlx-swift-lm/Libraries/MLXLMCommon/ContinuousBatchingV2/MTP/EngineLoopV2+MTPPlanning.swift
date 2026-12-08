@@ -401,7 +401,18 @@ extension EngineLoopV2 {
             }
             lower(to: marginalDepth, reason: "marginal_policy")
         }
-        if mtp.usesFastAdaptiveDepth, !decision.isExploration, depth > 0, !eligibleRows.isEmpty {
+        if mtp.usesConfidenceGatedDepth, clamp != nil, !decision.isExploration, depth > 0,
+            eligibleRows.count == 1
+        {
+            let rec = eligibleRows[0]
+            let verificationLimit = mtp.maximumAutomaticDepth(plannedDecodeRows: rows.count)
+            let gatedDepth = mtp.confidenceGatedDepth(
+                singleRowID: rec.id,
+                remainingTokens: rec.request.maxTokens - rec.generatedTokenCount,
+                offeredDepth: depth,
+                verificationLimit: verificationLimit)
+            lower(to: gatedDepth, reason: "confidence_gate")
+        } else if mtp.usesFastAdaptiveDepth, !decision.isExploration, depth > 0, !eligibleRows.isEmpty {
             let verificationLimit = mtp.maximumAutomaticDepth(plannedDecodeRows: rows.count)
             let adaptiveDepth: Int
             if eligibleRows.count == 1 {

@@ -75,6 +75,14 @@ struct CBv2MTPCarry {
     let kvOffset: Int
 }
 
+/// Optional drafter capability that exposes per-step softcapped top-2 draft
+/// logit margins `[depth]` float32 for host-side confidence-gated verify depth
+/// selection (`d=7 -> native W = 1 + a`).
+public protocol CBv2MTPConfidenceMarginDrafter: AnyObject {
+    var supportsConfidenceGatedDepth: Bool { get }
+    func draftMargins(for requestStates: [any CBv2MTPRequestState]) -> MLXArray?
+}
+
 /// Next round's `draftBlock` launched at the top of `finalizeMTPRound`.
 struct CBv2MTPPrelaunchedDraft {
     static let enabled: Bool = {
@@ -90,6 +98,120 @@ struct CBv2MTPPrelaunchedDraft {
     let draftIDs: MLXArray
     let draftColumns: [MLXArray]
     let evalTargets: [MLXArray]
+    var draftMargins: MLXArray? = nil
+    var resolvedDepth: Int? = nil
+    var resolvedMargins: [Float]? = nil
+}
+
+/// Host-side confidence-gated verify depth selector (`d=7 -> native W = 1 + a`,
+/// `a in minDepth...maxDepth`). Reads the `[depth]` float32 exact softcapped top-2
+/// margins emitted by `#139`'s `exactTopKArgmaxMarginKernel` and picks `a`
+/// maximizing M5 Max expected goodput:
+/// `(1 + sum_{j=1..a} prod_{i<j} p_i) / costCurve[a - 1]`
+/// where `p_i = sigmoid(slope * margin[i] + bias)` and GPU early-stopped steps
+/// (`margin[i] < 0`) cleanly cap `a`.
+public struct CBv2MTPConfidenceGate {
+    /// On by default (`DARKBLOOM_CBV2_MTP_CONFIDENCE_GATE=0` disables).
+    public static let enabled: Bool = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_CONFIDENCE_GATE"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return true }
+        return !["0", "false", "off", "no"].contains(raw)
+    }()
+
+    /// Minimum verified drafts `a` (`verifiedWidth = 1 + a >= 2`).
+    public static let minDepth: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_MIN_DEPTH"]
+        return raw.flatMap(Int.init).map { max(1, min($0, CBv2MTPConfig.testedMaxDraftTokens)) } ?? 1
+    }()
+
+    /// Initial depth for Round 1 before a pre-launched draft has margins.
+    public static let initialDepth: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_INIT_DEPTH"]
+        return raw.flatMap(Int.init).map { max(1, min($0, CBv2MTPConfig.testedMaxDraftTokens)) } ?? 3
+    }()
+
+    /// Logistic acceptance model `p(m) = sigmoid(slope * m + bias)`.
+    public static let slope: Double = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_SLOPE"]
+        return raw.flatMap(Double.init) ?? 0.50
+    }()
+
+    public static let bias: Double = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_BIAS"]
+        return raw.flatMap(Double.init) ?? -1.30
+    }()
+
+    /// GPU-side cumulative-probability early-exit threshold for drafter Markov
+    /// steps `step >= minDepth` (`DARKBLOOM_CBV2_MTP_GATE_EARLY_STOP_PROB`, default `0.14`;
+    /// `0` disables GPU early-stopping). Below `0.14`, even 100% subsequent acceptance
+    /// cannot beat the `1.00 -> 1.10 -> 1.21...` cost slope, so skipping remaining
+    /// steps is lossless while eliminating ~30-45 MB of drafter DRAM on uncertain rounds.
+    public static let earlyStopProb: Float = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_EARLY_STOP_PROB"],
+            let v = Float(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            v.isFinite
+        else { return 0.14 }
+        return max(0.0, min(v, 0.99))
+    }()
+
+    /// Relative per-round cost curve for `k = 1...7` (`W = 2...8`) calibrated on
+    /// M5 Max `#139` (defaults to `CBv2MTPFastAdaptiveConfig.defaultCostCurve`, or
+    /// `baseCost + rowCost * (1 + k)` if `BASE_COST`/`ROW_COST` are explicitly set).
+    static let costCurve: [Double] = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_COST_CURVE"] {
+            let parsed = raw.split(separator: ",").compactMap {
+                Double($0.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            if parsed.count == CBv2MTPConfig.testedMaxDraftTokens,
+                parsed.allSatisfy({ $0.isFinite && $0 > 0 })
+            {
+                return parsed
+            }
+        }
+        let baseRaw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_BASE_COST"]
+        let rowRaw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_ROW_COST"]
+        if let b = baseRaw.flatMap(Double.init), let r = rowRaw.flatMap(Double.init), b > 0, r > 0 {
+            return (1 ... CBv2MTPConfig.testedMaxDraftTokens).map { b + r * Double(1 + $0) }
+        }
+        return CBv2MTPFastAdaptiveConfig.defaultCostCurve
+    }()
+
+    /// Diagnostic per-round margin/acceptance logging (`DARKBLOOM_CBV2_MTP_GATE_LOG=1`).
+    public static let logEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_LOG"]?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+
+    static func selectDepth(margins: [Float], maxDepth: Int, remainingTokens: Int) -> Int {
+        let limit = min(margins.count, min(maxDepth, max(1, remainingTokens - 1)))
+        guard limit >= 1 else { return 0 }
+        let lo = min(minDepth, limit)
+        var bestDepth = lo
+        var bestGoodput = -1.0
+        var reach = 1.0
+        var expected = 1.0
+        for i in 0 ..< limit {
+            let m = margins[i]
+            if m < 0 { break }
+            let p = 1.0 / (1.0 + exp(-(slope * Double(m) + bias)))
+            reach *= p
+            expected += reach
+            let a = i + 1
+            if a >= lo {
+                let cost = i < costCurve.count ? costCurve[i] : costCurve.last!
+                let goodput = expected / cost
+                if goodput > bestGoodput {
+                    bestGoodput = goodput
+                    bestDepth = a
+                }
+            }
+        }
+        return bestDepth
+    }
 }
 
 /// Scalar-only observation of an actual stored carry. No arrays, state owners
@@ -927,8 +1049,47 @@ final class CBv2MTPRoundDriver {
     /// `usesMarginalPolicy` is off (so the certified verify head stays enabled
     /// and zero `cbv2TopTwoRows` host syncs occur) and `maxDraftTokens >= 2`.
     var usesFastAdaptiveDepth: Bool {
-        usesRequestStatefulDrafter && !usesMarginalPolicy
+        usesRequestStatefulDrafter && !usesMarginalPolicy && !usesConfidenceGatedDepth
             && CBv2MTPFastAdaptiveConfig.effectiveEnabled(maxDraftTokens: config.maxDraftTokens)
+    }
+
+    /// Per-round confidence-gated verify depth (`d=7 -> native W = 1 + a`) driven
+    /// by exact top-2 draft margins from `#139`'s fused drafter head.
+    var usesConfidenceGatedDepth: Bool {
+        CBv2MTPConfidenceGate.enabled
+            && config.fixedDraftTokens != nil
+            && (config.fixedDraftTokens ?? 0) >= 2
+            && (drafter as? any CBv2MTPConfidenceMarginDrafter)?.supportsConfidenceGatedDepth == true
+    }
+
+    func confidenceGatedDepth(
+        singleRowID id: CBv2RequestID,
+        remainingTokens: Int,
+        offeredDepth: Int,
+        verificationLimit: Int
+    ) -> Int {
+        let cap = min(offeredDepth, min(config.maxDraftTokens, verificationLimit))
+        guard cap > 0, remainingTokens > 1 else { return 0 }
+        if var draft = prelaunchedDraft, draft.rowIDs.count == 1, draft.rowIDs[0] == id,
+            let marginsArr = draft.draftMargins
+        {
+            if draft.resolvedDepth == nil {
+                let margins = marginsArr.asArray(Float.self)
+                let chosen = CBv2MTPConfidenceGate.selectDepth(
+                    margins: margins, maxDepth: min(cap, draft.k),
+                    remainingTokens: remainingTokens)
+                draft.resolvedDepth = chosen
+                draft.resolvedMargins = margins
+                prelaunchedDraft = draft
+                if CBv2MTPConfidenceGate.logEnabled {
+                    let mStr = margins.map { String(format: "%.3f", $0) }.joined(separator: ",")
+                    let line = "GATE_DECISION {\"k\":\(chosen),\"m\":[\(mStr)]}\n"
+                    FileHandle.standardError.write(Data(line.utf8))
+                }
+            }
+            return min(draft.resolvedDepth!, cap)
+        }
+        return min(CBv2MTPConfidenceGate.initialDepth, min(cap, remainingTokens - 1))
     }
 
     func fastAdaptiveDepth(
@@ -1174,9 +1335,21 @@ final class CBv2MTPRoundDriver {
         detachedStates: [(CBv2RequestID, any CBv2MTPRequestState)] = []
     ) -> CBv2MTPPrelaunchedDraft? {
         guard let draft = prelaunchedDraft else { return nil }
-        if draft.k == k && draft.rowIDs == rowIDs && draft.seedTokens == seedTokens {
+        if draft.k >= k && k > 0 && draft.rowIDs == rowIDs && draft.seedTokens == seedTokens {
             prelaunchedDraft = nil
-            return draft
+            if draft.k == k {
+                return draft
+            }
+            return CBv2MTPPrelaunchedDraft(
+                rowIDs: draft.rowIDs,
+                seedTokens: draft.seedTokens,
+                k: k,
+                draftIDs: draft.draftIDs[0..., 0 ..< k],
+                draftColumns: Array(draft.draftColumns.prefix(k)),
+                evalTargets: draft.evalTargets,
+                draftMargins: draft.draftMargins,
+                resolvedDepth: k,
+                resolvedMargins: draft.resolvedMargins)
         }
         discardPrelaunchedDraft(detachedStates: detachedStates)
         return nil
@@ -1377,6 +1550,10 @@ final class CBv2MTPRoundDriver {
         drafted: Int, accepted: Int, emitted: Int,
         audit: CBv2MTPRoundAuditRecord? = nil
     ) {
+        if CBv2MTPConfidenceGate.logEnabled {
+            let line = "GATE_LOG {\"k\":\(drafted),\"acc\":\(accepted),\"emit\":\(emitted)}\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
         metricsLock.lock()
         metrics.rounds += 1
         metrics.draftedTokens += drafted
