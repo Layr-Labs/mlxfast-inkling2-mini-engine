@@ -1522,9 +1522,23 @@ enum Inkling2PagedAttentionMetal {
                     vec<T, 4> ov;
                     _Pragma("clang loop unroll(full)")
                     for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    PREFILL_GATE_EPILOGUE
                     *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
             }
+        """#
+
+    // Strided output-gate epilogue from Yukon submission 7f69a050 (Apache-2.0).
+    // Read the rounded attention lane, matching the separate output-gate pass.
+    static let prefillGate = #"""
+        const int64_t gb = int64_t(b) * ogate_strides[0] + int64_t(ir) * ogate_strides[1];
+        const device T* grow = ogate + gb + hr * D + c * 16 + fc.x;
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 4; e++) {
+            const float g = float(grow[e]);
+            const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+            ov[e] = T(float(ov[e]) * (g < 0.0f ? s : 1.0f - s));
+        }
         """#
 
     /// Sequential kernel (prefill chunks). One threadgroup per (row, kv head,
