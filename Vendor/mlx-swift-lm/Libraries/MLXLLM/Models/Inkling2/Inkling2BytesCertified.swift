@@ -338,10 +338,22 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             0x3D40u, 0x3E11u, 0x3E76u, 0x3EB1u, 0x3EEBu, 0x3F18u, 0x3F42u, 0x3F80u,
             0xBD40u, 0xBE11u, 0xBE76u, 0xBEB1u, 0xBEEBu, 0xBF18u, 0xBF42u, 0xBF80u
         };
+        constant half INK2_LM16_F16[16] = {
+            0.046875h, 0.1416015625h, 0.240234375h, 0.345703125h, 0.458984375h, 0.59375h, 0.7578125h, 1.0h,
+           -0.046875h,-0.1416015625h,-0.240234375h,-0.345703125h,-0.458984375h,-0.59375h,-0.7578125h,-1.0h
+        };
         constant float INK2_LM16_F32[16] = {
             0.046875f, 0.1416015625f, 0.240234375f, 0.345703125f, 0.458984375f, 0.59375f, 0.7578125f, 1.0f,
            -0.046875f,-0.1416015625f,-0.240234375f,-0.345703125f,-0.458984375f,-0.59375f,-0.7578125f,-1.0f
         };
+        static inline uint ink2_dep_zero(float v) { return as_type<uint>(v) & 0u; }
+        static inline uint ink2_dep_zero(ushort v) { return uint(v) & 0u; }
+        static inline uint ink2_bf16_to_ord(uint b) {
+            return ((b & 0x7FFFu) == 0u) ? (0x7FFFu + (b >> 15)) : ((b & 0x8000u) ? ((~b) & 0xFFFFu) : (b | 0x8000u));
+        }
+        static inline uint ink2_ord_to_bf16(uint o) {
+            return (o == 0x7FFFu) ? 0x0000u : ((o == 0x8000u) ? 0x8000u : ((o & 0x8000u) ? (o & 0x7FFFu) : ((~o) & 0xFFFFu)));
+        }
         static inline uint ink2_float_to_ord(float f) {
             if (isnan(f)) return 0u;
             const uint u = as_type<uint>(f);
@@ -413,6 +425,36 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             simdgroup_multiply_accumulate(part, A2, B2, part);
             simdgroup_multiply_accumulate(part, A3, B3, part);
         }
+        template <int RC, int TM, int K, int N, int ACC_R>
+        static inline __attribute__((always_inline)) void ink2_lm16_kloop(
+            const device uint* codes, const device uchar* scales, const device bfloat* x,
+            uint base, uint lane, thread float (&acc)[TM][ACC_R]) {
+            const device uint4* x4 = (const device uint4*)x;
+            #pragma clang loop unroll(disable)
+            for (int i = 0; i < K / 256; i++) {
+                const uint idx = uint(i) * 32u + lane, gIdx = idx >> 2;
+                uint us[TM]; float scs[TM];
+                #pragma unroll
+                for (int t = 0; t < TM; t++) {
+                    const uint ri = min(base + uint(t), uint(N - 1));
+                    us[t] = codes[size_t(ri) * (K / 8) + idx];
+                    scs[t] = float(scales[size_t(ri) * (K / 32) + gIdx]);
+                }
+                #pragma unroll
+                for (int r = 0; r < RC; r++) {
+                    float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * (K / 8) + idx], xv0, xv1);
+                    #pragma unroll
+                    for (int t = 0; t < TM; t++) {
+                        const uint u = us[t];
+                        const half4 w0 = half4(INK2_LM16_F16[u & 15u], INK2_LM16_F16[(u >> 4) & 15u],
+                                               INK2_LM16_F16[(u >> 8) & 15u], INK2_LM16_F16[(u >> 12) & 15u]);
+                        const half4 w1 = half4(INK2_LM16_F16[(u >> 16) & 15u], INK2_LM16_F16[(u >> 20) & 15u],
+                                               INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
+                        acc[t][r] = fma(scs[t], dot(float4(w0), xv0) + dot(float4(w1), xv1), acc[t][r]);
+                    }
+                }
+            }
+        }
         template <int QB, int K, typename C>
         static inline __attribute__((always_inline)) float ink2_dot_gemv8(
             const device C* codes, uint row, int i, uint lane, float4 xv0, float4 xv1) {
@@ -431,9 +473,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Fused `upperNorm`: single-pass fast path with exact scaled fallback for extreme magnitudes.
     private static let upperNormKernel = MLXFast.metalKernel(
-        name: "inkling2_certified_upper_norm", inputNames: ["x"], outputNames: ["out"],
+        name: "inkling2_certified_upper_norm", inputNames: ["x", "liveRows"], outputNames: ["out"],
         source: """
         const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        if constexpr (HAS_LIVE_ROWS) { if (int(r) >= max(liveRows[0], 1)) { if (tid == 0u) out[r] = 0.0f; return; } }
         const device uint4* row4 = (const device uint4*)(x + size_t(r) * K);
         float peak = 0.0f, ss = 0.0f; uint bad = 0u;
         for (uint i = tid; i < uint(K / 8); i += 256u) {
@@ -467,45 +510,53 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         if (sg == 0u) { float tot = simd_sum(lane < 8u ? smS[lane] : 0.0f); if (lane == 0u) { const float n = pk * sqrt(tot) * 1.001f; out[r] = (isnan(n) || isinf(n)) ? INFINITY : n; } }
         """, header: certifiedHeader)
 
-    /// Coalesced LM16-g32 multi-row (`R_CONST = 2, 3`) Stage-1 proxy (`TM = 2, BM = 8`, 60 GPR g17s / 53 GPR g15d, 0 B spill).
+    /// Coalesced LM16-g32 Stage-1 proxy (`R_CONST = 1...4`, `TM = 4, BM = 4`, FP16 LUT, r-outer
+    /// `46-62 GPR` g17s / `0 B` spill, `ushort` ordered-bf16 `hi16`, 1 `lower[]` lookup/TG/row,
+    /// zero `upper[]` lookups, uniform `HAS_LIVE_ROWS` dynamic row-skip).
     private static let proxyGemvMultiKernel = MLXFast.metalKernel(
         name: "inkling2_certified_proxy_gemv_multi",
-        inputNames: ["codes", "scales", "rowScale", "bound", "x", "norm", "lower", "upper", "tauBits"],
+        inputNames: ["codes", "scales", "rowScale", "bound", "x", "norm", "lower", "liveRows", "tauBits"],
         outputNames: ["hi"],
         source: """
         const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint base = (threadgroup_position_in_grid.x * uint(BM) + sg) * uint(TM);
-        uint bestOrd[R_CONST]; ulong bestPair[R_CONST];
-        for (int r = 0; r < R_CONST; r++) { bestOrd[r] = 0u; bestPair[r] = 0ull; }
+        const int lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_CONST) : R_CONST;
+        float acc[TM][R_CONST];
+        #pragma unroll
+        for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
         if (base < uint(N)) {
-            uint rs[TM]; float acc[TM][R_CONST];
-            for (int t = 0; t < TM; t++) { rs[t] = min(base + uint(t), uint(N - 1)); for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f; }
-            const device uint4* x4 = (const device uint4*)x;
-            for (int i = 0; i < K / 256; i++) {
-                const uint idx = uint(i) * 32u + lane, gIdx = idx >> 2;
-                float sc[TM]; for (int t = 0; t < TM; t++) sc[t] = float(scales[size_t(rs[t]) * (K / 32) + gIdx]);
-                for (int r = 0; r < R_CONST; r++) {
-                    float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * (K / 8) + idx], xv0, xv1);
-                    for (int t = 0; t < TM; t++) acc[t][r] = fma(sc[t], ink2_dot_gemv8<4, K>(codes, rs[t], i, lane, xv0, xv1), acc[t][r]);
-                }
-            }
-            for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
-            if (lane == 0u) for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) {
-                const uint ri = rs[t]; const float rsc = rowScale[ri], bnd = bound[ri];
-                for (int r = 0; r < R_CONST; r++) {
-                    const float ai = acc[t][r] * rsc; uint lb, hb; ink2_bound_bits(ai, bnd, norm[r], lb, hb);
-                    bestOrd[r] = max(bestOrd[r], ink2_float_to_ord(lower[lb]));
-                    const uint oa = ink2_float_to_ord(ai); if (oa != 0u) bestPair[r] = max(bestPair[r], (ulong(oa) << 32) | ulong(ri));
-                    hi[size_t(r) * N + ri] = upper[hb];
-                }
-            }
+            if (!HAS_LIVE_ROWS || lr == R_CONST) { ink2_lm16_kloop<R_CONST, TM, K, N>(codes, scales, x, base, lane, acc); }
+            else if (R_CONST >= 4 && lr == 3) { ink2_lm16_kloop<(R_CONST >= 3 ? 3 : 1), TM, K, N>(codes, scales, x, base, lane, acc); }
+            else if (R_CONST >= 3 && lr == 2) { ink2_lm16_kloop<(R_CONST >= 2 ? 2 : 1), TM, K, N>(codes, scales, x, base, lane, acc); }
+            else { ink2_lm16_kloop<1, TM, K, N>(codes, scales, x, base, lane, acc); }
+            #pragma unroll
+            for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) if (!HAS_LIVE_ROWS || r < lr) acc[t][r] = simd_sum(acc[t][r]);
         }
-        threadgroup uint tgOrd[BM * R_CONST]; threadgroup ulong tgBest[BM * R_CONST];
-        if (lane == 0u) for (int r = 0; r < R_CONST; r++) { tgOrd[sg * uint(R_CONST) + uint(r)] = bestOrd[r]; tgBest[sg * uint(R_CONST) + uint(r)] = bestPair[r]; }
+        threadgroup uint tgLbOrd[BM * R_CONST]; threadgroup ulong tgBest[BM * R_CONST];
+        if (lane == 0u) {
+            uint bestLb[R_CONST]; ulong bestPair[R_CONST];
+            for (int r = 0; r < R_CONST; r++) { bestLb[r] = 0u; bestPair[r] = 0ull; }
+            for (int t = 0; t < TM; t++) {
+                const uint ri = base + uint(t);
+                if (ri < uint(N)) {
+                    const float rsc = rowScale[ri], bnd = bound[ri];
+                    for (int r = 0; r < R_CONST; r++) {
+                        if (!HAS_LIVE_ROWS || r < lr) {
+                            const float ai = acc[t][r] * rsc; uint lb, hb; ink2_bound_bits(ai, bnd, norm[r], lb, hb);
+                            bestLb[r] = max(bestLb[r], ink2_bf16_to_ord(lb));
+                            const uint oa = ink2_float_to_ord(ai); if (oa != 0u) bestPair[r] = max(bestPair[r], (ulong(oa) << 32) | ulong(ri));
+                            hi[size_t(r) * N + ri] = ushort(ink2_bf16_to_ord(hb));
+                        }
+                    }
+                }
+            }
+            for (int r = 0; r < R_CONST; r++) { tgLbOrd[sg * uint(R_CONST) + uint(r)] = bestLb[r]; tgBest[sg * uint(R_CONST) + uint(r)] = bestPair[r]; }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (int(tid) < R_CONST) {
-            uint mx = tgOrd[tid]; ulong bp = tgBest[tid];
-            for (int s = 1; s < BM; s++) { mx = max(mx, tgOrd[s * R_CONST + tid]); bp = max(bp, tgBest[s * R_CONST + tid]); }
+        if (int(tid) < lr) {
+            uint mxLb = tgLbOrd[tid]; ulong bp = tgBest[tid];
+            for (int s = 1; s < BM; s++) { mxLb = max(mxLb, tgLbOrd[s * R_CONST + tid]); bp = max(bp, tgBest[s * R_CONST + tid]); }
+            const uint mx = mxLb != 0u ? ink2_float_to_ord(lower[ink2_ord_to_bf16(mxLb)]) : 0u;
             device atomic_uint* tauA = reinterpret_cast<device atomic_uint*>(tauBits);
             if (mx > atomic_load_explicit(&tauA[tid], memory_order_relaxed)) atomic_fetch_max_explicit(&tauA[tid], mx, memory_order_relaxed);
             if (bp > reinterpret_cast<const device ulong*>(tauBits + 64)[tid]) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);
@@ -593,21 +644,25 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         header: certifiedHeader,
         mutableInputs: ["tauBits"])
 
-    /// Appends every row with `hi[r, idx] >= tau[r]` for some r to `list` (any order).
-    /// Supports float32 `tau` or ordered-uint32 `tauBits`, and full-vocab or dense Stage-2 list compaction.
+    /// Appends every row with `hi[r, idx] >= tau[r]` (or `uint(hi16) >= minHb[r]` when `HI16`) for
+    /// some live row `r < lr` to `list` (any order). Supports float32/uint32 `tau`, `HI16`, and `HAS_LIVE_ROWS`.
     private static let compactKernel = MLXFast.metalKernel(
         name: "inkling2_certified_compact",
-        inputNames: ["hi", "tau", "inList", "inCount"],
+        inputNames: ["hi", "tau", "inList", "inCount", "liveRows"],
         outputNames: ["list", "count"],
         source: """
         const uint totalIn = FROM_LIST ? inCount[0] : uint(N);
         if (threadgroup_position_in_grid.x * 256u >= totalIn) return;
         const uint idx = thread_position_in_grid.x;
-        const int R = int(hi_shape[0]);
+        const int R = int(hi_shape[0]), lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
         bool keep = false;
         if (idx < totalIn) {
-            for (int r = 0; r < R; r++) {
-                if (hi[size_t(r) * N + idx] >= ink2_read_tau(tau[r])) { keep = true; break; }
+            for (int r = 0; r < lr; r++) {
+                if constexpr (HI16) {
+                    if (uint(hi[size_t(r) * N + idx]) >= tau[r]) { keep = true; break; }
+                } else {
+                    if (hi[size_t(r) * N + idx] >= ink2_read_tau(tau[r])) { keep = true; break; }
+                }
             }
         }
         const uint vote = keep ? 1u : 0u, total = simd_sum(vote);
@@ -632,13 +687,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_proxy_tile",
         inputNames: [
             "codes", "scales", "rowScale", "bound", "x", "norm", "lower", "upper", "list", "count",
-            "tauBits",
+            "liveRows", "tauBits",
         ],
         outputNames: ["lo", "hi"],
         source: """
         constexpr int NSG = LIST ? 1 : 4;
-        const int R = int(x_shape[0]), mOff = int(threadgroup_position_in_grid.y) * (RB * 8);
-        const int mRem = min(RB * 8, R - mOff);
+        const int R_raw = int(x_shape[0]), R = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_raw) : R_raw;
+        const int mOff = int(threadgroup_position_in_grid.y) * (RB * 8);
+        const int mRem = max(0, min(RB * 8, R - mOff));
+        if (mRem == 0) return;
         const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const int sg = int(simdgroup_index_in_threadgroup), ks = sg % SK, ns = sg / SK;
         const int qid = int(lane) / 4;
@@ -900,18 +957,29 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         header: certifiedHeader,
         mutableInputs: ["tauBits"])
 
-    /// Exact `τ` tightening (1 TG/row): evaluates `softcap(rowProduct(h[r], w[j*]))` bit-equally.
+    /// Exact `τ` tightening (1 TG/row): evaluates `softcap(rowProduct(h[r], w[j*]))` bit-equally
+    /// and computes exact `minHbOut[r]` threshold on `upper` for `ushort` Stage-1 `compactKernel`.
     private static let exactTauKernel = MLXFast.metalKernel(
         name: "inkling2_certified_exact_tau",
-        inputNames: ["x", "w", "norm", "table", "tauBits", "dep"],
-        outputNames: ["tauOut"],
+        inputNames: ["x", "w", "norm", "table", "upper", "tauBits", "dep", "liveRows"],
+        outputNames: ["tauOut", "minHbOut"],
         source: """
         const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const int R = int(x_shape[0]), ks = int(simdgroup_index_in_threadgroup);
-        if (r == 0u) for (uint c = tid; c < 64u; c += threads_per_threadgroup.x) if (c >= uint(R)) tauOut[c] = 0u;
-        uint baseOrd = tauBits[r] | (as_type<uint>(dep[0]) & 0u);
+        if (r == 0u) for (uint c = tid; c < 64u; c += threads_per_threadgroup.x) if (c >= uint(R)) { tauOut[c] = 0u; minHbOut[c] = 0x10000u; }
+        if constexpr (HAS_LIVE_ROWS) { if (int(r) >= max(liveRows[0], 1)) { if (tid == 0u) { tauOut[r] = 0u; minHbOut[r] = 0x10000u; } return; } }
+        uint baseOrd = tauBits[r] | ink2_dep_zero(dep[0]);
         const uint jstar = tauBits[64u + 2u * r], ordA = tauBits[64u + 2u * r + 1u];
-        if (!isfinite(norm[r]) || ordA == 0u || jstar >= uint(N)) { if (tid == 0u) tauOut[r] = baseOrd; return; }
+        if (!isfinite(norm[r]) || ordA == 0u || jstar >= uint(N)) {
+            if (tid == 0u) {
+                tauOut[r] = baseOrd;
+                const float tau = ink2_read_tau(baseOrd);
+                uint lo_o = 0x007Fu, hi_o = 0xFF81u;
+                while (lo_o < hi_o) { const uint mid = (lo_o + hi_o) >> 1; if (upper[ink2_ord_to_bf16(mid)] >= tau) hi_o = mid; else lo_o = mid + 1u; }
+                minHbOut[r] = lo_o;
+            }
+            return;
+        }
         threadgroup float buf[SK * 64]; threadgroup float* mine = buf + ks * 64;
         const int qid = int(lane) / 4, fm = (qid & 4) + ((int(lane) / 2) % 4), fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
         const uint sh = uint(fm & 1) * 16u;
@@ -936,6 +1004,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const float f = table[as_type<ushort>(static_cast<T>(v))];
             if (!isnan(f)) baseOrd = max(baseOrd, ink2_float_to_ord(f));
             tauOut[r] = baseOrd;
+            const float tau = ink2_read_tau(baseOrd);
+            uint lo_o = 0x007Fu, hi_o = 0xFF81u;
+            while (lo_o < hi_o) { const uint mid = (lo_o + hi_o) >> 1; if (upper[ink2_ord_to_bf16(mid)] >= tau) hi_o = mid; else lo_o = mid + 1u; }
+            minHbOut[r] = lo_o;
         }
         """,
         header: certifiedHeader)
@@ -945,10 +1017,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// to T. Writes `[c, row]`.
     private static let exactKernel = MLXFast.metalKernel(
         name: "inkling2_certified_exact",
-        inputNames: ["x", "w", "list", "count"],
+        inputNames: ["x", "w", "list", "count", "liveRows"],
         outputNames: ["out"],
         source: """
-            const int R = int(x_shape[0]);
+            const int R_raw = int(x_shape[0]), R = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_raw) : R_raw;
             const uint lane = thread_index_in_simdgroup;
             const int sg = int(simdgroup_index_in_threadgroup);
             const int ks = sg % SK;
@@ -1031,28 +1103,39 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             """,
         header: "#include <metal_simdgroup_matrix>\n")
 
-    /// Single-pass LM16 int4/int8 DSpark base unembed (`V = 1...3`, coalesced GEMV, 0 B spill).
+    /// Single-pass LM16 int4/int8 DSpark base unembed (`V = 1...4`, coalesced `TM = 4, BM = 4` FP16 LUT, 0 B spill).
     private static let dsparkBaseGemvKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_base_gemv", inputNames: ["codes", "scales", "rowScale", "x", "list"], outputNames: ["out"],
         source: """
-        constexpr int TM = (QB == 4 ? 2 : 4), NI = K / 256;
         const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, base = (threadgroup_position_in_grid.x * uint(BM) + sg) * uint(TM);
         if (base >= uint(N)) return;
-        uint rs[TM]; float acc[TM][R_CONST];
-        for (int t = 0; t < TM; t++) { const uint a = min(base + uint(t), uint(N - 1)); rs[t] = LISTED ? list[a] : a; for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f; }
-        const device uint4* x4 = (const device uint4*)x;
-        for (int i = 0; i < NI; i++) {
-            const int k0 = i * 256 + int(lane) * 8, gIdx = (QB == 4) ? (k0 / 32) : (k0 / 64), nGrp = (QB == 4) ? (K / 32) : (K / 64);
-            float sc[TM]; for (int t = 0; t < TM; t++) sc[t] = float(scales[size_t(rs[t]) * nGrp + gIdx]);
-            for (int r = 0; r < R_CONST; r++) {
-                float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * (K / 8) + i * 32 + int(lane)], xv0, xv1);
-                for (int t = 0; t < TM; t++) acc[t][r] = fma(sc[t], ink2_dot_gemv8<QB, K>(codes, rs[t], i, lane, xv0, xv1), acc[t][r]);
+        float acc[TM][R_CONST];
+        #pragma unroll
+        for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
+        if constexpr (QB == 4 && !LISTED) {
+            ink2_lm16_kloop<R_CONST, TM, K, N>(codes, scales, x, base, lane, acc);
+            #pragma unroll
+            for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
+            if (lane == 0u) for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) {
+                const uint ri = base + uint(t); const float rsc = rowScale[ri];
+                for (int r = 0; r < R_CONST; r++) out[size_t(r) * N + ri] = static_cast<bfloat16_t>(acc[t][r] * rsc);
             }
-        }
-        for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
-        if (lane == 0u) for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) {
-            const float rsc = (QB == 4) ? rowScale[rs[t]] : 1.0f;
-            for (int r = 0; r < R_CONST; r++) out[size_t(r) * N + base + uint(t)] = static_cast<bfloat16_t>(acc[t][r] * rsc);
+        } else {
+            uint rs[TM]; for (int t = 0; t < TM; t++) { const uint a = min(base + uint(t), uint(N - 1)); rs[t] = LISTED ? list[a] : a; }
+            const device uint4* x4 = (const device uint4*)x;
+            for (int i = 0; i < K / 256; i++) {
+                const int k0 = i * 256 + int(lane) * 8, gIdx = (QB == 4) ? (k0 / 32) : (k0 / 64), nGrp = (QB == 4) ? (K / 32) : (K / 64);
+                float sc[TM]; for (int t = 0; t < TM; t++) sc[t] = float(scales[size_t(rs[t]) * nGrp + gIdx]);
+                for (int r = 0; r < R_CONST; r++) {
+                    float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * (K / 8) + i * 32 + int(lane)], xv0, xv1);
+                    for (int t = 0; t < TM; t++) acc[t][r] = fma(sc[t], ink2_dot_gemv8<QB, K>(codes, rs[t], i, lane, xv0, xv1), acc[t][r]);
+                }
+            }
+            for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
+            if (lane == 0u) for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) {
+                const float rsc = (QB == 4) ? rowScale[rs[t]] : 1.0f;
+                for (int r = 0; r < R_CONST; r++) out[size_t(r) * N + base + uint(t)] = static_cast<bfloat16_t>(acc[t][r] * rsc);
+            }
         }
         """, header: certifiedHeader)
 
@@ -1148,9 +1231,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Per row r over the listed rows: 1-barrier simdgroup reduction (96 B TG, 15 GPR, 0 B spill).
     private static let selectKernel = MLXFast.metalKernel(
-        name: "inkling2_certified_select", inputNames: ["logits", "table", "list", "count"], outputNames: ["token", "flag"],
+        name: "inkling2_certified_select", inputNames: ["logits", "table", "list", "count", "liveRows"], outputNames: ["token", "flag"],
         source: """
         const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, total = count[0];
+        if constexpr (HAS_LIVE_ROWS) { if (int(r) >= max(liveRows[0], 1)) { if (tid == 0u) { token[r] = 0; flag[r] = 0; } return; } }
         float best = -INFINITY; uint index = 0xFFFFFFFFu, firstNaN = 0xFFFFFFFFu;
         for (uint i = tid; i < total; i += THREADS) {
             const uint j = list[i]; const float f = table[as_type<ushort>(logits[size_t(r) * N + j])];
@@ -1230,10 +1314,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     }
     private static let launchCache = LaunchCache()
     nonisolated(unsafe) private static let emptyU32: MLXArray = { let a = MLXArray([UInt32(0)]); eval(a); return a }()
+    nonisolated(unsafe) private static let emptyI32: MLXArray = { let a = MLXArray([Int32(64)]); eval(a); return a }()
+
+    /// Optional `[1]` int32 device scalar (`1 ... R`) bounding live rows for the current forward;
+    /// rows `r >= liveRows[0]` are dynamically skipped across certified Stage 1/2/3 kernels.
+    @TaskLocal public static var currentLiveRows: CBv2MTPVerificationRowLimit.Value?
 
     public func warm(maxRows: Int = 64) {
         precondition((1 ... 64).contains(maxRows), "warm-up covers 1 ... 64 rows")
-        for r in [1, 2, 3, 8, 9, 17, 33] where r <= maxRows {
+        for r in [1, 2, 3, 4, 8, 9, 17, 33] where r <= maxRows {
             let hidden = MLXRandom.normal([r, columns], key: MLXRandom.key(UInt64(r)))
                 .asType(.bfloat16)
             let u = MLXRandom.uniform(
@@ -1241,6 +1330,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             let noise = SamplerV2.exponentialNoise(fromUniform: u)
             let greedyRows = (0 ..< r).map { $0 % 2 == 1 }
             let g = greedy(hidden)
+            if r == 3, Inkling2RowSkip.enabled {
+                let gLR = greedy(hidden, liveRows: Inkling2RowSkip.three)
+                eval(gLR.tokens, gLR.nonFinite)
+            }
             let race = select(
                 hidden, greedy: greedyRows,
                 temperature: MLXArray.full([r, 1], values: MLXArray(Float(0.8))), noise: noise)
@@ -1256,32 +1349,40 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     // MARK: Selection
 
     /// `hidden`: `[R, K]` bf16 final-norm rows (1 <= R <= 64). Greedy tokens of the full product.
-    public func greedy(_ hidden: MLXArray) -> Selection { greedyDetailed(hidden).selection }
+    /// Optional `liveRows`: `[1]` int32 device scalar (`1 ... R`); rows `r >= liveRows[0]` are
+    /// dynamically skipped (returning `0`) with zero impact on certified exactness of `r < liveRows[0]`.
+    public func greedy(_ hidden: MLXArray, liveRows: MLXArray? = nil) -> Selection {
+        greedyDetailed(hidden, liveRows: liveRows).selection
+    }
 
     /// `greedy` plus the exact-stage logits `[R, N]` (valid at the listed rows) and that list.
-    func greedyDetailed(_ hidden: MLXArray) -> (
+    func greedyDetailed(_ hidden: MLXArray, liveRows: MLXArray? = nil) -> (
         selection: Selection, exact: MLXArray, list: MLXArray, count: MLXArray
     ) {
         precondition(
             hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
                 && (1 ... 64).contains(hidden.dim(0)),
             "certified head needs bf16 [1...64, K]")
-        let norm = Self.upperNorm(hidden), empty = Self.emptyU32
+        let lr = (hidden.dim(0) > 1 && !Self.censusEnabled) ? liveRows : nil
+        let norm = Self.upperNorm(hidden, liveRows: lr), empty = Self.emptyU32
         let tauBits = MLXArray([UInt32](repeating: 0, count: 192), [192])
         // Stage 1: LM16-g32 int4 bounds + proxy argmax j* -> 1-row exact MMA tau tightening.
         let hi4 = boundsTau(
             codes4, scales4, rowScale4, bound4, bits: 4, hidden, norm, list: empty, count: empty,
-            listed: false, tauBits: tauBits)
-        let tau1 = exactTau(hidden, norm: norm, tauBits: tauBits, dep: hi4)
-        let (list1, count1) = compact(hi4, tau1, inList: empty, inCount: empty, fromList: false)
+            listed: false, tauBits: tauBits, liveRows: lr)
+        let (tau1, minHb1) = exactTau(hidden, norm: norm, tauBits: tauBits, dep: hi4, liveRows: lr)
+        let (list1, count1) = compact(
+            hi4, hi4.dtype == .uint16 ? minHb1 : tau1, inList: empty, inCount: empty,
+            fromList: false, liveRows: lr)
         // Stage 2: int8 bounds over stage-1 survivors (dense hi8, in-place tau1).
         let hi8 = boundsTau(
             codes8, scales8, rowScale4, bound8, bits: 8, hidden, norm, list: list1, count: count1,
-            listed: true, tauBits: tau1)
-        let (list2, count2) = compact(hi8, tau1, inList: list1, inCount: count1, fromList: true)
+            listed: true, tauBits: tau1, liveRows: lr)
+        let (list2, count2) = compact(
+            hi8, tau1, inList: list1, inCount: count1, fromList: true, liveRows: lr)
         // Stage 3: exact logits of remaining rows; first maximum.
-        let exact = exactLogits(hidden, list: list2, count: count2)
-        let picked = firstMaximum(exact, list: list2, count: count2)
+        let exact = exactLogits(hidden, list: list2, count: count2, liveRows: lr)
+        let picked = firstMaximum(exact, list: list2, count: count2, liveRows: lr)
         let selection = Selection(
             tokens: picked.tokens, nonFinite: picked.flags,
             candidateCounts: concatenated([count1, count2], axis: 0))
@@ -1289,46 +1390,53 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     }
 
     private func exactTau(
-        _ hidden: MLXArray, norm: MLXArray, tauBits: MLXArray, dep: MLXArray
-    ) -> MLXArray {
-        let r = hidden.dim(0)
-        let sk = Inkling2Kernels.splitK(columns)
-        let threads = 32 * sk
-        return Self.exactTauKernel(
-            [hidden, weight, norm, softcapTable, tauBits, dep],
-            template: [("T", DType.bfloat16), ("K", columns), ("N", rows), ("SK", sk)],
-            grid: (r * threads, 1, 1), threadGroup: (threads, 1, 1),
-            outputShapes: [[64]], outputDTypes: [.uint32])[0]
+        _ hidden: MLXArray, norm: MLXArray, tauBits: MLXArray, dep: MLXArray,
+        liveRows: MLXArray? = nil
+    ) -> (MLXArray, MLXArray) {
+        let r = hidden.dim(0), sk = Inkling2Kernels.splitK(columns), threads = 32 * sk
+        let hasLR = liveRows != nil, isU16 = dep.dtype == .uint16
+        let out = Self.launchCache.launch(
+            LaunchKey(kind: 4, a: r, b: columns, c: rows, d: (sk << 2) | (hasLR ? 2 : 0) | (isU16 ? 1 : 0))
+        ) {
+            Self.exactTauKernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("K", columns), ("N", rows), ("SK", sk),
+                    ("HAS_LIVE_ROWS", hasLR),
+                ],
+                grid: (r * threads, 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[64], [64]], outputDTypes: [.uint32, .uint32])
+        }([hidden, weight, norm, softcapTable, upperEnvelope, tauBits, dep, liveRows ?? Self.emptyI32])
+        return (out[0], out[1])
     }
 
     /// Exact bf16 logits `[R, N]` of the listed rows (other entries are not written).
     private func exactLogits(
         _ hidden: MLXArray, list: MLXArray, count: MLXArray,
-        tileGroups: Int = Inkling2CertifiedHead.exactThreadgroups
+        tileGroups: Int = Inkling2CertifiedHead.exactThreadgroups, liveRows: MLXArray? = nil
     ) -> MLXArray {
         let r = hidden.dim(0)
         let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
         let sk = Inkling2Kernels.splitK(columns)
         return Self.launch(
             Self.exactKernel, "exactKernel",
-            [hidden, weight, list, count],
+            [hidden, weight, list, count, liveRows ?? Self.emptyI32],
             template: [
                 ("T", DType.bfloat16), ("K", columns), ("N", rows), ("RB", rb),
-                ("SK", sk), ("TILEGROUPS", tileGroups),
+                ("SK", sk), ("TILEGROUPS", tileGroups), ("HAS_LIVE_ROWS", liveRows != nil),
             ],
             grid: (tileGroups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
             outputShapes: [[r, rows]], outputDTypes: [.bfloat16])[0]
     }
 
     /// Per row: the first maximum of the softcapped listed logits and the non-finite flag.
-    private func firstMaximum(_ exact: MLXArray, list: MLXArray, count: MLXArray) -> (
-        tokens: MLXArray, flags: MLXArray
-    ) {
+    private func firstMaximum(
+        _ exact: MLXArray, list: MLXArray, count: MLXArray, liveRows: MLXArray? = nil
+    ) -> (tokens: MLXArray, flags: MLXArray) {
         let r = exact.dim(0)
         let out = Self.launch(
             Self.selectKernel, "selectKernel",
-            [exact, softcapTable, list, count],
-            template: [("N", rows), ("THREADS", 256)],
+            [exact, softcapTable, list, count, liveRows ?? Self.emptyI32],
+            template: [("N", rows), ("THREADS", 256), ("HAS_LIVE_ROWS", liveRows != nil)],
             grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [[r], [r]], outputDTypes: [.int32, .int32])
         return (out[0], out[1])
@@ -1336,15 +1444,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// `‖h‖₂` per row, scaled against overflow and rounded up generously; +inf when a row is
     /// non-finite or larger than 1e30 in magnitude (then every vocabulary row is a candidate).
-    static func upperNorm(_ hidden: MLXArray) -> MLXArray {
+    static func upperNorm(_ hidden: MLXArray, liveRows: MLXArray? = nil) -> MLXArray {
         if hidden.ndim == 2, hidden.dtype == .bfloat16, hidden.dim(1) % 8 == 0, hidden.dim(0) > 0 {
-            let r = hidden.dim(0), k = hidden.dim(1)
-            return Self.launchCache.launch(LaunchKey(kind: 1, a: r, b: k, c: 0, d: 0)) {
+            let r = hidden.dim(0), k = hidden.dim(1), hasLR = liveRows != nil
+            return Self.launchCache.launch(LaunchKey(kind: 1, a: r, b: k, c: hasLR ? 1 : 0, d: 0)) {
                 Self.upperNormKernel.prepare(
-                    template: [("K", k)],
+                    template: [("K", k), ("HAS_LIVE_ROWS", hasLR)],
                     grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[r]], outputDTypes: [.float32])
-            }([hidden])[0]
+            }([hidden, liveRows ?? Self.emptyI32])[0]
         }
         let h = hidden.asType(.float32)
         let peak = abs(h).max(axis: -1)
@@ -1361,22 +1469,28 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private func boundsTau(
         _ codes: MLXArray, _ scales: MLXArray, _ rowScale: MLXArray, _ bound: MLXArray, bits: Int,
         _ x: MLXArray, _ norm: MLXArray, list: MLXArray, count: MLXArray, listed: Bool,
-        tauBits: MLXArray
+        tauBits: MLXArray, liveRows: MLXArray? = nil
     ) -> MLXArray {
         let r = x.dim(0)
+        if bits == 4 && !listed && (1 ... 4).contains(r) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
+            let bm = 4, tm = 4, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
+            let hasLR = liveRows != nil && r > 1
+            return Self.launchCache.launch(
+                LaunchKey(kind: 2, a: r, b: columns, c: rows, d: (bm << 1) | (hasLR ? 1 : 0))
+            ) {
+                Self.proxyGemvMultiKernel.prepare(
+                    template: [
+                        ("R_CONST", r), ("K", columns), ("N", rows), ("TM", tm), ("BM", bm),
+                        ("HAS_LIVE_ROWS", hasLR),
+                    ],
+                    grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+                    outputShapes: [[r, rows]], outputDTypes: [.uint16])
+            }([codes, scales, rowScale, bound, x, norm, lowerEnvelope, liveRows ?? Self.emptyI32, tauBits])[0]
+        }
         if r == 1 {
             return gemvBounds(
                 codes, scales, rowScale, bound, bits: bits, x, norm, list: list, count: count,
                 listed: listed, lower: lowerEnvelope, upper: upperEnvelope, tauBits: tauBits).1
-        }
-        if bits == 4 && !listed && (r == 2 || r == 3) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
-            let bm = 8, tm = 2, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
-            return Self.launchCache.launch(LaunchKey(kind: 2, a: r, b: columns, c: rows, d: bm)) {
-                Self.proxyGemvMultiKernel.prepare(
-                    template: [("R_CONST", r), ("K", columns), ("N", rows), ("TM", tm), ("BM", bm)],
-                    grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
-                    outputShapes: [[r, rows]], outputDTypes: [.float32])
-            }([codes, scales, rowScale, bound, x, norm, lowerEnvelope, upperEnvelope, tauBits])[0]
         }
         let rb = r <= 8 ? 1 : 2
         let mTiles = r <= 8 ? 1 : (r + 15) / 16
@@ -1386,11 +1500,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let threads = 32 * sk * nsg
         return Self.launch(
             Self.proxyTileKernel, "proxyTileKernel",
-            [codes, scales, rowScale, bound, x, norm, lowerEnvelope, upperEnvelope, list, count, tauBits],
+            [codes, scales, rowScale, bound, x, norm, lowerEnvelope, upperEnvelope, list, count, liveRows ?? Self.emptyI32, tauBits],
             template: [
                 ("T", DType.bfloat16), ("QB", bits), ("K", columns), ("N", rows), ("RB", rb),
                 ("SK", sk), ("LIST", listed), ("TAU_MODE", true),
-                ("TILEGROUPS", Self.listTileGroups),
+                ("TILEGROUPS", Self.listTileGroups), ("HAS_LIVE_ROWS", liveRows != nil),
             ],
             grid: (groups * threads, mTiles, 1), threadGroup: (threads, 1, 1),
             outputShapes: [[1], [r, rows]], outputDTypes: [.float32, .float32])[1]
@@ -1420,11 +1534,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let threads = 32 * sk * nsg
         let out = Self.launch(
             Self.proxyTileKernel, "proxyTileKernel",
-            [codes, scales, rowScale, bound, x, norm, lowerEnvelope, upperEnvelope, list, count, dummyTau],
+            [codes, scales, rowScale, bound, x, norm, lowerEnvelope, upperEnvelope, list, count, Self.emptyI32, dummyTau],
             template: [
                 ("T", DType.bfloat16), ("QB", bits), ("K", columns), ("N", rows), ("RB", rb),
                 ("SK", sk), ("LIST", listed), ("TAU_MODE", false),
-                ("TILEGROUPS", Self.listTileGroups),
+                ("TILEGROUPS", Self.listTileGroups), ("HAS_LIVE_ROWS", false),
             ],
             grid: (groups * threads, mTiles, 1), threadGroup: (threads, 1, 1),
             outputShapes: [[r, rows], [r, rows]], outputDTypes: [.float32, .float32],
@@ -1457,13 +1571,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     private func compact(
         _ hi: MLXArray, _ tau: MLXArray, inList: MLXArray? = nil, inCount: MLXArray? = nil,
-        fromList: Bool = false
+        fromList: Bool = false, liveRows: MLXArray? = nil
     ) -> (MLXArray, MLXArray) {
-        let empty = MLXArray([UInt32(0)])
+        let empty = Self.emptyU32, isHi16 = hi.dtype == .uint16, hasLR = liveRows != nil
         let out = Self.launch(
             Self.compactKernel, "compactKernel",
-            [hi, tau, inList ?? empty, inCount ?? empty],
-            template: [("N", rows), ("FROM_LIST", fromList)],
+            [hi, tau, inList ?? empty, inCount ?? empty, liveRows ?? Self.emptyI32],
+            template: [("N", rows), ("FROM_LIST", fromList), ("HI16", isHi16), ("HAS_LIVE_ROWS", hasLR)],
             grid: ((rows + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32], initValue: 0)
         return (out[0], out[1])
@@ -1640,10 +1754,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     ///   that miss the margin take the sampler's own ops over exact logits of every vocabulary
     ///   row, computed in the same graph (a list of all rows when needed, empty otherwise).
     public func select(
-        _ hidden: MLXArray, greedy: [Bool], temperature: MLXArray?, noise: MLXArray?
+        _ hidden: MLXArray, greedy: [Bool], temperature: MLXArray?, noise: MLXArray?,
+        liveRows: MLXArray? = nil
     ) -> Selection {
         precondition(greedy.count == hidden.dim(0), "one row kind per hidden row")
-        guard let noise, greedy.contains(false) else { return self.greedy(hidden) }
+        guard let noise, greedy.contains(false) else { return self.greedy(hidden, liveRows: liveRows) }
         let r = hidden.dim(0)
         let norm = Self.upperNorm(hidden)
         let empty = MLXArray([UInt32(0)])
@@ -1837,15 +1952,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             (codes, scales, rsc, effectiveBits, listed, listInput) = (codes4, scales4, rowScale4, 4, list != nil, list ?? empty)
         }
         let v = inputRows.dim(0)
-        if v == 1 || (v <= 3 && effectiveBits == 4 && !listed) {
-            let bm = (v == 1) ? 4 : 8, tm = effectiveBits == 4 ? 2 : 4
+        if v == 1 || (v <= 4 && effectiveBits == 4 && !listed) {
+            let fastQ4 = (effectiveBits == 4 && !listed)
+            let bm = 4, tm = fastQ4 ? 4 : (effectiveBits == 4 ? 2 : 4)
             let groups = (outCols + tm * bm - 1) / (tm * bm), threads = 32 * bm
             return Self.launchCache.launch(
-                LaunchKey(kind: 3, a: v, b: outCols, c: columns, d: (effectiveBits << 4) | (bm << 1) | (listed ? 1 : 0))
+                LaunchKey(kind: 3, a: v, b: outCols, c: columns, d: (effectiveBits << 5) | (tm << 3) | (bm << 1) | (listed ? 1 : 0))
             ) {
                 Self.dsparkBaseGemvKernel.prepare(
                     template: [
-                        ("QB", effectiveBits), ("K", columns), ("N", outCols), ("BM", bm),
+                        ("QB", effectiveBits), ("K", columns), ("N", outCols), ("TM", tm), ("BM", bm),
                         ("LISTED", listed), ("R_CONST", v),
                     ],
                     grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
@@ -2086,8 +2202,9 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
             let head = certifiedHeadIfSupported()
         else { return nil }
         let selection = head.select(
-            hidden.dim(1) == 1 ? hidden[0..., 0, 0...] : hidden.reshaped(request.rows, hidden.dim(2)),
-            greedy: request.greedy, temperature: request.temperature, noise: request.noise)
+            hidden.reshaped(request.rows, hidden.dim(2)),
+            greedy: request.greedy, temperature: request.temperature, noise: request.noise,
+            liveRows: Inkling2CertifiedHead.currentLiveRows?.array ?? CBv2MTPVerificationRowLimit.current?.array)
         request.fulfill(
             tokens: selection.tokens, nonFinite: selection.nonFinite,
             candidateCounts: selection.candidateCounts)

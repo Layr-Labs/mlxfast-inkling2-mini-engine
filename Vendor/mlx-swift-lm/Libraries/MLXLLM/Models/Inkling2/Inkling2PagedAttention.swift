@@ -170,9 +170,12 @@ public enum Inkling2PagedAttention {
         let maxPartitions: Int
         /// Arrival counters and partition states of the fused kernel, shared by
         /// the plan's calls (which run one after another on one stream).
-        let workspace = FusedWorkspace()
+        let workspace: FusedWorkspace
 
-        public init(rows: [Row], queries: Int, window: Int?, scale: Float) {
+        init(
+            rows: [Row], queries: Int, window: Int?, scale: Float,
+            workspace: FusedWorkspace?
+        ) {
             precondition(!rows.isEmpty && queries > 0, "a plan needs rows and queries")
             precondition((window ?? 1) > 0, "window must be positive")
             for row in rows {
@@ -183,6 +186,7 @@ public enum Inkling2PagedAttention {
             self.queries = queries
             self.window = window
             self.scale = scale
+            self.workspace = workspace ?? FusedWorkspace()
             // Column 4 carries `scale * log2(e)` as float bits.
             let scaleBits = Int32(bitPattern: (scale * Float(M_LOG2E)).bitPattern)
             let maxPartitions = rows.map {
@@ -197,6 +201,10 @@ public enum Inkling2PagedAttention {
                         Int32(windowTokens), scaleBits, Int32(maxPartitions), Int32(rows.count), 0,
                     ]
                 }, [rows.count, 8])
+        }
+
+        public init(rows: [Row], queries: Int, window: Int?, scale: Float) {
+            self.init(rows: rows, queries: queries, window: window, scale: scale, workspace: nil)
         }
     }
 
@@ -527,7 +535,6 @@ public enum Inkling2PagedAttention {
                     contiguous(queries, stream: stream),
                     contiguous(relativeStates, stream: stream),
                     contiguous(proj, stream: stream),
-                    // The record's prefill body indexes sinks densely (`io_row`).
                     contiguous(sinks, stream: stream),
                     contiguous(newKeys, stream: stream),
                     contiguous(newValues, stream: stream),
@@ -547,7 +554,14 @@ public enum Inkling2PagedAttention {
                     outputDTypes: [dtype, .int32])
             }
             let outputs = launch(
-                [queries, relativeStates, proj, sinks, newKeys, newValues] + storageInputs + [
+                [
+                    contiguous(queries, stream: stream),
+                    contiguous(relativeStates, stream: stream),
+                    contiguous(proj, stream: stream),
+                    contiguous(sinks, stream: stream),
+                    contiguous(newKeys, stream: stream),
+                    contiguous(newValues, stream: stream),
+                ] + storageInputs + [
                     cache.tables, plan.rowInfo, cache.writeFence,
                 ], stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])

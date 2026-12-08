@@ -1467,6 +1467,29 @@ extension Inkling2Kernels {
                 return t;
             }
 
+            inline ushort ink2e_r_shuf_lane(uint baseLane, int r) {
+                return ushort(baseLane | uint(r & 1) | (uint(r & 2) << 2));
+            }
+
+            template <typename T>
+            inline void ink2e_r_mma_1pair(thread simdgroup_float8x8& acc, uint p, T u, T v) {
+                const vec<T, 2> q = as_type<vec<T, 2>>(p);
+                simdgroup_matrix<T, 8, 8> A, B;
+                A.thread_elements()[0] = q.x;
+                A.thread_elements()[1] = q.y;
+                B.thread_elements()[0] = u;
+                B.thread_elements()[1] = v;
+                simdgroup_multiply_accumulate(acc, A, B, acc);
+            }
+
+            inline void ink2e_cswap(
+                thread float& sa, thread float& sb, thread int& ea, thread int& eb) {
+                if (sb > sa || (sb == sa && eb < ea)) {
+                    const float ts = sa; sa = sb; sb = ts;
+                    const int te = ea; ea = eb; eb = te;
+                }
+            }
+
             """
 
     /// Version-2 gate/up: SK adjacent lanes per (pair, gate/up row pair), each
@@ -2596,17 +2619,135 @@ extension Inkling2Kernels {
         source: """
             constexpr int G = E / OPG;
             constexpr int RQ = K * int(sizeof(WT)) / 16;
-            constexpr int R_BATCH = NT / (OPG * SK);
+            constexpr int R_BATCH = MMA_BURST ? 1 : NT / (OPG * SK);
             constexpr int NSG = NT / 32;
             constexpr int PAIRS = ROWS * TOPK;
-            threadgroup uint4 ink2_w[OPG * RQ];
+            threadgroup uint4 ink2_w[MMA_BURST ? 1 : OPG * RQ];
+            threadgroup float ink2_mma_buf[MMA_BURST ? SK * 64 : 1];
             threadgroup uint ink2_arrival[1];
             threadgroup uint ink2_pidx[PLAN_ON ? PAIRS : 1];
             threadgroup int ink2_sgp[(PLAN_ON && PAIRS > 32) ? NSG : 1];
             threadgroup int ink2_sgi[(PLAN_ON && PAIRS > 32) ? NSG : 1];
-            threadgroup float ink2_pick[NSG * TOPK];
+            threadgroup float ink2_pick[MMA_BURST ? 1 : NSG * TOPK];
             const uint tid = thread_index_in_threadgroup;
             const uint grp = threadgroup_position_in_grid.x;
+            const int sg = int(simdgroup_index_in_threadgroup);
+            const int lane = int(thread_index_in_simdgroup);
+            if constexpr (MMA_BURST) {
+                constexpr int NITER = MMA_BURST ? ((K / 32) / SK) : 1;
+                const int ks = sg, nb0 = int(grp) * 8;
+                const int qid = lane / 4;
+                const int fm = (qid & 4) + ((lane / 2) % 4);
+                const int fn = (qid & 2) * 2 + (lane % 2) * 2;
+                const uint sh = (fm & 1) ? 16u : 0u;
+                const int sub = fn / 2, xoff = (fm / 2) * 8;
+                const uint wrow0 = uint(nb0 + fm);
+                const uint xBase = uint(min(sub, ROWS - 1)) * uint(K) + uint(xoff);
+                const uint baseLane = uint(lane) & ~9u;
+                const ushort s0L = ink2e_r_shuf_lane(baseLane, min(fn, ROWS - 1));
+                const ushort s1L = ink2e_r_shuf_lane(baseLane, min(fn + 1, ROWS - 1));
+                const device uint4* wp = (const device uint4*)(w + size_t(wrow0) * K + sub * 8);
+                uint4 wb[NITER];
+                #pragma unroll
+                for (int i = 0; i < NITER; i++) {
+                    wb[i] = wp[(ks + i * SK) * 4];
+                }
+                simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                #pragma unroll
+                for (int i = 0; i < NITER; i++) {
+                    const int s = ks + i * SK;
+                    const uint4 xw = *((const device uint4*)(x + xBase + uint(s) * 32u));
+                    const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                    const vec<T, 4> ub = as_type<vec<T, 4>>(
+                        uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
+                    const vec<T, 4> vb = as_type<vec<T, 4>>(
+                        uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
+                    ink2e_r_mma_1pair<T>(acc, wb[i].x, ub.x, vb.x);
+                    ink2e_r_mma_1pair<T>(acc, wb[i].y, ub.y, vb.y);
+                    ink2e_r_mma_1pair<T>(acc, wb[i].z, ub.z, vb.z);
+                    ink2e_r_mma_1pair<T>(acc, wb[i].w, ub.w, vb.w);
+                }
+                simdgroup_store(acc, ink2_mma_buf + sg * 64, 8);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                device atomic_float* scOut = reinterpret_cast<device atomic_float*>(logits);
+                device atomic_float* selOut = reinterpret_cast<device atomic_float*>(selection);
+                if (tid < uint(ROWS * 8)) {
+                    const int nl = int(tid) % 8, c = int(tid) / 8, at = nl * 8 + c;
+                    float xv = ink2_mma_buf[at];
+                    #pragma unroll
+                    for (int s = 1; s < SK; s++) {
+                        xv += ink2_mma_buf[s * 64 + at];
+                    }
+                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
+                    const float sc = xv < 0.0f ? y : 1.0f - y;
+                    const int e = nb0 + nl;
+                    atomic_store_explicit(&scOut[size_t(c) * E + e], sc, memory_order_relaxed);
+                    atomic_store_explicit(
+                        &selOut[size_t(c) * E + e], sc + bias[e], memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
+                if (tid == 0) {
+                    atomic_thread_fence(
+                        mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    const uint arr = atomic_fetch_add_explicit(&both[SLOT], 1u, memory_order_relaxed);
+                    ink2_arrival[0] = arr;
+                    if (arr == uint(G - 1)) {
+                        atomic_thread_fence(
+                            mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                        atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
+                        atomic_store_explicit(&both[1], 0u, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                if (ink2_arrival[0] != uint(G - 1)) {
+                    return;
+                }
+                if (sg < ROWS) {
+                    const int row = sg;
+                    int e0 = lane, e1 = lane + 32, e2 = lane + 64, e3 = lane + 96;
+                    const size_t base = size_t(row) * E;
+                    const float sv0 = atomic_load_explicit(&selOut[base + e0], memory_order_relaxed);
+                    const float sv1 = atomic_load_explicit(&selOut[base + e1], memory_order_relaxed);
+                    const float sv2 = atomic_load_explicit(&selOut[base + e2], memory_order_relaxed);
+                    const float sv3 = atomic_load_explicit(&selOut[base + e3], memory_order_relaxed);
+                    float s0 = metal::isnan(sv0) ? -INFINITY : sv0;
+                    float s1 = metal::isnan(sv1) ? -INFINITY : sv1;
+                    float s2 = metal::isnan(sv2) ? -INFINITY : sv2;
+                    float s3 = metal::isnan(sv3) ? -INFINITY : sv3;
+                    ink2e_cswap(s0, s2, e0, e2);
+                    ink2e_cswap(s1, s3, e1, e3);
+                    ink2e_cswap(s0, s1, e0, e1);
+                    ink2e_cswap(s2, s3, e2, e3);
+                    ink2e_cswap(s1, s2, e1, e2);
+                    int myWin = 0;
+                    #pragma clang loop unroll(disable)
+                    for (int k = 0; k < TOPK; k++) {
+                        const float top = simd_max(s0);
+                        const int winner = simd_min(s0 == top ? e0 : E);
+                        if (lane == k) myWin = winner;
+                        if (e0 == winner) {
+                            s0 = s1; e0 = e1; s1 = s2; e1 = e2;
+                            s2 = s3; e2 = e3; s3 = -INFINITY; e3 = E;
+                        }
+                    }
+                    const float myPk = (lane < TOPK)
+                        ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
+                    float total = simd_shuffle(myPk, 0);
+                    #pragma unroll
+                    for (int k = 1; k < TOPK; k++) {
+                        total += simd_shuffle(myPk, ushort(k));
+                    }
+                    total += params[1];
+                    if (lane < TOPK) {
+                        indices[row * TOPK + lane] = uint(myWin);
+                        if constexpr (PLAN_ON) {
+                            ink2_pidx[row * TOPK + lane] = uint(myWin);
+                        }
+                        weights[row * TOPK + lane] = myPk / total * params[0];
+                    }
+                }
+            } else {
             const device uint4* wsrc = (const device uint4*)(w + size_t(grp) * OPG * K);
             constexpr int WPT = (OPG * RQ + NT - 1) / NT;
             uint4 wl[WPT];
@@ -2671,8 +2812,6 @@ extension Inkling2Kernels {
             }
             // Parallel simdgroup top-k select: up to NSG rows simultaneously, zero barriers.
             constexpr int EPL = (E + 31) / 32;
-            const int sg = int(simdgroup_index_in_threadgroup);
-            const int lane = int(thread_index_in_simdgroup);
             for (int row = sg; row < ROWS; row += NSG) {
                 float score[EPL];
                 float sel[EPL];
@@ -2733,6 +2872,7 @@ extension Inkling2Kernels {
                         weights[row * TOPK + k] = ink2_pick[sg * TOPK + k] / total * params[0];
                     }
                 }
+            }
             }
             if constexpr (PLAN_ON) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2949,10 +3089,36 @@ extension Inkling2Kernels {
     {
         let (experts, k, topK) = (w.dim(0), w.dim(1), router.topK)
         let sk = segmentedSplitK(k, outputs: experts)
+        let exact = x.dtype == w.dtype && (x.dtype == .bfloat16 || x.dtype == .float16)
+        let niter = sk > 0 ? k / (32 * sk) : 0
+        if narrowOperands && sk == 8 && experts == 128 && k % 256 == 0
+            && niter >= 1 && niter <= 9 && topK <= 32 && exact
+        {
+            let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+            var key = LaunchKey(
+                kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
+            key.d = 1 + 16 + 100 * slot
+            key.e = 1
+            let launch = launches.launch(key) {
+                routerFusedMultiKernel.prepare(
+                    template: [
+                        ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
+                        ("TOPK", topK), ("OPG", 8), ("NT", 256), ("SLOT", slot), ("ROWS", 1),
+                        ("ITEMS", 1), ("PLAN_ON", false), ("MMA_BURST", true),
+                    ],
+                    grid: (experts / 8 * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[1, topK], [1, topK], [1, experts], [1, experts], [1], [1]],
+                    outputDTypes: [.uint32, .float32, .float32, .float32, .int32, .int32])
+            }
+            let out = launch(Inkling2RowSkip.routingInputs([
+                x, w, router.bias.asType(.float32), constants.routeParams(router.routeScale),
+                counters,
+            ]))
+            return (out[0], out[1], out[2])
+        }
         let opg = fusedRouterOutputsPerGroup
         // Exact 16-bit inputs and weights; independent of `narrowOperands` (a
         // test policy for the MMA operand type, which this kernel does not use).
-        let exact = x.dtype == w.dtype && (x.dtype == .bfloat16 || x.dtype == .float16)
         let bytes = (opg * w.itemSize + x.itemSize) * k
         guard exact, k % 32 == 0, 32 % sk == 0, opg * sk <= 32, experts % opg == 0,
             experts >= topK, experts >= 32, experts <= 256, bytes <= 28 * 1024
@@ -2990,28 +3156,31 @@ extension Inkling2Kernels {
         let (experts, k, topK) = (w.dim(0), w.dim(1), router.topK)
         let rows = x.dim(0)
         let sk = segmentedSplitK(k, outputs: experts)
-        let opg = fusedRouterOutputsPerGroup
         let exact = x.dtype == w.dtype && (x.dtype == .bfloat16 || x.dtype == .float16)
+        let niter = sk > 0 ? k / (32 * sk) : 0
+        let mmaBurst = narrowOperands && sk == 8 && experts == 128 && k % 256 == 0
+            && niter >= 1 && niter <= 9 && rows >= 2 && rows <= 4 && rows * topK <= 32 && exact
+        let opg = mmaBurst ? 8 : fusedRouterOutputsPerGroup
         let bytes = opg * w.itemSize * k
         guard x.ndim == 2, rows >= 2, rows <= 8, x.dim(1) == k, exact, k % 32 == 0, 32 % sk == 0,
-            opg > 0, opg * sk <= 32, 32 % (opg * sk) == 0, experts % opg == 0,
-            experts >= topK, experts >= 32, experts <= 256, bytes <= 28 * 1024
+            opg > 0, (mmaBurst || (opg * sk <= 32 && 32 % (opg * sk) == 0 && bytes <= 28 * 1024)),
+            experts % opg == 0, experts >= topK, experts >= 32, experts <= 256
         else { return nil }
-        let threads = max(128, (experts + 31) / 32 * 32)
+        let threads = mmaBurst ? 256 : max(128, (experts + 31) / 32 * 32)
         let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
         let pairs = rows * topK
         let planOn = pairs <= pairsPerChunk
         let slots = expertSlots(experts: experts, pairs: pairs)
         var key = LaunchKey(
             kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
-        key.d = 2 * opg + 100 * slot
+        key.d = (mmaBurst ? 1 : 0) + 2 * opg + 100 * slot
         key.e = rows
         let launch = launches.launch(key) {
             routerFusedMultiKernel.prepare(
                 template: [
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
                     ("TOPK", topK), ("OPG", opg), ("NT", threads), ("SLOT", slot), ("ROWS", rows),
-                    ("ITEMS", slots), ("PLAN_ON", planOn),
+                    ("ITEMS", slots), ("PLAN_ON", planOn), ("MMA_BURST", mmaBurst),
                 ],
                 grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [

@@ -284,8 +284,18 @@ public final class Inkling2TextModel: Module {
                 if let precomputedFlat {
                     run(layer, pass: pass, messages: nil, flatMessages: Inkling2Kernels.plane(precomputedFlat, i))
                 } else {
-                    let messages = precomputed.map { Inkling2Kernels.plane($0, i) }
-                        ?? messageInput(layer: i, blocks: previousBlocks, partial: previousHidden)
+                    let messages: MLXArray
+                    if let precomputed {
+                        messages = Inkling2Kernels.plane(precomputed, i)
+                    } else if !rowExact {
+                        let q = messageInput.query[i ..< i + 1].squeezed(axis: 0)
+                        let states = previousBlocks + [previousHidden]
+                        messages = Inkling2ResidualMix.supported(queries: q, states: states)
+                            ? Inkling2ResidualMix.mix(queries: q, states: states)
+                            : messageInput(layer: i, blocks: previousBlocks, partial: previousHidden)
+                    } else {
+                        messages = messageInput(layer: i, blocks: previousBlocks, partial: previousHidden)
+                    }
                     run(layer, pass: pass, messages: messages)
                 }
             }

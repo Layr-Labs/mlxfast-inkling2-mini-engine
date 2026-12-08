@@ -1090,9 +1090,11 @@ extension Inkling2Kernels {
         var head = replacingOnce(
             mixPartial, "threadgroup float red[RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1)];",
             """
-            constexpr int KD = 2 * H, XPAD = 8, KP = (KD / 32) * (32 + XPAD);
+            constexpr int KD = 2 * H, XPAD = MMA_DOWN ? 0 : 8, KP = (KD / 32) * (32 + XPAD);
                 threadgroup uint4 xs4[(KP * sizeof(PO) + 15) / 16];
-                threadgroup float red[RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1)];
+                threadgroup float red[RED_OFF + (MMA_DOWN ? 1 : (NQ > 0 ? NQ : 1)) * S * (NSGP + 1)];
+                threadgroup float mma_out[MMA_DOWN ? OUTS * 64 : 1];
+                threadgroup atomic_uint done_cnt[MMA_DOWN ? 4 : 1];
                 threadgroup PO* xs = (threadgroup PO*)xs4;
             """)
         head = replacingOnce(
@@ -1107,6 +1109,151 @@ extension Inkling2Kernels {
             "if (writer) {\n                res[size_t(r) * H + e] = v;\n            }")
         conv = replacingOnce(
             conv, "if (CAP || t == L - 1) {", "if (writer && (CAP || t == L - 1)) {")
+        let mmaFastPath = """
+if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>) {
+    constexpr int TILES = OUTS / 8, NITER = MMA_DOWN ? ((KD / 32) / SK) : 1;
+    constexpr int PF = NITER < 6 ? NITER : 6;
+    const int tgi = int(threadgroup_position_in_grid.x), nb0 = tgi * OUTS;
+    const int gsel = nb0 / RANK, nbLocal = nb0 % RANK, qsel = NQ == 3 ? gsel : 0;
+    if (tid < TILES) atomic_store_explicit(&done_cnt[tid], 0u, memory_order_relaxed);
+    const bool isMMA = sgi < OUTS;
+    const int tileI = sgi / SK, ks = sgi % SK;
+    const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const uint sh = (fm & 1) ? 16u : 0u;
+    const int sub = fn / 2, xoff = (fm / 2) * 8;
+    const device DWT* dw = gsel == 0 ? dw0 : gsel == 1 ? dw1 : dw2;
+    const device uint4* wp = isMMA ? (const device uint4*)(dw + size_t(nbLocal + tileI * 8 + fm) * KD + sub * 8) : nullptr;
+    for (int s = 0; s < S - 1; s++) {
+        const device T* bs = s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3 : s == 4 ? b4 : b5;
+        for (int i = 0; i < EPT; i++) {
+            const int e = tid + NT * i;
+            st[s][i] = e < H ? float(bs[size_t(r) * H + e]) : 0.0f;
+        }
+    }
+    float mix_q[EPT];
+    if constexpr (NQ == 0) {
+        for (int i = 0; i < EPT; i++) mix_q[i] = st[S - 1][i];
+    } else {
+        float ss[S];
+        for (int s = 0; s < S; s++) {
+            ss[s] = 0.0f;
+            for (int i = 0; i < EPT; i++) ss[s] = fma(st[s][i], st[s][i], ss[s]);
+        }
+        ink2_row_sums<S, NSGP, false>(ss, red, lane, sgi);
+        for (int s = 0; s < S; s++) {
+            const float scale = metal::precise::rsqrt(ss[s] * rinv + 1e-6f);
+            for (int i = 0; i < EPT; i++) st[s][i] *= scale;
+        }
+        const float qscale = metal::precise::rsqrt(float(H));
+        if constexpr (NQ == 3) {
+            if (writer) {
+                for (int q = 1; q < NN; q++) {
+                    float scq[S];
+                    for (int s = 0; s < S; s++) {
+                        float d = 0.0f;
+                        for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; d = e < H ? fma(st[s][i], qy[q * H + e], d) : d; }
+                        scq[s] = d;
+                    }
+                    ink2_row_sums<S, NSGP, false>(scq, red + RED_OFF, lane, sgi);
+                    float mx = -INFINITY, tot = 0.0f;
+                    for (int s = 0; s < S; s++) { scq[s] *= qscale; mx = max(mx, scq[s]); }
+                    for (int s = 0; s < S; s++) { scq[s] = metal::precise::exp(scq[s] - mx); tot += scq[s]; }
+                    for (int i = 0; i < EPT; i++) {
+                        const int e = tid + NT * i;
+                        if (e < H) {
+                            float v = 0.0f;
+                            for (int s = 0; s < S; s++) v = fma(scq[s] / tot, st[s][i], v);
+                            hg[(size_t(q) * rowsTotal + r) * H + e] = v;
+                        }
+                    }
+                }
+            }
+        }
+        float sc[S];
+        for (int s = 0; s < S; s++) {
+            float d = 0.0f;
+            for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; d = e < H ? fma(st[s][i], qy[qsel * H + e], d) : d; }
+            sc[s] = d;
+        }
+        ink2_row_sums<S, NSGP, false>(sc, red + RED_OFF, lane, sgi);
+        float mx = -INFINITY, tot = 0.0f;
+        for (int s = 0; s < S; s++) { sc[s] *= qscale; mx = max(mx, sc[s]); }
+        for (int s = 0; s < S; s++) { sc[s] = metal::precise::exp(sc[s] - mx); tot += sc[s]; }
+        for (int i = 0; i < EPT; i++) {
+            float v = 0.0f;
+            for (int s = 0; s < S; s++) v = fma(sc[s] / tot, st[s][i], v);
+            mix_q[i] = v;
+        }
+    }
+    if (writer) {
+        if constexpr (NQ == 3) {
+            for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; if (e < H) hg[(size_t(0) * rowsTotal + r) * H + e] = mix_q[i]; }
+        } else {
+            for (int g = 0; g < NN; g++) {
+                for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; if (e < H) hg[(size_t(g) * rowsTotal + r) * H + e] = mix_q[i]; }
+            }
+        }
+    }
+    float mv[EPT], g0 = 0.0f, g1 = 0.0f;
+    for (int i = 0; i < EPT; i++) {
+        const int e = tid + NT * i;
+        mv[i] = e < H ? float(m[r * m_strides[0] + (MSG0 + gsel) * m_strides[1] + e * m_strides[2]]) : 0.0f;
+        g0 = fma(mix_q[i], mix_q[i], g0); g1 = fma(mv[i], mv[i], g1);
+    }
+    const float t0 = ink2_simd_total(g0), t1 = ink2_simd_total(g1);
+    if (lane == 0) { red[0 * NSGP + sgi] = t0; red[1 * NSGP + sgi] = t1; }
+    uint4 wb[PF];
+    if (isMMA) {
+        #pragma unroll
+        for (int p = 0; p < PF; p++) wb[p] = wp[(ks + p * SK) * 4];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 2) {
+        float t = 0.0f;
+        for (int s = 0; s < NSGP; s++) t += red[tid * NSGP + s];
+        red[2 * NSGP + tid] = metal::precise::rsqrt(t * rinv + 1e-6f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float hs = red[2 * NSGP], ms = red[2 * NSGP + 1];
+    for (int i = 0; i < EPT; i++) {
+        const int e = tid + NT * i;
+        if (e < H) { xs[e] = static_cast<PO>(mix_q[i] * hs); xs[H + e] = static_cast<PO>(mv[i] * ms); }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!isMMA) return;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (int i0 = 0; i0 < NITER; i0 += PF) {
+        #pragma unroll
+        for (int p = 0; p < PF; p++) {
+            const int i = i0 + p;
+            if (i < NITER) {
+                const uint4 cur = wb[p];
+                if (i + PF < NITER) wb[p] = wp[(ks + (i + PF) * SK) * 4];
+                const int s = ks + i * SK;
+                const uint4 xw = *((const threadgroup uint4*)(xs + s * 32 + xoff));
+                ink2_md_mma_4pairs<PO>(acc, cur, ushort4(xw >> sh));
+            }
+        }
+    }
+    simdgroup_store(acc, mma_out + (tileI * SK + ks) * 64, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
+    uint arrived = 0;
+    if (lane == 0) arrived = atomic_fetch_add_explicit(&done_cnt[tileI], 1u, memory_order_relaxed);
+    arrived = simd_broadcast(arrived, 0);
+    if (arrived == uint(SK - 1)) {
+        atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
+        if (lane < 8) {
+            threadgroup float* tb = mma_out + tileI * SK * 64;
+            float v = tb[lane * 8];
+            #pragma unroll
+            for (int s = 1; s < SK; s++) v += tb[s * 64 + lane * 8];
+            dn[size_t(r) * (NN * RANK) + nb0 + tileI * 8 + lane] = static_cast<DOT>(v);
+        }
+    }
+    return;
+}
+"""
         let body = """
 const int tgi = int(threadgroup_position_in_grid.x), gsel = (tgi * OUTS) / RANK, qsel = NQ == 3 ? gsel : 0;
 if (writer) {
@@ -1141,6 +1288,32 @@ if (tid < OUTS * SK) {
     if (sub == 0) dn[size_t(r) * (NN * RANK) + o] = static_cast<DOT>(total);
 }
 """
+        let mmaHelper = """
+
+            template <typename T>
+            inline void ink2_md_mma_1pair(thread simdgroup_float8x8& acc, uint p, T u) {
+                if constexpr (sizeof(T) == 2) {
+                    const vec<T, 2> q = as_type<vec<T, 2>>(p);
+                    simdgroup_matrix<T, 8, 8> A, B;
+                    A.thread_elements()[0] = q.x;
+                    A.thread_elements()[1] = q.y;
+                    B.thread_elements()[0] = u;
+                    B.thread_elements()[1] = u;
+                    simdgroup_multiply_accumulate(acc, A, B, acc);
+                }
+            }
+
+            template <typename T>
+            inline void ink2_md_mma_4pairs(thread simdgroup_float8x8& acc, uint4 cur, ushort4 xu) {
+                if constexpr (sizeof(T) == 2) {
+                    const vec<T, 4> ub = as_type<vec<T, 4>>(xu);
+                    ink2_md_mma_1pair<T>(acc, cur.x, ub.x);
+                    ink2_md_mma_1pair<T>(acc, cur.y, ub.y);
+                    ink2_md_mma_1pair<T>(acc, cur.z, ub.z);
+                    ink2_md_mma_1pair<T>(acc, cur.w, ub.w);
+                }
+            }
+            """
         return MLXFast.metalKernel(
             name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")",
             inputNames: partialInputs + [
@@ -1148,8 +1321,8 @@ if (tid < OUTS * SK) {
                 "dw0", "dw1", "dw2",
             ] + (convolved ? ["lp"] : []),
             outputNames: outputs,
-            source: head + (convolved ? conv : mixPartialGiven) + mixBody + body,
-            header: rowHeader + stagedLoaderHeader,
+            source: head + (convolved ? conv : mixPartialGiven) + mmaFastPath + mixBody + body,
+            header: rowHeader + stagedLoaderHeader + mmaHelper,
             ensureRowContiguous: !convolved)
     }
 
@@ -1158,15 +1331,17 @@ if (tid < OUTS * SK) {
     ]
 
     /// Down-projection outputs per threadgroup of the fused mix + down
-    /// (`DARKBLOOM_INKLING2_MIXDOWN_OUTS`: 4, 8, 16 or 32; default 8; the gate
-    /// rank when it does not divide it);
+    /// (`DARKBLOOM_INKLING2_MIXDOWN_OUTS`: 4, 8, 16 or 32; default adaptive
+    /// 8/16 for 1-wave 40-core alignment);
     /// `DARKBLOOM_INKLING2_MIXDOWN=0` keeps the separate launches;
     /// `DARKBLOOM_INKLING2_MIXDOWN_MULTI=0` restricts it to 1 row.
-    static let mixDownOutputs: Int = {
-        let v =
-            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_OUTS"] ?? "") ?? 8
-        return [4, 8, 16, 32].contains(v) ? v : 8
+    static let mixDownOutputsOverride: Int? = {
+        guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_OUTS"] ?? ""),
+            [4, 8, 16, 32].contains(v)
+        else { return nil }
+        return v
     }()
+    static let mixDownOutputs: Int = mixDownOutputsOverride ?? 8
     static let mixDownEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN"] != "0"
     static let mixDownMultiRowEnabled =
@@ -1191,14 +1366,20 @@ if (tid < OUTS * SK) {
             else { return nil }
             rank = dw.dim(0); dwType = dw.dtype
         }
-        let outs = rank % mixDownOutputs == 0 ? mixDownOutputs : rank
+        let s = blocks.count + 1, nq = queries.map { $0.ndim == 1 ? 1 : $0.dim(0) } ?? 0
         let gateInputType: DType = referenceRounding ? dtype : .float32
         let k = 2 * hidden, opt = operandType(x: gateInputType, weight: dwType, dense: true)
         let sk = segmentedSplitK(k, outputs: nn * rank)
+        let mmaCapable = gateInputType == dwType && opt == gateInputType
+            && (gateInputType == .bfloat16 || gateInputType == .float16)
+            && sk == 8 && k % 256 == 0 && (nq == 0 || nq == 1 || nq == 3)
+        let preferredOuts = mixDownOutputsOverride ?? (
+            mmaCapable && (nn * rank / 8) * rows > 40 && rank % 16 == 0 ? 16 : 8)
+        let outs = rank % preferredOuts == 0 ? preferredOuts : rank
+        let mmaDown = mmaCapable && (outs == 8 || outs == 16)
         guard rank % outs == 0, (outs * sk) % 32 == 0, outs * sk <= rowThreads,
             gemvSplitCovers(rows: 1, outputs: nn * rank, inputs: k, operand: opt)
         else { return nil }
-        let s = blocks.count + 1, nq = queries.map { $0.ndim == 1 ? 1 : $0.dim(0) } ?? 0
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32
         let downType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
@@ -1207,13 +1388,15 @@ if (tid < OUTS * SK) {
         key.d = (convolved == nil ? 0 : 1) + (capture ? 2 : 0) + (convolved?.boundary == true ? 4 : 0)
             + (partialType == .float32 ? 8 : 0) + (normType == .float32 ? 16 : 0)
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
-        key.e = (convolved?.tokens ?? 0) + 1000 * ks; key.f = outs + 1000 * rows
+        key.e = (convolved?.tokens ?? 0) + 1000 * ks
+        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0)
         let kernel = mixDownKernels[convolved == nil ? 0 : 1]
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
                 ("MSG0", msg0), ("MT", messages.dtype), ("PO", gateInputType), ("DWT", dwType),
                 ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt), ("DOT", downType),
+                ("MMA_DOWN", mmaDown),
             ]
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }

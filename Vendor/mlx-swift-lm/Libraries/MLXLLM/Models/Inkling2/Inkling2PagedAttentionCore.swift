@@ -24,6 +24,13 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
     /// within one engine (each call depends on the one before) and not across
     /// engines, so engines never share a plan. Guarded by `lock`.
     private var plans: [PlanKey: Inkling2PagedAttention.Plan] = [:]
+    /// Persistent per-(engine, windowKind) fused workspaces so incrementing
+    /// `queryStart` across decode steps never reallocates or re-zeros buffers.
+    private struct WorkspaceKey: Hashable {
+        let engine: ObjectIdentifier
+        let isFull: Bool
+    }
+    private var workspaces: [WorkspaceKey: Inkling2PagedAttention.FusedWorkspace] = [:]
     /// Live plans kept: two per engine per step, so a few engines fit.
     static let planCapacity = 16
 
@@ -72,10 +79,10 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let engine = paged.poolIdentity
         let output = paged.attendWithModelKernel(
             keys: inputs.keys, values: inputs.values,
-            // Fuse K/V page writes directly into the prefill kernel when the
-            // chunk does not wrap over attended ring history. Calls on the
-            // prefill kernel take no buckets: past the binding limit they read
-            // a gathered copy and scatter behind the fence.
+            // Prompt chunks keep the cache's write path so any chunk length can
+            // take the prefill kernel (which reads only). Calls on the prefill
+            // kernel (one threadgroup reads a row's pages) take no buckets: past
+            // the binding limit they read a gathered copy.
             fusedWriteTokens: inputs.isPrefill ? l : Inkling2PagedAttention.splitMaximumQueries,
             bucketing: prefillKernel ? nil : bucketing
         ) { pages in
@@ -149,14 +156,24 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
     ) -> Inkling2PagedAttention.Plan {
         let key = PlanKey(
             engine: engine, rows: rows, queries: queries, window: window, scale: scale)
-        if let cached = lock.withLock({ plans[key] }) { return cached }
+        let wsKey = WorkspaceKey(engine: engine, isFull: window == nil)
+        let (cached, ws): (Inkling2PagedAttention.Plan?, Inkling2PagedAttention.FusedWorkspace) =
+            lock.withLock {
+                if let hit = plans[key] { return (hit, hit.workspace) }
+                if let existing = workspaces[wsKey] { return (nil, existing) }
+                if workspaces.count >= Self.planCapacity { workspaces.removeAll(keepingCapacity: true) }
+                let created = Inkling2PagedAttention.FusedWorkspace()
+                workspaces[wsKey] = created
+                return (nil, created)
+            }
+        if let cached { return cached }
         // Built outside the lock (it makes the row metadata's device copy); the
         // first plan stored for a key wins, so every call of one key gets that
         // plan and its workspace.
         let made = Inkling2PagedAttention.Plan(
             rows: rows.map {
                 .init(queryStart: $0.queryStart, base: $0.base, tableLength: $0.tableLength)
-            }, queries: queries, window: window, scale: scale)
+            }, queries: queries, window: window, scale: scale, workspace: ws)
         return lock.withLock {
             if let cached = plans[key] { return cached }
             if plans.count >= Self.planCapacity { plans.removeAll(keepingCapacity: true) }
