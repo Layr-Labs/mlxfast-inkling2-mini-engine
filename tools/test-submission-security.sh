@@ -2128,13 +2128,244 @@ assert_exit "static-review/accepts valid editable-only diff with MLXFAST_SUBMISS
     CONTRACT_PATH=benchmark.json \
     "${SCRIPTS}/submission-static-review-checks.sh"
 
-# M1 regression: both hosted surface-check and self-hosted ranked jobs must
-# enforce fail-closed ancestry (git merge-base --is-ancestor) against origin/main
-# so a branch cut from an older commit cannot downgrade gate scripts.
-ANCESTOR_COUNT="$(grep -Fc -- 'git merge-base --is-ancestor' "${BENCH_YML}" || true)"
-assert_equal "workflow/benchmark.yml enforces merge-base --is-ancestor in both jobs (M1)" \
-  "$( (( ANCESTOR_COUNT >= 2 )) && echo ok || echo "count=${ANCESTOR_COUNT}" )" \
+# M1 + queued-submission regression: both hosted surface-check and self-hosted
+# ranked jobs must enforce protected-tip non-editable tree equality (never
+# merge-base extraction, and never blocking queued submissions after an
+# editablePaths-only promotion on main). Extract and execute the ACTUAL step
+# bodies from .github/workflows/benchmark.yml against real git topologies.
+SHARED_HIST_COUNT="$(grep -Fc -- 'git merge-base "${base_sha}" "${GITHUB_SHA}"' "${BENCH_YML}" || true)"
+assert_equal "workflow/benchmark.yml verifies shared history with protected tip in both jobs (M1)" \
+  "$( (( SHARED_HIST_COUNT >= 2 )) && echo ok || echo "count=${SHARED_HIST_COUNT}" )" \
   "ok"
+TIP_RESOLVE_COUNT="$(grep -Fc -- 'base_sha="$(git rev-parse --verify --quiet "${base_ref}^{commit}")"' "${BENCH_YML}" || true)"
+assert_equal "workflow/benchmark.yml resolves protected default branch tip in both jobs (M1)" \
+  "$( (( TIP_RESOLVE_COUNT >= 2 )) && echo ok || echo "count=${TIP_RESOLVE_COUNT}" )" \
+  "ok"
+
+GATE_EXTRACT_DIR="$(mktemp -d)"
+python3 - "${BENCH_YML}" "${GATE_EXTRACT_DIR}" <<'PY'
+import os, sys
+
+yml_path, out_dir = sys.argv[1], sys.argv[2]
+with open(yml_path, encoding="utf-8") as fh:
+    lines = fh.readlines()
+
+targets = {
+    "Candidate diff stays inside the protected base's editable surface": "surface_gate.sh",
+    "Re-verify protected base surface gate on the ranked box": "ranked_gate.sh",
+}
+
+for step_name, fname in targets.items():
+    found = False
+    for idx, line in enumerate(lines):
+        if line.strip() == f"- name: {step_name}":
+            j = idx + 1
+            while j < len(lines) and not lines[j].lstrip().startswith("run: |"):
+                j += 1
+            if j >= len(lines):
+                raise SystemExit(f"missing run block for {step_name}")
+            run_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+            body = []
+            k = j + 1
+            body_indent = None
+            while k < len(lines):
+                raw = lines[k]
+                if raw.strip() == "":
+                    body.append("\n")
+                    k += 1
+                    continue
+                cur_indent = len(raw) - len(raw.lstrip(" "))
+                if cur_indent <= run_indent:
+                    break
+                if body_indent is None:
+                    body_indent = cur_indent
+                body.append(raw[body_indent:])
+                k += 1
+            out_path = os.path.join(out_dir, fname)
+            with open(out_path, "w", encoding="utf-8") as out_fh:
+                out_fh.write("#!/usr/bin/env bash\n")
+                out_fh.writelines(body)
+            os.chmod(out_path, 0o755)
+            found = True
+            break
+    if not found:
+        raise SystemExit(f"step not found in benchmark.yml: {step_name}")
+PY
+
+run_workflow_gate() {
+  local gate_script="$1" repo_dir="$2" target_sha="$3" tmp_root
+  tmp_root="$(mktemp -d)"
+  (
+    cd "${repo_dir}"
+    git checkout -q --detach "${target_sha}"
+    DEFAULT_BRANCH=main \
+    GITHUB_SHA="${target_sha}" \
+    RUNNER_TEMP="${tmp_root}" \
+    GITHUB_OUTPUT="${tmp_root}/github_output.txt" \
+      bash "${gate_script}"
+  )
+  local rc=$?
+  rm -rf "${tmp_root}"
+  return "${rc}"
+}
+
+fx="$(new_fixture)"
+(
+  cd "${fx}/trusted"
+  mkdir -p .github/scripts tools
+  cp "${SCRIPTS}/enforce-modifiable-surface.sh" \
+     "${SCRIPTS}/hardened-git.sh" \
+     "${SCRIPTS}/overlay-editable-paths.sh" \
+     "${SCRIPTS}/apply-optional-defaults.sh" \
+     "${SCRIPTS}/submission-static-review-checks.sh" \
+     .github/scripts/
+  chmod 755 .github/scripts/*.sh
+  printf '#!/usr/bin/env python3\n# seatbelt v1\n' > tools/seatbelt-profile.py
+  git init -q -b main
+  git config user.email "test@example.com"
+  git config user.name "Test"
+  git add -A
+  git commit -qm "C0: launch root"
+  C0="$(git rev-parse HEAD)"
+
+  # C1: ordinary solver frontier promotion touching ONLY editablePaths
+  printf '// frontier promotion v1\n' >> src/model.swift
+  printf 'public let promotedHelper = 1\n' > src/promoted_only.swift
+  git add -A
+  git commit -qm "C1: editable-only frontier promotion"
+  C1="$(git rev-parse HEAD)"
+
+  # S_queued: queued submission branched off C0 before C1 promoted
+  git checkout -q -b queued-sub "${C0}"
+  printf '// queued candidate optimization\n' >> src/model.swift
+  git add -A
+  git commit -qm "S_queued: queued editable-only submission"
+  S_QUEUED="$(git rev-parse HEAD)"
+
+  # C2: organizer security hardening modifying a non-editable file on main
+  git checkout -q main
+  printf '# seatbelt v2 hardened\n' >> tools/seatbelt-profile.py
+  git add -A
+  git commit -qm "C2: organizer security fix to tools/seatbelt-profile.py"
+  C2="$(git rev-parse HEAD)"
+
+  # S_merge_ours: merge-to-satisfy-ancestry keeping old non-editable files
+  git checkout -q -b merge-ours-attack "${S_QUEUED}"
+  git merge -q -s ours --no-edit "${C2}"
+  S_MERGE_OURS="$(git rev-parse HEAD)"
+
+  # Direct tampering attacks on top of C1 (current editable-only main)
+  git checkout -q -b tamper-edit "${C1}"
+  printf '# tampered\n' >> tools/seatbelt-profile.py
+  git add -A
+  git commit -qm "S_tamper_edit"
+  S_TAMPER_EDIT="$(git rev-parse HEAD)"
+
+  git checkout -q -b tamper-mode "${C1}"
+  chmod +x tools/seatbelt-profile.py
+  git add -A
+  git commit -qm "S_tamper_mode"
+  S_TAMPER_MODE="$(git rev-parse HEAD)"
+
+  git checkout -q -b tamper-symlink "${C1}"
+  ln -s ../src/model.swift tools/evil_link
+  git add -A
+  git commit -qm "S_tamper_symlink"
+  S_TAMPER_SYMLINK="$(git rev-parse HEAD)"
+
+  git checkout -q -b tamper-rename "${C1}"
+  git mv tools/seatbelt-profile.py src/seatbelt-profile.py
+  git add -A
+  git commit -qm "S_tamper_rename"
+  S_TAMPER_RENAME="$(git rev-parse HEAD)"
+
+  # Unrelated-history orphan commit
+  git checkout -q --orphan orphan-attack
+  git add -A
+  git commit -qm "S_orphan: unrelated history"
+  S_ORPHAN="$(git rev-parse HEAD)"
+
+  # Point origin/main at C1 first for editable-promotion + C1-based tests
+  git update-ref refs/remotes/origin/main "${C1}"
+  git checkout -q --detach "${S_QUEUED}"
+
+  printf '%s %s %s %s %s %s %s %s %s %s\n' \
+    "${C0}" "${C1}" "${C2}" "${S_QUEUED}" "${S_MERGE_OURS}" \
+    "${S_TAMPER_EDIT}" "${S_TAMPER_MODE}" "${S_TAMPER_SYMLINK}" \
+    "${S_TAMPER_RENAME}" "${S_ORPHAN}" > "${fx}/gate-shas.txt"
+)
+read -r C0 C1 C2 S_QUEUED S_MERGE_OURS S_TAMPER_EDIT S_TAMPER_MODE S_TAMPER_SYMLINK S_TAMPER_RENAME S_ORPHAN < "${fx}/gate-shas.txt"
+
+# A. Queued submission after editable-only frontier promotion C1 PASSES both jobs + static review
+assert_exit "workflow/surface-check allows queued submission after editable-only frontier promotion" 0 \
+  "protected base ${C1}" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/surface_gate.sh" "${fx}/trusted" "${S_QUEUED}"
+assert_exit "workflow/ranked re-verify allows queued submission after editable-only frontier promotion" 0 \
+  "" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/ranked_gate.sh" "${fx}/trusted" "${S_QUEUED}"
+(cd "${fx}/trusted" && git checkout -q --detach "${S_QUEUED}")
+assert_exit "static-review/accepts queued submission diffed against promoted editable-only main" 0 \
+  "deterministic checks passed" "${fx}/trusted" \
+  env MLXFAST_SUBMISSION_REVIEW_BASE_SHA="${C1}" \
+    HEAD_SHA="${S_QUEUED}" \
+    CONTRACT_PATH=benchmark.json \
+    "${SCRIPTS}/submission-static-review-checks.sh"
+
+# D-H. Tampering, mode change, symlink, rename, and unrelated history on C1 FAIL both jobs
+assert_exit "workflow/surface-check refuses direct non-editable edit" 1 \
+  "tools/seatbelt-profile.py is outside the modifiable surface" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/surface_gate.sh" "${fx}/trusted" "${S_TAMPER_EDIT}"
+assert_exit "workflow/ranked refuses direct non-editable edit" 1 \
+  "tools/seatbelt-profile.py is outside the modifiable surface" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/ranked_gate.sh" "${fx}/trusted" "${S_TAMPER_EDIT}"
+
+assert_exit "workflow/surface-check refuses non-editable mode change (chmod +x)" 1 \
+  "tools/seatbelt-profile.py is outside the modifiable surface" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/surface_gate.sh" "${fx}/trusted" "${S_TAMPER_MODE}"
+assert_exit "workflow/ranked refuses non-editable mode change (chmod +x)" 1 \
+  "tools/seatbelt-profile.py is outside the modifiable surface" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/ranked_gate.sh" "${fx}/trusted" "${S_TAMPER_MODE}"
+
+assert_exit "workflow/surface-check refuses non-editable symlink" 1 \
+  "tools/evil_link is outside the modifiable surface" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/surface_gate.sh" "${fx}/trusted" "${S_TAMPER_SYMLINK}"
+assert_exit "workflow/ranked refuses non-editable symlink" 1 \
+  "tools/evil_link is outside the modifiable surface" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/ranked_gate.sh" "${fx}/trusted" "${S_TAMPER_SYMLINK}"
+
+assert_exit "workflow/surface-check refuses git mv of non-editable file into editablePaths" 1 \
+  "tools/seatbelt-profile.py is outside the modifiable surface" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/surface_gate.sh" "${fx}/trusted" "${S_TAMPER_RENAME}"
+assert_exit "workflow/ranked refuses git mv of non-editable file into editablePaths" 1 \
+  "tools/seatbelt-profile.py is outside the modifiable surface" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/ranked_gate.sh" "${fx}/trusted" "${S_TAMPER_RENAME}"
+
+assert_exit "workflow/surface-check refuses unrelated-history orphan commit" 1 \
+  "shares no history with protected main" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/surface_gate.sh" "${fx}/trusted" "${S_ORPHAN}"
+assert_exit "workflow/ranked refuses unrelated-history orphan commit" 1 \
+  "shares no history with protected main" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/ranked_gate.sh" "${fx}/trusted" "${S_ORPHAN}"
+
+# B-C. Advance origin/main to C2 (organizer modified non-editable tools/seatbelt-profile.py):
+# BOTH stale-base downgrade (S_QUEUED) AND merge -s ours (S_MERGE_OURS) must FAIL both jobs!
+git -C "${fx}/trusted" update-ref refs/remotes/origin/main "${C2}"
+
+assert_exit "workflow/surface-check refuses M1 stale-base downgrade after non-editable main update" 1 \
+  "non-editable/protected files in ${S_QUEUED} differ from current protected main" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/surface_gate.sh" "${fx}/trusted" "${S_QUEUED}"
+assert_exit "workflow/ranked refuses M1 stale-base downgrade after non-editable main update" 1 \
+  "refusing stale non-editable submission on the ranked box" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/ranked_gate.sh" "${fx}/trusted" "${S_QUEUED}"
+
+assert_exit "workflow/surface-check refuses merge -s ours M1 downgrade" 1 \
+  "tools/seatbelt-profile.py is outside the modifiable surface" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/surface_gate.sh" "${fx}/trusted" "${S_MERGE_OURS}"
+assert_exit "workflow/ranked refuses merge -s ours M1 downgrade" 1 \
+  "tools/seatbelt-profile.py is outside the modifiable surface" "${fx}/trusted" \
+  run_workflow_gate "${GATE_EXTRACT_DIR}/ranked_gate.sh" "${fx}/trusted" "${S_MERGE_OURS}"
+
+rm -rf "${GATE_EXTRACT_DIR}"
 
 # Round 4 §9.2 #2: ranked job env must enforce isolated runner and official mode
 assert_equal "workflow/benchmark.yml sets MLXFAST_REQUIRE_ISOLATED_RUNNER=1 in ranked env" \
