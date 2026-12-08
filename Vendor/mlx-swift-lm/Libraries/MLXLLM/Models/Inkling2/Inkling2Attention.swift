@@ -31,6 +31,18 @@ public struct Inkling2AttentionInputs {
     /// A prompt chunk (`Inkling2Model.cbv2RecurrentPrefill`), whatever its
     /// length; false for decode steps and verify windows.
     public var isPrefill: Bool = false
+    /// Prompt chunks: gate logits a core may apply in its kernel epilogue
+    /// (`Inkling2OutputGateRequest.applied` then tells the caller); nil keeps
+    /// the separate output gate.
+    public var outputGate: Inkling2OutputGateRequest? = nil
+}
+
+/// The output gate `[B, L, heads * headDim]` offered to a prefill attention
+/// kernel; `applied` is set when the returned output already carries it.
+public final class Inkling2OutputGateRequest {
+    public let gate: MLXArray
+    public internal(set) var applied = false
+    init(gate: MLXArray) { self.gate = gate }
 }
 
 /// Set while `cbv2RecurrentPrefill` runs, so every attention call of a
@@ -446,14 +458,25 @@ final class Inkling2Attention: Module {
             ).transposed(0, 2, 1, 3)
             : relativeStates
 
+        let gateLogits = products?.gate ?? project(outputGate, x)
+        // Prefill: the paged prefill kernel may apply the gate in its epilogue
+        // (the bits of `Inkling2StageFusion.outputGate`, whose guards this mirrors).
+        let gateRequest: Inkling2OutputGateRequest? =
+            (Inkling2PagedAttention.prefillOutputGateActive && Inkling2PrefillStep.active
+                && !Inkling2RowExact.active && Inkling2StageFusion.active && gateLogits.ndim == 3
+                && gateLogits.dtype == dtype && gateLogits.dim(0) == b && gateLogits.dim(1) == l
+                && gateLogits.dim(2) == heads * headDim && gateLogits.strides[2] == 1)
+            ? Inkling2OutputGateRequest(gate: gateLogits) : nil
         let attended = state.attend(
             slot: slot,
             Inkling2AttentionInputs(
                 queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
                 relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
                 sinks: sinks, positions: state.positions, window: window, scale: scale,
-                isPrefill: Inkling2PrefillStep.active))
-        let gateLogits = products?.gate ?? project(outputGate, x)
+                isPrefill: Inkling2PrefillStep.active, outputGate: gateRequest))
+        if gateRequest?.applied == true {
+            return project(outputProjection, attended)
+        }
         let gated =
             Inkling2StageFusion.outputGate(attended, gate: gateLogits)
             ?? (Inkling2Fused.active

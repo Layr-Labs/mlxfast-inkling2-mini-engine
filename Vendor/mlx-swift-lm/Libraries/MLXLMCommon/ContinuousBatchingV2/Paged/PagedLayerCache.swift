@@ -531,9 +531,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         precondition(keys.ndim == 4 && values.shape == keys.shape)
         var roots: [MLXArray] = []
         roots.reserveCapacity(pagedRows.count * 2)
+        let singleRow = pagedRows.count == 1
         for (index, row) in pagedRows.enumerated() {
-            let k = keys[index]
-            let v = values[index]
+            let k = singleRow ? keys.squeezed(axis: 0) : keys[index ..< index + 1].squeezed(axis: 0)
+            let v = singleRow ? values.squeezed(axis: 0) : values[index ..< index + 1].squeezed(axis: 0)
             row.write(keys: k, values: v)
             roots.append(k)
             roots.append(v)
@@ -2450,12 +2451,16 @@ extension PagedLayerCache {
                         $0.page * Int32(pageSize) + Int32($0.slot)
                     }
                 }
+                let kRow = singleRow ? keys.squeezed(axis: 0) : keys[index ..< index + 1].squeezed(axis: 0)
+                let vRow = singleRow ? values.squeezed(axis: 0) : values[index ..< index + 1].squeezed(axis: 0)
                 pool.writeTokens(
-                    group: row.groupKey, slots: slots, keys: keys[index], values: values[index])
+                    group: row.groupKey, slots: slots, keys: kRow, values: vRow)
             }
         } else if !fused {
             for (index, row) in rows.enumerated() {
-                row.write(keys: keys[index], values: values[index])
+                let kRow = singleRow ? keys.squeezed(axis: 0) : keys[index ..< index + 1].squeezed(axis: 0)
+                let vRow = singleRow ? values.squeezed(axis: 0) : values[index ..< index + 1].squeezed(axis: 0)
+                row.write(keys: kRow, values: vRow)
             }
         }
         retainedPrefillKV = []
