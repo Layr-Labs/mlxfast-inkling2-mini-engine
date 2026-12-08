@@ -615,6 +615,14 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         return true
     }
 
+    /// Physical `(page * pageSize + slot)` for a currently allocated absolute position.
+    func physicalSlot(atAbsolute pos: Int) -> Int32 {
+        let s = pool.config.pageSize
+        let lp = pos / s
+        let idx = ringPages.map { lp % $0 } ?? lp
+        return table[idx] * Int32(s) + Int32(pos % s)
+    }
+
     private func ensurePage(logicalPage lp: Int) -> Int32 {
         let slotIndex: Int
         if let ring = ringPages {

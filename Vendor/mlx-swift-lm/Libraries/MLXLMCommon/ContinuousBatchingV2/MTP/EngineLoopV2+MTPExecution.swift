@@ -26,6 +26,7 @@ private let cbv2MTPAcceptancePacketKernel = MLXFast.metalKernel(
         """)
 
 /// The impossible proposal is acceptance-only; the actual draft tensor is unchanged.
+/// Appends one trailing int32 (`activeFork`) so finalize detects fork hits in one readback.
 private let cbv2MTPRowLimitedPacketKernel = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_packet",
     inputNames: ["drafts", "targets", "flags", "rowLimit"],
@@ -34,12 +35,17 @@ private let cbv2MTPRowLimitedPacketKernel = MLXFast.metalKernel(
         const uint i = thread_position_in_grid.x;
         const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
         const uint t = uint(targets_shape[0]);
+        const int limit = max(rowLimit[0], 1);
+        const int forkRow = rowLimit[1];
+        const int activeFork = (forkRow > 1 && forkRow < limit) ? forkRow : 0;
         if (i < d) {
-            const int limit = max(rowLimit[0], 1);
-            packet[i] = int(i) + 1 >= limit ? -2 : drafts[i];
+            const bool keep = (int(i) + 1 < limit) && (activeFork == 0 || int(i) + 1 <= activeFork);
+            packet[i] = keep ? drafts[i] : -2;
         } else if (i < d + t) {
             const uint j = i - d;
             packet[i] = flags[j] != 0 ? -1 : targets[j];
+        } else if (i == d + t) {
+            packet[i] = activeFork;
         }
         """)
 
@@ -48,7 +54,10 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
     outputNames: ["out"], source: """
         const uint i = thread_position_in_grid.x;
         const int limit = max(rowLimit[0], 1);
-        out[i] = int(i) + 1 >= limit ? -2 : drafts[i];
+        const int forkRow = rowLimit[1];
+        const int activeFork = (forkRow > 1 && forkRow < limit) ? forkRow : 0;
+        const bool keep = (int(i) + 1 < limit) && (activeFork == 0 || int(i) + 1 <= activeFork);
+        out[i] = keep ? drafts[i] : -2;
         """)
 
 struct CBv2MTPRowWork {
@@ -1098,6 +1107,7 @@ extension EngineLoopV2 {
 
         let rowLimit: MLXArray?
         if batch == 1, (k == 2 || k == 3), mtp.config.acceptance == .exact,
+            verifyRows[0].rec.request.sampling.temperature <= 0,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             let state = rowMetadata[0].assistantState,
             let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider
@@ -1117,23 +1127,26 @@ extension EngineLoopV2 {
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
         let acceptancePacket: MLXArray
+        var hasForkRow = false
         if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
             draftIDs.ndim == 2, draftIDs.dtype == .int32,
             target.scores.ndim == 1, target.scores.dtype == .int32,
             flags.ndim == 1, flags.dtype == .int32
         {
-            let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
+            let baseTotal = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
             if let rowLimit {
+                let total = baseTotal + 1
                 acceptancePacket = cbv2MTPRowLimitedPacketKernel(
                     [draftIDs, target.scores, flags, rowLimit],
                     grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
                     outputShapes: [[total]], outputDTypes: [.int32])[0]
+                hasForkRow = true
             } else {
                 acceptancePacket = cbv2MTPAcceptancePacketKernel(
                     [draftIDs, target.scores, flags],
-                    grid: (total, 1, 1),
-                    threadGroup: (min(total, 256), 1, 1),
-                    outputShapes: [[total]],
+                    grid: (baseTotal, 1, 1),
+                    threadGroup: (min(baseTotal, 256), 1, 1),
+                    outputShapes: [[baseTotal]],
                     outputDTypes: [.int32])[0]
             }
         } else {
@@ -1171,6 +1184,7 @@ extension EngineLoopV2 {
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = includesAssistantPrefill
+        result.hasForkRow = hasForkRow
         return result
     }
 

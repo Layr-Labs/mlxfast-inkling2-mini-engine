@@ -13,21 +13,28 @@ public final class Inkling2BytesRows: @unchecked Sendable {
     public let columns: Int
     public let base: Int
     let packed: MLXArray
+    let packedTile: MLXArray?
     let escapes: MLXArray
     let rowOffsets: MLXArray
 
+    static let tileLayoutEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CODED_TILE"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     public var byteCount: Int {
-        packed.nbytes + escapes.nbytes + rowOffsets.nbytes
+        packed.nbytes + (packedTile?.nbytes ?? 0) + escapes.nbytes + rowOffsets.nbytes
     }
 
     private init(
         rows: Int, columns: Int, base: Int,
-        packed: MLXArray, escapes: MLXArray, rowOffsets: MLXArray
+        packed: MLXArray, packedTile: MLXArray?, escapes: MLXArray, rowOffsets: MLXArray
     ) {
         self.rows = rows
         self.columns = columns
         self.base = base
         self.packed = packed
+        self.packedTile = packedTile
         self.escapes = escapes
         self.rowOffsets = rowOffsets
     }
@@ -41,7 +48,8 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         }
         self.init(
             rows: built.rows, columns: built.columns, base: built.base,
-            packed: built.packed, escapes: built.escapes, rowOffsets: built.rowOffsets)
+            packed: built.packed, packedTile: built.packedTile,
+            escapes: built.escapes, rowOffsets: built.rowOffsets)
     }
 
     private static func bestExponentBase(_ histHost: [UInt32]) -> Int {
@@ -127,6 +135,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             eval(packedItems.map(\.counts))
             struct FinalItem {
                 let packedItem: PackedItem
+                let packedTile: MLXArray?
                 let escapes: MLXArray
                 let rowOffsets: MLXArray
                 let ok: MLXArray
@@ -163,8 +172,19 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     grid: ((n * (k / 8) + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[n, k]], outputDTypes: [.uint16])[0]
                 let ok = all(decoded .== p.item.w16)
+                var packedTile: MLXArray? = nil
+                if Self.tileLayoutEnabled && n % 8 == 0 && n >= 8 {
+                    let nsb = k / 32
+                    let totalTiles = (n / 8) * nsb
+                    let t = repackTileKernel(
+                        [p.packed, p.prm],
+                        grid: (((totalTiles * 32) + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [[n / 8, nsb, 96]], outputDTypes: [.uint32])[0]
+                    packedTile = t
+                    toEval.append(t)
+                }
                 finalItems.append(
-                    FinalItem(packedItem: p, escapes: escapes, rowOffsets: rowOffsets, ok: ok))
+                    FinalItem(packedItem: p, packedTile: packedTile, escapes: escapes, rowOffsets: rowOffsets, ok: ok))
                 toEval.append(p.packed)
                 toEval.append(escapes)
                 toEval.append(rowOffsets)
@@ -178,6 +198,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     results[f.packedItem.item.index] = Inkling2BytesRows(
                         rows: f.packedItem.item.n, columns: f.packedItem.item.k,
                         base: f.packedItem.base, packed: f.packedItem.packed,
+                        packedTile: f.packedTile,
                         escapes: f.escapes, rowOffsets: f.rowOffsets)
                 }
             }
@@ -628,6 +649,30 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             };
             """
 
+    private static let repackTileKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_rows_repack_tile",
+        inputNames: ["packed", "prm"],
+        outputNames: ["packedTile"],
+        source: """
+            const uint n = prm[0], k = prm[1], nsb = k >> 5;
+            const uint totalTiles = (n >> 3) * nsb;
+            const uint gtid = thread_position_in_grid.x;
+            const uint tileIdx = gtid >> 5, lane = gtid & 31u;
+            if (tileIdx >= totalTiles) return;
+            const uint rb = tileIdx / nsb, s = tileIdx % nsb;
+            const uint qid = lane >> 2;
+            const uint fm = (qid & 4u) | ((lane >> 1) & 3u);
+            const uint fn = ((qid & 2u) << 1) | ((lane & 1u) << 1);
+            const uint sub = fn >> 1;
+            const uint row = rb * 8u + fm;
+            const device uint* p = packed + (size_t(row) * nsb + s) * 12u;
+            const uint2 sm = *((const device uint2*)(p + sub * 2u));
+            const uint c = p[8u + sub];
+            device uint* dst = packedTile + (size_t(rb) * nsb + s) * 96u;
+            ((device uint2*)dst)[lane] = sm;
+            dst[64u + lane] = c;
+            """)
+
     private static let decodeKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_rows_decode",
         inputNames: ["packed", "esc", "offs", "prm"],
@@ -771,6 +816,7 @@ if constexpr (NR == 2) {
     const uint sbDelta = rowDelta * uint(NSB * 12);
     const uint sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2);
     const uint cOff = 8u - uint(sub);
+    const uint rb0 = uint(col + nb0) >> 3, rb1 = uint(col + nb1) >> 3;
     const uint xBase = uint(min(sub, lr - 1)) * uint(K) + uint(xoff);
     const uint baseLane = lane & ~9u;
     const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, lr - 1)))
@@ -781,11 +827,19 @@ if constexpr (NR == 2) {
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     #pragma clang loop unroll(disable)
     for (int s = ks; s < NSB; s += SK) {
-        const uint sb0 = sbBase + uint(s) * 12u;
-        const uint2 s0 = *((const device uint2*)(packed + sb0));
-        const uint c0 = packed[sb0 + cOff];
-        const uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta));
-        const uint c1 = packed[sb0 + sbDelta + cOff];
+        uint2 s0, s1; uint c0, c1;
+        if constexpr (TILE) {
+            const device uint* tp0 = packed + (size_t(rb0) * NSB + uint(s)) * 96u;
+            const device uint* tp1 = packed + (size_t(rb1) * NSB + uint(s)) * 96u;
+            s0 = ((const device uint2*)tp0)[lane]; c0 = tp0[64u + lane];
+            s1 = ((const device uint2*)tp1)[lane]; c1 = tp1[64u + lane];
+        } else {
+            const uint sb0 = sbBase + uint(s) * 12u;
+            s0 = *((const device uint2*)(packed + sb0));
+            c0 = packed[sb0 + cOff];
+            s1 = *((const device uint2*)(packed + sb0 + sbDelta));
+            c1 = packed[sb0 + sbDelta + cOff];
+        }
         bfloat4 ub, vb;
         if constexpr (SHUF) {
             const uint xOff = xBase + uint(s) * 32u;
@@ -831,6 +885,7 @@ if constexpr (NR == 2) {
     const int srcId = sources[seg];
     const uint sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2);
     const uint cOff = 8u - uint(sub);
+    const uint rb0 = uint(col + nb0) >> 3;
     const uint xBase = uint(min(sub, lr - 1)) * uint(K) + uint(xoff);
     const uint baseLane = lane & ~9u;
     const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, lr - 1)))
@@ -840,9 +895,15 @@ if constexpr (NR == 2) {
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     #pragma clang loop unroll(disable)
     for (int s = ks; s < NSB; s += SK) {
-        const uint sb0 = sbBase + uint(s) * 12u;
-        const uint2 s0 = *((const device uint2*)(packed + sb0));
-        const uint c0 = packed[sb0 + cOff];
+        uint2 s0; uint c0;
+        if constexpr (TILE) {
+            const device uint* tp0 = packed + (size_t(rb0) * NSB + uint(s)) * 96u;
+            s0 = ((const device uint2*)tp0)[lane]; c0 = tp0[64u + lane];
+        } else {
+            const uint sb0 = sbBase + uint(s) * 12u;
+            s0 = *((const device uint2*)(packed + sb0));
+            c0 = packed[sb0 + cOff];
+        }
         bfloat4 ub, vb;
         if constexpr (SHUF) {
             const uint xOff = xBase + uint(s) * 32u;
@@ -904,15 +965,24 @@ const uint rowDelta = uint(nb1 - nb0);
 const uint sbDelta = rowDelta * uint(NSB * 12);
 const uint sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2);
 const uint cOff = 8u - uint(sub);
+const uint rb0 = uint(nb0) >> 3, rb1 = uint(nb1) >> 3;
 threadgroup float buf[SK * 128];
 simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 if (ks < NSB) {
-    const uint sbInit = sbBase + uint(ks) * 12u;
-    uint2 s0 = *((const device uint2*)(packed + sbInit));
-    uint c0 = packed[sbInit + cOff];
-    uint2 s1 = *((const device uint2*)(packed + sbInit + sbDelta));
-    uint c1 = packed[sbInit + sbDelta + cOff];
+    uint2 s0, s1; uint c0, c1;
+    if constexpr (TILE) {
+        const device uint* tp0 = packed + (size_t(rb0) * NSB + uint(ks)) * 96u;
+        const device uint* tp1 = packed + (size_t(rb1) * NSB + uint(ks)) * 96u;
+        s0 = ((const device uint2*)tp0)[lane]; c0 = tp0[64u + lane];
+        s1 = ((const device uint2*)tp1)[lane]; c1 = tp1[64u + lane];
+    } else {
+        const uint sbInit = sbBase + uint(ks) * 12u;
+        s0 = *((const device uint2*)(packed + sbInit));
+        c0 = packed[sbInit + cOff];
+        s1 = *((const device uint2*)(packed + sbInit + sbDelta));
+        c1 = packed[sbInit + sbDelta + cOff];
+    }
     #pragma clang loop unroll(disable)
     for (int s = ks; s < NSB; s += SK) {
         const uint kOff = uint(s) * 32u;
@@ -921,9 +991,16 @@ if (ks < NSB) {
         uint2 ns0, ns1; uint nc0 = 0u, nc1 = 0u;
         const int sn = s + SK;
         if (sn < NSB) {
-            const uint sbn = sbBase + uint(sn) * 12u;
-            ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
-            ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
+            if constexpr (TILE) {
+                const device uint* np0 = packed + (size_t(rb0) * NSB + uint(sn)) * 96u;
+                const device uint* np1 = packed + (size_t(rb1) * NSB + uint(sn)) * 96u;
+                ns0 = ((const device uint2*)np0)[lane]; nc0 = np0[64u + lane];
+                ns1 = ((const device uint2*)np1)[lane]; nc1 = np1[64u + lane];
+            } else {
+                const uint sbn = sbBase + uint(sn) * 12u;
+                ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
+                ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
+            }
         }
         const uint2 g2 = as_type<uint2>(bfloat4(
             bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))), bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
@@ -1367,17 +1444,18 @@ public enum Inkling2BytesProjection {
 
         let nr = total >= 4096 ? 2 : 1
         let shuf = rows <= 4
+        let useTile = bank.packedTile != nil && sizes.allSatisfy { $0 % 8 == 0 }
         let tiles = sizes.map { ($0 + 8 * nr - 1) / (8 * nr) }.reduce(0, +)
         let key = LaunchKey(
             kind: 2, k: k, rows: rows, total: total, base: bank.base, sk: sk,
             sizesHash: sizesHash, sourcesHash: sourcesHash,
             flags: (outType == .float32 ? 1 : 0) + (nr << 1) + (shuf ? 16 : 0)
-                + (segments.count << 12))
+                + (useTile ? 32 : 0) + (segments.count << 12))
         let launch = launches.launch(key) {
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
                 ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-                ("NR", nr), ("SHUF", shuf),
+                ("NR", nr), ("SHUF", shuf), ("TILE", useTile),
             ]
             for i in 0 ..< 8 {
                 template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -1388,7 +1466,8 @@ public enum Inkling2BytesProjection {
                 threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]],
                 outputDTypes: [outType])
         }
-        return launch(xs + bankArrays + [Inkling2Kernels.liveRowsScalar()])[0]
+        let segBankArrays = [useTile ? bank.packedTile! : bank.packed, bank.escapes, bank.rowOffsets]
+        return launch(xs + segBankArrays + [Inkling2Kernels.liveRowsScalar()])[0]
     }
 
     /// Fused `outputGate` + coded BF16 `oProj` for `2 ... 4` BF16 rows, eliminating the
@@ -1413,20 +1492,22 @@ public enum Inkling2BytesProjection {
         guard opt == .bfloat16, let bank = codedBank([weight]) else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
         let tiles = (n + 15) / 16
+        let useTile = bank.packedTile != nil && n % 8 == 0
         let key = LaunchKey(
             kind: 4, k: k, rows: rows, total: n, base: bank.base, sk: sk,
-            sizesHash: pntot, sourcesHash: offset, flags: outType == .float32 ? 1 : 0)
+            sizesHash: pntot, sourcesHash: offset,
+            flags: (outType == .float32 ? 1 : 0) + (useTile ? 2 : 0))
         let launch = launches.launch(key) {
             Inkling2BytesRows.outputGateSegmentedKernel.prepare(
                 template: [
                     ("OT", outType), ("N", n), ("K", k), ("SK", sk),
-                    ("BASE", bank.base), ("PNTOT", pntot), ("GO", offset),
+                    ("BASE", bank.base), ("PNTOT", pntot), ("GO", offset), ("TILE", useTile),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n]], outputDTypes: [outType])
         }
         return launch([
-            attended, products, bank.packed, bank.escapes, bank.rowOffsets,
+            attended, products, useTile ? bank.packedTile! : bank.packed, bank.escapes, bank.rowOffsets,
             Inkling2Kernels.liveRowsScalar(),
         ])[0]
     }

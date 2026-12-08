@@ -812,6 +812,7 @@ extension Inkling2Kernels {
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = LC == 1 ? r : r / L;
             const int t = LC == 1 ? 0 : r % L;
+            const bool isForkRow = (LC != 1 && liveRows[1] > 0 && t == liveRows[1]);
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
             const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
             for (int i = 0; i < EPT; i++) {
@@ -827,9 +828,9 @@ extension Inkling2Kernels {
                 if constexpr (KS == 4) {
                     const float4 c4 = ((const device float4*)cw)[e];
                     const int64_t eb = b * aps0 + e * aps2;
-                    const T h0 = (LC != 1 && t >= 3) ? a[size_t(b * L + t - 3) * H + e] : ap[eb + t * aps1];
-                    h1 = (LC != 1 && t >= 2) ? a[size_t(b * L + t - 2) * H + e] : ap[eb + (t + 1) * aps1];
-                    h2 = (LC != 1 && t >= 1) ? a[size_t(b * L + t - 1) * H + e] : ap[eb + (t + 2) * aps1];
+                    const T h0 = isForkRow ? ap[eb + 1 * aps1] : ((LC != 1 && t >= 3) ? a[size_t(b * L + t - 3) * H + e] : ap[eb + t * aps1]);
+                    h1 = isForkRow ? ap[eb + 2 * aps1] : ((LC != 1 && t >= 2) ? a[size_t(b * L + t - 2) * H + e] : ap[eb + (t + 1) * aps1]);
+                    h2 = isForkRow ? a[size_t(b * L) * H + e] : ((LC != 1 && t >= 1) ? a[size_t(b * L + t - 1) * H + e] : ap[eb + (t + 2) * aps1]);
                     h3 = a[size_t(r) * H + e];
                     acc = fma(float(h0), c4.x, 0.0f);
                     acc = fma(float(h1), c4.y, acc);
@@ -1789,14 +1790,16 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = LC == 1 ? r : r / L;
             const int t = LC == 1 ? 0 : r % L;
+            const bool isForkRow = (LC != 1 && liveRows[1] > 0 && t == liveRows[1]);
             const float qkThr = prm[0];
             const float relThr = prm[1];
             const float eps = prm[2];
             float tau = 1.0f;
             if (FULL) {
                 const int pr0 = pos_shape[0] == 1 ? 0 : b;
+                const int posT = isForkRow ? 1 : t;
                 const float ratio =
-                    (float(pos[pr0 * pos_strides[0] + t * pos_strides[1]]) + 1.0f) / prm[3];
+                    (float(pos[pr0 * pos_strides[0] + posT * pos_strides[1]]) + 1.0f) / prm[3];
                 tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
             }
             const device T* pr = p + size_t(r) * NTOT;
@@ -1854,13 +1857,13 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                             const int64_t pb = b * ps0 + c * ps2;
                             if (doCap) cn[cnBase + 2 * (2 * C) + c] = now_t;
                             acc = fma(now, cw[0 * C + c] + dt0, 0.0f);
-                            const T h1 = (LC != 1 && t >= 1) ? p[size_t(b * L + t - 1) * NTOT + off + c] : prev[pb + 2 * ps1];
+                            const T h1 = isForkRow ? p[size_t(b * L) * NTOT + off + c] : ((LC != 1 && t >= 1) ? p[size_t(b * L + t - 1) * NTOT + off + c] : prev[pb + 2 * ps1]);
                             if (doCap) cn[cnBase + 1 * (2 * C) + c] = h1;
                             acc = fma(float(h1), cw[1 * C + c] + dt1, acc);
-                            const T h2 = (LC != 1 && t >= 2) ? p[size_t(b * L + t - 2) * NTOT + off + c] : prev[pb + (1 + t) * ps1];
+                            const T h2 = isForkRow ? prev[pb + 2 * ps1] : ((LC != 1 && t >= 2) ? p[size_t(b * L + t - 2) * NTOT + off + c] : prev[pb + (1 + t) * ps1]);
                             if (doCap) cn[cnBase + 0 * (2 * C) + c] = h2;
                             acc = fma(float(h2), cw[2 * C + c] + dt2, acc);
-                            const T h3 = (LC != 1 && t >= 3) ? p[size_t(b * L + t - 3) * NTOT + off + c] : prev[pb + t * ps1];
+                            const T h3 = isForkRow ? prev[pb + 1 * ps1] : ((LC != 1 && t >= 3) ? p[size_t(b * L + t - 3) * NTOT + off + c] : prev[pb + t * ps1]);
                             acc = fma(float(h3), cw[3 * C + c] + dt3, acc);
                         } else {
                             for (int lag = 0; lag < KS; lag++) {
@@ -1879,9 +1882,9 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                         if constexpr (KS == 4) {
                             const float4 c4 = ((const device float4*)cw)[c];
                             const int64_t pb = b * ps0 + c * ps2;
-                            const T h0 = (LC != 1 && t >= 3) ? p[size_t(b * L + t - 3) * NTOT + off + c] : prev[pb + t * ps1];
-                            const T h1 = (LC != 1 && t >= 2) ? p[size_t(b * L + t - 2) * NTOT + off + c] : prev[pb + (t + 1) * ps1];
-                            const T h2 = (LC != 1 && t >= 1) ? p[size_t(b * L + t - 1) * NTOT + off + c] : prev[pb + (t + 2) * ps1];
+                            const T h0 = isForkRow ? prev[pb + 1 * ps1] : ((LC != 1 && t >= 3) ? p[size_t(b * L + t - 3) * NTOT + off + c] : prev[pb + t * ps1]);
+                            const T h1 = isForkRow ? prev[pb + 2 * ps1] : ((LC != 1 && t >= 2) ? p[size_t(b * L + t - 2) * NTOT + off + c] : prev[pb + (t + 1) * ps1]);
+                            const T h2 = isForkRow ? p[size_t(b * L) * NTOT + off + c] : ((LC != 1 && t >= 1) ? p[size_t(b * L + t - 1) * NTOT + off + c] : prev[pb + (t + 2) * ps1]);
                             if (doCap) {
                                 cn[cnBase + 0 * (2 * C) + c] = h1;
                                 cn[cnBase + 1 * (2 * C) + c] = h2;
@@ -2188,7 +2191,9 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 return static_cast<T>(sum);
             };
             T h0, h1, h2, h3;
+            const bool isForkRow = (liveRows[1] > 0 && t == liveRows[1]);
             if (t == 0) { h0 = mp[mpe]; h1 = mp[mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
+            else if (isForkRow) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(t); }
             else if (ROWS == 2 || t == 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
             else if (ROWS == 3 || t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
             else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }

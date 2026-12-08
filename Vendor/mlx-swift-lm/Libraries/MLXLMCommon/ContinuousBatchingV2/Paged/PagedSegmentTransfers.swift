@@ -282,4 +282,205 @@ enum PagedSegmentTransfers {
         // storage/fence dependencies cross streams through MLX events.
         return depends(input: output, dependencies: [fence])
     }
+
+    // MARK: - Single-Slot Tree/Fork KV Relocation (Zero Host Sync)
+
+    private static let copySameSegBody = """
+        const int d0 = int(thread_position_in_grid.x) * V, h = int(thread_position_in_grid.y), r = int(thread_position_in_grid.z);
+        const int sp = records[r * 4], ss = records[r * 4 + 1], dp = records[r * 4 + 2], ds = records[r * 4 + 3];
+        if (sp > 0 && dp > 0) {
+          const size_t src = (((size_t)sp * H + h) * S + ss) * D + d0;
+          const size_t dst = (((size_t)dp * H + h) * S + ds) * D + d0;
+          device T* buf = storage;
+          if (V == 8) {
+            vec<T,4> k0 = xfer_ld4(buf + src), k1 = xfer_ld4(buf + src + 4);
+            vec<T,4> v0 = xfer_ld4(buf + VBASE + src), v1 = xfer_ld4(buf + VBASE + src + 4);
+            xfer_st4(buf + dst, k0); xfer_st4(buf + dst + 4, k1);
+            xfer_st4(buf + VBASE + dst, v0); xfer_st4(buf + VBASE + dst + 4, v1);
+          } else if (V == 4) {
+            xfer_st4(buf + dst, xfer_ld4(buf + src));
+            xfer_st4(buf + VBASE + dst, xfer_ld4(buf + VBASE + src));
+          } else {
+            for (int i = 0; i < V; ++i) { buf[dst + i] = buf[src + i]; buf[VBASE + dst + i] = buf[VBASE + src + i]; }
+          }
+        }
+        if (h == 0 && d0 == 0 && r == 0) fence[0] = previous[0] + 1;
+        """
+
+    private static let copyCrossSegBody = """
+        const int d0 = int(thread_position_in_grid.x) * V, h = int(thread_position_in_grid.y), r = int(thread_position_in_grid.z);
+        const int sp = records[r * 4], ss = records[r * 4 + 1], dp = records[r * 4 + 2], ds = records[r * 4 + 3];
+        if (sp > 0 && dp > 0) {
+          const size_t src = (((size_t)sp * H + h) * S + ss) * D + d0;
+          const size_t dst = (((size_t)dp * H + h) * S + ds) * D + d0;
+          const device T* sbuf = srcStorage;
+          device T* dbuf = dstStorage;
+          if (V == 8) {
+            vec<T,4> k0 = xfer_ld4(sbuf + src), k1 = xfer_ld4(sbuf + src + 4);
+            vec<T,4> v0 = xfer_ld4(sbuf + SVBASE + src), v1 = xfer_ld4(sbuf + SVBASE + src + 4);
+            xfer_st4(dbuf + dst, k0); xfer_st4(dbuf + dst + 4, k1);
+            xfer_st4(dbuf + DVBASE + dst, v0); xfer_st4(dbuf + DVBASE + dst + 4, v1);
+          } else if (V == 4) {
+            xfer_st4(dbuf + dst, xfer_ld4(sbuf + src));
+            xfer_st4(dbuf + DVBASE + dst, xfer_ld4(sbuf + SVBASE + src));
+          } else {
+            for (int i = 0; i < V; ++i) { dbuf[dst + i] = sbuf[src + i]; dbuf[DVBASE + dst + i] = sbuf[SVBASE + src + i]; }
+          }
+        }
+        if (h == 0 && d0 == 0 && r == 0) fence[0] = previous[0] + 1;
+        """
+
+    private static let copySlabBody = """
+        const int d0 = int(thread_position_in_grid.x) * V, h = int(thread_position_in_grid.y), r = int(thread_position_in_grid.z);
+        const int sp = records[r * 4], ss = records[r * 4 + 1], dp = records[r * 4 + 2], ds = records[r * 4 + 3];
+        if (sp > 0 && dp > 0) {
+          const size_t src = (((size_t)sp * H + h) * S + ss) * D + d0;
+          const size_t dst = (((size_t)dp * H + h) * S + ds) * D + d0;
+          if (V == 8) {
+            vec<T,4> k0 = xfer_ld4(kSlab + src), k1 = xfer_ld4(kSlab + src + 4);
+            vec<T,4> v0 = xfer_ld4(vSlab + src), v1 = xfer_ld4(vSlab + src + 4);
+            xfer_st4(kSlab + dst, k0); xfer_st4(kSlab + dst + 4, k1);
+            xfer_st4(vSlab + dst, v0); xfer_st4(vSlab + dst + 4, v1);
+          } else if (V == 4) {
+            xfer_st4(kSlab + dst, xfer_ld4(kSlab + src));
+            xfer_st4(vSlab + dst, xfer_ld4(vSlab + src));
+          } else {
+            for (int i = 0; i < V; ++i) { kSlab[dst + i] = kSlab[src + i]; vSlab[dst + i] = vSlab[src + i]; }
+          }
+        }
+        if (h == 0 && d0 == 0 && r == 0) fence[0] = previous[0] + 1;
+        """
+
+    private static func copyKernel(mode: String, dtype: DType) -> MLXFast.MLXFastKernel {
+        let key = "cbv2_fork_copy_\(mode)_\(dtype)"
+        return lock.withLock {
+            if let existing = kernels[key] { return existing }
+            let made: MLXFast.MLXFastKernel
+            switch mode {
+            case "same":
+                made = MLXFast.metalKernel(
+                    name: key, inputNames: ["storage", "records", "previous"],
+                    outputNames: ["fence"], source: copySameSegBody, header: transferHeader,
+                    ensureRowContiguous: false, mutableInputs: ["storage"])
+            case "cross":
+                made = MLXFast.metalKernel(
+                    name: key, inputNames: ["srcStorage", "dstStorage", "records", "previous"],
+                    outputNames: ["fence"], source: copyCrossSegBody, header: transferHeader,
+                    ensureRowContiguous: false, mutableInputs: ["dstStorage"])
+            default:
+                made = MLXFast.metalKernel(
+                    name: key, inputNames: ["kSlab", "vSlab", "records", "previous"],
+                    outputNames: ["fence"], source: copySlabBody, header: transferHeader,
+                    ensureRowContiguous: false, mutableInputs: ["kSlab", "vSlab"])
+            }
+            kernels[key] = made
+            return made
+        }
+    }
+
+    private static func records4(_ quads: [Int32]) -> MLXArray {
+        precondition(quads.count % 4 == 0)
+        if quads.count >= 32 { return MLXArray(quads) }
+        return MLXArray(quads + Array(repeating: 0, count: 32 - quads.count))
+    }
+
+    /// Relocates the winning fork branch's K/V from `qstart + forkRow` into `qstart + 1`
+    /// across all paged layer rows in a single batched GPU dispatch per segment pair,
+    /// chained on `group.writeFence` with zero host sync. Must be called BEFORE `rollback`.
+    static func copyForkSlots(rows: [CBv2SequenceKV], targetWidth: Int, forkRow: Int) {
+        guard forkRow > 1, forkRow < targetWidth else { return }
+        var byGroup: [ObjectIdentifier: (group: PagedKVGroup, rows: [PagedSequenceKV])] = [:]
+        var groupOrder: [ObjectIdentifier] = []
+        for raw in rows {
+            guard let row = raw as? PagedSequenceKV else {
+                preconditionFailure("copyForkSlots requires PagedSequenceKV rows")
+            }
+            precondition(
+                row.groupKey.quantization == nil && !row.groupKey.isAsymmetric,
+                "copyForkSlots requires unquantized symmetric PagedSequenceKV")
+            let group = row.pool.group(row.groupKey)
+            let gid = ObjectIdentifier(group)
+            if byGroup[gid] == nil {
+                byGroup[gid] = (group, [])
+                groupOrder.append(gid)
+            }
+            byGroup[gid]!.rows.append(row)
+        }
+        for gid in groupOrder {
+            let (group, gRows) = byGroup[gid]!
+            let s = Int32(group.pageSize)
+            let h = group.key.kvHeads
+            let d = group.key.headDim
+            let vec = d % 8 == 0 ? 8 : (d % 4 == 0 ? 4 : 1)
+            let dx = d / vec
+            let tx = min(256, dx)
+            let ty = min(h, max(1, 256 / tx))
+            if let layout = group.segmentLayout {
+                var segBuckets: [Int64: (srcSeg: Int, dstSeg: Int, quads: [Int32])] = [:]
+                var bucketOrder: [Int64] = []
+                for row in gRows {
+                    let qstart = row.absoluteOffset - targetWidth
+                    let srcSlot = row.physicalSlot(atAbsolute: qstart + forkRow)
+                    let dstSlot = row.physicalSlot(atAbsolute: qstart + 1)
+                    let sp = srcSlot / s, ss = srcSlot % s
+                    let dp = dstSlot / s, ds = dstSlot % s
+                    let srcSeg = layout.segmentIndex(page: sp)
+                    let dstSeg = layout.segmentIndex(page: dp)
+                    let key = (Int64(srcSeg) << 32) | Int64(dstSeg)
+                    if segBuckets[key] == nil {
+                        segBuckets[key] = (srcSeg, dstSeg, [])
+                        bucketOrder.append(key)
+                    }
+                    segBuckets[key]!.quads.append(contentsOf: [
+                        Int32(layout.localPage(sp)), ss, Int32(layout.localPage(dp)), ds,
+                    ])
+                }
+                for key in bucketOrder {
+                    let b = segBuckets[key]!
+                    let count = b.quads.count / 4
+                    let recArr = records4(b.quads)
+                    if b.srcSeg == b.dstSeg {
+                        let seg = group.segments[b.srcSeg]!
+                        group.writeFence = copyKernel(mode: "same", dtype: group.dtype)(
+                            [seg.storage, recArr, group.writeFence],
+                            template: [
+                                ("T", group.dtype), ("H", h), ("D", d), ("S", group.pageSize),
+                                ("VBASE", seg.valueOffset), ("V", vec),
+                            ],
+                            grid: (dx, h, count), threadGroup: (tx, ty, 1),
+                            outputShapes: [[1]], outputDTypes: [.int32])[0]
+                    } else {
+                        let srcS = group.segments[b.srcSeg]!, dstS = group.segments[b.dstSeg]!
+                        group.writeFence = copyKernel(mode: "cross", dtype: group.dtype)(
+                            [srcS.storage, dstS.storage, recArr, group.writeFence],
+                            template: [
+                                ("T", group.dtype), ("H", h), ("D", d), ("S", group.pageSize),
+                                ("SVBASE", srcS.valueOffset), ("DVBASE", dstS.valueOffset), ("V", vec),
+                            ],
+                            grid: (dx, h, count), threadGroup: (tx, ty, 1),
+                            outputShapes: [[1]], outputDTypes: [.int32])[0]
+                    }
+                }
+            } else {
+                var quads: [Int32] = []
+                quads.reserveCapacity(gRows.count * 4)
+                for row in gRows {
+                    let qstart = row.absoluteOffset - targetWidth
+                    let srcSlot = row.physicalSlot(atAbsolute: qstart + forkRow)
+                    let dstSlot = row.physicalSlot(atAbsolute: qstart + 1)
+                    quads.append(contentsOf: [srcSlot / s, srcSlot % s, dstSlot / s, dstSlot % s])
+                }
+                let recArr = records4(quads)
+                group.writeFence = copyKernel(mode: "slab", dtype: group.dtype)(
+                    [group.kSlab, group.vSlab, recArr, group.writeFence],
+                    template: [
+                        ("T", group.dtype), ("H", h), ("D", d), ("S", group.pageSize), ("V", vec),
+                    ],
+                    grid: (dx, h, gRows.count), threadGroup: (tx, ty, 1),
+                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+            }
+            group.lastFenceArray = nil
+            group.lastFenceWriter = nil
+        }
+    }
 }

@@ -374,18 +374,29 @@ extension EngineLoopV2 {
                 rec.request.stopStrings.isEmpty,
                 rec.request.sampling.topLogprobs == 0
             {
+                let forkRow = verify.hasForkRow ? Int(host[draftCount + targetWidth]) : 0
+                let invalid = CBv2NonFiniteLogits.invalidTarget
+                let isForkHit = forkRow > 1 && forkRow <= k
+                    && host[k] != invalid
+                    && host[k] != host[0]
+                    && host[k] == host[forkRow - 1]
                 var accepted = 0
-                while accepted < k, host[k + accepted] == host[accepted] {
-                    accepted += 1
+                if isForkHit {
+                    accepted = 1
+                } else {
+                    let maxLin = forkRow > 0 ? min(k, forkRow - 1) : k
+                    while accepted < maxLin, host[k + accepted] == host[accepted] {
+                        accepted += 1
+                    }
                 }
                 let remaining = rec.request.maxTokens - rec.generatedTokenCount
                 let confirmed = min(accepted + 1, remaining)
                 var canFastCommit = confirmed > 0 && rec.generatedTokenCount + confirmed < rec.request.maxTokens
                 if canFastCommit {
-                    let invalid = CBv2NonFiniteLogits.invalidTarget
                     let hasStopTokens = !rec.request.stopTokens.isEmpty
                     for i in 0 ..< confirmed {
-                        let rawToken = host[k + i]
+                        let targetPos = (isForkHit && i == 1) ? forkRow : i
+                        let rawToken = host[k + targetPos]
                         if rawToken == invalid
                             || (hasStopTokens && rec.request.stopTokens.contains(Int(rawToken)))
                         {
@@ -403,8 +414,10 @@ extension EngineLoopV2 {
                         id: id, draftedDepth: k, acceptedDepth: observedAccepted,
                         endedByTruncation: acceptanceTruncated)
                     let committedDraftCount = min(accepted, max(0, confirmed - 1))
-                    let hiddenColumn = CBv2MTPHiddenIndex.carryColumn(
-                        targetOutputIndex: confirmed - 1, draftDepth: k)
+                    let hiddenColumn = (isForkHit && confirmed == 2)
+                        ? forkRow
+                        : CBv2MTPHiddenIndex.carryColumn(
+                            targetOutputIndex: confirmed - 1, draftDepth: k)
                     let nextCarryHidden = verify.lastHidden[
                         0 ..< 1, hiddenColumn ..< (hiddenColumn + 1), 0...]
                     let nextRemaining = rec.request.maxTokens - (rec.generatedTokenCount + confirmed)
@@ -416,7 +429,7 @@ extension EngineLoopV2 {
                             nextRemaining >= 2
                             && confirmed == accepted + 1
                             && committedDraftCount == accepted
-                            && hiddenColumn == accepted
+                            && (isForkHit ? (hiddenColumn == forkRow) : (hiddenColumn == accepted))
                             && accepted <= k
                         if matchesDeviceExact {
                             speculator.confirmSpeculation(
@@ -439,7 +452,8 @@ extension EngineLoopV2 {
                         && mtpTryPrelaunchNextDraft(
                             driver: mtp, verify: verify,
                             rows: [(
-                                id: id, batchIndex: 0, seed: host[k + confirmed - 1],
+                                id: id, batchIndex: 0,
+                                seed: host[k + ((isForkHit && confirmed == 2) ? forkRow : (confirmed - 1))],
                                 hidden: nextCarryHidden, state: metadata.assistantState!,
                                 committedDrafts: committedDraftCount, remaining: nextRemaining
                             )])
@@ -447,7 +461,8 @@ extension EngineLoopV2 {
                     var kept: [Int] = []
                     kept.reserveCapacity(confirmed)
                     for i in 0 ..< confirmed {
-                        let token = Int(host[k + i])
+                        let targetPos = (isForkHit && i == 1) ? forkRow : i
+                        let token = Int(host[k + targetPos])
                         scheduler.recordSampled(id: id, token: token)
                         kept.append(token)
                     }
@@ -455,7 +470,8 @@ extension EngineLoopV2 {
                     if let evaluations = verify.recurrentEvaluations[id] {
                         if evaluations.count == 1, evaluations[0].isCaptured {
                             do {
-                                try evaluations[0].commit(keepPositions: confirmed)
+                                let keepRecurrent = (isForkHit && confirmed == 2) ? (forkRow + 1) : confirmed
+                                try evaluations[0].commit(keepPositions: keepRecurrent)
                             } catch {
                                 preconditionFailure(
                                     "CBv2 captured MTP finalization failed for \(id): \(error)")
@@ -476,6 +492,10 @@ extension EngineLoopV2 {
                                     "CBv2 recurrent MTP finalization failed for \(id): \(error)")
                             }
                         }
+                    }
+                    if isForkHit && confirmed == 2 {
+                        PagedSegmentTransfers.copyForkSlots(
+                            rows: metadata.storageRows, targetWidth: targetWidth, forkRow: forkRow)
                     }
                     if rejected > 0 {
                         for sequence in metadata.storageRows { sequence.rollback(rejected) }
@@ -627,6 +647,8 @@ extension EngineLoopV2 {
             var naturalEmitted: Int
             var constraintFailure: String? = nil
             var nonFiniteAfterPrefix = false
+            var isForkHit = false
+            var forkRow = 0
         }
 
         // Resolve each row's natural target-authoritative prefix, then choose
@@ -686,6 +708,10 @@ extension EngineLoopV2 {
                 continue
             }
 
+            let forkRow =
+                (verify.hasForkRow && verify.rows.count == 1 && batchIndex == 0)
+                ? Int(host[draftCount + targetWidth]) : 0
+            var isForkHit = false
             var accepted = 0
             if let span = metadata.freeSpan {
                 while accepted < k, targets[accepted] == drafts[accepted],
@@ -697,10 +723,24 @@ extension EngineLoopV2 {
                 while accepted < k, host[acceptBase + batchIndex * k + accepted] != 0 {
                     accepted += 1
                 }
+            } else if forkRow > 1 && forkRow <= k
+                && targets[0] != Int(CBv2NonFiniteLogits.invalidTarget)
+                && targets[0] != drafts[0] && targets[0] == drafts[forkRow - 1]
+            {
+                isForkHit = true
+                accepted = 1
             } else {
-                while accepted < k, targets[accepted] == drafts[accepted] { accepted += 1 }
+                let maxLin = forkRow > 0 ? min(k, forkRow - 1) : k
+                while accepted < maxLin, targets[accepted] == drafts[accepted] { accepted += 1 }
             }
-            let committed = (0 ..< targetWidth).map { $0 < accepted ? drafts[$0] : targets[$0] }
+            let committed: [Int]
+            if isForkHit {
+                var c = Array(repeating: targets[forkRow], count: targetWidth)
+                c[0] = targets[0]
+                committed = c
+            } else {
+                committed = (0 ..< targetWidth).map { $0 < accepted ? drafts[$0] : targets[$0] }
+            }
             var naturalEmitted = accepted + 1
             naturalEmitted = min(
                 naturalEmitted,
@@ -713,7 +753,10 @@ extension EngineLoopV2 {
             // A position this row would commit was decided by non-finite
             // target logits: commit nothing and fail the request exactly like
             // any other finalize-time verify failure.
-            if targets[..<naturalEmitted].contains(Int(CBv2NonFiniteLogits.invalidTarget)) {
+            let nonFiniteHit = isForkHit
+                ? committed[..<naturalEmitted].contains(Int(CBv2NonFiniteLogits.invalidTarget))
+                : targets[..<naturalEmitted].contains(Int(CBv2NonFiniteLogits.invalidTarget))
+            if nonFiniteHit {
                 nonFiniteVerifyFailures += 1
                 step.discard.insert(id)
                 releaseDiscarded(metadata)
@@ -729,7 +772,9 @@ extension EngineLoopV2 {
                     targets: targets,
                     committed: committed,
                     accepted: accepted,
-                    naturalEmitted: naturalEmitted))
+                    naturalEmitted: naturalEmitted,
+                    isForkHit: isForkHit,
+                    forkRow: forkRow))
         }
 
         if let logits = verify.constraintLogits {
@@ -803,8 +848,10 @@ extension EngineLoopV2 {
                 let rem = rec.request.maxTokens - (rec.generatedTokenCount + emittedCount)
                 guard !rec.request.stopTokens.contains(lastToken), rem >= 2
                 else { prelaunchRows.removeAll(); break }
-                let col = CBv2MTPHiddenIndex.carryColumn(
-                    targetOutputIndex: emittedCount - 1, draftDepth: k)
+                let col = (outcome.isForkHit && emittedCount == 2)
+                    ? outcome.forkRow
+                    : CBv2MTPHiddenIndex.carryColumn(
+                        targetOutputIndex: emittedCount - 1, draftDepth: k)
                 prelaunchRows.append((
                     id: outcome.metadata.id, batchIndex: outcome.batchIndex,
                     seed: Int32(lastToken),
@@ -819,10 +866,13 @@ extension EngineLoopV2 {
                     for (outcome, row) in zip(outcomes, prelaunchRows) {
                         let emittedCount = perRowWidth ? outcome.naturalEmitted : commonEmitted
                         let acc = outcome.accepted
-                        let col = CBv2MTPHiddenIndex.carryColumn(
-                            targetOutputIndex: emittedCount - 1, draftDepth: k)
+                        let col = (outcome.isForkHit && emittedCount == 2)
+                            ? outcome.forkRow
+                            : CBv2MTPHiddenIndex.carryColumn(
+                                targetOutputIndex: emittedCount - 1, draftDepth: k)
                         let matchesDeviceExact =
-                            emittedCount == acc + 1 && row.committedDrafts == acc && col == acc
+                            emittedCount == acc + 1 && row.committedDrafts == acc
+                            && (outcome.isForkHit ? (col == outcome.forkRow) : (col == acc))
                             && acc <= k && !verify.hasAcceptMask && verify.constraintLogits == nil
                             && outcome.metadata.freeSpan == nil
                             && outcome.committed[acc] == outcome.targets[col]
@@ -975,7 +1025,9 @@ extension EngineLoopV2 {
                     // tokens restore the pre-verify snapshot by rollback.
                     do {
                         if confirmed > 0 {
-                            try evaluations[0].commit(keepPositions: confirmed)
+                            let keepRecurrent = (outcome.isForkHit && confirmed == 2)
+                                ? (outcome.forkRow + 1) : confirmed
+                            try evaluations[0].commit(keepPositions: keepRecurrent)
                         } else {
                             try evaluations[0].rollback()
                         }
@@ -999,6 +1051,10 @@ extension EngineLoopV2 {
                             "CBv2 recurrent MTP finalization failed for \(id): \(error)")
                     }
                 }
+            }
+            if outcome.isForkHit && confirmed == 2 {
+                PagedSegmentTransfers.copyForkSlots(
+                    rows: metadata.storageRows, targetWidth: targetWidth, forkRow: outcome.forkRow)
             }
             if rejected > 0 {
                 for sequence in metadata.storageRows { sequence.rollback(rejected) }
@@ -1047,9 +1103,13 @@ extension EngineLoopV2 {
             func emittedLogprobs(_ tokens: [Int]) -> (ok: Bool, value: [CBv2TokenLogprob]?) {
                 guard wantsLogprobs, !tokens.isEmpty else { return (true, nil) }
                 let base = batchIndex * (1 + k)
-                let entries =
+                let entries: [CBv2TokenLogprob] =
                     windowLogprobs.isEmpty
-                    ? [] : tokens.indices.compactMap { windowLogprobs[base + $0] }
+                    ? []
+                    : tokens.indices.compactMap { i -> CBv2TokenLogprob? in
+                        let idx = (outcome.isForkHit && i == 1) ? outcome.forkRow : i
+                        return windowLogprobs[base + idx]
+                    }
                 guard entries.count == tokens.count,
                     zip(entries, tokens).allSatisfy({ $0.token == $1 })
                 else {
@@ -1157,15 +1217,18 @@ extension EngineLoopV2 {
                 // `finalize`, after this round). Lease expiry is evaluated
                 // centrally in `processLeaseExpiry` — identical typed-terminal
                 // semantics to the ordinary decode path.
-                let hiddenColumn = CBv2MTPHiddenIndex.carryColumn(
-                    targetOutputIndex: confirmed - 1, draftDepth: k)
+                let hiddenColumn = (outcome.isForkHit && confirmed == 2)
+                    ? outcome.forkRow
+                    : CBv2MTPHiddenIndex.carryColumn(
+                        targetOutputIndex: confirmed - 1, draftDepth: k)
                 if !speculationHandledEarly,
                     let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
                     let state = metadata.assistantState
                 {
                     let matchesDeviceExact =
                         confirmed == accepted + 1 && committedDraftCount == accepted
-                        && hiddenColumn == accepted && accepted <= k && !verify.hasAcceptMask
+                        && (outcome.isForkHit ? (hiddenColumn == outcome.forkRow) : (hiddenColumn == accepted))
+                        && accepted <= k && !verify.hasAcceptMask
                         && verify.constraintLogits == nil && metadata.freeSpan == nil
                         && kept[accepted] == outcome.targets[hiddenColumn]
                     if matchesDeviceExact {

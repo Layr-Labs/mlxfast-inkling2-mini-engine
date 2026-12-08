@@ -173,6 +173,8 @@ final class CBv2MTPRoundInFlight {
         let hasAcceptMask: Bool
         var diagnostics: [CBv2LogitDiagnosticPacket] = []
         var includesAssistantPrefill = false
+        /// True when `acceptancePacket` has one trailing int32 containing `forkRow` (`0` = linear).
+        var hasForkRow = false
         /// Lazy logprob gather over every `[B, 1+k]` window position, row
         /// major (`EngineLoopV2.mtpWindowLogprobs`); nil when no verify row
         /// requested logprobs. Finalize slices each row's committed prefix.
