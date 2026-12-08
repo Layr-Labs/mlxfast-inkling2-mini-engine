@@ -338,21 +338,45 @@ public enum Inkling2PagedAttention {
     /// launch's last threadgroups clear theirs) and partition states, sized
     /// for the largest launch so far.
     final class FusedWorkspace: @unchecked Sendable {
+        fileprivate final class Buffers {
+            weak var owner: FusedWorkspace?
+            let counters: MLXArray
+            let states: MLXArray
+
+            init(owner: FusedWorkspace, counters: Int, states: Int) {
+                self.owner = owner
+                self.counters = MLXArray([UInt32](repeating: 0, count: max(8, counters)))
+                self.states = MLXArray.zeros([max(8, states)], dtype: .float32)
+            }
+
+            func fits(counters: Int, states: Int) -> Bool {
+                self.counters.size >= counters && self.states.size >= states
+            }
+        }
+
         private let lock = OSAllocatedUnfairLock()
-        private var counters: MLXArray?
-        private var states: MLXArray?
+        private var current: Buffers?
 
         func buffers(counters needCounters: Int, states needStates: Int) -> (MLXArray, MLXArray) {
-            lock.withLockUnchecked {
-                if let c = counters, c.size >= needCounters, let w = states, w.size >= needStates {
-                    return (c, w)
-                }
-                let c = MLXArray([UInt32](repeating: 0, count: max(8, needCounters)))
-                let w = MLXArray.zeros([max(8, needStates)], dtype: .float32)
-                counters = c
-                states = w
-                return (c, w)
+            let local = LocalCache.current
+            let key = ObjectIdentifier(self)
+            if let hit = local.workspaces[key], hit.owner === self,
+                hit.fits(counters: needCounters, states: needStates)
+            {
+                return (hit.counters, hit.states)
             }
+            let buffers = lock.withLockUnchecked {
+                if let current, current.fits(counters: needCounters, states: needStates) {
+                    return current
+                }
+                let made = Buffers(
+                    owner: self, counters: max(needCounters, current?.counters.size ?? 0),
+                    states: max(needStates, current?.states.size ?? 0))
+                current = made
+                return made
+            }
+            local.workspaces[key] = buffers
+            return (buffers.counters, buffers.states)
         }
     }
 
@@ -628,12 +652,14 @@ public enum Inkling2PagedAttention {
             return Output(output: outputs[0], writeFence: outputs[1])
         }
         if pass == .prefill {
+            let prefillThreads = 32 * variant.prefillSimdgroups
             let launch = launches.launch(
                 .init(pass: .prefill, variant: variant, b: b, l: l, heads: queryHeads, parts: 0)
             ) {
                 $0.prepare(
                     template: variant.template(pass: .prefill),
-                    grid: (kvHeads * groups * threads, b, 1), threadGroup: (threads, 1, 1),
+                    grid: (kvHeads * groups * blocks * 32, b, 1),
+                    threadGroup: (prefillThreads, 1, 1),
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
@@ -1063,6 +1089,8 @@ public enum Inkling2PagedAttention {
     /// `DARKBLOOM_INKLING2_DENSE_PREFILL=0` disables the dense fresh-prompt NAX prefill specialization.
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
+    static let prefillNS1Enabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_NS1"] == "1"
 
     struct PrepVariant: Hashable {
         let kvHeads: Int
@@ -1110,7 +1138,7 @@ public enum Inkling2PagedAttention {
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
         /// Simdgroups of a prefill threadgroup (16 rows each).
-        var prefillSimdgroups: Int { (qpt * gqa + 15) / 16 }
+        var prefillSimdgroups: Int { prefillNS1Enabled ? 1 : (qpt * gqa + 15) / 16 }
 
         func template(pass: Pass) -> [(String, any KernelTemplateArg)] {
             if pass == .merge || pass == .mergeAfter {
@@ -1334,6 +1362,54 @@ public enum Inkling2PagedAttention {
         let parts: Int
     }
 
+    private struct SegmentOffsetKey: Hashable {
+        let offset: Int64
+        let bindings: Int
+    }
+
+    /// Cache hot lookups on the encoding thread. Weak entries let the owning
+    /// workspace and shared caches release their objects on eviction or reset.
+    private final class LocalCache {
+        struct Recent<Key: Hashable, Value: AnyObject> {
+            private final class Entry {
+                weak var value: Value?
+                init(_ value: Value?) { self.value = value }
+            }
+
+            private var entries: [Key: Entry] = [:]
+
+            subscript(key: Key) -> Value? {
+                get { entries[key]?.value }
+                set {
+                    if entries.count >= 16 { entries.removeAll(keepingCapacity: true) }
+                    entries[key] = Entry(newValue)
+                }
+            }
+        }
+
+        var workspaces = Recent<ObjectIdentifier, FusedWorkspace.Buffers>()
+        var launches = Recent<LaunchKey, MLXFast.MLXFastKernel.Launch>()
+        var segmentOffsets = Recent<SegmentOffsetKey, MLXArray>()
+
+        private static let key: pthread_key_t = {
+            var key = pthread_key_t()
+            precondition(pthread_key_create(&key) { pointer in
+                Unmanaged<LocalCache>.fromOpaque(pointer).release()
+            } == 0)
+            return key
+        }()
+
+        static var current: LocalCache {
+            if let pointer = pthread_getspecific(key) {
+                return Unmanaged<LocalCache>.fromOpaque(pointer).takeUnretainedValue()
+            }
+            let cache = LocalCache()
+            let retained = Unmanaged.passRetained(cache)
+            if pthread_setspecific(key, retained.toOpaque()) != 0 { retained.release() }
+            return cache
+        }
+    }
+
     /// Prepared launches: the template, grid and outputs of a call shape are
     /// bound once, so a call only passes its inputs.
     final class LaunchCache: @unchecked Sendable {
@@ -1347,7 +1423,10 @@ public enum Inkling2PagedAttention {
             _ key: LaunchKey,
             _ prepare: (MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch
         ) -> MLXFast.MLXFastKernel.Launch {
+            let local = LocalCache.current
+            if let made = local.launches[key] { return made }
             if let made = lock.withLock({ launches[key] }) {
+                local.launches[key] = made
                 return made
             }
             let made = prepare(kernels.kernel(key.pass, key.variant))
@@ -1355,6 +1434,7 @@ public enum Inkling2PagedAttention {
                 if launches.count >= Self.capacity { launches.removeAll(keepingCapacity: true) }
                 launches[key] = made
             }
+            local.launches[key] = made
             return made
         }
     }
@@ -1364,17 +1444,15 @@ public enum Inkling2PagedAttention {
     /// Device copies of segment value offsets: a pool's segments keep their
     /// sizes, so calls reuse a handful of these.
     final class SegmentOffsets: @unchecked Sendable {
-        private struct SingleKey: Hashable {
-            let offset: Int64
-            let bindings: Int
-        }
         private let lock = OSAllocatedUnfairLock()
         private var arrays: [[Int64]: MLXArray] = [:]
-        private var singles: [SingleKey: MLXArray] = [:]
+        private var singles: [SegmentOffsetKey: MLXArray] = [:]
 
         func singleArray(_ offset: Int64, bindings: Int) -> MLXArray {
-            let key = SingleKey(offset: offset, bindings: bindings)
-            return lock.withLockUnchecked {
+            let key = SegmentOffsetKey(offset: offset, bindings: bindings)
+            let local = LocalCache.current
+            if let hit = local.segmentOffsets[key] { return hit }
+            let result = lock.withLockUnchecked {
                 if let made = singles[key] { return made }
                 if singles.count >= 64 { singles.removeAll(keepingCapacity: true) }
                 var flat = [Int64](repeating: 0, count: max(8, bindings))
@@ -1383,6 +1461,8 @@ public enum Inkling2PagedAttention {
                 singles[key] = made
                 return made
             }
+            local.segmentOffsets[key] = result
+            return result
         }
 
         func array(_ offsets: [Int64]) -> MLXArray {

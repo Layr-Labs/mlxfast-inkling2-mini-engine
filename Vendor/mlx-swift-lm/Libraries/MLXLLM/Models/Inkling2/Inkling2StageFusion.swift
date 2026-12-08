@@ -10,10 +10,8 @@ import MLXNN
 /// tail. Each replaces casts, concatenates and compiled elementwise kernels
 /// that pass over `[tokens, hidden]` arrays several times.
 ///
-/// Bit-identical to those chains: the kernels perform the same FP32
-/// operations on the same operands in the same order and round to the model
-/// dtype where the chains do. The gate products keep the fold of
-/// `Inkling2ExactFP32` (from zero, one `fma` per term, k ascending).
+/// The scalar gate kernels keep the ascending FP32 `fma` fold of `Inkling2ExactFP32`.
+/// The prefill NAX gate uses the same BF16 operands with hardware FP32 accumulation.
 enum Inkling2StageFusion {
     static func envFlag(_ name: String) -> Bool {
         let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
@@ -24,10 +22,18 @@ enum Inkling2StageFusion {
     static let enabled: Bool = envFlag("DARKBLOOM_INKLING2_STAGE_FUSION")
     /// `DARKBLOOM_INKLING2_CONV_PREFILL_STREAM=0` keeps `convolutionKernel`.
     static let convPrefillStreamEnabled: Bool = envFlag("DARKBLOOM_INKLING2_CONV_PREFILL_STREAM")
+    static let convPrefillTile = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_BT"]
+            .flatMap(Int.init) ?? 32
+        return (1 ... 32).contains(value) ? value : 32
+    }()
     /// `DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE=0` keeps `norm(x).asType(dtype)`.
     static let rmsNormCastFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE")
     /// `DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE=0` keeps separate `messageGate` + `rmsNormCast`.
     static let messageGateNormFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE")
+    // Default off until M5 Max greedy parity is verified (MPP rounding vs scalar FP32 fold).
+    private static let prefillGateUpNAX =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_GATE_UP_NAX"] == "1"
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -88,7 +94,8 @@ enum Inkling2StageFusion {
             ("DIV", bits(sqrt(Float(kernel + 1)))),
         ]
         if convPrefillStreamEnabled, l >= 16, c >= 8, c % 4 == 0, kernel <= 8 {
-            let bt = 8
+            let bt = convPrefillTile
+            let threads = 32
             let chunks = (l + bt - 1) / bt
             let key = Key(
                 kind: 3, types: [x.dtype, module.weight.dtype, other.dtype, outputType],
@@ -96,7 +103,8 @@ enum Inkling2StageFusion {
             let launch = launches.launch(key) {
                 convolutionPrefillKernel.prepare(
                     template: baseTpl + [("BT", bt)],
-                    grid: (((c / 4) + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
+                    grid: ((c / 4 + threads - 1) / threads * threads, chunks * b, 1),
+                    threadGroup: (threads, 1, 1),
                     outputShapes: [[b, l, c], [b, kernel - 1, c]], outputDTypes: [outputType, x.dtype])
             }
             let out = launch([x, previous, module.weight, other])
@@ -360,7 +368,7 @@ enum Inkling2StageFusion {
     }
 
     /// Factored 1-gate (MLP) `messageGate` + `rmsNormCast` reading `(s0, s1, inv0, inv1, mw)` directly
-    /// (0-ULP bit-identical `BM=64, BN=32` staged kernel on all GPUs).
+    /// using one prefill projection launch followed by the weighted RMS norm.
     static func messageGateNormCastFactored(
         _ g: MLXArray, wf: MLXArray, wg: MLXArray, h: MLXArray,
         messages f: Inkling2FactoredMessages, qIndex: Int,
@@ -383,12 +391,14 @@ enum Inkling2StageFusion {
         else { return nil }
         let g2 = (g.ndim == 2) ? g : ((g.ndim == 3 && g.dim(0) == 1) ? g.squeezed(axis: 0) : g.reshaped(rows, 64))
         let h2 = (h.ndim == 2) ? h : ((h.ndim == 3 && h.dim(0) == 1) ? h.squeezed(axis: 0) : h.reshaped(rows, hidden))
-        let s1Key = Key(kind: 9, types: [.bfloat16], values: [rows, hidden, qIndex])
+        let useNAX = usesPrefillGateUpNAX(rows: rows, dtype: dtype)
+        let s1Key = Key(kind: useNAX ? 11 : 9, types: [.bfloat16], values: [rows, hidden, qIndex])
         let s1Launch = launches.launch(s1Key) {
-            messageGateFactored1Kernel.prepare(
+            let kernel = useNAX ? prefillGateUp1Kernel : messageGateFactored1Kernel
+            return kernel.prepare(
                 template: [("C", hidden), ("QIDX", qIndex)],
-                grid: (((hidden + 31) / 32) * 16, ((rows + 63) / 64) * 16, 1),
-                threadGroup: (16, 16, 1),
+                grid: factoredGateGrid(rows: rows, hidden: hidden, gates: 1, useNAX: useNAX),
+                threadGroup: useNAX ? (128, 1, 1) : (16, 16, 1),
                 outputShapes: [[rows, hidden]], outputDTypes: [.float32])
         }
         let tmp = s1Launch([g2, wfe, wge, h2, f.s0, f.s1, f.inv0, f.inv1, f.weights])[0]
@@ -396,7 +406,7 @@ enum Inkling2StageFusion {
     }
 
     /// Factored 3-gate (Q/K/V) `messageGate` + `rmsNormCast` reading `(s0, s1, inv0, inv1, mw)` directly
-    /// with `grid.z = 3` parallelism (0-ULP bit-identical `BM=64, BN=32` staged kernel on all GPUs).
+    /// with `grid.z = 3` parallelism.
     static func messageGateNormCast3Factored(
         _ g0: MLXArray, _ g1: MLXArray, _ g2: MLXArray,
         gates: (Inkling2MessageGate, Inkling2MessageGate, Inkling2MessageGate),
@@ -435,12 +445,14 @@ enum Inkling2StageFusion {
             w0.shape == [hidden], w1.shape == [hidden], w2.shape == [hidden],
             w0.strides == [1], w1.strides == [1], w2.strides == [1]
         else { return nil }
-        let s1Key = Key(kind: 10, types: [.bfloat16], values: [rows, hidden, sharedH ? 1 : 0])
+        let useNAX = usesPrefillGateUpNAX(rows: rows, dtype: dtype)
+        let s1Key = Key(kind: useNAX ? 12 : 10, types: [.bfloat16], values: [rows, hidden, sharedH ? 1 : 0])
         let s1Launch = launches.launch(s1Key) {
-            messageGateFactored3Kernel.prepare(
+            let kernel = useNAX ? prefillGateUp3Kernel : messageGateFactored3Kernel
+            return kernel.prepare(
                 template: [("C", hidden), ("SHARED_H", sharedH)],
-                grid: (((hidden + 31) / 32) * 16, ((rows + 63) / 64) * 16, 3),
-                threadGroup: (16, 16, 1),
+                grid: factoredGateGrid(rows: rows, hidden: hidden, gates: 3, useNAX: useNAX),
+                threadGroup: useNAX ? (128, 1, 1) : (16, 16, 1),
                 outputShapes: [[rows, hidden], [rows, hidden], [rows, hidden]],
                 outputDTypes: [.float32, .float32, .float32])
         }
@@ -460,6 +472,19 @@ enum Inkling2StageFusion {
         }
         let out = s2Launch([tmp[0], tmp[1], tmp[2], w0, w1, w2])
         return (out[0].reshaped(1, rows, hidden), out[1].reshaped(1, rows, hidden), out[2].reshaped(1, rows, hidden))
+    }
+
+    private static func usesPrefillGateUpNAX(rows: Int, dtype: DType) -> Bool {
+        prefillGateUpNAX && Inkling2PagedAttention.neuralAcceleratorsAvailable
+            && rows >= 64 && dtype == .bfloat16 && !Inkling2RowExact.invariantPrefill
+    }
+
+    private static func factoredGateGrid(rows: Int, hidden: Int, gates: Int, useNAX: Bool)
+        -> (Int, Int, Int)
+    {
+        useNAX
+            ? ((rows + 31) / 32 * 128, hidden / 64, gates)
+            : (((hidden + 31) / 32) * 16, ((rows + 63) / 64) * 16, gates)
     }
 
     static func bits(_ value: Float) -> Int { Int(Int32(bitPattern: value.bitPattern)) }
@@ -577,6 +602,10 @@ if (c0>=C) return;
 const int chunks=(L+BT-1)/BT, cy=int(threadgroup_position_in_grid.y), b=cy/chunks, chunk=cy-b*chunks;
 if (b>=B) return;
 const int t0=chunk*BT, tEnd=min(L,t0+BT); constexpr int HM=K-1; const float div=as_type<float>(DIV);
+// Four channels per lane. A multiple of eight keeps both lanes of each pair active.
+const bool first=(thread_index_in_simdgroup & 1u)==0;
+const bool pairX=metal::is_same_v<T,bfloat> && (C & 7)==0 && (reinterpret_cast<ulong>(x)&15ul)==0ul;
+const bool pairY=metal::is_same_v<Y,bfloat> && (C & 7)==0 && (reinterpret_cast<ulong>(y)&15ul)==0ul;
 float4 tap[K];
 if (K==4 && ((reinterpret_cast<ulong>(taps)&(sizeof(vec<TW,4>)-1ul))==0ul)) {
 const vec<TW,4> t0v=*(const device vec<TW,4>*)(taps+(c0+0)*4), t1v=*(const device vec<TW,4>*)(taps+(c0+1)*4);
@@ -591,11 +620,11 @@ _Pragma("clang loop unroll(full)") for (int j=0; j<K; ++j) tap[j]=float4(float(t
 vec<T,4> win[HM];
 _Pragma("clang loop unroll(full)") for (int h=0; h<HM; ++h) {
 const int r=t0+h;
-win[h]=r<HM?(HAS_PREV?*(const device vec<T,4>*)(prev+size_t(b*HM+r)*C+c0):vec<T,4>(T(0))):*(const device vec<T,4>*)(x+size_t(b*L+(r-HM))*C+c0);
+win[h]=r<HM?(HAS_PREV?*(const device vec<T,4>*)(prev+size_t(b*HM+r)*C+c0):vec<T,4>(T(0))):conv_prefill_x4(x+size_t(b*L+(r-HM))*C+c0, pairX, first);
 }
 for (int t=t0; t<tEnd; ++t) {
 const size_t off=size_t(b*L+t)*C+c0;
-const vec<T,4> xv=*(const device vec<T,4>*)(x+off);
+const vec<T,4> xv=conv_prefill_x4(x+off, pairX, first);
 const float4 cur=float4(float(xv[0]),float(xv[1]),float(xv[2]),float(xv[3]));
 const vec<T,4> w0v=win[0];
 float4 acc=float4(float(w0v[0]),float(w0v[1]),float(w0v[2]),float(w0v[3]))*tap[0];
@@ -610,11 +639,39 @@ if constexpr (TAIL!=0) {
 const vec<O,4> ov=*(const device vec<O,4>*)(other+off);
 val=float4(float(ov[0]),float(ov[1]),float(ov[2]),float(ov[3]))+val;
 }
-*(device vec<Y,4>*)(y+off)=vec<Y,4>(static_cast<Y>(val.x),static_cast<Y>(val.y),static_cast<Y>(val.z),static_cast<Y>(val.w));
+const vec<Y,4> out=vec<Y,4>(static_cast<Y>(val.x),static_cast<Y>(val.y),static_cast<Y>(val.z),static_cast<Y>(val.w));
+conv_prefill_y4(y+off, out, pairY, first);
 _Pragma("clang loop unroll(full)") for (int j=0; j<HM-1; ++j) win[j]=win[j+1];
 win[HM-1]=xv;
 }
 if (tEnd==L) { _Pragma("clang loop unroll(full)") for (int r=0; r<HM; ++r) *(device vec<T,4>*)(next+size_t(b*HM+r)*C+c0)=win[r]; }
+"""#,
+        header: #"""
+template <typename T>
+inline vec<T,4> conv_prefill_x4(const device T* p, bool paired, bool first) {
+    if constexpr (metal::is_same_v<T,bfloat>) {
+        if (paired) {
+            const uint4 words=first ? *reinterpret_cast<const device uint4*>(p) : uint4(0);
+            const uint2 high=simd_shuffle_xor(words.zw, ushort(1));
+            return as_type<vec<T,4>>(first ? words.xy : high);
+        }
+        if ((reinterpret_cast<ulong>(p) & 7ul)!=0ul) return vec<T,4>(p[0],p[1],p[2],p[3]);
+    }
+    return *reinterpret_cast<const device vec<T,4>*>(p);
+}
+
+template <typename T>
+inline void conv_prefill_y4(device T* p, vec<T,4> v, bool paired, bool first) {
+    if constexpr (metal::is_same_v<T,bfloat>) {
+        if (paired) {
+            const uint2 low=as_type<uint2>(v);
+            const uint2 high=simd_shuffle_xor(low, ushort(1));
+            if (first) *reinterpret_cast<device uint4*>(p)=uint4(low, high);
+            return;
+        }
+    }
+    *reinterpret_cast<device vec<T,4>*>(p)=v;
+}
 """#,
         ensureRowContiguous: true)
 
@@ -982,8 +1039,8 @@ else { device Y* yp=y+base+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3
 """#,
         ensureRowContiguous: true)
 
-    private static func makeFactoredStagedBody(threeGates: Bool) -> String {
-        let sel = threeGates ? """
+    private static func factoredGateSelection(threeGates: Bool) -> String {
+        threeGates ? """
 const int M=g0_shape[0], q=int(threadgroup_position_in_grid.z);
 const device bfloat *gq=(q==0)?g0:((q==1)?g1:g2);
 const device bfloat *wfp=(q==0)?wf0:((q==1)?wf1:wf2), *wgp=(q==0)?wg0:((q==1)?wg1:wg2);
@@ -995,10 +1052,14 @@ const device bfloat *gq=g, *wfp=wf, *wgp=wg;
 device float *tp=tmp;
 const size_t hrow_stride=size_t(C), hq_off=0;
 """
+    }
+
+    private static func makeFactoredStagedBody(threeGates: Bool) -> String {
+        let selection = factoredGateSelection(threeGates: threeGates)
         return """
 #pragma clang fp contract(off)
 constexpr int K=64, K8=8, BM=64, BN=32, RM=4, RN=2, TX=16, NT=256;
-\(sel)
+\(selection)
 const int tx=int(thread_position_in_threadgroup.x), ty=int(thread_position_in_threadgroup.y);
 const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=int(threadgroup_position_in_grid.x)*BN, gn0=n0+tx*RN;
 threadgroup uint4 sg[BM*K8], swf[K8*BN], swg[K8*BN];
@@ -1061,4 +1122,71 @@ for (int i=0; i<RM; ++i) {
         outputNames: ["t0", "t1", "t2"],
         source: makeFactoredStagedBody(threeGates: true),
         ensureRowContiguous: true)
+
+    private static func makePrefillGateUpBody(threeGates: Bool) -> String {
+        "#pragma clang fp contract(off)\n" + factoredGateSelection(threeGates: threeGates) + "\n" + #"""
+            constexpr int BM = 16, BN = 32, K = 64;
+            static_assert(C % (2 * BN) == 0, "Both column simdgroups need a full tile");
+            const int sg = int(simdgroup_index_in_threadgroup);
+            const int firstRow = (2 * int(threadgroup_position_in_grid.x) + sg % 2) * BM;
+            const int n0 = (2 * int(threadgroup_position_in_grid.y) + sg / 2) * BN;
+            if (firstRow >= M) return;
+            const int m0 = min(firstRow, M - BM);
+
+            using Extents = metal::dextents<int32_t, 2>;
+            using Strides = metal::array<int32_t, 2>;
+            using Tensor = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
+            Tensor gt((device bfloat*)gq + size_t(m0) * K, Extents(K, BM), Strides{1, K});
+            Tensor ft((device bfloat*)wfp + size_t(n0) * K, Extents(K, BN), Strides{1, K});
+            Tensor wt((device bfloat*)wgp + size_t(n0) * K, Extents(K, BN), Strides{1, K});
+            auto fa = ft.slice<K, BN>(0, 0), ga = wt.slice<K, BN>(0, 0);
+            constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+                BM, BN, K, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+            mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+            auto lhs = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+            lhs.load(gt.slice<K, BM>(0, 0));
+            using Left = metal::remove_addrspace_t<decltype(lhs)>;
+            using Right = metal::remove_addrspace_t<decltype(fa)>;
+            auto forget = op.get_destination_cooperative_tensor<Left, Right, float>();
+            auto gain = op.get_destination_cooperative_tensor<Left, Right, float>();
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < forget.get_capacity(); ++i) {
+                forget[i] = 0.0f;
+                gain[i] = 0.0f;
+            }
+            op.run(lhs, fa, forget);
+            op.run(lhs, ga, gain);
+
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < forget.get_capacity(); ++i) {
+                const auto idx = forget.get_multidimensional_index(i);
+                const int row = m0 + idx[1], col = n0 + idx[0];
+                if (row >= firstRow) {
+                    const size_t offset = size_t(row) * C + col;
+                    const float hv = h[size_t(row) * hrow_stride + hq_off + col];
+                    const float v0 = float(s0[offset]) * inv0[row], v1 = float(s1[offset]) * inv1[row];
+                    const device float* weights = mw + size_t(row * 4 + q) * 2;
+                    const float message = fma(weights[1], v1, weights[0] * v0);
+                    tp[offset] = (1.0f - metal::precise::tanh(forget[i])) * hv
+                        + metal::precise::tanh(gain[i]) * message;
+                }
+            }
+            """#
+    }
+
+    private static let prefillGateUpHeader =
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+
+    private static let prefillGateUp1Kernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gate_up1_nax",
+        inputNames: ["g", "wf", "wg", "h", "s0", "s1", "inv0", "inv1", "mw"], outputNames: ["tmp"],
+        source: makePrefillGateUpBody(threeGates: false), header: prefillGateUpHeader)
+
+    private static let prefillGateUp3Kernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gate_up3_nax",
+        inputNames: [
+            "g0", "g1", "g2", "wf0", "wg0", "wf1", "wg1", "wf2", "wg2", "h", "s0", "s1", "inv0", "inv1", "mw",
+        ],
+        outputNames: ["t0", "t1", "t2"],
+        source: makePrefillGateUpBody(threeGates: true), header: prefillGateUpHeader)
 }

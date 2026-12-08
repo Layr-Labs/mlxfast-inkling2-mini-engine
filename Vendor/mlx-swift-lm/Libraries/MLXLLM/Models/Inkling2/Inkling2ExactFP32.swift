@@ -116,9 +116,8 @@ enum Inkling2ExactFP32 {
         /// product is a few thousand long folds, so eight outputs a thread keep
         /// each thread's chain short and put more threads on the GPU.
         static let wide = Tile(rows: 32, columns: 64, depth: 16, threadRows: 2, threadColumns: 4)
-        /// High-occupancy low-GPR router tile (128 TGs x 256 threads at M=512, N=128;
-        /// BK=128 single-buf uint4 staging cuts barriers 2x and runs directly on BF16 x).
-        static let routerWide = Tile(rows: 16, columns: 32, depth: 128, threadRows: 2, threadColumns: 1)
+        static let routerWide = Tile(rows: 16, columns: 32, depth: 64, threadRows: 4, threadColumns: 1)
+        static let routerWideLegacy = Tile(rows: 16, columns: 32, depth: 128, threadRows: 2, threadColumns: 1)
         /// Many outputs and a short K (message gates).
         static let tall = Tile(rows: 64, columns: 64, depth: 16, threadRows: 8, threadColumns: 4)
 
@@ -158,6 +157,8 @@ enum Inkling2ExactFP32 {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_FP32_TILE"].flatMap {
             Tile($0)
         }
+    static let routerWideV2Enabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_WIDE_V2"] != "0"
 
     /// Test hook: one tile for every product of the current task.
     @TaskLocal static var tileOverride: Tile? = nil
@@ -166,17 +167,18 @@ enum Inkling2ExactFP32 {
     /// 128 outputs, tall for a gate's 4,608 (measured inside a chunk, where
     /// each product waits for the one before it).
     static func tile(outputs: Int) -> Tile {
-        tileOverride ?? environmentTile ?? (outputs <= 256 ? .routerWide : .tall)
+        tileOverride ?? environmentTile
+            ?? (outputs <= 256 ? (routerWideV2Enabled ? .routerWide : .routerWideLegacy) : .tall)
     }
 
     /// Tiled exact FP32 matmul supporting both BF16 and FP32 `x`/`w` (`XT`, `WT`):
-    /// `routerWide` (`RN==1, BK==128`) uses 128-bit `uint4` single-buf TG staging on BF16
-    /// (`1.80x` faster, 0 B spill, 0-ULP exact).
+    /// The router tiles stage BF16 with 128-bit loads in one threadgroup buffer.
     private static let tiledKernel = MLXFast.metalKernel(
         name: "inkling2_exact_fp32_matmul_tiled",
         inputNames: ["x", "w"], outputNames: ["y"],
         source: #"""
 constexpr int TX=BN/RN, TY=BM/RM, NT=TX*TY;
+constexpr bool ROUTER_V2=BM==16 && BN==32 && BK==64 && RM==4 && RN==1;
 const int M=x_shape[0], K=x_shape[1], N=w_shape[0];
 const int tx=int(thread_position_in_threadgroup.x), ty=int(thread_position_in_threadgroup.y);
 const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=int(threadgroup_position_in_grid.x)*BN;
@@ -186,7 +188,7 @@ constexpr bool U4=(metal::is_same<XT,bfloat>::value&&metal::is_same<WT,bfloat>::
 constexpr int WSTR_R1=U4?(BK+8):(((BK/4)%2==0)?(BK+4):BK);
 constexpr int TG_R1=BM*BK*int(sizeof(XT))+BN*WSTR_R1*int(sizeof(WT));
 if constexpr (RN==1 && BK>=4 && (BK%4==0) && TG_R1<=32768) {
-constexpr int DBUF=(TG_R1*2<=32768&&(!U4||BK<=64))?2:1;
+constexpr int DBUF=(!ROUTER_V2&&TG_R1*2<=32768&&(!U4||BK<=64))?2:1;
 const bool kVec=U4
     ? (((K&7)==0)&&((reinterpret_cast<ulong>(x)&15ul)==0ul)&&((reinterpret_cast<ulong>(w)&15ul)==0ul))
     : (((K&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<XT,4>)-1ul))==0ul)&&((reinterpret_cast<ulong>(w)&(sizeof(vec<WT,4>)-1ul))==0ul));
@@ -210,7 +212,29 @@ for (int e=tid; e<BN*BK; e+=NT) { const int r=e/BK, c=e%BK, gn=n0+r, gk=k0+c; ws
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (fv) {
 const threadgroup WT* wp=&ws[buf][tx][0];
-if constexpr (U4) {
+if constexpr (ROUTER_V2) {
+constexpr int STEP=U4 ? 8 : 4;
+for (int kk=0; kk<BK; kk+=STEP) {
+    vec<WT,STEP> bw;
+    if constexpr (U4) bw=as_type<vec<WT,STEP>>(*(const threadgroup uint4*)(wp+kk));
+    else bw=*(const threadgroup vec<WT,STEP>*)(wp+kk);
+    vec<XT,STEP> ax[RM];
+    _Pragma("clang loop unroll(full)")
+    for (int i=0; i<RM; ++i) {
+        const threadgroup XT* xp=&xs[buf][ty*RM+i][kk];
+        if constexpr (U4) ax[i]=as_type<vec<XT,STEP>>(*(const threadgroup uint4*)xp);
+        else ax[i]=*(const threadgroup vec<XT,STEP>*)xp;
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int k=0; k<STEP; ++k) {
+        const float weight = float(bw[k]);
+        _Pragma("clang loop unroll(full)")
+        for (int i=0; i<RM; ++i) {
+            acc[i][0] = fma(float(ax[i][k]), weight, acc[i][0]);
+        }
+    }
+}
+} else if constexpr (U4) {
 _Pragma("clang loop unroll_count(2)")
 for (int kk=0; kk<BK; kk+=8) {
 const uint4 wu=*(const threadgroup uint4*)(wp+kk);

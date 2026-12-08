@@ -72,6 +72,7 @@ struct BaseNAXFrag {
       StrY str_y,
       OffX off_x = {},
       OffY off_y = {}) {
+    using U = pointer_element_t<SrcPtrType>;
     const short2 sc = get_coord();
     src += sc.y * str_x + sc.x * str_y;
 
@@ -81,6 +82,26 @@ struct BaseNAXFrag {
       const auto c = off_y;
 
       if constexpr (metal::is_same_v<StrY, Int<1>>) {
+        constexpr bool is_device = metal::is_same_v<SrcPtrType, const device U*>;
+        constexpr bool is_shared =
+            metal::is_same_v<SrcPtrType, const threadgroup U*>;
+        if constexpr (metal::is_same_v<T, U> && sizeof(T) == 2 &&
+                      (is_device || is_shared)) {
+          const auto row = src + r * str_x + c;
+          if ((int(str_x) & 3) == 0 && (reinterpret_cast<ulong>(row) & 7ul) == 0) {
+            vec<T, 4> values;
+            if constexpr (is_device) {
+              values = *reinterpret_cast<const device vec<T, 4>*>(row);
+            } else {
+              values = *reinterpret_cast<const threadgroup vec<T, 4>*>(row);
+            }
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < kElemCols; j++) {
+              dst[i * kElemCols + j] = values[j];
+            }
+            continue;
+          }
+        }
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < kElemCols; j++) {
           dst[i * kElemCols + j] = static_cast<T>(src[r * str_x + c + j]);
@@ -207,6 +228,25 @@ struct BaseNAXFrag {
       const auto c = off_y;
 
       if constexpr (metal::is_same_v<StrY, Int<1>>) {
+        constexpr bool is_device = metal::is_same_v<DstPtrType, device U*>;
+        constexpr bool is_shared = metal::is_same_v<DstPtrType, threadgroup U*>;
+        if constexpr (metal::is_same_v<T, U> && sizeof(T) == 2 &&
+                      (is_device || is_shared)) {
+          const auto row = dst + r * str_x + c;
+          if ((int(str_x) & 3) == 0 && (reinterpret_cast<ulong>(row) & 7ul) == 0) {
+            vec<T, 4> values;
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < kElemCols; j++) {
+              values[j] = src[i * kElemCols + j];
+            }
+            if constexpr (is_device) {
+              *reinterpret_cast<device vec<T, 4>*>(row) = values;
+            } else {
+              *reinterpret_cast<threadgroup vec<T, 4>*>(row) = values;
+            }
+            continue;
+          }
+        }
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < kElemCols; j++) {
           dst[r * str_x + c + j] = static_cast<U>(src[i * kElemCols + j]);

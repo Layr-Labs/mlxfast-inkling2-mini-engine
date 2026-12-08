@@ -501,8 +501,8 @@ public final class Inkling2DSparkModel: Module {
     }()
     /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
     static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
-    /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
-    static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
+    /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4).
+    static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 4)
     /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 6).
     /// `INKLING2_DSPARK_APPROX_BASE=0` maps to 16 (full bf16 unembedding).
     static let dsparkBaseBits: Int = {
@@ -546,26 +546,36 @@ public final class Inkling2DSparkModel: Module {
 
     private struct LaunchKey: Hashable { let kind, a, b, c, d: Int }
 
-    private final class LaunchCache: @unchecked Sendable {
-        private let lock = NSLock()
+    private final class LaunchCache {
+        private static let threadKey = "darkbloom.inkling2.dsparkLaunchCache"
         private var cache: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+        static var current: LaunchCache {
+            let dictionary = Thread.current.threadDictionary
+            if let cache = dictionary[threadKey] as? LaunchCache { return cache }
+            let cache = LaunchCache()
+            dictionary[threadKey] = cache
+            return cache
+        }
+
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
-            lock.withLock {
-                if let hit = cache[key] { return hit }
-                if cache.count > 2048 { cache.removeAll() }
-                let built = make(); cache[key] = built; return built
-            }
+            if let hit = cache[key] { return hit }
+            if cache.count >= 2048 { cache.removeAll(keepingCapacity: true) }
+            let built = make()
+            cache[key] = built
+            return built
         }
     }
 
-    private static let launchCache = LaunchCache()
     nonisolated(unsafe) private static let dummyI32: MLXArray = { let a = MLXArray([Int32(0)]); eval(a); return a }()
     nonisolated(unsafe) private static let dummyF32: MLXArray = { let a = MLXArray([Float(1.0)]); eval(a); return a }()
     @inline(__always)
     private static func runCached(
         _ kind: Int, _ a: Int, _ b: Int, _ c: Int, _ d: Int, _ inputs: [MLXArray],
         _ make: () -> MLXFast.MLXFastKernel.Launch
-    ) -> [MLXArray] { launchCache.launch(LaunchKey(kind: kind, a: a, b: b, c: c, d: d), make)(inputs) }
+    ) -> [MLXArray] {
+        LaunchCache.current.launch(LaunchKey(kind: kind, a: a, b: b, c: c, d: d), make)(inputs)
+    }
 
     private static let metalHeader = """
         #include <metal_simdgroup_matrix>

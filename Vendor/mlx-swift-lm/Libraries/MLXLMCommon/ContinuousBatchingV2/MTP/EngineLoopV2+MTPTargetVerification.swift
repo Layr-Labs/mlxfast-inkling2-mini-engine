@@ -4,6 +4,34 @@
 
 import MLX
 
+/// The paired target owns rectangular attention inside its model kernel.
+package protocol CBv2MTPModelPagedVerification: CBv2MTPRequestStatefulDrafter {
+    var modelPagedVerificationTarget: ObjectIdentifier? { get }
+}
+
+/// A bank's layer objects are fixed when its row bindings change.
+package final class CBv2MTPVerificationCaches: @unchecked Sendable {
+    @TaskLocal package static var current:
+        (
+            target: ObjectIdentifier, caches: CBv2MTPVerificationCaches
+        )?
+
+    package private(set) weak var bank: CBv2LayerCacheBank?
+    package let attending: [any CBv2AttendingLayerCache]
+    package let kv: [any KVCache]
+    package let paged: [PagedLayerCache]
+
+    package init?(bank: CBv2LayerCacheBank, attending: [any CBv2AttendingLayerCache]) {
+        guard !attending.isEmpty, let kv = bank.kvCaches,
+            let paged = attending as? [PagedLayerCache]
+        else { return nil }
+        self.bank = bank
+        self.attending = attending
+        self.kv = kv
+        self.paged = paged
+    }
+}
+
 extension EngineLoopV2 {
 
     /// Serial mode is the chip-independent authority path: every column
@@ -38,7 +66,7 @@ extension EngineLoopV2 {
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
         columns: [MLXArray], draftBlock: MLXArray? = nil, rows: [CBv2MTPRowWork],
-        driver mtp: CBv2MTPRoundDriver
+        driver mtp: CBv2MTPRoundDriver, assistantState: (any CBv2MTPRequestState)?
     ) throws -> (
         scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
         constraintLogits: MLXArray?,
@@ -236,7 +264,21 @@ extension EngineLoopV2 {
             useRectangular = false
         }
 
-        // Rectangular verification obliges every layer cache in the bank to
+        let nativeCaches: (target: ObjectIdentifier, caches: CBv2MTPVerificationCaches)?
+        if recurrentModel != nil, mtp.model is CBv2SteppableLanguageModelAdapter,
+            let bank = cacheProvider as? CBv2LayerCacheBank,
+            let owner = assistantState as? any CBv2MTPVerificationStorageCaching,
+            let target = (mtp.drafter as? any CBv2MTPModelPagedVerification)?
+                .modelPagedVerificationTarget,
+            mtp.model.mtpTargetIdentity == target,
+            let resolved = owner.verificationLayerCaches(bank: bank, attending: caches)
+        {
+            nativeCaches = (target, resolved)
+        } else {
+            nativeCaches = nil
+        }
+
+        // Generic rectangular verification obliges every layer cache in the bank to
         // serialise its attention one query position at a time for the
         // duration of the round. That capability is the opt-in marker
         // `CBv2MTPRectangularSerializing` (Paged/PagedSeamContract.swift),
@@ -254,7 +296,7 @@ extension EngineLoopV2 {
         // NOT trap (PagedSeamContract: "Callers MUST degrade to serial
         // verification for a cache that does not conform, and MUST NOT trap").
         var serializingCaches: [CBv2MTPRectangularSerializing] = []
-        if useRectangular {
+        if useRectangular && nativeCaches == nil {
             if let bank = cacheProvider as? CBv2LayerCacheBank,
                 let cached = bank.serializingCaches, cached.count == caches.count
             {
@@ -308,10 +350,12 @@ extension EngineLoopV2 {
                     output = try withQwen4PositionScope(
                         ids: rows.map(\.rec.id), positionIds: positionIds
                     ) {
-                        try checkedModelForward(phase: .mtpVerification) {
-                            recurrentModel.forwardWithHidden(
-                                tokens: column, caches: caches, recurrentState: evaluations,
-                                positionIds: positionIds)
+                        try CBv2MTPVerificationCaches.$current.withValue(nativeCaches) {
+                            try checkedModelForward(phase: .mtpVerification) {
+                                recurrentModel.forwardWithHidden(
+                                    tokens: column, caches: caches, recurrentState: evaluations,
+                                    positionIds: positionIds)
+                            }
                         }
                     }
                     for (row, evaluation) in zip(rows, evaluations) {
@@ -435,10 +479,12 @@ extension EngineLoopV2 {
                     ids: rows.map(\.rec.id), positionIds: positionIds
                 ) {
                     try CBv2CertifiedTokenRequest.$current.withValue(certified) {
-                        try checkedModelForward(phase: .mtpVerification) {
-                            recurrentModel.forwardWithHiddenCaptured(
-                                tokens: tokens, caches: caches, recurrentState: evaluations,
-                                positionIds: positionIds)
+                        try CBv2MTPVerificationCaches.$current.withValue(nativeCaches) {
+                            try checkedModelForward(phase: .mtpVerification) {
+                                recurrentModel.forwardWithHiddenCaptured(
+                                    tokens: tokens, caches: caches, recurrentState: evaluations,
+                                    positionIds: positionIds)
+                            }
                         }
                     }
                 }

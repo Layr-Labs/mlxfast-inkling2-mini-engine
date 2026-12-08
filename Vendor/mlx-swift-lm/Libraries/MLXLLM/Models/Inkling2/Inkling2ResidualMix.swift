@@ -458,6 +458,8 @@ enum Inkling2GateInput {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    private static let prefillDownNAX =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_GATE_DOWN_NAX"] == "1"
 
     private struct LaunchKey: Hashable {
         let kind: Int
@@ -727,7 +729,247 @@ if constexpr (SHARED_H) {
         ensureRowContiguous: true
     )
 
-    static func normalizedFactored(
+    static func downFactored(
+        h: MLXArray, messages f: Inkling2FactoredMessages, weight: MLXArray, dtype: DType
+    ) -> MLXArray? {
+        if let g = downFactoredNAX(h: h, sharedH: true, messages: f, weights: [weight], dtype: dtype) {
+            return g[0]
+        }
+        guard let input = normalizedFactored(h: h, messages: f, qIndex: 3, dtype: weight.dtype) else {
+            return nil
+        }
+        return Inkling2RowExact.matmul(input, transposedWeight: weight)
+    }
+
+    static func down3Factored(
+        h: MLXArray, sharedH: Bool, messages f: Inkling2FactoredMessages,
+        weights: (MLXArray, MLXArray, MLXArray), dtype: DType
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        if let g = downFactoredNAX(
+            h: h, sharedH: sharedH, messages: f, weights: [weights.0, weights.1, weights.2],
+            dtype: dtype)
+        {
+            return (g[0], g[1], g[2])
+        }
+        guard let input = normalized3Factored(
+            h: h, sharedH: sharedH, messages: f, dtype: weights.0.dtype)
+        else { return nil }
+        return (
+            Inkling2RowExact.matmul(input.0, transposedWeight: weights.0),
+            Inkling2RowExact.matmul(input.1, transposedWeight: weights.1),
+            Inkling2RowExact.matmul(input.2, transposedWeight: weights.2)
+        )
+    }
+
+    private static func downFactoredNAX(
+        h: MLXArray, sharedH: Bool, messages f: Inkling2FactoredMessages,
+        weights: [MLXArray], dtype: DType
+    ) -> [MLXArray]? {
+        guard enabled, prefillDownNAX, Inkling2PagedAttention.neuralAcceleratorsAvailable,
+            !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
+            dtype == .bfloat16, h.dtype == .float32
+        else { return nil }
+        let rows = f.s0.dim(0)
+        let hidden = 2304
+        let rank = 64
+        let gates = weights.count
+        let hiddenInputs = sharedH ? 1 : gates
+        // MLX uses four K groups below 2048 rows and two above.
+        guard (64 ..< 2048).contains(rows), f.s0.dim(1) == hidden,
+            h.shape == (sharedH ? [1, rows, hidden] : [1, rows, gates, hidden]),
+            weights.allSatisfy({ $0.dtype == .bfloat16 && $0.shape == [rank, 2 * hidden] })
+        else { return nil }
+        let inputs = [h.squeezed(axis: 0), f.s0, f.s1, f.inv0, f.inv1, f.weights]
+        let kind = gates == 1 ? 30 : (sharedH ? 31 : 32)
+        let key = LaunchKey(kind: kind, rows: rows, hidden: hidden, dtype: dtype)
+        let rmsLaunch = prefillDownRMSLaunches.launch(key) {
+            prefillDownRMSKernel.prepare(
+                template: [("H", hidden), ("GATES", gates), ("HC", hiddenInputs)],
+                grid: (256, rows, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rows, hiddenInputs + gates]], outputDTypes: [.float32])
+        }
+        let inv = rmsLaunch(inputs)[0]
+        let bm = 32
+        let downLaunch = launches.launch(key) {
+            let kernel = gates == 1 ? prefillDown1Kernel : prefillDown3Kernel
+            return kernel.prepare(
+                template: [("H", hidden), ("BM", bm), ("HC", hiddenInputs), ("GATES", gates)],
+                grid: ((rows + bm - 1) / bm * 128, rank / 32, gates), threadGroup: (128, 1, 1),
+                outputShapes: Array(repeating: [1, rows, rank], count: gates),
+                outputDTypes: Array(repeating: .bfloat16, count: gates))
+        }
+        return downLaunch(inputs + [inv] + weights)
+    }
+
+    private static let prefillDownRMSLaunches = Launches()
+
+    private static let factoredDownHeader = #"""
+        inline float inkling2_down_message(float w0, float w1, float s0, float s1) {
+            return fma(w1, s1, fma(w0, s0, 0.0f));
+        }
+
+        """#
+
+    private static let prefillDownRMSKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gate_down_rms",
+        inputNames: ["h", "s0", "s1", "inv0", "inv1", "mw"], outputNames: ["inv"],
+        source: #"""
+            constexpr int T = 256, SIMDS = T / 32;
+            constexpr int FIRST_GATE = GATES == 1 ? 3 : 0;
+            const int row = int(threadgroup_position_in_grid.y);
+            const int tid = int(thread_position_in_threadgroup.x);
+            const int simd = int(simdgroup_index_in_threadgroup);
+            const size_t base = size_t(row) * H;
+            const float i0 = inv0[row], i1 = inv1[row];
+            const device float* weights = mw + size_t(row * 4 + FIRST_GATE) * 2;
+            float hs[HC] = {}, ms[GATES] = {};
+            for (int c = tid; c < H; c += T) {
+                const float v0 = float(s0[base + c]) * i0, v1 = float(s1[base + c]) * i1;
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < HC; ++j) {
+                    const float x = h[(size_t(row) * HC + j) * H + c];
+                    hs[j] = fma(x, x, hs[j]);
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < GATES; ++q) {
+                    const float m = inkling2_down_message(weights[2 * q], weights[2 * q + 1], v0, v1);
+                    ms[q] = fma(m, m, ms[q]);
+                }
+            }
+            threadgroup float sums[HC + GATES][SIMDS];
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < HC; ++j) {
+                const float sum = simd_sum(hs[j]);
+                if (thread_index_in_simdgroup == 0) sums[j][simd] = sum;
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < GATES; ++q) {
+                const float sum = simd_sum(ms[q]);
+                if (thread_index_in_simdgroup == 0) sums[HC + q][simd] = sum;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < HC + GATES) {
+                float total = 0.0f;
+                for (int g = 0; g < SIMDS; ++g) total += sums[tid][g];
+                inv[size_t(row) * (HC + GATES) + tid] = rsqrt(total / float(H) + 1e-6f);
+            }
+            """#,
+        header: factoredDownHeader)
+
+    private static func makePrefillDownBody(threeGates: Bool) -> String {
+        let select = threeGates ? #"""
+            const int q = int(threadgroup_position_in_grid.z);
+            const device bfloat* w = q == 0 ? w0 : (q == 1 ? w1 : w2);
+            device bfloat* out = q == 0 ? g0 : (q == 1 ? g1 : g2);
+            """# : #"""
+            constexpr int q = 0;
+            const device bfloat* w = w0;
+            device bfloat* out = g0;
+            """#
+        return "#pragma clang fp contract(off)\n" + select + "\n" + #"""
+            constexpr int BN = 32, BK = 64, KS = 4, N = 64, K = 2 * H;
+            static_assert(H % (BK * KS) == 0, "H must end on a split-K iteration boundary");
+            const int rows = s0_shape[0];
+            const int firstRow = int(threadgroup_position_in_grid.x) * BM;
+            const int m0 = min(firstRow, rows - BM);
+            const int n0 = int(threadgroup_position_in_grid.y) * BN;
+            const int kg = int(simdgroup_index_in_threadgroup);
+            const int hq = HC == 1 ? 0 : q, mq = GATES == 1 ? 3 : q;
+
+            using Extents = metal::dextents<int32_t, 2>;
+            using Strides = metal::array<int32_t, 2>;
+            using DeviceTensor = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
+            using PartialTensor = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+            constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+                BM, BN, BK, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+            mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+            DeviceTensor right((device bfloat*)w + size_t(n0) * K, Extents(K, BN), Strides{1, K});
+            using Chunk = decltype(right.slice<BK, BN>(0, 0));
+            auto lhs = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+            using Left = metal::remove_addrspace_t<decltype(lhs)>;
+            auto acc = op.template get_destination_cooperative_tensor<Left, Chunk, float>();
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+
+            // The register tile is the same BF16 tile that thin GEMM loads from its input.
+            _Pragma("clang loop unroll(disable)")
+            for (int it = 0; it < K / (KS * BK); ++it) {
+                if ((it & 3) == 0) threadgroup_barrier(mem_flags::mem_none);
+                const int k = (it * KS + kg) * BK;
+                if (it < H / (KS * BK)) {
+                    _Pragma("clang loop unroll(full)")
+                    for (ushort i = 0; i < lhs.get_capacity(); ++i) {
+                        const auto idx = lhs.get_multidimensional_index(i);
+                        const int row = m0 + idx[1];
+                        const float ih = inv[size_t(row) * (HC + GATES) + hq];
+                        lhs[i] = bfloat(h[(size_t(row) * HC + hq) * H + k + idx[0]] * ih);
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (ushort i = 0; i < lhs.get_capacity(); ++i) {
+                        const auto idx = lhs.get_multidimensional_index(i);
+                        const int row = m0 + idx[1];
+                        const size_t c = size_t(row) * H + k - H + idx[0];
+                        const float im = inv[size_t(row) * (HC + GATES) + HC + q];
+                        const device float* weights = mw + size_t(row * 4 + mq) * 2;
+                        const float value = inkling2_down_message(
+                            weights[0], weights[1], float(s0[c]) * inv0[row], float(s1[c]) * inv1[row]);
+                        lhs[i] = bfloat(value * im);
+                    }
+                }
+                auto rhs = right.slice<BK, BN>(k, 0);
+                op.run(lhs, rhs, acc);
+            }
+
+            threadgroup float partials[(KS - 1) * BM * BN];
+            if (kg > 0) {
+                PartialTensor p(partials + (kg - 1) * BM * BN, Extents(BN, BM), Strides{1, BN});
+                acc.store(p);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (kg != 0) return;
+            for (int g = 0; g < KS - 1; ++g) {
+                PartialTensor p(partials + g * BM * BN, Extents(BN, BM), Strides{1, BN});
+                auto partial = op.template get_destination_cooperative_tensor<Left, Chunk, float>();
+                partial.load(p);
+                _Pragma("clang loop unroll(full)")
+                for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] += partial[i];
+            }
+            if (firstRow == m0) {
+                auto value = op.template get_destination_cooperative_tensor<Left, Chunk, bfloat>();
+                _Pragma("clang loop unroll(full)")
+                for (ushort i = 0; i < acc.get_capacity(); ++i) value[i] = bfloat(acc[i]);
+                DeviceTensor dst(out + size_t(m0) * N + n0, Extents(BN, BM), Strides{1, N});
+                value.store(dst.slice<BN, BM>(0, 0));
+            } else {
+                // The shifted tail tile reads complete rows and only writes its own rows.
+                _Pragma("clang loop unroll(full)")
+                for (ushort i = 0; i < acc.get_capacity(); ++i) {
+                    const auto idx = acc.get_multidimensional_index(i);
+                    const int row = m0 + idx[1];
+                    if (row >= firstRow) out[size_t(row) * N + n0 + idx[0]] = bfloat(acc[i]);
+                }
+            }
+            """#
+    }
+
+    private static let prefillDownNAXHeader = #"""
+        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+        """# + factoredDownHeader
+
+    private static let prefillDown1Kernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gate_down1_nax",
+        inputNames: ["h", "s0", "s1", "inv0", "inv1", "mw", "inv", "w0"], outputNames: ["g0"],
+        source: makePrefillDownBody(threeGates: false), header: prefillDownNAXHeader)
+
+    private static let prefillDown3Kernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gate_down3_nax",
+        inputNames: ["h", "s0", "s1", "inv0", "inv1", "mw", "inv", "w0", "w1", "w2"],
+        outputNames: ["g0", "g1", "g2"],
+        source: makePrefillDownBody(threeGates: true), header: prefillDownNAXHeader)
+
+    private static func normalizedFactored(
         h: MLXArray, messages f: Inkling2FactoredMessages, qIndex: Int, dtype: DType
     ) -> MLXArray? {
         guard enabled, dtype == .bfloat16, h.dtype == .float32, h.ndim == 3, h.dim(0) == 1,
@@ -743,7 +985,7 @@ if constexpr (SHARED_H) {
         return launch([h.squeezed(axis: 0), f.s0, f.s1, f.inv0, f.inv1, f.weights])[0].reshaped(1, l, 2 * hidden)
     }
 
-    static func normalized3Factored(
+    private static func normalized3Factored(
         h: MLXArray, sharedH: Bool, messages f: Inkling2FactoredMessages, dtype: DType
     ) -> (MLXArray, MLXArray, MLXArray)? {
         guard enabled, dtype == .bfloat16, h.dtype == .float32 else { return nil }

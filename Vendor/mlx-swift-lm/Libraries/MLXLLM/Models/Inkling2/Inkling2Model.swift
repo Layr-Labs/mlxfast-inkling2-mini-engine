@@ -212,6 +212,7 @@ public final class Inkling2TextModel: Module {
         let isLongPrefill = !rowExact && inputs.dim(1) > 16 && Inkling2Diagnostics.section == nil
         let stepCtx = (rowExact && Inkling2Kernels.fusedLayerActive) ? Inkling2Kernels.StepContext(inputs: inputs, state: state) : nil
         let snap = stepCtx.map { _prepared.snapshot(for: self, dtype: $0.dtype, hidden: $0.h) }
+        var preparedLayers = snap?.layers
         let engine = stepCtx?.engine ?? (state as? Inkling2EngineStepState)
         let totalVisits = c.visitCount
         let dropPrefix =
@@ -231,9 +232,22 @@ public final class Inkling2TextModel: Module {
             if !capture.isEmpty, capture.contains(visit) { captured[visit] = hidden }
             let decoder = layers[layer]
             let slot = c.slot(layer: layer, pass: pass)
+            let prep: Inkling2Kernels.PreparedLayer?
+            if let step = stepCtx, let candidate = preparedLayers?[layer] {
+                // Pass zero validates each stored layer before it can be reused.
+                if (pass != 0 && visitOutput == nil)
+                    || candidate.matches(decoder, dtype: step.dtype, hidden: step.h)
+                {
+                    prep = candidate
+                } else {
+                    prep = nil
+                    if visitOutput == nil { preparedLayers?[layer] = nil }
+                }
+            } else {
+                prep = nil
+            }
             let next: MLXArray
-            if let step = stepCtx, let snap, let prep = snap.layers[layer],
-                prep.matches(decoder, dtype: step.dtype, hidden: step.h),
+            if let step = stepCtx, let prep,
                 let y = Inkling2Kernels.decoderLayer(
                     decoder, prepared: prep, hidden, blocks: blocks,
                     flatMessages: flatMessages, messages: messages, slot: slot, state: state, step: step)
@@ -376,6 +390,7 @@ public final class Inkling2Model: Module, LLMModel {
     /// `DARKBLOOM_INKLING2_PREFILL_BLOCK_ROWS` (64) rows, otherwise nil.
     public var invariantPrefillBlockRows: Int? =
         Inkling2RowExact.invariantPrefillDefault ? Inkling2RowExact.prefillBlockRowsDefault : nil
+    private var codedLMHead: Inkling2BytesRows?
 
     /// FP32 softcapped logits for normed hidden states.
     public func logits(_ hidden: MLXArray) -> MLXArray {
@@ -393,6 +408,14 @@ public final class Inkling2Model: Module, LLMModel {
                 placeholder = nil
             }
             if let placeholder { return placeholder }
+        }
+        if invariantPrefillBlockRows == nil, !Inkling2RowExact.active,
+            lmHead.bias == nil, let codedLMHead,
+            hidden.ndim == 3, hidden.dim(0) == 1, hidden.dim(1) == 1,
+            let coded = Inkling2BytesProjection.lmHeadGemvSoftcap(
+                x: hidden, bank: codedLMHead, softcap: configuration.text.finalLogitSoftcap)
+        {
+            return coded
         }
         return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
             Inkling2Math.softcap(
@@ -482,6 +505,9 @@ public final class Inkling2Model: Module, LLMModel {
                 _ = Inkling2ExactFP32.exactWeight(gate.gain)
             }
         }
+        Inkling2BytesProjection.warm(self)
+        codedLMHead = lmHead.bias == nil ? Inkling2BytesProjection.makeLMHeadBank(lmHead.weight) : nil
+        Inkling2NVFP4Scales5.warm(self)
         model.prepareFusedLayers(dtype: activationDType)
         if Inkling2MoEPrefill.active, let first = model.layers.first,
             first.mlp.gateSoftcap.isFinite, first.mlp.gateSoftcap > 0,
@@ -490,8 +516,6 @@ public final class Inkling2Model: Module, LLMModel {
             _ = Inkling2MoEPrefill.constants.activationFactors(
                 first.mlp.gateSoftcap, first.mlp.upSoftcap)
         }
-        Inkling2BytesProjection.warm(self)
-        Inkling2NVFP4Scales5.warm(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections
@@ -500,6 +524,7 @@ public final class Inkling2Model: Module, LLMModel {
         parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
+        codedLMHead = nil
         model.invalidateDecodeProjections()
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)

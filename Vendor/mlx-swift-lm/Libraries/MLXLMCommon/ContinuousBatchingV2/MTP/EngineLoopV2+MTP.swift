@@ -7,6 +7,23 @@
 import Foundation
 import MLX
 
+/// Retains exact submitted roots until final dispatch, so identities cannot be reused.
+package final class CBv2MTPEarlyVerificationRoots: @unchecked Sendable {
+    @TaskLocal package static var current: CBv2MTPEarlyVerificationRoots?
+
+    private var arrays: [ObjectIdentifier: MLXArray] = [:]
+
+    package func record(_ roots: ArraySlice<MLXArray>) {
+        for root in roots { arrays[ObjectIdentifier(root)] = root }
+    }
+
+    func wasSubmitted(_ root: MLXArray) -> Bool {
+        arrays[ObjectIdentifier(root)] != nil
+    }
+
+    var isEmpty: Bool { arrays.isEmpty }
+}
+
 extension EngineLoopV2 {
 
     /// Execute a plan containing MTP work. Graph construction includes seed
@@ -75,8 +92,13 @@ extension EngineLoopV2 {
             }
 
             let graphStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-            let graph = try CBv2NativePagedMTPWork.withConstruction(pagedMTPWork) {
-                try mtpBuildRoundGraph(work, driver: mtp, launchNanos: wallStartedNanos)
+            let earlyRoots =
+                mtp.drafter is any CBv2MTPModelPagedVerification
+                ? CBv2MTPEarlyVerificationRoots() : nil
+            let graph = try CBv2MTPEarlyVerificationRoots.$current.withValue(earlyRoots) {
+                try CBv2NativePagedMTPWork.withConstruction(pagedMTPWork) {
+                    try mtpBuildRoundGraph(work, driver: mtp, launchNanos: wallStartedNanos)
+                }
             }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(
@@ -127,15 +149,22 @@ extension EngineLoopV2 {
             // their rings. The settled assistant is attached after its real
             // observation fence; this boundary never snapshots speculative state.
             let historicalRoots = try prepareHistoricalCheckpoints(step)
-            var evaluationTargets =
-                graph.asyncEvalTargets + historicalRoots + (pagedMTPWork?.evaluationTargets ?? [])
+            let extraRoots = historicalRoots + (pagedMTPWork?.evaluationTargets ?? [])
             retainNativeWork(
-                evaluationTargets,
+                graph.asyncEvalTargets + extraRoots,
                 owners: [step]
                     + graph.committedObservationRows.map { $0.assistantState as AnyObject }
                     + (graph.verify?.rows.compactMap { $0.assistantState.map { $0 as AnyObject } }
                         ?? []))
             try requireNativeWork()
+            var evaluationTargets: [MLXArray]
+            if let earlyRoots, !earlyRoots.isEmpty {
+                // Keep independent checkpoint/native roots and any replacement KV fence.
+                evaluationTargets = graph.asyncEvalTargets.filter { !earlyRoots.wasSubmitted($0) }
+                evaluationTargets.append(contentsOf: extraRoots)
+            } else {
+                evaluationTargets = graph.asyncEvalTargets + extraRoots
+            }
             let submitStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
             try withError { fault in
                 asyncEval(evaluationTargets)

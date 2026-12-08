@@ -1194,30 +1194,34 @@ enum Inkling2PagedAttentionMetal {
 
         """#
 
-    /// Prefill kernel on the M5 neural accelerators. One threadgroup per (row,
-    /// kv head, tile of QPT queries); each simdgroup holds 16 (query, head) rows.
+    /// Prefill kernel on the M5 neural accelerators. Each simdgroup holds 16
+    /// (query, head) pairs of a (row, kv head, QPT-query tile).
     /// Its own arithmetic: every row keeps one online softmax over absolute
     /// 32-key tiles (Q K^T and P V on the accelerators, FP32 accumulation, the
     /// relative bias by R x proj on the accelerators), so a query's bits depend
     /// only on its own inputs and position: chunk- and batch-invariant, not
     /// bit-equal to the decode/verify kernels.
     static let prefillBody = #"""
-            // The host proves all 32-key tiles are dense and all query lanes
-            // are present. Cache writes and the write fence use the same path.
-            constexpr int NF = D / 16;          // dim fragments
-            constexpr int BK = 32;              // keys per tile
+            constexpr int NF = D / 16;
+            constexpr int BK = 32;
+            constexpr int NS_LOGICAL = (QPT * GQA + 15) / 16;
+            // For GQA 3, the largest bias index is 5 + 31 + 3 = 39.
+            constexpr int SCRATCH_COLS = GQA == 3 ? 40 : 48;
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
-            const uint tid = thread_position_in_threadgroup.x;
             const int L = TM ? q_shape[1] : q_shape[2];
             const int QH = TM ? q_shape[2] : q_shape[1];
             const int KVH = QH / GQA;
             PAGES_DECL
             const int NQT = DENSE_PREFILL ? L / QPT : (L + QPT - 1) / QPT;
             const uint tg = threadgroup_position_in_grid.x;
-            const uint qt_idx = tg / uint(KVH);
+            const uint groups_per_qt = uint(KVH) * (NS == 1 ? NS_LOGICAL : 1);
+            const uint qt_idx = tg / groups_per_qt;
             const int qt = NQT - 1 - int(qt_idx);
-            const int kvh = int(tg - qt_idx * uint(KVH));
+            const uint rem = tg - qt_idx * groups_per_qt;
+            const int kvh = NS == 1 ? int(rem / NS_LOGICAL) : int(rem);
+            const uint sg_sub = NS == 1 ? rem % NS_LOGICAL : sg;
+            const int pair0 = int(sg_sub) * 16;
             const int b = int(threadgroup_position_in_grid.y);
             const int maxp = tables_shape[1];
             const device int32_t* info = rowinfo + b * 8;
@@ -1234,11 +1238,11 @@ enum Inkling2PagedAttentionMetal {
                 fence[0] = wfence[0] + 1;
             }
             if (HAS_WRITE) {
-                ink2::write_new_tokens<T, S, D, 32 * NS, TM>(
+                // Empty attention subgroups still own a share of the KV vectors.
+                ink2::write_new_tokens<T, S, D, 32 * NS_LOGICAL, TM>(
                     b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, int(tlen), qstart,
-                    pages, tid);
+                    pages, sg_sub * 32 + lane);
             }
-            const int pair0 = (int)sg * 16;
             if (!DENSE_PREFILL && pair0 >= pairs) return;
             const short2 fc = na::coord(lane);
             // Compact per-thread row indices (streams Q/rel from L1 instead of holding qf[NF] across loop).
@@ -1266,8 +1270,8 @@ enum Inkling2PagedAttentionMetal {
             for (int c = 0; c < NF; c++) o[c] = 0.0f;
             float m[2] = {-FLT_MAX, -FLT_MAX};
             float l[2] = {0.0f, 0.0f};
-            threadgroup float scratch_all[NS * 16 * 48];
-            threadgroup float* scratch = scratch_all + sg * 16 * 48;
+            threadgroup float scratch_all[NS * 16 * SCRATCH_COLS];
+            threadgroup float* scratch = scratch_all + sg * 16 * SCRATCH_COLS;
             const device int32_t* table = tables + (size_t)b * maxp;
             const size_t head = (size_t)kvh * S * D;
             const int dense_stride = TM ? KVH * D : D;
@@ -1275,39 +1279,43 @@ enum Inkling2PagedAttentionMetal {
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const int k_beg = (kmin / BK) * BK;
             uint pg_cur = (tlen > 0u) ? ((uint(k_beg) / uint(S)) % tlen) : 0u;
+            vec<T, 8> rf = T(0);
+            if constexpr (BIAS == 1) {
+                const bool vec_rel = DREL == 16 && (reinterpret_cast<ulong>(rel) & 7ul) == 0;
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < 2; r++) {
+                    if (DENSE_PREFILL || qpos[r] >= 0) {
+                        const device T* rrow = rel + (size_t)qrow[r] * DREL;
+                        if (vec_rel) {
+                            const vec<T, 4> v = *reinterpret_cast<const device vec<T, 4>*>(rrow + fc.x);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) rf[r * 4 + e] = v[e];
+                        } else {
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                if (fc.x + e < DREL) rf[r * 4 + e] = rrow[fc.x + e];
+                            }
+                        }
+                    }
+                }
+            }
             for (int k0 = k_beg; k0 <= qlast; k0 += BK) {
                 const uint pg_next = (pg_cur + 1u < tlen) ? (pg_cur + 1u) : 0u;
                 const bool interior = k0 >= kall_lo && k0 >= base && k0 + BK - 1 <= kall_hi;
-                // Relative bias FIRST (disjoint register lifetime from QK scores s0/s1; skips dead bi==0 half).
                 const int dbase_raw = qfirst - (k0 + BK - 1);
                 constexpr bool ALIGN4 = (GQA >= 2 && REL % 4 == 0);
                 const int dbase = ALIGN4 ? (dbase_raw & ~3) : dbase_raw;
                 const int dspan = qlast - k0 - dbase;
-                const bool do_bias = (BIAS == 1 && dbase < REL);
+                const bool do_bias = BIAS == 1 && dbase < REL;
                 if (do_bias) {
-                    vec<T, 8> rf;
-                    _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < 2; r++) {
-                        _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) {
-                            const int t = fc.x + e;
-                            rf[r * 4 + e] = ((DENSE_PREFILL || qpos[r] >= 0) && t < DREL) ? rel[(size_t)qrow[r] * DREL + t] : T(0);
-                        }
-                    }
-                    const int nbi = ((dspan >= 32) && (dbase + 32 < REL)) ? 2 : 1;
-                    _Pragma("clang loop unroll(disable)")
-                    for (int bi = 0; bi < nbi; bi++) {
-                        if (bi == 0 && dbase + 32 <= 0) continue;
+                    if (dbase + 32 > 0) {
                         vec<float, 8> a0 = 0.0f, a1 = 0.0f;
                         vec<T, 8> p0, p1;
-                        const int off = bi * 32;
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
                             const int t = fc.y + r * 8;
-                            const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + off + fc.x);
-                            const vec<T, 4> v1 = (bi == 0)
-                                ? na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + off + 16 + fc.x)
-                                : vec<T, 4>(T(0));
+                            const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + fc.x);
+                            const vec<T, 4> v1 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + 16 + fc.x);
                             _Pragma("clang loop unroll(full)")
                             for (int e = 0; e < 4; e++) { p0[r * 4 + e] = v0[e]; p1[r * 4 + e] = v1[e]; }
                         }
@@ -1315,11 +1323,29 @@ enum Inkling2PagedAttentionMetal {
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
                             const int row = fc.y + r * 8;
-                            *reinterpret_cast<threadgroup float4*>(scratch + row * 48 + off + fc.x) =
+                            *reinterpret_cast<threadgroup float4*>(scratch + row * SCRATCH_COLS + fc.x) =
                                 float4(a0[r * 4], a0[r * 4 + 1], a0[r * 4 + 2], a0[r * 4 + 3]);
-                            if (bi == 0) {
-                                *reinterpret_cast<threadgroup float4*>(scratch + row * 48 + 16 + fc.x) =
-                                    float4(a1[r * 4], a1[r * 4 + 1], a1[r * 4 + 2], a1[r * 4 + 3]);
+                            *reinterpret_cast<threadgroup float4*>(scratch + row * SCRATCH_COLS + 16 + fc.x) =
+                                float4(a1[r * 4], a1[r * 4 + 1], a1[r * 4 + 2], a1[r * 4 + 3]);
+                        }
+                    }
+                    if (dspan >= 32 && dbase + 32 < REL) {
+                        vec<float, 8> a0 = 0.0f, a1 = 0.0f;
+                        vec<T, 8> p0;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; r++) {
+                            const int t = fc.y + r * 8;
+                            const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, ALIGN4>(proj, t, dbase + 32 + fc.x);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
+                        }
+                        na::mma<float, T, T, false>(a0, a1, rf, p0, vec<T, 8>(T(0)));
+                        if (fc.x < SCRATCH_COLS - 32) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int r = 0; r < 2; r++) {
+                                const int row = fc.y + r * 8;
+                                *reinterpret_cast<threadgroup float4*>(scratch + row * SCRATCH_COLS + 32 + fc.x) =
+                                    float4(a0[r * 4], a0[r * 4 + 1], a0[r * 4 + 2], a0[r * 4 + 3]);
                             }
                         }
                     }
@@ -1388,14 +1414,28 @@ enum Inkling2PagedAttentionMetal {
                 s0 *= scale_log2e;
                 s1 *= scale_log2e;
                 if (do_bias) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < 2; r++) {
+                    if (DENSE_PREFILL && interior && qlast < REL) {
                         _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) {
-                            const int dA = qpos[r] - (k0 + fc.x + e);
-                            const int dB = dA - 16;
-                            if (uint(dA) < uint(REL)) s0[r * 4 + e] += scratch[(fc.y + r * 8) * 48 + clamp(dA - dbase, 0, 47)] * na::kLog2e;
-                            if (uint(dB) < uint(REL)) s1[r * 4 + e] += scratch[(fc.y + r * 8) * 48 + clamp(dB - dbase, 0, 47)] * na::kLog2e;
+                        for (int r = 0; r < 2; r++) {
+                            const int row = (fc.y + r * 8) * SCRATCH_COLS;
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                const int dA = qpos[r] - (k0 + fc.x + e) - dbase;
+                                s0[r * 4 + e] += scratch[row + dA] * na::kLog2e;
+                                s1[r * 4 + e] += scratch[row + dA - 16] * na::kLog2e;
+                            }
+                        }
+                    } else {
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; r++) {
+                            const int row = (fc.y + r * 8) * SCRATCH_COLS;
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                const int dA = qpos[r] - (k0 + fc.x + e);
+                                const int dB = dA - 16;
+                                if (uint(dA) < uint(REL)) s0[r * 4 + e] += scratch[row + clamp(dA - dbase, 0, SCRATCH_COLS - 1)] * na::kLog2e;
+                                if (uint(dB) < uint(REL)) s1[r * 4 + e] += scratch[row + clamp(dB - dbase, 0, SCRATCH_COLS - 1)] * na::kLog2e;
+                            }
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1464,14 +1504,13 @@ enum Inkling2PagedAttentionMetal {
                     vpg1 = (k0 + S < qstart) ? (pages.value_page(eb) + head) : vn;
                 }
                 if (uniform_kv) {
-                    const device T* vp0 = vpg0 + (size_t)fc.y * kstr + fc.x;
-                    const device T* vp2 = vpg1 + (size_t)fc.y * kstr + fc.x;
                     _Pragma("clang loop unroll(full)")
-                    for (int c = 0; c < NF; c += 2) {
-                        _Pragma("clang loop unroll(disable)")
-                        for (int kh = 0; kh < 2; kh++) {
-                            const device T* v0 = (kh == 0 ? vp0 : vp2);
-                            const device T* v1 = v0 + s8;
+                    for (int kh = 0; kh < 2; kh++) {
+                        const device T* v0 = (kh == 0 ? vpg0 : vpg1) + (size_t)fc.y * kstr + fc.x;
+                        const device T* v1 = v0 + s8;
+                        const vec<float, 8> p = kh == 0 ? s0 : s1;
+                        _Pragma("clang loop unroll(full)")
+                        for (int c = 0; c < NF; c += 2) {
                             const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(v0 + c * 16);
                             const vec<T, 4> y0 = *reinterpret_cast<const device vec<T, 4>*>(v0 + (c + 1) * 16);
                             const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(v1 + c * 16);
@@ -1479,15 +1518,16 @@ enum Inkling2PagedAttentionMetal {
                             vec<T, 8> va, vb;
                             _Pragma("clang loop unroll(full)")
                             for (int e = 0; e < 4; e++) { va[e] = x0[e]; va[4 + e] = x1[e]; vb[e] = y0[e]; vb[4 + e] = y1[e]; }
-                            na::mma<float, float, T, false>(o[c], o[c + 1], kh == 0 ? s0 : s1, va, vb);
+                            na::mma<float, float, T, false>(o[c], o[c + 1], p, va, vb);
                         }
                     }
                 } else {
                     _Pragma("clang loop unroll(full)")
-                    for (int c = 0; c < NF; c += 2) {
-                        _Pragma("clang loop unroll(disable)")
-                        for (int kh = 0; kh < 2; kh++) {
-                            const device T* vpg = (kh == 0) ? vpg0 : vpg1;
+                    for (int kh = 0; kh < 2; kh++) {
+                        const device T* vpg = kh == 0 ? vpg0 : vpg1;
+                        const vec<float, 8> p = kh == 0 ? s0 : s1;
+                        _Pragma("clang loop unroll(full)")
+                        for (int c = 0; c < NF; c += 2) {
                             vec<T, 8> va, vb;
                             _Pragma("clang loop unroll(full)")
                             for (int r = 0; r < 2; r++) {
@@ -1503,7 +1543,7 @@ enum Inkling2PagedAttentionMetal {
                                     for (int e = 0; e < 4; e++) { va[r * 4 + e] = T(0); vb[r * 4 + e] = T(0); }
                                 }
                             }
-                            na::mma<float, float, T, false>(o[c], o[c + 1], kh == 0 ? s0 : s1, va, vb);
+                            na::mma<float, float, T, false>(o[c], o[c + 1], p, va, vb);
                         }
                     }
                 }
