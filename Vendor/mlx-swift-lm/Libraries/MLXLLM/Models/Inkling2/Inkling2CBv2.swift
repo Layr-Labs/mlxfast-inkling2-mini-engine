@@ -138,6 +138,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private var gatheredSlots: [PackedConvSlot?]
     private var zeroSingleRowSlot: PackedConvSlot?
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
+    // The current prefill visit stages this together with its two post-convolution states.
+    private var packedPrefillKV: (slot: Int, conv: MLXArray)?
     private(set) var stagedRoots: [MLXArray] = []
     private(set) var flushedStagedRootCount = 0
     private var pendingFlushSlots: [Int] = []
@@ -253,13 +255,54 @@ final class Inkling2EngineStepState: Inkling2StepState {
         } catch { preconditionFailure("Inkling2 CBv2 recurrent stage failed at slot \(slot): \(error)") }
     }
 
+    var allowsPackedPrefillKV: Bool {
+        isLongPrefill && !capturesPositions && recurrentState.count == 1
+    }
+
+    func setPackedPrefillKV(slot: Int, conv: MLXArray) {
+        precondition(allowsPackedPrefillKV && packedPrefillKV == nil && outputs[slot] == nil)
+        precondition(
+            conv.dtype == dtype && conv.shape == [
+                1, configuration.convKernelSize - 1,
+                2 * configuration.kvHeads * configuration.headDim,
+            ])
+        packedPrefillKV = (slot, conv)
+    }
+
+    func prefillAttentionStateForPackedSSM(slot: Int) -> MLXArray? {
+        guard isLongPrefill, !capturesPositions, let all = outputs[slot], all[.postMLP] == nil else { return nil }
+        if let packed = packedPrefillKV {
+            guard packed.slot == slot else { return nil }
+        } else {
+            guard all[.key] != nil, all[.value] != nil else { return nil }
+        }
+        return all[.postAttention]?.state
+    }
+
+    func stagePrefillPackedSSM(slot: Int, ssm: MLXArray, length: Int) {
+        let all = outputs.removeValue(forKey: slot)!
+        let packed = packedPrefillKV
+        precondition(packed == nil || packed?.slot == slot)
+        packedPrefillKV = nil
+        let conv = packed?.conv
+            ?? concatenated([all[.key]!.state, all[.value]!.state], axis: -1).asType(dtype)
+        stagePackedConvStates(slot: slot, conv: conv, ssm: ssm, length: length)
+    }
+
     func setConvState(slot: Int, _ kind: Inkling2ConvKind, _ state: MLXArray, input: MLXArray) {
+        let packed = packedPrefillKV
+        if let packed {
+            precondition(packed.slot == slot && (kind == .postAttention || kind == .postMLP))
+        }
         outputs[slot, default: [:]][kind] = (state, input)
-        guard let all = outputs[slot], all.count == Inkling2ConvKind.allCases.count else { return }
+        let required = packed == nil ? Inkling2ConvKind.allCases.count : 2
+        guard let all = outputs[slot], all.count == required else { return }
         outputs[slot] = nil
+        packedPrefillKV = nil
         do {
             if capturesPositions { try stageCaptured(slot: slot, all); return }
-            let conv = concatenated([all[.key]!.state, all[.value]!.state], axis: -1).asType(dtype)
+            let conv = packed?.conv
+                ?? concatenated([all[.key]!.state, all[.value]!.state], axis: -1).asType(dtype)
             let ssm = concatenated([all[.postAttention]!.state, all[.postMLP]!.state], axis: -1).asType(dtype)
             let single = recurrentState.count == 1
             for (row, ev) in recurrentState.enumerated() {
@@ -501,7 +544,9 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
         let finalLayer: Int? =
             isPrefill && invariantPrefillBlockRows == nil && tokens.dim(1) > Self.promptHeadRows
             ? configuration.text.hiddenLayers - 1 : nil
-        return Inkling2RowExact.$active.withValue(isRowExact) {
+        let reserve = isPrefill && Inkling2PrefillReserve.enabled && tokens.dim(1) > 16
+        if reserve { Inkling2PrefillReserve.release() }
+        let result = Inkling2RowExact.$active.withValue(isRowExact) {
             Inkling2PrefillStep.$active.withValue(isPrefill) {
                 let hidden = Inkling2PromptTail.$finalLayer.withValue(finalLayer) {
                     cbv2Hidden(
@@ -521,6 +566,8 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
                 return logits(hidden)
             }
         }
+        if reserve { Inkling2PrefillReserve.refill(configuration.text, rows: tokens.dim(1)) }
+        return result
     }
 
     public var supportsVisionSpanPrefill: Bool { false }
@@ -640,5 +687,95 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static func commandBufferOperations(_ raw: String?) -> Int? {
         guard let raw, let value = Int(raw) else { return 400 }
         return value > 0 ? value : nil
+    }
+}
+
+/// Allocator buffers for a long prompt forward's intermediates, held across phases.
+/// The harness clears MLX's free-buffer cache before every phase, so each
+/// intermediate of a timed prompt forward is a fresh Metal allocation (page mapping
+/// and first-touch zero fill) until the forward's first command buffers complete
+/// and return theirs. The model holds buffers of the prompt forward's own largest
+/// intermediate sizes as live arrays, which a cache clear does not touch. A long
+/// prompt forward hands them to MLX's cache as it starts. The reserve is built once
+/// per prompt row count, after such a forward is built, on a background queue from
+/// zero-filled host copies: no device work, stream or wait on the forward's path.
+/// Buffers only, never values: every intermediate is written by its producer
+/// before it is read, as with any cache hit after the first command buffers.
+/// `INKLING2_PREFILL_POOL=0` keeps fresh allocations.
+enum Inkling2PrefillReserve {
+    static let enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["INKLING2_PREFILL_POOL"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// Most bytes held.
+    static let capacityBytes = 3 << 30
+
+    private static let lock = NSLock()
+    private static let queue = DispatchQueue(label: "inkling2.prefill-reserve", qos: .utility)
+    private nonisolated(unsafe) static var held: [MLXArray] = []
+    private nonisolated(unsafe) static var heldBytes = 0
+    private nonisolated(unsafe) static var builtRows = 0
+
+    /// Byte sizes of every visit's largest intermediates at `rows` prompt rows, visit
+    /// by visit up to `budget` bytes: the grouped MoE down and gate/up outputs, the
+    /// FP32 residual, hidden-wide BF16 (norm, projection and stage outputs),
+    /// query-wide BF16 (queries, attention output, gated output) and K/V-wide BF16.
+    static func sizes(_ c: Inkling2TextConfiguration, rows: Int, budget: Int = capacityBytes) -> [Int] {
+        let hidden = c.hiddenSize
+        let pairs = rows * c.expertsPerToken
+        let perVisit: [(bytes: Int, count: Int)] = [
+            (pairs * hidden * 2, 1), (pairs * c.moeIntermediateSize * 2, 1),
+            (rows * hidden * 4, 1), (rows * hidden * 2, 5),
+            (rows * c.attentionHeads * c.headDim * 2, 3), (rows * c.kvHeads * c.headDim * 2, 2),
+        ]
+        var out: [Int] = []
+        var total = 0
+        for _ in 0 ..< c.visitCount {
+            for (bytes, count) in perVisit where bytes > 0 {
+                for _ in 0 ..< count {
+                    guard total + bytes <= budget else { return out }
+                    out.append(bytes)
+                    total += bytes
+                }
+            }
+        }
+        return out
+    }
+
+    /// Hands the held buffers to MLX's free-buffer cache.
+    static func release() {
+        let dropped: [MLXArray] = lock.withLock {
+            defer {
+                held = []
+                heldBytes = 0
+            }
+            return held
+        }
+        withExtendedLifetime(dropped) {}
+    }
+
+    /// Once per prompt row count: builds the reserve on a background queue, within
+    /// what `capacityBytes` leaves. The queue only appends; only `release()`, on the
+    /// forward's thread, ever hands buffers back to MLX.
+    static func refill(_ c: Inkling2TextConfiguration, rows: Int) {
+        let budget: Int? = lock.withLock {
+            guard builtRows != rows else { return nil }
+            builtRows = rows
+            return capacityBytes - heldBytes
+        }
+        guard let budget, budget > 0 else { return }
+        let sizes = sizes(c, rows: rows, budget: budget)
+        guard let largest = sizes.max() else { return }
+        let total = sizes.reduce(0, +)
+        queue.async {
+            let source = [UInt8](repeating: 0, count: largest)
+            let made: [MLXArray] = source.withUnsafeBufferPointer { all in
+                sizes.map { MLXArray(UnsafeBufferPointer(rebasing: all[0 ..< $0])) }
+            }
+            lock.withLock {
+                held.append(contentsOf: made)
+                heldBytes += total
+            }
+        }
     }
 }

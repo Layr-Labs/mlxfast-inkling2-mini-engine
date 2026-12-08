@@ -28,6 +28,7 @@ enum Inkling2MoEPrefill {
 
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
+    static let packedSSMEnabled = (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_SSM"] ?? "1") == "1"
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -95,6 +96,12 @@ enum Inkling2MoEPrefill {
     /// Legacy `BM = 64` tile kept selectable via `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`.
     static let smallTile = Tile(
         rows: 64, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
+
+    /// The same row plan with half as many output columns and SIMD groups
+    /// per threadgroup for the down projection. The smaller weight buffer
+    /// lets more threadgroups run together while preserving each dot product.
+    static let smallDownTile = Tile(
+        rows: 64, columns: 32, depth: 64, rowGroups: 4, columnGroups: 1, padding: 16)
 
     /// Selects the tile for a prefill call: honors `tileOverride` and
     /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `adaptiveTile`.
@@ -266,23 +273,38 @@ enum Inkling2MoEPrefill {
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
+        let engine = state as? Inkling2EngineStepState
+        let attentionNext: MLXArray? = {
+            guard packedSSMEnabled, let engine, engine.dtype == dtype, l > 16,
+                let next = engine.prefillAttentionStateForPackedSSM(slot: slot),
+                next.shape == [b, kConv - 1, hidden], next.dtype == x.dtype
+            else { return nil }
+            return next
+        }()
+        let packedSSM = attentionNext != nil
         let key = Key(
-            kind: 4, format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
+            kind: packedSSM ? 6 : 4, format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
             n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
         let launch = launches.launch(key) {
-            combinePostMLPKernel.prepare(
+            let kernel = packedSSM ? combinePackedPostMLPKernel : combinePostMLPKernel
+            return kernel.prepare(
                 template: [
                     ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
                     ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
                     ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                 ],
                 grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
-                outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
+                outputShapes: [[b, l, hidden], [b, kConv - 1, packedSSM ? 2 * hidden : hidden]],
+                outputDTypes: [dtype, x.dtype])
         }
-        let out = launch([
-            projected, flatIndices, invOrder, w, prev, conv.weight,
-            residual.reshaped(b, l, hidden),
-        ])
+        var inputs = [projected, flatIndices, invOrder, w, prev, conv.weight, residual.reshaped(b, l, hidden)]
+        if let attentionNext, let engine {
+            inputs.append(attentionNext)
+            let out = launch(inputs)
+            engine.stagePrefillPackedSSM(slot: slot, ssm: out[1], length: l)
+            return (out[0], out[1][0..., 0..., hidden...])
+        }
+        let out = launch(inputs)
         state.setConvState(slot: slot, .postMLP, out[1], input: out[0])
         return (out[0], out[1])
     }
@@ -298,12 +320,13 @@ enum Inkling2MoEPrefill {
         let experts = gateUp.experts
         let maximumTiles = pairs / tile.rows + min(experts, pairs)
         let downTile: Tile = {
-            if let dt = envDownTile, tileOverride == nil, dt.rows == tile.rows,
-                covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK, gateUp: gateUp, down: down, tile: dt)
-            {
-                return dt
-            }
-            return tile
+            let defaultDownTile = envTile == nil && tile == smallTile ? smallDownTile : nil
+            guard tileOverride == nil, let selected = envDownTile ?? defaultDownTile,
+                selected.rows == tile.rows,
+                covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK,
+                       gateUp: gateUp, down: down, tile: selected)
+            else { return tile }
+            return selected
         }()
 
         let plan = launches.launch(
@@ -903,11 +926,25 @@ for (int n = tid * 8; n < N; n += nt * 8) {
 """#)
 
     /// Fused prefill MoE combine + post-MLP conv + FP32 residual + next conv state (1 barrier/chunk, contiguous y).
-    static let combinePostMLPKernel = MLXFast.metalKernel(
-        name: "inkling2_moe_prefill_combine_post_mlp",
-        inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"],
-        outputNames: ["out", "next"],
-        source: #"""
+    static let combinePostMLPKernel = makeCombinePostMLPKernel(packedSSM: false)
+    static let combinePackedPostMLPKernel = makeCombinePostMLPKernel(packedSSM: true)
+
+    private static func makeCombinePostMLPKernel(packedSSM: Bool) -> MLXFast.MLXFastKernel {
+        let store = packedSSM ? """
+    for (int r = 0; r < HM; ++r) {
+            const size_t offset = size_t(b * HM + r) * N + n;
+            device T* packed = next + size_t(b * HM + r) * (2 * N) + n;
+            *(device vec<T, 4>*)packed = *(const device vec<T, 4>*)(attNext + offset);
+            *(device vec<T, 4>*)(packed + N) = win[r];
+        }
+    """ : """
+    for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
+    """
+        return MLXFast.metalKernel(
+            name: packedSSM ? "inkling2_moe_prefill_combine_packed_post_mlp" : "inkling2_moe_prefill_combine_post_mlp",
+            inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"] + (packedSSM ? ["attNext"] : []),
+            outputNames: ["out", "next"],
+            source: #"""
 #pragma clang fp contract(off)
 const int B = res_shape[0], L = res_shape[1], n = int(thread_position_in_grid.x) * 4;
 const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
@@ -1012,9 +1049,10 @@ for (int t = t0; t < tEnd; ++t) {
 }
 if (tEnd == L) {
     _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
+    \#(store)
 }
 """#)
+    }
 
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""

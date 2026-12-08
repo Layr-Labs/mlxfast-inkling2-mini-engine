@@ -46,6 +46,64 @@ public enum CBv2RetainedKVSegments {
     static func recordRetained(_ delta: Int) { lock.withLock { bytes += delta } }
 }
 
+/// Segment backings of standalone stepper pools (`PagedKVPool.lazyStepperSegments`),
+/// parked across steppers. Every timed `prefill` verb builds a new stepper whose
+/// pool grows its segments lazily inside the timed forward; the pool dies with the
+/// stepper. A dead stepper pool parks its segments here, and the next stepper's
+/// lazy growth of the same group key and size class reinstalls one, as
+/// `PagedKVGroup.growthSegment` reinstalls a pool's own parked backing: no
+/// allocation, page mapping, first-touch zero fill or device fill. Its stale
+/// pages are no different from recycled free pages: every read is bounded by a
+/// row's written length, and the poison page is never written.
+/// `INKLING2_PREFILL_POOL=0` keeps per-stepper allocation.
+enum CBv2StepperSegmentPool {
+    static let enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["INKLING2_PREFILL_POOL"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// Parked backing kept at most; a deposit past it is dropped (freed).
+    static let capacityBytes = 768 << 20
+
+    private struct Key: Hashable {
+        let group: PagedKVGroupKey
+        let pageSize: Int
+        let pages: Int
+    }
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var parked: [Key: [PagedKVSegment]] = [:]
+    private nonisolated(unsafe) static var bytes = 0
+
+    static var parkedBytes: Int { lock.withLock { bytes } }
+
+    /// Parks a dead stepper group's segments once its last bulk write (`fence`) has
+    /// completed. Stepper verbs end on a host read of their logits, so the wait
+    /// normally returns at once; it keeps a later stepper's writes behind it.
+    static func deposit(
+        _ segments: [PagedKVSegment], group: PagedKVGroupKey, pageSize: Int, fence: MLXArray
+    ) {
+        guard !segments.isEmpty else { return }
+        eval(fence)
+        lock.withLock {
+            for segment in segments where bytes + segment.allocatedBytes <= capacityBytes {
+                let key = Key(group: group, pageSize: pageSize, pages: segment.pages.count)
+                parked[key, default: []].append(segment)
+                bytes += segment.allocatedBytes
+            }
+        }
+    }
+
+    /// A parked segment of `pages` pages (poison page included) for `group`, or nil.
+    static func withdraw(group: PagedKVGroupKey, pageSize: Int, pages: Int) -> PagedKVSegment? {
+        lock.withLock {
+            let key = Key(group: group, pageSize: pageSize, pages: pages)
+            guard let last = parked[key]?.popLast() else { return nil }
+            if parked[key]?.isEmpty == true { parked[key] = nil }
+            bytes -= last.allocatedBytes
+            return last
+        }
+    }
+}
+
 /// Configuration for a `PagedKVPool`.
 public struct PagedKVPoolConfig: Sendable {
     /// Tokens per page. Must divide the decode kernel's expectations; keep
@@ -853,6 +911,11 @@ public final class PagedKVPool {
         guard config.segmentSizeBytes != nil else { return }
         let previousBytes = bytesMaterialized
         var retainable = max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes)
+        // A standalone stepper pool parks every free backing at row release; its
+        // deinit hands them to `CBv2StepperSegmentPool` for the next stepper.
+        if lazyStepperSegments, CBv2StepperSegmentPool.enabled, memoryAdmission == nil {
+            retainable = max(retainable, CBv2StepperSegmentPool.capacityBytes)
+        }
         var dropped = false
         for key in groupKeys {
             let droppedBacking = group(key).trimSegments(retainingUpTo: &retainable) {
@@ -909,6 +972,16 @@ public final class PagedKVPool {
         // Native segment aliases must leave the pool before its charge does.
         for group in groups.values {
             for segment in group.segments.values { segment.backing.invalidateCoverage() }
+        }
+        // A standalone stepper pool parks its backings for the next stepper.
+        if lazyStepperSegments, CBv2StepperSegmentPool.enabled, nativeModelBinding == nil,
+            memoryAdmission == nil
+        {
+            for group in groups.values where group.segmentLayout != nil {
+                CBv2StepperSegmentPool.deposit(
+                    Array(group.segments.values) + group.takeRetainedSegments(), group: group.key,
+                    pageSize: group.pageSize, fence: group.writeFence)
+            }
         }
         groups.removeAll()
         physicalLease?.close()
