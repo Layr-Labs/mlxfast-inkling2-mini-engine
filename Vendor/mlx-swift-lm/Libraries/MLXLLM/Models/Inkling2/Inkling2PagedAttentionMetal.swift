@@ -1945,9 +1945,25 @@ enum Inkling2PagedAttentionMetal {
         """#
 
     /// 8-simdgroup split-phase fused decode/verify kernel (`PSUB == 8`).
-    static let fused8Body = split8Core + "\n" + fused8Epilogue
+    static let fused8Body = split8Core + "\n" + fused8Epilogue(hasGate: false)
 
-    private static let fused8Epilogue = #"""
+    private static let fused8GateStoreSnippet = #"""
+                    if constexpr (GATE_OUT) {
+                        const VecT gv = reinterpret_cast<const device VecT*>(
+                            prod + (size_t)(b * L + sg_qi) * NTOT + GO + sg_h * D)[lane];
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < E; e++) {
+                            const float gx = float(gv[e]);
+                            const float gy = 1.0f / (1.0f + metal::precise::exp(metal::abs(gx)));
+                            const float gs = gx < 0.0f ? gy : 1.0f - gy;
+                            ov[e] = T(float(ov[e]) * gs);
+                        }
+                    }
+        """#
+
+    private static func fused8Epilogue(hasGate: Bool) -> String {
+        let gateCode = hasGate ? fused8GateStoreSnippet : ""
+        return #"""
             (void)nrows;
             const int total_groups = (int)threadgroups_per_grid.y * (int)threadgroups_per_grid.x;
             const int gid = b * (int)threadgroups_per_grid.x + (int)threadgroup_position_in_grid.x;
@@ -1962,6 +1978,7 @@ enum Inkling2PagedAttentionMetal {
                     VecT ov;
                     _Pragma("clang loop unroll(full)")
                     for (int e = 0; e < E; e++) ov[e] = T(ink2::finish_value(my_merged[e], f));
+                    __GATE_STORE__
                     reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;
                 } else {
                     const size_t sidx = (size_t)sg * maxparts + z;
@@ -2024,9 +2041,11 @@ enum Inkling2PagedAttentionMetal {
                 VecT ov;
                 _Pragma("clang loop unroll(full)")
                 for (int e = 0; e < E; e++) ov[e] = T(ink2::finish_value(acc[e], f));
+                __GATE_STORE__
                 reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;
             }
-        """#
+        """#.replacingOccurrences(of: "__GATE_STORE__", with: gateCode)
+    }
 
     /// 8-simdgroup split-phase sequential kernel (`PSUB == 8`, `QPT <= 2`,
     /// `QPT * GQA <= 8`, `D % 32 == 0`, `S == 16`, `PTOK == 128`).
@@ -2836,6 +2855,6 @@ enum Inkling2PagedAttentionMetal {
                 const VecF h1v = reinterpret_cast<threadgroup const VecF*>(tg_o + (PAIRS_CAP + (int)sg) * D)[lane];
                 my_merged = fma(h1v, mw, h0v * ma);
             }
-        """# + "\n" + fused8Epilogue.replacingOccurrences(
+        """# + "\n" + fused8Epilogue(hasGate: true).replacingOccurrences(
             of: "sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]", with: "tg_sk[sg]")
 }

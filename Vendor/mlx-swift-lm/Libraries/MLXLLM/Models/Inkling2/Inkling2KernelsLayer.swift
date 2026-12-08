@@ -3439,6 +3439,12 @@ extension Inkling2Kernels {
         }
         let attended: MLXArray
         let convOut: MLXArray
+        let preGated: Bool
+        let wantGateOut =
+            Inkling2Diagnostics.section == nil && convKernel == 4
+            && Inkling2BytesProjection.canRunOProjPostAttnConv(
+                weight: attention.outputProjection.weight,
+                rows: rows, k: heads * headDim, pntot: ntot, offset: prep.go, dtype: dtype)
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
@@ -3452,7 +3458,8 @@ extension Inkling2Kernels {
                     valueStatic: prep.valueStatic, convPrev: convSlot.conv, params: prep.attnPrepParams,
                     ntot: ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
                     kdo: prep.kdo, vdo: prep.vdo, isFull: isFull,
-                    referenceRounding: referenceRounding, capture: capture),
+                    referenceRounding: referenceRounding, capture: capture,
+                    go: prep.go, gateOut: wantGateOut),
                 fallback: {
                     let prepared = runUnfusedPrep()
                     let relativeStates = prepared[3].reshaped(b, l, heads, rel)
@@ -3471,6 +3478,7 @@ extension Inkling2Kernels {
         {
             attended = fusedRes.output
             convOut = fusedRes.convState
+            preGated = fusedRes.gated
         } else {
             let prepared = runUnfusedPrep()
             if engine == nil {
@@ -3489,6 +3497,7 @@ extension Inkling2Kernels {
                     sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
                     positions: state.positions, window: attention.window, scale: attention.scale))
             convOut = prepared[5]
+            preGated = false
         }
 
         let width = heads * headDim, go = prep.go
@@ -3512,7 +3521,8 @@ extension Inkling2Kernels {
                 boundary: layer.isBlockBoundary,
                 capture: capture,
                 referenceRounding: referenceRounding,
-                allowLiveRowsSkip: b == 1 && l > 1)
+                allowLiveRowsSkip: b == 1 && l > 1,
+                preGated: preGated)
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState

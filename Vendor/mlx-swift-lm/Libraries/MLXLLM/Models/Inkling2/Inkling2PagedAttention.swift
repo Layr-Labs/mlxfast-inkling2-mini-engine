@@ -80,18 +80,22 @@ public enum Inkling2PagedAttention {
         public let isFull: Bool
         public let referenceRounding: Bool
         public let capture: Bool
+        public let go: Int
+        public let gateOut: Bool
 
         public init(
             products: MLXArray, queryScale: MLXArray, relativeScale: MLXArray,
             keyStatic: MLXArray, valueStatic: MLXArray, convPrev: MLXArray, params: MLXArray,
             ntot: Int, ro: Int, so: Int, ko: Int, vo: Int, kdo: Int, vdo: Int,
-            isFull: Bool, referenceRounding: Bool, capture: Bool
+            isFull: Bool, referenceRounding: Bool, capture: Bool,
+            go: Int = 0, gateOut: Bool = false
         ) {
             self.products = products; self.queryScale = queryScale; self.relativeScale = relativeScale
             self.keyStatic = keyStatic; self.valueStatic = valueStatic; self.convPrev = convPrev
             self.params = params; self.ntot = ntot; self.ro = ro; self.so = so; self.ko = ko
             self.vo = vo; self.kdo = kdo; self.vdo = vdo; self.isFull = isFull
             self.referenceRounding = referenceRounding; self.capture = capture
+            self.go = go; self.gateOut = gateOut
         }
     }
 
@@ -840,7 +844,8 @@ public enum Inkling2PagedAttention {
             prep.products.dim(0) == b * l, prep.products.dim(1) == prep.ntot,
             prep.convPrev.dtype == dtype, prep.convPrev.ndim == 3,
             prep.convPrev.dim(0) == b, prep.convPrev.dim(1) == 3,
-            prep.convPrev.dim(2) == 2 * kvHeads * headDim
+            prep.convPrev.dim(2) == 2 * kvHeads * headDim,
+            !prep.gateOut || (prep.go >= 0 && prep.go % 4 == 0 && prep.go + queryHeads * headDim <= prep.ntot)
         else { return nil }
         let gqa = queryHeads / kvHeads
         guard gqa <= 8 else { return nil }
@@ -870,7 +875,8 @@ public enum Inkling2PagedAttention {
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
-            qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype)
+            qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
+            go: prep.gateOut ? prep.go : 0, gateOut: prep.gateOut)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
@@ -1078,6 +1084,8 @@ public enum Inkling2PagedAttention {
         let capture: Bool
         let qScaleDType: DType
         let rScaleDType: DType
+        let go: Int
+        let gateOut: Bool
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1133,7 +1141,7 @@ public enum Inkling2PagedAttention {
                     ("BIAS", 1), ("HAS_WRITE", write), ("FUSED_PARTS", fusedMaximumPartitions),
                     ("NTOT", p.ntot), ("QO", 0), ("RO", p.ro), ("SO", p.so), ("KO", p.ko), ("VO", p.vo),
                     ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
-                    ("CAP", p.capture),
+                    ("CAP", p.capture), ("GO", p.go), ("GATE_OUT", p.gateOut),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -1159,6 +1167,7 @@ public enum Inkling2PagedAttention {
                     + "\(storage)_\(p.isFull ? "full" : "swa")_n\(p.ntot)"
                     + (write ? "_w" : "") + (p.capture ? "_cap" : "") + (p.referenceRounding ? "_rr" : "")
                     + (rowLimited ? "_lr" : "")
+                    + (p.gateOut ? "_go\(p.go)" : "")
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"

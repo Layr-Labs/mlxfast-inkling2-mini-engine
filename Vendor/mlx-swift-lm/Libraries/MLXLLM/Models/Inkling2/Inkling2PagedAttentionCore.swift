@@ -145,7 +145,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         window: Int?, scale: Float, relativeProjection: MLXArray,
         prep: Inkling2PagedAttention.FusedPrepInputs,
         fallback: () -> (inputs: Inkling2AttentionInputs, convState: MLXArray)
-    ) -> (output: MLXArray, convState: MLXArray) {
+    ) -> (output: MLXArray, convState: MLXArray, gated: Bool) {
         guard let paged = cache as? PagedLayerCache else {
             preconditionFailure("Inkling2 slot \(slot): the paged kernel needs a PagedLayerCache")
         }
@@ -154,6 +154,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let bucketing = bucketing
         var fallbackCache: (inputs: Inkling2AttentionInputs, convState: MLXArray)?
         var convResult: MLXArray?
+        var usedFused = false
         func materializedFallback() -> (inputs: Inkling2AttentionInputs, convState: MLXArray) {
             if let cached = fallbackCache { return cached }
             let made = fallback()
@@ -191,6 +192,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                     headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr)
             {
                 convResult = fused.convState
+                usedFused = true
                 return (fused.output, fused.writeFence)
             }
             let fb = materializedFallback()
@@ -213,7 +215,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         }
         let finalOut = output ?? MLXArray.zeros([b, l, width], dtype: dtype)
         let finalConv = convResult ?? materializedFallback().convState
-        return (finalOut, finalConv)
+        return (finalOut, finalConv, usedFused && prep.gateOut)
     }
 
     /// `DARKBLOOM_INKLING2_ATTN_DEAD_TILE=0` computes every row of a row-limited window.
