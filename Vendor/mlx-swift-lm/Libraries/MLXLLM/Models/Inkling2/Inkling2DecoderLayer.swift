@@ -197,37 +197,98 @@ final class Inkling2DecoderLayer: Module {
                 residual = hidden.asType(.float32) + residual
             }
         }
-        var mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
-        if let controllers, let mm = message(3) {
-            mlpIn = controllers.mlp(mlpIn, message: mm)
-        }
-        let mlpNormed = Inkling2StageFusion.rmsNormCast(mlpNorm, mlpIn, dtype: dtype)
-        Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
-        let output: MLXArray
-        let mlpState: MLXArray
-        if !Inkling2RowExact.active,
-            let fused = Inkling2MoEPrefill.sparseMoEWithPostMLP(
-                mlp, mlpNormed, postMLPConvolution, residual: residual, dtype: dtype,
-                slot: slot, state: state)
-        {
-            (output, mlpState) = (fused.output, fused.next)
-        } else {
-            let routed = Self.invariantPrefillExperts(mlp, mlpNormed)
-            Inkling2Diagnostics.section?("experts", [routed])
-            if let fused = Inkling2StageFusion.convolution(
-                postMLPConvolution, routed, tail: .residual(residual, dtype), slot: slot,
-                kind: .postMLP, state: state)
+        func routedStage(
+            _ residual: MLXArray, _ mlpBlocks: [MLXArray], _ state: Inkling2StepState
+        ) -> (output: MLXArray, mlpState: MLXArray) {
+            var mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
+            if let controllers, let mm = message(3) { mlpIn = controllers.mlp(mlpIn, message: mm) }
+            let mlpNormed = Inkling2StageFusion.rmsNormCast(mlpNorm, mlpIn, dtype: dtype)
+            Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
+            let output: MLXArray
+            let mlpState: MLXArray
+            if !Inkling2RowExact.active,
+                let fused = Inkling2MoEPrefill.sparseMoEWithPostMLP(
+                    mlp, mlpNormed, postMLPConvolution, residual: residual, dtype: dtype,
+                    slot: slot, state: state)
             {
                 (output, mlpState) = (fused.output, fused.next)
             } else {
-                let mixed: MLXArray
-                (mixed, mlpState) = postMLPConvolution(
-                    routed, state: state.convState(slot: slot, .postMLP))
-                state.setConvState(slot: slot, .postMLP, mlpState, input: routed)
-                output = (residual + mixed.asType(.float32)).asType(dtype)
+                let routed = Self.invariantPrefillExperts(mlp, mlpNormed)
+                Inkling2Diagnostics.section?("experts", [routed])
+                if let fused = Inkling2StageFusion.convolution(
+                    postMLPConvolution, routed, tail: .residual(residual, dtype), slot: slot,
+                    kind: .postMLP, state: state)
+                {
+                    (output, mlpState) = (fused.output, fused.next)
+                } else {
+                    let mixed: MLXArray
+                    (mixed, mlpState) = postMLPConvolution(
+                        routed, state: state.convState(slot: slot, .postMLP))
+                    state.setConvState(slot: slot, .postMLP, mlpState, input: routed)
+                    output = (residual + mixed.asType(.float32)).asType(dtype)
+                }
             }
+            Inkling2Diagnostics.section?("post-mlp", [output, mlpState])
+            return (output, mlpState)
         }
-        Inkling2Diagnostics.section?("post-mlp", [output, mlpState])
-        return output
+
+        let length = hidden.dim(1)
+        if messages == nil, controllers == nil, hidden.ndim == 3,
+            !((state as? Inkling2EngineStepState)?.capturesPositions ?? false),
+            let tail = Inkling2PromptTail.rows(
+                layer: index, length: length, kernel: postMLPConvolution.kernel,
+                grouped: Inkling2PromptTail.groupedExperts(
+                    mlp, rows: postMLPConvolution.kernel, hidden: hidden.dim(2), dtype: dtype))
+        {
+            let start = length - tail
+            let (tailOutput, mlpState) = routedStage(
+                residual[0..., start..., 0...], mlpBlocks.map { $0[0..., start..., 0...] },
+                Inkling2PromptTailState(positions: state.positions))
+            state.setConvState(slot: slot, .postMLP, mlpState, input: tailOutput)
+            return Inkling2PromptTail.dropPrefix
+                ? tailOutput
+                : concatenated([hidden[0..., ..<start, 0...], tailOutput], axis: 1)
+        }
+        return routedStage(residual, mlpBlocks, state).output
+    }
+}
+
+/// Last-visit prompt-tail pruning when callers read only the final row.
+enum Inkling2PromptTail {
+    static let enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static let rowsOverride: Int? =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL_ROWS"].flatMap(Int.init)
+    @TaskLocal static var finalLayer: Int? = nil
+    @TaskLocal static var dropPrefix = false
+
+    static func groupedExperts(_ mlp: Inkling2SparseMoE, rows: Int, hidden: Int, dtype: DType) -> Bool {
+        guard let gateUp = Inkling2MoEPrefill.Bank(mlp.experts.gateUp),
+            let down = Inkling2MoEPrefill.Bank(mlp.experts.down)
+        else { return false }
+        return Inkling2MoEPrefill.selectTile(
+            rows: rows, hidden: hidden, dtype: dtype, topK: mlp.router.topK,
+            gateUp: gateUp, down: down) != nil
+    }
+
+    static func rows(layer: Int, length: Int, kernel: Int, grouped: Bool) -> Int? {
+        guard enabled, !Inkling2RowExact.active, layer == finalLayer, kernel >= 2,
+            Inkling2Diagnostics.section == nil, Inkling2Diagnostics.routerIndices == nil,
+            Inkling2Diagnostics.routerSelection == nil
+        else { return nil }
+        let rows = max(kernel, rowsOverride ?? (grouped ? kernel : Inkling2DecoderLayer.prefillExpertMinimumTokens))
+        return length >= 2 * rows ? rows : nil
+    }
+}
+
+final class Inkling2PromptTailState: Inkling2StepState {
+    let positions: MLXArray
+    init(positions: MLXArray) { self.positions = positions }
+    func convState(slot: Int, _ kind: Inkling2ConvKind) -> MLXArray? { nil }
+    func setConvState(slot: Int, _ kind: Inkling2ConvKind, _ state: MLXArray, input: MLXArray) {}
+    func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray {
+        preconditionFailure("Inkling2PromptTailState does not attend")
     }
 }

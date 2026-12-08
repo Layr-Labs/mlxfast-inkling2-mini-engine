@@ -133,6 +133,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private(set) var stagedRoots: [MLXArray] = []
     private(set) var flushedStagedRootCount = 0
     private var pendingFlushSlots: [Int] = []
+    var hasPendingFlushSlots: Bool { !pendingFlushSlots.isEmpty }
 
     init(
         configuration: Inkling2TextConfiguration, caches: [any CBv2AttendingLayerCache],
@@ -334,7 +335,7 @@ extension Inkling2Model {
     func cbv2Hidden(
         _ tokens: MLXArray, inputEmbedding: MLXArray?, cache: [KVCache]?,
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
-        capture: Set<Int> = [], capturesPositions: Bool = false
+        capture: Set<Int> = [], capturesPositions: Bool = false, lastRowOnly: Bool = false
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
         let embeddings = inputEmbedding ?? model.embed(tokens)
         Inkling2Diagnostics.step(
@@ -349,13 +350,18 @@ extension Inkling2Model {
             Inkling2PrefillStep.active && embeddings.dim(1) > 16 && Inkling2Diagnostics.section == nil
         let runModel = {
             Inkling2RowExact.withPrefill(blockRows: self.invariantPrefillBlockRows) {
-                self.model(embeddings: embeddings, state: state, capture: capture)
+                self.model(
+                    embeddings: embeddings, state: state, capture: capture,
+                    lastRowOnly: lastRowOnly)
             }
         }
         if usePrefillLimits, let limits = Self.prefillCommandBufferLimits {
             return GPU.withCommandBufferLimits(limits) {
                 let res = runModel()
-                if !attending.contains(where: { ($0 as? any CBv2Qwen4GatheredCache)?.qwen4HasWriteFault == true }) {
+                if (!res.captured.isEmpty || state.flushedStagedRootCount < state.stagedRoots.count
+                    || state.hasPendingFlushSlots),
+                    !attending.contains(where: { ($0 as? any CBv2Qwen4GatheredCache)?.qwen4HasWriteFault == true })
+                {
                     var roots: [MLXArray] = [res.hidden] + Array(res.captured.values) + state.stagedRoots[state.flushedStagedRootCount...]
                     var seen = Set<ObjectIdentifier>()
                     for lc in attending {
@@ -435,12 +441,17 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
     ) -> MLXArray {
         let isRowExact = Self.rowExact(tokens, nil)
         let isPrefill = !isRowExact
+        let finalLayer: Int? =
+            isPrefill && invariantPrefillBlockRows == nil && tokens.dim(1) > Self.promptHeadRows
+            ? configuration.text.hiddenLayers - 1 : nil
         return Inkling2RowExact.$active.withValue(isRowExact) {
             Inkling2PrefillStep.$active.withValue(isPrefill) {
-                let hidden = cbv2Hidden(
-                    tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
-                    positionIds: positionIds
-                ).hidden
+                let hidden = Inkling2PromptTail.$finalLayer.withValue(finalLayer) {
+                    cbv2Hidden(
+                        tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
+                        positionIds: positionIds, lastRowOnly: finalLayer != nil
+                    ).hidden
+                }
                 if isPrefill {
                     if invariantPrefillBlockRows != nil, hidden.dim(1) >= Self.promptHeadRows,
                         CBv2CertifiedTokenRequest.current == nil
@@ -448,7 +459,7 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
                         let tail = hidden[0..., (hidden.dim(1) - Self.promptHeadRows)..., 0...]
                         return logits(tail)[0..., (Self.promptHeadRows - 1)..., 0...]
                     }
-                    return logits(hidden[0..., (hidden.dim(1) - 1)..., 0...])
+                    return logits(hidden.dim(1) == 1 ? hidden : hidden[0..., (hidden.dim(1) - 1)..., 0...])
                 }
                 return logits(hidden)
             }
@@ -489,13 +500,20 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
         requirement: CBv2PrefillRequirement
     ) -> MLXArray {
+        let length = inputEmbedding?.dim(1) ?? inputs.dim(1)
+        let finalLayer: Int? =
+            invariantPrefillBlockRows == nil && length > Self.promptHeadRows
+            ? configuration.text.hiddenLayers - 1 : nil
         let hidden = Inkling2PrefillStep.$active.withValue(true) {
-            cbv2Hidden(
-                inputs, inputEmbedding: inputEmbedding, cache: cache,
-                recurrentState: recurrentState, positionIds: positionIds
-            ).hidden
+            Inkling2PromptTail.$finalLayer.withValue(finalLayer) {
+                cbv2Hidden(
+                    inputs, inputEmbedding: inputEmbedding, cache: cache,
+                    recurrentState: recurrentState, positionIds: positionIds,
+                    lastRowOnly: finalLayer != nil
+                ).hidden
+            }
         }
-        Inkling2Diagnostics.step(self, "prefill-built", inputEmbedding?.dim(1) ?? inputs.dim(1))
+        Inkling2Diagnostics.step(self, "prefill-built", length)
         switch requirement {
         case .evaluationOnly:
             return hidden[0..., -1, 0 ..< 1]

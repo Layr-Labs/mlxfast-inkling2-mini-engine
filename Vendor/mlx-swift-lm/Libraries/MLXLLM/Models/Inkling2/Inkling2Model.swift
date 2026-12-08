@@ -174,12 +174,12 @@ public final class Inkling2TextModel: Module {
         return v > 0 ? GPU.CommandBufferLimits(operations: v, megabytes: 1 << 20) : nil
     }()
 
-    /// Periodic prefill flush cadence: stride (default 8; 0 = single flush at visit 8)
-    /// and first visit (default 4 when periodic, 8 when single; 0 disables early flushes).
-    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 8)
+    /// Periodic prefill flush cadence: stride (default 6; 0 = single flush at visit 8)
+    /// and first visit (default 2 when periodic, 8 when single; 0 disables early flushes).
+    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 6)
     static let prefillEarlyFirst: Int = {
         if let v = envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST") { return max(0, v) }
-        return prefillEarlyStride == 0 ? 8 : 4
+        return prefillEarlyStride == 0 ? 8 : 2
     }()
 
     static func withPrefillLimits(_ body: () -> Void) {
@@ -190,10 +190,11 @@ public final class Inkling2TextModel: Module {
         }
     }
 
-    /// `visitOutput` receives each visit's output as it is produced.
+    /// `visitOutput` receives each visit's output. When `lastRowOnly` is true,
+    /// returns only the last position `[B, 1, hidden]` with zero prefix copies.
     public func callAsFunction(
         embeddings inputs: MLXArray, state: Inkling2StepState, capture: Set<Int> = [],
-        visitOutput: ((Int, MLXArray) -> Void)? = nil
+        visitOutput: ((Int, MLXArray) -> Void)? = nil, lastRowOnly: Bool = false
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
         let c = configuration
         var captured = Inkling2CapturedHidden()
@@ -207,6 +208,10 @@ public final class Inkling2TextModel: Module {
         let snap = stepCtx.map { _prepared.snapshot(for: self, dtype: $0.dtype, hidden: $0.h) }
         let engine = stepCtx?.engine ?? (state as? Inkling2EngineStepState)
         let totalVisits = c.visitCount
+        let dropPrefix =
+            lastRowOnly && Inkling2PromptTail.enabled && !rowExact && capture.isEmpty
+            && visitOutput == nil && inputs.ndim == 3 && inputs.dim(1) > 1
+            && Inkling2Diagnostics.section == nil
         let early = (rowExact && engine != nil && Inkling2Diagnostics.section == nil)
             ? Inkling2EarlySubmit.plan(length: inputs.dim(1), prefill: false, rowExact: true) : nil
         var nextFlush = early?.first ?? 0
@@ -227,7 +232,13 @@ public final class Inkling2TextModel: Module {
                 next = y
             } else {
                 let full = messages ?? flatMessages?.reshaped(inputs.dim(0), inputs.dim(1), 4, inputs.dim(2))
-                next = decoder(hidden, blocks: blocks, messages: full, slot: slot, state: state)
+                if dropPrefix && visit == totalVisits - 1 {
+                    next = Inkling2PromptTail.$dropPrefix.withValue(true) {
+                        decoder(hidden, blocks: blocks, messages: full, slot: slot, state: state)
+                    }
+                } else {
+                    next = decoder(hidden, blocks: blocks, messages: full, slot: slot, state: state)
+                }
             }
             if decoder.isBlockBoundary { blocks.append(hidden) }
             hidden = next
@@ -275,7 +286,15 @@ public final class Inkling2TextModel: Module {
         }
         for layer in c.loop.coreEnd ..< c.hiddenLayers { run(layer, pass: 0, messages: nil) }
 
-        let output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
+        let output: MLXArray
+        if dropPrefix, hidden.ndim == 3 {
+            output = finalNorm(
+                blocks: blocks.map { $0[0..., ($0.dim(1) - 1)..., 0...] },
+                hidden: hidden.dim(1) > 1 ? hidden[0..., (hidden.dim(1) - 1)..., 0...] : hidden,
+                dtype: inputs.dtype)
+        } else {
+            output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
+        }
         if !capture.isEmpty, capture.contains(c.visitCount) { captured[c.visitCount] = output }
         if isLongPrefill, let engine {
             Self.withPrefillLimits { engine.flushEarly(hidden: output) }

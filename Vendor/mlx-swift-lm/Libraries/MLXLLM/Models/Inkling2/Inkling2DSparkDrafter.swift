@@ -54,7 +54,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// default ON). Replaces `PagedState` snapshot + concatenation with in-place buffer updates and
     /// fused FlashDecoding SDPA.
     static let contiguousKVEnabled = environmentSwitchDefaultOn("INKLING2_DSPARK_CONTIGUOUS_KV")
-    /// Flush queued prompt context rows during `observeCommittedTarget` when >= 16 rows are queued
+    /// Flush queued prompt context rows during `observeCommittedTarget` when > 8 rows are queued
     /// (`INKLING2_DSPARK_PREFILL_FLUSH`, default ON), keeping Round 1 decode free of prompt-context work.
     static let prefillFlushEnabled = environmentSwitchDefaultOn("INKLING2_DSPARK_PREFILL_FLUSH")
     /// Maximum sequence bound eligible for `ContiguousState`; longer sequences use `PagedState`.
@@ -168,10 +168,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     head: folded, vocabularySize: model.configuration.vocabularySize)
             {
                 folded.shortlist = shortlist
-                // Prewarm listed base-logit, Stage-1 fold, and Stage-2 top-K/final kernels
-                // at load so no timed round pays Metal JIT compilation.
-                let latent = MLXArray.zeros(
-                    [1, model.configuration.markovRank], dtype: model.dtype)
+                // Prewarm listed base-logit, Stage-1 fold, Stage-2 top-K/final, and Markov/block
+                // fused kernels at load so no timed round pays Metal JIT compilation.
+                let c = model.configuration
+                let latent = MLXArray.zeros([1, c.markovRank], dtype: model.dtype)
                 for count in [1, 2, 3, 4] {
                     let hidden = MLXArray.zeros([count, certified.columns], dtype: .bfloat16)
                     let listed = certified.approximateBaseLogits(
@@ -180,6 +180,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         base: listed[0 ..< 1], latent: latent, head: folded,
                         hiddenRow: hidden[0 ..< 1], shortlist: shortlist)
                     eval(listed, tok)
+                }
+                if model.dtype == .bfloat16 {
+                    let wf = MLXArray.zeros([1, c.hiddenSize], dtype: .bfloat16)
+                    let wi = model.initBlockNorm(anchors: wf)
+                    let wc = model.markovContext(rows: MLXArray.zeros([1, 2, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
+                    let ws = model.markovStep(state: model.initialMarkovState(batch: 1), previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
+                    eval(wi.h, wi.residual, wc, ws.state, ws.latent)
                 }
             }
         }
@@ -592,16 +599,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if let frontier = s.frontier { s.pending.append(frontier) }
         if count > 1 { s.pending.append(rows[0..., 0 ..< (count - 1), 0...]) }
         s.frontier = rows[0..., (count - 1) ..< count, 0...]
-        // Flush prompt context rows during prefill (`free_decode_begin`) so Round 1 of timed
-        // decode starts with warm context KV instead of computing 512 prompt rows on Round 1.
+        // Flush prompt context rows during prefill observation (> 8 rows) so Round 1 of timed
+        // decode only projects the 1-row seed and does not disable zero-bubble draft pre-launch.
+        // `EngineLoopV2+MTPExecution` evaluates `evaluationTargets(for: state)` with the step.
         if Self.prefillFlushEnabled, s.prefixContext == nil, s.restored == nil,
-            s.configuredBound > 0, s.pendingRows >= 16
+            s.configuredBound > 0, s.pendingRows > 8
         {
             ensureStorage(s)
-            if let contiguous = s.contiguous {
-                flushContext(s)
-                asyncEval(contiguous.evalTargets)
-            }
+            flushContext(s)
         }
     }
 
