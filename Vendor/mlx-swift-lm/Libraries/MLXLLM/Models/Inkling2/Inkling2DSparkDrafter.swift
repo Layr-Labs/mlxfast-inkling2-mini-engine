@@ -785,7 +785,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let states = batch == 1 ? [singleState!] : requestStates.map { state($0) }
         if batch == 1, selection == nil, !benchmarkNullDrafts,
             let s = singleState, let spec = s.speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth == depth, s.stagedInputCount == 0,
+            // A speculation drafted deeper than this round asks for (adaptive
+            // depth or the output-budget tail clamp lowered it) still holds
+            // this round's draft as its prefix: every non-final block layer
+            // computes all `block` rows regardless of `activeDepth`, the final
+            // layer trims query rows only, and the Markov chain is strictly
+            // sequential, so ids[0 ..< depth] are the first `depth` steps of
+            // the same chain. The installed context KV depends only on the
+            // previous verify's `accepted`, never on this round's depth.
+            spec.blockDepth >= depth, s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted
         {
             var matched = false
@@ -815,8 +823,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.pending.removeAll(keepingCapacity: true)
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
                 s.stagedInputCount = depth
-                s.roots.append(spec.ids)
-                return spec.ids
+                let ids = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
+                s.roots.append(ids)
+                return ids
             }
         }
         for s in states { s.speculation = nil }

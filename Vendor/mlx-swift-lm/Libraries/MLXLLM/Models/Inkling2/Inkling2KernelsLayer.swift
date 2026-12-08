@@ -1705,6 +1705,59 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             """,
         header: rowHeader)
 
+    /// All positions of a short verify window share a channel tile. Combine
+    /// each token once and reuse its rounded value for every convolution tap
+    /// and captured prefix that consumes it.
+    private static let windowPostMLPKernel = MLXFast.metalKernel(
+        name: "inkling2_window_post_mlp",
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an"],
+        outputNames: ["out", "sn"],
+        source: """
+            const int lane = int(thread_position_in_threadgroup.x);
+            const int t = int(thread_position_in_threadgroup.y);
+            const int e = int(threadgroup_position_in_grid.x) * TILE + lane;
+            const int b = int(threadgroup_position_in_grid.z);
+            const int r = b * L + t;
+            threadgroup int order[L][TOPK];
+            threadgroup float weights[L][TOPK];
+            threadgroup T combined[L][TILE];
+            if (lane < TOPK) {
+                const uint id = idx[r * TOPK + lane];
+                int rank = 0;
+                for (int u = 0; u < TOPK; ++u) {
+                    const uint other = idx[r * TOPK + u];
+                    rank += int(other < id || (other == id && u < lane));
+                }
+                order[t][rank] = lane;
+                weights[t][rank] = wts[r * TOPK + lane];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float sum = 0.0f;
+            for (int k = 0; k < TOPK; ++k) {
+                sum += float(y[size_t(r * TOPK + order[t][k]) * H + e]) * weights[t][k];
+            }
+            combined[t][lane] = static_cast<T>(sum);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const size_t base = size_t(r) * (KS - 1);
+            const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
+            float acc = 0.0f;
+            for (int j = 0; j < KS; ++j) {
+                const int src = t - (KS - 1) + j;
+                const T hv = src >= 0 ? combined[src][lane]
+                    : mp[b * mp_strides[0] + (KS - 1 + src) * mp_strides[1] + e * mp_strides[2]];
+                acc = fma(float(hv), cw[size_t(e) * KS + j], acc);
+                if (j > 0) {
+                    sn[(base + j - 1) * (2 * H) + e] = an[(base + j - 1) * H + e];
+                    sn[(base + j - 1) * (2 * H) + H + e] = hv;
+                }
+            }
+            float conv = (acc + float(combined[t][lane])) * norm;
+            if (RR) conv = float(static_cast<T>(conv));
+            out[size_t(r) * H + e] = static_cast<T>(res[size_t(r) * H + e] + conv);
+            """,
+        header: rowHeader, ensureRowContiguous: false)
+
     /// The expert combine (FP32, ascending expert order) of this token and the
     /// three before it in its row, rounded to T (the post-MLP conv input), the
     /// post-MLP conv over them, the residual add, and the conv state after the
@@ -2409,6 +2462,25 @@ extension Inkling2Kernels {
         else { preconditionFailure("Inkling2 fused layer: experts not covered") }
 
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
+        let channelTile = 32
+        if let engine, capture, (2 ... 8).contains(l), h.isMultiple(of: channelTile),
+            topK <= channelTile, convKernel == 4, Inkling2Diagnostics.section == nil
+        {
+            var key = LaunchKey(kernel: 73, dtype: dtype, a: h, b: rows, c: l)
+            key.d = topK
+            let finished = lc.launch(key) {
+                windowPostMLPKernel.prepare(
+                    template: [
+                        ("T", dtype), ("H", h), ("L", l), ("TOPK", topK),
+                        ("TILE", channelTile), ("KS", convKernel), ("RR", referenceRounding),
+                    ],
+                    grid: (h, l, b), threadGroup: (channelTile, l, 1),
+                    outputShapes: [[rows, h], [rows, convKernel - 1, 2 * h]],
+                    outputDTypes: [dtype, dtype])
+            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
+            engine.stagePackedConvStates(slot: slot, conv: prepared[5], ssm: finished[1], length: l)
+            return finished[0].reshaped(b, l, h)
+        }
         let finished: [MLXArray]
         if b == 1, !capture, convKernel == 4, (2 ... 4).contains(l) {
             let postKey = LaunchKey(kernel: 63, dtype: dtype, a: h, b: l, c: topK)

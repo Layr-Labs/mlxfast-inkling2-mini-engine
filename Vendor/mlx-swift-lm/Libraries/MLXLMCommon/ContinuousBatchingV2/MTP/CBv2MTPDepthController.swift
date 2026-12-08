@@ -978,10 +978,15 @@ enum CBv2MTPMarginalDepthPolicy {
 enum CBv2MTPFastAdaptiveConfig {
     static let maximumDepth = CBv2MTPRequestAcceptanceState.maximumDepth
 
-    /// Compile-time default switch. Kept `false` so fixed-depth A/B sweeps
-    /// (`k = 2...7`) remain bit-identical unless `INKLING2_ADAPTIVE_DEPTH=1`
-    /// is set or this constant is flipped to `true`.
-    static let defaultAdaptiveDepth = false
+    /// Compile-time default switch. ON: the runner's declared depth
+    /// (`fixedDraftTokens`, from `num_speculative_tokens`) is the CEILING and
+    /// this selector only ever LOWERS it, never below `minDepth` (2) except at
+    /// the output-budget tail. With a declared depth of 3 the live depth set is
+    /// `{2, 3}` (plus the tail clamp's `{1, 2}` that a fixed run also takes),
+    /// so no new verify shape exists beyond what a fixed-3 leg compiles.
+    /// Greedy output is unchanged: drafts are proposals and verification is
+    /// rectangular-exact. `INKLING2_ADAPTIVE_DEPTH=0` restores fixed depth.
+    static let defaultAdaptiveDepth = true
 
     /// `INKLING2_ADAPTIVE_DEPTH` environment override (`1/true/yes/on` enables,
     /// `0/false/no/off` disables, unset uses `defaultAdaptiveDepth`). Read once.
@@ -1021,6 +1026,14 @@ enum CBv2MTPFastAdaptiveConfig {
         return value
     }()
 
+    /// Hysteresis toward the shallower depth: a deeper `k` replaces the best
+    /// depth so far only when its expected committed-per-cost score beats it
+    /// by this relative margin. Hedges cost-curve error and the estimator's
+    /// small effective sample (decay 0.8): with a `{2, 3}` window it keeps a
+    /// marginal-acceptance stream at 2 while a high-acceptance stream still
+    /// runs at 3 nearly every round.
+    static let deepenMargin = 0.03
+
     /// Calibrated relative per-round wall cost `cost(k)` for `k = 1...7`
     /// (index `k - 1`) on M5 Max Inkling 2 Mini (DSpark drafter + 48-visit MoE
     /// verify window, normalized to `cost(1) = 1.0`).
@@ -1051,9 +1064,13 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
     static let maximumDepth = CBv2MTPFastAdaptiveConfig.maximumDepth
     /// Exponential decay per observed round (half-life ~3.1 rounds).
     static let decay = 0.80
-    /// Calibrated prior conditional acceptance probabilities for positions `1...7`.
-    /// With `defaultCostCurve`, Round 1 starts at `k = min(3, maxDepth)`.
-    static let priorMeans: [Double] = [0.80, 0.72, 0.64, 0.56, 0.50, 0.45, 0.40]
+    /// Prior conditional acceptance probabilities for positions `1...7`.
+    /// Position 3 is deliberately pessimistic (0.36 < the ~0.41 break-even of
+    /// `defaultCostCurve` at the position-1/2 priors), so a request starts at
+    /// `k = 2` and earns depth 3 only from observed full-depth acceptance (one
+    /// full round lifts p3 to ~0.57); rejections at or before position 3 pull
+    /// it back below break-even within one or two rounds.
+    static let priorMeans: [Double] = [0.80, 0.72, 0.36, 0.56, 0.50, 0.45, 0.40]
 
     private var alpha: [Double] = [Double](repeating: 0, count: maximumDepth)
     private var beta: [Double] = [Double](repeating: 0, count: maximumDepth)
@@ -1147,7 +1164,7 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
                 let cost = costCurve[pos]
                 guard cost.isFinite, cost > 0 else { break }
                 let score = expected / cost
-                if score > bestScore {
+                if bestScore < 0 || score > bestScore * (1 + CBv2MTPFastAdaptiveConfig.deepenMargin) {
                     bestScore = score
                     bestDepth = k
                 }
@@ -1186,7 +1203,7 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
                 let cost = costCurve[pos]
                 guard cost.isFinite, cost > 0 else { break }
                 let score = expected / cost
-                if score > bestScore {
+                if bestScore < 0 || score > bestScore * (1 + CBv2MTPFastAdaptiveConfig.deepenMargin) {
                     bestScore = score
                     bestDepth = k
                 }

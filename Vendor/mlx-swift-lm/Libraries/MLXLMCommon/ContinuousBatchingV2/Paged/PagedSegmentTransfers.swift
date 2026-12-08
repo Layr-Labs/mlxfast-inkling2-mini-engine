@@ -12,13 +12,14 @@ enum PagedSegmentTransfers {
         const int token = records[r * 3];
         const int page = records[r * 3 + 1];
         const int slot = records[r * 3 + 2];
-        const int n = keys_shape[1];
         if (page > 0) {
-            const size_t source = ((size_t)h * n + token) * D + d;
+            // The projections commonly supply token-major storage through a head-major view.
+            const int64_t ksrc = h * keys_strides[0] + token * keys_strides[1] + d * keys_strides[2];
+            const int64_t vsrc = h * values_strides[0] + token * values_strides[1] + d * values_strides[2];
             const size_t target = (((size_t)page * H + h) * S + slot) * D + d;
             device T* destination = storage;
-            destination[target] = keys[source];
-            destination[VBASE + target] = values[source];
+            destination[target] = keys[ksrc];
+            destination[VBASE + target] = values[vsrc];
         }
         if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
         """
@@ -74,7 +75,7 @@ enum PagedSegmentTransfers {
                     : (reading
                         ? PagedQuantizedTransfers.readBody : PagedQuantizedTransfers.writeBody),
                 header: quantization == nil ? "" : PagedQuantizedMetal.header,
-                ensureRowContiguous: quantization == nil,
+                ensureRowContiguous: reading && quantization == nil,
                 mutableInputs: [reading ? "output" : "storage"])
             kernels[key] = made
             return made
