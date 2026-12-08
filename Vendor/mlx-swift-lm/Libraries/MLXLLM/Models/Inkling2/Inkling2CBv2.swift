@@ -395,10 +395,15 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
         _ tokens: MLXArray, caches: [KVCache], recurrentState: [CBv2RecurrentStateEvaluation]
     ) -> MLXArray {
         Inkling2RowExact.$active.withValue(Self.rowExact(tokens, nil)) {
-            let hidden = cbv2Hidden(
-                tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
-                positionIds: nil
-            ).hidden
+            // Only the last position's logits leave a whole-prompt forward.
+            let finalLayer: Int? =
+                tokens.dim(1) > Self.promptHeadRows ? configuration.text.hiddenLayers - 1 : nil
+            let hidden = Inkling2PromptTail.$finalLayer.withValue(finalLayer) {
+                cbv2Hidden(
+                    tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
+                    positionIds: nil
+                ).hidden
+            }
             return hidden.dim(1) > Self.promptHeadRows ? lastPromptLogits(hidden) : logits(hidden)
         }
     }
