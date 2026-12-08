@@ -150,6 +150,8 @@ public struct Inkling2DSparkFoldedHead {
     public var foldQuantBits: Int = 4
     /// Shared target certified head for 1-pass `codes6` draft base logits.
     public var proxyHead: Inkling2CertifiedHead? = nil
+    /// Rows the proxy draft path scores (nil: the whole vocabulary).
+    public var shortlist: Inkling2DSparkShortlist? = nil
     /// Certified base logits (nil: every round reads the full unembedding).
     public var certified: Inkling2DSparkCertifiedUnembed? = nil
 }
@@ -299,6 +301,8 @@ struct Inkling2DSparkMarkovPlan {
     var rows: MLXArray? = nil
     var lower: MLXArray? = nil
     var upper: MLXArray? = nil
+    /// Shortlist path: [B, S, M] bf16 proxy base logits of the listed rows.
+    var listedLogits: MLXArray? = nil
 }
 
 public final class Inkling2DSparkModel: Module {
@@ -639,6 +643,12 @@ public final class Inkling2DSparkModel: Module {
             (1 ... 64).contains(batch * steps),
             proxyHead.columns == hidden, proxyHead.rows == head.unembedding.dim(0)
         {
+            if let shortlist = head.shortlist {
+                let listed = proxyHead.proxyDot(flat, rows: shortlist.rows)
+                return .init(
+                    baseLogits: nil, context: context,
+                    listedLogits: listed.reshaped(batch, steps, -1))
+            }
             base = proxyHead.proxyDot(flat).reshaped(batch, steps, -1)
         } else {
             base = Self.baseProduct(flat, head.unembedding).reshaped(batch, steps, -1)
@@ -715,6 +725,9 @@ public final class Inkling2DSparkModel: Module {
         plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
         head: Inkling2DSparkFoldedHead
     ) -> MLXArray {
+        if let shortlist = head.shortlist, let listed = plan.listedLogits {
+            return shortlist.draftTokens(base: listed[0..., step, 0...], latent: latent)
+        }
         guard let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
             let rows = plan.rows
         else {

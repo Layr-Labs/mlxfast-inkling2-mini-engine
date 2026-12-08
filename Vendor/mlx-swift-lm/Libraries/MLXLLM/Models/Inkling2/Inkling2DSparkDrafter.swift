@@ -145,6 +145,20 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             certified.columns == folded.unembedding.dim(1)
         {
             folded.proxyHead = certified
+            if Inkling2DSparkShortlist.enabled, folded.shortlist == nil,
+                let shortlist = Inkling2DSparkShortlist(
+                    head: folded, vocabularySize: model.configuration.vocabularySize)
+            {
+                folded.shortlist = shortlist
+                // Compile the listed kernels at load, not in a timed round.
+                for count in [1, 2, 8] {
+                    let hidden = MLXArray.zeros([count, certified.columns], dtype: .bfloat16)
+                    let listed = certified.proxyDot(hidden, rows: shortlist.rows)
+                    let latent = MLXArray.zeros(
+                        [1, model.configuration.markovRank], dtype: model.dtype)
+                    eval(shortlist.draftTokens(base: listed[0 ..< 1], latent: latent))
+                }
+            }
         }
         self.head = folded
         self.compiledChain = compile(inputs: [], outputs: [], shapeless: false) {
@@ -589,7 +603,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             // The engine's round submission joins these; nothing waits here.
             asyncEval(
                 [block, plan.context] + states.flatMap(\.arrays)
-                    + [plan.baseLogits, plan.lower, plan.upper].compactMap { $0 })
+                    + [plan.baseLogits, plan.lower, plan.upper, plan.listedLogits].compactMap { $0 })
         }
         let result: MLXArray
         if let selection {

@@ -514,97 +514,109 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_proxy_dot6",
         inputNames: ["codes", "scales", "x"],
         outputNames: ["out"],
-        source: """
-            const int R = int(x_shape[0]);
-            const uint lane = thread_index_in_simdgroup;
-            const int sg = int(simdgroup_index_in_threadgroup);
-            const int ks = sg % SK;
-            threadgroup float buf[SK * 8 * 64];
-            threadgroup float* mine = buf + ks * 8 * 64;
-            const uint tile = threadgroup_position_in_grid.x;
-            const uint total = uint(N);
-            if (tile * 8 >= total) {
-                return;
-            }
-            const int valid = int(min(8u, total - tile * 8));
-            const int qid = int(lane) / 4;
-            const int fm = (qid & 4) + ((int(lane) / 2) % 4);
-            const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
-            const int pick = fm & 1;
-            uint xo[2 * RB];
-            for (int t = 0; t < RB; t++) {
-                xo[2 * t] = uint(min(t * 8 + fn, R - 1) * K);
-                xo[2 * t + 1] = uint(min(t * 8 + fn + 1, R - 1) * K);
-            }
-            const uint row = tile * 8 + uint(min(fm, valid - 1));
-            simdgroup_float8x8 acc[RB];
-            for (int t = 0; t < RB; t++) {
-                acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            }
-            for (int s = ks; s < K / 32; s += SK) {
-                const int k0 = s * 32 + (fn / 2) * 8;
-                const device ushort* p =
-                    (const device ushort*)codes + size_t(row) * (K / 8 * 3) + (k0 / 8) * 3;
-                const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
-                float q[8];
-                for (int t = 0; t < 8; t++) {
-                    q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
-                }
-                const float sc = float(scales[size_t(row) * (K / 64) + (s * 32) / 64]);
-                simdgroup_float8x8 A0, A1, A2, A3;
-                A0.thread_elements()[0] = q[0];
-                A0.thread_elements()[1] = q[1];
-                A1.thread_elements()[0] = q[2];
-                A1.thread_elements()[1] = q[3];
-                A2.thread_elements()[0] = q[4];
-                A2.thread_elements()[1] = q[5];
-                A3.thread_elements()[0] = q[6];
-                A3.thread_elements()[1] = q[7];
-                const int kx = s * 32 + (fm / 2) * 8;
-                for (int t = 0; t < RB; t++) {
-                    const ink2_v8 u = ink2_load8<T>(x + xo[2 * t] + kx);
-                    const ink2_v8 v = ink2_load8<T>(x + xo[2 * t + 1] + kx);
-                    simdgroup_float8x8 B0, B1, B2, B3;
-                    B0.thread_elements()[0] = pick ? u.lo.y : u.lo.x;
-                    B0.thread_elements()[1] = pick ? v.lo.y : v.lo.x;
-                    B1.thread_elements()[0] = pick ? u.lo.w : u.lo.z;
-                    B1.thread_elements()[1] = pick ? v.lo.w : v.lo.z;
-                    B2.thread_elements()[0] = pick ? u.hi.y : u.hi.x;
-                    B2.thread_elements()[1] = pick ? v.hi.y : v.hi.x;
-                    B3.thread_elements()[0] = pick ? u.hi.w : u.hi.z;
-                    B3.thread_elements()[1] = pick ? v.hi.w : v.hi.z;
-                    simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                    simdgroup_multiply_accumulate(part, A0, B0, part);
-                    simdgroup_multiply_accumulate(part, A1, B1, part);
-                    simdgroup_multiply_accumulate(part, A2, B2, part);
-                    simdgroup_multiply_accumulate(part, A3, B3, part);
-                    acc[t].thread_elements()[0] =
-                        fma(sc, part.thread_elements()[0], acc[t].thread_elements()[0]);
-                    acc[t].thread_elements()[1] =
-                        fma(sc, part.thread_elements()[1], acc[t].thread_elements()[1]);
-                }
-            }
-            for (int t = 0; t < RB; t++) {
-                simdgroup_store(acc[t], mine + t * 64, 8);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const int cols = RB * 8;
-            for (int e = int(thread_index_in_threadgroup); e < cols * 8;
-                 e += int(threads_per_threadgroup.x)) {
-                const int nl = e % 8;
-                const int c = (e / 8) % cols;
-                if (c >= R || nl >= valid) {
-                    continue;
-                }
-                const int at = ((c / 8) * 8 + nl) * 8 + (c % 8);
-                float a = buf[at];
-                for (int s = 1; s < SK; s++) {
-                    a += buf[s * 8 * 64 + at];
-                }
-                out[size_t(c) * N + tile * 8 + uint(nl)] = static_cast<T>(a);
-            }
-            """,
+        source: proxyDotSource(row: "tile * 8 + uint(min(fm, valid - 1))"),
         header: Inkling2Kernels.header)
+
+    /// `proxyDotKernel` over the proxy rows named by `list` (`N` entries), read in place.
+    private static let proxyDotListedKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_dot6_listed",
+        inputNames: ["codes", "scales", "x", "list"],
+        outputNames: ["out"],
+        source: proxyDotSource(row: "list[tile * 8 + uint(min(fm, valid - 1))]"),
+        header: Inkling2Kernels.header)
+
+    private static func proxyDotSource(row: String) -> String {
+        """
+        const int R = int(x_shape[0]);
+        const uint lane = thread_index_in_simdgroup;
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int ks = sg % SK;
+        threadgroup float buf[SK * 8 * 64];
+        threadgroup float* mine = buf + ks * 8 * 64;
+        const uint tile = threadgroup_position_in_grid.x;
+        const uint total = uint(N);
+        if (tile * 8 >= total) {
+            return;
+        }
+        const int valid = int(min(8u, total - tile * 8));
+        const int qid = int(lane) / 4;
+        const int fm = (qid & 4) + ((int(lane) / 2) % 4);
+        const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+        const int pick = fm & 1;
+        uint xo[2 * RB];
+        for (int t = 0; t < RB; t++) {
+            xo[2 * t] = uint(min(t * 8 + fn, R - 1) * K);
+            xo[2 * t + 1] = uint(min(t * 8 + fn + 1, R - 1) * K);
+        }
+        const uint row = \(row);
+        simdgroup_float8x8 acc[RB];
+        for (int t = 0; t < RB; t++) {
+            acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        for (int s = ks; s < K / 32; s += SK) {
+            const int k0 = s * 32 + (fn / 2) * 8;
+            const device ushort* p =
+                (const device ushort*)codes + size_t(row) * (K / 8 * 3) + (k0 / 8) * 3;
+            const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
+            float q[8];
+            for (int t = 0; t < 8; t++) {
+                q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
+            }
+            const float sc = float(scales[size_t(row) * (K / 64) + (s * 32) / 64]);
+            simdgroup_float8x8 A0, A1, A2, A3;
+            A0.thread_elements()[0] = q[0];
+            A0.thread_elements()[1] = q[1];
+            A1.thread_elements()[0] = q[2];
+            A1.thread_elements()[1] = q[3];
+            A2.thread_elements()[0] = q[4];
+            A2.thread_elements()[1] = q[5];
+            A3.thread_elements()[0] = q[6];
+            A3.thread_elements()[1] = q[7];
+            const int kx = s * 32 + (fm / 2) * 8;
+            for (int t = 0; t < RB; t++) {
+                const ink2_v8 u = ink2_load8<T>(x + xo[2 * t] + kx);
+                const ink2_v8 v = ink2_load8<T>(x + xo[2 * t + 1] + kx);
+                simdgroup_float8x8 B0, B1, B2, B3;
+                B0.thread_elements()[0] = pick ? u.lo.y : u.lo.x;
+                B0.thread_elements()[1] = pick ? v.lo.y : v.lo.x;
+                B1.thread_elements()[0] = pick ? u.lo.w : u.lo.z;
+                B1.thread_elements()[1] = pick ? v.lo.w : v.lo.z;
+                B2.thread_elements()[0] = pick ? u.hi.y : u.hi.x;
+                B2.thread_elements()[1] = pick ? v.hi.y : v.hi.x;
+                B3.thread_elements()[0] = pick ? u.hi.w : u.hi.z;
+                B3.thread_elements()[1] = pick ? v.hi.w : v.hi.z;
+                simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_multiply_accumulate(part, A0, B0, part);
+                simdgroup_multiply_accumulate(part, A1, B1, part);
+                simdgroup_multiply_accumulate(part, A2, B2, part);
+                simdgroup_multiply_accumulate(part, A3, B3, part);
+                acc[t].thread_elements()[0] =
+                    fma(sc, part.thread_elements()[0], acc[t].thread_elements()[0]);
+                acc[t].thread_elements()[1] =
+                    fma(sc, part.thread_elements()[1], acc[t].thread_elements()[1]);
+            }
+        }
+        for (int t = 0; t < RB; t++) {
+            simdgroup_store(acc[t], mine + t * 64, 8);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int cols = RB * 8;
+        for (int e = int(thread_index_in_threadgroup); e < cols * 8;
+             e += int(threads_per_threadgroup.x)) {
+            const int nl = e % 8;
+            const int c = (e / 8) % cols;
+            if (c >= R || nl >= valid) {
+                continue;
+            }
+            const int at = ((c / 8) * 8 + nl) * 8 + (c % 8);
+            float a = buf[at];
+            for (int s = 1; s < SK; s++) {
+                a += buf[s * 8 * 64 + at];
+            }
+            out[size_t(c) * N + tile * 8 + uint(nl)] = static_cast<T>(a);
+        }
+        """
+    }
 
     /// Exact logits of the listed rows: `rowProduct`'s MMA tile with rows read through the list
     /// (`ink2_mma_tile` with a per-row pointer), split-K partials added in index order, rounded
@@ -1282,6 +1294,27 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             ],
             grid: (groups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
             outputShapes: [[r, rows]], outputDTypes: [.bfloat16])[0]
+    }
+
+    /// `proxyDot(hidden)` at the vocabulary rows `list` (`[M]` uint32) only: `[R, M]` bf16.
+    public func proxyDot(_ hidden: MLXArray, rows list: MLXArray) -> MLXArray {
+        precondition(
+            hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
+                && (1 ... 64).contains(hidden.dim(0)) && list.ndim == 1 && list.dtype == .uint32,
+            "listed proxy dot needs bf16 [1...64, K] and a uint32 list")
+        let r = hidden.dim(0)
+        let m = list.dim(0)
+        let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
+        let sk = Inkling2Kernels.splitK(columns)
+        let groups = (m + 7) / 8
+        return Self.launch(
+            Self.proxyDotListedKernel, "proxyDotListedKernel",
+            [codes6, scales6, hidden, list],
+            template: [
+                ("T", DType.bfloat16), ("K", columns), ("N", m), ("RB", rb), ("SK", sk),
+            ],
+            grid: (groups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+            outputShapes: [[r, m]], outputDTypes: [.bfloat16])[0]
     }
 
     /// The vocabulary rows j with `upper[r, j] >= threshold[r]` for some row r (`[R, N]` and `[R]`
