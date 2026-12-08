@@ -422,6 +422,27 @@ public enum Inkling2PagedAttention {
         var fusedStates =
             b * kvHeads * ((l + splitQPT - 1) / splitQPT) * splitQPT * gqa * plan.maxPartitions
             * (headDim + 2)
+        // Wave 9 load-time autotuned decode dispatch (0-ULP bit-exact, races directly against
+        // `.baseFused` on the actual GPU so M5 Max strictly picks max(baseline, Wave 9)).
+        if kernel == .automatic && subPartitions == nil
+            && (dtype == .bfloat16 || dtype == .float16)
+            && headDim == 128 && gqa <= 8 && l >= 1 && l <= splitMaximumQueries
+            && b <= fusedMaximumBatch
+        {
+            let chosen = decodeTuner.mode(forQueries: l)
+            if chosen != .baseFused,
+                let tunedOutput = attendTunedDecode(
+                    mode: chosen, queries: queries, newKeys: newKeys, newValues: newValues,
+                    relativeStates: relativeStates, proj: proj, sinks: sinks,
+                    slabInputs: slabInputs, segmentList: segmentList, tables: cache.tables,
+                    writeFence: cache.writeFence, plan: plan, write: write,
+                    tokenMajor: tokenMajor, dtype: dtype, headDim: headDim, gqa: gqa,
+                    kvHeads: kvHeads, queryHeads: queryHeads, b: b, l: l, extent: extent,
+                    relativeWidth: relativeWidth, psub: psub, splitQPT: splitQPT, stream: stream)
+            {
+                return tunedOutput
+            }
+        }
         let pass: Pass
         switch kernel {
         case .automatic:
@@ -845,6 +866,16 @@ public enum Inkling2PagedAttention {
         case merge
         /// The merge pass ordered behind a fence (bucketed calls).
         case mergeAfter
+        /// Wave 9 rolled low-GPR merge (`42 GPR / 0 B spill` on `g17s`).
+        case mergeLowGpr
+        /// Wave 9 64-token half-partition pair merge (`38 GPR / 0 B spill` on `g17s`).
+        case mergeHalfPairs
+        /// Wave 9 64-token half-partition Staged Shared-KV Split (`98 GPR / 8.8 KB TG`).
+        case stagedHalfSplit
+        /// Wave 9 64-token half-partition Staged Shared-KV Fused (`113 GPR / 8.8 KB TG`).
+        case stagedHalfFused
+        /// Wave 9 128-token Staged Shared-KV Fused (`121 GPR / 17.6..26.1 KB TG`, `QPT <= 6`).
+        case stagedFused
         case sequential
         case prefill
     }
@@ -880,7 +911,9 @@ public enum Inkling2PagedAttention {
         var prefillSimdgroups: Int { (qpt * gqa + 15) / 16 }
 
         func template(pass: Pass) -> [(String, any KernelTemplateArg)] {
-            if pass == .merge || pass == .mergeAfter {
+            if pass == .merge || pass == .mergeAfter || pass == .mergeLowGpr
+                || pass == .mergeHalfPairs
+            {
                 return [
                     ("T", dtype), ("D", headDim), ("PTOK", partitionTokens), ("TM", tokenMajor),
                 ]
@@ -891,6 +924,17 @@ public enum Inkling2PagedAttention {
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
                 ]
+            }
+            if pass == .stagedHalfSplit || pass == .stagedHalfFused || pass == .stagedFused {
+                var template: [(String, any KernelTemplateArg)] = [
+                    ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
+                    ("NB", qpt), ("PTOK", partitionTokens), ("REL", extent),
+                    ("DREL", relativeWidth), ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
+                ]
+                if pass == .stagedHalfFused || pass == .stagedFused {
+                    template.append(("FUSED_PARTS", fusedMaximumPartitions))
+                }
+                return template
             }
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
@@ -906,10 +950,11 @@ public enum Inkling2PagedAttention {
         func name(pass: Pass) -> String {
             let storage = storageBindings == 0 ? "slab" : "seg\(storageBindings)"
             switch pass {
-            case .merge, .mergeAfter:
+            case .merge, .mergeAfter, .mergeLowGpr, .mergeHalfPairs:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_"
                     + (tokenMajor ? "tm" : "hm")
-            case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
+            case .split, .splitItemsFirst, .splitItems, .fused, .stagedHalfSplit,
+                .stagedHalfFused, .stagedFused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
@@ -973,7 +1018,8 @@ public enum Inkling2PagedAttention {
                 if let made = kernels[name] { return made }
                 let made: MLXFast.MLXFastKernel
                 switch pass {
-                case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
+                case .split, .splitItemsFirst, .splitItems, .fused, .stagedHalfSplit,
+                    .stagedHalfFused, .stagedFused, .sequential, .prefill:
                     let items = pass == .splitItemsFirst || pass == .splitItems
                     let binding = storageBinding(variant.storageBindings, mapped: items)
                     let body: String
@@ -981,6 +1027,9 @@ public enum Inkling2PagedAttention {
                     case .split, .splitItemsFirst, .splitItems:
                         body = Inkling2PagedAttentionMetal.splitBody
                     case .fused: body = Inkling2PagedAttentionMetal.fusedBody
+                    case .stagedHalfSplit: body = Inkling2PagedAttentionMetal.stagedHalfSplitBody
+                    case .stagedHalfFused: body = Inkling2PagedAttentionMetal.stagedHalfFusedBody
+                    case .stagedFused: body = Inkling2PagedAttentionMetal.stagedFusedBody
                     case .prefill: body = Inkling2PagedAttentionMetal.prefillBody
                     default: body = Inkling2PagedAttentionMetal.sequentialBody
                     }
@@ -991,11 +1040,12 @@ public enum Inkling2PagedAttention {
                     let workspace: [String]
                     let outputs: [String]
                     switch pass {
-                    case .fused:
+                    case .fused, .stagedHalfFused, .stagedFused:
                         (extra, workspace, outputs) = (
                             ["counters", "work"], ["counters", "work"], ["out", "fence"]
                         )
-                    case .split: (extra, workspace, outputs) = ([], [], ["partials", "fence"])
+                    case .split, .stagedHalfSplit:
+                        (extra, workspace, outputs) = ([], [], ["partials", "fence"])
                     case .splitItemsFirst:
                         (extra, workspace, outputs) = (
                             ["items", "segrange"], [], ["partials", "fence"]
@@ -1008,9 +1058,16 @@ public enum Inkling2PagedAttention {
                     }
                     // The split pass never reads the sinks (the merge applies them).
                     let perQuery =
-                        pass == .split || items
+                        pass == .split || pass == .stagedHalfSplit || items
                         ? ["q", "rel", "proj", "knew", "vnew"]
                         : ["q", "rel", "proj", "sinks", "knew", "vnew"]
+                    let extraHeader: String
+                    switch pass {
+                    case .prefill: extraHeader = Inkling2PagedAttentionMetal.prefillHeader
+                    case .stagedHalfSplit, .stagedHalfFused, .stagedFused:
+                        extraHeader = Inkling2PagedAttentionMetal.stagedDecodeHeader
+                    default: extraHeader = ""
+                    }
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: perQuery + binding.names
@@ -1020,18 +1077,23 @@ public enum Inkling2PagedAttention {
                             of: "PAGES_DECL", with: binding.declaration
                         ).replacingOccurrences(
                             of: "ITEM_DECL", with: items ? bucketItems : gridItems),
-                        header: Inkling2PagedAttentionMetal.header
-                            + (pass == .prefill ? Inkling2PagedAttentionMetal.prefillHeader : ""),
+                        header: Inkling2PagedAttentionMetal.header + extraHeader,
                         ensureRowContiguous: pass != .prefill,
                         mutableInputs: (variant.write ? pageInputs : []) + workspace)
-                case .merge, .mergeAfter:
+                case .merge, .mergeAfter, .mergeLowGpr, .mergeHalfPairs:
+                    let mergeSrc: String
+                    switch pass {
+                    case .mergeLowGpr: mergeSrc = Inkling2PagedAttentionMetal.mergeLowGprBody
+                    case .mergeHalfPairs: mergeSrc = Inkling2PagedAttentionMetal.mergeHalfPairsBody
+                    default: mergeSrc = Inkling2PagedAttentionMetal.mergeBody
+                    }
                     // `wfence` only orders the merge behind a bucketed call's
                     // split dispatches, which write the partials in place.
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["partials", "rowinfo", "sinks"]
                             + (pass == .mergeAfter ? ["wfence"] : []),
-                        outputNames: ["out"], source: Inkling2PagedAttentionMetal.mergeBody,
+                        outputNames: ["out"], source: mergeSrc,
                         header: Inkling2PagedAttentionMetal.header)
                 }
                 kernels[name] = made
@@ -1100,4 +1162,342 @@ public enum Inkling2PagedAttention {
     }
 
     static let segmentOffsets = SegmentOffsets()
+
+    // MARK: - Wave 9 Decode Hardware Micro-Autotuner
+
+    enum DecodeMode: Int, CaseIterable, Sendable {
+        case baseFused = 0
+        case baseSplitLowGpr = 1
+        case stagedHalfSplit = 2
+        case stagedHalfFused = 3
+        case stagedFused = 4
+
+        var tag: String {
+            switch self {
+            case .baseFused: "base"
+            case .baseSplitLowGpr: "split"
+            case .stagedHalfSplit: "hp_split"
+            case .stagedHalfFused: "hp_fused"
+            case .stagedFused: "stg_fused"
+            }
+        }
+    }
+
+    final class DecodeAutotuner: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tuned = false
+        // Buckets: [0] L == 1, [1] L in 2...4, [2] L in 5...8.
+        private var winners: [DecodeMode] = [.baseFused, .baseFused, .baseFused]
+
+        private let envOverride: DecodeMode? = {
+            guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_DECODE_MODE"]?
+                .lowercased()
+            else { return nil }
+            switch raw {
+            case "base", "0", "off": return .baseFused
+            case "split": return .baseSplitLowGpr
+            case "hp_split": return .stagedHalfSplit
+            case "hp_fused": return .stagedHalfFused
+            case "stg_fused": return .stagedFused
+            default: return nil
+            }
+        }()
+
+        func mode(forQueries l: Int) -> DecodeMode {
+            if let ov = envOverride { return ov }
+            let bucket = l <= 1 ? 0 : (l <= 4 ? 1 : 2)
+            return lock.withLock { winners[bucket] }
+        }
+
+        func tuneOnce() {
+            if envOverride != nil { return }
+            let shouldRun = lock.withLock { () -> Bool in
+                if tuned { return false }
+                tuned = true
+                return true
+            }
+            guard shouldRun else { return }
+
+            // Cold-DRAM 24-layer race (24 * 2 * 36 * 8 * 16 * 128 * 2 = 56.6 MB > 48 MB SLC),
+            // temporary buffers freed immediately on return.
+            let nLayers = 24
+            let qh = 24, kvh = 8, d = 128, s = 16, drel = 16, rel = 1024
+            let qstart = 560, pagesPerSeg = 36
+            let scale = Float(1.0 / Double(d).squareRoot())
+            let tableArr = MLXArray((0 ..< pagesPerSeg).map { Int32($0) }, [1, pagesPerSeg])
+            var segs: [MLXArray] = []
+            segs.reserveCapacity(nLayers)
+            for i in 0 ..< nLayers {
+                segs.append(
+                    MLXRandom.normal(
+                        [2, pagesPerSeg, kvh, s, d], dtype: .bfloat16, scale: 0.5,
+                        key: MLXRandom.key(UInt64(0x5739_0100 + i))))
+            }
+            let proj = MLXRandom.normal(
+                [drel, rel], dtype: .bfloat16, scale: 0.1, key: MLXRandom.key(0x5739_0200))
+            let wfence0 = MLXArray([Int32(0)])
+            eval(segs + [tableArr, proj, wfence0])
+
+            let oneCB = GPU.CommandBufferLimits(operations: 1000, megabytes: 1 << 20)
+            let bucketQueries = [1, 3, 6]
+            var picked: [DecodeMode] = [.baseFused, .baseFused, .baseFused]
+
+            for (bi, l) in bucketQueries.enumerated() {
+                let kb = UInt64(0x5739_0300 + bi * 16)
+                let q = MLXRandom.normal(
+                    [1, l, qh, d], dtype: .bfloat16, scale: 0.5, key: MLXRandom.key(kb + 0))
+                let kn = MLXRandom.normal(
+                    [1, l, kvh, d], dtype: .bfloat16, scale: 0.5, key: MLXRandom.key(kb + 1))
+                let vn = MLXRandom.normal(
+                    [1, l, kvh, d], dtype: .bfloat16, scale: 0.5, key: MLXRandom.key(kb + 2))
+                let relS = MLXRandom.normal(
+                    [1, l, qh, drel], dtype: .bfloat16, scale: 0.2, key: MLXRandom.key(kb + 3))
+                let sinks = MLXRandom.normal(
+                    [1, l, qh], dtype: .bfloat16, scale: 0.1, key: MLXRandom.key(kb + 4))
+                eval(q, kn, vn, relS, sinks)
+
+                let plan = Plan(
+                    rows: [.init(queryStart: qstart, base: 0, tableLength: pagesPerSeg)],
+                    queries: l, window: nil, scale: scale)
+                eval(plan.rowInfo)
+
+                func runMode(_ mode: DecodeMode) -> MLXArray {
+                    GPU.withCommandBufferLimits(oneCB) {
+                        var last = q
+                        var wf = wfence0
+                        for i in 0 ..< nLayers {
+                            if mode == .baseFused {
+                                let kv = PagedKV(segments: [segs[i]], tables: tableArr, writeFence: wf)
+                                let res = Inkling2PagedAttention.attend(
+                                    queries: q, newKeys: kn, newValues: vn, relativeStates: relS,
+                                    proj: proj, sinks: sinks, cache: kv, plan: plan, write: true,
+                                    layout: .tokenMajor, kernel: .fused)
+                                last = res.output; wf = res.writeFence
+                            } else if let res = Inkling2PagedAttention.attendTunedDecode(
+                                mode: mode, queries: q, newKeys: kn, newValues: vn,
+                                relativeStates: relS, proj: proj, sinks: sinks, slabInputs: [],
+                                segmentList: [segs[i]], tables: tableArr, writeFence: wf,
+                                plan: plan, write: true, tokenMajor: true, dtype: .bfloat16,
+                                headDim: d, gqa: qh / kvh, kvHeads: kvh, queryHeads: qh, b: 1,
+                                l: l, extent: rel, relativeWidth: drel, psub: 2,
+                                splitQPT: min(l, 8), stream: .default)
+                            {
+                                last = res.output; wf = res.writeFence
+                            }
+                        }
+                        eval(last, wf)
+                        return last
+                    }
+                }
+
+                func medianMs(_ mode: DecodeMode) -> Double {
+                    var ts: [Double] = []
+                    ts.reserveCapacity(3)
+                    for _ in 0 ..< 3 {
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        _ = runMode(mode)
+                        ts.append((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                    }
+                    return ts.sorted()[1]
+                }
+
+                let ref = runMode(.baseFused)
+                let baseMs = medianMs(.baseFused)
+                var bestMode: DecodeMode = .baseFused
+                var bestMs = baseMs * 0.99
+
+                for cand in DecodeMode.allCases where cand != .baseFused {
+                    let out = runMode(cand)
+                    let diffs = (ref.view(dtype: .uint16) .!= out.view(dtype: .uint16)).sum()
+                    eval(diffs)
+                    guard diffs.item(Int.self) == 0 else { continue }
+                    let ms = medianMs(cand)
+                    if ms < bestMs {
+                        bestMs = ms
+                        bestMode = cand
+                    }
+                }
+                picked[bi] = bestMode
+            }
+            lock.withLock { winners = picked }
+            Memory.clearCache()
+        }
+    }
+
+    static let decodeTuner = DecodeAutotuner()
+
+    /// One-time load-time cold-DRAM 0-ULP autotune for decode paged attention.
+    static func tuneDecodeOnce() { decodeTuner.tuneOnce() }
+
+    private static func attendTunedDecode(
+        mode: DecodeMode, queries: MLXArray, newKeys: MLXArray, newValues: MLXArray,
+        relativeStates: MLXArray, proj: MLXArray, sinks: MLXArray, slabInputs: [MLXArray],
+        segmentList: [MLXArray], tables: MLXArray, writeFence: MLXArray, plan: Plan,
+        write: Bool, tokenMajor: Bool, dtype: DType, headDim: Int, gqa: Int, kvHeads: Int,
+        queryHeads: Int, b: Int, l: Int, extent: Int, relativeWidth: Int, psub: Int,
+        splitQPT: Int, stream: StreamOrDevice
+    ) -> Output? {
+        let maxParts = plan.maxPartitions
+        // Check eligibility for fused modes; degrade cleanly to stagedHalfSplit when limits exceeded.
+        var activeMode = mode
+        if activeMode == .stagedFused && l > 6 { activeMode = .stagedHalfSplit }
+        if activeMode == .stagedHalfFused || activeMode == .stagedFused {
+            let zMul = activeMode == .stagedHalfFused ? 2 : 1
+            let states = b * kvHeads * l * gqa * (maxParts * zMul) * (headDim + 2)
+            if maxParts > fusedMaximumPartitions
+                || segmentList.count > fusedMaximumSegmentBindings
+                || states * 4 > fusedWorkspaceLimit
+            {
+                activeMode = .stagedHalfSplit
+            }
+        }
+        let isFused = activeMode == .stagedHalfFused || activeMode == .stagedFused
+        let storageInputs: [MLXArray]
+        let storageBindings: Int
+        if segmentList.isEmpty {
+            (storageInputs, storageBindings) = (slabInputs, 0)
+        } else {
+            (storageInputs, storageBindings) = segmentInputs(
+                segmentList,
+                classes: [
+                    fewSegmentBindings,
+                    isFused ? fusedMaximumSegmentBindings : maximumSegments,
+                ],
+                dtype: dtype, kvHeads: kvHeads, headDim: headDim)
+        }
+
+        switch activeMode {
+        case .baseFused:
+            return nil
+        case .baseSplitLowGpr:
+            let partialsBytes = b * queryHeads * l * maxParts * (headDim + 2) * 4
+            guard partialsBytes <= splitPartialsLimit else { return nil }
+            let blocks = (splitQPT * gqa + 7) / 8
+            let groups = (l + splitQPT - 1) / splitQPT
+            let threads = 32 * blocks * psub
+            let variant = Variant(
+                dtype: dtype, headDim: headDim, gqa: gqa, qpt: splitQPT,
+                storageBindings: storageBindings, tokenMajor: tokenMajor, extent: extent,
+                relativeWidth: relativeWidth, write: write, psub: psub)
+            let split = launches.launch(
+                .init(
+                    pass: .split, variant: variant, b: b, l: l, heads: queryHeads, parts: maxParts)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .split),
+                    grid: (kvHeads * groups * threads, b, maxParts), threadGroup: (threads, 1, 1),
+                    outputShapes: [[b, queryHeads, l, maxParts, headDim + 2], [1]],
+                    outputDTypes: [.float32, .int32])
+            }
+            let parts = split(
+                [queries, relativeStates, proj, newKeys, newValues] + storageInputs + [
+                    tables, plan.rowInfo, writeFence,
+                ], stream: stream)
+            let merge = launches.launch(
+                .init(
+                    pass: .mergeLowGpr, variant: variant.mergeVariant, b: b, l: l,
+                    heads: queryHeads, parts: 0)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .mergeLowGpr),
+                    grid: (queryHeads * 32, l, b), threadGroup: (32, 1, 1),
+                    outputShapes: [[b, l, queryHeads * headDim]], outputDTypes: [dtype])
+            }
+            let output = merge([parts[0], plan.rowInfo, sinks], stream: stream)
+            return Output(output: output[0], writeFence: parts[1])
+
+        case .stagedHalfSplit:
+            let nhalf = maxParts * 2
+            let partialsBytes = b * queryHeads * l * nhalf * (headDim + 2) * 4
+            guard partialsBytes <= splitPartialsLimit else { return nil }
+            let qpt = l
+            let threads = 32 * qpt
+            let variant = Variant(
+                dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt,
+                storageBindings: storageBindings, tokenMajor: tokenMajor, extent: extent,
+                relativeWidth: relativeWidth, write: write, psub: 1)
+            let split = launches.launch(
+                .init(
+                    pass: .stagedHalfSplit, variant: variant, b: b, l: l, heads: queryHeads,
+                    parts: nhalf)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .stagedHalfSplit),
+                    grid: (kvHeads * threads, b, nhalf), threadGroup: (threads, 1, 1),
+                    outputShapes: [[b, queryHeads, l, nhalf, headDim + 2], [1]],
+                    outputDTypes: [.float32, .int32])
+            }
+            let parts = split(
+                [queries, relativeStates, proj, newKeys, newValues] + storageInputs + [
+                    tables, plan.rowInfo, writeFence,
+                ], stream: stream)
+            let merge = launches.launch(
+                .init(
+                    pass: .mergeHalfPairs, variant: variant.mergeVariant, b: b, l: l,
+                    heads: queryHeads, parts: 0)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .mergeHalfPairs),
+                    grid: (queryHeads * 32, l, b), threadGroup: (32, 1, 1),
+                    outputShapes: [[b, l, queryHeads * headDim]], outputDTypes: [dtype])
+            }
+            let output = merge([parts[0], plan.rowInfo, sinks], stream: stream)
+            return Output(output: output[0], writeFence: parts[1])
+
+        case .stagedHalfFused:
+            let nhalf = maxParts * 2
+            let qpt = l
+            let threads = 32 * qpt
+            let statesNeeded = b * kvHeads * qpt * gqa * nhalf * (headDim + 2)
+            let (counters, states) = plan.workspace.buffers(
+                counters: b * kvHeads, states: statesNeeded)
+            let variant = Variant(
+                dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt,
+                storageBindings: storageBindings, tokenMajor: tokenMajor, extent: extent,
+                relativeWidth: relativeWidth, write: write, psub: 1)
+            let launch = launches.launch(
+                .init(
+                    pass: .stagedHalfFused, variant: variant, b: b, l: l, heads: queryHeads,
+                    parts: nhalf)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .stagedHalfFused),
+                    grid: (kvHeads * threads, b, nhalf), threadGroup: (threads, 1, 1),
+                    outputShapes: [[b, l, queryHeads * headDim], [1]],
+                    outputDTypes: [dtype, .int32])
+            }
+            let outputs = launch(
+                [queries, relativeStates, proj, sinks, newKeys, newValues] + storageInputs + [
+                    tables, plan.rowInfo, writeFence, counters, states,
+                ], stream: stream)
+            return Output(output: outputs[0], writeFence: outputs[1])
+
+        case .stagedFused:
+            let qpt = l
+            let threads = 32 * qpt * 2
+            let statesNeeded = b * kvHeads * qpt * gqa * maxParts * (headDim + 2)
+            let (counters, states) = plan.workspace.buffers(
+                counters: b * kvHeads, states: statesNeeded)
+            let variant = Variant(
+                dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt,
+                storageBindings: storageBindings, tokenMajor: tokenMajor, extent: extent,
+                relativeWidth: relativeWidth, write: write, psub: 2)
+            let launch = launches.launch(
+                .init(
+                    pass: .stagedFused, variant: variant, b: b, l: l, heads: queryHeads,
+                    parts: maxParts)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .stagedFused),
+                    grid: (kvHeads * threads, b, maxParts), threadGroup: (threads, 1, 1),
+                    outputShapes: [[b, l, queryHeads * headDim], [1]],
+                    outputDTypes: [dtype, .int32])
+            }
+            let outputs = launch(
+                [queries, relativeStates, proj, sinks, newKeys, newValues] + storageInputs + [
+                    tables, plan.rowInfo, writeFence, counters, states,
+                ], stream: stream)
+            return Output(output: outputs[0], writeFence: outputs[1])
+        }
+    }
 }

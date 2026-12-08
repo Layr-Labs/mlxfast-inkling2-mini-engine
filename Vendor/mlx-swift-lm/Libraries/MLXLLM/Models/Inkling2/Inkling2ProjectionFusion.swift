@@ -92,13 +92,14 @@ enum Inkling2ProjectionFusion {
         else { return nil }
         let (b, l) = (qx.dim(0), qx.dim(1)), qs = qc.scale, rs = rc.scale
         let qHeads = qs.dim(0), rDim = rs.dim(1), kvC = kvHeads * wideRow
+        let minRows = decodeTuner.smallRowsEnabled ? 1 : simpleReductionRows
         guard rx.dim(0) == b, rx.dim(1) == l, sx.shape == [b, l, qHeads],
             kx.dim(0) == b, kx.dim(1) == l, vx.dim(0) == b, vx.dim(1) == l,
             qs.ndim == 2, rs.ndim == 2, qs.dim(1) == wideRow, rs.dim(0) == qHeads, rDim == 16,
             qs.dtype == rs.dtype, floatTypes.contains(qs.dtype),
             qs.strides == [wideRow, 1], rs.strides == [rDim, 1],
             qx.dim(2) == qHeads * wideRow, rx.dim(2) == qHeads * rDim, kx.dim(2) == kvC, vx.dim(2) == kvC,
-            b * l * kvHeads >= simpleReductionRows, b * l * qHeads >= simpleReductionRows
+            b * l * kvHeads >= minRows, b * l * qHeads >= minRows
         else { return nil }
 
         let (tauMode, tauValues, floorB, alphaB): (Int, MLXArray, Int, Int)
@@ -148,8 +149,11 @@ enum Inkling2ProjectionFusion {
             (kPrev, vPrev) = (d, d)
         }
 
-        let bt = 8, nsg = 4, chunks = (l + bt - 1) / bt
-        let tgs = (b * chunks * (qHeads + 2 * kvHeads) + nsg - 1) / nsg
+        let bt = 8, chunks = (l + bt - 1) / bt
+        let totalStreams = b * chunks * (qHeads + 2 * kvHeads)
+        let smallNsg = decodeTuner.smallNsg
+        let nsg = totalStreams <= 40 ? smallNsg : (totalStreams <= 80 ? min(2, max(smallNsg, 2)) : 4)
+        let tgs = (totalStreams + nsg - 1) / nsg
         let divB = bits(sqrt(Float(isDyn ? 2 * kernel + 1 : kernel + 1)))
         let qThrB = bits(qc.threshold), rThrB = bits(rc.threshold), kThrB = bits(qkThreshold), epsB = bits(eps)
         let tpl: [(String, any KernelTemplateArg)] = [
@@ -160,7 +164,7 @@ enum Inkling2ProjectionFusion {
             ("DIV", divB), ("FLR", floorB), ("ALP", alphaB),
         ]
         let key = Key(kind: 4, types: [dtype, qs.dtype, kTaps.dtype, kDyn.dtype],
-                      values: [qHeads, kvHeads, kernel, b, l, (isDyn ? 2 : 0) | (hasPrev ? 1 : 0), tauMode, qThrB, rThrB, kThrB, epsB, floorB, alphaB])
+                      values: [qHeads, kvHeads, kernel, b, l, nsg, (isDyn ? 2 : 0) | (hasPrev ? 1 : 0), tauMode, qThrB, rThrB, kThrB, epsB, floorB, alphaB])
         let launch = launches.launch(key) {
             prepAllKernel.prepare(
                 template: tpl, grid: (tgs * nsg * 32, 1, 1), threadGroup: (nsg * 32, 1, 1),
@@ -266,6 +270,136 @@ enum Inkling2ProjectionFusion {
         }
     }
     static let constants = Constants()
+
+    final class DecodeAutotuner: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tuned = false
+        private var _smallRowsEnabled = true
+        private var _smallNsg = 1
+
+        private let envOverride: (enabled: Bool, nsg: Int)? = {
+            guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREP_ALL_DECODE"]?
+                .lowercased()
+            else { return nil }
+            switch raw {
+            case "0", "false", "off", "no": return (false, 4)
+            case "nsg1", "1": return (true, 1)
+            case "nsg4", "4": return (true, 4)
+            default: return nil
+            }
+        }()
+
+        var smallRowsEnabled: Bool {
+            if let ov = envOverride { return ov.enabled }
+            return lock.withLock { _smallRowsEnabled }
+        }
+
+        var smallNsg: Int {
+            if let ov = envOverride { return ov.nsg }
+            return lock.withLock { _smallNsg }
+        }
+
+        func tuneOnce() {
+            if envOverride != nil { return }
+            let shouldRun = lock.withLock { () -> Bool in
+                if tuned { return false }
+                tuned = true
+                return true
+            }
+            guard shouldRun, active, prepAllEnabled, Inkling2StageFusion.active else { return }
+
+            let l = 3, qh = 24, kvh = 8, d = 128, rdim = 16, k = 4
+            let qClip = Inkling2ScaledL2Clip(heads: qh, dimensions: d, threshold: 6.0)
+            let rClip = Inkling2ScaledL2Clip(heads: qh, dimensions: rdim, threshold: 6.0)
+            let kConv = Inkling2ShortConvolution(channels: kvh * d, kernel: k)
+            let vConv = Inkling2ShortConvolution(channels: kvh * d, kernel: k)
+            let qx = MLXRandom.normal([1, l, qh * d], dtype: .bfloat16, scale: 0.5, key: MLXRandom.key(0x5739_0400))
+            let rx = MLXRandom.normal([1, l, qh * rdim], dtype: .bfloat16, scale: 0.5, key: MLXRandom.key(0x5739_0401))
+            let sx = MLXRandom.normal([1, l, qh], dtype: .bfloat16, scale: 0.1, key: MLXRandom.key(0x5739_0402))
+            let kx = MLXRandom.normal([1, l, kvh * d], dtype: .bfloat16, scale: 0.5, key: MLXRandom.key(0x5739_0403))
+            let vx = MLXRandom.normal([1, l, kvh * d], dtype: .bfloat16, scale: 0.5, key: MLXRandom.key(0x5739_0404))
+            let kPrev = MLXRandom.normal([1, k - 1, kvh * d], dtype: .bfloat16, scale: 0.5, key: MLXRandom.key(0x5739_0405))
+            let vPrev = MLXRandom.normal([1, k - 1, kvh * d], dtype: .bfloat16, scale: 0.5, key: MLXRandom.key(0x5739_0406))
+            let dummy = constants.dummy(.bfloat16)
+            eval(qClip.parameters(), rClip.parameters(), kConv.parameters(), vConv.parameters())
+            eval(qx, rx, sx, kx, vx, kPrev, vPrev)
+
+            func runFallback() -> [MLXArray] {
+                let qOut = clip(qx, qClip, logScale: .none) ?? qClip(qx.reshaped(1, l, qh, d))
+                let rOut = clip(rx, rClip, logScale: .none) ?? rClip(rx.reshaped(1, l, qh, rdim))
+                let (kc, knNext) = kConv(kx, state: kPrev)
+                let (vc, vnNext) = vConv(vx, state: vPrev)
+                let kOut = Inkling2Math.l2Clip(kc.reshaped(1, l, kvh, d), threshold: 6.0).asType(.bfloat16)
+                let vOut = Inkling2Math.unweightedRMSNorm(vc.reshaped(1, l, kvh, d), eps: 1e-6).asType(.bfloat16)
+                return [qOut, rOut, sx, kOut, knNext, vOut, vnNext]
+            }
+
+            func makePrep(_ nsg: Int) -> MLXFast.MLXFastKernel.Launch {
+                let bt = 8, chunks = (l + bt - 1) / bt
+                let tgs = (chunks * (qh + 2 * kvh) + nsg - 1) / nsg
+                let divB = bits(sqrt(Float(k + 1)))
+                let tpl: [(String, any KernelTemplateArg)] = [
+                    ("T", DType.bfloat16), ("S", qClip.scale.dtype), ("TW", kConv.weight.dtype), ("Q", DType.bfloat16),
+                    ("B", 1), ("L", l), ("HQ", qh), ("HKV", kvh), ("K", k), ("BT", bt), ("NSG", nsg),
+                    ("DYN", false), ("HAS_PREV", true), ("TAU", 0),
+                    ("QTHR", bits(6.0)), ("RTHR", bits(6.0)), ("KTHR", bits(6.0)),
+                    ("NEPS", bits(1e-6)), ("CEPS", bits(clipEpsilon)), ("INV", bits(1.0 / Float(d))),
+                    ("DIV", divB), ("FLR", 0), ("ALP", 0),
+                ]
+                return prepAllKernel.prepare(
+                    template: tpl, grid: (tgs * nsg * 32, 1, 1), threadGroup: (nsg * 32, 1, 1),
+                    outputShapes: [[1, l, qh, d], [1, l, qh, rdim], [1, l, qh], [1, l, kvh, d], [1, k - 1, kvh * d], [1, l, kvh, d], [1, k - 1, kvh * d]],
+                    outputDTypes: Array(repeating: .bfloat16, count: 7))
+            }
+
+            let prepInputs = [qx, qClip.scale, rx, rClip.scale, sx, constants.ints, kx, kPrev, kConv.weight, dummy, vx, vPrev, vConv.weight, dummy]
+            let ref = runFallback()
+            eval(ref)
+            let p1 = makePrep(1)
+            let p4 = makePrep(4)
+            let o1 = p1(prepInputs)
+            eval(o1)
+            var bitExact = true
+            for i in 0 ..< 7 {
+                let d = (ref[i].view(dtype: .uint16) .!= o1[i].view(dtype: .uint16)).sum()
+                eval(d)
+                if d.item(Int.self) != 0 { bitExact = false; break }
+            }
+            guard bitExact else {
+                lock.withLock { _smallRowsEnabled = false; _smallNsg = 4 }
+                return
+            }
+            eval(p4(prepInputs))
+            let oneCB = GPU.CommandBufferLimits(operations: 2000, megabytes: 1 << 20)
+            func median24(_ body: () -> [MLXArray]) -> Double {
+                var ts: [Double] = []
+                for _ in 0 ..< 3 {
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    GPU.withCommandBufferLimits(oneCB) {
+                        var last: [MLXArray] = []
+                        for _ in 0 ..< 24 { last = body() }
+                        eval(last)
+                    }
+                    ts.append((CFAbsoluteTimeGetCurrent() - t0) * 1000.0)
+                }
+                return ts.sorted()[1]
+            }
+            let tBase = median24(runFallback)
+            let t1 = median24 { p1(prepInputs) }
+            let t4 = median24 { p4(prepInputs) }
+            if min(t1, t4) < tBase {
+                lock.withLock { _smallRowsEnabled = true; _smallNsg = t1 <= t4 ? 1 : 4 }
+            } else {
+                lock.withLock { _smallRowsEnabled = false; _smallNsg = 4 }
+            }
+            Memory.clearCache()
+        }
+    }
+
+    static let decodeTuner = DecodeAutotuner()
+
+    /// One-time load-time 0-ULP autotune for decode `prepareAll` (`L = 1..3`, `nsg = 1` vs `4`).
+    static func tuneDecodeOnce() { decodeTuner.tuneOnce() }
 
     // MARK: - Kernels
 

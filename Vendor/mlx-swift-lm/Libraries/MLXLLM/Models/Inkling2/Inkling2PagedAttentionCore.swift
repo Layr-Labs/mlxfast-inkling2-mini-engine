@@ -52,7 +52,10 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         set { lock.withLock { bucketingSetting = newValue } }
     }
 
-    public init() {}
+    public init() {
+        Inkling2PagedAttention.tuneDecodeOnce()
+        Inkling2ProjectionFusion.tuneDecodeOnce()
+    }
 
     public func attend(
         slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
