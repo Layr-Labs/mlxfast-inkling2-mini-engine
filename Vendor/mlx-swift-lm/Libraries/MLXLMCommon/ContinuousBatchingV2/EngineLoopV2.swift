@@ -1,3 +1,4 @@
+// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's EngineLoopV2.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Copyright © 2026 Eigen Labs.
 //
 // ContinuousBatchingV2 — WS-B: the execution loop.
@@ -3948,8 +3949,20 @@ public final class EngineLoopV2: @unchecked Sendable {
     func eagerCacheInnerState(_ caches: [CBv2AttendingLayerCache]) -> [MLXArray] {
         var result: [MLXArray] = []
         result.reserveCapacity(caches.count * 2)
+        if let bank = cacheProvider as? CBv2LayerCacheBank,
+            let kvs = bank.kvCaches, kvs.count == caches.count
+        {
+            for kv in kvs {
+                let inner = kv.innerState()
+                if !inner.isEmpty { result.append(contentsOf: inner) }
+            }
+            return result
+        }
         for cache in caches {
-            if let inner = (cache as? KVCache)?.innerState(), !inner.isEmpty {
+            if let paged = cache as? PagedLayerCache {
+                let inner = paged.innerState()
+                if !inner.isEmpty { result.append(contentsOf: inner) }
+            } else if let inner = (cache as? KVCache)?.innerState(), !inner.isEmpty {
                 result.append(contentsOf: inner)
             }
         }

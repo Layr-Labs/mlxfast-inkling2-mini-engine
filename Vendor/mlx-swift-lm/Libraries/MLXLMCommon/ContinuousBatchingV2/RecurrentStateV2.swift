@@ -1,3 +1,4 @@
+// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's RecurrentStateV2.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // RecurrentStateV2.swift
 //
 // Request-owned recurrent state for hybrid CBv2 target models. Recurrent
@@ -371,6 +372,9 @@ public final class CBv2RecurrentRequestState {
     private var committedTransitionGeneration: UInt64?
     private var committedTransitionRetainedByteCount = 0
     private var committedTransitionRetainedRoots: [MLXArray] = []
+    /// True when `committed` itself holds the captured verify backing stacks
+    /// (avoiding a 96-element copy + 192 ARC ops per round on the hot path).
+    private var committedTransitionAliasesCommitted = false
 
     @inline(__always)
     private static func sliceLayer(
@@ -384,7 +388,16 @@ public final class CBv2RecurrentRequestState {
     /// What a settled verify window still holds beside the committed state
     /// (its replay inputs, or the kept window's backing) until the next
     /// committed generation or release. Inspection only (allocation checks).
-    public var retainedTransitionArrays: [MLXArray] { committedTransitionRetainedRoots }
+    public var retainedTransitionArrays: [MLXArray] {
+        guard committedTransitionAliasesCommitted else { return committedTransitionRetainedRoots }
+        var roots: [MLXArray] = []
+        roots.reserveCapacity(committed.count * 2)
+        for layer in committed {
+            if let conv = layer.conv { roots.append(conv) }
+            if let ssm = layer.ssm { roots.append(ssm) }
+        }
+        return roots
+    }
     private var pending: [Generation] = []
     private var nextGeneration: UInt64 = 0
     private var bindingOpen = false
@@ -539,7 +552,10 @@ public final class CBv2RecurrentRequestState {
             else { return }
             committedTransitionGeneration = nil
             committedTransitionRetainedByteCount = 0
-            committedTransitionRetainedRoots.removeAll(keepingCapacity: false)
+            committedTransitionAliasesCommitted = false
+            if !committedTransitionRetainedRoots.isEmpty {
+                committedTransitionRetainedRoots.removeAll(keepingCapacity: false)
+            }
         }
         if let captured = first.capturedPositions {
             guard let keep = keepPositions, (1 ... captured).contains(keep) else {
@@ -552,20 +568,14 @@ public final class CBv2RecurrentRequestState {
             committed = first.layers
             committedSliceRange = sliceRange
             if captured > 1 {
-                var retainedRoots: [MLXArray] = []
-                retainedRoots.reserveCapacity(first.layers.count * 2)
-                for layer in first.layers {
-                    if let conv = layer.conv { retainedRoots.append(conv) }
-                    if let ssm = layer.ssm { retainedRoots.append(ssm) }
-                }
                 // MLX slices share their allocation: selecting one prefix does
                 // not release the other positions in the captured backing stack.
-                // Preserve that obligation through rollback of later work, until
-                // a newer committed generation replaces these views or release.
+                // `committed` already retains every conv/ssm root; alias it
+                // lazily in `retainedTransitionArrays`.
                 let (retained, overflow) = byteCount.multipliedReportingOverflow(by: captured - 1)
                 committedTransitionGeneration = generation
                 committedTransitionRetainedByteCount = overflow ? Int.max : retained
-                committedTransitionRetainedRoots = retainedRoots
+                committedTransitionAliasesCommitted = true
             }
         } else if let replay = first.prefixReplay {
             guard let positions = replay.first?.positions,
@@ -652,6 +662,7 @@ public final class CBv2RecurrentRequestState {
         committedSliceRange = nil
         committedTransitionGeneration = nil
         committedTransitionRetainedByteCount = 0
+        committedTransitionAliasesCommitted = false
         committedTransitionRetainedRoots.removeAll(keepingCapacity: false)
         isReleased = true
     }

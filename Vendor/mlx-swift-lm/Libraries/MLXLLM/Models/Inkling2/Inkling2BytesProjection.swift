@@ -1,3 +1,4 @@
+// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's Inkling2BytesProjection.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Lossless 4-bit-exponent BF16 weights inside rowProduct and fused segmented/transformed decode/verify kernels (1 to 8 rows).
 import Foundation
 import MLX
@@ -1245,6 +1246,12 @@ public enum Inkling2BytesProjection {
                     if total * downs[0].dim(1) >= minimumSegmentedElements {
                         candidates.append(downs)
                     }
+                }
+                let md = controllers.mlp.down
+                if md.dtype == .bfloat16 && md.ndim == 2 && md.dim(1) % 32 == 0
+                    && md.dim(0) * md.dim(1) >= minimumSegmentedElements
+                {
+                    candidates.append([md])
                 }
             }
         }

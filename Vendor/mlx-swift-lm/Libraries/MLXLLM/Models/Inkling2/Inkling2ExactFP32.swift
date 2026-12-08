@@ -1,3 +1,4 @@
+// Derived from submission 7bae0c81-4c68-479d-b192-be366c95883d's Inkling2ExactFP32.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Full-FP32 products for Inkling 2 prefill (router logits, message gates,
 // residual-mix scores): a tiled kernel with no TF32, whose per-row result does
 // not depend on how many rows run together or how a prompt is chunked.
@@ -181,7 +182,7 @@ const int tx=int(thread_position_in_threadgroup.x), ty=int(thread_position_in_th
 const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=int(threadgroup_position_in_grid.x)*BN;
 float acc[RM][RN];
 _Pragma("clang loop unroll(full)") for (int i=0; i<RM; ++i) _Pragma("clang loop unroll(full)") for (int j=0; j<RN; ++j) acc[i][j]=0.0f;
-const bool kVec=((K&3)==0)&&((BK&3)==0)&&((reinterpret_cast<ulong>(x)&15ul)==0ul)&&((reinterpret_cast<ulong>(w)&(sizeof(vec<WT,4>)-1ul))==0ul);
+const bool kVec=((K&3)==0)&&((BK&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<XT,4>)-1ul))==0ul)&&((reinterpret_cast<ulong>(w)&(sizeof(vec<WT,4>)-1ul))==0ul);
 if constexpr (RN==1 && BK>=4 && (BK%4==0) && (BM*BK*4+BN*(BK+4)*int(sizeof(WT)))<=32768) {
 constexpr int WSTR=((BK/4)%2==0)?(BK+4):BK, BK4=BK/4;
 constexpr int DBUF=((BM*BK*4+BN*WSTR*int(sizeof(WT)))*2<=32768)?2:1;
@@ -189,10 +190,10 @@ threadgroup float xs[DBUF][BM][BK]; threadgroup WT ws[DBUF][BN][WSTR];
 for (int kb=0, k0=0; k0<K; ++kb, k0+=BK) {
 const int buf=(DBUF==2)?(kb&1):0; const bool fv=kVec&&(k0+BK<=K);
 if (fv) {
-for (int e=tid; e<BM*BK4; e+=NT) { const int r=e/BK4, c=(e%BK4)<<2, gm=m0+r; *(threadgroup float4*)(&xs[buf][r][c])=gm<M?*(const device float4*)(x+size_t(gm)*K+k0+c):float4(0.0f); }
+for (int e=tid; e<BM*BK4; e+=NT) { const int r=e/BK4, c=(e%BK4)<<2, gm=m0+r; const vec<XT,4> vx=gm<M?*(const device vec<XT,4>*)(x+size_t(gm)*K+k0+c):vec<XT,4>(XT(0)); *(threadgroup float4*)(&xs[buf][r][c])=float4(static_cast<float>(vx[0]),static_cast<float>(vx[1]),static_cast<float>(vx[2]),static_cast<float>(vx[3])); }
 for (int e=tid; e<BN*BK4; e+=NT) { const int r=e/BK4, c=(e%BK4)<<2, gn=n0+r; *(threadgroup vec<WT,4>*)(&ws[buf][r][c])=gn<N?*(const device vec<WT,4>*)(w+size_t(gn)*K+k0+c):vec<WT,4>(WT(0)); }
 } else {
-for (int e=tid; e<BM*BK; e+=NT) { const int r=e/BK, c=e%BK, gm=m0+r, gk=k0+c; xs[buf][r][c]=(gm<M&&gk<K)?x[size_t(gm)*K+gk]:0.0f; }
+for (int e=tid; e<BM*BK; e+=NT) { const int r=e/BK, c=e%BK, gm=m0+r, gk=k0+c; xs[buf][r][c]=(gm<M&&gk<K)?static_cast<float>(x[size_t(gm)*K+gk]):0.0f; }
 for (int e=tid; e<BN*BK; e+=NT) { const int r=e/BK, c=e%BK, gn=n0+r, gk=k0+c; ws[buf][r][c]=(gn<N&&gk<K)?w[size_t(gn)*K+gk]:WT(0); }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -222,12 +223,12 @@ for (int kb=0, k0=0; k0<K; ++kb, k0+=BK) {
 const int buf=(DBUF==2)?(kb&1):0; bool lv=false;
 if constexpr (BK>=4&&(BK%4==0)) { if (kVec&&k0+BK<=K) {
 constexpr int BK4=BK/4;
-for (int e=tid; e<BM*BK4; e+=NT) { const int r=e/BK4, c=(e%BK4)<<2, gm=m0+r; const float4 vx=gm<M?*(const device float4*)(x+size_t(gm)*K+k0+c):float4(0.0f); xs[buf][c][r]=vx.x; xs[buf][c+1][r]=vx.y; xs[buf][c+2][r]=vx.z; xs[buf][c+3][r]=vx.w; }
+for (int e=tid; e<BM*BK4; e+=NT) { const int r=e/BK4, c=(e%BK4)<<2, gm=m0+r; const vec<XT,4> vx=gm<M?*(const device vec<XT,4>*)(x+size_t(gm)*K+k0+c):vec<XT,4>(XT(0)); xs[buf][c][r]=static_cast<float>(vx[0]); xs[buf][c+1][r]=static_cast<float>(vx[1]); xs[buf][c+2][r]=static_cast<float>(vx[2]); xs[buf][c+3][r]=static_cast<float>(vx[3]); }
 for (int e=tid; e<BN*BK4; e+=NT) { const int r=e/BK4, c=(e%BK4)<<2, gn=n0+r; const vec<WT,4> vw=gn<N?*(const device vec<WT,4>*)(w+size_t(gn)*K+k0+c):vec<WT,4>(WT(0)); ws[buf][c][r]=float(vw[0]); ws[buf][c+1][r]=float(vw[1]); ws[buf][c+2][r]=float(vw[2]); ws[buf][c+3][r]=float(vw[3]); }
 lv=true;
 } }
 if (!lv) {
-for (int e=tid; e<BM*BK; e+=NT) { const int r=e/BK, c=e%BK, gm=m0+r, gk=k0+c; xs[buf][c][r]=(gm<M&&gk<K)?x[size_t(gm)*K+gk]:0.0f; }
+for (int e=tid; e<BM*BK; e+=NT) { const int r=e/BK, c=e%BK, gm=m0+r, gk=k0+c; xs[buf][c][r]=(gm<M&&gk<K)?static_cast<float>(x[size_t(gm)*K+gk]):0.0f; }
 for (int e=tid; e<BN*BK; e+=NT) { const int r=e/BK, c=e%BK, gn=n0+r, gk=k0+c; ws[buf][c][r]=(gn<N&&gk<K)?float(w[size_t(gn)*K+gk]):0.0f; }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -260,6 +261,7 @@ _Pragma("clang loop unroll(full)") for (int j=0; j<RN; ++j) { const int gn=n0+tx
         let rows: Int
         let outputs: Int
         let weightType: DType
+        let inputType: DType
     }
 
     /// BF16 copies of already-evaluated FP32 weights whose values round-trip
@@ -319,19 +321,20 @@ _Pragma("clang loop unroll(full)") for (int j=0; j<RN; ++j) { const int gn=n0+tx
     private static let launches = Launches()
 
     /// `matmul` on `tile`: the same bits as the 64 x 64 kernel. Accepts `.float32`
-    /// or exact `.bfloat16` weights (widened to FP32 on load).
+    /// or exact `.bfloat16` weights, and FP32 or BF16 `x` (both widened to FP32 on load).
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray, tile: Tile) -> MLXArray {
         let weight = exactWeight(w)
         let m = x.dim(0)
         let n = weight.dim(0)
         let (tx, ty) = tile.threads
         let launch = launches.launch(
-            LaunchKey(tile: tile, rows: m, outputs: n, weightType: weight.dtype)
+            LaunchKey(tile: tile, rows: m, outputs: n, weightType: weight.dtype, inputType: x.dtype)
         ) {
             tiledKernel.prepare(
                 template: [
                     ("BM", tile.rows), ("BN", tile.columns), ("BK", tile.depth),
                     ("RM", tile.threadRows), ("RN", tile.threadColumns), ("WT", weight.dtype),
+                    ("XT", x.dtype),
                 ],
                 grid: (
                     ((n + tile.columns - 1) / tile.columns) * tx,
@@ -342,7 +345,7 @@ _Pragma("clang loop unroll(full)") for (int j=0; j<RN; ++j) { const int gn=n0+tx
         return launch([x, weight])[0]
     }
 
-    /// `x` `[M, K]` FP32, `w` `[N, K]` FP32 or exact BF16. Returns `[M, N]` FP32.
+    /// `x` `[M, K]` FP32 or BF16, `w` `[N, K]` FP32 or exact BF16. Returns `[M, N]` FP32.
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray {
         let m = x.dim(0)
         let n = w.dim(0)
@@ -352,7 +355,7 @@ _Pragma("clang loop unroll(full)") for (int j=0; j<RN; ++j) { const int gn=n0+tx
         }
         let weight = exactWeight(w)
         return kernel(
-            [x, weight],
+            [x.dtype == .float32 ? x : x.asType(.float32), weight],
             template: [("WT", weight.dtype)],
             grid: (((n + 63) / 64) * 16, ((m + 63) / 64) * 16, 1), threadGroup: (16, 16, 1),
             outputShapes: [[m, n]], outputDTypes: [.float32]

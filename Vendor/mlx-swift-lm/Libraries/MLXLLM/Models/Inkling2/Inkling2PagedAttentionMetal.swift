@@ -1,3 +1,4 @@
+// Derived from submission 7bae0c81-4c68-479d-b192-be366c95883d's Inkling2PagedAttentionMetal.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Copyright © 2026 Eigen Labs.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -558,6 +559,26 @@ enum Inkling2PagedAttentionMetal {
             constexpr int V = sizeof(T) == 2 ? 8 : 4;
             constexpr int DV = D / V;
             const int total = (i1 - i0 + 1) * DV;
+            const int p0 = (qstart + i0) / S;
+            const int p1 = (qstart + i1) / S;
+            if (p0 == p1) {
+                const int entry = table[p0 % tlen];
+                if (!pages.holds(entry)) return;
+                device T* kp = const_cast<device T*>(pages.key_page(entry)) + (size_t)kvh * S * D;
+                device T* vp = const_cast<device T*>(pages.value_page(entry)) + (size_t)kvh * S * D;
+                const int slot0 = (qstart + i0) % S;
+                for (int idx = (int)tid; idx < total; idx += TGT) {
+                    const int di = idx / DV;
+                    const int e = (idx % DV) * V;
+                    const size_t dst = (size_t)(slot0 + di) * D + e;
+                    const size_t src = (size_t)io_row<TM>(b, kvh, i0 + di, KVH, L) * D + e;
+                    *reinterpret_cast<device uint4*>(kp + dst) =
+                        *reinterpret_cast<const device uint4*>(knew + src);
+                    *reinterpret_cast<device uint4*>(vp + dst) =
+                        *reinterpret_cast<const device uint4*>(vnew + src);
+                }
+                return;
+            }
             for (int idx = (int)tid; idx < total; idx += TGT) {
                 const int i = i0 + idx / DV;
                 const int e = (idx % DV) * V;
@@ -1050,9 +1071,10 @@ enum Inkling2PagedAttentionMetal {
             constexpr int BK = 32;              // keys per tile
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = thread_position_in_threadgroup.x;
             const int L = TM ? q_shape[1] : q_shape[2];
             const int QH = TM ? q_shape[2] : q_shape[1];
-            const int KVH = TM ? knew_shape[2] : knew_shape[1];
+            const int KVH = QH / GQA;
             PAGES_DECL
             const int NQT = (L + QPT - 1) / QPT;
             const uint tg = threadgroup_position_in_grid.x;
@@ -1073,6 +1095,11 @@ enum Inkling2PagedAttentionMetal {
             if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0
                 && thread_position_in_grid.z == 0) {
                 fence[0] = wfence[0] + 1;
+            }
+            if (HAS_WRITE) {
+                ink2::write_new_tokens<T, S, D, 32 * NS, TM>(
+                    b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, int(tlen), qstart,
+                    pages, tid);
             }
             const int pair0 = (int)sg * 16;
             if (pair0 >= pairs) return;

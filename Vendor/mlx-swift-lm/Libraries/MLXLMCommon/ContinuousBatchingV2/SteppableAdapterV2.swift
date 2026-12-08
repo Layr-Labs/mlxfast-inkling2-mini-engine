@@ -1,3 +1,4 @@
+// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's SteppableAdapterV2.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // SteppableAdapterV2.swift
 //
 // Bridges WS-F's model v2 branches into the engine's `CBv2SteppableModel`
@@ -47,14 +48,20 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
     }
 
     private func asKVCaches(_ caches: [CBv2AttendingLayerCache]) -> [KVCache] {
-        caches.map { cache -> KVCache in
-            guard let kv = cache as? KVCache else {
+        var result: [KVCache] = []
+        result.reserveCapacity(caches.count)
+        for cache in caches {
+            if let paged = cache as? PagedLayerCache {
+                result.append(paged)
+            } else if let kv = cache as? KVCache {
+                result.append(kv)
+            } else {
                 fatalError(
                     "CBv2 layer cache \(type(of: cache)) must conform to KVCache to drive "
                         + "\(type(of: model)) through callAsFunction(_:cache:)")
             }
-            return kv
         }
+        return result
     }
 }
 

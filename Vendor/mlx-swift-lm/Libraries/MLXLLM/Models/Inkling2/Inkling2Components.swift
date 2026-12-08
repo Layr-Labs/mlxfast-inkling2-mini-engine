@@ -1,3 +1,4 @@
+// Derived from submission 7bae0c81-4c68-479d-b192-be366c95883d's Inkling2Components.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 building blocks. Reference: transformers PR 51050
 // `modeling_inkling2_loop.py` (Apache-2.0). Dtypes follow the reference: the
 // residual stream between layers is the model dtype, the mixes, gates,
@@ -322,7 +323,8 @@ final class Inkling2MessageAttentionResidual: Module {
     /// prefill mix kernel computes each query independently), without the
     /// `[..., loop layers, 4, hidden]` tensor.
     func callAsFunction(layer: Int, blocks: [MLXArray], partial: MLXArray) -> MLXArray {
-        inkling2AttentionResidual(queries: query[layer], blocks: blocks, partial: partial)
+        inkling2AttentionResidual(
+            queries: query[layer ..< layer + 1].squeezed(axis: 0), blocks: blocks, partial: partial)
     }
 
     /// Messages of every loop layer at once: `[..., loop layers, 4, hidden]` FP32.

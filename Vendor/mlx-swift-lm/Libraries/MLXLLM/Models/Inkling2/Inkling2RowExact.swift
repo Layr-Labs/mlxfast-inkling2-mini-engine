@@ -1,3 +1,4 @@
+// Derived from submission 7bae0c81-4c68-479d-b192-be366c95883d's Inkling2RowExact.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Row-exact projections for Inkling 2 decode and verify steps.
 import Foundation
 import MLX
@@ -54,8 +55,10 @@ enum Inkling2RowExact {
         // Narrow products (the residual-mix scores, N <= 3) stay on the gemv,
         // which streams their rows faster than a 64-column tile.
         if !active, Inkling2ExactFP32.active, w.dim(0) >= 16 {
+            // BF16 rows are widened on load (exact), with no separate FP32 copy.
+            let xin = x.dtype == .bfloat16 ? x : x.asType(.float32)
             return Inkling2ExactFP32.matmul(
-                x.asType(.float32).reshaped(rows, k), transposedWeight: w.asType(.float32)
+                xin.reshaped(rows, k), transposedWeight: w.asType(.float32)
             ).reshaped(Array(shape.dropLast()) + [w.dim(0)])
         }
         let y = MLX.matmul(
