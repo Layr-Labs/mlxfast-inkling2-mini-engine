@@ -1054,6 +1054,32 @@ enum Inkling2PagedAttentionMetal {
             }
             return v;
         }
+
+        // Keep K, V and the bias scratch disjoint so their original order and
+        // lifetimes do not have to change. Eight padding elements preserve
+        // vector alignment while avoiding a power-of-two row stride.
+        template <typename T, int D, int BK>
+        struct DensePrefillKVTile {
+            static constexpr int pitch = D / 4 + 2;
+            static constexpr int size = BK * pitch;
+            threadgroup vec<T, 4>* keys;
+            threadgroup vec<T, 4>* values;
+
+            template <int Threads>
+            void stage(const device T* k, const device T* v, int first, int stride, uint tid) const {
+                constexpr int width = D / 4;
+                for (int i = int(tid); i < BK * width; i += Threads) {
+                    const int row = i / width, col = i % width;
+                    const size_t src = size_t(first + row) * stride + col * 4;
+                    const int dst = row * pitch + col;
+                    keys[dst] = *reinterpret_cast<const device vec<T, 4>*>(k + src);
+                    values[dst] = *reinterpret_cast<const device vec<T, 4>*>(v + src);
+                }
+            }
+
+            vec<T, 4> key(int row, int col) const { return keys[row * pitch + col / 4]; }
+            vec<T, 4> value(int row, int col) const { return values[row * pitch + col / 4]; }
+        };
         }  // namespace na
 
         """#
@@ -1066,8 +1092,18 @@ enum Inkling2PagedAttentionMetal {
     /// only on its own inputs and position: chunk- and batch-invariant, not
     /// bit-equal to the decode/verify kernels.
     static let prefillBody = #"""
+            // The host proves all 32-key tiles are dense and all query lanes
+            // are present. Cache writes and the write fence use the same path.
             constexpr int NF = D / 16;          // dim fragments
             constexpr int BK = 32;              // keys per tile
+            using KVTile = na::DensePrefillKVTile<T, D, BK>;
+            // A 16-pair GQA3 fragment spans at most six query positions. A
+            // 32-key tile and up to three alignment columns need only 40.
+            constexpr int BIAS_COLS = COOPERATIVE_KV && QPT == 32 ? 40 : 48;
+            static_assert(!COOPERATIVE_KV || (DENSE_PREFILL && GQA == 3 && D == 128 && S == 16 && sizeof(T) == 2
+                && ((QPT == 16 && NS == 3) || (QPT == 32 && NS == 6))), "cooperative K/V needs uniform full tiles");
+            static_assert(!COOPERATIVE_KV || (NS * 16 * BIAS_COLS * sizeof(float)
+                + 2 * KVTile::size * sizeof(vec<T, 4>) <= 32 * 1024), "prefill scratch exceeds 32 KiB");
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tid = thread_position_in_threadgroup.x;
@@ -1075,7 +1111,7 @@ enum Inkling2PagedAttentionMetal {
             const int QH = TM ? q_shape[2] : q_shape[1];
             const int KVH = QH / GQA;
             PAGES_DECL
-            const int NQT = (L + QPT - 1) / QPT;
+            const int NQT = DENSE_PREFILL ? L / QPT : (L + QPT - 1) / QPT;
             const uint tg = threadgroup_position_in_grid.x;
             const uint qt_idx = tg / uint(KVH);
             const int qt = NQT - 1 - int(qt_idx);
@@ -1089,19 +1125,28 @@ enum Inkling2PagedAttentionMetal {
             const int window = info[3];
             const float scale_log2e = as_type<float>(info[4]);
             const int i0 = qt * QPT;
-            const int i1 = min(L, i0 + QPT) - 1;
+            const int i1 = (DENSE_PREFILL ? i0 + QPT : min(L, i0 + QPT)) - 1;
             const int pairs = (i1 - i0 + 1) * GQA;
             if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0
                 && thread_position_in_grid.z == 0) {
                 fence[0] = wfence[0] + 1;
             }
             if (HAS_WRITE) {
-                ink2::write_new_tokens<T, S, D, 32 * NS, TM>(
-                    b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, int(tlen), qstart,
-                    pages, tid);
+                if constexpr (COOPERATIVE_KV && QPT == 32) {
+                    // Keep the same one-page writer for each original half.
+                    constexpr int halfThreads = 32 * 3;
+                    const int first = i0 + int(tid / halfThreads) * S;
+                    ink2::write_new_tokens<T, S, D, halfThreads, TM>(
+                        b, kvh, KVH, L, first, first + S - 1, knew, vnew, tables + (size_t)b * maxp,
+                        int(tlen), qstart, pages, tid % halfThreads);
+                } else {
+                    ink2::write_new_tokens<T, S, D, 32 * NS, TM>(
+                        b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, int(tlen), qstart,
+                        pages, tid);
+                }
             }
             const int pair0 = (int)sg * 16;
-            if (pair0 >= pairs) return;
+            if (!DENSE_PREFILL && pair0 >= pairs) return;
             const short2 fc = na::coord(lane);
             // Compact per-thread row indices (streams Q/rel from L1 instead of holding qf[NF] across loop).
             uint qrow[2];
@@ -1109,35 +1154,44 @@ enum Inkling2PagedAttentionMetal {
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < 2; r++) {
                 const int pair = pair0 + fc.y + r * 8;
-                const bool pres = pair < pairs;
+                const bool pres = DENSE_PREFILL || pair < pairs;
                 const int ir = i0 + pair / GQA;
                 const int hr = kvh * GQA + pair % GQA;
                 qpos[r] = pres ? qstart + ir : -1;
                 qrow[r] = pres ? ink2::io_row<TM>(b, hr, ir, QH, L) : 0u;
             }
             // Block range: the union of the rows' key ranges.
-            const int last_pair = min(pair0 + 15, pairs - 1);
+            const int last_pair = DENSE_PREFILL ? pair0 + 15 : min(pair0 + 15, pairs - 1);
             const int qfirst = qstart + i0 + pair0 / GQA;
             const int qlast = qstart + i0 + last_pair / GQA;
-            const int kmin = ink2::lowest_key(qfirst, base, window);
+            const int kmin = DENSE_PREFILL ? 0 : ink2::lowest_key(qfirst, base, window);
             // Keys every present row attends: tiles inside need no masking.
-            const int kall_lo = ink2::lowest_key(qlast, base, window);
+            const int kall_lo = DENSE_PREFILL ? 0 : ink2::lowest_key(qlast, base, window);
             const int kall_hi = qfirst;
             vec<float, 8> o[NF];
             _Pragma("clang loop unroll(full)")
             for (int c = 0; c < NF; c++) o[c] = 0.0f;
             float m[2] = {-FLT_MAX, -FLT_MAX};
             float l[2] = {0.0f, 0.0f};
-            threadgroup float scratch_all[NS * 16 * 48];
-            threadgroup float* scratch = scratch_all + sg * 16 * 48;
+            threadgroup float scratch_all[NS * 16 * BIAS_COLS];
+            threadgroup float* scratch = scratch_all + sg * 16 * BIAS_COLS;
+            threadgroup vec<T, 4> staged_keys[COOPERATIVE_KV ? KVTile::size : 1];
+            threadgroup vec<T, 4> staged_values[COOPERATIVE_KV ? KVTile::size : 1];
+            const KVTile staged{staged_keys, staged_values};
             const device int32_t* table = tables + (size_t)b * maxp;
             const size_t head = (size_t)kvh * S * D;
             const int dense_stride = TM ? KVH * D : D;
             const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const int k_beg = (kmin / BK) * BK;
+            // QPT divides BK and every row is live. All three simdgroups in
+            // this query tile reach the same whole key tile before exiting.
+            const int last_key = COOPERATIVE_KV ? (i0 / BK) * BK : qlast;
             uint pg_cur = (tlen > 0u) ? ((uint(k_beg) / uint(S)) % tlen) : 0u;
-            for (int k0 = k_beg; k0 <= qlast; k0 += BK) {
+            for (int k0 = k_beg; k0 <= last_key; k0 += BK) {
+                if constexpr (COOPERATIVE_KV) {
+                    staged.template stage<32 * NS>(kn, vn, k0 - qstart, dense_stride, tid);
+                }
                 const uint pg_next = (pg_cur + 1u < tlen) ? (pg_cur + 1u) : 0u;
                 const bool interior = k0 >= kall_lo && k0 >= base && k0 + BK - 1 <= kall_hi;
                 // Relative bias FIRST (disjoint register lifetime from QK scores s0/s1; skips dead bi==0 half).
@@ -1153,7 +1207,7 @@ enum Inkling2PagedAttentionMetal {
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) {
                             const int t = fc.x + e;
-                            rf[r * 4 + e] = (qpos[r] >= 0 && t < DREL) ? rel[(size_t)qrow[r] * DREL + t] : T(0);
+                            rf[r * 4 + e] = ((DENSE_PREFILL || qpos[r] >= 0) && t < DREL) ? rel[(size_t)qrow[r] * DREL + t] : T(0);
                         }
                     }
                     const int nbi = ((dspan >= 32) && (dbase + 32 < REL)) ? 2 : 1;
@@ -1177,18 +1231,23 @@ enum Inkling2PagedAttentionMetal {
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
                             const int row = fc.y + r * 8;
-                            *reinterpret_cast<threadgroup float4*>(scratch + row * 48 + off + fc.x) =
-                                float4(a0[r * 4], a0[r * 4 + 1], a0[r * 4 + 2], a0[r * 4 + 3]);
+                            if (BIAS_COLS == 48 || off + fc.x < BIAS_COLS) {
+                                *reinterpret_cast<threadgroup float4*>(scratch + row * BIAS_COLS + off + fc.x) =
+                                    float4(a0[r * 4], a0[r * 4 + 1], a0[r * 4 + 2], a0[r * 4 + 3]);
+                            }
                             if (bi == 0) {
-                                *reinterpret_cast<threadgroup float4*>(scratch + row * 48 + 16 + fc.x) =
+                                *reinterpret_cast<threadgroup float4*>(scratch + row * BIAS_COLS + 16 + fc.x) =
                                     float4(a1[r * 4], a1[r * 4 + 1], a1[r * 4 + 2], a1[r * 4 + 3]);
                             }
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
+                if constexpr (COOPERATIVE_KV) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
                 // S = Q K^T over 32 keys (uniform page bases, zero inner-loop divisions, hoisted uniform_kv).
-                const bool fast_dense = (k0 >= max(kmin, qstart) && k0 + BK - 1 < qstart + L);
+                const bool fast_dense = DENSE_PREFILL || (k0 >= max(kmin, qstart) && k0 + BK - 1 < qstart + L);
                 const bool fast_cached = (!fast_dense && k0 >= kmin && k0 + BK - 1 < qstart);
                 int ea = 0, eb = 0;
                 const device T* kpg0;
@@ -1216,9 +1275,11 @@ enum Inkling2PagedAttentionMetal {
                         vec<T, 8> qc, ka, kb;
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
-                            const vec<T, 4> qv = (qpos[r] >= 0) ? *reinterpret_cast<const device vec<T, 4>*>(q + (size_t)qrow[r] * D + co + fc.x) : vec<T, 4>(0);
-                            const vec<T, 4> x = *reinterpret_cast<const device vec<T, 4>*>(kp0 + r * s8 + co);
-                            const vec<T, 4> y = *reinterpret_cast<const device vec<T, 4>*>(kp2 + r * s8 + co);
+                            const vec<T, 4> qv = (DENSE_PREFILL || qpos[r] >= 0) ? *reinterpret_cast<const device vec<T, 4>*>(q + (size_t)qrow[r] * D + co + fc.x) : vec<T, 4>(0);
+                            const vec<T, 4> x = COOPERATIVE_KV ? staged.key(fc.y + r * 8, co + fc.x)
+                                : *reinterpret_cast<const device vec<T, 4>*>(kp0 + r * s8 + co);
+                            const vec<T, 4> y = COOPERATIVE_KV ? staged.key(16 + fc.y + r * 8, co + fc.x)
+                                : *reinterpret_cast<const device vec<T, 4>*>(kp2 + r * s8 + co);
                             _Pragma("clang loop unroll(full)")
                             for (int e = 0; e < 4; e++) { qc[r * 4 + e] = qv[e]; ka[r * 4 + e] = x[e]; kb[r * 4 + e] = y[e]; }
                         }
@@ -1231,7 +1292,7 @@ enum Inkling2PagedAttentionMetal {
                         vec<T, 8> qc, ka, kb;
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
-                            const vec<T, 4> qv = (qpos[r] >= 0) ? *reinterpret_cast<const device vec<T, 4>*>(q + (size_t)qrow[r] * D + co + fc.x) : vec<T, 4>(0);
+                            const vec<T, 4> qv = (DENSE_PREFILL || qpos[r] >= 0) ? *reinterpret_cast<const device vec<T, 4>*>(q + (size_t)qrow[r] * D + co + fc.x) : vec<T, 4>(0);
                             const int pA = k0 + fc.y + r * 8;
                             const int pB = pA + 16;
                             const vec<T, 4> x = (pA >= kmin && pA < qstart + L)
@@ -1256,8 +1317,8 @@ enum Inkling2PagedAttentionMetal {
                         for (int e = 0; e < 4; e++) {
                             const int dA = qpos[r] - (k0 + fc.x + e);
                             const int dB = dA - 16;
-                            if (uint(dA) < uint(REL)) s0[r * 4 + e] += scratch[(fc.y + r * 8) * 48 + clamp(dA - dbase, 0, 47)] * na::kLog2e;
-                            if (uint(dB) < uint(REL)) s1[r * 4 + e] += scratch[(fc.y + r * 8) * 48 + clamp(dB - dbase, 0, 47)] * na::kLog2e;
+                            if (uint(dA) < uint(REL)) s0[r * 4 + e] += scratch[(fc.y + r * 8) * BIAS_COLS + clamp(dA - dbase, 0, BIAS_COLS - 1)] * na::kLog2e;
+                            if (uint(dB) < uint(REL)) s1[r * 4 + e] += scratch[(fc.y + r * 8) * BIAS_COLS + clamp(dB - dbase, 0, BIAS_COLS - 1)] * na::kLog2e;
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -1265,13 +1326,13 @@ enum Inkling2PagedAttentionMetal {
                 if (!interior) {
                     _Pragma("clang loop unroll(full)")
                     for (int r = 0; r < 2; r++) {
-                        const int lor = qpos[r] >= 0 ? ink2::lowest_key(qpos[r], base, window) : 0x7fffffff;
+                        const int lor = DENSE_PREFILL ? 0 : (qpos[r] >= 0 ? ink2::lowest_key(qpos[r], base, window) : 0x7fffffff);
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) {
                             const int kA = k0 + fc.x + e;
                             const int kB = kA + 16;
-                            const bool okA = qpos[r] >= 0 && kA >= lor && kA <= qpos[r];
-                            const bool okB = qpos[r] >= 0 && kB >= lor && kB <= qpos[r];
+                            const bool okA = (DENSE_PREFILL || (qpos[r] >= 0 && kA >= lor)) && kA <= qpos[r];
+                            const bool okB = (DENSE_PREFILL || (qpos[r] >= 0 && kB >= lor)) && kB <= qpos[r];
                             s0[r * 4 + e] = okA ? s0[r * 4 + e] : -INFINITY;
                             s1[r * 4 + e] = okB ? s1[r * 4 + e] : -INFINITY;
                         }
@@ -1334,10 +1395,15 @@ enum Inkling2PagedAttentionMetal {
                         for (int kh = 0; kh < 2; kh++) {
                             const device T* v0 = (kh == 0 ? vp0 : vp2);
                             const device T* v1 = v0 + s8;
-                            const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(v0 + c * 16);
-                            const vec<T, 4> y0 = *reinterpret_cast<const device vec<T, 4>*>(v0 + (c + 1) * 16);
-                            const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(v1 + c * 16);
-                            const vec<T, 4> y1 = *reinterpret_cast<const device vec<T, 4>*>(v1 + (c + 1) * 16);
+                            const int row = kh * 16 + fc.y;
+                            const vec<T, 4> x0 = COOPERATIVE_KV ? staged.value(row, c * 16 + fc.x)
+                                : *reinterpret_cast<const device vec<T, 4>*>(v0 + c * 16);
+                            const vec<T, 4> y0 = COOPERATIVE_KV ? staged.value(row, (c + 1) * 16 + fc.x)
+                                : *reinterpret_cast<const device vec<T, 4>*>(v0 + (c + 1) * 16);
+                            const vec<T, 4> x1 = COOPERATIVE_KV ? staged.value(row + 8, c * 16 + fc.x)
+                                : *reinterpret_cast<const device vec<T, 4>*>(v1 + c * 16);
+                            const vec<T, 4> y1 = COOPERATIVE_KV ? staged.value(row + 8, (c + 1) * 16 + fc.x)
+                                : *reinterpret_cast<const device vec<T, 4>*>(v1 + (c + 1) * 16);
                             vec<T, 8> va, vb;
                             _Pragma("clang loop unroll(full)")
                             for (int e = 0; e < 4; e++) { va[e] = x0[e]; va[4 + e] = x1[e]; vb[e] = y0[e]; vb[4 + e] = y1[e]; }
@@ -1369,12 +1435,17 @@ enum Inkling2PagedAttentionMetal {
                         }
                     }
                 }
+                if (COOPERATIVE_KV && k0 < last_key) {
+                    // K and V can be overwritten after every simdgroup has
+                    // consumed both. No reuse after the final tile.
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
                 pg_cur = (pg_next + 1u < tlen) ? (pg_next + 1u) : 0u;
             }
             _Pragma("clang loop unroll(full)")
             for (int r = 0; r < 2; r++) {
                 const int pair = pair0 + fc.y + r * 8;
-                if (pair >= pairs) continue;
+                if (!DENSE_PREFILL && pair >= pairs) continue;
                 const int ir = i0 + pair / GQA;
                 const int hr = kvh * GQA + pair % GQA;
                 const float2 f = ink2::sink_factors(m[r], l[r], float(sinks[ink2::io_row<TM>(b, hr, ir, QH, L)]));
