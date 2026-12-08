@@ -300,7 +300,7 @@ final class PagedKVGroup {
 
     func prepareGrowth(
         _ plan: GrowthPlan, evaluate: (MLXArray) throws -> Void,
-        admission: AdmissionV2? = nil, hostZeroed: Bool = false
+        admission: AdmissionV2? = nil, hostZeroed: Bool = false, stepperParked: Bool = false
     ) throws
         -> PreparedGrowth
     {
@@ -317,7 +317,7 @@ final class PagedKVGroup {
         for index in plan.segmentIDs {
             let segment = try growthSegment(
                 index: index, layout: plan.layout, evaluate: evaluate,
-                admission: admission, hostZeroed: hostZeroed)
+                admission: admission, hostZeroed: hostZeroed, stepperParked: stepperParked)
             replacement[index] = segment
             counts[segment.pages.lowerBound] = 1
             free.addFresh(segment.pages.dropFirst().lazy.map { Int32($0) })
@@ -531,6 +531,14 @@ final class PagedKVGroup {
         retainedSegmentBytes = 0
     }
 
+    /// Hands every parked backing to the caller (a dying stepper pool).
+    func takeRetainedSegments() -> [PagedKVSegment] {
+        let parked = retainedSegments.values.flatMap { $0 }
+        retainedSegments.removeAll()
+        retainedSegmentBytes = 0
+        return parked
+    }
+
     /// A parked backing of the same size class is reinstalled under the new
     /// range (no KV copy, fill or fence); otherwise allocate a new segment.
     /// Its stale pages are no different from recycled free pages: every read
@@ -538,9 +546,17 @@ final class PagedKVGroup {
     /// written.
     private func growthSegment(
         index: Int, layout: PagedKVSegmentLayout, evaluate: (MLXArray) throws -> Void,
-        admission: AdmissionV2?, hostZeroed: Bool = false
+        admission: AdmissionV2?, hostZeroed: Bool = false, stepperParked: Bool = false
     ) throws -> PagedKVSegment {
         let usable = layout.range(index).count - 1
+        // A standalone stepper pool first takes a backing parked by a dead stepper
+        // pool (`CBv2StepperSegmentPool`), same group key and size class.
+        if stepperParked, admission == nil, CBv2StepperSegmentPool.enabled,
+            let parked = CBv2StepperSegmentPool.withdraw(
+                group: key, pageSize: pageSize, pages: layout.range(index).count)
+        {
+            return PagedKVSegment(rebasing: parked, index: index, layout: layout)
+        }
         if let parked = retainedSegments[usable]?.popLast() {
             if retainedSegments[usable]?.isEmpty == true { retainedSegments[usable] = nil }
             retainedSegmentBytes -= parked.allocatedBytes
