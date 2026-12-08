@@ -35,10 +35,14 @@ public final class Inkling2BytesRows: @unchecked Sendable {
     }
 
     public convenience init(_ weight: MLXArray) throws {
+        try self.init(weight, buildTile: true)
+    }
+
+    convenience init(_ weight: MLXArray, buildTile: Bool) throws {
         guard weight.ndim == 2, weight.dtype == .bfloat16, weight.dim(1) % 32 == 0 else {
             throw Inkling2Bytes.Failure.unsupported("coded rows need bf16 [N, K], K % 32 == 0")
         }
-        guard let built = Self.encodeBatch([weight])[0] else {
+        guard let built = Self.encodeBatch([weight], buildTileMask: [buildTile])[0] else {
             throw Inkling2Bytes.Failure.notExact("coded rows [\(weight.dim(0)), \(weight.dim(1))]")
         }
         self.init(
@@ -69,7 +73,9 @@ public final class Inkling2BytesRows: @unchecked Sendable {
 
     /// Encodes and bit-verifies a batch of BF16 `[N, K]` matrices on the GPU using zero-template
     /// Metal kernels and 3 batched syncs per chunk (12 matrices per chunk to bound temp memory).
-    fileprivate static func encodeBatch(_ weights: [MLXArray]) -> [Inkling2BytesRows?] {
+    fileprivate static func encodeBatch(
+        _ weights: [MLXArray], buildTileMask: [Bool]? = nil
+    ) -> [Inkling2BytesRows?] {
         var results = [Inkling2BytesRows?](repeating: nil, count: weights.count)
         let chunkSize = 12
         var start = 0
@@ -170,7 +176,11 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 let ok = all(decoded .== p.item.w16)
                 var packedTile: MLXArray? = nil
                 var tileMM: MLXArray? = nil
-                if Inkling2BytesProjection.tileEnabled && n >= 4096 && n % 8 == 0 {
+                let wantTile = buildTileMask?[p.item.index] ?? true
+                // Record tile threshold kept (n >= 4096): the decode-side tile-k4 widening
+                // from b251148e is intentionally excluded; the mask only lets the prefill
+                // unembedding skip the tile build.
+                if wantTile && Inkling2BytesProjection.tileEnabled && n >= 4096 && n % 8 == 0 {
                     let nsb = k / 32
                     let totalSteps = (n / 8) * nsb
                     let tileGrid = ((totalSteps * 32 + 255) / 256) * 256
@@ -783,6 +793,72 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
             }
             """)
+
+    /// 0-ULP bit-exact 1-row lossless `k4` GEMV for prefill unembedding (`lm_head`):
+    /// matches MLX `gemv_bfloat16_bm8_bn1_sm1_sn32_tm4_tn4` FP32 K-order (`BM=8, TM=2, PF=2`, 36 GPR, 0 B spill).
+    fileprivate static let prefillGemvKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_prefill_gemv",
+        inputNames: ["x", "packed", "esc", "offs"],
+        outputNames: ["out"],
+        source: """
+constexpr int NSB = K / 32, ROW_STRIDE = NSB * 12, N_ITER = K / 128;
+const uint lane = thread_index_in_simdgroup, simd_gid = simdgroup_index_in_threadgroup;
+int out_row = int(threadgroup_position_in_grid.x) * 16 + int(simd_gid) * 2;
+if (out_row >= N) return;
+out_row = (out_row + 2 <= N) ? out_row : (N - 2);
+const uint sbInIter = lane >> 3, sub = (lane >> 1) & 3u, hi = lane & 1u;
+const uint smOff = sbInIter * 12u + sub * 2u + hi, cdOff = sbInIter * 12u + 8u + sub;
+const device uint* r0 = packed + size_t(out_row) * ROW_STRIDE;
+const device uint* r1 = r0 + ROW_STRIDE;
+uint sm0 = r0[smOff], cd0 = r0[cdOff], sm1 = r1[smOff], cd1 = r1[cdOff];
+float a0 = 0.0f, a1 = 0.0f;
+const uint b2 = (uint(BASE) * 0x10001u) << 7;
+#pragma clang loop unroll(disable)
+for (int i = 0; i < N_ITER; i++) {
+    const uint col0 = uint(i) * 128u + lane * 4u;
+    const uint2 x2 = *((const device uint2*)(x + col0));
+    const float2 xv0 = float2(as_type<bfloat2>(x2.x));
+    const float2 xv1 = float2(as_type<bfloat2>(x2.y));
+    uint nsm0 = 0u, ncd0 = 0u, nsm1 = 0u, ncd1 = 0u;
+    if (i + 1 < N_ITER) {
+        const uint offN = uint(i + 1) * 48u;
+        nsm0 = r0[offN + smOff]; ncd0 = r0[offN + cdOff];
+        nsm1 = r1[offN + smOff]; ncd1 = r1[offN + cdOff];
+    }
+    #pragma unroll
+    for (int tm = 0; tm < 2; tm++) {
+        const uint sm = tm == 0 ? sm0 : sm1, cd = tm == 0 ? cd0 : cd1;
+        const uint ch = hi ? (cd >> 8) : cd;
+        uint p01 = ((sm << 8) & 0x80008000u) | (sm & 0x007F007Fu) | (((ch & 0x000F000Fu) << 7) + b2);
+        uint p23 = (sm & 0x80008000u) | ((sm >> 8) & 0x007F007Fu) | (((ch & 0x00F000F0u) << 3) + b2);
+        const uint cm = ch & 0x00FF00FFu;
+        const uint m = (((cm & 0x00770077u) + 0x00110011u) & cm) & 0x00880088u;
+        if (__builtin_expect(m != 0u, 0)) {
+            const uint rw = uint(out_row + tm);
+            if (m & 0x00000008u) { uint e = bytes_escape(esc, offs, rw, col0 + 0u); p01 = (p01 & 0xFFFF807Fu) | (e << 7); }
+            if (m & 0x00080000u) { uint e = bytes_escape(esc, offs, rw, col0 + 1u); p01 = (p01 & 0x807FFFFFu) | (e << 23); }
+            if (m & 0x00000080u) { uint e = bytes_escape(esc, offs, rw, col0 + 2u); p23 = (p23 & 0xFFFF807Fu) | (e << 7); }
+            if (m & 0x00800000u) { uint e = bytes_escape(esc, offs, rw, col0 + 3u); p23 = (p23 & 0x807FFFFFu) | (e << 23); }
+        }
+        const bfloat2 w01 = as_type<bfloat2>(p01), w23 = as_type<bfloat2>(p23);
+        float a = tm == 0 ? a0 : a1;
+        a = fma(float(w01.x), xv0.x, a); a = fma(float(w01.y), xv0.y, a);
+        a = fma(float(w23.x), xv1.x, a); a = fma(float(w23.y), xv1.y, a);
+        if (tm == 0) a0 = a; else a1 = a;
+    }
+    sm0 = nsm0; cd0 = ncd0; sm1 = nsm1; cd1 = ncd1;
+}
+#pragma unroll
+for (ushort sn = 16; sn >= 1; sn >>= 1) {
+    a0 += simd_shuffle_down(a0, sn);
+    a1 += simd_shuffle_down(a1, sn);
+}
+if (lane == 0u) {
+    out[out_row] = static_cast<bfloat>(a0);
+    out[out_row + 1] = static_cast<bfloat>(a1);
+}
+""",
+        header: header)
 
     /// `rowProduct`'s tiled kernel with the interleaved coded weight load and BF16 MMA operands:
     /// same geometry, MMA sequence, split-K order and rounding, so `[rows, N]` equals
@@ -1420,6 +1496,11 @@ public enum Inkling2BytesProjection {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    static let prefillUnembedEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CODED_UNEMBED"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     @TaskLocal public static var override: Bool? = nil
     public static var active: Bool { override ?? enabled }
 
@@ -1518,12 +1599,43 @@ public enum Inkling2BytesProjection {
         return coded(w)?.product(x)
     }
 
+    /// 0-ULP bit-exact lossless `k4` 1-row GEMV for large BF16 unembedding (`lm_head`),
+    /// matching MLX `gemv_bfloat16_bm8_bn1_sm1_sn32_tm4_tn4` (-25.6% DRAM latency).
+    static func prefillGemv(_ x: MLXArray, _ w: MLXArray) -> MLXArray? {
+        guard active, prefillUnembedEnabled, Inkling2Kernels.narrowOperands,
+            x.dtype == .bfloat16, w.dtype == .bfloat16, w.ndim == 2
+        else { return nil }
+        let n = w.dim(0), k = w.dim(1)
+        guard n >= 32768, k >= 128, k % 128 == 0, x.dim(-1) == k else { return nil }
+        let rows = x.size / k
+        guard rows == 1 else { return nil }
+        guard let bank = coded(w, buildTile: false) else { return nil }
+        let xFlat = x.ndim == 1 ? x : x.reshaped([k])
+        let key = LaunchKey(
+            kind: 6, k: k, rows: 1, total: n, base: bank.base, sk: 32,
+            sizesHash: 0, sourcesHash: 0, flags: 0)
+        let launch = launches.launch(key) {
+            let tg = 256
+            let tgs = (n + 15) / 16
+            return Inkling2BytesRows.prefillGemvKernel.prepare(
+                template: [("N", n), ("K", k), ("BASE", bank.base)],
+                grid: (tgs * tg, 1, 1), threadGroup: (tg, 1, 1),
+                outputShapes: [[n]], outputDTypes: [.bfloat16])
+        }
+        let y = launch([xFlat, bank.packed, bank.escapes, bank.rowOffsets])[0]
+        return y.reshaped(Array(x.shape.dropLast()) + [n])
+    }
+
     /// Code for `w`, built on first use; the weight is retained with it so its identity stays unique.
     public static func coded(_ w: MLXArray) -> Inkling2BytesRows? {
+        coded(w, buildTile: true)
+    }
+
+    private static func coded(_ w: MLXArray, buildTile: Bool) -> Inkling2BytesRows? {
         lock.withLock {
             let id = ObjectIdentifier(w)
             if let entry = codes[id] { return entry.1 }
-            let built = try? Inkling2BytesRows(w)
+            let built = try? Inkling2BytesRows(w, buildTile: buildTile)
             codes[id] = (w, built)
             return built
         }

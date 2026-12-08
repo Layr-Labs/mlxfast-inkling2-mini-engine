@@ -324,8 +324,28 @@ final class Inkling2DecoderLayer: Module {
         var residual: MLXArray
         var mlpBlocks = blocks
         if isBlockBoundary { mlpBlocks.append(hidden) }
-        // Inkling2StageFusion: the convolution and the residual add in one kernel, same bits.
-        if let fused = Inkling2StageFusion.convolution(
+        let length = hidden.dim(1)
+        let promptTail: Int? =
+            (messages == nil && factoredMessages == nil && controllers == nil && hidden.ndim == 3
+                && !((state as? Inkling2EngineStepState)?.capturesPositions ?? false))
+            ? Inkling2PromptTail.rows(
+                layer: index, length: length, kernel: postMLPConvolution.kernel,
+                grouped: Inkling2PromptTail.groupedExperts(
+                    mlp, rows: postMLPConvolution.kernel, hidden: hidden.dim(2), dtype: dtype))
+            : nil
+        // Full-row MLP input: the post-attention convolution runs inside the mix kernel.
+        var convMixed: MLXArray? = nil
+        let convMix: (residual: MLXArray, mixed: MLXArray)? =
+            (promptTail == nil && !Inkling2RowExact.active)
+            ? Inkling2ResidualMix.convMix(
+                postAttentionConvolution, attended: attended, other: isBlockBoundary ? nil : hidden,
+                blocks: mlpBlocks, queries: mlpInput.query, norm: noControllers ? mlpNorm : nil,
+                dtype: dtype, slot: slot, state: state)
+            : nil
+        if let convMix {
+            residual = convMix.residual
+            convMixed = convMix.mixed
+        } else if let fused = Inkling2StageFusion.convolution(
             postAttentionConvolution, attended, tail: isBlockBoundary ? .widened : .added(hidden),
             slot: slot, kind: .postAttention, state: state)
         {
@@ -343,14 +363,16 @@ final class Inkling2DecoderLayer: Module {
             _ residual: MLXArray, _ mlpBlocks: [MLXArray], _ state: Inkling2StepState
         ) -> (output: MLXArray, mlpState: MLXArray) {
             let mlpNormed: MLXArray
-            if noControllers, !Inkling2RowExact.active,
+            if noControllers, let convMixed {
+                mlpNormed = convMixed
+            } else if noControllers, !Inkling2RowExact.active,
                 let fused = Inkling2ResidualMix.mixNormCast1(
                     queries: mlpInput.query, states: mlpBlocks + [residual],
                     norm: mlpNorm, dtype: dtype)
             {
                 mlpNormed = fused
             } else {
-                let mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
+                let mlpIn = (convMixed ?? mlpInput(blocks: mlpBlocks, partial: residual))[.ellipsis, 0, 0...]
                 if let controllers, let factoredMessages, !Inkling2RowExact.active,
                     Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
                     let gi = Inkling2GateInput.normalizedFactored(
@@ -397,14 +419,7 @@ final class Inkling2DecoderLayer: Module {
             return (output, mlpState)
         }
 
-        let length = hidden.dim(1)
-        if messages == nil, factoredMessages == nil, controllers == nil, hidden.ndim == 3,
-            !((state as? Inkling2EngineStepState)?.capturesPositions ?? false),
-            let tail = Inkling2PromptTail.rows(
-                layer: index, length: length, kernel: postMLPConvolution.kernel,
-                grouped: Inkling2PromptTail.groupedExperts(
-                    mlp, rows: postMLPConvolution.kernel, hidden: hidden.dim(2), dtype: dtype))
-        {
+        if let tail = promptTail {
             let start = length - tail
             let (tailOutput, mlpState) = routedStage(
                 residual[0..., start..., 0...], mlpBlocks.map { $0[0..., start..., 0...] },

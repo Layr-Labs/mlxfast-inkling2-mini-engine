@@ -1065,8 +1065,12 @@ extension EngineLoopV2 {
                 mtp.takePlannedLookup(
                     id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
                     carryToken: carry.token, k: k)
-                ?? Self.mtpPromptLookup(
-                    verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k)
+                ?? (Self.mtpPromptLookupEnabled
+                    ? mtp.indexedPromptLookup(
+                        id: verifyRows[0].rec.id, confirmed: verifyRows[0].rec.tokens,
+                        carry: carry.token, k: k,
+                        minN: Self.mtpLookupMinN, maxN: Self.mtpLookupMaxN)
+                    : nil)
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =

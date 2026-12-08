@@ -13,6 +13,14 @@ extension Inkling2Model: Inkling2DSparkTarget {
     public var dsparkUnembedWeight: MLXArray { lmHead.weight }
     /// The drafter shares the head the certified sampler builds from `lm_head`.
     public func dsparkCertifiedHead() -> Inkling2CertifiedHead? { certifiedHeadIfSupported() }
+    /// Plain (unquantized) bf16 `embed` table and `embed_norm`, for the drafter's fused anchor.
+    public func dsparkEmbeddingTable() -> (weight: MLXArray, norm: MLXArray, eps: Float)? {
+        let table = model.embedding, norm = model.embeddingNorm
+        guard type(of: table) == Embedding.self, table.weight.ndim == 2, table.weight.dtype == .bfloat16,
+            norm.weight.dtype == .bfloat16, norm.weight.ndim == 1, norm.weight.dim(0) == table.weight.dim(1)
+        else { return nil }
+        return (table.weight, norm.weight, norm.eps)
+    }
 }
 
 extension Inkling2Model {

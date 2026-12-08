@@ -354,6 +354,8 @@ final class CBv2MTPRoundDriver {
     private(set) var roundMarks: [CBv2RequestID: Int] = [:]
     /// Plan-scoped cached prompt-lookup proposal chosen at planning time (when `EXTEND_K` is active).
     private var plannedLookup: (id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int])?
+    /// Single-row (batch 1) incremental prompt-lookup index; rebuilt when the request changes.
+    private var promptLookupIndex: CBv2MTPPromptLookupIndex?
     /// Plan-scoped: eligible rows without a valid carry — their decode step
     /// this plan is a SEED step (eager forwardWithHidden, hidden captured).
     private(set) var seedMarks: Set<CBv2RequestID> = []
@@ -731,6 +733,40 @@ final class CBv2MTPRoundDriver {
     func storePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int]) {
         plannedLookup = (id, tokensCount, carryToken, proposal)
     }
+    /// Index-backed equivalent of `EngineLoopV2.mtpPromptLookup(confirmed, carry:, minK: k, maxK: k)`.
+    /// Falls back to the full scan when the carry is not already the last confirmed token or the
+    /// index is disabled (`DARKBLOOM_INKLING2_PL_INDEX=0`).
+    func indexedPromptLookup(
+        id: CBv2RequestID, confirmed: [Int], carry: Int, k: Int,
+        minN: Int, maxN: Int
+    ) -> [Int]? {
+        guard Self.promptLookupIndexEnabled, confirmed.last == carry, k > 0, minN > 0,
+            maxN >= minN
+        else { return Self.scanLookup(confirmed, carry: carry, k: k) }
+        for attempt in 0 ..< 2 {
+            if promptLookupIndex?.id != id || promptLookupIndex?.minN != minN
+                || promptLookupIndex?.maxN != maxN || attempt == 1
+            {
+                promptLookupIndex = CBv2MTPPromptLookupIndex(id: id, minN: minN, maxN: maxN)
+            }
+            switch promptLookupIndex!.lookup(confirmed, k: k) {
+            case .hit(let proposal): return proposal
+            case .miss: return nil
+            case .stale: continue
+            }
+        }
+        return Self.scanLookup(confirmed, carry: carry, k: k)
+    }
+
+    /// `DARKBLOOM_INKLING2_PL_INDEX=0` restores the per-round history rescan (default on).
+    static let promptLookupIndexEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_INDEX"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    private static func scanLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
+        EngineLoopV2.mtpPromptLookup(confirmed, carry: carry, minK: k, maxK: k)
+    }
+
     func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> [Int]? {
         guard let cached = plannedLookup,
             cached.id == id, cached.tokensCount == tokensCount,
@@ -1348,6 +1384,7 @@ final class CBv2MTPRoundDriver {
         roundMarks.removeAll(keepingCapacity: false)
         seedMarks.removeAll(keepingCapacity: false)
         plannedLookup = nil
+        promptLookupIndex = nil
         pendingSeedCosts.removeAll()
         requestAcceptance.removeAll(keepingCapacity: false)
         fastAdaptiveStates.removeAll(keepingCapacity: false)

@@ -394,6 +394,12 @@ public final class Inkling2Model: Module, LLMModel {
             }
             if let placeholder { return placeholder }
         }
+        if Inkling2PrefillStep.active, !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
+            let coded = Inkling2BytesProjection.prefillGemv(hidden, lmHead.weight)
+        {
+            return Inkling2Math.softcap(
+                coded.asType(.float32), configuration.text.finalLogitSoftcap)
+        }
         return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
             Inkling2Math.softcap(
                 // Prefill needs one row here; 64-row calls keep it cheap and invariant.

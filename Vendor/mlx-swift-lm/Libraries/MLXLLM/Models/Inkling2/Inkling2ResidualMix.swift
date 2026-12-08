@@ -49,6 +49,7 @@ enum Inkling2ResidualMix {
         let outType: DType
         let weightType: DType
         let epsBits: Int
+        var convTag = ""
     }
 
     private final class Kernels: @unchecked Sendable {
@@ -59,20 +60,21 @@ enum Inkling2ResidualMix {
         var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
         static let launchCapacity = 1024
 
-        func kernel(states: Int) -> MLXFast.MLXFastKernel {
-            lock.withLock {
-                if let k = byStates[states] { return k }
-                let k = Inkling2ResidualMix.make(states: states)
-                byStates[states] = k
+        func kernel(states: Int, conv: Bool = false) -> MLXFast.MLXFastKernel {
+            let tag = states + (conv ? 1000 : 0)
+            return lock.withLock {
+                if let k = byStates[tag] { return k }
+                let k = Inkling2ResidualMix.make(states: states, conv: conv)
+                byStates[tag] = k
                 return k
             }
         }
 
-        func normKernel(states: Int, outputs: Int) -> MLXFast.MLXFastKernel {
-            let tag = states * 8 + outputs
+        func normKernel(states: Int, outputs: Int, conv: Bool = false) -> MLXFast.MLXFastKernel {
+            let tag = states * 8 + outputs + (conv ? 1000 : 0)
             return lock.withLock {
                 if let k = normByKey[tag] { return k }
-                let k = Inkling2ResidualMix.makeNormCast(states: states, outputs: outputs)
+                let k = Inkling2ResidualMix.makeNormCast(states: states, outputs: outputs, conv: conv)
                 normByKey[tag] = k
                 return k
             }
@@ -184,15 +186,20 @@ enum Inkling2ResidualMix {
     }
 
     /// Zero-spill residual mix: single-pass in-register for `S <= 4`, streaming for `S > 4` (0-ULP exact).
-    private static func make(states: Int) -> MLXFast.MLXFastKernel {
+    /// `conv`: the last state is computed in-kernel by `convPrologue` (see `convMix`).
+    private static func make(states: Int, conv: Bool = false) -> MLXFast.MLXFastKernel {
         let names = (0 ..< states).map { "s\($0)" }
+        let io = convIO(names: names, outputs: ["out"], conv: conv)
+        let prologue = conv ? convPrologue(last: names[states - 1]) : ""
+        let tag = conv ? "inkling2_conv_mix_s\(states)" : "inkling2_residual_mix_s\(states)"
         if states >= 2 && states <= 4 {
             let wLoads = (0 ..< states).map { "wq\($0)=weights[q*S+\($0)]" }.joined(separator: ", ")
             let outFmas = (0 ..< states).map { "acc=fma(wq\($0),v\($0)[j],acc);" }.joined(separator: " ")
             return MLXFast.metalKernel(
-                name: "inkling2_residual_mix_s\(states)",
-                inputNames: names + ["queries"], outputNames: ["out"],
+                name: tag,
+                inputNames: io.inputs + ["queries"], outputNames: io.outputs,
                 source: """
+                    \(prologue)
                     \(singlePassAndSoftmax(states: states))
                     const size_t outBase=size_t(row)*NQ*H;
                     for (int q=0; q<NQ; ++q) {
@@ -208,10 +215,11 @@ enum Inkling2ResidualMix {
         }
         let pass2Loads = names.enumerated().map { "xv[\($0)] = float(\($1)[base + h]) * inv[\($0)];" }.joined(separator: "\n")
         return MLXFast.metalKernel(
-            name: "inkling2_residual_mix_s\(states)",
-            inputNames: names + ["queries"],
-            outputNames: ["out"],
+            name: tag,
+            inputNames: io.inputs + ["queries"],
+            outputNames: io.outputs,
             source: """
+                \(prologue)
                 \(pass1AndSoftmax(states: states))
                 const size_t outBase = size_t(row) * NQ * H;
                 for (int j = 0; j < PER; ++j) {
@@ -233,10 +241,12 @@ enum Inkling2ResidualMix {
 
     /// Fused zero-spill residual mix + exact 128-element-tree weighted RMSNorm + cast
     /// for `outputs` in `{1, 3}` (single-pass for `S <= 5`, 0-ULP bit-identical to `mix` + `rmsNormCast`).
-    private static func makeNormCast(states: Int, outputs: Int) -> MLXFast.MLXFastKernel {
+    private static func makeNormCast(states: Int, outputs: Int, conv: Bool = false) -> MLXFast.MLXFastKernel {
         let sNames = (0 ..< states).map { "s\($0)" }
         let wNames = (0 ..< outputs).map { "w\($0)" }
         let oNames = (0 ..< outputs).map { "o\($0)" }
+        let io = convIO(names: sNames, outputs: oNames, conv: conv)
+        let prologue = conv ? convPrologue(last: sNames[states - 1]) : ""
         let singlePass = states >= 2 && states <= 5
         let pass1 = singlePass ? singlePassAndSoftmax(states: states) : pass1AndSoftmax(states: states)
         let mixLine: String
@@ -255,10 +265,13 @@ enum Inkling2ResidualMix {
                 """
         }
         return MLXFast.metalKernel(
-            name: "inkling2_residual_mix_norm_s\(states)_q\(outputs)",
-            inputNames: sNames + ["queries"] + wNames,
-            outputNames: oNames,
+            name: conv
+                ? "inkling2_conv_mix_norm_s\(states)_q\(outputs)"
+                : "inkling2_residual_mix_norm_s\(states)_q\(outputs)",
+            inputNames: io.inputs + ["queries"] + wNames,
+            outputNames: io.outputs,
             source: """
+\(prologue)
 constexpr int NQ=\(outputs), NG=H/128;
 \(pass1)
 threadgroup float tmp[H], sh[32];
@@ -369,6 +382,150 @@ if (int(tid)<NQ) {
         }
         let out = launch([s0Flat, s1Flat, queries.reshaped(nq, hidden)])
         return (s0Flat, s1Flat, out[0], out[1], out[2])
+    }
+
+    // MARK: - Post-attention convolution fused into the MLP-input mix
+
+    /// `DARKBLOOM_INKLING2_CONV_MIX_FUSE=0` keeps the separate post-attention
+    /// convolution kernel ahead of the MLP-input mix.
+    static let convMixEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_MIX_FUSE"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// The last state becomes an output the prologue writes (the FP32 residual).
+    static func convIO(names: [String], outputs: [String], conv: Bool)
+        -> (inputs: [String], outputs: [String])
+    {
+        guard conv else { return (names, outputs) }
+        return (
+            Array(names.dropLast()) + ["cx", "cprev", "ctaps", "cother"],
+            outputs + [names[names.count - 1], "cnext"]
+        )
+    }
+
+    /// `StageFusion.convolutionPrefillKernel` for one row, per channel, with the
+    /// same FP32 operations in the same order: writes the residual row to `last`
+    /// (read back below by the thread that wrote it) and the conv state rows.
+    static func convPrologue(last: String) -> String {
+        """
+        {
+        #pragma clang fp contract(off)
+        constexpr int CVT=\(threads), CVPER=(H+CVT-1)/CVT, CHM=CK-1;
+        const int cvRow=int(threadgroup_position_in_grid.y), cvTid=int(thread_position_in_threadgroup.x);
+        const int cvB=cvRow/CL, cvT=cvRow-cvB*CL;
+        const float cvDiv=as_type<float>(CDIV);
+        for (int j=0; j<CVPER; ++j) {
+        const int h=cvTid+j*CVT;
+        if (h<H) {
+        float tp[CK], win[CHM];
+        _Pragma("clang loop unroll(full)") for (int i=0; i<CK; ++i) tp[i]=float(ctaps[size_t(h)*CK+i]);
+        _Pragma("clang loop unroll(full)") for (int i=0; i<CHM; ++i) {
+        const int r=cvT-CHM+i;
+        win[i]=r>=0?float(cx[size_t(cvB*CL+r)*H+h]):(CHAS_PREV?float(cprev[size_t(cvB*CHM+r+CHM)*H+h]):0.0f);
+        }
+        const CT xc=cx[size_t(cvRow)*H+h];
+        const float cur=float(xc);
+        float acc=win[0]*tp[0];
+        _Pragma("clang loop unroll(full)") for (int i=1; i<CHM; ++i) acc=acc+(win[i]*tp[i]);
+        acc=acc+(cur*tp[CHM]);
+        const float cvv=(acc+cur)/cvDiv;
+        float val=float(static_cast<CT>(cvv));
+        if (CTAIL!=0) val=float(cother[size_t(cvRow)*H+h])+val;
+        \(last)[size_t(cvRow)*H+h]=val;
+        if (cvT>=CL-CHM) cnext[size_t(cvB*CHM+(cvT-(CL-CHM)))*H+h]=xc;
+        }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        }
+        """
+    }
+
+    /// `StageFusion.convolution(conv, x, tail: other.map(.added) ?? .widened)`
+    /// followed by `mixNormCast1(queries, blocks + [residual], norm)` (norm given)
+    /// or `mix(queries, blocks + [residual])` (norm nil), as one kernel. Covers
+    /// exactly the calls where both would take their prefill kernels
+    /// (`convolutionPrefillKernel` and the mix kernels), so the bits are theirs.
+    /// Stores the post-attention conv state as the convolution does.
+    static func convMix(
+        _ conv: Inkling2ShortConvolution, attended x: MLXArray, other: MLXArray?,
+        blocks: [MLXArray], queries: MLXArray, norm: Inkling2RMSNorm?, dtype: DType,
+        slot: Int, state: Inkling2StepState
+    ) -> (residual: MLXArray, mixed: MLXArray)? {
+        let fusion = Inkling2StageFusion.self
+        guard convMixEnabled, active, fusion.active, fusion.convPrefillStreamEnabled,
+            x.ndim == 3, fusion.floatTypes.contains(x.dtype)
+        else { return nil }
+        let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
+        let k = conv.kernel
+        guard k >= 2, k <= 8, l >= 16, c >= 8, c % 4 == 0, b * l > 0,
+            conv.weight.size == c * k, fusion.floatTypes.contains(conv.weight.dtype)
+        else { return nil }
+        if let other {
+            guard other.shape == x.shape, fusion.floatTypes.contains(other.dtype) else { return nil }
+        }
+        let stored = state.convState(slot: slot, .postAttention)
+        if let stored {
+            guard stored.shape == [b, k - 1, c], stored.dtype == x.dtype else { return nil }
+        }
+        // `supported` with the residual `[b, l, c]` FP32 as the last state.
+        let hidden = queries.dim(-1), count = queries.size / hidden
+        guard hidden == c, blocks.count + 1 <= maximumStates, count <= maximumQueries,
+            queries.dtype == .float32, blocks.allSatisfy({ $0.shape == x.shape })
+        else { return nil }
+        let states = blocks.count + 1
+        let rows = b * l
+        if let norm {
+            let w = norm.weight
+            guard mixNormFuseEnabled, fusion.rmsNormCastFuseEnabled, count == 1,
+                hidden > 1024, hidden <= 4096, hidden % 128 == 0,
+                fusion.floatTypes.contains(w.dtype), fusion.floatTypes.contains(dtype),
+                w.ndim == 1, w.dim(0) == hidden
+            else { return nil }
+        }
+        let other0 = other ?? fusion.constants.floats
+        let prev = stored ?? fusion.constants.dummy(x.dtype)
+        let convTemplate: [(String, any KernelTemplateArg)] = [
+            ("CL", l), ("CK", k), ("CT", x.dtype), ("CO", other0.dtype),
+            ("CTAIL", other == nil ? 0 : 1), ("CHAS_PREV", stored != nil),
+            ("CDIV", fusion.bits(sqrt(Float(k + 1)))),
+        ]
+        let convInputs = [x, prev, conv.weight, other0]
+        let blockInputs = blocks.map { $0.reshaped(rows, hidden) }
+        let convTag = "\(l):\(k):\(x.dtype):\(conv.weight.dtype):\(other0.dtype):\(other != nil):\(stored != nil)"
+        let out: [MLXArray]
+        if let norm {
+            let w = norm.weight
+            let (epsB, invB) = (fusion.bits(norm.eps), fusion.bits(Float(1.0 / Double(hidden))))
+            let key = LaunchKey(
+                kind: 100, states: states, rows: rows, hidden: hidden, count: 1, outType: dtype,
+                weightType: w.dtype, epsBits: epsB, convTag: convTag)
+            let launch = kernels.launch(key) {
+                kernels.normKernel(states: states, outputs: 1, conv: true).prepare(
+                    template: [
+                        ("H", hidden), ("W", w.dtype), ("Y", dtype), ("INV_C", invB), ("NORM_EPS", epsB),
+                    ] + convTemplate,
+                    grid: (threads, rows, 1), threadGroup: (threads, 1, 1),
+                    outputShapes: [[rows, hidden], [rows, hidden], [b, k - 1, c]],
+                    outputDTypes: [dtype, .float32, x.dtype])
+            }
+            out = launch(blockInputs + convInputs + [queries.reshaped(1, hidden), w])
+        } else {
+            let key = LaunchKey(
+                kind: 200, states: states, rows: rows, hidden: hidden, count: count, outType: .float32,
+                weightType: .float32, epsBits: 0, convTag: convTag)
+            let launch = kernels.launch(key) {
+                kernels.kernel(states: states, conv: true).prepare(
+                    template: [("H", hidden), ("NQ", count)] + convTemplate,
+                    grid: (threads, rows, 1), threadGroup: (threads, 1, 1),
+                    outputShapes: [[rows, count, hidden], [rows, hidden], [b, k - 1, c]],
+                    outputDTypes: [.float32, .float32, x.dtype])
+            }
+            out = launch(blockInputs + convInputs + [queries.reshaped(count, hidden)])
+        }
+        state.setConvState(slot: slot, .postAttention, out[2], input: x)
+        let mixed = norm != nil ? out[0].reshaped(b, l, hidden) : out[0].reshaped(b, l, count, hidden)
+        return (out[1].reshaped(b, l, c), mixed)
     }
 
     /// Whether the kernel covers this mix.
@@ -680,8 +837,39 @@ for (int j=0; j<PER; ++j) {
     v0[j]=i<H?(float(s0[base+i])*i0):0.0f;
     v1[j]=i<H?(float(s1[base+i])*i1):0.0f;
 }
-device bfloat* outs[3]={o0,o1,o2};
-if constexpr (SHARED_H) {
+if constexpr (SHARED_H && PF) {
+    const float w00=mw[(row*4+0)*2+0], w01=mw[(row*4+0)*2+1];
+    const float w10=mw[(row*4+1)*2+0], w11=mw[(row*4+1)*2+1];
+    const float w20=mw[(row*4+2)*2+0], w21=mw[(row*4+2)*2+1];
+    float xh[PER]; float sh=0.0f, sm0=0.0f, sm1=0.0f, sm2=0.0f;
+    for (int j=0; j<PER; ++j) {
+        const int i=int(tid)+j*T;
+        const float hv=i<H?h[base+i]:0.0f, a=v0[j], b=v1[j];
+        xh[j]=hv; sh=fma(hv,hv,sh);
+        float m0=0.0f; m0=fma(w00,a,m0); m0=fma(w01,b,m0); sm0=fma(m0,m0,sm0);
+        float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1); sm1=fma(m1,m1,sm1);
+        float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2); sm2=fma(m2,m2,sm2);
+    }
+    sh=simd_sum(sh); sm0=simd_sum(sm0); sm1=simd_sum(sm1); sm2=simd_sum(sm2);
+    if (lane==0) { stat[simd]=sh; stat[SIMDS+simd]=sm0; stat[2*SIMDS+simd]=sm1; stat[3*SIMDS+simd]=sm2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float th=0.0f, tm0=0.0f, tm1=0.0f, tm2=0.0f;
+    for (int g=0; g<SIMDS; ++g) { th+=stat[g]; tm0+=stat[SIMDS+g]; tm1+=stat[2*SIMDS+g]; tm2+=stat[3*SIMDS+g]; }
+    const float ih=rsqrt(th/float(H)+1e-6f);
+    const float im0=rsqrt(tm0/float(H)+1e-6f), im1=rsqrt(tm1/float(H)+1e-6f), im2=rsqrt(tm2/float(H)+1e-6f);
+    device bfloat *p0=o0+ob, *p1=o1+ob, *p2=o2+ob;
+    for (int j=0; j<PER; ++j) {
+        const int i=int(tid)+j*T;
+        if (i<H) {
+            const bfloat rh=bfloat(xh[j]*ih); const float a=v0[j], b=v1[j];
+            float m0=0.0f; m0=fma(w00,a,m0); m0=fma(w01,b,m0);
+            float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1);
+            float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2);
+            p0[i]=rh; p0[H+i]=bfloat(m0*im0); p1[i]=rh; p1[H+i]=bfloat(m1*im1); p2[i]=rh; p2[H+i]=bfloat(m2*im2);
+        }
+    }
+} else if constexpr (SHARED_H) {
+    device bfloat* outs[3]={o0,o1,o2};
     float xh[PER]; float sh=0.0f;
     for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; xh[j]=i<H?h[base+i]:0.0f; sh=fma(xh[j],xh[j],sh); }
     sh=simd_sum(sh); if (lane==0) stat[simd]=sh; threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -702,6 +890,7 @@ if constexpr (SHARED_H) {
         for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { op[i]=rh[j]; op[H+i]=bfloat(xm[j]*im); } }
     }
 } else {
+    device bfloat* outs[3]={o0,o1,o2};
     for (int q=0; q<3; ++q) {
         const size_t hb=(size_t(row)*3+q)*H;
         const float w0=mw[(row*4+q)*2+0], w1=mw[(row*4+q)*2+1];
@@ -757,9 +946,12 @@ if constexpr (SHARED_H) {
             guard h.ndim == 4, h.dim(0) == 1, h.dim(1) == l, h.dim(2) == 3, h.dim(3) == hidden else { return nil }
             hView = h.squeezed(axis: 0)
         }
+        // b251148e's single-barrier SHARED_H body only for prompt-sized calls (PF); decode-sized
+        // calls (l < 32) keep the record's body.
+        let pf = l >= 32
         let launch = launches.launch(LaunchKey(kind: sharedH ? 21 : 22, rows: l, hidden: hidden, dtype: dtype)) {
             kernelFactored3.prepare(
-                template: [("H", hidden), ("SHARED_H", sharedH)],
+                template: [("H", hidden), ("SHARED_H", sharedH), ("PF", pf)],
                 grid: (256, l, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[l, 2 * hidden], [l, 2 * hidden], [l, 2 * hidden]],
                 outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
