@@ -821,6 +821,45 @@ public final class Inkling2DSparkModel: Module {
         """,
         header: metalHeader)
 
+    // One SIMD group owns a head. Preserve the old 32-pair subtotal boundaries.
+    private static let headFormatHeader = """
+        template<int D>
+        inline void dspark_rotary_head(
+            const device bfloat16_t* x, const device bfloat16_t* weight,
+            const device float* frequencies, int position, float epsilon,
+            device bfloat16_t* out, uint lane) {
+            constexpr uint HALF = D / 2, STRIPES = D / 64;
+            float lo[STRIPES], hi[STRIPES];
+            float total = 0.0f;
+            #pragma unroll
+            for (uint stripe = 0; stripe < STRIPES; ++stripe) {
+                const uint i = stripe * 32u + lane;
+                lo[stripe] = float(x[i]);
+                hi[stripe] = float(x[i + HALF]);
+                total += simd_sum(fma(lo[stripe], lo[stripe], hi[stripe] * hi[stripe]));
+            }
+            const float inv = rsqrt(total / float(D) + epsilon);
+            #pragma unroll
+            for (uint stripe = 0; stripe < STRIPES; ++stripe) {
+                const uint i = stripe * 32u + lane;
+                const float a = float(static_cast<bfloat16_t>(lo[stripe] * inv * float(weight[i])));
+                const float b = float(static_cast<bfloat16_t>(hi[stripe] * inv * float(weight[i + HALF])));
+                const float theta = float(position) / frequencies[i];
+                const float c = metal::fast::cos(theta), s = metal::fast::sin(theta);
+                out[i] = static_cast<bfloat16_t>(a * c - b * s);
+                out[i + HALF] = static_cast<bfloat16_t>(a * s + b * c);
+            }
+        }
+
+        template<int D>
+        inline void dspark_copy_value(const device bfloat16_t* x, device bfloat16_t* out, uint lane) {
+            #pragma unroll
+            for (uint word = lane; word < uint(D / 2); word += 32u) {
+                ((device uint*)out)[word] = ((const device uint*)x)[word];
+            }
+        }
+        """
+
     /// Fused `qNorm + kNorm + RoPE + transpose` for either fused `qkv [B, BLOCK, (QH+2*KVH)*HD]`
     /// (`SPLIT == false`) or split `q [B, Q_ROWS, QH*HD]` + `kv [B, BLOCK, 2*KVH*HD]` (`SPLIT == true`).
     private static let qkvNormRoPEKernel = MLXFast.metalKernel(
@@ -828,93 +867,30 @@ public final class Inkling2DSparkModel: Module {
         inputNames: ["q", "kv", "qNorm", "kNorm", "freqs", "positions"],
         outputNames: ["qOut", "kOut", "vOut"],
         source: """
-        constexpr uint HALF = uint(HD / 2);
-        const uint B = uint(q_shape[0]), BLOCK = uint(kv_shape[1]);
-        const uint tg = threadgroup_position_in_grid.x, i = thread_index_in_threadgroup;
-        bool isQ;
-        uint b, tok, outHead;
-        float x1, x2;
-        if (!SPLIT) {
-            constexpr uint TOTAL_H = uint(QH + 2 * KVH);
-            const uint qTotal = B * uint(Q_ROWS) * uint(QH);
-            isQ = tg < qTotal;
-            if (isQ) {
-                outHead = tg % uint(QH);
-                const uint bt = tg / uint(QH);
-                tok = bt % uint(Q_ROWS);
-                b = bt / uint(Q_ROWS);
-                const size_t inBase = ((size_t(b) * BLOCK + tok + uint(Q_OFFSET)) * TOTAL_H + outHead) * uint(HD);
-                x1 = float(q[inBase + i]);
-                x2 = float(q[inBase + i + HALF]);
-            } else {
-                const uint kvTg = tg - qTotal, kvH2 = uint(2 * KVH);
-                const uint head = kvTg % kvH2, bt = kvTg / kvH2;
-                tok = bt % BLOCK;
-                b = bt / BLOCK;
-                const size_t inBase = ((size_t(b) * BLOCK + tok) * TOTAL_H + uint(QH) + head) * uint(HD);
-                if (head >= uint(KVH)) {
-                    const size_t oBase = ((size_t(b) * uint(KVH) + (head - uint(KVH))) * BLOCK + tok) * uint(HD);
-                    vOut[oBase + i] = q[inBase + i];
-                    vOut[oBase + i + HALF] = q[inBase + i + HALF];
-                    return;
-                }
-                outHead = head;
-                x1 = float(q[inBase + i]);
-                x2 = float(q[inBase + i + HALF]);
-            }
+        const uint job = thread_position_in_grid.x / 32u, lane = thread_index_in_simdgroup;
+        const uint batch = uint(q_shape[0]), block = uint(kv_shape[1]);
+        const uint qCount = batch * uint(Q_ROWS * QH);
+        if (job >= qCount + batch * block * uint(KVH)) return;
+        const float eps = as_type<float>(uint(EPS_BITS));
+        if (job < qCount) {
+            const uint head = job % uint(QH), bt = job / uint(QH);
+            const uint tok = bt % uint(Q_ROWS), b = bt / uint(Q_ROWS);
+            const size_t src = SPLIT ? (size_t(bt) * QH + head)
+                : ((size_t(b) * block + tok + Q_OFFSET) * (QH + 2 * KVH) + head);
+            const size_t dst = (size_t(b) * QH + head) * Q_ROWS + tok;
+            dspark_rotary_head<HD>(q + src * HD, qNorm, freqs, positions[b] + Q_OFFSET + int(tok),
+                                   eps, qOut + dst * HD, lane);
         } else {
-            const uint qTotal = B * uint(Q_ROWS) * uint(QH);
-            isQ = tg < qTotal;
-            if (isQ) {
-                outHead = tg % uint(QH);
-                const uint bt = tg / uint(QH);
-                tok = bt % uint(Q_ROWS);
-                b = bt / uint(Q_ROWS);
-                const size_t inBase = (size_t(bt) * uint(QH) + outHead) * uint(HD);
-                x1 = float(q[inBase + i]);
-                x2 = float(q[inBase + i + HALF]);
-            } else {
-                const uint kvTg = tg - qTotal, kvH2 = uint(2 * KVH);
-                const uint head = kvTg % kvH2, bt = kvTg / kvH2;
-                tok = bt % BLOCK;
-                b = bt / BLOCK;
-                const size_t inBase = (size_t(bt) * kvH2 + head) * uint(HD);
-                if (head >= uint(KVH)) {
-                    const size_t oBase = ((size_t(b) * uint(KVH) + (head - uint(KVH))) * BLOCK + tok) * uint(HD);
-                    vOut[oBase + i] = kv[inBase + i];
-                    vOut[oBase + i + HALF] = kv[inBase + i + HALF];
-                    return;
-                }
-                outHead = head;
-                x1 = float(kv[inBase + i]);
-                x2 = float(kv[inBase + i + HALF]);
-            }
+            const uint pair = job - qCount, head = pair % uint(KVH), bt = pair / uint(KVH);
+            const uint tok = bt % block, b = bt / block;
+            const size_t src = SPLIT ? (size_t(bt) * (2 * KVH) + head)
+                : (size_t(bt) * (QH + 2 * KVH) + QH + head);
+            const device bfloat16_t* key = (SPLIT ? kv : q) + src * HD;
+            const size_t dst = ((size_t(b) * KVH + head) * block + tok) * HD;
+            dspark_copy_value<HD>(key + size_t(KVH) * HD, vOut + dst, lane);
+            dspark_rotary_head<HD>(key, kNorm, freqs, positions[b] + int(tok), eps, kOut + dst, lane);
         }
-        float ss = simd_sum(fma(x1, x1, x2 * x2));
-        threadgroup float smem[4];
-        if (thread_index_in_simdgroup == 0u) { smem[simdgroup_index_in_threadgroup] = ss; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float total = 0.0f;
-        #pragma unroll
-        for (uint s = 0u; s < HALF / 32u; s++) { total += smem[s]; }
-        const float invRms = rsqrt(total / float(HD) + as_type<float>(uint(EPS_BITS)));
-        const device bfloat16_t* nw = isQ ? qNorm : kNorm;
-        const float n1 = float(static_cast<bfloat16_t>(x1 * invRms * float(nw[i])));
-        const float n2 = float(static_cast<bfloat16_t>(x2 * invRms * float(nw[i + HALF])));
-        const float theta = float(positions[b] + (isQ ? Q_OFFSET : 0) + int(tok)) / freqs[i];
-        const float c = metal::fast::cos(theta), s = metal::fast::sin(theta);
-        const bfloat16_t r1 = static_cast<bfloat16_t>(n1 * c - n2 * s);
-        const bfloat16_t r2 = static_cast<bfloat16_t>(n1 * s + n2 * c);
-        if (isQ) {
-            const size_t oBase = ((size_t(b) * uint(QH) + outHead) * uint(Q_ROWS) + tok) * uint(HD);
-            qOut[oBase + i] = r1;
-            qOut[oBase + i + HALF] = r2;
-        } else {
-            const size_t oBase = ((size_t(b) * uint(KVH) + outHead) * BLOCK + tok) * uint(HD);
-            kOut[oBase + i] = r1;
-            kOut[oBase + i + HALF] = r2;
-        }
-        """)
+        """, header: headFormatHeader)
 
     /// Fused `kNormContext + RoPE + transpose` over `[N, 2 * KVH * HD]` -> `[1, KVH, N, HD]` K & V.
     private static let ctxKVNormRoPEKernel = MLXFast.metalKernel(
@@ -922,50 +898,16 @@ public final class Inkling2DSparkModel: Module {
         inputNames: ["kv", "kNorm", "freqs", "startPos"],
         outputNames: ["kOut", "vOut"],
         source: """
-            constexpr uint HALF = uint(HD / 2);
-            constexpr uint TOTAL_H = uint(2 * KVH);
-            const uint N = uint(kv_shape[0]);
-            const uint tg = threadgroup_position_in_grid.x;
-            const uint i = thread_index_in_threadgroup;
-            const uint head = tg % TOTAL_H;
-            const uint tok = tg / TOTAL_H;
-            const size_t inBase = (size_t(tok) * TOTAL_H + head) * HD;
-            if (head >= uint(KVH)) {
-                const uint vh = head - uint(KVH);
-                const size_t oBase = (size_t(vh) * N + tok) * HD;
-                vOut[oBase + i] = kv[inBase + i];
-                vOut[oBase + i + HALF] = kv[inBase + i + HALF];
-                return;
-            }
-            const float x1 = float(kv[inBase + i]);
-            const float x2 = float(kv[inBase + i + HALF]);
-            float ss = fma(x1, x1, x2 * x2);
-            ss = simd_sum(ss);
-            threadgroup float smem[4];
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            if (lane == 0u) {
-                smem[sg] = ss;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            constexpr uint NSG_NORM = HALF / 32u;
-            float total = 0.0f;
-            #pragma unroll
-            for (uint s = 0u; s < NSG_NORM; s++) {
-                total += smem[s];
-            }
-            const float eps = as_type<float>(uint(EPS_BITS));
-            const float invRms = rsqrt(total / float(HD) + eps);
-            const float n1 = float(static_cast<bfloat16_t>(x1 * invRms * float(kNorm[i])));
-            const float n2 = float(static_cast<bfloat16_t>(x2 * invRms * float(kNorm[i + HALF])));
-            const float pos = float(startPos[0] + int(tok));
-            const float theta = pos / freqs[i];
-            const float c = metal::fast::cos(theta);
-            const float s = metal::fast::sin(theta);
-            const size_t oBase = (size_t(head) * N + tok) * HD;
-            kOut[oBase + i] = static_cast<bfloat16_t>(n1 * c - n2 * s);
-            kOut[oBase + i + HALF] = static_cast<bfloat16_t>(n1 * s + n2 * c);
-            """)
+        const uint job = thread_position_in_grid.x / 32u, lane = thread_index_in_simdgroup;
+        const uint n = uint(kv_shape[0]);
+        if (job >= n * uint(KVH)) return;
+        const uint head = job % uint(KVH), tok = job / uint(KVH);
+        const device bfloat16_t* key = kv + (size_t(tok) * (2 * KVH) + head) * HD;
+        const size_t dst = (size_t(head) * n + tok) * HD;
+        dspark_copy_value<HD>(key + size_t(KVH) * HD, vOut + dst, lane);
+        dspark_rotary_head<HD>(key, kNorm, freqs, startPos[0] + int(tok),
+                               as_type<float>(uint(EPS_BITS)), kOut + dst, lane);
+        """, header: headFormatHeader)
 
     /// Fused FlashDecoding Stage 1 (`B = 1`, `BLOCK = 8`, `D = 128`, `2 * GQA` simdgroups splitting
     /// `D` in half: 60 GPR / 7,456 B TG / 0 B spill on g17s, shared `tgKV` + per-head aliased `myP`).
@@ -1205,27 +1147,23 @@ public final class Inkling2DSparkModel: Module {
         inputNames: ["kvAll", "kNormAll", "freqs", "params", "mIn0", "mIn1", "mIn2", "k0", "v0", "k1", "v1", "k2", "v2"],
         outputNames: ["mOut0", "mOut1", "mOut2"],
         source: """
-        constexpr uint HALF = uint(HD / 2), TOTAL_H = uint(2 * KVH);
-        const uint N = uint(kvAll_shape[1]), tg = threadgroup_position_in_grid.x, i = thread_index_in_threadgroup;
-        if (tg == 0u && i < 2u) { mOut0[i] = mIn0[i]; mOut1[i] = mIn1[i]; mOut2[i] = mIn2[i]; }
-        const uint pl = N * TOTAL_H, layer = tg / pl, ltg = tg % pl, head = ltg % TOTAL_H, tok = ltg / TOTAL_H;
-        const int startPos = params[0], slot = params[1 + layer];
+        const uint job = thread_position_in_grid.x / 32u, lane = thread_index_in_simdgroup;
+        const uint n = uint(kvAll_shape[1]), pairs = n * uint(KVH);
+        if (job >= 3u * pairs) return;
+        if (job == 0u && lane < 2u) {
+            mOut0[lane] = mIn0[lane]; mOut1[lane] = mIn1[lane]; mOut2[lane] = mIn2[lane];
+        }
+        const uint layer = job / pairs, local = job % pairs;
+        const uint head = local % uint(KVH), tok = local / uint(KVH);
         const uint cap = uint(layer == 0u ? k0_shape[2] : (layer == 1u ? k1_shape[2] : k2_shape[2]));
-        device bfloat16_t *kDst = layer == 0u ? k0 : (layer == 1u ? k1 : k2), *vDst = layer == 0u ? v0 : (layer == 1u ? v1 : v2);
-        const size_t inB = ((size_t(layer) * N + tok) * TOTAL_H + head) * uint(HD);
-        if (head >= uint(KVH)) { const size_t oB = (size_t(head - uint(KVH)) * cap + uint(slot) + tok) * uint(HD); vDst[oB + i] = kvAll[inB + i]; vDst[oB + i + HALF] = kvAll[inB + i + HALF]; return; }
-        const float x1 = float(kvAll[inB + i]), x2 = float(kvAll[inB + i + HALF]);
-        float ss = simd_sum(fma(x1, x1, x2 * x2)); threadgroup float smem[4];
-        if (thread_index_in_simdgroup == 0u) smem[simdgroup_index_in_threadgroup] = ss;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tot = 0.0f; for (uint s = 0u; s < HALF / 32u; s++) tot += smem[s];
-        const float invRms = rsqrt(tot / float(HD) + as_type<float>(uint(EPS_BITS)));
-        const device bfloat16_t* nw = kNormAll + size_t(layer) * uint(HD);
-        const float n1 = float(static_cast<bfloat16_t>(x1 * invRms * float(nw[i]))), n2 = float(static_cast<bfloat16_t>(x2 * invRms * float(nw[i + HALF])));
-        const float th = float(startPos + int(tok)) / freqs[i], c = metal::fast::cos(th), s = metal::fast::sin(th);
-        const size_t oB = (size_t(head) * cap + uint(slot) + tok) * uint(HD);
-        kDst[oB + i] = static_cast<bfloat16_t>(n1 * c - n2 * s); kDst[oB + i + HALF] = static_cast<bfloat16_t>(n1 * s + n2 * c);
-        """, mutableInputs: ["k0", "v0", "k1", "v1", "k2", "v2"])
+        device bfloat16_t* keys = layer == 0u ? k0 : (layer == 1u ? k1 : k2);
+        device bfloat16_t* values = layer == 0u ? v0 : (layer == 1u ? v1 : v2);
+        const size_t dst = (size_t(head) * cap + uint(params[1u + layer]) + tok) * HD;
+        const device bfloat16_t* key = kvAll + ((size_t(layer) * n + tok) * (2 * KVH) + head) * HD;
+        dspark_copy_value<HD>(key + size_t(KVH) * HD, values + dst, lane);
+        dspark_rotary_head<HD>(key, kNormAll + size_t(layer) * HD, freqs, params[0] + int(tok),
+                               as_type<float>(uint(EPS_BITS)), keys + dst, lane);
+        """, header: headFormatHeader, mutableInputs: ["k0", "v0", "k1", "v1", "k2", "v2"])
 
     /// Fused native-BF16 Markov context: `bias + feat @ featW^T + rows @ rowW^T` -> `[B, S, C]` fp32.
     private static let markovContextKernel = MLXFast.metalKernel(
@@ -1927,13 +1865,13 @@ public final class Inkling2DSparkModel: Module {
                 layer.attention.kNormContext.weight.dtype == .bfloat16,
                 c.headDim % 64 == 0, c.headDim <= 256
             {
-                let half = c.headDim / 2, totalHeads = 2 * c.numKeyValueHeads, eb = Int(eps.bitPattern)
+                let heads = n * c.numKeyValueHeads, eb = Int(eps.bitPattern)
                 let out = Self.runCached(6, n, c.numKeyValueHeads, c.headDim, eb, [
                     kv, layer.attention.kNormContext.weight, ropeFrequencies!, MLXArray([Int32(start)]),
                 ]) {
                     Self.ctxKVNormRoPEKernel.prepare(
                         template: [("KVH", c.numKeyValueHeads), ("HD", c.headDim), ("EPS_BITS", eb)],
-                        grid: (n * totalHeads * half, 1, 1), threadGroup: (half, 1, 1),
+                        grid: (((heads + 3) / 4) * 128, 1, 1), threadGroup: (128, 1, 1),
                         outputShapes: [[1, c.numKeyValueHeads, n, c.headDim], [1, c.numKeyValueHeads, n, c.headDim]],
                         outputDTypes: [.bfloat16, .bfloat16])
                 }
@@ -2031,8 +1969,8 @@ public final class Inkling2DSparkModel: Module {
             Self.fusedKernelsEnabled && attention.qNorm.weight.dtype == .bfloat16
             && attention.kNorm.weight.dtype == .bfloat16 && c.headDim % 64 == 0 && c.headDim <= 256
         func launchFused(_ qIn: MLXArray, _ kvIn: MLXArray, split: Bool) -> (MLXArray, MLXArray, MLXArray) {
-            let half = c.headDim / 2, eb = Int(eps.bitPattern)
-            let totalTGs = batch * (qRows * c.numAttentionHeads + block * 2 * c.numKeyValueHeads)
+            let eb = Int(eps.bitPattern)
+            let heads = batch * (qRows * c.numAttentionHeads + block * c.numKeyValueHeads)
             let out = Self.runCached(
                 5, (batch << 12) | (qRows << 6) | block,
                 (c.numAttentionHeads << 12) | (c.numKeyValueHeads << 6) | (split ? 1 : 0),
@@ -2044,7 +1982,7 @@ public final class Inkling2DSparkModel: Module {
                         ("QH", c.numAttentionHeads), ("KVH", c.numKeyValueHeads), ("HD", c.headDim),
                         ("Q_ROWS", qRows), ("SPLIT", split), ("Q_OFFSET", qOffset), ("EPS_BITS", eb),
                     ],
-                    grid: (totalTGs * half, 1, 1), threadGroup: (half, 1, 1),
+                    grid: (((heads + 3) / 4) * 128, 1, 1), threadGroup: (128, 1, 1),
                     outputShapes: [
                         [batch, c.numAttentionHeads, qRows, c.headDim],
                         [batch, c.numKeyValueHeads, block, c.headDim],
@@ -2398,14 +2336,14 @@ public final class Inkling2DSparkModel: Module {
             }
             kvAll = stacked(parts, axis: 0)
         }
-        let half = c.headDim / 2, totalH = 2 * c.numKeyValueHeads
+        let heads = 3 * n * c.numKeyValueHeads
         let mOut = Self.runCached(22, n, c.numKeyValueHeads, c.headDim, eb, [
             kvAll, kNormCtxAll!, ropeFrequencies!, params, pre[3], pre[4], pre[5],
             kBufs[0], vBufs[0], kBufs[1], vBufs[1], kBufs[2], vBufs[2],
         ]) {
             Self.ctxKVNormRoPEWrite3Kernel.prepare(
                 template: [("KVH", c.numKeyValueHeads), ("HD", c.headDim), ("EPS_BITS", eb)],
-                grid: (3 * n * totalH * half, 1, 1), threadGroup: (half, 1, 1),
+                grid: (((heads + 3) / 4) * 128, 1, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[2], [2], [2]], outputDTypes: [.int32, .int32, .int32])
         }
         return (seedToken: pre[1], position: pre[2], metas: mOut, markovFeat: mixed[1])
