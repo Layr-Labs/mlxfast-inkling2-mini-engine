@@ -132,6 +132,14 @@ final class Inkling2Router: Module {
         self.routeScale = routeScale
     }
 
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        Inkling2PrefillRouter.invalidate(weight)
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
     /// `DARKBLOOM_INKLING2_PREFILL_ROUTER_SELECT=0` keeps the graph below
     /// after the logits of a prompt chunk.
     static let selectKernelEnabled: Bool = {

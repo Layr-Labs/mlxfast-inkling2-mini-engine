@@ -221,7 +221,10 @@ public final class Inkling2TextModel: Module {
         let early = (rowExact && engine != nil && Inkling2Diagnostics.section == nil)
             ? Inkling2EarlySubmit.plan(length: inputs.dim(1), prefill: false, rowExact: true) : nil
         var nextFlush = early?.first ?? 0
-        let flushStride = early?.stride ?? 0
+        var flushStride = early?.stride ?? 0
+        // Split cadence (off by default): after `head` flushes, flush every `tail` visits (0: stop).
+        let headFlushes = early == nil ? nil : Inkling2EarlySubmit.verifyHeadFlushes
+        var flushesTaken = 0
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
 
         func run(_ layer: Int, pass: Int, messages: MLXArray?, flatMessages: MLXArray? = nil) {
@@ -252,7 +255,9 @@ public final class Inkling2TextModel: Module {
             visit += 1
             if nextFlush > 0 && visit == nextFlush && visit < totalVisits {
                 engine?.flushEarly(hidden: next)
-                nextFlush += flushStride
+                flushesTaken += 1
+                if let headFlushes, flushesTaken == headFlushes { flushStride = Inkling2EarlySubmit.verifyTailStride }
+                nextFlush = flushStride > 0 ? nextFlush + flushStride : 0
             } else if nextPrefillFlush > 0 && visit == nextPrefillFlush && visit < totalVisits {
                 Self.withPrefillLimits {
                     if let engine { engine.flushEarly(hidden: next) } else { asyncEval(next) }
@@ -456,6 +461,7 @@ public final class Inkling2Model: Module, LLMModel {
         for layer in model.layers {
             layer.prepareForInference()
             _ = Inkling2ExactFP32.exactWeight(layer.mlp.router.weight)
+            Inkling2PrefillRouter.prepare(layer.mlp.router.weight)
             for gate in layer.controllers?.gates ?? [] {
                 _ = Inkling2ExactFP32.exactWeight(gate.forget)
                 _ = Inkling2ExactFP32.exactWeight(gate.gain)

@@ -109,6 +109,14 @@ enum Inkling2EarlySubmit {
         guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 1 }
         return v > 0 ? v : nil
     }()
+    /// Verify flushes taken at `verifyStride` before switching to `verifyTailStride`
+    /// (`DARKBLOOM_INKLING2_LAYER_SUBMIT_HEAD`; unset: never switch, the record's cadence).
+    static let verifyHeadFlushes: Int? = {
+        guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_HEAD") else { return 2 }
+        return v > 0 ? v : nil
+    }()
+    /// Verify stride after the head flushes (`DARKBLOOM_INKLING2_LAYER_SUBMIT_TAIL`; 0 stops early flushes).
+    static let verifyTailStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_TAIL") ?? 12)
     @TaskLocal static var strideOverride: Int? = nil
 
     static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
@@ -610,7 +618,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
     static let mtpCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 40 }
+        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 400 }
         return v > 0 ? v : nil
     }()
 
