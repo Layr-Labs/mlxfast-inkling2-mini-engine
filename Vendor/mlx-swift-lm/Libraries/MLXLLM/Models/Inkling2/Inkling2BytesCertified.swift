@@ -18,6 +18,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     public let rows: Int
     public let columns: Int
     let weight: MLXArray
+    let codes4: MLXArray
+    let scales4: MLXArray
+    let codes4Tile: MLXArray
+    let scales4Tile: MLXArray
+    let bound4: MLXArray
     let codes5: MLXArray
     let scales5: MLXArray
     let bound5: MLXArray
@@ -28,12 +33,25 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let list: MLXArray
         let codes4: MLXArray
         let scales4: MLXArray
+        let codes4Tile: MLXArray
+        let scales4Tile: MLXArray
     }
     private let shortlistQ4Lock = NSLock()
     private var cachedShortlistQ4: ShortlistQ4?
     private static let dsparkQ4Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_DSPARK_Q4"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_STAGE1_BITS`: `4` (4-bit LM4 default) or `5` (centered int5).
+    static let stage1Bits: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STAGE1_BITS"] ?? ""
+        return Int(raw) == 5 ? 5 : 4
+    }()
+    /// `DARKBLOOM_INKLING2_TILE4=1` opts into 256B lane-contiguous 4-bit tile packing (default OFF:
+    /// row-major LM4/sym-Q4 is faster on M4 Pro / M5 Max and saves 306 MB RAM).
+    static let tile4Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TILE4"]?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }()
     /// The engine's softcap of every bf16 logit, and its monotone envelopes.
     public let softcapEnvelope: Envelope
@@ -129,6 +147,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let built = bits.withUnsafeBufferPointer {
             Self.buildProxies($0, rows: weight.dim(0), columns: weight.dim(1))
         }
+        (codes4, scales4, bound4) = built.p4
+        if Self.tile4Enabled {
+            (codes4Tile, scales4Tile) = Self.packTile4(codes4: codes4, scales4: scales4)
+        } else {
+            (codes4Tile, scales4Tile) = (MLXArray([UInt32(0)]), MLXArray([Float16(0)]))
+        }
         (codes5, scales5, bound5) = built.p5
         (codes8, scales8, bound8) = built.p8
 
@@ -138,39 +162,85 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         lowerEnvelope = envelope.lower
         upperEnvelope = envelope.upper
         softcapDecreasingSteps = envelope.decreasingSteps
-        eval(codes5, scales5, bound5, codes8, scales8, bound8, lowerEnvelope, upperEnvelope)
+        if Self.tile4Enabled {
+            eval(
+                codes4, scales4, codes4Tile, scales4Tile, bound4, codes5, scales5, bound5, codes8,
+                scales8, bound8, lowerEnvelope, upperEnvelope)
+        } else {
+            eval(
+                codes4, scales4, bound4, codes5, scales5, bound5, codes8, scales8, bound8,
+                lowerEnvelope, upperEnvelope)
+        }
     }
+
+    /// Packs row-major 4-bit codes `[N, K/8]` (`uint32`) and scales `[N, K/64]` (`float16`)
+    /// into 256B lane-contiguous `[tiles, K/64, 8_fm, 4_q, 2_halves]` (`uint2`/lane) tiles.
+    static func packTile4(codes4: MLXArray, scales4: MLXArray) -> (MLXArray, MLXArray) {
+        let n = codes4.dim(0), k8 = codes4.dim(1), groups = scales4.dim(1)
+        let tiles = (n + 7) / 8, pad = tiles * 8 - n
+        let cPad: MLXArray
+        let sPad: MLXArray
+        if pad > 0 {
+            cPad = concatenated([codes4, broadcast(codes4[(n - 1) ..< n, 0...], to: [pad, k8])], axis: 0)
+            sPad = concatenated([scales4, broadcast(scales4[(n - 1) ..< n, 0...], to: [pad, groups])], axis: 0)
+        } else {
+            cPad = codes4; sPad = scales4
+        }
+        let cTiled = contiguous(
+            cPad.reshaped(tiles, 8, groups, 2, 4).transposed(0, 2, 1, 4, 3)
+                .reshaped(tiles * groups * 32, 2))
+        let sTiled = contiguous(
+            sPad.reshaped(tiles, 8, groups).transposed(0, 2, 1).reshaped(tiles * groups * 8))
+        return (cTiled, sTiled)
+    }
+
+    /// 16-level symmetric Gaussian Lloyd-Max grid quantized to exact `k / 128` BF16 values.
+    private static let lm4Levels: [Double] = [
+        -128, -97, -76, -59, -44, -31, -18, -6, 6, 18, 31, 44, 59, 76, 97, 128,
+    ].map { $0 / 128.0 }
 
     // MARK: Proxies
 
-    /// Symmetric per-64 proxies (centered int5 `-15.5...15.5` and int8) with FP16 scales and
-    /// per-row bound constants (rounded up).
+    /// Symmetric per-64 proxies (4-bit LM4, centered int5 `-15.5...15.5`, and int8) with FP16 scales
+    /// and per-row bound constants (rounded up).
     static func buildProxies(_ bits: UnsafeBufferPointer<UInt16>, rows n: Int, columns k: Int) -> (
-        p5: (MLXArray, MLXArray, MLXArray), p8: (MLXArray, MLXArray, MLXArray)
+        p4: (MLXArray, MLXArray, MLXArray),
+        p5: (MLXArray, MLXArray, MLXArray),
+        p8: (MLXArray, MLXArray, MLXArray)
     ) {
         let groups = k / group
+        var codes4 = [UInt32](repeating: 0, count: n * (k / 8))
         var codes5 = [UInt32](repeating: 0, count: n * (k / 32 * 5))
         var codes8 = [Int8](repeating: 0, count: n * k)
+        var scales4 = [Float16](repeating: 1, count: n * groups)
         var scales5 = [Float16](repeating: 1, count: n * groups)
         var scales8 = [Float16](repeating: 1, count: n * groups)
+        var bound4 = [Float](repeating: 0, count: n)
         var bound5 = [Float](repeating: 0, count: n)
         var bound8 = [Float](repeating: 0, count: n)
         // Proxy sums: own FMA chains (RNE). Exact sums: MMA accumulation, budgeted at 4 ulp-halves.
         let terms = Double(k + 64)
         let gammaProxy = terms * 0x1p-22 / (1 - terms * 0x1p-22)
         let gammaExact = terms * 0x1p-22 / (1 - terms * 0x1p-22)
-        codes5.withUnsafeMutableBufferPointer { c5 in
-            codes8.withUnsafeMutableBufferPointer { c8 in
-                scales5.withUnsafeMutableBufferPointer { s5 in
-                    scales8.withUnsafeMutableBufferPointer { s8 in
-                        bound5.withUnsafeMutableBufferPointer { b5 in
-                            bound8.withUnsafeMutableBufferPointer { b8 in
-                                let pass = ProxyPass(
-                                    bits: bits, rows: n, columns: k, gammaProxy: gammaProxy,
-                                    gammaExact: gammaExact, codes5: c5, codes8: c8, scales5: s5,
-                                    scales8: s8, bound5: b5, bound8: b8)
-                                DispatchQueue.concurrentPerform(iterations: (n + 255) / 256) {
-                                    pass.run(rowsFrom: $0 * 256, to: min(n, $0 * 256 + 256))
+        codes4.withUnsafeMutableBufferPointer { c4 in
+            scales4.withUnsafeMutableBufferPointer { s4 in
+                bound4.withUnsafeMutableBufferPointer { b4 in
+                    codes5.withUnsafeMutableBufferPointer { c5 in
+                        codes8.withUnsafeMutableBufferPointer { c8 in
+                            scales5.withUnsafeMutableBufferPointer { s5 in
+                                scales8.withUnsafeMutableBufferPointer { s8 in
+                                    bound5.withUnsafeMutableBufferPointer { b5 in
+                                        bound8.withUnsafeMutableBufferPointer { b8 in
+                                            let pass = ProxyPass(
+                                                bits: bits, rows: n, columns: k, gammaProxy: gammaProxy,
+                                                gammaExact: gammaExact, codes4: c4, scales4: s4, bound4: b4,
+                                                codes5: c5, codes8: c8, scales5: s5, scales8: s8,
+                                                bound5: b5, bound8: b8)
+                                            DispatchQueue.concurrentPerform(iterations: (n + 255) / 256) {
+                                                pass.run(rowsFrom: $0 * 256, to: min(n, $0 * 256 + 256))
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -179,6 +249,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
         }
         return (
+            (MLXArray(codes4, [n, k / 8]), MLXArray(scales4, [n, groups]), MLXArray(bound4, [n])),
             (
                 MLXArray(codes5, [n, k / 32 * 5]), MLXArray(scales5, [n, groups]),
                 MLXArray(bound5, [n])
@@ -193,6 +264,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let columns: Int
         let gammaProxy: Double
         let gammaExact: Double
+        let codes4: UnsafeMutableBufferPointer<UInt32>
+        let scales4: UnsafeMutableBufferPointer<Float16>
+        let bound4: UnsafeMutableBufferPointer<Float>
         let codes5: UnsafeMutableBufferPointer<UInt32>
         let codes8: UnsafeMutableBufferPointer<Int8>
         let scales5: UnsafeMutableBufferPointer<Float16>
@@ -200,11 +274,28 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let bound5: UnsafeMutableBufferPointer<Float>
         let bound8: UnsafeMutableBufferPointer<Float>
 
+        @inline(__always)
+        private static func quantizeLM4(_ v: Double) -> Int {
+            let a = abs(v)
+            let p: Int
+            if a < 51.5 / 128.0 {
+                if a < 24.5 / 128.0 { p = a < 12.0 / 128.0 ? 0 : 1 }
+                else { p = a < 37.5 / 128.0 ? 2 : 3 }
+            } else {
+                if a < 86.5 / 128.0 { p = a < 67.5 / 128.0 ? 4 : 5 }
+                else { p = a < 112.5 / 128.0 ? 6 : 7 }
+            }
+            return v >= 0.0 ? (8 + p) : (7 - p)
+        }
+
         func run(rowsFrom start: Int, to end: Int) {
             let k = columns
             let groups = k / group
+            let wordsPerRow4 = k / 8
             let wordsPerRow5 = k / 32 * 5
+            let lv4 = Inkling2CertifiedHead.lm4Levels
             var w = [Double](repeating: 0, count: k)
+            var q4 = [Int](repeating: 0, count: k)
             var q5 = [UInt64](repeating: 0, count: k)
             for row in start ..< end {
                 var wn = 0.0
@@ -213,6 +304,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     w[i] = value
                     wn += value * value
                 }
+                var err4 = 0.0
+                var qn4 = 0.0
                 var err5 = 0.0
                 var qn5 = 0.0
                 var err8 = 0.0
@@ -221,6 +314,28 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     let gStart = g * group, gEnd = gStart + group
                     var amax = 0.0
                     for i in gStart ..< gEnd { amax = max(amax, abs(w[i])) }
+                    // 4-bit LM4 with 2-step alternating least-squares FP16 scale fit.
+                    var sD4 = amax > 0.0 ? amax : 1.0
+                    for _ in 0 ..< 2 {
+                        let invS = 1.0 / sD4
+                        var num = 0.0, den = 0.0
+                        for i in gStart ..< gEnd {
+                            let c = Self.quantizeLM4(w[i] * invS)
+                            let l = lv4[c]
+                            num += w[i] * l; den += l * l
+                        }
+                        if den > 0.0 && num > 0.0 { sD4 = num / den }
+                    }
+                    var s4 = Float16(Float(sD4))
+                    if !(s4 > 0) || !s4.isFinite { s4 = 1 }
+                    let sd4 = Double(s4), inv4 = 1.0 / sd4
+                    for i in gStart ..< gEnd {
+                        let c = Self.quantizeLM4(w[i] * inv4)
+                        q4[i] = c
+                        let d = lv4[c] * sd4
+                        err4 += (w[i] - d) * (w[i] - d); qn4 += d * d
+                    }
+                    scales4[row * groups + g] = s4
                     var s0 = Float16(Float(amax / 15.5))
                     if !(s0 > 0) || !s0.isFinite { s0 = 1 }
                     var bestS5 = s0
@@ -261,6 +376,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     }
                     scales8[row * groups + g] = s8
                 }
+                let rowBase4 = row * wordsPerRow4
+                for i in 0 ..< wordsPerRow4 {
+                    let b = i * 8
+                    var word: UInt32 = 0
+                    for t in 0 ..< 8 { word |= UInt32(q4[b + t] & 0xF) << (4 * t) }
+                    codes4[rowBase4 + i] = word
+                }
                 let rowBase5 = row * wordsPerRow5
                 for h in 0 ..< k / 32 {
                     let b = h * 32
@@ -283,6 +405,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                             + gammaExact * wn.squareRoot()) * (1 + 1e-6)
                     return Float(c).nextUp
                 }
+                bound4[row] = constant(err4, qn4)
                 bound5[row] = constant(err5, qn5)
                 bound8[row] = constant(err8, qn8)
             }
@@ -334,6 +457,36 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             RB8(2) RB8(4) RB8(16)
             #undef RB8
         }
+        constant bfloat ink2_lm4_bf[16] = {
+            bfloat(-1.0f), bfloat(-0.7578125f), bfloat(-0.59375f), bfloat(-0.4609375f),
+            bfloat(-0.34375f), bfloat(-0.2421875f), bfloat(-0.140625f), bfloat(-0.046875f),
+            bfloat(0.046875f), bfloat(0.140625f), bfloat(0.2421875f), bfloat(0.34375f),
+            bfloat(0.4609375f), bfloat(0.59375f), bfloat(0.7578125f), bfloat(1.0f)
+        };
+        constant float ink2_lm4_f[16] = {
+            -1.0f, -0.7578125f, -0.59375f, -0.4609375f, -0.34375f, -0.2421875f, -0.140625f, -0.046875f,
+            0.046875f, 0.140625f, 0.2421875f, 0.34375f, 0.4609375f, 0.59375f, 0.7578125f, 1.0f
+        };
+        template <typename T>
+        static inline __attribute__((always_inline)) void ink2_unpack_sym4_u32(
+            uint u,
+            thread simdgroup_matrix<T, 8, 8>& A0, thread simdgroup_matrix<T, 8, 8>& A1,
+            thread simdgroup_matrix<T, 8, 8>& A2, thread simdgroup_matrix<T, 8, 8>& A3) {
+            A0.thread_elements()[0] = ink2_f2bf_exact<T>(float(u & 15u) - 7.5f); A0.thread_elements()[1] = ink2_f2bf_exact<T>(float((u >> 4) & 15u) - 7.5f);
+            A1.thread_elements()[0] = ink2_f2bf_exact<T>(float((u >> 8) & 15u) - 7.5f); A1.thread_elements()[1] = ink2_f2bf_exact<T>(float((u >> 12) & 15u) - 7.5f);
+            A2.thread_elements()[0] = ink2_f2bf_exact<T>(float((u >> 16) & 15u) - 7.5f); A2.thread_elements()[1] = ink2_f2bf_exact<T>(float((u >> 20) & 15u) - 7.5f);
+            A3.thread_elements()[0] = ink2_f2bf_exact<T>(float((u >> 24) & 15u) - 7.5f); A3.thread_elements()[1] = ink2_f2bf_exact<T>(float((u >> 28) & 15u) - 7.5f);
+        }
+        template <typename T>
+        static inline __attribute__((always_inline)) void ink2_unpack_lm4_u32(
+            uint u,
+            thread simdgroup_matrix<T, 8, 8>& A0, thread simdgroup_matrix<T, 8, 8>& A1,
+            thread simdgroup_matrix<T, 8, 8>& A2, thread simdgroup_matrix<T, 8, 8>& A3) {
+            A0.thread_elements()[0] = ink2_lm4_bf[u & 15u]; A0.thread_elements()[1] = ink2_lm4_bf[(u >> 4) & 15u];
+            A1.thread_elements()[0] = ink2_lm4_bf[(u >> 8) & 15u]; A1.thread_elements()[1] = ink2_lm4_bf[(u >> 12) & 15u];
+            A2.thread_elements()[0] = ink2_lm4_bf[(u >> 16) & 15u]; A2.thread_elements()[1] = ink2_lm4_bf[(u >> 20) & 15u];
+            A3.thread_elements()[0] = ink2_lm4_bf[(u >> 24) & 15u]; A3.thread_elements()[1] = ink2_lm4_bf[(u >> 28) & 15u];
+        }
         template <int QB, int K, typename T, typename C>
         static inline __attribute__((always_inline)) void ink2_load_unpack_half(
             const device C* codes, uint row, int grp, int half_, uint q,
@@ -341,10 +494,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             thread simdgroup_matrix<T, 8, 8>& A2, thread simdgroup_matrix<T, 8, 8>& A3) {
             if constexpr (QB == 4) {
                 const uint u = ((const device uint*)codes)[size_t(row) * (K / 8) + (grp * 2 + half_) * 4 + q];
-                A0.thread_elements()[0] = ink2_f2bf_exact<T>(float(u & 15u) - 7.5f); A0.thread_elements()[1] = ink2_f2bf_exact<T>(float((u >> 4) & 15u) - 7.5f);
-                A1.thread_elements()[0] = ink2_f2bf_exact<T>(float((u >> 8) & 15u) - 7.5f); A1.thread_elements()[1] = ink2_f2bf_exact<T>(float((u >> 12) & 15u) - 7.5f);
-                A2.thread_elements()[0] = ink2_f2bf_exact<T>(float((u >> 16) & 15u) - 7.5f); A2.thread_elements()[1] = ink2_f2bf_exact<T>(float((u >> 20) & 15u) - 7.5f);
-                A3.thread_elements()[0] = ink2_f2bf_exact<T>(float((u >> 24) & 15u) - 7.5f); A3.thread_elements()[1] = ink2_f2bf_exact<T>(float((u >> 28) & 15u) - 7.5f);
+                ink2_unpack_sym4_u32(u, A0, A1, A2, A3);
+            } else if constexpr (QB == 41) {
+                const uint u = ((const device uint*)codes)[size_t(row) * (K / 8) + (grp * 2 + half_) * 4 + q];
+                ink2_unpack_lm4_u32(u, A0, A1, A2, A3);
             } else if constexpr (QB == 5) {
                 const device uint* wp = (const device uint*)codes + size_t(row) * (K / 32 * 5) + (grp * 2 + half_) * 5 + q;
                 const ulong v40 = (ulong(wp[0]) | (ulong(wp[1]) << 32)) >> (q * 8u);
@@ -385,6 +538,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 const uint u = ((const device uint*)codes)[size_t(row) * (K / 8) + i * 32 + lane];
                 return dot(float4(u & 15u, (u >> 4) & 15u, (u >> 8) & 15u, (u >> 12) & 15u) - 7.5f, xv0)
                      + dot(float4((u >> 16) & 15u, (u >> 20) & 15u, (u >> 24) & 15u, (u >> 28) & 15u) - 7.5f, xv1);
+            } else if constexpr (QB == 41) {
+                const uint u = ((const device uint*)codes)[size_t(row) * (K / 8) + i * 32 + lane];
+                return dot(float4(ink2_lm4_f[u & 15u], ink2_lm4_f[(u >> 4) & 15u], ink2_lm4_f[(u >> 8) & 15u], ink2_lm4_f[(u >> 12) & 15u]), xv0)
+                     + dot(float4(ink2_lm4_f[(u >> 16) & 15u], ink2_lm4_f[(u >> 20) & 15u], ink2_lm4_f[(u >> 24) & 15u], ink2_lm4_f[(u >> 28) & 15u]), xv1);
             } else if constexpr (QB == 5) {
                 const uint q = lane & 3u;
                 const device uint* wp = (const device uint*)codes + size_t(row) * (K / 32 * 5) + i * 40 + (lane >> 2) * 5 + q;
@@ -593,13 +750,24 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 #pragma unroll
                 for (int t = 0; t < RB; t++) acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 for (int grp = 0; grp < K / 64; grp++) {
-                    const float sc = float(scales[size_t(row) * (K / 64) + grp]);
+                    const float sc = TILE4
+                        ? float(scales[(size_t(tile) * (K / 64) + grp) * 8 + uint(fm)])
+                        : float(scales[size_t(row) * (K / 64) + grp]);
+                    const uint2 wTile = TILE4
+                        ? ((const device uint2*)codes)[(size_t(tile) * (K / 64) + grp) * 32 + uint(fm) * 4u + q]
+                        : uint2(0u);
                     simdgroup_float8x8 part0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                     #pragma unroll
                     for (int half_ = 0; half_ < 2; half_++) {
                         const int kx = (grp * 2 + half_) * 32 + (fm / 2) * 8;
                         simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
-                        ink2_load_unpack_half<QB, K, T>(codes, row, grp, half_, q, A0, A1, A2, A3);
+                        if constexpr (TILE4) {
+                            const uint w = half_ ? wTile.y : wTile.x;
+                            if constexpr (QB == 41) { ink2_unpack_lm4_u32(w, A0, A1, A2, A3); }
+                            else { ink2_unpack_sym4_u32(w, A0, A1, A2, A3); }
+                        } else {
+                            ink2_load_unpack_half<QB, K, T>(codes, row, grp, half_, q, A0, A1, A2, A3);
+                        }
                         if constexpr (RB == 1) {
                             ink2_mma_b4(part0, A0, A1, A2, A3,
                                 *((const device uint4*)(x + xo[0] + kx)),
@@ -1009,13 +1177,24 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         #pragma unroll
         for (int t = 0; t < RB; t++) acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         for (int grp = 0; grp < K / 64; grp++) {
-            const float sc = float(scales[size_t(row) * (K / 64) + grp]);
+            const float sc = TILE4
+                ? float(scales[(size_t(tile) * (K / 64) + grp) * 8 + uint(fm)])
+                : float(scales[size_t(row) * (K / 64) + grp]);
+            const uint2 wTile = TILE4
+                ? ((const device uint2*)codes)[(size_t(tile) * (K / 64) + grp) * 32 + uint(fm) * 4u + q]
+                : uint2(0u);
             simdgroup_float8x8 part0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             #pragma unroll
             for (int half_ = 0; half_ < 2; half_++) {
                 const int kx = (grp * 2 + half_) * 32 + (fm / 2) * 8;
                 simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
-                ink2_load_unpack_half<QB, K, T>(codes, row, grp, half_, q, A0, A1, A2, A3);
+                if constexpr (TILE4) {
+                    const uint w = half_ ? wTile.y : wTile.x;
+                    if constexpr (QB == 41) { ink2_unpack_lm4_u32(w, A0, A1, A2, A3); }
+                    else { ink2_unpack_sym4_u32(w, A0, A1, A2, A3); }
+                } else {
+                    ink2_load_unpack_half<QB, K, T>(codes, row, grp, half_, q, A0, A1, A2, A3);
+                }
                 if constexpr (RB == 1) {
                     ink2_mma_b4(part0, A0, A1, A2, A3,
                         *((const device uint4*)(x + xo[0] + kx)),
@@ -1180,12 +1359,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "certified head needs bf16 [1...64, K]")
         let norm = Self.upperNorm(hidden), empty = MLXArray([UInt32(0)])
         let tauBits = MLXArray([UInt32](repeating: 0, count: 192), [192])
-        // Stage 1: centered int5 bounds + proxy argmax j* -> 1-row exact MMA tau tightening.
-        let hi5 = boundsTau(
-            codes5, scales5, bound5, bits: 5, hidden, norm, list: empty, count: empty,
-            listed: false, tauBits: tauBits)
-        let tau1 = exactTau(hidden, norm: norm, tauBits: tauBits, dep: hi5)
-        let (list1, count1) = compact(hi5, tau1, inList: empty, inCount: empty, fromList: false)
+        // Stage 1: 4-bit LM4 for multi-row decode (R >= 2, -58 MB/round vs sym-Q5),
+        // keeping centered int5 for 1-row prefill (R == 1) where tighter Stage-1 bounds avoid
+        // extra Stage-2/3 survivors.
+        let useLM4 = Self.stage1Bits == 4 && hidden.dim(0) > 1
+        let useTile = useLM4 && Self.tile4Enabled && hidden.dim(0) > 1
+        let hi1 = boundsTau(
+            useTile ? codes4Tile : (useLM4 ? codes4 : codes5),
+            useTile ? scales4Tile : (useLM4 ? scales4 : scales5),
+            useLM4 ? bound4 : bound5, bits: useLM4 ? 41 : 5, hidden, norm, list: empty, count: empty,
+            listed: false, tauBits: tauBits, tile4: useTile)
+        let tau1 = exactTau(hidden, norm: norm, tauBits: tauBits, dep: hi1)
+        let (list1, count1) = compact(hi1, tau1, inList: empty, inCount: empty, fromList: false)
         // Stage 2: int8 bounds over stage-1 survivors (dense hi8, in-place tau1).
         let hi8 = boundsTau(
             codes8, scales8, bound8, bits: 8, hidden, norm, list: list1, count: count1,
@@ -1271,7 +1456,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// and writes dense `hi` for Stage 2 (`listed == true`, zero `-inf` fill).
     private func boundsTau(
         _ codes: MLXArray, _ scales: MLXArray, _ bound: MLXArray, bits: Int, _ x: MLXArray,
-        _ norm: MLXArray, list: MLXArray, count: MLXArray, listed: Bool, tauBits: MLXArray
+        _ norm: MLXArray, list: MLXArray, count: MLXArray, listed: Bool, tauBits: MLXArray,
+        tile4: Bool = false
     ) -> MLXArray {
         let r = x.dim(0)
         if r == 1 {
@@ -1289,7 +1475,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             [codes, scales, bound, x, norm, lowerEnvelope, upperEnvelope, list, count, tauBits],
             template: [
                 ("T", DType.bfloat16), ("QB", bits), ("K", columns), ("N", rows), ("RB", rb),
-                ("SK", sk), ("LIST", listed), ("TAU_MODE", true),
+                ("SK", sk), ("LIST", listed), ("TAU_MODE", true), ("TILE4", tile4),
                 ("TILEGROUPS", Self.listTileGroups),
             ],
             grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
@@ -1321,7 +1507,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             [codes, scales, bound, x, norm, lowerEnvelope, upperEnvelope, list, count, dummyTau],
             template: [
                 ("T", DType.bfloat16), ("QB", bits), ("K", columns), ("N", rows), ("RB", rb),
-                ("SK", sk), ("LIST", listed), ("TAU_MODE", false),
+                ("SK", sk), ("LIST", listed), ("TAU_MODE", false), ("TILE4", false),
                 ("TILEGROUPS", Self.listTileGroups),
             ],
             grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
@@ -1700,23 +1886,34 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     }
 
     /// Caches (by list identity) a contiguous centered 4-bit proxy of `list` rows.
-    private func shortlistQ4(for list: MLXArray) -> (codes: MLXArray, scales: MLXArray) {
+    private func shortlistQ4(for list: MLXArray) -> ShortlistQ4 {
         shortlistQ4Lock.withLock {
-            if let c = cachedShortlistQ4, c.list === list { return (c.codes4, c.scales4) }
+            if let c = cachedShortlistQ4, c.list === list { return c }
             let m = list.dim(0), groups = columns / Self.group
             let out = Self.packQ4ListedKernel(
                 [weight, list], template: [("K", columns)],
                 grid: (((groups + 3) / 4) * 128, m, 1), threadGroup: (128, 1, 1),
                 outputShapes: [[m, columns / 8], [m, groups]], outputDTypes: [.uint32, .float16])
-            eval(out[0], out[1])
-            cachedShortlistQ4 = ShortlistQ4(list: list, codes4: out[0], scales4: out[1])
-            return (out[0], out[1])
+            let ct: MLXArray
+            let st: MLXArray
+            if Self.tile4Enabled {
+                (ct, st) = Self.packTile4(codes4: out[0], scales4: out[1])
+                eval(out[0], out[1], ct, st)
+            } else {
+                ct = MLXArray([UInt32(0)])
+                st = MLXArray([Float16(0)])
+                eval(out[0], out[1])
+            }
+            let built = ShortlistQ4(
+                list: list, codes4: out[0], scales4: out[1], codes4Tile: ct, scales4Tile: st)
+            cachedShortlistQ4 = built
+            return built
         }
     }
 
     /// Single-pass approximate unembedding `rows @ W_q^T` (`[V, N]` or `[V, M]` bf16) for DSpark.
-    /// Listed non-8-bit calls lazily GPU-pack contiguous centered 4-bit rows (`-32%` DRAM vs int6);
-    /// unlisted or 5/8-bit calls reuse shared `codes5`/`codes8`.
+    /// Listed non-8-bit calls lazily GPU-pack contiguous centered 4-bit rows (256B lane-contiguous
+    /// tiles for `V >= 2`, row-major for `V == 1`); unlisted or 5/8-bit calls reuse `codes5`/`codes8`.
     public func approximateBaseLogits(
         _ inputRows: MLXArray, bits: Int = 6, rows list: MLXArray? = nil
     ) -> MLXArray {
@@ -1725,17 +1922,23 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 && inputRows.dim(1) == columns && inputRows.dtype == .bfloat16 && inputRows.dim(0) > 0,
             "approximateBaseLogits needs bits 4, 5, 6 or 8 and bf16 [V, K]")
         if let list { precondition(list.ndim == 1 && list.dtype == .uint32 && list.dim(0) > 0) }
-        let (codes, scales, effectiveBits, listed, listInput): (MLXArray, MLXArray, Int, Bool, MLXArray)
+        let (codes, scales, effectiveBits, listed, listInput, useTile4): (
+            MLXArray, MLXArray, Int, Bool, MLXArray, Bool
+        )
         let empty = MLXArray([UInt32(0)]), outCols = list?.dim(0) ?? rows
+        let v = inputRows.dim(0)
         if bits == 8 {
-            (codes, scales, effectiveBits, listed, listInput) = (codes8, scales8, 8, list != nil, list ?? empty)
+            (codes, scales, effectiveBits, listed, listInput, useTile4) =
+                (codes8, scales8, 8, list != nil, list ?? empty, false)
         } else if let list, Self.dsparkQ4Enabled && bits != 5 {
             let q4 = shortlistQ4(for: list)
-            (codes, scales, effectiveBits, listed, listInput) = (q4.codes, q4.scales, 4, false, empty)
+            let tiled = Self.tile4Enabled && v > 1
+            (codes, scales, effectiveBits, listed, listInput, useTile4) =
+                (tiled ? q4.codes4Tile : q4.codes4, tiled ? q4.scales4Tile : q4.scales4, 4, false, empty, tiled)
         } else {
-            (codes, scales, effectiveBits, listed, listInput) = (codes5, scales5, 5, list != nil, list ?? empty)
+            (codes, scales, effectiveBits, listed, listInput, useTile4) =
+                (codes5, scales5, 5, list != nil, list ?? empty, false)
         }
-        let v = inputRows.dim(0)
         if v == 1 {
             let bm = 4, groups = (outCols + 4 * bm - 1) / (4 * bm)
             return Self.dsparkBaseGemvKernel(
@@ -1747,12 +1950,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         if v <= 64 {
             return approximateBaseLogitsChunk(
                 inputRows, codes: codes, scales: scales, bits: effectiveBits, list: listInput,
-                outCols: outCols, listed: listed)
+                outCols: outCols, listed: listed, tile4: useTile4)
         }
         return concatenated(stride(from: 0, to: v, by: 64).map { start in
             approximateBaseLogitsChunk(
                 inputRows[start ..< min(start + 64, v)], codes: codes, scales: scales,
-                bits: effectiveBits, list: listInput, outCols: outCols, listed: listed)
+                bits: effectiveBits, list: listInput, outCols: outCols, listed: listed,
+                tile4: useTile4)
         }, axis: 0)
     }
 
@@ -1777,7 +1981,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     private func approximateBaseLogitsChunk(
         _ x: MLXArray, codes: MLXArray, scales: MLXArray, bits: Int, list: MLXArray, outCols: Int,
-        listed: Bool
+        listed: Bool, tile4: Bool = false
     ) -> MLXArray {
         let r = x.dim(0)
         let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
@@ -1788,7 +1992,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             [codes, scales, x, list],
             template: [
                 ("T", DType.bfloat16), ("QB", bits), ("K", columns), ("N", outCols), ("RB", rb),
-                ("LISTED", listed),
+                ("LISTED", listed), ("TILE4", tile4),
             ],
             grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
             outputShapes: [[r, outCols]], outputDTypes: [.bfloat16])[0]

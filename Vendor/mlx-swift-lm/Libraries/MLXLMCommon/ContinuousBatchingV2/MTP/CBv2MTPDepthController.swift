@@ -978,10 +978,9 @@ enum CBv2MTPMarginalDepthPolicy {
 enum CBv2MTPFastAdaptiveConfig {
     static let maximumDepth = CBv2MTPRequestAcceptanceState.maximumDepth
 
-    /// Compile-time default switch. Kept `false` so fixed-depth A/B sweeps
-    /// (`k = 2...7`) remain bit-identical unless `INKLING2_ADAPTIVE_DEPTH=1`
-    /// is set or this constant is flipped to `true`.
-    static let defaultAdaptiveDepth = false
+    /// Compile-time default switch. Flipped `true` for zero-sync Beta-EWMA
+    /// adaptive depth (`k = 2...4` on `mtp4`), overridable via `INKLING2_ADAPTIVE_DEPTH=0`.
+    static let defaultAdaptiveDepth = true
 
     /// `INKLING2_ADAPTIVE_DEPTH` environment override (`1/true/yes/on` enables,
     /// `0/false/no/off` disables, unset uses `defaultAdaptiveDepth`). Read once.

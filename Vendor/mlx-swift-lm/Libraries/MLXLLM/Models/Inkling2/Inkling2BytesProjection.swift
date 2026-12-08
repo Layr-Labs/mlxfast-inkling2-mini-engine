@@ -835,7 +835,8 @@ if constexpr (NR == 2) {
 """,
         header: header)
 
-    /// Fused `outputGate` + coded BF16 `oProj` for `2 ... 4` rows (`NR = 2`, 4-lane `simd_shuffle`).
+    /// Fused `outputGate` + coded BF16 `oProj` for `2 ... 8` rows (`NR = 2`; 4-lane `simd_shuffle`
+    /// when `SHUF` (`rows <= 4`), direct dual-row load for `5 ... 8` rows).
     fileprivate static let outputGateSegmentedKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_output_gate_product",
         inputNames: ["att", "prod", "packed", "esc", "offs"],
@@ -854,6 +855,10 @@ const int sub = fn / 2;
 const uint myR = uint(min(sub, count - 1)), baseLane = lane & ~9u;
 const uint aBase = myR * uint(K) + uint((fm / 2) * 8);
 const uint pBase = myR * uint(PNTOT) + uint(GO + (fm / 2) * 8);
+const uint r0 = uint(min(fn, count - 1)), r1 = uint(min(fn + 1, count - 1));
+const uint a0Base = r0 * uint(K) + uint((fm / 2) * 8), a1Base = r1 * uint(K) + uint((fm / 2) * 8);
+const uint p0Base = r0 * uint(PNTOT) + uint(GO + (fm / 2) * 8), p1Base = r1 * uint(PNTOT) + uint(GO + (fm / 2) * 8);
+const bool sameR = (r1 == r0);
 const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, count - 1)))
     | (uint(bytes_shuf_lane(baseLane, min(fn + 1, count - 1))) << 16);
 const uint wrow0 = uint(nb0 + fm), rowDelta = EVEN16 ? 8u : uint(nb1 - nb0);
@@ -871,14 +876,32 @@ for (int s = ks; s < NSB; s += SK) {
     const uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta));
     const uint c1 = packed[sb0 + sbDelta + cOff];
     const uint kOff = uint(s) * 32u;
-    const bfloat4 ab = as_type<bfloat4>(ushort4((*((const device uint4*)(att + aBase + kOff))) >> sh));
-    const bfloat4 gb = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + pBase + kOff))) >> sh));
-    const uint2 g2 = as_type<uint2>(bfloat4(
-        bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))), bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
-        bfloat(float(ab.z) * ink2_sigmoid(float(gb.z))), bfloat(float(ab.w) * ink2_sigmoid(float(gb.w)))));
-    const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
-    const bfloat4 ub = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s0L), simd_shuffle(g2.y, s0L)));
-    const bfloat4 vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
+    bfloat4 ub, vb;
+    if constexpr (SHUF) {
+        const bfloat4 ab = as_type<bfloat4>(ushort4((*((const device uint4*)(att + aBase + kOff))) >> sh));
+        const bfloat4 gb = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + pBase + kOff))) >> sh));
+        const uint2 g2 = as_type<uint2>(bfloat4(
+            bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))), bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
+            bfloat(float(ab.z) * ink2_sigmoid(float(gb.z))), bfloat(float(ab.w) * ink2_sigmoid(float(gb.w)))));
+        const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
+        ub = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s0L), simd_shuffle(g2.y, s0L)));
+        vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
+    } else {
+        const bfloat4 ab0 = as_type<bfloat4>(ushort4((*((const device uint4*)(att + a0Base + kOff))) >> sh));
+        const bfloat4 gb0 = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + p0Base + kOff))) >> sh));
+        ub = bfloat4(
+            bfloat(float(ab0.x) * ink2_sigmoid(float(gb0.x))), bfloat(float(ab0.y) * ink2_sigmoid(float(gb0.y))),
+            bfloat(float(ab0.z) * ink2_sigmoid(float(gb0.z))), bfloat(float(ab0.w) * ink2_sigmoid(float(gb0.w))));
+        if (sameR) {
+            vb = ub;
+        } else {
+            const bfloat4 ab1 = as_type<bfloat4>(ushort4((*((const device uint4*)(att + a1Base + kOff))) >> sh));
+            const bfloat4 gb1 = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + p1Base + kOff))) >> sh));
+            vb = bfloat4(
+                bfloat(float(ab1.x) * ink2_sigmoid(float(gb1.x))), bfloat(float(ab1.y) * ink2_sigmoid(float(gb1.y))),
+                bfloat(float(ab1.z) * ink2_sigmoid(float(gb1.z))), bfloat(float(ab1.w) * ink2_sigmoid(float(gb1.w))));
+        }
+    }
     bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, s * 32 + sub * 8, uint(BASE), ub, vb);
     bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
 }
@@ -1220,6 +1243,12 @@ public enum Inkling2BytesProjection {
                         candidates.append(downs)
                     }
                 }
+                let md = controllers.mlp.down
+                if md.dtype == .bfloat16 && md.ndim == 2 && md.dim(1) % 32 == 0
+                    && md.dim(0) * md.dim(1) >= minimumSegmentedElements
+                {
+                    candidates.append([md])
+                }
             }
         }
         var idx = 0
@@ -1349,7 +1378,7 @@ public enum Inkling2BytesProjection {
         let (rows, k) = (attended.dim(0), attended.dim(1))
         let n = weight.dim(0)
         let pntot = products.dim(1)
-        guard (2 ... 4).contains(rows), products.dim(0) == rows,
+        guard (2 ... 8).contains(rows), products.dim(0) == rows,
             weight.dim(1) == k, k % 32 == 0, k >= 32, n >= 8,
             offset >= 0, offset % 8 == 0, pntot % 8 == 0, offset + k <= pntot,
             n * k >= minimumSegmentedElements
@@ -1358,14 +1387,16 @@ public enum Inkling2BytesProjection {
         guard opt == .bfloat16, let bank = codedBank([weight]) else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
         let tiles = (n + 15) / 16
+        let shuf = rows <= 4
         let key = LaunchKey(
             kind: 4, k: k, rows: rows, total: n, base: bank.base, sk: sk,
-            sizesHash: pntot, sourcesHash: offset, flags: outType == .float32 ? 1 : 0)
+            sizesHash: pntot, sourcesHash: offset,
+            flags: (outType == .float32 ? 1 : 0) + (shuf ? 2 : 0))
         let launch = launches.launch(key) {
             Inkling2BytesRows.outputGateSegmentedKernel.prepare(
                 template: [
                     ("OT", outType), ("N", n), ("K", k), ("SK", sk),
-                    ("BASE", bank.base), ("PNTOT", pntot), ("GO", offset),
+                    ("BASE", bank.base), ("PNTOT", pntot), ("GO", offset), ("SHUF", shuf),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n]], outputDTypes: [outType])

@@ -14,22 +14,22 @@ extension Inkling2Kernels {
     /// Threads per row of the row kernels (mixes, gate tails, post-MLP).
     static let rowThreads = 1024
     /// Threads per threadgroup of the split gate tail (1024 / TA groups per row;
-    /// `DARKBLOOM_INKLING2_TAIL_TA`: 32, 64, 128 or 256; default 128).
+    /// `DARKBLOOM_INKLING2_TAIL_TA`: 32, 64, 128 or 256; default 64).
     static let gateTailThreads: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_TA"] ?? "") ?? 128
-        return [32, 64, 128, 256].contains(v) ? v : 128
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_TA"] ?? "") ?? 64
+        return [32, 64, 128, 256].contains(v) ? v : 64
     }()
     /// Shared-weight multi-row gate tail for 2..8 rows: loads `forget`/`gain`
     /// once across all rows in the step (`DARKBLOOM_INKLING2_TAIL_SHARED=0`
     /// keeps one row per threadgroup). `DARKBLOOM_INKLING2_TAIL_MULTI_TA`
-    /// chooses its threadgroup size (32, 64, 128 or 256; default 32 -> 32 TGs
-    /// per gate, 96 for attention).
+    /// chooses its threadgroup size (32, 64, 128 or 256; default 64 -> 16 TGs
+    /// per gate, 48 for attention).
     static let gateTailSharedEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_SHARED"] != "0"
     static let gateTailMultiThreads: Int = {
         let v =
-            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_MULTI_TA"] ?? "") ?? 32
-        return [32, 64, 128, 256].contains(v) ? v : 32
+            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_MULTI_TA"] ?? "") ?? 64
+        return [32, 64, 128, 256].contains(v) ? v : 64
     }()
     /// `DARKBLOOM_INKLING2_GATE_TAIL_COALESCED=0` keeps the partial+scale path.
     static let gateTailCoalescedEnabled =
@@ -1144,7 +1144,7 @@ if (tid < OUTS * SK) {
     static let mixDownEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN"] != "0"
     static let mixDownMultiRowEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_MULTI"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_MULTI"] == "1"
 
     static func rowMixDown(
         partial: MLXArray?,
@@ -2410,7 +2410,7 @@ extension Inkling2Kernels {
 
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let finished: [MLXArray]
-        if b == 1, !capture, convKernel == 4, (2 ... 4).contains(l) {
+        if b == 1, !capture, convKernel == 4, (2 ... 8).contains(l) {
             let postKey = LaunchKey(kernel: 63, dtype: dtype, a: h, b: l, c: topK)
             finished = lc.launch(postKey) {
                 postMLPSlidingKernel.prepare(

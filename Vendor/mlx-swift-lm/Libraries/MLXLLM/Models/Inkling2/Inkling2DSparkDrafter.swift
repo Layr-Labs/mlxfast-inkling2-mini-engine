@@ -172,7 +172,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 // fused kernels at load so no timed round pays Metal JIT compilation.
                 let c = model.configuration
                 let latent = MLXArray.zeros([1, c.markovRank], dtype: model.dtype)
-                for count in [1, 2, 3, 4] {
+                for count in [1, 2, 3, 4, 5, 6] {
                     let hidden = MLXArray.zeros([count, certified.columns], dtype: .bfloat16)
                     let listed = certified.approximateBaseLogits(
                         hidden, bits: Inkling2DSparkModel.dsparkBaseBits, rows: shortlist.rows)
@@ -184,9 +184,21 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 if model.dtype == .bfloat16 {
                     let wf = MLXArray.zeros([1, c.hiddenSize], dtype: .bfloat16)
                     let wi = model.initBlockNorm(anchors: wf)
-                    let wc = model.markovContext(rows: MLXArray.zeros([1, 2, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
-                    let ws = model.markovStep(state: model.initialMarkovState(batch: 1), previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
-                    eval(wi.h, wi.residual, wc, ws.state, ws.latent)
+                    let wc2 = model.markovContext(rows: MLXArray.zeros([1, 2, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
+                    let ws = model.markovStep(state: model.initialMarkovState(batch: 1), previous: MLXArray([Int32(0)]), context: wc2[0..., 0, 0...])
+                    var warmArr: [MLXArray] = [wi.h, wi.residual, wc2, ws.state, ws.latent]
+                    for k in [2, 3, 4, 5] {
+                        if k > 2 {
+                            warmArr.append(model.markovContext(rows: MLXArray.zeros([1, k, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf))
+                        }
+                        if let wa = Inkling2DSparkModel.speculateAnchor(
+                            drafts: MLXArray.zeros([1, k], dtype: .int32),
+                            targets: MLXArray.zeros([1, k + 1], dtype: .int32))
+                        {
+                            warmArr += [wa.accepted, wa.seed]
+                        }
+                    }
+                    eval(warmArr)
                 }
             }
         }
@@ -785,7 +797,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let states = batch == 1 ? [singleState!] : requestStates.map { state($0) }
         if batch == 1, selection == nil, !benchmarkNullDrafts,
             let s = singleState, let spec = s.speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth == depth, s.stagedInputCount == 0,
+            spec.blockDepth >= depth, s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted
         {
             var matched = false
@@ -815,8 +827,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.pending.removeAll(keepingCapacity: true)
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
                 s.stagedInputCount = depth
-                s.roots.append(spec.ids)
-                return spec.ids
+                let outIds = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
+                s.roots.append(outIds)
+                return outIds
             }
         }
         for s in states { s.speculation = nil }
@@ -1115,10 +1128,17 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 
         let targets = targetTokens.reshaped([1, n]).asType(.int32)
         let drafts = draftTokens.reshaped([1, k]).asType(.int32)
-        let match = equal(drafts, targets[0..., 0 ..< k]).asType(.int32)
-        let accepted = cumprod(match, axis: 1).sum().asType(.int32)
-        let carrySlot = accepted.reshaped([1, 1])
-        let seedToken = maximum(takeAlong(targets, carrySlot, axis: 1), MLXArray(Int32(0)))
+        let accepted: MLXArray
+        let seedToken: MLXArray
+        if let anch = Inkling2DSparkModel.speculateAnchor(drafts: drafts, targets: targets) {
+            accepted = anch.accepted
+            seedToken = anch.seed
+        } else {
+            let match = equal(drafts, targets[0..., 0 ..< k]).asType(.int32)
+            accepted = cumprod(match, axis: 1).sum().asType(.int32)
+            let carrySlot = accepted.reshaped([1, 1])
+            seedToken = maximum(takeAlong(targets, carrySlot, axis: 1), MLXArray(Int32(0)))
+        }
         let anchor = target.dsparkNormedEmbedding(seedToken).reshaped(1, c.hiddenSize)
         let features = targetHidden[0, 0 ..< n, 0...]
         let depth = min(max(draftDepth, 1), draftLimit)
