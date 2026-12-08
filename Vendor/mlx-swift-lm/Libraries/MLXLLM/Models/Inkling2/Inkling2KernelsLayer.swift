@@ -1,3 +1,4 @@
+// Derived from submission 47802376-caf1-4f2f-8990-b7e68548894b's Inkling2KernelsLayer.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Fused decode/verify layer application for Inkling 2: the block-residual
 // mixes, message gates, norms, clips, short convolutions, output gate and
 // expert combine of one layer application in a handful of row-exact kernels.
@@ -1800,6 +1801,75 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
         // Strided reads for the conv state; every other input is a kernel output
         // or a stored parameter (row-contiguous).
         ensureRowContiguous: false)
+
+    /// Sliding-window `postMLP` for non-capture single-batch verify (`b == 1`, `!capture`,
+    /// `ROWS in 2...4`, `KS == 4`): one 32-thread simdgroup per 32 hidden channels processes all
+    /// `ROWS` tokens sequentially, computing each token's `TOPK` expert combine once (vs
+    /// `ROWS*(ROWS+1)/2` redundant combines) and reusing `(mp, cw)` across all rows (`0 B` spill).
+    private static let postMLPSlidingKernel = MLXFast.metalKernel(
+        name: "inkling2_post_mlp_sliding",
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an"],
+        outputNames: ["out", "rt", "sn"],
+        source: """
+            const int e = int(thread_position_in_grid.x);
+            const int ltid = int(thread_index_in_threadgroup);
+            const float norm = 1.0f / metal::precise::sqrt(float(5));
+            threadgroup int order[ROWS][TOPK];
+            threadgroup float wl_ord[ROWS][TOPK];
+            if (ltid < ROWS) {
+                uint ids[TOPK];
+                for (int u = 0; u < TOPK; u++) {
+                    ids[u] = idx[ltid * TOPK + u];
+                }
+                for (int s = 0; s < TOPK; s++) {
+                    int rank = 0;
+                    for (int u = 0; u < TOPK; u++) {
+                        rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
+                    }
+                    order[ltid][rank] = s;
+                    wl_ord[ltid][rank] = wts[ltid * TOPK + s];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (e >= H) {
+                return;
+            }
+            const float4 c4 = ((const device float4*)cw)[e];
+            T h0 = mp[0 * mp_strides[1] + e * mp_strides[2]];
+            T h1 = mp[1 * mp_strides[1] + e * mp_strides[2]];
+            T h2 = mp[2 * mp_strides[1] + e * mp_strides[2]];
+            #pragma unroll
+            for (int t = 0; t < ROWS; t++) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < TOPK; k++) {
+                    sum += float(y[size_t(t * TOPK + order[t][k]) * H + e]) * wl_ord[t][k];
+                }
+                const T h3 = static_cast<T>(sum);
+                float acc = fma(float(h0), c4.x, 0.0f);
+                acc = fma(float(h1), c4.y, acc);
+                acc = fma(float(h2), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) {
+                    yv = float(static_cast<T>(yv));
+                }
+                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                rt[size_t(t) * H + e] = h3;
+                h0 = h1;
+                h1 = h2;
+                h2 = h3;
+            }
+            sn[0 * (2 * H) + e] = an[0 * H + e];
+            sn[0 * (2 * H) + H + e] = h0;
+            sn[1 * (2 * H) + e] = an[1 * H + e];
+            sn[1 * (2 * H) + H + e] = h1;
+            sn[2 * (2 * H) + e] = an[2 * H + e];
+            sn[2 * (2 * H) + H + e] = h2;
+            """,
+        header: rowHeader,
+        ensureRowContiguous: false)
 }
 
 // MARK: Layer application
@@ -2339,13 +2409,24 @@ extension Inkling2Kernels {
         else { preconditionFailure("Inkling2 fused layer: experts not covered") }
 
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
-        var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
-        let finished = lc.launch(postKey) {
-            postMLPKernel.prepare(
-                template: [("T", dtype), ("H", h), ("TOPK", topK), ("KS", convKernel), ("LC", l == 1 ? 1 : 0), ("RR", referenceRounding), ("CAP", capture)],
-                grid: ((h + 255) / 256 * 256 * rows, 1, 1), threadGroup: (postMLPThreadgroup, 1, 1),
-                outputShapes: [[rows, h], [rows, h], [capture ? rows : b, convKernel - 1, 2 * h]], outputDTypes: [dtype, dtype, dtype])
-        }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])
+        let finished: [MLXArray]
+        if b == 1, !capture, convKernel == 4, (2 ... 4).contains(l) {
+            let postKey = LaunchKey(kernel: 63, dtype: dtype, a: h, b: l, c: topK)
+            finished = lc.launch(postKey) {
+                postMLPSlidingKernel.prepare(
+                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding)],
+                    grid: ((h + 31) / 32 * 32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[rows, h], [rows, h], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
+            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
+        } else {
+            var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
+            finished = lc.launch(postKey) {
+                postMLPKernel.prepare(
+                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("KS", convKernel), ("LC", l == 1 ? 1 : 0), ("RR", referenceRounding), ("CAP", capture)],
+                    grid: ((h + 255) / 256 * 256 * rows, 1, 1), threadGroup: (postMLPThreadgroup, 1, 1),
+                    outputShapes: [[rows, h], [rows, h], [capture ? rows : b, convKernel - 1, 2 * h]], outputDTypes: [dtype, dtype, dtype])
+            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])
+        }
         Inkling2Diagnostics.section?("experts", [finished[1]])
         if let engine { engine.stagePackedConvStates(slot: slot, conv: prepared[5], ssm: finished[2], length: l) }
         else { state.setConvState(slot: slot, .postMLP, finished[2][.ellipsis, h...], input: finished[1].reshaped(b, l, h)) }

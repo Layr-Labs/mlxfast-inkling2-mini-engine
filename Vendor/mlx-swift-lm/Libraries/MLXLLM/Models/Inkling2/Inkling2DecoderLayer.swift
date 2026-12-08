@@ -1,3 +1,4 @@
+// Derived from submission 47802376-caf1-4f2f-8990-b7e68548894b's Inkling2DecoderLayer.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 decoder layer: block attention residual inputs, attention, the
 // post-attention and post-MLP short convolutions and the routed MLP; loop
 // layers also take messages from the previous pass. Reference: transformers
@@ -138,24 +139,41 @@ final class Inkling2DecoderLayer: Module {
         let queryInput: MLXArray
         let keyInput: MLXArray
         let valueInput: MLXArray
+        let noControllers = controllers == nil || messages == nil
         if isFull {
-            var q = hidden
-            var k = hidden
-            var v = hidden
-            if let attentionInput {
-                let mixed = attentionInput(blocks: blocks, partial: hidden)
-                (q, k, v) = (
-                    mixed[.ellipsis, 0, 0...], mixed[.ellipsis, 1, 0...], mixed[.ellipsis, 2, 0...]
-                )
+            if let attentionInput, noControllers, !Inkling2RowExact.active,
+                let fused = Inkling2ResidualMix.mixNormCast3(
+                    queries: attentionInput.query, states: blocks + [hidden],
+                    norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
+            {
+                (queryInput, keyInput, valueInput) = fused
+            } else {
+                var q = hidden
+                var k = hidden
+                var v = hidden
+                if let attentionInput {
+                    let mixed = attentionInput(blocks: blocks, partial: hidden)
+                    (q, k, v) = (
+                        mixed[.ellipsis, 0, 0...], mixed[.ellipsis, 1, 0...], mixed[.ellipsis, 2, 0...]
+                    )
+                }
+                if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
+                    q = controllers.query(q, message: mq)
+                    k = controllers.key(k, message: mk)
+                    v = controllers.value(v, message: mv)
+                }
+                queryInput = Inkling2StageFusion.rmsNormCast(queryNorm!, q, dtype: dtype)
+                keyInput = Inkling2StageFusion.rmsNormCast(keyNorm!, k, dtype: dtype)
+                valueInput = Inkling2StageFusion.rmsNormCast(valueNorm!, v, dtype: dtype)
             }
-            if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
-                q = controllers.query(q, message: mq)
-                k = controllers.key(k, message: mk)
-                v = controllers.value(v, message: mv)
-            }
-            queryInput = Inkling2StageFusion.rmsNormCast(queryNorm!, q, dtype: dtype)
-            keyInput = Inkling2StageFusion.rmsNormCast(keyNorm!, k, dtype: dtype)
-            valueInput = Inkling2StageFusion.rmsNormCast(valueNorm!, v, dtype: dtype)
+        } else if let attentionInput, noControllers, !Inkling2RowExact.active,
+            let fused = Inkling2ResidualMix.mixNormCast1(
+                queries: attentionInput.query, states: blocks + [hidden],
+                norm: inputNorm!, dtype: dtype)
+        {
+            queryInput = fused
+            keyInput = fused
+            valueInput = fused
         } else {
             let x =
                 attentionInput.map { $0(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...] }
@@ -200,9 +218,18 @@ final class Inkling2DecoderLayer: Module {
         func routedStage(
             _ residual: MLXArray, _ mlpBlocks: [MLXArray], _ state: Inkling2StepState
         ) -> (output: MLXArray, mlpState: MLXArray) {
-            var mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
-            if let controllers, let mm = message(3) { mlpIn = controllers.mlp(mlpIn, message: mm) }
-            let mlpNormed = Inkling2StageFusion.rmsNormCast(mlpNorm, mlpIn, dtype: dtype)
+            let mlpNormed: MLXArray
+            if noControllers, !Inkling2RowExact.active,
+                let fused = Inkling2ResidualMix.mixNormCast1(
+                    queries: mlpInput.query, states: mlpBlocks + [residual],
+                    norm: mlpNorm, dtype: dtype)
+            {
+                mlpNormed = fused
+            } else {
+                var mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
+                if let controllers, let mm = message(3) { mlpIn = controllers.mlp(mlpIn, message: mm) }
+                mlpNormed = Inkling2StageFusion.rmsNormCast(mlpNorm, mlpIn, dtype: dtype)
+            }
             Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
             let output: MLXArray
             let mlpState: MLXArray

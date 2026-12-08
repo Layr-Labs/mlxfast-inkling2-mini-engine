@@ -1,3 +1,4 @@
+// Derived from submission 89669f15-9e37-4fd4-a1eb-a0828fd6aa7f's PagedKVBackend.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // PagedKVBackend.swift
 //
 // `CBv2KVBackend` factory over a `PagedKVPool` (WS-C). Swappable with the

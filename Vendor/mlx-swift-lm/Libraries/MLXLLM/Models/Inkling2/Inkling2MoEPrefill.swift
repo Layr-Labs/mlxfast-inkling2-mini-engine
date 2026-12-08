@@ -1,3 +1,4 @@
+// Derived from submission 47802376-caf1-4f2f-8990-b7e68548894b's Inkling2MoEPrefill.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 routed experts for prefill on the M5 neural accelerators.
 // Reference: transformers PR 51050 `Inkling2LoopExperts` (Apache-2.0).
 import Foundation
@@ -83,11 +84,12 @@ enum Inkling2MoEPrefill {
     static let defaultTile: Tile = envTile ?? Tile()
 
     /// Low-GPR, conflict-free tile for <= 48 avg pairs/expert (e.g. L = 512,
-    /// avg 32 pairs/expert): 256 threads (4x2 simdgroups, TM=1 TN=2, <= 61 GPRs
-    /// and 0 B spill on applegpu_g17s), 18.4 KB double-buffered TG memory (pad=8,
-    /// 0 bank conflicts), BK=64 coalesced weight loads, UPT=1 exact.
+    /// avg 32 pairs/expert): 256 threads (4x2 simdgroups, TM=1 TN=2, 0 B spill
+    /// on applegpu_g17s), 20.5 KB double-buffered TG memory (pad=16 -> 160 B row
+    /// stride, 32-byte aligned & 0 bank conflicts), BK=64 coalesced weight loads,
+    /// UPT=1 exact, 2x K-pipelined (kk += 32) NAX issue.
     static let smallTile = Tile(
-        rows: 64, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 8)
+        rows: 64, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
 
     /// Selects the tile for a prefill call: honors `tileOverride` and
     /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `smallTile` when
@@ -273,7 +275,7 @@ enum Inkling2MoEPrefill {
         let plan = launches.launch(
             Key(
                 kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
-                tile: Tile(rows: tile.rows, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 8)
+                tile: Tile(rows: tile.rows, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
             )
         ) {
             planKernel.prepare(
@@ -500,23 +502,27 @@ const int r0 = sm * SM;
 const int vf = clamp((count - r0 + 15) / 16, 0, TM);
 const short2 fc = moe::coord(lane);
 // Rows past `count` read the tile's first row; their results are never stored.
+// Empty row simdgroups (vf == 0) skip aoff/acc setup and all NAX MMAs while still
+// participating in cooperative weight dequantization & barriers.
 const device T* xbase = x + fc.x;
 uint aoff[TM * 2];
-_Pragma("clang loop unroll(full)")
-for (int f = 0; f < TM; f++) {
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < 2; i++) {
-        const int r = r0 + f * 16 + fc.y + i * 8;
-        const int rr = r < count ? r : 0;
-        const int src = UP ? order[start + rr] / TOPK : start + rr;
-        aoff[f * 2 + i] = uint(src) * uint(K);
-    }
-}
 vec<float, 8> acc[TM][TN];
-_Pragma("clang loop unroll(full)")
-for (int f = 0; f < TM; f++) {
+if (vf > 0) {
     _Pragma("clang loop unroll(full)")
-    for (int t = 0; t < TN; t++) acc[f][t] = 0.0f;
+    for (int f = 0; f < TM; f++) {
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 2; i++) {
+            const int r = r0 + f * 16 + fc.y + i * 8;
+            const int rr = r < count ? r : 0;
+            const int src = UP ? order[start + rr] / TOPK : start + rr;
+            aoff[f * 2 + i] = uint(src) * uint(K);
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int f = 0; f < TM; f++) {
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TN; t++) acc[f][t] = 0.0f;
+    }
 }
 const device uchar* wb = (const device uchar*)w;
 moe::wunit_t<FMT> u[UPT];
@@ -546,8 +552,48 @@ for (int kb = 0; kb < KB; kb++) {
         else moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
     }
     const uint k0 = uint(kb * BK);
-    // Full tiles skip the per-fragment checks; partial tiles skip empty fragments.
-    if (vf == TM) {
+    // Full tiles skip per-fragment checks; empty row simdgroups (vf == 0) skip all MMAs.
+    // For TM == 1 (smallTile, BK=64), 2x K-pipelined (kk += 32) overlaps 2 A+B loads with 2 NAX MMAs.
+    if constexpr (TM == 1 && (BK % 32 == 0)) {
+        if (vf > 0) {
+            _Pragma("clang loop unroll(disable)")
+            for (int kk = 0; kk < BK; kk += 32) {
+                volatile int compiler_barrier;
+                vec<T, 8> a[2];
+                vec<T, 8> b[TN][2];
+                _Pragma("clang loop unroll(full)")
+                for (int h = 0; h < 2; h++) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 2; i++) {
+                        const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[i] + k0 + uint(kk + h * 16));
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < 4; j++) a[h][i * 4 + j] = v[j];
+                    }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TN; t++) {
+                    const threadgroup T* wp = cur + wp_sg + t * 16 * LDW + kk;
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < 2; h++) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < 2; i++) {
+                            const vec<T, 4> p = *(const threadgroup vec<T, 4>*)(wp + i * 8 * LDW + h * 16);
+                            _Pragma("clang loop unroll(full)")
+                            for (int j = 0; j < 4; j++) b[t][h][i * 4 + j] = p[j];
+                        }
+                    }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TN; t += 2) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < 2; h++) {
+                        moe::mma<T, RELAX>(acc[0][t], acc[0][t + 1], a[h], b[t][h], b[t + 1][h]);
+                    }
+                }
+                (void)compiler_barrier;
+            }
+        }
+    } else if (vf == TM) {
         _Pragma("clang loop unroll(disable)")
         for (int kk = 0; kk < BK; kk += 16) {
             vec<T, 8> a[TM];

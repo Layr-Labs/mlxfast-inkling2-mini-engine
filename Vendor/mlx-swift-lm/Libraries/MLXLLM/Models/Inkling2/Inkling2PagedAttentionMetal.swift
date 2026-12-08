@@ -1,3 +1,4 @@
+// Derived from submission 47802376-caf1-4f2f-8990-b7e68548894b's Inkling2PagedAttentionMetal.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Copyright © 2026 Eigen Labs.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -75,7 +76,9 @@ enum Inkling2PagedAttentionMetal {
                 return segment(min(entry >> 24, N - 1)) + (size_t)(entry & 0xFFFFFF) * page_elements;
             }
             const device T* value_page(int entry) const {
-                return key_page(entry) + voff[min(entry >> 24, N - 1)];
+                const int k = min(entry >> 24, N - 1);
+                return segment(k) + (size_t)(entry & 0xFFFFFF) * page_elements
+                    + (N == 2 ? ((entry >> 24) == 0 ? voff[0] : voff[1]) : voff[k]);
             }
         };
 
