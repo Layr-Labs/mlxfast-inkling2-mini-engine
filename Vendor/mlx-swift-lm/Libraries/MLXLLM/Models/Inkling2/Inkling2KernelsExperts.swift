@@ -569,6 +569,14 @@ extension Inkling2Kernels {
     nonisolated(unsafe) static var expertGroupBlockForm =
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_FORM"] ?? "")
         ?? 2
+    /// Load-time cold-DRAM GPU micro-autotuner for default NVFP4 & MXFP8
+    /// grouped expert decode (`rows = 3`, covering both `LR = 3` and `LR = 2`
+    /// under `Inkling2RowSkip`): runs strictly during `Inkling2Model.prepare()`,
+    /// verifies exact `uint16` bit equality against `(IO = 2, R = 1, tg = 64)`,
+    /// and caches the winner for zero-overhead decode lookup.
+    /// `DARKBLOOM_INKLING2_EXPERT_AUTOTUNE=0` disables it.
+    nonisolated(unsafe) static var expertDecodeAutotune =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_AUTOTUNE"] != "0"
     /// Work items of this many pairs or more of the blocked grouped GEMVs run
     /// as MMA tiles inside the same launch (0: none): default 6 so verify
     /// windows of 2..5 rows stay on the zero-TG-memory grouped GEMV kernel.
@@ -1143,7 +1151,7 @@ extension Inkling2Kernels {
                 return a;
             }
 
-            template <typename T, typename WT, int K, int SK, int MAXP, int DIV, typename PL>
+            template <typename T, typename WT, int K, int SK, int MAXP, int DIV, bool PF = false, typename PL>
             __attribute__((always_inline))
             inline void ink2e_group_nvfp4_r1(
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
@@ -1153,8 +1161,21 @@ extension Inkling2Kernels {
                 if (np == 1) {
                     float a0 = 0.0f;
                     const device uint4* xp0 = xb + o0;
-                    for (int s = ks; s < K / 32; s += SK) {
-                        a0 = ink2e_dot_nvfp4_stream_u4<T>(ink2e_load<WT, 1>(row, srow, s), xp0 + s * 4, a0);
+                    if constexpr (PF) {
+                        if (ks < K / 32) {
+                            ink2e_sb<WT, 1> cur = ink2e_load<WT, 1>(row, srow, ks);
+                            #pragma clang loop unroll(disable)
+                            for (int s = ks; s < K / 32; s += SK) {
+                                ink2e_sb<WT, 1> nxt = cur;
+                                if (s + SK < K / 32) nxt = ink2e_load<WT, 1>(row, srow, s + SK);
+                                a0 = ink2e_dot_nvfp4_stream_u4<T>(cur, xp0 + s * 4, a0);
+                                cur = nxt;
+                            }
+                        }
+                    } else {
+                        for (int s = ks; s < K / 32; s += SK) {
+                            a0 = ink2e_dot_nvfp4_stream_u4<T>(ink2e_load<WT, 1>(row, srow, s), xp0 + s * 4, a0);
+                        }
                     }
                     acc[0] = a0;
                     return;
@@ -1164,28 +1185,37 @@ extension Inkling2Kernels {
                     float a0 = 0.0f, a1 = 0.0f;
                     const device uint2* x2_0 = (const device uint2*)(xb + o0);
                     const device uint2* x2_1 = (const device uint2*)(xb + o1);
-                    for (int s = ks; s < K / 32; s += SK) {
-                        const ink2e_sb<WT, 1> sb0 = ink2e_load<WT, 1>(row, srow, s);
-                        const float sa = ink2_e4m3_shifted(sb0.s & 0xFFu) * 4194304.0f;
-                        const float sb_ = ink2_e4m3_shifted(sb0.s >> 8) * 4194304.0f;
-                        const uint q0 = sb0.q[0].x, q1 = sb0.q[0].y, q2 = sb0.q[0].z, q3 = sb0.q[0].w;
-                        #pragma clang loop unroll(disable)
-                        for (int h = 0; h < 2; h++) {
-                            const uint sh = h * 16;
-                            const uint r0 = q0 >> sh, r1 = q1 >> sh, r2 = q2 >> sh, r3 = q3 >> sh;
-                            const device uint2* p0 = x2_0 + s * 8 + h;
-                            const device uint2* p1 = x2_1 + s * 8 + h;
-                            const uint2 u00 = p0[0], u01 = p0[2], u02 = p0[4], u03 = p0[6];
-                            const uint2 u10 = p1[0], u11 = p1[2], u12 = p1[4], u13 = p1[6];
-                            float2 w;
-                            w = ink2e_e2m1_byte<0>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.x, a0); a1 = ink2e_fma_f2<T>(w, u10.x, a1);
-                            w = ink2e_e2m1_byte<0>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.x, a0); a1 = ink2e_fma_f2<T>(w, u11.x, a1);
-                            w = ink2e_e2m1_byte<0>(r2) * sb_; a0 = ink2e_fma_f2<T>(w, u02.x, a0); a1 = ink2e_fma_f2<T>(w, u12.x, a1);
-                            w = ink2e_e2m1_byte<0>(r3) * sb_; a0 = ink2e_fma_f2<T>(w, u03.x, a0); a1 = ink2e_fma_f2<T>(w, u13.x, a1);
-                            w = ink2e_e2m1_byte<1>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.y, a0); a1 = ink2e_fma_f2<T>(w, u10.y, a1);
-                            w = ink2e_e2m1_byte<1>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.y, a0); a1 = ink2e_fma_f2<T>(w, u11.y, a1);
-                            w = ink2e_e2m1_byte<1>(r2) * sb_; a0 = ink2e_fma_f2<T>(w, u02.y, a0); a1 = ink2e_fma_f2<T>(w, u12.y, a1);
-                            w = ink2e_e2m1_byte<1>(r3) * sb_; a0 = ink2e_fma_f2<T>(w, u03.y, a0); a1 = ink2e_fma_f2<T>(w, u13.y, a1);
+                    if (ks < K / 32) {
+                        ink2e_sb<WT, 1> sb0 = PF ? ink2e_load<WT, 1>(row, srow, ks) : ink2e_sb<WT, 1>{};
+                        for (int s = ks; s < K / 32; s += SK) {
+                            ink2e_sb<WT, 1> nxt = sb0;
+                            if constexpr (PF) {
+                                if (s + SK < K / 32) nxt = ink2e_load<WT, 1>(row, srow, s + SK);
+                            } else {
+                                sb0 = ink2e_load<WT, 1>(row, srow, s);
+                            }
+                            const float sa = ink2_e4m3_shifted(sb0.s & 0xFFu) * 4194304.0f;
+                            const float sb_ = ink2_e4m3_shifted(sb0.s >> 8) * 4194304.0f;
+                            const uint q0 = sb0.q[0].x, q1 = sb0.q[0].y, q2 = sb0.q[0].z, q3 = sb0.q[0].w;
+                            #pragma clang loop unroll(disable)
+                            for (int h = 0; h < 2; h++) {
+                                const uint sh = uint(h) * 16u;
+                                const uint r0 = q0 >> sh, r1 = q1 >> sh, r2 = q2 >> sh, r3 = q3 >> sh;
+                                const device uint2* p0 = x2_0 + s * 8 + h;
+                                const device uint2* p1 = x2_1 + s * 8 + h;
+                                const uint2 u00 = p0[0], u01 = p0[2], u02 = p0[4], u03 = p0[6];
+                                const uint2 u10 = p1[0], u11 = p1[2], u12 = p1[4], u13 = p1[6];
+                                float2 w;
+                                w = ink2e_e2m1_byte<0>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.x, a0); a1 = ink2e_fma_f2<T>(w, u10.x, a1);
+                                w = ink2e_e2m1_byte<0>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.x, a0); a1 = ink2e_fma_f2<T>(w, u11.x, a1);
+                                w = ink2e_e2m1_byte<0>(r2) * sb_; a0 = ink2e_fma_f2<T>(w, u02.x, a0); a1 = ink2e_fma_f2<T>(w, u12.x, a1);
+                                w = ink2e_e2m1_byte<0>(r3) * sb_; a0 = ink2e_fma_f2<T>(w, u03.x, a0); a1 = ink2e_fma_f2<T>(w, u13.x, a1);
+                                w = ink2e_e2m1_byte<1>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.y, a0); a1 = ink2e_fma_f2<T>(w, u10.y, a1);
+                                w = ink2e_e2m1_byte<1>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.y, a0); a1 = ink2e_fma_f2<T>(w, u11.y, a1);
+                                w = ink2e_e2m1_byte<1>(r2) * sb_; a0 = ink2e_fma_f2<T>(w, u02.y, a0); a1 = ink2e_fma_f2<T>(w, u12.y, a1);
+                                w = ink2e_e2m1_byte<1>(r3) * sb_; a0 = ink2e_fma_f2<T>(w, u03.y, a0); a1 = ink2e_fma_f2<T>(w, u13.y, a1);
+                            }
+                            if constexpr (PF) sb0 = nxt;
                         }
                     }
                     acc[0] = a0; acc[accStride] = a1;
@@ -1198,22 +1228,31 @@ extension Inkling2Kernels {
                         const device uint* x1_0 = (const device uint*)(xb + o0);
                         const device uint* x1_1 = (const device uint*)(xb + o1);
                         const device uint* x1_2 = (const device uint*)(xb + o2);
-                        for (int s = ks; s < K / 32; s += SK) {
-                            const ink2e_sb<WT, 1> sb0 = ink2e_load<WT, 1>(row, srow, s);
-                            const float sa = ink2_e4m3_shifted(sb0.s & 0xFFu) * 4194304.0f;
-                            const float sb_ = ink2_e4m3_shifted(sb0.s >> 8) * 4194304.0f;
-                            const uint q0 = sb0.q[0].x, q1 = sb0.q[0].y, q2 = sb0.q[0].z, q3 = sb0.q[0].w;
-                            #pragma clang loop unroll(disable)
-                            for (int j = 0; j < 4; j++) {
-                                const uint sh = j * 8;
-                                const device uint* p0 = x1_0 + s * 16 + j;
-                                const device uint* p1 = x1_1 + s * 16 + j;
-                                const device uint* p2 = x1_2 + s * 16 + j;
-                                float2 w;
-                                w = ink2e_e2m1_byte<0>(q0 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[0],  a0); a1 = ink2e_fma_f2<T>(w, p1[0],  a1); a2 = ink2e_fma_f2<T>(w, p2[0],  a2);
-                                w = ink2e_e2m1_byte<0>(q1 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[4],  a0); a1 = ink2e_fma_f2<T>(w, p1[4],  a1); a2 = ink2e_fma_f2<T>(w, p2[4],  a2);
-                                w = ink2e_e2m1_byte<0>(q2 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[8],  a0); a1 = ink2e_fma_f2<T>(w, p1[8],  a1); a2 = ink2e_fma_f2<T>(w, p2[8],  a2);
-                                w = ink2e_e2m1_byte<0>(q3 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[12], a0); a1 = ink2e_fma_f2<T>(w, p1[12], a1); a2 = ink2e_fma_f2<T>(w, p2[12], a2);
+                        if (ks < K / 32) {
+                            ink2e_sb<WT, 1> sb0 = PF ? ink2e_load<WT, 1>(row, srow, ks) : ink2e_sb<WT, 1>{};
+                            for (int s = ks; s < K / 32; s += SK) {
+                                ink2e_sb<WT, 1> nxt = sb0;
+                                if constexpr (PF) {
+                                    if (s + SK < K / 32) nxt = ink2e_load<WT, 1>(row, srow, s + SK);
+                                } else {
+                                    sb0 = ink2e_load<WT, 1>(row, srow, s);
+                                }
+                                const float sa = ink2_e4m3_shifted(sb0.s & 0xFFu) * 4194304.0f;
+                                const float sb_ = ink2_e4m3_shifted(sb0.s >> 8) * 4194304.0f;
+                                const uint q0 = sb0.q[0].x, q1 = sb0.q[0].y, q2 = sb0.q[0].z, q3 = sb0.q[0].w;
+                                #pragma clang loop unroll(disable)
+                                for (int j = 0; j < 4; j++) {
+                                    const uint sh = uint(j) * 8u;
+                                    const device uint* p0 = x1_0 + s * 16 + j;
+                                    const device uint* p1 = x1_1 + s * 16 + j;
+                                    const device uint* p2 = x1_2 + s * 16 + j;
+                                    float2 w;
+                                    w = ink2e_e2m1_byte<0>(q0 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[0],  a0); a1 = ink2e_fma_f2<T>(w, p1[0],  a1); a2 = ink2e_fma_f2<T>(w, p2[0],  a2);
+                                    w = ink2e_e2m1_byte<0>(q1 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[4],  a0); a1 = ink2e_fma_f2<T>(w, p1[4],  a1); a2 = ink2e_fma_f2<T>(w, p2[4],  a2);
+                                    w = ink2e_e2m1_byte<0>(q2 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[8],  a0); a1 = ink2e_fma_f2<T>(w, p1[8],  a1); a2 = ink2e_fma_f2<T>(w, p2[8],  a2);
+                                    w = ink2e_e2m1_byte<0>(q3 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[12], a0); a1 = ink2e_fma_f2<T>(w, p1[12], a1); a2 = ink2e_fma_f2<T>(w, p2[12], a2);
+                                }
+                                if constexpr (PF) sb0 = nxt;
                             }
                         }
                         acc[0] = a0; acc[accStride] = a1; acc[2 * accStride] = a2;
@@ -1355,6 +1394,346 @@ extension Inkling2Kernels {
                 }
             }
 
+            // Compact shared-x & half2-cached NVFP4/MXFP8 decode helpers (IO 5..12).
+            inline float2 ink2e_nvfp4_scales(uint s16) {
+              return ink2_e4m3_pair((s16 & 0xFFu) | ((s16 & 0xFF00u) << 8)) * 4194304.0f;
+            }
+            struct ink2e_h2x4 { half2 w0, w1, w2, w3; };
+            struct ink2e_h2x8 { half2 w00, w01, w02, w03, w10, w11, w12, w13; };
+            struct ink2e_mxfp8_h2 { ink2e_h2x8 lo, hi; };
+            __attribute__((always_inline)) inline ink2e_h2x4 ink2e_nvfp4_h2x4(uint4 q, float2 ss, uint sh) {
+              return { half2(ink2e_e2m1_byte<0>(q.x >> sh) * ss.x), half2(ink2e_e2m1_byte<0>(q.y >> sh) * ss.x),
+                       half2(ink2e_e2m1_byte<0>(q.z >> sh) * ss.y), half2(ink2e_e2m1_byte<0>(q.w >> sh) * ss.y) };
+            }
+            __attribute__((always_inline)) inline ink2e_h2x8 ink2e_nvfp4_h2x8(uint4 q, float2 ss, uint sh) {
+              return { half2(ink2e_e2m1_byte<0>(q.x >> sh) * ss.x), half2(ink2e_e2m1_byte<0>(q.y >> sh) * ss.x),
+                       half2(ink2e_e2m1_byte<0>(q.z >> sh) * ss.y), half2(ink2e_e2m1_byte<0>(q.w >> sh) * ss.y),
+                       half2(ink2e_e2m1_byte<1>(q.x >> sh) * ss.x), half2(ink2e_e2m1_byte<1>(q.y >> sh) * ss.x),
+                       half2(ink2e_e2m1_byte<1>(q.z >> sh) * ss.y), half2(ink2e_e2m1_byte<1>(q.w >> sh) * ss.y) };
+            }
+            template <typename T> __attribute__((always_inline))
+            inline void ink2e_fma_f2_r2(float2 w0, float2 w1, uint u, thread float& a0, thread float& a1) {
+              const float2 x = ink2e_pair<T>(u);
+              a0 = fma(w0.y, x.y, fma(w0.x, x.x, a0)); a1 = fma(w1.y, x.y, fma(w1.x, x.x, a1));
+            }
+            template <typename T> __attribute__((always_inline))
+            inline void ink2e_fma_h2_r2(half2 w0, half2 w1, uint u, thread float& a0, thread float& a1) {
+              const float2 x = ink2e_pair<T>(u);
+              a0 = fma(float(w0.y), x.y, fma(float(w0.x), x.x, a0));
+              a1 = fma(float(w1.y), x.y, fma(float(w1.x), x.x, a1));
+            }
+            template <typename T> __attribute__((always_inline))
+            inline float ink2e_fma_h2_r1(half2 w, uint u, float a) {
+              const float2 x = ink2e_pair<T>(u);
+              return fma(float(w.y), x.y, fma(float(w.x), x.x, a));
+            }
+            template <int J, typename T, typename WT> __attribute__((always_inline))
+            inline void ink2e_nvfp4_sharedx_j2(
+                thread const ink2e_sb<WT, 1>& s0, thread const ink2e_sb<WT, 1>& s1,
+                float2 ss0, float2 ss1, uint u0, uint u1, uint u2, uint u3, thread float& a0, thread float& a1) {
+              ink2e_fma_f2_r2<T>(ink2e_e2m1_byte<J>(s0.q[0].x)*ss0.x, ink2e_e2m1_byte<J>(s1.q[0].x)*ss1.x, u0, a0, a1);
+              ink2e_fma_f2_r2<T>(ink2e_e2m1_byte<J>(s0.q[0].y)*ss0.x, ink2e_e2m1_byte<J>(s1.q[0].y)*ss1.x, u1, a0, a1);
+              ink2e_fma_f2_r2<T>(ink2e_e2m1_byte<J>(s0.q[0].z)*ss0.y, ink2e_e2m1_byte<J>(s1.q[0].z)*ss1.y, u2, a0, a1);
+              ink2e_fma_f2_r2<T>(ink2e_e2m1_byte<J>(s0.q[0].w)*ss0.y, ink2e_e2m1_byte<J>(s1.q[0].w)*ss1.y, u3, a0, a1);
+            }
+            template <typename T> __attribute__((always_inline))
+            inline void ink2e_nvfp4_r2_h2_dot(ink2e_h2x8 w0, ink2e_h2x8 w1, const device uint2* xp, thread float& a0, thread float& a1) {
+              const uint2 u0 = xp[0], u1 = xp[2], u2 = xp[4], u3 = xp[6];
+              ink2e_fma_h2_r2<T>(w0.w00, w1.w00, u0.x, a0, a1); ink2e_fma_h2_r2<T>(w0.w01, w1.w01, u1.x, a0, a1);
+              ink2e_fma_h2_r2<T>(w0.w02, w1.w02, u2.x, a0, a1); ink2e_fma_h2_r2<T>(w0.w03, w1.w03, u3.x, a0, a1);
+              ink2e_fma_h2_r2<T>(w0.w10, w1.w10, u0.y, a0, a1); ink2e_fma_h2_r2<T>(w0.w11, w1.w11, u1.y, a0, a1);
+              ink2e_fma_h2_r2<T>(w0.w12, w1.w12, u2.y, a0, a1); ink2e_fma_h2_r2<T>(w0.w13, w1.w13, u3.y, a0, a1);
+            }
+            template <typename T> __attribute__((always_inline))
+            inline void ink2e_nvfp4_r2_j1_dot(ink2e_h2x4 w0, ink2e_h2x4 w1, const device uint* xp, thread float& a0, thread float& a1) {
+              ink2e_fma_h2_r2<T>(w0.w0, w1.w0, xp[0], a0, a1); ink2e_fma_h2_r2<T>(w0.w1, w1.w1, xp[4], a0, a1);
+              ink2e_fma_h2_r2<T>(w0.w2, w1.w2, xp[8], a0, a1); ink2e_fma_h2_r2<T>(w0.w3, w1.w3, xp[12], a0, a1);
+            }
+            template <typename T> __attribute__((always_inline))
+            inline void ink2e_nvfp4_r1_h2_dot(ink2e_h2x8 w, const device uint2* xp, thread float& a) {
+              const uint2 u0 = xp[0], u1 = xp[2], u2 = xp[4], u3 = xp[6];
+              a = ink2e_fma_h2_r1<T>(w.w00, u0.x, a); a = ink2e_fma_h2_r1<T>(w.w01, u1.x, a);
+              a = ink2e_fma_h2_r1<T>(w.w02, u2.x, a); a = ink2e_fma_h2_r1<T>(w.w03, u3.x, a);
+              a = ink2e_fma_h2_r1<T>(w.w10, u0.y, a); a = ink2e_fma_h2_r1<T>(w.w11, u1.y, a);
+              a = ink2e_fma_h2_r1<T>(w.w12, u2.y, a); a = ink2e_fma_h2_r1<T>(w.w13, u3.y, a);
+            }
+            template <int NP, bool J1, typename T, typename WT, int K, int SK, int DIV, typename PL>
+            __attribute__((always_inline)) inline void ink2e_nvfp4_r2_np(
+                const device T* x, PL list, const device WT* row0, const device uchar* srow0, int ks, thread float* acc) {
+              const size_t rs = ink2_row_stride<1, K>(), ss = ink2_scale_stride<1, K>();
+              uint bo[NP]; float a0[NP], a1[NP];
+              #pragma unroll
+              for (int p = 0; p < NP; p++) { bo[p] = (uint(list[p]) / uint(DIV)) * uint(J1 ? K/2 : K/4); a0[p] = 0.0f; a1[p] = 0.0f; }
+              #pragma clang loop unroll(disable)
+              for (int s = ks; s < K / 32; s += SK) {
+                const ink2e_sb<WT, 1> c0 = ink2e_load<WT, 1>(row0, srow0, s), c1 = ink2e_load<WT, 1>(row0 + rs, srow0 + ss, s);
+                const float2 ss0 = ink2e_nvfp4_scales(c0.s), ss1 = ink2e_nvfp4_scales(c1.s);
+                if constexpr (J1) {
+                  const device uint* xb1 = (const device uint*)x;
+                  #pragma clang loop unroll(disable)
+                  for (int j = 0; j < 4; j++) {
+                    const ink2e_h2x4 w0 = ink2e_nvfp4_h2x4(c0.q[0], ss0, uint(j)*8u), w1 = ink2e_nvfp4_h2x4(c1.q[0], ss1, uint(j)*8u);
+                    const device uint* xbj = xb1 + uint(s * 16 + j);
+                    #pragma unroll
+                    for (int p = 0; p < NP; p++) ink2e_nvfp4_r2_j1_dot<T>(w0, w1, xbj + bo[p], a0[p], a1[p]);
+                  }
+                } else {
+                  const device uint2* xb2 = (const device uint2*)x;
+                  #pragma clang loop unroll(disable)
+                  for (int h = 0; h < 2; h++) {
+                    const ink2e_h2x8 w0 = ink2e_nvfp4_h2x8(c0.q[0], ss0, uint(h)*16u), w1 = ink2e_nvfp4_h2x8(c1.q[0], ss1, uint(h)*16u);
+                    const device uint2* xbh = xb2 + uint(s * 8 + h);
+                    #pragma unroll
+                    for (int p = 0; p < NP; p++) ink2e_nvfp4_r2_h2_dot<T>(w0, w1, xbh + bo[p], a0[p], a1[p]);
+                  }
+                }
+              }
+              #pragma unroll
+              for (int p = 0; p < NP; p++) { acc[p * 2] = a0[p]; acc[p * 2 + 1] = a1[p]; }
+            }
+            template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, typename PL>
+            __attribute__((always_inline)) inline void ink2e_group_nvfp4_r2_opt(
+                const device T* x, PL list, int np, const device WT* row0, const device uchar* srow0, int ks, thread float* acc) {
+              const size_t rs = ink2_row_stride<1, K>(), ss = ink2_scale_stride<1, K>();
+              if (np == 1) {
+                float a0 = 0.0f, a1 = 0.0f;
+                const device uint4* xp0 = (const device uint4*)x + (uint(list[0]) / uint(DIV)) * uint(K / 8);
+                #pragma clang loop unroll(disable)
+                for (int s = ks; s < K / 32; s += SK) {
+                  const ink2e_sb<WT, 1> c0 = ink2e_load<WT, 1>(row0, srow0, s), c1 = ink2e_load<WT, 1>(row0 + rs, srow0 + ss, s);
+                  const float2 ss0 = ink2e_nvfp4_scales(c0.s), ss1 = ink2e_nvfp4_scales(c1.s);
+                  const device uint4* xp = xp0 + s * 4;
+                  const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                  ink2e_nvfp4_sharedx_j2<0,T,WT>(c0,c1,ss0,ss1,x0.x,x1.x,x2.x,x3.x,a0,a1);
+                  ink2e_nvfp4_sharedx_j2<1,T,WT>(c0,c1,ss0,ss1,x0.y,x1.y,x2.y,x3.y,a0,a1);
+                  ink2e_nvfp4_sharedx_j2<2,T,WT>(c0,c1,ss0,ss1,x0.z,x1.z,x2.z,x3.z,a0,a1);
+                  ink2e_nvfp4_sharedx_j2<3,T,WT>(c0,c1,ss0,ss1,x0.w,x1.w,x2.w,x3.w,a0,a1);
+                }
+                acc[0] = a0; acc[1] = a1; return;
+              }
+              if (MAXP == 2 || np == 2) { ink2e_nvfp4_r2_np<2,false,T,WT,K,SK,DIV>(x,list,row0,srow0,ks,acc); return; }
+              if constexpr (MAXP >= 3) {
+                if (MAXP == 3 || np == 3) { ink2e_nvfp4_r2_np<3,(MODE!=0),T,WT,K,SK,DIV>(x,list,row0,srow0,ks,acc); return; }
+              }
+              if constexpr (MAXP >= 4) { ink2e_nvfp4_r2_np<4,true,T,WT,K,SK,DIV>(x,list,row0,srow0,ks,acc); }
+            }
+            template <int NP, typename T, typename WT, int K, int SK, int DIV, typename PL>
+            __attribute__((always_inline)) inline void ink2e_nvfp4_r1_h2_np(
+                const device T* x, PL list, const device WT* row0, const device uchar* srow0, int ks, thread float* acc, int accStride) {
+              const device uint2* xb2 = (const device uint2*)x;
+              uint bo[NP]; float a[NP];
+              #pragma unroll
+              for (int p = 0; p < NP; p++) { bo[p] = (uint(list[p]) / uint(DIV)) * uint(K / 4); a[p] = 0.0f; }
+              #pragma clang loop unroll(disable)
+              for (int s = ks; s < K / 32; s += SK) {
+                const ink2e_sb<WT, 1> c0 = ink2e_load<WT, 1>(row0, srow0, s);
+                const float2 ss0 = ink2e_nvfp4_scales(c0.s);
+                #pragma clang loop unroll(disable)
+                for (int h = 0; h < 2; h++) {
+                  const ink2e_h2x8 w = ink2e_nvfp4_h2x8(c0.q[0], ss0, uint(h) * 16u);
+                  const device uint2* xbh = xb2 + uint(s * 8 + h);
+                  #pragma unroll
+                  for (int p = 0; p < NP; p++) ink2e_nvfp4_r1_h2_dot<T>(w, xbh + bo[p], a[p]);
+                }
+              }
+              #pragma unroll
+              for (int p = 0; p < NP; p++) acc[p * accStride] = a[p];
+            }
+            template <typename T, typename WT, int K, int SK, int MAXP, int DIV, typename PL>
+            __attribute__((always_inline)) inline void ink2e_group_nvfp4_r1_h2(
+                const device T* x, PL list, int np, const device WT* row0, const device uchar* srow0, int ks, thread float* acc, int accStride) {
+              if (np == 1) {
+                float a0 = 0.0f;
+                const device uint4* xp0 = (const device uint4*)x + (uint(list[0]) / uint(DIV)) * uint(K / 8);
+                for (int s = ks; s < K / 32; s += SK) a0 = ink2e_dot_nvfp4_stream_u4<T>(ink2e_load<WT, 1>(row0, srow0, s), xp0 + s * 4, a0);
+                acc[0] = a0; return;
+              }
+              if (MAXP == 2 || np == 2) { ink2e_nvfp4_r1_h2_np<2,T,WT,K,SK,DIV>(x,list,row0,srow0,ks,acc,accStride); return; }
+              if constexpr (MAXP >= 3) { if (MAXP == 3 || np == 3) { ink2e_nvfp4_r1_h2_np<3,T,WT,K,SK,DIV>(x,list,row0,srow0,ks,acc,accStride); return; } }
+              if constexpr (MAXP >= 4) { ink2e_nvfp4_r1_h2_np<4,T,WT,K,SK,DIV>(x,list,row0,srow0,ks,acc,accStride); }
+            }
+            inline half2 ink2e_e4m3_pair_h2(uint t) { return as_type<half2>(((t & 0x007F007Fu) << 7) | ((t & 0x00800080u) << 8)); }
+            template <typename WT> __attribute__((always_inline))
+            inline half2 ink2e_mxfp8_pair_h2_j(thread const ink2e_sb<WT, 2>& sb, int j, int q) {
+              const uint4 qv = (q < 2) ? sb.q[0] : sb.q[1];
+              const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
+              return ink2e_e4m3_pair_h2((j & 1) ? (((w >> 16) & 0xFFu) | ((w >> 8) & 0xFF0000u)) : ((w & 0xFFu) | ((w & 0xFF00u) << 8)));
+            }
+            template <typename WT> __attribute__((always_inline))
+            inline ink2e_h2x8 ink2e_mxfp8_h2x8(thread const ink2e_sb<WT, 2>& sb, int h) {
+              const int j0 = h * 2, j1 = h * 2 + 1;
+              return { ink2e_mxfp8_pair_h2_j<WT>(sb,j0,0), ink2e_mxfp8_pair_h2_j<WT>(sb,j0,1),
+                       ink2e_mxfp8_pair_h2_j<WT>(sb,j0,2), ink2e_mxfp8_pair_h2_j<WT>(sb,j0,3),
+                       ink2e_mxfp8_pair_h2_j<WT>(sb,j1,0), ink2e_mxfp8_pair_h2_j<WT>(sb,j1,1),
+                       ink2e_mxfp8_pair_h2_j<WT>(sb,j1,2), ink2e_mxfp8_pair_h2_j<WT>(sb,j1,3) };
+            }
+            template <typename T> __attribute__((always_inline))
+            inline float ink2e_fma_h2_sc(half2 h, float sc, uint u, float a) {
+              const float2 wf = float2(h) * sc, xv = ink2e_pair<T>(u);
+              return fma(wf.y, xv.y, fma(wf.x, xv.x, a));
+            }
+            template <typename T> __attribute__((always_inline))
+            inline void ink2e_fma_h2_sc_r2(half2 h0, half2 h1, float sc0, float sc1, uint u, thread float& a0, thread float& a1) {
+              ink2e_fma_f2_r2<T>(float2(h0) * sc0, float2(h1) * sc1, u, a0, a1);
+            }
+            template <typename T> __attribute__((always_inline))
+            inline float ink2e_dot_h2_sc_u4(thread const ink2e_mxfp8_h2& w, float sc, const device uint4* xp, float a) {
+              const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+              a = ink2e_fma_h2_sc<T>(w.lo.w00,sc,x0.x,a); a = ink2e_fma_h2_sc<T>(w.lo.w01,sc,x1.x,a);
+              a = ink2e_fma_h2_sc<T>(w.lo.w02,sc,x2.x,a); a = ink2e_fma_h2_sc<T>(w.lo.w03,sc,x3.x,a);
+              a = ink2e_fma_h2_sc<T>(w.lo.w10,sc,x0.y,a); a = ink2e_fma_h2_sc<T>(w.lo.w11,sc,x1.y,a);
+              a = ink2e_fma_h2_sc<T>(w.lo.w12,sc,x2.y,a); a = ink2e_fma_h2_sc<T>(w.lo.w13,sc,x3.y,a);
+              a = ink2e_fma_h2_sc<T>(w.hi.w00,sc,x0.z,a); a = ink2e_fma_h2_sc<T>(w.hi.w01,sc,x1.z,a);
+              a = ink2e_fma_h2_sc<T>(w.hi.w02,sc,x2.z,a); a = ink2e_fma_h2_sc<T>(w.hi.w03,sc,x3.z,a);
+              a = ink2e_fma_h2_sc<T>(w.hi.w10,sc,x0.w,a); a = ink2e_fma_h2_sc<T>(w.hi.w11,sc,x1.w,a);
+              a = ink2e_fma_h2_sc<T>(w.hi.w12,sc,x2.w,a); a = ink2e_fma_h2_sc<T>(w.hi.w13,sc,x3.w,a);
+              return a;
+            }
+            template <typename T> __attribute__((always_inline))
+            inline void ink2e_mxfp8_r1_h2_dot(ink2e_h2x8 w, float sc, const device uint2* xp, thread float& a) {
+              const uint2 u0 = xp[0], u1 = xp[2], u2 = xp[4], u3 = xp[6];
+              a = ink2e_fma_h2_sc<T>(w.w00,sc,u0.x,a); a = ink2e_fma_h2_sc<T>(w.w01,sc,u1.x,a);
+              a = ink2e_fma_h2_sc<T>(w.w02,sc,u2.x,a); a = ink2e_fma_h2_sc<T>(w.w03,sc,u3.x,a);
+              a = ink2e_fma_h2_sc<T>(w.w10,sc,u0.y,a); a = ink2e_fma_h2_sc<T>(w.w11,sc,u1.y,a);
+              a = ink2e_fma_h2_sc<T>(w.w12,sc,u2.y,a); a = ink2e_fma_h2_sc<T>(w.w13,sc,u3.y,a);
+            }
+            template <typename T> __attribute__((always_inline))
+            inline void ink2e_mxfp8_r2_h2_dot(ink2e_h2x8 w0, ink2e_h2x8 w1, float sc0, float sc1, const device uint2* xp, thread float& a0, thread float& a1) {
+              const uint2 u0 = xp[0], u1 = xp[2], u2 = xp[4], u3 = xp[6];
+              ink2e_fma_h2_sc_r2<T>(w0.w00,w1.w00,sc0,sc1,u0.x,a0,a1); ink2e_fma_h2_sc_r2<T>(w0.w01,w1.w01,sc0,sc1,u1.x,a0,a1);
+              ink2e_fma_h2_sc_r2<T>(w0.w02,w1.w02,sc0,sc1,u2.x,a0,a1); ink2e_fma_h2_sc_r2<T>(w0.w03,w1.w03,sc0,sc1,u3.x,a0,a1);
+              ink2e_fma_h2_sc_r2<T>(w0.w10,w1.w10,sc0,sc1,u0.y,a0,a1); ink2e_fma_h2_sc_r2<T>(w0.w11,w1.w11,sc0,sc1,u1.y,a0,a1);
+              ink2e_fma_h2_sc_r2<T>(w0.w12,w1.w12,sc0,sc1,u2.y,a0,a1); ink2e_fma_h2_sc_r2<T>(w0.w13,w1.w13,sc0,sc1,u3.y,a0,a1);
+            }
+            template <typename T, typename WT> __attribute__((always_inline))
+            inline float ink2e_dot_mxfp8_stream_u4(thread const ink2e_sb<WT, 2>& sb, const device uint4* xp, float a) {
+              const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+              const float sc = as_type<float>((sb.s + 8u) << 23);
+              a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<0,0,WT>(sb)*sc,x0.x,a); a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<0,1,WT>(sb)*sc,x1.x,a);
+              a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<0,2,WT>(sb)*sc,x2.x,a); a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<0,3,WT>(sb)*sc,x3.x,a);
+              a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<1,0,WT>(sb)*sc,x0.y,a); a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<1,1,WT>(sb)*sc,x1.y,a);
+              a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<1,2,WT>(sb)*sc,x2.y,a); a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<1,3,WT>(sb)*sc,x3.y,a);
+              a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<2,0,WT>(sb)*sc,x0.z,a); a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<2,1,WT>(sb)*sc,x1.z,a);
+              a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<2,2,WT>(sb)*sc,x2.z,a); a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<2,3,WT>(sb)*sc,x3.z,a);
+              a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<3,0,WT>(sb)*sc,x0.w,a); a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<3,1,WT>(sb)*sc,x1.w,a);
+              a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<3,2,WT>(sb)*sc,x2.w,a); a = ink2e_fma_f2<T>(ink2e_mxfp8_pair<3,3,WT>(sb)*sc,x3.w,a);
+              return a;
+            }
+            template <int NP, typename T, typename WT, int K, int SK, int DIV, typename PL>
+            __attribute__((always_inline)) inline void ink2e_mxfp8_r1_h2_np(
+                const device T* x, PL list, const device WT* row, const device uchar* srow, int ks, thread float* acc, int accStride) {
+              const device uint2* xb2 = (const device uint2*)x;
+              uint bo[NP]; float a[NP];
+              #pragma unroll
+              for (int p = 0; p < NP; p++) { bo[p] = (uint(list[p]) / uint(DIV)) * uint(K / 4); a[p] = 0.0f; }
+              #pragma clang loop unroll(disable)
+              for (int s = ks; s < K / 32; s += SK) {
+                const ink2e_sb<WT, 2> cur = ink2e_load<WT, 2>(row, srow, s);
+                const float sc = as_type<float>((cur.s + 8u) << 23);
+                #pragma clang loop unroll(disable)
+                for (int h = 0; h < 2; h++) {
+                  const ink2e_h2x8 w = ink2e_mxfp8_h2x8<WT>(cur, h);
+                  const device uint2* xbh = xb2 + uint(s * 8 + h);
+                  #pragma unroll
+                  for (int p = 0; p < NP; p++) ink2e_mxfp8_r1_h2_dot<T>(w, sc, xbh + bo[p], a[p]);
+                }
+              }
+              #pragma unroll
+              for (int p = 0; p < NP; p++) acc[p * accStride] = a[p];
+            }
+            template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, typename PL>
+            __attribute__((always_inline)) inline void ink2e_group_mxfp8_opt(
+                const device T* x, PL list, int np, const device WT* row, const device uchar* srow, int ks, thread float* acc, int accStride) {
+              const device uint4* xb = (const device uint4*)x;
+              const uint o0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
+              if (np == 1) {
+                float a0 = 0.0f; const device uint4* xp0 = xb + o0;
+                #pragma clang loop unroll(disable)
+                for (int s = ks; s < K / 32; s += SK) a0 = ink2e_dot_mxfp8_stream_u4<T,WT>(ink2e_load<WT,2>(row,srow,s), xp0 + s*4, a0);
+                acc[0] = a0; return;
+              }
+              if constexpr (MODE == 0) { ink2e_group_mxfp8_r1<T,WT,K,SK,MAXP,DIV>(x,list,np,row,srow,ks,acc,accStride); return; }
+              if constexpr (MODE == 1) {
+                if (MAXP == 2 || np == 2) { ink2e_mxfp8_r1_h2_np<2,T,WT,K,SK,DIV>(x,list,row,srow,ks,acc,accStride); return; }
+                if constexpr (MAXP >= 3) { if (MAXP == 3 || np == 3) { ink2e_mxfp8_r1_h2_np<3,T,WT,K,SK,DIV>(x,list,row,srow,ks,acc,accStride); return; } }
+                if constexpr (MAXP >= 4) { ink2e_mxfp8_r1_h2_np<4,T,WT,K,SK,DIV>(x,list,row,srow,ks,acc,accStride); }
+                return;
+              }
+              const uint o1 = (uint(list[1]) / uint(DIV)) * uint(K / 8);
+              uint o2 = o0, o3 = o0;
+              if constexpr (MAXP >= 3) { if (np >= 3) o2 = (uint(list[2]) / uint(DIV)) * uint(K / 8); }
+              if constexpr (MAXP >= 4) { if (np >= 4) o3 = (uint(list[3]) / uint(DIV)) * uint(K / 8); }
+              float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+              #pragma clang loop unroll(disable)
+              for (int s = ks; s < K / 32; s += SK) {
+                const ink2e_sb<WT, 2> cur = ink2e_load<WT, 2>(row, srow, s);
+                const ink2e_mxfp8_h2 w = { ink2e_mxfp8_h2x8<WT>(cur, 0), ink2e_mxfp8_h2x8<WT>(cur, 1) };
+                const float sc = as_type<float>((cur.s + 8u) << 23);
+                const device uint4* xbs = xb + s * 4;
+                a0 = ink2e_dot_h2_sc_u4<T>(w, sc, xbs + o0, a0); a1 = ink2e_dot_h2_sc_u4<T>(w, sc, xbs + o1, a1);
+                if constexpr (MAXP >= 3) { if (np >= 3) a2 = ink2e_dot_h2_sc_u4<T>(w, sc, xbs + o2, a2); }
+                if constexpr (MAXP >= 4) { if (np >= 4) a3 = ink2e_dot_h2_sc_u4<T>(w, sc, xbs + o3, a3); }
+              }
+              acc[0] = a0; acc[accStride] = a1;
+              if constexpr (MAXP >= 3) acc[2 * accStride] = a2;
+              if constexpr (MAXP >= 4) acc[3 * accStride] = a3;
+            }
+            template <int J, typename T, typename WT> __attribute__((always_inline))
+            inline void ink2e_mxfp8_sharedx_j2(
+                thread const ink2e_sb<WT, 2>& s0, thread const ink2e_sb<WT, 2>& s1,
+                float sc0, float sc1, uint u0, uint u1, uint u2, uint u3, thread float& a0, thread float& a1) {
+              ink2e_fma_f2_r2<T>(ink2e_mxfp8_pair<J,0,WT>(s0)*sc0, ink2e_mxfp8_pair<J,0,WT>(s1)*sc1, u0, a0, a1);
+              ink2e_fma_f2_r2<T>(ink2e_mxfp8_pair<J,1,WT>(s0)*sc0, ink2e_mxfp8_pair<J,1,WT>(s1)*sc1, u1, a0, a1);
+              ink2e_fma_f2_r2<T>(ink2e_mxfp8_pair<J,2,WT>(s0)*sc0, ink2e_mxfp8_pair<J,2,WT>(s1)*sc1, u2, a0, a1);
+              ink2e_fma_f2_r2<T>(ink2e_mxfp8_pair<J,3,WT>(s0)*sc0, ink2e_mxfp8_pair<J,3,WT>(s1)*sc1, u3, a0, a1);
+            }
+            template <int NP, typename T, typename WT, int K, int SK, int DIV, typename PL>
+            __attribute__((always_inline)) inline void ink2e_mxfp8_r2_h2_np(
+                const device T* x, PL list, const device WT* row0, const device uchar* srow0, int ks, thread float* acc) {
+              const size_t rs = ink2_row_stride<2, K>(), ss = ink2_scale_stride<2, K>();
+              const device uint2* xb2 = (const device uint2*)x;
+              uint bo[NP]; float a0[NP], a1[NP];
+              #pragma unroll
+              for (int p = 0; p < NP; p++) { bo[p] = (uint(list[p]) / uint(DIV)) * uint(K / 4); a0[p] = 0.0f; a1[p] = 0.0f; }
+              #pragma clang loop unroll(disable)
+              for (int s = ks; s < K / 32; s += SK) {
+                const ink2e_sb<WT, 2> c0 = ink2e_load<WT, 2>(row0, srow0, s), c1 = ink2e_load<WT, 2>(row0 + rs, srow0 + ss, s);
+                const float sc0 = as_type<float>((c0.s + 8u) << 23), sc1 = as_type<float>((c1.s + 8u) << 23);
+                #pragma clang loop unroll(disable)
+                for (int h = 0; h < 2; h++) {
+                  const ink2e_h2x8 w0 = ink2e_mxfp8_h2x8<WT>(c0, h), w1 = ink2e_mxfp8_h2x8<WT>(c1, h);
+                  const device uint2* xbh = xb2 + uint(s * 8 + h);
+                  #pragma unroll
+                  for (int p = 0; p < NP; p++) ink2e_mxfp8_r2_h2_dot<T>(w0, w1, sc0, sc1, xbh + bo[p], a0[p], a1[p]);
+                }
+              }
+              #pragma unroll
+              for (int p = 0; p < NP; p++) { acc[p * 2] = a0[p]; acc[p * 2 + 1] = a1[p]; }
+            }
+            template <typename T, typename WT, int K, int SK, int MAXP, int DIV, typename PL>
+            __attribute__((always_inline)) inline void ink2e_group_mxfp8_r2_h2(
+                const device T* x, PL list, int np, const device WT* row0, const device uchar* srow0, int ks, thread float* acc) {
+              const size_t rs = ink2_row_stride<2, K>(), ss = ink2_scale_stride<2, K>();
+              if (np == 1) {
+                float a0 = 0.0f, a1 = 0.0f;
+                const device uint4* xp0 = (const device uint4*)x + (uint(list[0]) / uint(DIV)) * uint(K / 8);
+                #pragma clang loop unroll(disable)
+                for (int s = ks; s < K / 32; s += SK) {
+                  const ink2e_sb<WT, 2> c0 = ink2e_load<WT, 2>(row0, srow0, s), c1 = ink2e_load<WT, 2>(row0 + rs, srow0 + ss, s);
+                  const float sc0 = as_type<float>((c0.s + 8u) << 23), sc1 = as_type<float>((c1.s + 8u) << 23);
+                  const device uint4* xp = xp0 + s * 4;
+                  const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                  ink2e_mxfp8_sharedx_j2<0,T,WT>(c0,c1,sc0,sc1,x0.x,x1.x,x2.x,x3.x,a0,a1);
+                  ink2e_mxfp8_sharedx_j2<1,T,WT>(c0,c1,sc0,sc1,x0.y,x1.y,x2.y,x3.y,a0,a1);
+                  ink2e_mxfp8_sharedx_j2<2,T,WT>(c0,c1,sc0,sc1,x0.z,x1.z,x2.z,x3.z,a0,a1);
+                  ink2e_mxfp8_sharedx_j2<3,T,WT>(c0,c1,sc0,sc1,x0.w,x1.w,x2.w,x3.w,a0,a1);
+                }
+                acc[0] = a0; acc[1] = a1; return;
+              }
+              if (MAXP == 2 || np == 2) { ink2e_mxfp8_r2_h2_np<2,T,WT,K,SK,DIV>(x,list,row0,srow0,ks,acc); return; }
+              if constexpr (MAXP >= 3) { ink2e_mxfp8_r2_h2_np<3,T,WT,K,SK,DIV>(x,list,row0,srow0,ks,acc); }
+            }
+
             // One superblock of R chains for each of np input rows (of up to MAXP),
             // the weights decoded first.
             template <typename T, typename WT, int FMT, int K, int R, int MAXP, int DIV, typename PL>
@@ -1393,12 +1772,34 @@ extension Inkling2Kernels {
             inline void ink2e_group_chains(
                 const device T* x, PL list, int np, const device WT* row0, const device uchar* srow0,
                 int ks, thread float* acc) {
-                if constexpr (IO == 2 && FMT == 1 && sizeof(T) == 2 && MAXP >= 2 && MAXP <= 4) {
-                    const size_t rs = ink2_row_stride<1, K>();
-                    const size_t ss = ink2_scale_stride<1, K>();
+                if constexpr ((IO == 5 || IO == 11) && FMT == 1 && R == 2 && sizeof(T) == 2 && MAXP >= 2 && MAXP <= 4) {
+                    ink2e_group_nvfp4_r2_opt<T, WT, K, SK, MAXP, DIV, (IO == 5 ? 0 : 1)>(
+                        x, list, np, row0, srow0, ks, acc);
+                    return;
+                }
+                if constexpr ((IO == 2 || IO == 6 || IO == 12) && FMT == 1 && sizeof(T) == 2 && MAXP >= 2 && MAXP <= 4) {
+                    const size_t rs = ink2_row_stride<1, K>(), ss = ink2_scale_stride<1, K>();
                     #pragma unroll
                     for (int r = 0; r < R; r++) {
-                        ink2e_group_nvfp4_r1<T, WT, K, SK, MAXP, DIV>(
+                        if constexpr (IO == 12) {
+                            ink2e_group_nvfp4_r1_h2<T, WT, K, SK, MAXP, DIV>(
+                                x, list, np, row0 + r * rs, srow0 + r * ss, ks, acc + r, R);
+                        } else {
+                            ink2e_group_nvfp4_r1<T, WT, K, SK, MAXP, DIV, (IO == 6)>(
+                                x, list, np, row0 + r * rs, srow0 + r * ss, ks, acc + r, R);
+                        }
+                    }
+                    return;
+                }
+                if constexpr (IO == 10 && FMT == 2 && R == 2 && sizeof(T) == 2 && MAXP >= 2 && MAXP <= 3) {
+                    ink2e_group_mxfp8_r2_h2<T, WT, K, SK, MAXP, DIV>(x, list, np, row0, srow0, ks, acc);
+                    return;
+                }
+                if constexpr ((IO == 7 || IO == 8 || IO == 9 || (IO == 10 && MAXP == 4)) && FMT == 2 && sizeof(T) == 2 && MAXP >= 2 && MAXP <= 4) {
+                    const size_t rs = ink2_row_stride<2, K>(), ss = ink2_scale_stride<2, K>();
+                    #pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        ink2e_group_mxfp8_opt<T, WT, K, SK, MAXP, DIV, (IO == 10 ? 0 : (IO - 7))>(
                             x, list, np, row0 + r * rs, srow0 + r * ss, ks, acc + r, R);
                     }
                     return;
@@ -1697,18 +2098,21 @@ extension Inkling2Kernels {
         source: plannedGroupPreamble + gateUpGroupBlocksBody,
         header: expertsGemvHeader)
 
-    /// The grouped down GEMV with an expert's pairs in blocks of up to MAXP.
+    /// The grouped down GEMV with an expert's pairs in blocks of up to MAXP
+    /// and RD (1 or 2) consecutive output rows per lane.
     private static let downGroupBlocksBody = """
 
         const int sub = int(tid) % SK;
-        const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
+        const int local = int(tid) / SK;
+        const int perTile = (int(nt) / SK) * RD;
+        const int n = int(threadgroup_position_in_grid.x) * perTile + local * RD;
         const bool valid = n < N;
         const size_t r0 = size_t(expert) * N + size_t(valid ? n : 0);
         const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
         for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
-            float acc[MAXP];
-            ink2e_group_chains<T, WT, FMT, K, SK, 1, MAXP, 1, IO>(
+            float acc[MAXP * RD];
+            ink2e_group_chains<T, WT, FMT, K, SK, RD, MAXP, 1, IO>(
                 x, ink2_list + first, nb, w + r0 * ink2_row_stride<FMT, K>(),
                 sc + (FMT == 0 ? size_t(0) : r0 * ink2_scale_stride<FMT, K>()), sub, acc);
             #pragma unroll
@@ -1716,9 +2120,12 @@ extension Inkling2Kernels {
                 if (p >= nb) {
                     break;
                 }
-                const float v = ink2e_chain_total<SK>(acc[p]);
-                if (valid && sub == 0) {
-                    out[size_t(ink2_list[first + p]) * N + n] = static_cast<T>(v * inv);
+                #pragma unroll
+                for (int r = 0; r < RD; r++) {
+                    const float v = ink2e_chain_total<SK>(acc[p * RD + r]);
+                    if (valid && sub == 0 && (n + r) < N) {
+                        out[size_t(ink2_list[first + p]) * N + n + r] = static_cast<T>(v * inv);
+                    }
                 }
             }
         }
@@ -1991,6 +2398,314 @@ extension Inkling2Kernels {
 
     private static let constants = Constants()
 
+    struct ExpertDecodeConfig: Equatable, Sendable {
+        let io: Int
+        let rowsPerLane: Int
+        let threads: Int
+    }
+
+    /// Load-time cold-DRAM GPU micro-autotuner for NVFP4 & MXFP8 grouped decode
+    /// experts (`rows = 3`): runs ONLY during `Inkling2Kernels.warmExpertDecode`
+    /// (called from `Inkling2Model.prepare()`), NEVER mid-timed-decode.
+    private final class ExpertDecodeAutotuner: @unchecked Sendable {
+        struct Key: Hashable {
+            let formatCode: Int, isUp: Bool, n: Int, k: Int, rows: Int, topK: Int, dtype: DType
+        }
+        private struct SlicePlan { let items: MLXArray; let order: MLXArray }
+        private let lock = NSLock()
+        private var cache: [Key: ExpertDecodeConfig] = [:]
+
+        func cached(_ key: Key) -> ExpertDecodeConfig? { lock.withLock { cache[key] } }
+
+        func warm(
+            key: Key, bank: Inkling2ExpertWeights, extraInputs: [MLXArray],
+            makeLaunch: (ExpertDecodeConfig) -> MLXFast.MLXFastKernel.Launch
+        ) {
+            if lock.withLock({ cache[key] != nil }) { return }
+            let chosen = benchmark(
+                key: key, bank: bank, extraInputs: extraInputs, makeLaunch: makeLaunch)
+            lock.withLock { if cache[key] == nil { cache[key] = chosen } }
+        }
+
+        private static func buildPlans(
+            experts: Int, topK: Int, rows: Int, liveRows: Int, slots: Int
+        ) -> [SlicePlan] {
+            let pairs = rows * topK
+            let counts: [Int]
+            if topK == 8 && liveRows == 3 {
+                counts = [3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+            } else if topK == 8 && liveRows == 2 {
+                counts = [2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+            } else {
+                var c: [Int] = [], rem = liveRows * topK
+                while rem > 0 {
+                    let take = min(rem, max(1, min(liveRows, c.count < 2 ? liveRows : 1)))
+                    c.append(take); rem -= take
+                }
+                counts = c
+            }
+            let m = counts.count
+            let nSlices = max(1, min(liveRows == 2 ? 9 : 8, experts / max(1, m)))
+            return (0 ..< nSlices).map { sl in
+                var ids = (0 ..< m).map { (sl * m + $0) % experts }
+                var seed = UInt32(truncatingIfNeeded: 0x9E37_79B9 &* (sl + 1) &+ liveRows)
+                if m > 1 {
+                    for i in stride(from: m - 1, through: 1, by: -1) {
+                        seed = seed &* 1_664_525 &+ 1_013_904_223
+                        ids.swapAt(i, Int(seed >> 16) % (i + 1))
+                    }
+                }
+                let pairsWithE = (0 ..< m).map { (ids[$0], counts[$0]) }.sorted { $0.0 < $1.0 }
+                var items = [Int32](repeating: 0, count: slots * 3)
+                for s in 0 ..< slots { items[s * 3] = -1 }
+                var order = [Int32](repeating: 0, count: pairs)
+                var nextSlot = [Int](repeating: 0, count: liveRows), off = 0
+                for (idx, (e, cnt)) in pairsWithE.enumerated() {
+                    items[idx * 3] = Int32(e); items[idx * 3 + 1] = Int32(off); items[idx * 3 + 2] = Int32(cnt)
+                    let picked = (0 ..< liveRows).filter { nextSlot[$0] < topK }
+                        .sorted { nextSlot[$0] < nextSlot[$1] }.prefix(cnt)
+                    var plist = picked.map { r -> Int32 in
+                        let p = Int32(r * topK + nextSlot[r]); nextSlot[r] += 1; return p
+                    }
+                    plist.sort()
+                    for p in plist { order[off] = p; off += 1 }
+                }
+                return SlicePlan(items: MLXArray(items), order: MLXArray(order))
+            }
+        }
+
+        private func benchmark(
+            key: Key, bank: Inkling2ExpertWeights, extraInputs: [MLXArray],
+            makeLaunch: (ExpertDecodeConfig) -> MLXFast.MLXFastKernel.Launch
+        ) -> ExpertDecodeConfig {
+            let baseline = ExpertDecodeConfig(io: 2, rowsPerLane: 1, threads: 64)
+            let sk = Inkling2Kernels.expertSK(key.k)
+            let raw: [ExpertDecodeConfig]
+            if bank.format == .nvfp4 {
+                raw = [
+                    baseline,
+                    .init(io: 5, rowsPerLane: 2, threads: 64),
+                    .init(io: 5, rowsPerLane: 2, threads: 32),
+                    .init(io: 5, rowsPerLane: 2, threads: 128),
+                    .init(io: 11, rowsPerLane: 2, threads: 64),
+                    .init(io: 12, rowsPerLane: 1, threads: 64),
+                    .init(io: 6, rowsPerLane: 1, threads: 64),
+                ]
+            } else if bank.format == .mxfp8 {
+                raw = [
+                    baseline,
+                    .init(io: 8, rowsPerLane: 1, threads: 64),
+                    .init(io: 8, rowsPerLane: 1, threads: 32),
+                    .init(io: 8, rowsPerLane: 1, threads: 128),
+                    .init(io: 7, rowsPerLane: 1, threads: 64),
+                    .init(io: 9, rowsPerLane: 1, threads: 64),
+                    .init(io: 10, rowsPerLane: 2, threads: 64),
+                ]
+            } else { return baseline }
+            let candidates = raw.filter { cfg in
+                if cfg.rowsPerLane == 2 && key.n % 2 != 0 { return false }
+                let pt = key.isUp ? cfg.threads / sk / (3 - cfg.rowsPerLane) : (cfg.threads / sk) * cfg.rowsPerLane
+                return pt >= 1
+            }
+            guard candidates.count > 1 else { return baseline }
+
+            let pairs = key.rows * key.topK
+            let slots = Inkling2Kernels.expertSlots(experts: bank.experts, pairs: pairs)
+            let dual = Inkling2RowSkip.enabled && key.rows == 3
+            let plansFull = Self.buildPlans(
+                experts: bank.experts, topK: key.topK, rows: key.rows, liveRows: key.rows, slots: slots)
+            let plansTwo = dual
+                ? Self.buildPlans(
+                    experts: bank.experts, topK: key.topK, rows: key.rows, liveRows: 2, slots: slots)
+                : []
+            let xRows = key.isUp ? key.rows : pairs
+            let xSynth = sin(
+                (MLXArray(0 ..< (xRows * key.k)).asType(.float32) * Float(0.0013)) - Float(0.5)
+            ).asType(key.dtype).reshaped(xRows, key.k)
+            let baseIn = [
+                bank.weight, bank.scales ?? Inkling2Kernels.constants.byte,
+                bank.globalScale ?? Inkling2Kernels.constants.one,
+            ]
+            let liveFull = Inkling2Kernels.unlimitedLiveRows
+            let liveTwo = MLXArray([Int32(2)])
+            let bankFull = Inkling2RowSkip.enabled ? (baseIn + [liveFull]) : baseIn
+            let bankTwo = Inkling2RowSkip.enabled ? (baseIn + [liveTwo]) : baseIn
+            var prep: [MLXArray] = [xSynth]
+            if dual { prep.append(liveTwo) }
+            for p in plansFull + plansTwo { prep.append(p.items); prep.append(p.order) }
+            eval(prep)
+
+            let launches = candidates.map { makeLaunch($0) }
+            func runOne(_ ci: Int, _ plan: SlicePlan, _ bankIn: [MLXArray]) -> MLXArray {
+                launches[ci]([xSynth, plan.items, plan.order] + bankIn + extraInputs)[0]
+            }
+
+            let refFullBits = contiguous(runOne(0, plansFull[0], bankFull)).view(dtype: .uint16)
+            var refEval = [refFullBits]
+            var refTwoBits: MLXArray? = nil
+            if dual {
+                let r2 = runOne(0, plansTwo[0], bankTwo)
+                let b2 = contiguous(key.isUp ? r2[0 ..< (2 * key.topK)] : r2).view(dtype: .uint16)
+                refTwoBits = b2; refEval.append(b2)
+            }
+            eval(refEval)
+
+            var valid = [0]
+            for ci in 1 ..< candidates.count {
+                let eqFull = (contiguous(runOne(ci, plansFull[0], bankFull)).view(dtype: .uint16) .== refFullBits).all()
+                if dual, let refTwoBits {
+                    let o2 = runOne(ci, plansTwo[0], bankTwo)
+                    let eqTwo = (contiguous(key.isUp ? o2[0 ..< (2 * key.topK)] : o2).view(dtype: .uint16) .== refTwoBits).all()
+                    eval(eqFull, eqTwo)
+                    if eqFull.item(Bool.self) && eqTwo.item(Bool.self) { valid.append(ci) }
+                } else {
+                    eval(eqFull)
+                    if eqFull.item(Bool.self) { valid.append(ci) }
+                }
+            }
+            if valid.count <= 1 { return baseline }
+
+            func sweep(_ ci: Int, _ plans: [SlicePlan], _ bankIn: [MLXArray]) -> UInt64 {
+                var outs: [MLXArray] = []; outs.reserveCapacity(plans.count)
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                for p in plans { outs.append(runOne(ci, p, bankIn)) }
+                eval(outs)
+                return DispatchTime.now().uptimeNanoseconds - t0
+            }
+            _ = sweep(0, plansFull, bankFull)
+            var tFull = [[UInt64]](repeating: [], count: candidates.count)
+            var tTwo = [[UInt64]](repeating: [], count: candidates.count)
+            for _ in 0 ..< 3 {
+                for ci in valid {
+                    tFull[ci].append(sweep(ci, plansFull, bankFull))
+                    if dual { tTwo[ci].append(sweep(ci, plansTwo, bankTwo)) }
+                }
+            }
+            func med(_ xs: [UInt64], _ n: Int) -> Double { Double(xs.sorted()[xs.count / 2]) / Double(max(1, n)) }
+            func score(_ ci: Int) -> Double {
+                let m3 = med(tFull[ci], plansFull.count)
+                return dual ? (0.54 * m3 + 0.46 * med(tTwo[ci], plansTwo.count)) : m3
+            }
+            let baseScore = score(0)
+            var bestIdx = 0, bestScore = baseScore
+            for ci in valid where ci != 0 {
+                let s = score(ci)
+                if s < bestScore { bestScore = s; bestIdx = ci }
+            }
+            return (bestIdx != 0 && bestScore <= baseScore * 0.985) ? candidates[bestIdx] : baseline
+        }
+    }
+
+    private static let expertDecodeAutotuner = ExpertDecodeAutotuner()
+
+    private static func expertDecodeFlags() -> Int {
+        (nvfp4Table ? 100 : 0) + (narrowOperands ? 1000 : 0) + (expertInOrderDecode ? 100_000 : 0)
+    }
+
+    private static func makePlannedBlockLaunch(
+        bank: Inkling2ExpertWeights, isUp: Bool, cfg: ExpertDecodeConfig,
+        n: Int, k: Int, rows: Int, topK: Int, dtype: DType,
+        block: Int, maxPairs: Int, singleBlock: Bool
+    ) -> MLXFast.MLXFastKernel.Launch {
+        let experts = bank.experts, pairs = rows * topK
+        let slots = expertSlots(experts: experts, pairs: pairs)
+        let flags = expertDecodeFlags()
+        let opt = operandType(x: dtype, weight: bank.weight.dtype, dense: bank.format == .dense)
+        let io =
+            (expertInOrderDecode && (bank.format == .nvfp4 || bank.format == .mxfp8)
+                && (dtype == .bfloat16 || dtype == .float16)) ? cfg.io : 0
+        var tmpl: [(String, any KernelTemplateArg)] = [
+            ("PF", 1), ("MAXRB", maxRB(rows)),
+            ("T", dtype), ("WT", bank.weight.dtype), ("FMT", bank.formatCode), ("N", n),
+            ("K", k), ("E", experts), ("TOPK", topK), ("NSG", expertSimdgroups),
+            ("SK", expertSK(k)), ("TBLON", nvfp4Table), ("IO", io), ("OPT", opt),
+        ]
+        if Inkling2RowSkip.enabled { tmpl.append(("ROWS", rows)) }
+        let keyA = bank.formatCode + 10 * cfg.rowsPerLane + 100 + 1000 * block
+            + 1_000_000 * cfg.io + (cfg.threads / 32) * 100_000_000
+        if isUp {
+            let inter = n / 2, pt = cfg.threads / expertSK(k) / (3 - cfg.rowsPerLane)
+            let key = LaunchKey(
+                kernel: 54 + flags, dtype: dtype, weightType: bank.weight.dtype,
+                a: keyA, b: n, c: k, d: experts, e: topK, f: rows)
+            return launches.launch(key) {
+                plannedGateUpGroupBlocksKernel.prepare(
+                    template: tmpl + [("RU", cfg.rowsPerLane), ("MAXP", maxPairs), ("SINGLE", singleBlock)],
+                    grid: ((inter + pt - 1) / pt * cfg.threads, slots, 1),
+                    threadGroup: (cfg.threads, 1, 1),
+                    outputShapes: [[pairs, inter]], outputDTypes: [dtype])
+            }
+        }
+        let pt = (cfg.threads / expertSK(k)) * cfg.rowsPerLane
+        let key = LaunchKey(
+            kernel: 55 + flags, dtype: dtype, weightType: bank.weight.dtype,
+            a: keyA, b: n, c: k, d: experts, e: topK, f: rows)
+        return launches.launch(key) {
+            plannedDownGroupBlocksKernel.prepare(
+                template: tmpl + [("MAXP", maxPairs), ("SINGLE", singleBlock), ("RD", cfg.rowsPerLane)],
+                grid: ((n + pt - 1) / pt * cfg.threads, slots, 1),
+                threadGroup: (cfg.threads, 1, 1),
+                outputShapes: [[pairs, n]], outputDTypes: [dtype])
+        }
+    }
+
+    /// Runs the cold-DRAM grouped expert decode micro-autotuner strictly at
+    /// load/prepare time (`Inkling2Model.prepare()`) for the first NVFP4 and
+    /// MXFP8 layer banks of `model`, then clears MLX's temporary buffer cache.
+    static func warmExpertDecode(_ model: Inkling2Model) {
+        guard active, expertDecodeAutotune, expertGroupGemv, expertGroupPlanned,
+            expertInOrderDecode, expertGroupBlock == 4, expertGroupBlockForm == 2,
+            expertGroupTileAt == 5, expertGroupUpRowsPerLane == 1, narrowOperands
+        else { return }
+        let dtype = model.activationDType
+        guard dtype == .bfloat16 || dtype == .float16 else { return }
+        var tuned: Set<Inkling2ExpertFormat> = []
+        var didTune = false
+        for layer in model.model.layers {
+            let moe = layer.mlp
+            guard let gateUp = weights(of: moe.experts.gateUp),
+                let down = weights(of: moe.experts.down),
+                (gateUp.format == .nvfp4 || gateUp.format == .mxfp8),
+                gateUp.format == down.format, !tuned.contains(gateUp.format)
+            else { continue }
+            let topK = moe.router.topK, hidden = down.outputs, inter = gateUp.outputs / 2
+            guard gateUp.experts >= 64, gateUp.outputs % 2 == 0, hidden % 2 == 0,
+                covers(rows: 3, topK: topK, hidden: hidden, dtype: dtype, gateUp: gateUp, down: down)
+            else { continue }
+            tuned.insert(gateUp.format)
+            didTune = true
+            let capsArr = constants.caps(moe.gateSoftcap, moe.upSoftcap)
+            let rows = 3
+            if rows <= maximumExpertRows && rows <= expertGroupBlockRows && rows * topK <= pairsPerChunk {
+                let upKey = ExpertDecodeAutotuner.Key(
+                    formatCode: gateUp.formatCode, isUp: true, n: gateUp.outputs, k: hidden,
+                    rows: rows, topK: topK, dtype: dtype)
+                expertDecodeAutotuner.warm(key: upKey, bank: gateUp, extraInputs: [capsArr]) { cfg in
+                    makePlannedBlockLaunch(
+                        bank: gateUp, isUp: true, cfg: cfg, n: gateUp.outputs, k: hidden,
+                        rows: rows, topK: topK, dtype: dtype, block: 4, maxPairs: rows, singleBlock: true)
+                }
+                let downKey = ExpertDecodeAutotuner.Key(
+                    formatCode: down.formatCode, isUp: false, n: hidden, k: inter,
+                    rows: rows, topK: topK, dtype: dtype)
+                expertDecodeAutotuner.warm(key: downKey, bank: down, extraInputs: []) { cfg in
+                    makePlannedBlockLaunch(
+                        bank: down, isUp: false, cfg: cfg, n: hidden, k: inter,
+                        rows: rows, topK: topK, dtype: dtype, block: 4, maxPairs: rows, singleBlock: true)
+                }
+            }
+            if tuned.count == 2 { break }
+        }
+        if didTune { Memory.clearCache() }
+    }
+
+    static func cachedExpertDecodeConfig(
+        formatCode: Int, isUp: Bool, n: Int, k: Int, rows: Int, topK: Int, dtype: DType
+    ) -> ExpertDecodeConfig? {
+        expertDecodeAutotuner.cached(
+            .init(formatCode: formatCode, isUp: isUp, n: n, k: k, rows: rows, topK: topK, dtype: dtype))
+    }
+
     static func covers(_ bank: Inkling2ExpertWeights, dtype: DType, inputs k: Int) -> Bool {
         guard bank.weight.ndim == 3, bank.inputs == k, k % 32 == 0, k >= 32,
             bank.outputs >= 8
@@ -2077,7 +2792,8 @@ extension Inkling2Kernels {
                 && (x.dtype == .bfloat16 || x.dtype == .float16)
         }
 
-        let blockForm = [1, 3, 4].contains(expertGroupBlockForm) ? expertGroupBlockForm : 2
+        let blockForm = [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].contains(expertGroupBlockForm)
+            ? expertGroupBlockForm : 2
 
         func inputs(_ bank: Inkling2ExpertWeights) -> [MLXArray] {
             expertRoutingInputs(
@@ -2224,47 +2940,99 @@ extension Inkling2Kernels {
                 }
             }
             let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
-            let upKey = LaunchKey(
-                kernel: 54 + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
-                a: gateUp.formatCode + 10 * gru + (groupPlanned ? 100 : 0) + 1000 * block
-                    + 10_000 * tileAt + (block > 0 ? 1_000_000 * blockForm : 0),
-                b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
-            let upLaunch = launches.launch(upKey) {
-                (tileAt > 0
-                    ? plannedGateUpGroupMixedKernel
-                    : block > 0
-                        ? plannedGateUpGroupBlocksKernel
-                        : groupPlanned ? plannedGateUpGroupKernel : gateUpGroupKernel).prepare(
-                        template: template(
-                            gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: block > 0)
-                            + [("RU", gru), ("MAXP", maxPairs)]
-                            + (block > 0 ? [("SINGLE", singleBlock)] : [])
-                            + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", upPerTile / 4)] : []),
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
-                        outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
+            let canUseTuned =
+                expertDecodeAutotune && singleBlock && groupPlanned && rows >= 2 && rows <= 4
+                && expertGroupBlockForm == 2 && expertGroupBlock == 4 && expertGroupTileAt == 5
+                && expertInOrderDecode && expertGroupUpRowsPerLane == 1
+                && (x.dtype == .bfloat16 || x.dtype == .float16) && experts >= 64
+
+            func explicitConfig(for bank: Inkling2ExpertWeights, isUp: Bool, n: Int) -> ExpertDecodeConfig {
+                let baseR = isUp ? gru : 1
+                if block > 0 && tileAt == 0 && (2 ... 4).contains(maxPairs) {
+                    if bank.format == .nvfp4 && (blockForm == 5 || blockForm == 11) && n % 2 == 0 {
+                        return .init(io: blockForm, rowsPerLane: 2, threads: groupThreads)
+                    }
+                    if bank.format == .nvfp4 && (blockForm == 6 || blockForm == 12) {
+                        return .init(io: blockForm, rowsPerLane: baseR, threads: groupThreads)
+                    }
+                    if bank.format == .mxfp8 && (7 ... 9).contains(blockForm) {
+                        return .init(io: blockForm, rowsPerLane: baseR, threads: groupThreads)
+                    }
+                    if bank.format == .mxfp8 && blockForm == 10 && maxPairs <= 3 && n % 2 == 0 {
+                        return .init(io: 10, rowsPerLane: 2, threads: groupThreads)
+                    }
+                }
+                return .init(io: blockForm >= 5 ? 2 : blockForm, rowsPerLane: baseR, threads: groupThreads)
             }
-            let activated = upLaunch(
-                [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
-            let downKey = LaunchKey(
-                kernel: 55 + flags, dtype: x.dtype, weightType: down.weight.dtype,
-                a: down.formatCode + (groupPlanned ? 100 : 0) + 1000 * block + 10_000 * tileAt
-                    + (block > 0 ? 1_000_000 * blockForm : 0),
-                b: hidden, c: intermediate, d: experts, e: topK, f: rows)
-            let downLaunch = launches.launch(downKey) {
-                (tileAt > 0
-                    ? plannedDownGroupMixedKernel
-                    : block > 0
-                        ? plannedDownGroupBlocksKernel
+
+            let capsArr = constants.caps(gateCap, upCap)
+            let upLaunch: MLXFast.MLXFastKernel.Launch
+            if block > 0 && tileAt == 0 && groupPlanned {
+                let upCfg =
+                    (canUseTuned
+                        ? expertDecodeAutotuner.cached(.init(
+                            formatCode: gateUp.formatCode, isUp: true, n: gateUp.outputs,
+                            k: hidden, rows: rows, topK: topK, dtype: x.dtype))
+                        : nil)
+                    ?? explicitConfig(for: gateUp, isUp: true, n: gateUp.outputs)
+                upLaunch = makePlannedBlockLaunch(
+                    bank: gateUp, isUp: true, cfg: upCfg, n: gateUp.outputs, k: hidden,
+                    rows: rows, topK: topK, dtype: x.dtype, block: block, maxPairs: maxPairs,
+                    singleBlock: singleBlock)
+            } else {
+                let upKey = LaunchKey(
+                    kernel: 54 + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                    a: gateUp.formatCode + 10 * gru + (groupPlanned ? 100 : 0) + 1000 * block
+                        + 10_000 * tileAt + (block > 0 ? 1_000_000 * min(blockForm, 4) : 0),
+                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
+                upLaunch = launches.launch(upKey) {
+                    (tileAt > 0
+                        ? plannedGateUpGroupMixedKernel
+                        : groupPlanned ? plannedGateUpGroupKernel : gateUpGroupKernel).prepare(
+                            template: template(
+                                gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: block > 0)
+                                + [("RU", gru), ("MAXP", maxPairs)]
+                                + (block > 0 ? [("SINGLE", singleBlock)] : [])
+                                + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", upPerTile / 4)] : []),
+                            grid: ((intermediate + upPerTile - 1) / upPerTile * groupThreads, slots, 1),
+                            threadGroup: (groupThreads, 1, 1),
+                            outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
+                }
+            }
+            let activated = upLaunch([x] + groupRouting + inputs(gateUp) + [capsArr])[0]
+
+            let downLaunch: MLXFast.MLXFastKernel.Launch
+            if block > 0 && tileAt == 0 && groupPlanned {
+                let downCfg =
+                    (canUseTuned
+                        ? expertDecodeAutotuner.cached(.init(
+                            formatCode: down.formatCode, isUp: false, n: hidden,
+                            k: intermediate, rows: rows, topK: topK, dtype: x.dtype))
+                        : nil)
+                    ?? explicitConfig(for: down, isUp: false, n: hidden)
+                downLaunch = makePlannedBlockLaunch(
+                    bank: down, isUp: false, cfg: downCfg, n: hidden, k: intermediate,
+                    rows: rows, topK: topK, dtype: x.dtype, block: block, maxPairs: maxPairs,
+                    singleBlock: singleBlock)
+            } else {
+                let downKey = LaunchKey(
+                    kernel: 55 + flags, dtype: x.dtype, weightType: down.weight.dtype,
+                    a: down.formatCode + (groupPlanned ? 100 : 0) + 1000 * block + 10_000 * tileAt
+                        + (block > 0 ? 1_000_000 * min(blockForm, 4) : 0),
+                    b: hidden, c: intermediate, d: experts, e: topK, f: rows)
+                downLaunch = launches.launch(downKey) {
+                    (tileAt > 0
+                        ? plannedDownGroupMixedKernel
                         : groupPlanned ? plannedDownGroupKernel : downGroupKernel).prepare(
-                        template: template(
-                            down, n: hidden, k: intermediate, pf: 1, shared: block > 0)
-                            + [("MAXP", maxPairs)]
-                            + (block > 0 ? [("SINGLE", singleBlock)] : [])
-                            + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", downPerTile / 8)] : []),
-                        grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
-                        outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
+                            template: template(
+                                down, n: hidden, k: intermediate, pf: 1, shared: block > 0)
+                                + [("MAXP", maxPairs)]
+                                + (block > 0 ? [("SINGLE", singleBlock), ("RD", 1)] : [])
+                                + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", downPerTile / 8)] : []),
+                            grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
+                            threadGroup: (groupThreads, 1, 1),
+                            outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
+                }
             }
             return downLaunch([activated] + groupRouting + inputs(down))[0]
         }

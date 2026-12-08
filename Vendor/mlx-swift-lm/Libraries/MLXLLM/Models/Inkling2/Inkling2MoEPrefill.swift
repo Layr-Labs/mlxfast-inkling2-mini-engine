@@ -28,6 +28,13 @@ enum Inkling2MoEPrefill {
 
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TUNE=0` disables load-time NAX tile autotuning.
+    static let tuneEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_TUNE")
+    static let tuneLog: Bool = {
+        guard let r = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_TUNE_LOG"]?.lowercased()
+        else { return false }
+        return ["1", "true", "on", "yes"].contains(r)
+    }()
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -39,24 +46,21 @@ enum Inkling2MoEPrefill {
 
     /// Threadgroup tile of the grouped GEMMs.
     struct Tile: Hashable, Sendable {
-        /// Pairs of one expert per tile.
         var rows = 128
-        /// Output columns per tile.
         var columns = 64
-        /// K per weight tile.
         var depth = 64
-        /// Simdgroups along the rows and the columns.
         var rowGroups = 4
         var columnGroups = 2
-        /// Padding of each weight-tile row in threadgroup memory (elements).
         var padding = 8
+        var singleBuffered = false
 
         var threads: Int { 32 * rowGroups * columnGroups }
+        var threadgroupBytes: Int { (singleBuffered ? 1 : 2) * columns * (depth + padding) * 2 }
 
         var valid: Bool {
             rows % (16 * rowGroups) == 0 && columns % (32 * columnGroups) == 0
                 && depth % 32 == 0 && depth >= 32 && padding % 8 == 0
-                && threads <= 1024 && 2 * columns * (depth + padding) * 2 <= 32 * 1024
+                && threads <= 1024 && threadgroupBytes <= 32 * 1024
         }
     }
 
@@ -66,12 +70,11 @@ enum Inkling2MoEPrefill {
     @TaskLocal static var useActivationFactors = true
 
     static func parseEnvTile(_ name: String) -> Tile? {
-        let raw = ProcessInfo.processInfo.environment[name]
-        let v = raw?.split(separator: ",").compactMap { Int($0) } ?? []
-        guard v.count == 6 else { return nil }
+        let v = ProcessInfo.processInfo.environment[name]?.split(separator: ",").compactMap { Int($0) } ?? []
+        guard v.count >= 6 && v.count <= 7 else { return nil }
         let tile = Tile(
             rows: v[0], columns: v[1], depth: v[2], rowGroups: v[3], columnGroups: v[4],
-            padding: v[5])
+            padding: v[5], singleBuffered: v.count >= 7 && v[6] != 0)
         return tile.valid ? tile : nil
     }
 
@@ -174,6 +177,74 @@ enum Inkling2MoEPrefill {
             && gateUp.stored(dtype: dtype) && down.stored(dtype: dtype)
     }
 
+    static func maximumTiles(pairs: Int, experts: Int, bm: Int) -> Int {
+        pairs / bm + min(experts, pairs)
+    }
+
+    static func splitTileBounds(
+        pairs: Int, experts: Int, smallBM: Int, largeBM: Int
+    ) -> (small: Int, large: Int) {
+        let maxSmall = max(1, min(experts, pairs))
+        let maxLargeExperts = min(experts, pairs / (smallBM + 1))
+        var maxLarge = max(1, maxLargeExperts + (pairs - maxLargeExperts) / largeBM)
+        if largeBM >= 2 * smallBM + 1 { maxLarge = min(maxLarge, max(1, pairs / (smallBM + 1))) }
+        return (maxSmall, maxLarge)
+    }
+
+    enum Plan: Hashable, Sendable {
+        case uniform(up: Tile, down: Tile)
+        case split(smallUp: Tile, largeUp: Tile, smallDown: Tile, largeDown: Tile)
+    }
+
+    struct TuneKey: Hashable, Sendable {
+        let formatCode, upOutputs, upInputs, downOutputs, downInputs, experts, topK: Int
+    }
+
+    final class TunedPlans: @unchecked Sendable {
+        private let lock = NSLock()
+        private var plans: [TuneKey: Plan] = [:]
+        func get(_ key: TuneKey) -> Plan? { lock.withLock { plans[key] } }
+        func set(_ key: TuneKey, _ plan: Plan) { lock.withLock { plans[key] = plan } }
+        func clear() { lock.withLock { plans.removeAll() } }
+    }
+
+    static let tunedPlans = TunedPlans()
+
+    static func tile(_ r: Int, _ c: Int, _ d: Int, _ rg: Int, _ cg: Int, _ p: Int, sb: Bool = false) -> Tile {
+        Tile(rows: r, columns: c, depth: d, rowGroups: rg, columnGroups: cg, padding: p, singleBuffered: sb)
+    }
+
+    /// Top-4 Pareto-optimal `0 B`-spill tiles on `applegpu_g17s` (kept <= 4 for ultra-fast <= 2s boot):
+    /// C0 `#243` baseline (`20 KiB`, 1 TG/core), C1 high-occupancy `64x64 k32 DB` (`10 KiB`, 3 TG/core),
+    /// C2 wide 8-active-SG `32x128 k32 SB` (`10 KiB`, 3 TG/core), C3 zero-reread `128x64 k64 SB` (`10 KiB`, 3 TG/core).
+    static let highOccTile = tile(64, 64, 32, 2, 2, 8)
+    static let wideSmallTile = tile(32, 128, 32, 2, 4, 8, sb: true)
+    static let singleBuf128Tile = tile(128, 64, 64, 4, 2, 16, sb: true)
+    static let uniformCandidates: [Tile] = [adaptiveTile, highOccTile, wideSmallTile, singleBuf128Tile]
+
+    static func syntheticRouting(rows: Int, topK: Int, experts: Int) -> [UInt32] {
+        let pairs = rows * topK
+        let cap = min(rows, max(110, (pairs + experts - 1) / experts))
+        let weights = (0 ..< experts).map { pow(Double(experts - $0) / Double(experts), 2.35) }
+        let wSum = weights.reduce(0, +)
+        let minC = pairs >= experts ? 1 : 0
+        var counts = weights.map { min(cap, max(minC, Int(($0 / wSum * Double(pairs)).rounded()))) }
+        var total = counts.reduce(0, +)
+        var i = 0
+        while total < pairs { if counts[i] < cap { counts[i] += 1; total += 1 }; i = (i + 1) % experts }
+        i = experts - 1
+        while total > pairs { if counts[i] > minC { counts[i] -= 1; total -= 1 }; i = (i - 1 + experts) % experts }
+        var flat = [UInt32](repeating: 0, count: pairs)
+        var pos = 0
+        for e in 0 ..< experts {
+            for _ in 0 ..< counts[e] {
+                flat[(pos % rows) * topK + (pos / rows)] = UInt32(e)
+                pos += 1
+            }
+        }
+        return flat
+    }
+
     static func selectTile(
         rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank
     ) -> Tile? {
@@ -189,6 +260,180 @@ enum Inkling2MoEPrefill {
         return nil
     }
 
+    static func selectPlan(
+        rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank, allowSplit: Bool
+    ) -> Plan? {
+        if tileOverride != nil || envTile != nil || envDownTile != nil {
+            guard let t = selectTile(
+                rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down)
+            else { return nil }
+            let dt = (envDownTile != nil && tileOverride == nil
+                && covers(rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down, tile: envDownTile!))
+                ? envDownTile! : t
+            return .uniform(up: t, down: dt)
+        }
+        let key = TuneKey(
+            formatCode: gateUp.formatCode, upOutputs: gateUp.outputs, upInputs: gateUp.inputs,
+            downOutputs: down.outputs, downInputs: down.inputs, experts: gateUp.experts, topK: topK)
+        if let tuned = tunedPlans.get(key) {
+            let ok: (Tile) -> Bool = {
+                covers(rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down, tile: $0)
+            }
+            switch tuned {
+            case .uniform(let u, let d) where ok(u) && ok(d):
+                return .uniform(up: u, down: d)
+            case .split(let su, let lu, let sd, let ld) where ok(su) && ok(lu) && ok(sd) && ok(ld):
+                return allowSplit && rows * topK > su.rows
+                    ? .split(smallUp: su, largeUp: lu, smallDown: sd, largeDown: ld)
+                    : .uniform(up: su, down: sd)
+            default: break
+            }
+        }
+        guard let t = selectTile(rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down)
+        else { return nil }
+        return .uniform(up: t, down: t)
+    }
+
+    /// Ultra-fast (<= 2s cold boot) load-time M5 Max autotuner called from `Inkling2Model.prepare()`.
+    static func tuneIfNeeded(_ model: Inkling2Model) {
+        guard active, tuneEnabled, tileOverride == nil, envTile == nil, envDownTile == nil else { return }
+        let bEnv = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_TUNE_BUDGET"].flatMap(Double.init)
+        let budgetNs: UInt64 = (bEnv != nil && bEnv! > 0) ? UInt64(bEnv! * 1e9) : 1_600_000_000
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        var seen = Set<TuneKey>()
+        var targets: [(TuneKey, Bank, Bank, Float, Float)] = []
+        for layer in model.model.layers {
+            guard let g = Bank(layer.mlp.experts.gateUp), let d = Bank(layer.mlp.experts.down) else { continue }
+            let key = TuneKey(
+                formatCode: g.formatCode, upOutputs: g.outputs, upInputs: g.inputs,
+                downOutputs: d.outputs, downInputs: d.inputs, experts: g.experts, topK: layer.mlp.router.topK)
+            if seen.insert(key).inserted && tunedPlans.get(key) == nil {
+                targets.append((key, g, d, layer.mlp.gateSoftcap, layer.mlp.upSoftcap))
+            }
+        }
+        guard !targets.isEmpty else { return }
+        // Tune NVFP4 (20/24 layers) first so it always gets first pick of the <= 2s boot budget.
+        targets.sort { ($0.0.formatCode == 1 ? 0 : 1) < ($1.0.formatCode == 1 ? 0 : 1) }
+        func median3(_ body: () -> MLXArray) -> UInt64 {
+            var s = [UInt64]()
+            for _ in 0 ..< 3 {
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                eval(body())
+                s.append(DispatchTime.now().uptimeNanoseconds - t0)
+            }
+            s.sort()
+            return s[1]
+        }
+        func bitEqual(_ a: MLXArray, _ b: MLXArray) -> Bool {
+            let eq = all(a.view(dtype: .uint16) .== b.view(dtype: .uint16))
+            eval(eq)
+            return eq.item(Bool.self)
+        }
+        var priorUpHint: Tile? = nil
+        var priorDnHint: Tile? = nil
+        func orderedCands(_ hint: Tile?) -> [Tile] {
+            let rest = Array(uniformCandidates.dropFirst())
+            guard let h = hint, rest.contains(h) else { return rest }
+            return [h] + rest.filter { $0 != h }
+        }
+        func tuneOne(key: TuneKey, gateUp: Bank, down: Bank, gateCap: Float, upCap: Float) {
+            let (rows, hidden, topK, experts) = (512, gateUp.inputs, key.topK, key.experts)
+            let pairs = rows * topK
+            let ok: (Tile) -> Bool = {
+                covers(rows: rows, hidden: hidden, dtype: .bfloat16, topK: topK, gateUp: gateUp, down: down, tile: $0)
+            }
+            guard ok(adaptiveTile) else { return }
+            let flatIdx = MLXArray(syntheticRouting(rows: rows, topK: topK, experts: experts))
+            let x = (sin(MLXArray(Int32(0) ..< Int32(rows * hidden)).asType(.float32) * 0.0137 + 0.5) * 1.25)
+                .asType(.bfloat16).reshaped(rows, hidden)
+            let wts = MLXArray(
+                (0 ..< pairs).map { Float(1 + ($0 % topK)) / Float(topK * (topK + 1) / 2) }, [pairs])
+            eval(flatIdx, x, wts)
+            var plansByBM: [Int: [MLXArray]] = [:]
+            func planFor(_ bm: Int) -> [MLXArray] {
+                if let p = plansByBM[bm] { return p }
+                let p = runPlan(flatIdx, rows: rows, topK: topK, experts: experts, bm: bm, bm2: 0,
+                                maxTiles: maximumTiles(pairs: pairs, experts: experts, bm: bm), maxTiles2: 1)
+                eval(p)
+                plansByBM[bm] = p
+                return p
+            }
+            func tuneDir(bank: Bank, up: Bool, hint: Tile?, inputForBM: (Int) -> MLXArray)
+                -> (best: Tile, best128: Tile, wideOk: Bool, refCanon: MLXArray, refNs: UInt64, bestNs: UInt64)
+            {
+                func runT(_ t: Tile) -> (MLXArray, MLXArray) {
+                    let p = planFor(t.rows)
+                    let mt = maximumTiles(pairs: pairs, experts: experts, bm: t.rows)
+                    return (runGemm(inputForBM(t.rows), tiles: p[0], order: p[2], bank: bank, up: up,
+                                    rows: rows, topK: topK, tileCount: mt, gateCap: gateCap, upCap: upCap, useTile: t), p[3])
+                }
+                let (rw, rInv) = runT(adaptiveTile)
+                let refCanon = take(rw, rInv, axis: 0)
+                eval(refCanon)
+                let refNs = median3 { runT(adaptiveTile).0 }
+                var (best, bestNs) = (adaptiveTile, refNs)
+                var (best128, best128Ns) = (adaptiveTile, refNs)
+                var wideOk = false
+                for cand in orderedCands(hint) {
+                    if DispatchTime.now().uptimeNanoseconds - startNs >= budgetNs { break }
+                    guard ok(cand) else { continue }
+                    let (w, inv) = runT(cand)
+                    guard bitEqual(take(w, inv, axis: 0), refCanon) else { continue }
+                    if cand == wideSmallTile { wideOk = true }
+                    let ns = median3 { runT(cand).0 }
+                    if cand.rows == 128 && ns < best128Ns { best128 = cand; best128Ns = ns }
+                    if ns < (best == adaptiveTile ? refNs * 99 / 100 : bestNs) { best = cand; bestNs = ns }
+                }
+                return (best, best128, wideOk, refCanon, refNs, bestNs)
+            }
+            let upR = tuneDir(bank: gateUp, up: true, hint: priorUpHint, inputForBM: { _ in x })
+            var actByBM: [Int: MLXArray] = [:]
+            let dnR = tuneDir(bank: down, up: false, hint: priorDnHint, inputForBM: { bm in
+                if let a = actByBM[bm] { return a }
+                let a = take(upR.refCanon, planFor(bm)[2], axis: 0)
+                eval(a)
+                actByBM[bm] = a
+                return a
+            })
+            priorUpHint = priorUpHint ?? upR.best
+            priorDnHint = priorDnHint ?? dnR.best
+            var chosen: Plan = .uniform(up: upR.best, down: dnR.best)
+            // Candidate 4 (zero extra GEMM compiles!): 2-class split reusing already-compiled `wideSmallTile` + `best128`.
+            if DispatchTime.now().uptimeNanoseconds - startNs < budgetNs,
+                upR.wideOk, dnR.wideOk, pairs > wideSmallTile.rows
+            {
+                let uRun = { runExpertsUniform(x, flatIndices: flatIdx, weights: wts, topK: topK, gateUp: gateUp,
+                                               down: down, gateCap: gateCap, upCap: upCap,
+                                               upTile: upR.best, downTile: dnR.best, presorted: true) }
+                let uWarm = uRun()
+                eval(uWarm)
+                let bestEndNs = median3(uRun) * 98 / 100
+                let sRun = { runExpertsSplit(x, flatIndices: flatIdx, weights: wts, topK: topK, gateUp: gateUp,
+                                             down: down, gateCap: gateCap, upCap: upCap,
+                                             smallUp: wideSmallTile, largeUp: upR.best128,
+                                             smallDown: wideSmallTile, largeDown: dnR.best128, presorted: true) }
+                if bitEqual(sRun(), uWarm), median3(sRun) < bestEndNs {
+                    chosen = .split(smallUp: wideSmallTile, largeUp: upR.best128,
+                                    smallDown: wideSmallTile, largeDown: dnR.best128)
+                }
+            }
+            tunedPlans.set(key, chosen)
+            if tuneLog {
+                let fn = key.formatCode == 1 ? "nvfp4" : (key.formatCode == 2 ? "mxfp8" : "dense")
+                FileHandle.standardError.write(Data(
+                    "[Inkling2MoEPrefill.tune] \(fn): up \(upR.refNs/1000)us->\(upR.bestNs/1000)us dn \(dnR.refNs/1000)us->\(dnR.bestNs/1000)us plan=\(chosen)\n".utf8))
+            }
+            eval()
+            Memory.clearCache()
+        }
+        for (k, g, d, gc, uc) in targets {
+            if DispatchTime.now().uptimeNanoseconds - startNs >= budgetNs { break }
+            tuneOne(key: k, gateUp: g, down: d, gateCap: gc, upCap: uc)
+        }
+        eval()
+        Memory.clearCache()
+    }
+
     /// `Inkling2SparseMoE` for a prefill call: the module's router, then the
     /// grouped kernels. Nil when the kernels are off or do not cover the call.
     static func sparseMoE(_ moe: Inkling2SparseMoE, _ x: MLXArray) -> MLXArray? {
@@ -196,9 +441,9 @@ enum Inkling2MoEPrefill {
         else { return nil }
         let shape = x.shape
         let flat = x.reshaped(-1, shape.last!)
-        guard let tile = selectTile(
+        guard let plan = selectPlan(
             rows: flat.dim(0), hidden: flat.dim(1), dtype: x.dtype, topK: moe.router.topK,
-            gateUp: gateUp, down: down)
+            gateUp: gateUp, down: down, allowSplit: Inkling2Diagnostics.section == nil)
         else { return nil }
         let presorted: Bool
         let indices: MLXArray
@@ -213,10 +458,23 @@ enum Inkling2MoEPrefill {
             presorted = false
         }
         Inkling2Diagnostics.section?("router", [indices, weights])
-        return experts(
-            flat, indices: indices, weights: weights, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, presorted: presorted
-        ).reshaped(shape)
+        let pairs = flat.dim(0) * moe.router.topK
+        let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32)).reshaped(pairs)
+        let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
+        switch plan {
+        case .uniform(let upTile, let downTile):
+            return runExpertsUniform(
+                flat, flatIndices: flatIndices, weights: w, topK: moe.router.topK,
+                gateUp: gateUp, down: down, gateCap: moe.gateSoftcap, upCap: moe.upSoftcap,
+                upTile: upTile, downTile: downTile, presorted: presorted
+            ).reshaped(shape)
+        case .split(let su, let lu, let sd, let ld):
+            return runExpertsSplit(
+                flat, flatIndices: flatIndices, weights: w, topK: moe.router.topK,
+                gateUp: gateUp, down: down, gateCap: moe.gateSoftcap, upCap: moe.upSoftcap,
+                smallUp: su, largeUp: lu, smallDown: sd, largeDown: ld, presorted: presorted
+            ).reshaped(shape)
+        }
     }
 
     /// Fused prefill `Inkling2SparseMoE` + `postMLPConvolution` + FP32 residual + next conv state.
@@ -235,8 +493,9 @@ enum Inkling2MoEPrefill {
             !((state as? Inkling2EngineStepState)?.capturesPositions ?? false)
         else { return nil }
         let flat = x.reshaped(b * l, hidden)
-        guard let tile = selectTile(
-            rows: b * l, hidden: hidden, dtype: x.dtype, topK: topK, gateUp: gateUp, down: down)
+        guard let plan = selectPlan(
+            rows: b * l, hidden: hidden, dtype: x.dtype, topK: topK,
+            gateUp: gateUp, down: down, allowSplit: true)
         else { return nil }
         let stored = state.convState(slot: slot, .postMLP)
         let hasPrev = stored != nil
@@ -260,97 +519,184 @@ enum Inkling2MoEPrefill {
         Inkling2Diagnostics.section?("router", [indices, weights])
         let pairs = b * l * topK
         let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32)).reshaped(pairs)
-        let (projected, invOrder) = expertsProjected(
-            flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile)
+        let (projected, projected2, invOrder, isSplit): (MLXArray, MLXArray, MLXArray, Bool) = {
+            switch plan {
+            case .uniform(let u, let d):
+                let r = expertsProjected(
+                    flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+                    gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: u, downTileOverride: d)
+                return (r.projected, constants.dummy(x.dtype), r.invOrder, false)
+            case .split(let su, let lu, let sd, let ld):
+                let r = expertsProjectedSplit(
+                    flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+                    gateCap: moe.gateSoftcap, upCap: moe.upSoftcap,
+                    smallUp: su, largeUp: lu, smallDown: sd, largeDown: ld)
+                return (r.small, r.large, r.invOrder, true)
+            }
+        }()
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
         let key = Key(
-            kind: 4, format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
+            kind: 4,
+            format: (kConv << 6) | (twCode << 3) | (isSplit ? 4 : 0) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
             n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
         let launch = launches.launch(key) {
             combinePostMLPKernel.prepare(
                 template: [
                     ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
                     ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
-                    ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
+                    ("SPLIT", isSplit), ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                 ],
                 grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
         }
         let out = launch([
-            projected, flatIndices, invOrder, w, prev, conv.weight,
+            projected, projected2, flatIndices, invOrder, w, prev, conv.weight,
             residual.reshaped(b, l, hidden),
         ])
         state.setConvState(slot: slot, .postMLP, out[1], input: out[0])
         return (out[0], out[1])
     }
 
-    /// Runs plan + gate/up + down prefill GEMMs returning `projected` `[R * topK, H]` in sorted
-    /// expert order plus `invOrder` mapping token-pair index `i` -> sorted row `slot`.
+    static func runPlan(
+        _ flatIndices: MLXArray, rows: Int, topK: Int, experts: Int,
+        bm: Int, bm2: Int, maxTiles: Int, maxTiles2: Int
+    ) -> [MLXArray] {
+        let p = rows * topK
+        return launches.launch(Key(kind: 0, format: bm2, n: maxTiles, k: maxTiles2, experts: experts,
+                                   topK: topK, rows: rows, tile: Tile(rows: bm, padding: 16))) {
+            planKernel.prepare(
+                template: [("E", experts), ("BM", bm), ("BM2", bm2), ("MAXT", maxTiles), ("MAXT2", maxTiles2)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[maxTiles * 4], [bm2 > 0 ? maxTiles2 * 4 : 4], [p], [p]],
+                outputDTypes: [.int32, .int32, .int32, .int32])
+        }([flatIndices])
+    }
+
+    static func runPlanSplit(
+        _ flatIndices: MLXArray, rows: Int, topK: Int, experts: Int,
+        smallBM: Int, largeBM: Int, maxSmall: Int, maxLarge: Int
+    ) -> [MLXArray] {
+        let p = rows * topK
+        return launches.launch(Key(kind: 7, format: largeBM, n: maxSmall, k: maxLarge, experts: experts,
+                                   topK: topK, rows: rows, tile: Tile(rows: smallBM, padding: 16))) {
+            planSplitKernel.prepare(
+                template: [("E", experts), ("SBM", smallBM), ("LBM", largeBM), ("MAXS", maxSmall), ("MAXL", maxLarge)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[maxSmall * 4], [maxLarge * 4], [p], [p], [p]],
+                outputDTypes: [.int32, .int32, .int32, .int32, .int32])
+        }([flatIndices])
+    }
+
+    static func runGemm(
+        _ input: MLXArray, tiles: MLXArray, order: MLXArray, bank: Bank, up: Bool,
+        rows: Int, topK: Int, tileCount: Int, gateCap: Float, upCap: Float, useTile: Tile
+    ) -> MLXArray {
+        let (n, k, pairs, experts) = (bank.outputs, bank.inputs, rows * topK, bank.experts)
+        let table = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
+            && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
+        let key = Key(kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode | (tileCount << 4),
+                      n: n, k: k, experts: experts, topK: topK, rows: rows, tile: useTile)
+        let nTiles = n / useTile.columns
+        let launch = launches.launch(key) {
+            gemmKernel.prepare(
+                template: [
+                    ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k), ("E", experts), ("TOPK", topK),
+                    ("BM", useTile.rows), ("BN", useTile.columns), ("BK", useTile.depth), ("WM", useTile.rowGroups),
+                    ("WN", useTile.columnGroups), ("PAD", useTile.padding), ("RELAX", true), ("UP", up),
+                    ("TABLE", table), ("SB", useTile.singleBuffered),
+                ],
+                grid: (nTiles * useTile.threads, tileCount, 1), threadGroup: (useTile.threads, 1, 1),
+                outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
+        }
+        return launch([
+            input, tiles, order, bank.weight, bank.scales ?? constants.bytes, bank.globalScale ?? constants.ones,
+            table ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap),
+        ])[0]
+    }
+
     static func expertsProjected(
         _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
-        gateCap: Float, upCap: Float, tile: Tile
+        gateCap: Float, upCap: Float, tile: Tile, downTileOverride: Tile? = nil
     ) -> (projected: MLXArray, invOrder: MLXArray) {
-        let rows = x.dim(0)
+        let (rows, experts) = (x.dim(0), gateUp.experts)
         let pairs = rows * topK
-        let experts = gateUp.experts
-        let maximumTiles = pairs / tile.rows + min(experts, pairs)
-        let downTile: Tile = {
-            if let dt = envDownTile, tileOverride == nil, dt.rows == tile.rows,
-                covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK, gateUp: gateUp, down: down, tile: dt)
-            {
-                return dt
-            }
-            return tile
-        }()
+        let downTile = downTileOverride ?? (
+            envDownTile != nil && tileOverride == nil
+                && covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK, gateUp: gateUp, down: down, tile: envDownTile!)
+                ? envDownTile! : tile)
+        let upMax = maximumTiles(pairs: pairs, experts: experts, bm: tile.rows)
+        let dual = downTile.rows != tile.rows
+        let dnMax = dual ? maximumTiles(pairs: pairs, experts: experts, bm: downTile.rows) : upMax
+        let plan = runPlan(flatIndices, rows: rows, topK: topK, experts: experts,
+                           bm: tile.rows, bm2: dual ? downTile.rows : 0, maxTiles: upMax, maxTiles2: dual ? dnMax : 1)
+        Inkling2Diagnostics.section?("moe-sort", [plan[0], plan[2], plan[3]])
+        let act = runGemm(x, tiles: plan[0], order: plan[2], bank: gateUp, up: true,
+                          rows: rows, topK: topK, tileCount: upMax, gateCap: gateCap, upCap: upCap, useTile: tile)
+        Inkling2Diagnostics.section?("moe-gate-up+act", [act])
+        let proj = runGemm(act, tiles: dual ? plan[1] : plan[0], order: plan[2], bank: down, up: false,
+                           rows: rows, topK: topK, tileCount: dnMax, gateCap: gateCap, upCap: upCap, useTile: downTile)
+        Inkling2Diagnostics.section?("moe-down", [proj])
+        return (proj, plan[3])
+    }
 
-        let plan = launches.launch(
-            Key(
-                kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
-                tile: Tile(rows: tile.rows, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
-            )
+    static func expertsProjectedSplit(
+        _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
+        gateCap: Float, upCap: Float, smallUp: Tile, largeUp: Tile, smallDown: Tile, largeDown: Tile
+    ) -> (small: MLXArray, large: MLXArray, invOrder: MLXArray) {
+        let (rows, experts) = (x.dim(0), gateUp.experts)
+        let b = splitTileBounds(pairs: rows * topK, experts: experts, smallBM: smallUp.rows, largeBM: largeUp.rows)
+        let plan = runPlanSplit(flatIndices, rows: rows, topK: topK, experts: experts,
+                                smallBM: smallUp.rows, largeBM: largeUp.rows, maxSmall: b.small, maxLarge: b.large)
+        let actS = runGemm(x, tiles: plan[0], order: plan[2], bank: gateUp, up: true,
+                           rows: rows, topK: topK, tileCount: b.small, gateCap: gateCap, upCap: upCap, useTile: smallUp)
+        let actL = runGemm(x, tiles: plan[1], order: plan[3], bank: gateUp, up: true,
+                           rows: rows, topK: topK, tileCount: b.large, gateCap: gateCap, upCap: upCap, useTile: largeUp)
+        let projS = runGemm(actS, tiles: plan[0], order: plan[2], bank: down, up: false,
+                            rows: rows, topK: topK, tileCount: b.small, gateCap: gateCap, upCap: upCap, useTile: smallDown)
+        let projL = runGemm(actL, tiles: plan[1], order: plan[3], bank: down, up: false,
+                            rows: rows, topK: topK, tileCount: b.large, gateCap: gateCap, upCap: upCap, useTile: largeDown)
+        return (projS, projL, plan[4])
+    }
+
+    static func runCombine(
+        y: MLXArray, y2: MLXArray, flatIndices: MLXArray, invOrder: MLXArray, weights: MLXArray,
+        rows: Int, hidden: Int, topK: Int, dtype: DType, presorted: Bool, split: Bool
+    ) -> MLXArray {
+        let tg = min(512, max(32, ((hidden / 8 + 31) / 32) * 32))
+        let combine = launches.launch(
+            Key(kind: 3, format: (split ? 2 : 0) | (presorted ? 1 : 0), n: hidden, k: 0, experts: 0,
+                topK: topK, rows: rows, tile: Tile())
         ) {
-            planKernel.prepare(
-                template: [("E", experts), ("BM", tile.rows), ("MAXT", maximumTiles)],
-                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-                outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
-                outputDTypes: [.int32, .int32, .int32])
-        }([flatIndices])
-        Inkling2Diagnostics.section?("moe-sort", plan)
-
-        func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
-            let (n, k) = (bank.outputs, bank.inputs)
-            let table = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
-                && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
-            let key = Key(
-                kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode, n: n, k: k, experts: experts,
-                topK: topK, rows: rows, tile: useTile)
-            let launch = launches.launch(key) {
-                gemmKernel.prepare(
-                    template: [
-                        ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
-                        ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
-                        ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
-                        ("PAD", useTile.padding), ("RELAX", true), ("UP", up), ("TABLE", table),
-                    ],
-                    grid: (n / useTile.columns * useTile.threads, maximumTiles, 1),
-                    threadGroup: (useTile.threads, 1, 1),
-                    outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
-            }
-            return launch([
-                input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
-                bank.globalScale ?? constants.ones,
-                table ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap),
-            ])[0]
+            combineKernel.prepare(
+                template: [("T", dtype), ("N", hidden), ("TOPK", topK), ("SORTED_ASC", presorted), ("SPLIT", split)],
+                grid: (tg, rows, 1), threadGroup: (tg, 1, 1), outputShapes: [[rows, hidden]], outputDTypes: [dtype])
         }
+        return combine([y, y2, flatIndices, invOrder, weights])[0]
+    }
 
-        let activated = product(x, gateUp, up: true, useTile: tile)
-        Inkling2Diagnostics.section?("moe-gate-up+act", [activated])
-        let projected = product(activated, down, up: false, useTile: downTile)
-        Inkling2Diagnostics.section?("moe-down", [projected])
-        return (projected, plan[2])
+    static func runExpertsUniform(
+        _ x: MLXArray, flatIndices: MLXArray, weights: MLXArray, topK: Int, gateUp: Bank, down: Bank,
+        gateCap: Float, upCap: Float, upTile: Tile, downTile: Tile, presorted: Bool
+    ) -> MLXArray {
+        let (proj, inv) = expertsProjected(x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+                                           gateCap: gateCap, upCap: upCap, tile: upTile, downTileOverride: downTile)
+        return runCombine(y: proj, y2: constants.dummy(x.dtype), flatIndices: flatIndices, invOrder: inv,
+                          weights: weights, rows: x.dim(0), hidden: x.dim(1), topK: topK, dtype: x.dtype,
+                          presorted: presorted, split: false)
+    }
+
+    static func runExpertsSplit(
+        _ x: MLXArray, flatIndices: MLXArray, weights: MLXArray, topK: Int, gateUp: Bank, down: Bank,
+        gateCap: Float, upCap: Float, smallUp: Tile, largeUp: Tile, smallDown: Tile, largeDown: Tile, presorted: Bool
+    ) -> MLXArray {
+        let (ps, pl, inv) = expertsProjectedSplit(x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+                                                  gateCap: gateCap, upCap: upCap, smallUp: smallUp, largeUp: largeUp,
+                                                  smallDown: smallDown, largeDown: largeDown)
+        return runCombine(y: ps, y2: pl, flatIndices: flatIndices, invOrder: inv, weights: weights,
+                          rows: x.dim(0), hidden: x.dim(1), topK: topK, dtype: x.dtype,
+                          presorted: presorted, split: true)
     }
 
     /// The routed experts of `x` `[R, H]` for `indices` `[R, topK]` (distinct
@@ -360,29 +706,13 @@ enum Inkling2MoEPrefill {
         _ x: MLXArray, indices: MLXArray, weights: MLXArray, gateUp: Bank, down: Bank,
         gateCap: Float, upCap: Float, tile: Tile, presorted: Bool = false
     ) -> MLXArray {
-        let (rows, hidden, topK) = (x.dim(0), x.dim(1), indices.dim(1))
+        let (rows, topK) = (x.dim(0), indices.dim(1))
         let pairs = rows * topK
-        let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32))
-            .reshaped(pairs)
-        let (projected, invOrder) = expertsProjected(
-            x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-            gateCap: gateCap, upCap: upCap, tile: tile)
-
-        let tg = min(512, max(32, ((hidden / 8 + 31) / 32) * 32))
-        let combine = launches.launch(
-            Key(
-                kind: 3, format: presorted ? 1 : 0, n: hidden, k: 0, experts: 0, topK: topK,
-                rows: rows, tile: tile)
-        ) {
-            combineKernel.prepare(
-                template: [
-                    ("T", x.dtype), ("N", hidden), ("TOPK", topK), ("SORTED_ASC", presorted),
-                ],
-                grid: (tg, rows, 1), threadGroup: (tg, 1, 1),
-                outputShapes: [[rows, hidden]], outputDTypes: [x.dtype])
-        }
+        let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32)).reshaped(pairs)
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
-        return combine([projected, flatIndices, invOrder, w])[0]
+        return runExpertsUniform(
+            x, flatIndices: flatIndices, weights: w, topK: topK, gateUp: gateUp, down: down,
+            gateCap: gateCap, upCap: upCap, upTile: tile, downTile: tile, presorted: presorted)
     }
 
     // MARK: - Launches
@@ -494,13 +824,15 @@ out[i] = i < 65536u ? inkling_prefill_act::gate(z, caps[0]) : inkling_prefill_ac
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
     /// lists the pairs by ascending expert and `tiles` has one
     /// (expert, first, count, 0) row per tile of at most BM pairs in 4-bucket
-    /// heavy-first LPT order (>64, 33..64, 17..32, 1..16), expert -1 past the last.
+    /// heavy-first LPT order (>64, 33..64, 17..32, 1..16), expert -1 past the last
+    /// (`BM2 > 0` also emits `tiles2` for Down).
     static let planKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan", inputNames: ["idx"],
-        outputNames: ["tiles", "order", "inv"],
+        outputNames: ["tiles", "tiles2", "order", "inv"],
         source: #"""
 threadgroup atomic_int counts[E];
 threadgroup int ntiles;
+threadgroup int ntiles2;
 constexpr int EPL = (E + 31) / 32;
 const int tid = int(thread_index_in_threadgroup);
 const int nt = int(threads_per_threadgroup.x);
@@ -512,7 +844,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (simdgroup_index_in_threadgroup == 0) {
     const int lane = int(thread_index_in_simdgroup);
     int tot[EPL];
-    int pairs = 0;
+    int pairs = 0, chunks2 = 0;
     int b0 = 0, b1 = 0, b2 = 0, b3 = 0;
     for (int j = 0; j < EPL; j++) {
         const int x = lane * EPL + j;
@@ -526,6 +858,7 @@ if (simdgroup_index_in_threadgroup == 0) {
             else if (cnt > 16) b2++;
             else b3++;
         }
+        if constexpr (BM2 > 0) chunks2 += (c + BM2 - 1) / BM2;
     }
     int at = simd_prefix_exclusive_sum(pairs);
     const int p0 = simd_prefix_exclusive_sum(b0);
@@ -540,6 +873,7 @@ if (simdgroup_index_in_threadgroup == 0) {
     int i1 = t0 + p1;
     int i2 = t0 + t1 + p2;
     int i3 = t0 + t1 + t2 + p3;
+    int item2 = BM2 > 0 ? simd_prefix_exclusive_sum(chunks2) : 0;
     for (int j = 0; j < EPL; j++) {
         const int x = lane * EPL + j;
         if (x < E) {
@@ -554,13 +888,19 @@ if (simdgroup_index_in_threadgroup == 0) {
                 *reinterpret_cast<device int4*>(tiles + dst * 4) =
                     int4(x, at + q * BM, cnt, 0);
             }
+            if constexpr (BM2 > 0) {
+                for (int q = 0; q * BM2 < tot[j]; q++) {
+                    *reinterpret_cast<device int4*>(tiles2 + (item2 + q) * 4) =
+                        int4(x, at + q * BM2, min(BM2, tot[j] - q * BM2), 0);
+                }
+                item2 += (tot[j] + BM2 - 1) / BM2;
+            }
             at += tot[j];
         }
     }
-    if (lane == 31) ntiles = t0 + t1 + t2 + t3;
+    if (lane == 31) { ntiles = t0 + t1 + t2 + t3; if constexpr (BM2 > 0) ntiles2 = item2; }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-// Order inside an expert is not fixed: every pair's result depends only on its own row.
 for (int i = tid; i < P; i += nt) {
     const uint e = idx[i];
     const int slot = atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed);
@@ -570,6 +910,70 @@ for (int i = tid; i < P; i += nt) {
 for (int row = ntiles + tid; row < MAXT; row += nt) {
     *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
 }
+if constexpr (BM2 > 0) {
+    for (int row = ntiles2 + tid; row < MAXT2; row += nt) {
+        *reinterpret_cast<device int4*>(tiles2 + row * 4) = int4(-1, 0, 0, 0);
+    }
+}
+"""#)
+
+    /// 2-class count-aware GPU bucketed planner: `1..SBM` -> `stiles`/`sorder` (`inv>=0`), `>SBM` -> `ltiles`/`lorder` (`inv=~slot<0`).
+    static let planSplitKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_plan_split", inputNames: ["idx"],
+        outputNames: ["stiles", "ltiles", "sorder", "lorder", "inv"],
+        source: #"""
+threadgroup atomic_int counts[E];
+threadgroup uchar is_large[E];
+threadgroup int nstiles, nltiles;
+constexpr int EPL = (E + 31) / 32;
+const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x), P = int(idx_shape[0]);
+for (int e = tid; e < E; e += nt) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (int i = tid; i < P; i += nt) atomic_fetch_add_explicit(&counts[idx[i]], 1, memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simdgroup_index_in_threadgroup == 0) {
+    const int lane = int(thread_index_in_simdgroup);
+    int tot[EPL];
+    int spairs = 0, lpairs = 0, schunks = 0, lchunks = 0;
+    for (int j = 0; j < EPL; j++) {
+        const int x = lane * EPL + j;
+        const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
+        tot[j] = c;
+        if (c > 0 && c <= SBM) { spairs += c; schunks += 1; }
+        else if (c > SBM) { lpairs += c; lchunks += (c + LBM - 1) / LBM; }
+    }
+    int sat = simd_prefix_exclusive_sum(spairs), lat = simd_prefix_exclusive_sum(lpairs);
+    int sitem = simd_prefix_exclusive_sum(schunks), litem = simd_prefix_exclusive_sum(lchunks);
+    for (int j = 0; j < EPL; j++) {
+        const int x = lane * EPL + j;
+        if (x < E) {
+            const int c = tot[j];
+            if (c > 0 && c <= SBM) {
+                is_large[x] = 0;
+                atomic_store_explicit(&counts[x], sat, memory_order_relaxed);
+                *reinterpret_cast<device int4*>(stiles + sitem * 4) = int4(x, sat, c, 0);
+                sat += c; sitem += 1;
+            } else if (c > SBM) {
+                is_large[x] = 1;
+                atomic_store_explicit(&counts[x], lat, memory_order_relaxed);
+                for (int q = 0; q * LBM < c; q++)
+                    *reinterpret_cast<device int4*>(ltiles + (litem + q) * 4) =
+                        int4(x, lat + q * LBM, min(LBM, c - q * LBM), 0);
+                lat += c; litem += (c + LBM - 1) / LBM;
+            } else { is_large[x] = 0; }
+        }
+    }
+    if (lane == 31) { nstiles = sitem; nltiles = litem; }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (int i = tid; i < P; i += nt) {
+    const uint e = idx[i];
+    const int slot = atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed);
+    if (is_large[e]) { lorder[slot] = i; inv[i] = ~slot; }
+    else { sorder[slot] = i; inv[i] = slot; }
+}
+for (int row = nstiles + tid; row < MAXS; row += nt) *reinterpret_cast<device int4*>(stiles + row * 4) = int4(-1, 0, 0, 0);
+for (int row = nltiles + tid; row < MAXL; row += nt) *reinterpret_cast<device int4*>(ltiles + row * 4) = int4(-1, 0, 0, 0);
 """#)
 
     /// Grouped expert product on the neural accelerators, one threadgroup per
@@ -593,7 +997,8 @@ constexpr int UPR = BK / moe::unit_values<FMT>();
 constexpr int UPT = (BN * UPR + NT - 1) / NT;
 constexpr int KB = K / BK;
 constexpr bool EXACT1 = (UPT == 1 && BN * UPR == NT);
-threadgroup T ws[2 * BN * LDW];
+constexpr bool FAST1 = (UPT == 1);
+threadgroup T ws[(SB ? 1 : 2) * BN * LDW];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint tid = thread_index_in_threadgroup;
@@ -634,17 +1039,20 @@ if (vf > 0) {
 }
 const device uchar* wb = (const device uchar*)w;
 moe::wunit_t<FMT> u[UPT];
-const int wrow = EXACT1 ? (int(tid) / UPR) : 0;
-const int wc = EXACT1 ? (int(tid) % UPR) : 0;
+const bool active_w = EXACT1 || (int(tid) < BN * UPR);
+const int wrow = FAST1 && active_w ? (int(tid) / UPR) : 0;
+const int wc = FAST1 && active_w ? (int(tid) % UPR) : 0;
 const size_t grow1 = size_t(expert) * N + size_t(n0 + wrow);
 const device uchar* wp_base = FMT == 1 ? (wb + grow1 * (K / 2) + size_t(wc * 8))
     : (FMT == 2 ? (wb + grow1 * K + size_t(wc * 16)) : (wb + (grow1 * K + size_t(wc * 8)) * 2));
 const device uchar* scp_base = FMT == 1 ? (sc + grow1 * (K / 16) + size_t(wc))
     : (FMT == 2 ? (sc + grow1 * (K / 32) + size_t((wc * 16) / 32)) : sc);
 const int ws_off = wrow * LDW + wc * moe::unit_values<FMT>();
-if constexpr (EXACT1) {
-    moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
-    moe::store_one<T, FMT>(ws + ws_off, u[0]);
+if constexpr (FAST1) {
+    if (active_w) {
+        moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
+        moe::store_one<T, FMT>(ws + ws_off, u[0]);
+    }
 } else {
     moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
     moe::store<T, FMT, BN, BK, LDW, NT, UPT>(ws, u, tid);
@@ -652,12 +1060,15 @@ if constexpr (EXACT1) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int wp_sg = (sn * SN + fc.y) * LDW + fc.x;
 for (int kb = 0; kb < KB; kb++) {
-    const threadgroup T* cur = ws + (kb & 1) * (BN * LDW);
-    threadgroup T* nxt = ws + ((kb + 1) & 1) * (BN * LDW);
+    const threadgroup T* cur = SB ? ws : (ws + (kb & 1) * (BN * LDW));
+    threadgroup T* nxt = SB ? ws : (ws + ((kb + 1) & 1) * (BN * LDW));
     const bool more = kb + 1 < KB;
     if (more) {
-        if constexpr (EXACT1) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
-        else moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
+        if constexpr (FAST1) {
+            if (active_w) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
+        } else {
+            moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
+        }
     }
     const uint k0 = uint(kb * BK);
     if (vf == 1 && (BK % 32 == 0)) {
@@ -780,8 +1191,12 @@ for (int kb = 0; kb < KB; kb++) {
         }
     }
     if (more) {
-        if constexpr (EXACT1) moe::store_one<T, FMT>(nxt + ws_off, u[0]);
-        else moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
+        if constexpr (SB) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (FAST1) {
+            if (active_w) moe::store_one<T, FMT>(nxt + ws_off, u[0]);
+        } else {
+            moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
@@ -835,7 +1250,7 @@ for (int f = 0; f < TM; f++) {
     /// expert order from zero, rounded to T. One threadgroup per token sorts
     /// once and combines 8 columns per thread via 128-bit `uint4` loads/stores.
     static let combineKernel = MLXFast.metalKernel(
-        name: "inkling2_moe_prefill_combine", inputNames: ["y", "idx", "inv", "wts"],
+        name: "inkling2_moe_prefill_combine", inputNames: ["y", "y2", "idx", "inv", "wts"],
         outputNames: ["out"],
         source: #"""
 #pragma clang fp contract(off)
@@ -874,7 +1289,13 @@ for (int n = tid * 8; n < N; n += nt * 8) {
     float4 s1 = 0.0f;
     _Pragma("clang loop unroll(full)")
     for (int k = 0; k < TOPK; k++) {
-        const device T* src = y + size_t(slots[k]) * N + n;
+        const device T* src;
+        if constexpr (SPLIT) {
+            const int sr = slots[k];
+            src = (sr < 0 ? (y2 + size_t(~sr) * N) : (y + size_t(sr) * N)) + n;
+        } else {
+            src = y + size_t(slots[k]) * N + n;
+        }
         vec<T, 4> v0, v1;
         if constexpr (sizeof(T) == 2) {
             const uint4 raw = *(const device uint4*)src;
@@ -905,7 +1326,7 @@ for (int n = tid * 8; n < N; n += nt * 8) {
     /// Fused prefill MoE combine + post-MLP conv + FP32 residual + next conv state (1 barrier/chunk, contiguous y).
     static let combinePostMLPKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_combine_post_mlp",
-        inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"],
+        inputNames: ["y", "y2", "idx", "inv", "wts", "prev", "taps", "res"],
         outputNames: ["out", "next"],
         source: #"""
 #pragma clang fp contract(off)
@@ -971,7 +1392,12 @@ auto combineTok = [&](int u) -> vec<T, 4> {
         float ww[TOPK];
         _Pragma("clang loop unroll(full)")
         for (int k = 0; k < TOPK; ++k) {
-            vv[k] = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
+            if constexpr (SPLIT) {
+                const int sr = s_row[base + k];
+                vv[k] = *(const device vec<T, 4>*)((sr < 0 ? (y2 + size_t(~sr) * N) : (y + size_t(sr) * N)) + n);
+            } else {
+                vv[k] = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
+            }
             ww[k] = s_wt[base + k];
         }
         _Pragma("clang loop unroll(full)")
@@ -981,7 +1407,13 @@ auto combineTok = [&](int u) -> vec<T, 4> {
         }
     } else {
         for (int k = 0; k < TOPK; ++k) {
-            const vec<T, 4> v = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
+            vec<T, 4> v;
+            if constexpr (SPLIT) {
+                const int sr = s_row[base + k];
+                v = *(const device vec<T, 4>*)((sr < 0 ? (y2 + size_t(~sr) * N) : (y + size_t(sr) * N)) + n);
+            } else {
+                v = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
+            }
             const float wt = s_wt[base + k];
             s = s + float4(float(v[0]) * wt, float(v[1]) * wt, float(v[2]) * wt, float(v[3]) * wt);
         }

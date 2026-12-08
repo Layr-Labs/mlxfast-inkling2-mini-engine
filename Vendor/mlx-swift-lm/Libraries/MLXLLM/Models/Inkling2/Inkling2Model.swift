@@ -491,6 +491,8 @@ public final class Inkling2Model: Module, LLMModel {
                 first.mlp.gateSoftcap, first.mlp.upSoftcap)
         }
         Inkling2BytesProjection.warm(self)
+        Inkling2Kernels.warmExpertDecode(self)
+        Inkling2MoEPrefill.tuneIfNeeded(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections
