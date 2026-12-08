@@ -13,10 +13,12 @@ extension Inkling2Kernels {
     /// Threads per row of the row kernels (mixes, gate tails, post-MLP).
     static let rowThreads = 1024
     /// Threads per threadgroup of the split gate tail (1024 / TA groups per row;
-    /// `DARKBLOOM_INKLING2_TAIL_TA`: 32, 64, 128 or 256; default 128).
+    /// `DARKBLOOM_INKLING2_TAIL_TA`: 32, 64, 128 or 256; default 64). Every TA
+    /// gives the same bits: `tid = part * TA + local` spans the row's 1024
+    /// threads and the partials stay one per simdgroup of 32 (`tid / 32`).
     static let gateTailThreads: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_TA"] ?? "") ?? 128
-        return [32, 64, 128, 256].contains(v) ? v : 128
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_TA"] ?? "") ?? 64
+        return [32, 64, 128, 256].contains(v) ? v : 64
     }()
 
     private final class LayerConstants: @unchecked Sendable {
