@@ -31,6 +31,9 @@ public struct Inkling2AttentionInputs {
     /// A prompt chunk (`Inkling2Model.cbv2RecurrentPrefill`), whatever its
     /// length; false for decode steps and verify windows.
     public var isPrefill: Bool = false
+    /// Optional `[B, L, heads * headDim]` gate logits for in-kernel output gating
+    /// (`T(float(attended) * sigmoid(float(gate)))`, 0-ULP identical to `outputGate`).
+    public var outputGate: MLXArray? = nil
 }
 
 /// Set while `cbv2RecurrentPrefill` runs, so every attention call of a
@@ -60,6 +63,11 @@ extension Inkling2StepState {
     /// `relativeStates @ relativeProjection` in-kernel.
     var needsRelativeLogits: Bool {
         !((self as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore)
+    }
+
+    /// Whether `attend` honors `inputs.outputGate` inside the attention kernel.
+    var supportsFusedOutputGate: Bool {
+        (self as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore
     }
 }
 
@@ -212,6 +220,15 @@ final class Inkling2Attention: Module {
                 channels: kvWidth, kernel: c.convKernelSize)
         }
     }
+
+    /// Fuse `outputGate` (`T(float(att) * sigmoid(float(gate)))`) into `Inkling2PagedAttention`
+    /// epilogues (prefill + decode, 0-ULP exact). Set `DARKBLOOM_INKLING2_PAGED_GATE=0` for A/B.
+    static let pagedGateEnabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PAGED_GATE"]?
+            .lowercased()
+        else { return true }
+        return !["0", "false", "off", "no"].contains(raw)
+    }()
 
     private var projectionModules: [Module] {
         [
@@ -446,20 +463,33 @@ final class Inkling2Attention: Module {
             ).transposed(0, 2, 1, 3)
             : relativeStates
 
+        let gateLogits = products?.gate ?? project(outputGate, x)
+        let fuseGate =
+            state.supportsFusedOutputGate
+            && Inkling2StageFusion.active
+            && Self.pagedGateEnabled
+            && Inkling2PagedAttention.prefillGateEnabled
+            && gateLogits.ndim == 3
+            && gateLogits.dtype == queries.dtype
         let attended = state.attend(
             slot: slot,
             Inkling2AttentionInputs(
                 queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
                 relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
                 sinks: sinks, positions: state.positions, window: window, scale: scale,
-                isPrefill: Inkling2PrefillStep.active))
-        let gateLogits = products?.gate ?? project(outputGate, x)
-        let gated =
-            Inkling2StageFusion.outputGate(attended, gate: gateLogits)
-            ?? (Inkling2Fused.active
-                ? Inkling2Fused.outputGate(attended, gate: gateLogits)
-                : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
-                    .asType(attended.dtype))
+                isPrefill: Inkling2PrefillStep.active,
+                outputGate: fuseGate ? gateLogits : nil))
+        let gated: MLXArray
+        if fuseGate {
+            gated = attended
+        } else {
+            gated =
+                Inkling2StageFusion.outputGate(attended, gate: gateLogits)
+                ?? (Inkling2Fused.active
+                    ? Inkling2Fused.outputGate(attended, gate: gateLogits)
+                    : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
+                        .asType(attended.dtype))
+        }
         return project(outputProjection, gated)
     }
 

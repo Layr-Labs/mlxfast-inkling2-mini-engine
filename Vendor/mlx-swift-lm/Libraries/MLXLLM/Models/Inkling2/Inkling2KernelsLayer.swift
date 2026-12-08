@@ -2572,6 +2572,20 @@ extension Inkling2Kernels {
         }
         let relProj = attention.relativeProjection.proj, relativeStates = prepared[3].reshaped(b, l, heads, rel)
         let relativeLogits = step.needsRelativeLogits ? Inkling2RowExact.matmul(relativeStates, transposedWeight: relProj.T).transposed(0, 2, 1, 3) : step.dummyT
+        let width = heads * headDim, go = prep.go
+        let usePagedGate =
+            rows >= 2
+            && state.supportsFusedOutputGate
+            && Inkling2StageFusion.active
+            && Inkling2Attention.pagedGateEnabled
+            && (rows >= 5
+                ? Inkling2PagedAttention.decodeGate58Enabled
+                : !Inkling2BytesProjection.fusesOutputGateInProjection(
+                    rows: rows, dtype: dtype, width: width,
+                    weight: attention.outputProjection.weight))
+        // Reshaping contiguous `products` (`[rows, ntot]`) before slicing keeps `outputGate` zero-copy.
+        let pagedGate: MLXArray? =
+            usePagedGate ? products.reshaped(b, l, ntot)[0..., 0..., go ..< go + width] : nil
         let attended = state.attend(
             slot: slot,
             Inkling2AttentionInputs(
@@ -2580,34 +2594,44 @@ extension Inkling2Kernels {
                 values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
                 relativeLogits: relativeLogits, relativeStates: relativeStates, relativeProjection: relProj,
                 sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
-                positions: state.positions, window: attention.window, scale: attention.scale))
+                positions: state.positions, window: attention.window, scale: attention.scale,
+                outputGate: pagedGate))
 
-        let width = heads * headDim, go = prep.go
         let flatAtt = attended.reshaped(rows, width)
-        let fusedProjected = rows == 1
-            ? prep.woSpec.flatMap {
-                transformedProduct(.outputGate(attended: flatAtt, products: products, offset: go),
-                    prepared: $0, dtype: dtype, outType: dtype, epsParams: prep.zeroParams, launchCache: lc)
-            }
-            : Inkling2BytesProjection.outputGateProduct(
-                attended: flatAtt, products: products, offset: go,
-                weight: attention.outputProjection.weight, outType: dtype)
         let projected: MLXArray
-        if let fusedProjected { projected = fusedProjected }
-        else {
-            var gateKey = LaunchKey(kernel: 33, dtype: dtype, a: width, b: rows, c: ntot); gateKey.d = go
-            let gated = lc.launch(gateKey) {
-                outputGateKernel.prepare(
-                    template: [("T", dtype), ("W", width), ("NTOT", ntot), ("GO", go)],
-                    grid: ((rows * width + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
-                    outputShapes: [[rows, width]], outputDTypes: [dtype])
-            }([attended.reshaped(rows, width), products])[0]
+        if usePagedGate {
             if let woSpec = prep.woSpec {
-                projected = segmentedProduct([gated], prepared: woSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc)
+                projected = segmentedProduct([flatAtt], prepared: woSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc)
             } else {
-                guard let seg = segmentedProduct([gated], [Segment(input: 0, weight: attention.outputProjection.weight)], outType: dtype)
+                guard let seg = segmentedProduct([flatAtt], [Segment(input: 0, weight: attention.outputProjection.weight)], outType: dtype)
                 else { preconditionFailure("Inkling2 fused layer: output projection not covered") }
                 projected = seg
+            }
+        } else {
+            let fusedProjected = rows == 1
+                ? prep.woSpec.flatMap {
+                    transformedProduct(.outputGate(attended: flatAtt, products: products, offset: go),
+                        prepared: $0, dtype: dtype, outType: dtype, epsParams: prep.zeroParams, launchCache: lc)
+                }
+                : Inkling2BytesProjection.outputGateProduct(
+                    attended: flatAtt, products: products, offset: go,
+                    weight: attention.outputProjection.weight, outType: dtype)
+            if let fusedProjected { projected = fusedProjected }
+            else {
+                var gateKey = LaunchKey(kernel: 33, dtype: dtype, a: width, b: rows, c: ntot); gateKey.d = go
+                let gated = lc.launch(gateKey) {
+                    outputGateKernel.prepare(
+                        template: [("T", dtype), ("W", width), ("NTOT", ntot), ("GO", go)],
+                        grid: ((rows * width + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [[rows, width]], outputDTypes: [dtype])
+                }([flatAtt, products])[0]
+                if let woSpec = prep.woSpec {
+                    projected = segmentedProduct([gated], prepared: woSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc)
+                } else {
+                    guard let seg = segmentedProduct([gated], [Segment(input: 0, weight: attention.outputProjection.weight)], outType: dtype)
+                    else { preconditionFailure("Inkling2 fused layer: output projection not covered") }
+                    projected = seg
+                }
             }
         }
         Inkling2Diagnostics.section?("attention", [projected])

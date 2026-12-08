@@ -52,7 +52,10 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         set { lock.withLock { bucketingSetting = newValue } }
     }
 
-    public init() {}
+    public init() {
+        Inkling2PagedAttention.tuneDecodeOnce()
+        Inkling2ProjectionFusion.tuneDecodeOnce()
+    }
 
     public func attend(
         slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
@@ -114,7 +117,8 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 kernel: Self.kernel(
                     queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
                     dtype: keys.dtype, headDim: keys.dim(3),
-                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window))
+                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window),
+                outputGate: inputs.outputGate)
             return (result.output, result.writeFence)
         }
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)

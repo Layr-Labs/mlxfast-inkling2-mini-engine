@@ -84,7 +84,8 @@ extension Inkling2AttentionInputs {
             relativeStates: relativeStates[0..., j ..< j + 1],
             relativeProjection: relativeProjection,
             sinks: sinks[0..., 0..., j ..< j + 1], positions: positions[0..., j ..< j + 1],
-            window: window, scale: scale, isPrefill: isPrefill)
+            window: window, scale: scale, isPrefill: isPrefill,
+            outputGate: outputGate.map { $0[0..., j ..< j + 1, 0...] })
     }
 
     /// The inputs of one batch row.
@@ -94,7 +95,8 @@ extension Inkling2AttentionInputs {
             queries: pick(queries), keys: pick(keys), values: pick(values),
             relativeLogits: pick(relativeLogits), relativeStates: pick(relativeStates),
             relativeProjection: relativeProjection, sinks: pick(sinks),
-            positions: pick(positions), window: window, scale: scale, isPrefill: isPrefill)
+            positions: pick(positions), window: window, scale: scale, isPrefill: isPrefill,
+            outputGate: outputGate.map(pick))
     }
 }
 
