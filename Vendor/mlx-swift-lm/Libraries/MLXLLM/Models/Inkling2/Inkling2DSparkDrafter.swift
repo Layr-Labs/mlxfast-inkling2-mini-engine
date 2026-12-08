@@ -887,6 +887,40 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    private static let nextAnchorLaunch = MLXFast.metalKernel(
+        name: "inkling2_dspark_next_anchor",
+        inputNames: ["targets", "drafts", "firstPosition"],
+        outputNames: ["prefixLength", "seed", "position"],
+        source: """
+            int prefix = 0;
+            while (prefix < drafts_shape[1] && targets[prefix] == drafts[prefix]) {
+                ++prefix;
+            }
+            prefixLength[0] = prefix;
+            seed[0] = max(targets[prefix], 0);
+            position[0] = as_type<int>(uint(firstPosition[0]) + uint(prefix));
+            """
+    ).prepare(
+        grid: (1, 1, 1), threadGroup: (1, 1, 1),
+        outputShapes: [[1], [1, 1], [1]], outputDTypes: [.int32, .int32, .int32])
+
+    /// Metadata for a prospective draft. The engine confirms the accepted prefix separately.
+    private static func nextAnchor(
+        targets: MLXArray, drafts: MLXArray, firstPosition: MLXArray
+    ) -> (accepted: MLXArray, seed: MLXArray, position: MLXArray) {
+        #if canImport(Metal)
+        if Inkling2DSparkKernels.active, Device.defaultDevice().deviceType == .gpu {
+            let out = nextAnchorLaunch([targets, drafts, firstPosition])
+            return (out[0].reshaped([]), out[1], out[2])
+        }
+        #endif
+        let match = equal(drafts, targets[0..., 0 ..< drafts.dim(1)]).asType(.int32)
+        let accepted = cumprod(match, axis: 1).sum().asType(.int32)
+        let seed = maximum(
+            takeAlong(targets, accepted.reshaped([1, 1]), axis: 1), MLXArray(Int32(0)))
+        return (accepted, seed, firstPosition + accepted.reshaped([1]))
+    }
+
     /// Builds the next round's draft from the in-flight verify's lazy
     /// outputs. The accepted count, the next anchor token and its position
     /// are computed on the device (`accepted` = matching draft prefix), so
@@ -914,10 +948,8 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 
         let targets = targetTokens.reshaped([1, n]).asType(.int32)
         let drafts = draftTokens.reshaped([1, k]).asType(.int32)
-        let match = equal(drafts, targets[0..., 0 ..< k]).asType(.int32)
-        let accepted = cumprod(match, axis: 1).sum().asType(.int32)
-        let carrySlot = accepted.reshaped([1, 1])
-        let seedToken = maximum(takeAlong(targets, carrySlot, axis: 1), MLXArray(Int32(0)))
+        let (accepted, seedToken, position) = Self.nextAnchor(
+            targets: targets, drafts: drafts, firstPosition: MLXArray([Int32(start + 1)]))
         let anchor = target.dsparkNormedEmbedding(seedToken).reshaped(1, c.hiddenSize)
 
         let features = targetHidden[0, 0 ..< n, 0...]
@@ -928,7 +960,6 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         }
 
         let depth = min(max(draftDepth, 1), draftLimit)
-        let position = MLXArray([Int32(start + 1)], [1]) + accepted.reshaped([1])
         let pages = paged.caches.compactMap { $0.readModelAttentionPages() }
         let rows: MLXArray
         if pages.count == c.numHiddenLayers,
