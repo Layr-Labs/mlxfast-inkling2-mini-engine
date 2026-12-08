@@ -566,16 +566,17 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// Supports float32 `tau` or ordered-uint32 `tauBits`, and full-vocab or dense Stage-2 list compaction.
     private static let compactKernel = MLXFast.metalKernel(
         name: "inkling2_certified_compact",
-        inputNames: ["hi", "tau", "inList", "inCount"],
+        inputNames: ["hi", "tau", "inList", "inCount", "act"],
         outputNames: ["list", "count"],
         source: """
         const uint totalIn = FROM_LIST ? inCount[0] : uint(N);
         if (threadgroup_position_in_grid.x * 256u >= totalIn) return;
         const uint idx = thread_position_in_grid.x;
         const int R = int(hi_shape[0]);
+        const int actR = HAS_ACT ? min(R, max(1, act[0])) : R;
         bool keep = false;
         if (idx < totalIn) {
-            for (int r = 0; r < R; r++) {
+            for (int r = 0; r < actR; r++) {
                 if (hi[size_t(r) * N + idx] >= ink2_read_tau(tau[r])) { keep = true; break; }
             }
         }
@@ -1264,17 +1265,20 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "certified head needs bf16 [1...64, K]")
         let norm = Self.upperNorm(hidden), empty = MLXArray([UInt32(0)])
         let tauBits = MLXArray([UInt32](repeating: 0, count: 192), [192])
+        let actRows = hidden.dim(0) >= 2 ? CBv2MTPVerifyActiveRows.active : nil
         // Stage 1: LM16-g32 int4 bounds + proxy argmax j* -> 1-row exact MMA tau tightening.
         let hi4 = boundsTau(
             codes4, scales4, rowScale4, bound4, bits: 4, hidden, norm, list: empty, count: empty,
             listed: false, tauBits: tauBits)
         let tau1 = exactTau(hidden, norm: norm, tauBits: tauBits, dep: hi4)
-        let (list1, count1) = compact(hi4, tau1, inList: empty, inCount: empty, fromList: false)
+        let (list1, count1) = compact(
+            hi4, tau1, inList: empty, inCount: empty, fromList: false, activeRows: actRows)
         // Stage 2: int8 bounds over stage-1 survivors (dense hi8, in-place tau1).
         let hi8 = boundsTau(
             codes8, scales8, rowScale4, bound8, bits: 8, hidden, norm, list: list1, count: count1,
             listed: true, tauBits: tau1)
-        let (list2, count2) = compact(hi8, tau1, inList: list1, inCount: count1, fromList: true)
+        let (list2, count2) = compact(
+            hi8, tau1, inList: list1, inCount: count1, fromList: true, activeRows: actRows)
         // Stage 3: exact logits of remaining rows; first maximum.
         let exact = exactLogits(hidden, list: list2, count: count2)
         let picked = firstMaximum(exact, list: list2, count: count2)
@@ -1441,15 +1445,22 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         return (out[0], out[1])
     }
 
+    nonisolated(unsafe) private static let dummyActiveRows: MLXArray = {
+        let a = MLXArray([Int32](repeating: 64, count: 8), [8])
+        eval(a)
+        return a
+    }()
+
     private func compact(
         _ hi: MLXArray, _ tau: MLXArray, inList: MLXArray? = nil, inCount: MLXArray? = nil,
-        fromList: Bool = false
+        fromList: Bool = false, activeRows: MLXArray? = nil
     ) -> (MLXArray, MLXArray) {
         let empty = MLXArray([UInt32(0)])
+        let hasAct = activeRows != nil
         let out = Self.launch(
             Self.compactKernel, "compactKernel",
-            [hi, tau, inList ?? empty, inCount ?? empty],
-            template: [("N", rows), ("FROM_LIST", fromList)],
+            [hi, tau, inList ?? empty, inCount ?? empty, activeRows ?? Self.dummyActiveRows],
+            template: [("N", rows), ("FROM_LIST", fromList), ("HAS_ACT", hasAct)],
             grid: ((rows + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32], initValue: 0)
         return (out[0], out[1])

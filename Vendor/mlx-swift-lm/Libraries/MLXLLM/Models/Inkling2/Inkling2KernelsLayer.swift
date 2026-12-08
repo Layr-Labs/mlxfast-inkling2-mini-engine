@@ -45,6 +45,11 @@ extension Inkling2Kernels {
         private let zeroP = LayerConstants.mkParams([0])
         private let eps1e6P = LayerConstants.mkParams([1e-6])
         private let tokP: [MLXArray] = (0 ... 16).map { LayerConstants.mkParams([Float($0)]) }
+        let dummyActiveRows: MLXArray = {
+            let a = MLXArray([Int32](repeating: 8, count: 8), [8])
+            eval(a)
+            return a
+        }()
 
         private static func mkDummy(_ dtype: DType) -> MLXArray { let a = MLXArray.zeros([8], dtype: dtype); eval(a); return a }
         private static func mkParams(_ v: [Float]) -> MLXArray { let a = MLXArray(v + Array(repeating: 0, count: max(0, 8 - v.count))); eval(a); return a }
@@ -1888,20 +1893,34 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
         header: rowHeader,
         ensureRowContiguous: false)
 
-    /// 2D-parallel capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...4`,
+    /// 2D-parallel capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...8`,
     /// `KS == 4`): `grid.y` parallelizes across rows `t = 0..<ROWS` with branchless per-`t` combines,
-    /// zero `live`/`hist` arrays, and optional `rt` elision when unused (`0 B` spill).
+    /// zero `live`/`hist` arrays, optional `rt` elision when unused (`0 B` spill), and optional GPU
+    /// active-row early exit (`HAS_ACT`) skipping uncomputed expert outputs cleanly with zero NaNs.
     private static let postMLPCapture2DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap2d",
-        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an"],
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "act"],
         outputNames: ["out", "rt", "sn"],
         source: """
             const int e = int(thread_position_in_grid.x);
             const int t = int(threadgroup_position_in_grid.y);
+            if constexpr (HAS_ACT) {
+                if (t >= act[0]) {
+                    if (e < H) {
+                        out[size_t(t) * H + e] = T(0);
+                        if constexpr (WRITE_RT) rt[size_t(t) * H + e] = T(0);
+                        const size_t base = size_t(t) * 3;
+                        sn[(base + 0) * (2 * H) + e] = T(0); sn[(base + 0) * (2 * H) + H + e] = T(0);
+                        sn[(base + 1) * (2 * H) + e] = T(0); sn[(base + 1) * (2 * H) + H + e] = T(0);
+                        sn[(base + 2) * (2 * H) + e] = T(0); sn[(base + 2) * (2 * H) + H + e] = T(0);
+                    }
+                    return;
+                }
+            }
             const int ltid = int(thread_index_in_threadgroup);
             const int nLive = t + 1;
-            threadgroup int order[4][TOPK];
-            threadgroup float wl_ord[4][TOPK];
+            threadgroup int order[8][TOPK];
+            threadgroup float wl_ord[8][TOPK];
             if (ltid < nLive) {
                 uint ids[TOPK];
                 for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
@@ -1926,7 +1945,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             if (t == 0) { h0 = mp[0 * mps1 + mpe]; h1 = mp[1 * mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
             else if (t == 1) { h0 = mp[1 * mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
             else if (t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
-            else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }
+            else { h0 = combineRow(t - 3); h1 = combineRow(t - 2); h2 = combineRow(t - 1); h3 = combineRow(t); }
             const float norm = 1.0f / metal::precise::sqrt(float(5));
             float acc = fma(float(h0), c4.x, 0.0f);
             acc = fma(float(h1), c4.y, acc);
@@ -2494,15 +2513,24 @@ extension Inkling2Kernels {
                     grid: ((h + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
-        } else if b == 1, capture, convKernel == 4, (2 ... 4).contains(l) {
+        } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
             let tg = 128
-            var postKey = LaunchKey(kernel: 64, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
+            let actRows = CBv2MTPVerifyActiveRows.active
+            let hasAct = actRows != nil
+            var postKey = LaunchKey(kernel: 64, dtype: dtype, a: h, b: l, c: topK)
+            postKey.d = (writeRT ? 1 : 0) + (hasAct ? 2 : 0)
             finished = lc.launch(postKey) {
                 postMLPCapture2DKernel.prepare(
-                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("RR", referenceRounding), ("WRITE_RT", writeRT)],
+                    template: [
+                        ("T", dtype), ("H", h), ("TOPK", topK), ("RR", referenceRounding),
+                        ("WRITE_RT", writeRT), ("HAS_ACT", hasAct),
+                    ],
                     grid: ((h + tg - 1) / tg * tg, l, 1), threadGroup: (tg, 1, 1),
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [rows, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
-            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
+            }([
+                expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual,
+                postAttnState, actRows ?? layerConstants.dummyActiveRows,
+            ])
         } else {
             var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
             finished = lc.launch(postKey) {

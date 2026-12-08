@@ -2,6 +2,7 @@
 // expert's weights are read once per step for every row routed to it.
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// One expert bank as stored: dense `[E, out, in]`, or the checkpoint's packed
 /// NVFP4 / MXFP8 bytes viewed as `uint32` with `uint8` block scales and, for
@@ -41,46 +42,6 @@ public struct Inkling2ExpertWeights {
 }
 
 extension Inkling2Kernels {
-    private static func rowLimitedKernel(
-        name: String, inputNames: [String], outputNames: [String], source: String,
-        header: String = "", mutableInputs: [String] = []
-    ) -> MLXFast.MLXFastKernel {
-        guard Inkling2RowSkip.enabled else {
-            return MLXFast.metalKernel(
-                name: name, inputNames: inputNames, outputNames: outputNames,
-                source: source, header: header, mutableInputs: mutableInputs)
-        }
-        var names = inputNames
-        if let cap = names.firstIndex(of: "caps") { names.insert("liveRows", at: cap) }
-        else { names.append("liveRows") }
-        var body = source.replacingOccurrences(
-            of: "const int assignments = idx_shape[0] * TOPK;",
-            with: "const int assignments = (idx_shape[0] == 3 && liveRows[0] < 3) ? 2 * TOPK : idx_shape[0] * TOPK;")
-        body = body.replacingOccurrences(
-            of: "i < PAIRS;", with: "i < ((ROWS == 3 && liveRows[0] < 3) ? 2 * TOPK : PAIRS);")
-        // The register plan: a skipped row's lanes hold no pair, so no work item counts them.
-        body = body.replacingOccurrences(
-            of: "const int myE = (lane < PAIRS) ?",
-            with: "const int myE = (lane < ((ROWS == 3 && liveRows[0] < 3) ? 2 * TOPK : PAIRS)) ?")
-        if name.contains("_down") {
-            // Exactly one y work item initializes the omitted pair outputs; no other
-            // work item writes them, and no skipped activation is ever read.
-            let zero = """
-                if (ROWS == 3 && liveRows[0] < 3 && threadgroup_position_in_grid.y == 0) {
-                    for (uint z = thread_position_in_grid.x; z < uint(TOPK * N);
-                         z += threads_per_grid.x) {
-                        out[uint(2 * TOPK * N) + z] = T(0);
-                    }
-                }
-
-                """
-            body = zero + body
-        }
-        return MLXFast.metalKernel(
-            name: name + "_row_limited", inputNames: names, outputNames: outputNames,
-            source: body, header: header, mutableInputs: mutableInputs)
-    }
-
     /// Most rows (tokens) of one step the grouped kernels take.
     static let maximumExpertRows = 1024
     /// Simdgroups along N (8 outputs each) of the expert products.
@@ -385,7 +346,7 @@ extension Inkling2Kernels {
     /// count) row per chunk of up to 64 pairs, in that order, and expert -1
     /// past the last chunk. One threadgroup; thread (e, s) owns expert e on the
     /// s-th contiguous slice of the pairs.
-    private static let planKernel = rowLimitedKernel(
+    private static let planKernel = MLXFast.metalKernel(
         name: "inkling2_experts_plan",
         inputNames: ["idx"],
         outputNames: ["items", "order"],
@@ -544,7 +505,7 @@ extension Inkling2Kernels {
     /// windows of 2..4 rows stay on the zero-TG-memory grouped GEMV kernel.
     /// `DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT`.
     nonisolated(unsafe) static var expertGroupTileAt = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 5)
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 9)
     /// Fewest rows of a step the blocked grouped GEMVs take: 2 (default, so
     /// verify windows of 2 to 8 rows share NVFP4/MXFP8 weight decodes across
     /// colliding pairs and dispatch >= tileAt pairs as MMA tiles).
@@ -1471,7 +1432,7 @@ extension Inkling2Kernels {
 
     /// Version-2 gate/up: SK adjacent lanes per (pair, gate/up row pair), each
     /// running one chain of both rows; the tiles' SwiGLU epilogue.
-    private static let gateUpGemv2Kernel = rowLimitedKernel(
+    private static let gateUpGemv2Kernel = MLXFast.metalKernel(
         name: "inkling2_experts_gate_up_gemv2",
         inputNames: ["x", "idx", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
@@ -1509,7 +1470,7 @@ extension Inkling2Kernels {
         header: expertsGemvHeader)
 
     /// Version-2 down: SK adjacent lanes per (pair, RD consecutive outputs).
-    private static let downGemv2Kernel = rowLimitedKernel(
+    private static let downGemv2Kernel = MLXFast.metalKernel(
         name: "inkling2_experts_down_gemv2",
         inputNames: ["x", "idx", "w", "sc", "gs"],
         outputNames: ["out"],
@@ -1582,7 +1543,7 @@ extension Inkling2Kernels {
         }
         """
 
-    private static let gateUpGroupKernel = rowLimitedKernel(
+    private static let gateUpGroupKernel = MLXFast.metalKernel(
         name: "inkling2_experts_gate_up_group",
         inputNames: ["x", "idx", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
@@ -1590,7 +1551,7 @@ extension Inkling2Kernels {
         header: expertsGemvHeader)
 
     /// The same grouped GEMV with its work item from the `plan` launch.
-    private static let plannedGateUpGroupKernel = rowLimitedKernel(
+    private static let plannedGateUpGroupKernel = MLXFast.metalKernel(
         name: "inkling2_experts_gate_up_group_planned",
         inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
@@ -1637,7 +1598,7 @@ extension Inkling2Kernels {
         }
         """
 
-    private static let plannedGateUpGroupBlocksKernel = rowLimitedKernel(
+    private static let plannedGateUpGroupBlocksKernel = MLXFast.metalKernel(
         name: "inkling2_experts_gate_up_group_blocks",
         inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
@@ -1671,7 +1632,7 @@ extension Inkling2Kernels {
         }
         """
 
-    private static let plannedDownGroupBlocksKernel = rowLimitedKernel(
+    private static let plannedDownGroupBlocksKernel = MLXFast.metalKernel(
         name: "inkling2_experts_down_group_blocks",
         inputNames: ["x", "items", "order", "w", "sc", "gs"],
         outputNames: ["out"],
@@ -1716,14 +1677,14 @@ extension Inkling2Kernels {
         """
     }
 
-    private static let plannedGateUpGroupMixedKernel = rowLimitedKernel(
+    private static let plannedGateUpGroupMixedKernel = MLXFast.metalKernel(
         name: "inkling2_experts_gate_up_group_mixed",
         inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
         source: plannedGroupPreamble + groupTileBranch(up: true) + gateUpGroupBlocksBody,
         header: expertsGemvHeader)
 
-    private static let plannedDownGroupMixedKernel = rowLimitedKernel(
+    private static let plannedDownGroupMixedKernel = MLXFast.metalKernel(
         name: "inkling2_experts_down_group_mixed",
         inputNames: ["x", "items", "order", "w", "sc", "gs"],
         outputNames: ["out"],
@@ -1754,7 +1715,7 @@ extension Inkling2Kernels {
         }
         """
 
-    private static let downGroupKernel = rowLimitedKernel(
+    private static let downGroupKernel = MLXFast.metalKernel(
         name: "inkling2_experts_down_group",
         inputNames: ["x", "idx", "w", "sc", "gs"],
         outputNames: ["out"],
@@ -1762,7 +1723,7 @@ extension Inkling2Kernels {
         header: expertsGemvHeader)
 
     /// The same grouped GEMV with its work item from the `plan` launch.
-    private static let plannedDownGroupKernel = rowLimitedKernel(
+    private static let plannedDownGroupKernel = MLXFast.metalKernel(
         name: "inkling2_experts_down_group_planned",
         inputNames: ["x", "items", "order", "w", "sc", "gs"],
         outputNames: ["out"],
@@ -1772,7 +1733,7 @@ extension Inkling2Kernels {
     /// One-row steps: one thread per (pair, output) with `ink2_row_dot`, the
     /// tiles' bits without seven idle MMA columns per weight. Gate/up: one
     /// thread per (pair, gate/up row pair) with the tiles' SwiGLU epilogue.
-    private static let gateUpGemvKernel = rowLimitedKernel(
+    private static let gateUpGemvKernel = MLXFast.metalKernel(
         name: "inkling2_experts_gate_up_gemv",
         inputNames: ["x", "idx", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
@@ -1813,7 +1774,7 @@ extension Inkling2Kernels {
             """,
         header: header)
 
-    private static let downGemvKernel = rowLimitedKernel(
+    private static let downGemvKernel = MLXFast.metalKernel(
         name: "inkling2_experts_down_gemv",
         inputNames: ["x", "idx", "w", "sc", "gs"],
         outputNames: ["out"],
@@ -1841,28 +1802,28 @@ extension Inkling2Kernels {
             """,
         header: header)
 
-    private static let gateUpKernel = rowLimitedKernel(
+    private static let gateUpKernel = MLXFast.metalKernel(
         name: "inkling2_experts_gate_up",
         inputNames: ["x", "idx", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
         source: expertSource(up: true, planned: false),
         header: expertHeader)
 
-    private static let downKernel = rowLimitedKernel(
+    private static let downKernel = MLXFast.metalKernel(
         name: "inkling2_experts_down",
         inputNames: ["x", "idx", "w", "sc", "gs"],
         outputNames: ["out"],
         source: expertSource(up: false, planned: false),
         header: expertHeader)
 
-    private static let plannedGateUpKernel = rowLimitedKernel(
+    private static let plannedGateUpKernel = MLXFast.metalKernel(
         name: "inkling2_experts_gate_up_planned",
         inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
         source: expertSource(up: true, planned: true),
         header: expertHeader)
 
-    private static let plannedDownKernel = rowLimitedKernel(
+    private static let plannedDownKernel = MLXFast.metalKernel(
         name: "inkling2_experts_down_planned",
         inputNames: ["x", "items", "order", "w", "sc", "gs"],
         outputNames: ["out"],
@@ -1912,6 +1873,11 @@ extension Inkling2Kernels {
         // Eight elements: smaller inputs bind as `constant`, not `device`.
         let byte = MLXArray([UInt8](repeating: 0, count: 8))
         let one = MLXArray([Float](repeating: 1, count: 8))
+        let dummyActiveRows: MLXArray = {
+            let a = MLXArray([Int32](repeating: 8, count: 8), [8])
+            eval(a)
+            return a
+        }()
 
         /// `[routeScale, 1e-20, ...]` (eight elements).
         func routeParams(_ scale: Float) -> MLXArray {
@@ -2027,13 +1993,12 @@ extension Inkling2Kernels {
         let blockForm = [1, 3, 4].contains(expertGroupBlockForm) ? expertGroupBlockForm : 2
 
         func inputs(_ bank: Inkling2ExpertWeights) -> [MLXArray] {
-            Inkling2RowSkip.routingInputs(
-                [bank.weight, bank.scales ?? constants.byte, bank.globalScale ?? constants.one])
+            [bank.weight, bank.scales ?? constants.byte, bank.globalScale ?? constants.one]
         }
         func template(_ bank: Inkling2ExpertWeights, n: Int, k: Int, pf: Int, shared: Bool = false)
             -> [(String, any KernelTemplateArg)]
         {
-            var result: [(String, any KernelTemplateArg)] = [
+            [
                 ("PF", pf), ("MAXRB", maxRB(rows)),
                 ("T", x.dtype), ("WT", bank.weight.dtype), ("FMT", bank.formatCode), ("N", n),
                 ("K", k), ("E", experts), ("TOPK", topK), ("NSG", nsg), ("SK", expertSK(k)),
@@ -2043,8 +2008,6 @@ extension Inkling2Kernels {
                     operandType(x: x.dtype, weight: bank.weight.dtype, dense: bank.format == .dense)
                 ),
             ]
-            if Inkling2RowSkip.enabled { result.append(("ROWS", rows)) }
-            return result
         }
 
         // One-row steps: one thread per output (same bits as the tiles).
@@ -2167,7 +2130,7 @@ extension Inkling2Kernels {
                             grid: (planThreads, 1, 1), threadGroup: (planThreads, 1, 1),
                             outputShapes: [[slots * 3], [pairs]], outputDTypes: [.int32, .int32])
                     }
-                    groupRouting = planLaunch(Inkling2RowSkip.routingInputs([idx]))
+                    groupRouting = planLaunch([idx])
                 }
             }
             let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
@@ -2229,7 +2192,7 @@ extension Inkling2Kernels {
                     grid: (planThreads, 1, 1), threadGroup: (planThreads, 1, 1),
                     outputShapes: [[slots * 3], [pairs]], outputDTypes: [.int32, .int32])
             }
-            routing = planLaunch(Inkling2RowSkip.routingInputs([idx]))
+            routing = planLaunch([idx])
         }
 
         let upTiles = (gateUp.outputs + tm * nsg - 1) / (tm * nsg)
@@ -2589,9 +2552,9 @@ extension Inkling2Kernels {
     /// and the last arriving threadgroup executes parallel simdgroup top-k select
     /// followed immediately by the expert work-item plan (`items`, `order`),
     /// eliminating the separate `planKernel` launch and GPU barrier.
-    private static let routerFusedMultiKernel = rowLimitedKernel(
+    private static let routerFusedMultiKernel = MLXFast.metalKernel(
         name: "inkling2_router_fused_multi",
-        inputNames: ["x", "w", "bias", "params", "counters"],
+        inputNames: ["x", "w", "bias", "params", "counters", "activeRows"],
         outputNames: ["indices", "weights", "selection", "logits", "items", "order"],
         source: """
             constexpr int G = E / OPG;
@@ -2599,6 +2562,7 @@ extension Inkling2Kernels {
             constexpr int R_BATCH = NT / (OPG * SK);
             constexpr int NSG = NT / 32;
             constexpr int PAIRS = ROWS * TOPK;
+            const int actR = HAS_ACT ? min(ROWS, max(1, activeRows[0])) : ROWS;
             threadgroup uint4 ink2_w[OPG * RQ];
             threadgroup uint ink2_arrival[1];
             threadgroup uint ink2_pidx[PLAN_ON ? PAIRS : 1];
@@ -2628,10 +2592,10 @@ extension Inkling2Kernels {
             const int o = (int(tid) / SK) % OPG;
             const int sub = int(tid) % SK;
             const threadgroup uint4* wq = ink2_w + o * RQ;
-            for (int r0 = 0; r0 < ROWS; r0 += R_BATCH) {
+            for (int r0 = 0; r0 < actR; r0 += R_BATCH) {
                 const int r = r0 + rLocal;
                 float a = 0.0f;
-                if (r < ROWS) {
+                if (r < actR) {
                     const device uint4* xq = (const device uint4*)(x + size_t(r) * K);
                     for (int s = sub; s < K / 32; s += SK) {
                         uint4 w4[4];
@@ -2648,7 +2612,7 @@ extension Inkling2Kernels {
                     }
                 }
                 const float total = ink2e_chain_total<SK>(a);
-                if (r < ROWS && sub == 0) {
+                if (r < actR && sub == 0) {
                     atomic_store_explicit(
                         &lg[size_t(r) * E + grp * OPG + o], total, memory_order_relaxed);
                 }
@@ -2674,6 +2638,13 @@ extension Inkling2Kernels {
             const int sg = int(simdgroup_index_in_threadgroup);
             const int lane = int(thread_index_in_simdgroup);
             for (int row = sg; row < ROWS; row += NSG) {
+                if (row >= actR) {
+                    if (lane < TOPK) {
+                        indices[row * TOPK + lane] = 0u;
+                        weights[row * TOPK + lane] = 0.0f;
+                    }
+                    continue;
+                }
                 float score[EPL];
                 float sel[EPL];
                 #pragma unroll
@@ -2736,14 +2707,15 @@ extension Inkling2Kernels {
             }
             if constexpr (PLAN_ON) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if constexpr (PAIRS <= 32) {
+                const int actPairs = actR * TOPK;
+                if (actPairs <= 32) {
                     if (sg == 0) {
-                        const int myE = (lane < PAIRS) ? int(ink2_pidx[lane]) : -1;
+                        const int myE = (lane < actPairs) ? int(ink2_pidx[lane]) : -1;
                         bool firstOcc = myE >= 0;
                         int myCnt = 0;
                         int myPosInE = 0;
                         #pragma clang loop unroll(disable)
-                        for (int k = 0; k < PAIRS; k++) {
+                        for (int k = 0; k < actPairs; k++) {
                             const int ek = simd_shuffle(myE, ushort(k));
                             if (ek == myE) {
                                 myCnt++;
@@ -2763,7 +2735,7 @@ extension Inkling2Kernels {
                             umask &= umask - 1u;
                             const int ek = simd_shuffle(uniqE, ushort(k));
                             const int ck = simd_shuffle(myCnt, ushort(k));
-                            if (ek < myE) {
+                            if (ck > myCnt || (ck == myCnt && ek < myE)) {
                                 rank++;
                                 pOff += ck;
                             }
@@ -2776,17 +2748,17 @@ extension Inkling2Kernels {
                         if (myE >= 0) {
                             order[pOff + myPosInE] = lane;
                         }
-                        if (lane >= nitems && lane < ITEMS) {
-                            items[lane * 3 + 0] = -1;
-                            items[lane * 3 + 1] = 0;
-                            items[lane * 3 + 2] = 0;
+                        for (int row = nitems + lane; row < ITEMS; row += 32) {
+                            items[row * 3 + 0] = -1;
+                            items[row * 3 + 1] = 0;
+                            items[row * 3 + 2] = 0;
                         }
                     }
                 } else {
                     int cnt = 0;
                     if (int(tid) < E) {
                         #pragma clang loop unroll(disable)
-                        for (int i = 0; i < PAIRS; i++) {
+                        for (int i = 0; i < actPairs; i++) {
                             cnt += (ink2_pidx[i] == tid) ? 1 : 0;
                         }
                     }
@@ -2813,7 +2785,7 @@ extension Inkling2Kernels {
                         items[i_off * 3 + 2] = cnt;
                         int at = p_off;
                         #pragma clang loop unroll(disable)
-                        for (int i = 0; i < PAIRS; i++) {
+                        for (int i = 0; i < actPairs; i++) {
                             if (ink2_pidx[i] == tid) {
                                 order[at++] = i;
                             }
@@ -3002,16 +2974,18 @@ extension Inkling2Kernels {
         let pairs = rows * topK
         let planOn = pairs <= pairsPerChunk
         let slots = expertSlots(experts: experts, pairs: pairs)
+        let actRows = CBv2MTPVerifyActiveRows.active
+        let hasAct = actRows != nil
         var key = LaunchKey(
             kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
-        key.d = 2 * opg + 100 * slot
+        key.d = 2 * opg + 100 * slot + (hasAct ? 1000 : 0)
         key.e = rows
         let launch = launches.launch(key) {
             routerFusedMultiKernel.prepare(
                 template: [
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
                     ("TOPK", topK), ("OPG", opg), ("NT", threads), ("SLOT", slot), ("ROWS", rows),
-                    ("ITEMS", slots), ("PLAN_ON", planOn),
+                    ("ITEMS", slots), ("PLAN_ON", planOn), ("HAS_ACT", hasAct),
                 ],
                 grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [
@@ -3020,10 +2994,10 @@ extension Inkling2Kernels {
                 ],
                 outputDTypes: [.uint32, .float32, .float32, .float32, .int32, .int32])
         }
-        var routerInputs: [MLXArray] = [x, w, router.bias.asType(.float32)]
-        routerInputs.append(constants.routeParams(router.routeScale))
-        routerInputs.append(counters)
-        let out = launch(Inkling2RowSkip.routingInputs(routerInputs))
+        let out = launch([
+            x, w, router.bias.asType(.float32), constants.routeParams(router.routeScale), counters,
+            actRows ?? constants.dummyActiveRows,
+        ])
         if planOn {
             fusedPlans.store(
                 indices: out[0], items: out[4], order: out[5],

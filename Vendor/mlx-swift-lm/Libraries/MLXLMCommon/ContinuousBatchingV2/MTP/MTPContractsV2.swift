@@ -45,6 +45,20 @@ public protocol CBv2MTPPolicyTopTwoCapabilityProviding: AnyObject {
     var cbv2MTPPolicyTopTwoAvailable: Bool { get }
 }
 
+/// Optional GPU-resident active verify row count (`[8]` int32, element 0 in `1 ... k+1`)
+/// produced by a drafter from draft step confidences, allowing target MoE routing,
+/// post-MLP, and certified head compaction to skip doubtful draft rows on device with
+/// zero host-GPU synchronization and 100% bit-exact greedy parity.
+public protocol CBv2MTPActiveRowsProviding: AnyObject {
+    func activeVerifyRows(for requestState: any CBv2MTPRequestState) -> MLXArray?
+}
+
+/// Engine-thread scoped GPU-resident active verify row count (`[8]` int32) for the
+/// in-flight single-stream greedy target verification forward.
+public enum CBv2MTPVerifyActiveRows {
+    public nonisolated(unsafe) static var active: MLXArray? = nil
+}
+
 /// Which layer indices the engine snapshots for the drafter's frozen KV.
 /// Indices are MODEL layer indices (== positions in the engine's per-layer
 /// caches array). Both referenced layers must OWN storage (non-KV-shared).
