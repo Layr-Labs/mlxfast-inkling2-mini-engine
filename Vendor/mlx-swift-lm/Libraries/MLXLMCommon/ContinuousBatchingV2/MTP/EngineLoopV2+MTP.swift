@@ -127,7 +127,7 @@ extension EngineLoopV2 {
             // their rings. The settled assistant is attached after its real
             // observation fence; this boundary never snapshots speculative state.
             let historicalRoots = try prepareHistoricalCheckpoints(step)
-            let evaluationTargets =
+            var evaluationTargets =
                 graph.asyncEvalTargets + historicalRoots + (pagedMTPWork?.evaluationTargets ?? [])
             retainNativeWork(
                 evaluationTargets,
@@ -141,6 +141,7 @@ extension EngineLoopV2 {
                 asyncEval(evaluationTargets)
                 try fault.check()
             }
+            evaluationTargets.removeAll(keepingCapacity: false)
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(
                     "v2.mtp.asyncEval.submit", seconds: CFAbsoluteTimeGetCurrent() - submitStart)

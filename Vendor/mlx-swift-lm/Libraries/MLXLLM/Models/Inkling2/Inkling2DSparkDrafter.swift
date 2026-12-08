@@ -164,7 +164,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 Inkling2RowSkip.marginal3, Inkling2RowSkip.marginal4,
                 Inkling2RowSkip.tailAlpha,
             ]
-            rowSkipParameters = MLXArray(values)
+            let params = MLXArray(values)
+            eval(params)
+            rowSkipParameters = params
         } else { rowSkipParameters = nil }
         self.rowSkipParameters = rowSkipParameters
         var folded = head ?? model.foldHead(unembedding: target.dsparkUnembedWeight)
@@ -239,12 +241,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     let ws0 = model.markovStep(state: wf, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...], zeroState: true)
                     let ws = model.markovStep(state: ws0.state, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
                     var warmStep: [MLXArray] = [wi.h, wi.residual, wc, wc3, wc4, ws0.state, ws0.latent, ws.state, ws.latent]
-                    if Inkling2RowSkip.enabled && Inkling2RowSkip.gateDeadSteps {
+                    if let rowSkipParameters, Inkling2RowSkip.gateDeadSteps {
                         for gs in [1, 2, 3] {
                             let wsg = model.markovStep(
                                 state: ws0.state, previous: MLXArray([Int32(0)]),
                                 context: wc[0..., 0, 0...], gateStep: gs,
-                                previousRowCount: Inkling2RowSkip.five)
+                                previousRowCount: Inkling2RowSkip.five,
+                                previousProbability: Inkling2RowSkip.one,
+                                rowSkipParameters: rowSkipParameters)
                             warmStep.append(contentsOf: [wsg.state, wsg.latent])
                         }
                     }
@@ -281,6 +285,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         }
                     }
                 }
+                Memory.clearCache()
             }
         }
         if let rowSkipParameters, let certified = folded.certified {
@@ -416,6 +421,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// updated in-place via MLX donor `sliceUpdate` with zero per-round snapshots and zero
     /// concatenation with block K/V. Sliding layers compact when crossing buffer capacity.
     final class ContiguousState {
+        nonisolated(unsafe) static let donationPlaceholder: MLXArray = {
+            let a = MLXArray(Int32(0)); eval(a); return a
+        }()
         let configuration: Inkling2DSparkConfiguration
         let dtype: DType
         let maximumSequenceLength: Int
@@ -1101,7 +1109,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
-                    zeroState: step == 0, gateStep: gStep, previousRowCount: rowCount)
+                    zeroState: step == 0, gateStep: gStep, previousRowCount: rowCount,
+                    previousProbability: probability, rowSkipParameters: rowSkipParameters)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
                 if useRowSkip, let rowSkipParameters {
@@ -1303,7 +1312,8 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
-                    zeroState: step == 0, gateStep: gStep, previousRowCount: nextRowCount)
+                    zeroState: step == 0, gateStep: gStep, previousRowCount: nextRowCount,
+                    previousProbability: probability, rowSkipParameters: rowSkipParameters)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
                 if useRowSkip, let rowSkipParameters {
@@ -1371,7 +1381,8 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 let slot = start - contiguous.basePositions[layer]
                 let projected = model.contextKV(layer: layer, features: features, start: start)
                 var kBuf = contiguous.keys[layer], vBuf = contiguous.values[layer]
-                let ph = MLXArray(Int32(0)); contiguous.keys[layer] = ph; contiguous.values[layer] = ph
+                let ph = ContiguousState.donationPlaceholder
+                contiguous.keys[layer] = ph; contiguous.values[layer] = ph
                 kBuf[0..., 0..., slot ..< (slot + n), 0...] = projected.keys
                 vBuf[0..., 0..., slot ..< (slot + n), 0...] = projected.values
                 contiguous.keys[layer] = kBuf; contiguous.values[layer] = vBuf
@@ -1459,6 +1470,20 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         else { return }
         s.speculation = nil
         s.rowCount = nil
+    }
+
+    public func hasConfirmedSpeculation(
+        requestState: any CBv2MTPRequestState, depth: Int
+    ) -> Bool {
+        guard !benchmarkNullDrafts,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            let spec = s.speculation, let accepted = spec.confirmedAccepted,
+            spec.blockDepth == depth, s.stagedInputCount == 0,
+            !s.seedWritten, s.restored == nil, s.pendingRows == accepted,
+            let contiguous = s.contiguous, contiguous.written == spec.startWritten,
+            spec.nextContiguousKeys != nil, spec.nextContiguousValues != nil
+        else { return false }
+        return true
     }
 }
 

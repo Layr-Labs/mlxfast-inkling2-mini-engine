@@ -319,9 +319,17 @@ final class Inkling2EngineStepState: Inkling2StepState {
         let conv = concatenated([ctx(.key, p.key), ctx(.value, p.value)], axis: -1)
         let ssm = concatenated([ctx(.postAttention, p.postAttention), ctx(.postMLP, p.postMLP)], axis: -1)
         let pos = conv.dim(1) - keep
+        let convStrideT = conv.dim(2), ssmStrideT = ssm.dim(2)
+        let convStrideB = conv.dim(1) * convStrideT, ssmStrideB = ssm.dim(1) * ssmStrideT
         for (row, ev) in recurrentState.enumerated() {
-            let c = concatenated((0 ..< pos).map { conv[row ..< row + 1, ($0 + 1) ..< ($0 + 1 + keep)] }, axis: 0)
-            let s = concatenated((0 ..< pos).map { ssm[row ..< row + 1, ($0 + 1) ..< ($0 + 1 + keep)] }, axis: 0)
+            let c = asStrided(
+                conv, [pos, keep, convStrideT],
+                strides: [convStrideT, convStrideT, 1],
+                offset: row * convStrideB + convStrideT)
+            let s = asStrided(
+                ssm, [pos, keep, ssmStrideT],
+                strides: [ssmStrideT, ssmStrideT, 1],
+                offset: row * ssmStrideB + ssmStrideT)
             stagedRoots.append(c); stagedRoots.append(s)
             try ev.stageCaptured(modelLayerIndex: slot, conv: c, ssm: s, positions: pos)
         }

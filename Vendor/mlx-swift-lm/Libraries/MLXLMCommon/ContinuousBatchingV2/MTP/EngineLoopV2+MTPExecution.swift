@@ -51,6 +51,13 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
         out[i] = int(i) + 1 >= limit ? -2 : drafts[i];
         """)
 
+private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
+    guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_SKIP_DOUBLE_SUBMIT"]
+    else { return true }
+    return !["0", "false", "no", "off"].contains(
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+}()
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -956,9 +963,17 @@ extension EngineLoopV2 {
                 let seeds =
                     batch == 1 ? [seedColumn] : (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
                 let ids: MLXArray
+                let coupledSelection: CBv2MTPBlockProposalSelection? =
+                    (blockDrafter as? any CBv2MTPCoupledBlockDrafter) != nil
+                    ? mtpCoupledBlockSelection(verifyRows, rowMetadata: rowMetadata, driver: mtp)
+                    : nil
+                let confirmedSpec =
+                    cbv2MTPSkipDoubleSubmitEnabled && nativeShutdownState == nil
+                    && batch == 1 && coupledSelection == nil
+                    && (blockDrafter as? any CBv2MTPPostVerifySpeculating)?
+                        .hasConfirmedSpeculation(requestState: states[0], depth: k) == true
                 if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
-                    let selection = mtpCoupledBlockSelection(
-                        verifyRows, rowMetadata: rowMetadata, driver: mtp)
+                    let selection = coupledSelection
                 {
                     ids = coupled.draftBlock(
                         tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k,
@@ -967,22 +982,26 @@ extension EngineLoopV2 {
                     ids = blockDrafter.draftBlock(
                         tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
                 }
-                var evalTargets: [MLXArray] = [ids]
-                for st in states { evalTargets.append(contentsOf: blockDrafter.evaluationTargets(for: st)) }
-                retainNativeWork(
-                    evalTargets,
-                    owners: batch == 1 ? [states[0] as AnyObject] : states.map { $0 as AnyObject })
-                try requireNativeWork()
-                asyncEval(evalTargets)
-                try nativeWorkSubmitted()
-                mtp.recordEarlyDraftSubmission()
-                // Post-verify speculating drafters already started on GPU at
-                // acceptancePacket completion; keep post-finalize deferred
-                // until after target verify submits (`EngineLoopV2.step`).
-                if !(blockDrafter is any CBv2MTPPostVerifySpeculating) {
-                    flushPendingMTPPostFinalize()
+                if confirmedSpec {
+                    mtp.recordEarlyDraftSubmission()
+                } else {
+                    var evalTargets: [MLXArray] = [ids]
+                    for st in states { evalTargets.append(contentsOf: blockDrafter.evaluationTargets(for: st)) }
+                    retainNativeWork(
+                        evalTargets,
+                        owners: batch == 1 ? [states[0] as AnyObject] : states.map { $0 as AnyObject })
+                    try requireNativeWork()
+                    asyncEval(evalTargets)
+                    try nativeWorkSubmitted()
+                    mtp.recordEarlyDraftSubmission()
+                    // Post-verify speculating drafters already started on GPU at
+                    // acceptancePacket completion; keep post-finalize deferred
+                    // until after target verify submits (`EngineLoopV2.step`).
+                    if !(blockDrafter is any CBv2MTPPostVerifySpeculating) {
+                        flushPendingMTPPostFinalize()
+                    }
+                    assistantEvalTargets.append(contentsOf: evalTargets)
                 }
-                assistantEvalTargets.append(contentsOf: evalTargets)
                 if ids.ndim == 2 && ids.dim(0) == batch && ids.dim(1) == k {
                     blockDraftIDs = ids
                 } else {
