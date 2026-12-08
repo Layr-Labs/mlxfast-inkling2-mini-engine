@@ -92,6 +92,10 @@ enum Inkling2MoEPrefill {
     static let adaptiveTile = Tile(
         rows: 128, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
 
+    /// Fewer column threadgroups, with 24 KiB of double-buffered weight staging.
+    static let wideTile = Tile(
+        rows: 128, columns: 128, depth: 32, rowGroups: 4, columnGroups: 2, padding: 16)
+
     /// Legacy `BM = 64` tile kept selectable via `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`.
     static let smallTile = Tile(
         rows: 64, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
@@ -177,6 +181,11 @@ enum Inkling2MoEPrefill {
     static func selectTile(
         rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank
     ) -> Tile? {
+        if tileOverride == nil, envTile == nil, rows >= wideTile.rows,
+            covers(rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down, tile: wideTile)
+        {
+            return wideTile
+        }
         let preferred = tileFor(rows: rows, topK: topK, experts: gateUp.experts)
         if covers(rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down, tile: preferred) {
             return preferred
