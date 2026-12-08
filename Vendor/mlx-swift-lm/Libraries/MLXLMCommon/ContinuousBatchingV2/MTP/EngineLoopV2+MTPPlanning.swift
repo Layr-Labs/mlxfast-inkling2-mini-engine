@@ -421,6 +421,13 @@ extension EngineLoopV2 {
             }
             lower(to: adaptiveDepth, reason: "fast_adaptive")
         }
+        if depth > 0, clamp != nil, rows.count == 1, eligibleRows.count == 1,
+            let row = eligibleRows.first, row.request.sampling.temperature == 0,
+            row.request.tokenConstraint == nil, mtp.verifyPrefixDrafter != nil
+        {
+            let recommended = mtp.hasValidCarry(for: row) ? mtp.confidenceVerifyDepth(for: row.id) : 2
+            lower(to: recommended, reason: "verify_prefix_confidence")
+        }
         if depth > 0 {
             let tailDepth: Int
             if eligibleRows.count == 1 {

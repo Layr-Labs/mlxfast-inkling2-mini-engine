@@ -124,6 +124,8 @@ extension EngineLoopV2 {
     ) -> Bool {
         let batch = rows.count
         guard CBv2MTPPrelaunchedDraft.enabled, batch > 0,
+            !(batch == 1 && mtp.verifyPrefixDrafter?.hasPreparedVerifyPrefix(
+                requestState: rows[0].state) == true),
             batch <= mtp.config.maxSpeculativeBatch,
             let fixedBaseDepth = mtp.config.fixedDraftTokens, fixedBaseDepth > 0,
             mtp.speculativeRoundsSuppression == nil, mtp.planDepthLimitForTesting == nil,
@@ -131,6 +133,10 @@ extension EngineLoopV2 {
         else { return false }
         let limit = mtp.maximumAutomaticDepth(plannedDecodeRows: batch)
         var nextDepth = min(fixedBaseDepth, limit)
+        if batch == 1 && mtp.verifyPrefixDrafter != nil {
+            // No confirmed margin-bearing block: the planner uses its depth-two fallback.
+            nextDepth = min(nextDepth, 2)
+        }
         if mtp.usesFastAdaptiveDepth {
             nextDepth =
                 batch == 1
