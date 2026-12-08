@@ -577,6 +577,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var roots: [MLXArray] = []
         /// Set by `discardRound`: the cache already holds the seed's position.
         var seedWritten = false
+        /// Set by `stageExternalDraftRound` when it queued the seed row in `pending`
+        /// instead of writing it to K/V storage, so `discardRound` can pop it cleanly.
+        var stagedSeedPending = false
         /// A prefix checkpoint's context, written at the first flush.
         var restored: Inkling2DSparkPrefixCheckpoint?
         /// Prefix-capture context: the request's prompt, installed once before
@@ -1187,12 +1190,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.speculation = nil
         s.rowCount = nil
         guard s.stagedInputCount > 0 else { return }
-        s.seedWritten = true
+        if s.stagedSeedPending {
+            _ = s.pending.popLast()
+        } else {
+            s.seedWritten = true
+        }
         clearRound(s)
     }
 
     private func clearRound(_ s: State) {
         s.stagedInputCount = 0
+        s.stagedSeedPending = false
         s.plan = nil
         s.markovState = nil
         s.blockHidden = nil
@@ -1475,5 +1483,54 @@ extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
         guard Inkling2RowSkip.enabled else { return nil }
         return state(requestState).rowCount
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
+    public func stageExternalDraftRound(
+        seedHidden: MLXArray, depth: Int, requestState: any CBv2MTPRequestState
+    ) -> Bool {
+        guard !benchmarkNullDrafts,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            s.stagedInputCount == 0, depth > 0,
+            seedHidden.ndim == 3, seedHidden.dim(0) == 1, seedHidden.dim(1) == 1,
+            seedHidden.dim(2) == configuration.featureWidth
+        else { return false }
+        // If post-verify speculation already projected pending + seed rows into contiguous K/V
+        // on the GPU, adopt those buffers at zero extra GPU cost; otherwise defer projection
+        // by appending `seedHidden` to `pending` (flushed in one batch on the next drafter miss).
+        if let spec = s.speculation, let accepted = spec.confirmedAccepted,
+            !s.seedWritten, s.restored == nil, s.pendingRows == accepted,
+            let contiguous = s.contiguous, contiguous.written == spec.startWritten,
+            let nextKeys = spec.nextContiguousKeys, let nextValues = spec.nextContiguousValues
+        {
+            contiguous.installSpeculated(
+                keys: nextKeys, values: nextValues, advanceBy: accepted + 1)
+            s.speculation = nil
+            s.rowCount = nil
+            s.promptOnly = false
+            s.prefixMayInstall = false
+            if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
+            s.frontier = nil
+            s.pending.removeAll(keepingCapacity: true)
+            s.stagedInputCount = depth
+            s.stagedSeedPending = false
+            return true
+        }
+        s.speculation = nil
+        s.rowCount = nil
+        s.promptOnly = false
+        s.prefixMayInstall = false
+        if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
+        s.frontier = nil
+        if s.seedWritten {
+            s.seedWritten = false
+            s.stagedSeedPending = false
+        } else {
+            s.pending.append(seedHidden)
+            s.stagedSeedPending = true
+        }
+        s.stagedInputCount = depth
+        return true
     }
 }

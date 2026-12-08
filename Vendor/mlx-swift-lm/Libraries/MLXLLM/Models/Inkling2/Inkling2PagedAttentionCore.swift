@@ -137,6 +137,85 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
     }
 
+    /// Fused `attentionPrep` + `fused8Body` path for decode/verify steps (`L <= 4`, `KS == 4`).
+    /// Falls back transparently to `fallback()` if any cache/segment/partition constraint applies.
+    func attendFusedPrep(
+        slot: Int, cache: any CBv2AttendingLayerCache,
+        batch b: Int, queries l: Int, queryHeads: Int, kvHeads: Int, headDim: Int, dtype: DType,
+        window: Int?, scale: Float, relativeProjection: MLXArray,
+        prep: Inkling2PagedAttention.FusedPrepInputs,
+        fallback: () -> (inputs: Inkling2AttentionInputs, convState: MLXArray)
+    ) -> (output: MLXArray, convState: MLXArray) {
+        guard let paged = cache as? PagedLayerCache else {
+            preconditionFailure("Inkling2 slot \(slot): the paged kernel needs a PagedLayerCache")
+        }
+        let width = queryHeads * headDim
+        let engine = paged.poolIdentity
+        let bucketing = bucketing
+        var fallbackCache: (inputs: Inkling2AttentionInputs, convState: MLXArray)?
+        var convResult: MLXArray?
+        func materializedFallback() -> (inputs: Inkling2AttentionInputs, convState: MLXArray) {
+            if let cached = fallbackCache { return cached }
+            let made = fallback()
+            fallbackCache = made
+            return made
+        }
+        let output = paged.attendWithLazyKV(
+            batch: b, queries: l, kvHeads: kvHeads, headDim: headDim, dtype: dtype,
+            fusedWriteTokens: Inkling2PagedAttention.splitMaximumQueries,
+            bucketing: bucketing,
+            materializeKV: {
+                let fb = materializedFallback()
+                return (fb.inputs.keys, fb.inputs.values)
+            }
+        ) { pages, gatheredWrite in
+            precondition(pages.window == window, "Inkling2 slot \(slot): window mismatch")
+            let plan = self.plan(engine: engine, pages.rows, queries: l, window: pages.window, scale: scale)
+            let pagedKV: Inkling2PagedAttention.PagedKV
+            switch pages.storage {
+            case .slab(let k, let v):
+                pagedKV = .init(keys: k, values: v, tables: pages.tables, writeFence: pages.writeFence)
+            case .segments(let segments):
+                pagedKV = .init(segments: segments, tables: pages.tables, writeFence: pages.writeFence)
+            case .segmentBuckets(let buckets):
+                pagedKV = .init(
+                    buckets: buckets.map {
+                        .init(segments: $0.segments, ranges: $0.ranges, items: $0.items, itemCount: $0.itemCount)
+                    }, tables: pages.tables, writeFence: pages.writeFence)
+            }
+            let lr: MLXArray? = Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
+                ? Inkling2RowSkip.rows : nil
+            if pages.writesTokens, !gatheredWrite,
+                let fused = Inkling2PagedAttention.attendFusedPrep(
+                    prep: prep, proj: relativeProjection, queryHeads: queryHeads, kvHeads: kvHeads,
+                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr)
+            {
+                convResult = fused.convState
+                return (fused.output, fused.writeFence)
+            }
+            let fb = materializedFallback()
+            convResult = fb.convState
+            let queries = fb.inputs.queries.transposed(0, 2, 1, 3)
+            let keys = fb.inputs.keys.transposed(0, 2, 1, 3)
+            let values = fb.inputs.values.transposed(0, 2, 1, 3)
+            let sinks = fb.inputs.sinks.transposed(0, 2, 1)
+            let result = Inkling2PagedAttention.attend(
+                queries: queries, newKeys: keys, newValues: values,
+                relativeStates: fb.inputs.relativeStates, proj: relativeProjection,
+                sinks: sinks, cache: pagedKV, plan: plan, write: pages.writesTokens,
+                layout: .tokenMajor,
+                kernel: Self.kernel(
+                    queries: l, prefill: false, writes: pages.writesTokens,
+                    dtype: dtype, headDim: headDim,
+                    relativeWidth: relativeProjection.dim(0), window: pages.window),
+                liveRows: lr)
+            return (result.output, result.writeFence)
+        }
+        let finalOut = output ?? MLXArray.zeros([b, l, width], dtype: dtype)
+        let finalConv = convResult ?? materializedFallback().convState
+        return (finalOut, finalConv)
+    }
+
     /// `DARKBLOOM_INKLING2_ATTN_DEAD_TILE=0` computes every row of a row-limited window.
     static let skipDeadTiles =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_DEAD_TILE"] != "0"

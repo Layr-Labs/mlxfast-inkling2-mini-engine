@@ -55,6 +55,52 @@ public enum Inkling2PagedAttention {
     /// binding 8 or 16 there cost the M5 Max 10 % of a one-row step).
     public static let fewSegmentBindings = 2
 
+    /// Fused `attentionPrep` + `fused8Body` toggle (`DARKBLOOM_INKLING2_FUSED_ATTN_PREP=0` disables).
+    public static let fusedAttnPrepEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_ATTN_PREP"] != "0"
+    @TaskLocal public static var fusedAttnPrepOverride: Bool? = nil
+    public static var fusedAttnPrepActive: Bool { fusedAttnPrepOverride ?? fusedAttnPrepEnabled }
+
+    /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
+    public struct FusedPrepInputs {
+        public let products: MLXArray
+        public let queryScale: MLXArray
+        public let relativeScale: MLXArray
+        public let keyStatic: MLXArray
+        public let valueStatic: MLXArray
+        public let convPrev: MLXArray
+        public let params: MLXArray
+        public let ntot: Int
+        public let ro: Int
+        public let so: Int
+        public let ko: Int
+        public let vo: Int
+        public let kdo: Int
+        public let vdo: Int
+        public let isFull: Bool
+        public let referenceRounding: Bool
+        public let capture: Bool
+
+        public init(
+            products: MLXArray, queryScale: MLXArray, relativeScale: MLXArray,
+            keyStatic: MLXArray, valueStatic: MLXArray, convPrev: MLXArray, params: MLXArray,
+            ntot: Int, ro: Int, so: Int, ko: Int, vo: Int, kdo: Int, vdo: Int,
+            isFull: Bool, referenceRounding: Bool, capture: Bool
+        ) {
+            self.products = products; self.queryScale = queryScale; self.relativeScale = relativeScale
+            self.keyStatic = keyStatic; self.valueStatic = valueStatic; self.convPrev = convPrev
+            self.params = params; self.ntot = ntot; self.ro = ro; self.so = so; self.ko = ko
+            self.vo = vo; self.kdo = kdo; self.vdo = vdo; self.isFull = isFull
+            self.referenceRounding = referenceRounding; self.capture = capture
+        }
+    }
+
+    public struct FusedPrepOutput {
+        public let output: MLXArray
+        public let convState: MLXArray
+        public let writeFence: MLXArray
+    }
+
     /// One layer group's paged K/V in either engine layout. Pages are written
     /// in place; reads and writes order through the group's write fence.
     public struct PagedKV {
@@ -767,6 +813,97 @@ public enum Inkling2PagedAttention {
         return Output(output: output[0], writeFence: fence)
     }
 
+    /// Fused `attentionPrep` + `fused8Body`: computes Q/K/V/rel/sinks in TG SRAM, writes new K/V
+    /// directly to KV pages and updated conv state `cn` on `z == 0`, and executes 0-ULP `fused8Body`.
+    /// Returns `nil` when any fused8 constraint is unmet so the caller falls back cleanly.
+    public static func attendFusedPrep(
+        prep: FusedPrepInputs,
+        proj: MLXArray,
+        queryHeads: Int,
+        kvHeads: Int,
+        headDim: Int,
+        cache: PagedKV,
+        plan: Plan,
+        write: Bool = true,
+        liveRows: MLXArray? = nil,
+        stream: StreamOrDevice = .default
+    ) -> FusedPrepOutput? {
+        guard fusedAttnPrepActive else { return nil }
+        let b = plan.rows.count, l = plan.queries, dtype = cache.dtype
+        guard b >= 1, b <= fusedMaximumBatch, l >= 1, l <= 4,
+            supportedHeadDims.contains(headDim), headDim % 32 == 0,
+            kvHeads > 0, queryHeads % kvHeads == 0,
+            plan.maxPartitions <= fusedMaximumPartitions,
+            pageSize == 16, partitionTokens == 128,
+            proj.ndim == 2, (1 ... maximumRelativeDim).contains(proj.dim(0)), proj.dim(1) > 0,
+            prep.products.dtype == dtype, prep.products.ndim == 2,
+            prep.products.dim(0) == b * l, prep.products.dim(1) == prep.ntot,
+            prep.convPrev.dtype == dtype, prep.convPrev.ndim == 3,
+            prep.convPrev.dim(0) == b, prep.convPrev.dim(1) == 3,
+            prep.convPrev.dim(2) == 2 * kvHeads * headDim
+        else { return nil }
+        let gqa = queryHeads / kvHeads
+        guard gqa <= 8 else { return nil }
+        let qpt = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
+        let groups = (l + qpt - 1) / qpt
+        let fusedStates = b * kvHeads * groups * qpt * gqa * plan.maxPartitions * (headDim + 2)
+        guard fusedStates * 4 <= fusedWorkspaceLimit else { return nil }
+        if (qpt * gqa + 7) / 8 > 1, let cap = fusedMultiBlockCap, plan.maxPartitions > cap {
+            return nil
+        }
+
+        let storageInputs: [MLXArray]
+        let storageBindings: Int
+        switch cache.storage {
+        case .slab(let keys, let values):
+            (storageInputs, storageBindings) = ([keys, values], 0)
+        case .segments(let segments):
+            guard segments.count <= fusedMaximumSegmentBindings else { return nil }
+            (storageInputs, storageBindings) = segmentInputs(
+                segments, classes: [fewSegmentBindings, fusedMaximumSegmentBindings],
+                dtype: dtype, kvHeads: kvHeads, headDim: headDim)
+        case .segmentBuckets:
+            return nil
+        }
+        let rowLimited = liveRows != nil && b == 1 && l > 1
+        let prepVar = PrepVariant(
+            kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
+            kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
+            isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
+            qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype)
+        let variant = Variant(
+            dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
+            tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
+            write: write, psub: 8, rowLimited: rowLimited, prep: prepVar)
+        let (counters, states) = plan.workspace.buffers(
+            counters: b * kvHeads * groups, states: fusedStates)
+        let threads = 256
+        let launch = launches.launch(
+            .init(pass: .fusedPrep, variant: variant, b: b, l: l, heads: queryHeads, parts: plan.maxPartitions)
+        ) {
+            $0.prepare(
+                template: variant.template(pass: .fusedPrep),
+                grid: (kvHeads * groups * threads, b, plan.maxPartitions),
+                threadGroup: (threads, 1, 1),
+                outputShapes: [
+                    [b, l, queryHeads * headDim], [1],
+                    [prep.capture ? b * l : b, 3, 2 * kvHeads * headDim],
+                ],
+                outputDTypes: [dtype, .int32, dtype])
+        }
+        var args = [MLXArray]()
+        args.reserveCapacity(14 + storageInputs.count)
+        args.append(proj); args.append(prep.products); args.append(prep.queryScale)
+        args.append(prep.relativeScale); args.append(prep.keyStatic); args.append(prep.valueStatic)
+        args.append(prep.convPrev); args.append(prep.params)
+        args.append(contentsOf: storageInputs)
+        args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
+        args.append(counters); args.append(states)
+        if rowLimited, let liveRows { args.append(liveRows) }
+        let outputs = launch(args, stream: stream)
+        return FusedPrepOutput(output: outputs[0], convState: outputs[2], writeFence: outputs[1])
+    }
+
     /// Convenience form that builds the plan for this call only.
     public static func attend(
         queries: MLXArray,
@@ -912,6 +1049,7 @@ public enum Inkling2PagedAttention {
         case splitItemsFirst
         case splitItems
         case fused
+        case fusedPrep
         case merge
         /// The merge pass ordered behind a fence (bucketed calls).
         case mergeAfter
@@ -925,6 +1063,22 @@ public enum Inkling2PagedAttention {
     /// `DARKBLOOM_INKLING2_DENSE_PREFILL=0` disables the dense fresh-prompt NAX prefill specialization.
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
+
+    struct PrepVariant: Hashable {
+        let kvHeads: Int
+        let ntot: Int
+        let ro: Int
+        let so: Int
+        let ko: Int
+        let vo: Int
+        let kdo: Int
+        let vdo: Int
+        let isFull: Bool
+        let referenceRounding: Bool
+        let capture: Bool
+        let qScaleDType: DType
+        let rScaleDType: DType
+    }
 
     /// Everything a kernel's source and template depend on.
     struct Variant: Hashable {
@@ -945,6 +1099,7 @@ public enum Inkling2PagedAttention {
         var densePrefill: Bool = false
         /// The fused kernel takes a batch-1 verify window's row limit (`deadTile`).
         var rowLimited: Bool = false
+        var prep: PrepVariant? = nil
 
         /// The merge pass depends on the dtype, head dim and layout only.
         var mergeVariant: Variant {
@@ -971,6 +1126,16 @@ public enum Inkling2PagedAttention {
                     ("DENSE_PREFILL", densePrefill),
                 ]
             }
+            if pass == .fusedPrep, let p = prep {
+                return [
+                    ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("KVH", p.kvHeads),
+                    ("QPT", qpt), ("PTOK", partitionTokens), ("REL", extent), ("DREL", relativeWidth),
+                    ("BIAS", 1), ("HAS_WRITE", write), ("FUSED_PARTS", fusedMaximumPartitions),
+                    ("NTOT", p.ntot), ("QO", 0), ("RO", p.ro), ("SO", p.so), ("KO", p.ko), ("VO", p.vo),
+                    ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
+                    ("CAP", p.capture),
+                ]
+            }
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
                 ("NB", blocks), ("PTOK", partitionTokens), ("REL", extent),
@@ -988,6 +1153,13 @@ public enum Inkling2PagedAttention {
             case .merge, .mergeAfter:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_"
                     + (tokenMajor ? "tm" : "hm")
+            case .fusedPrep:
+                let p = prep!
+                return "inkling2_paged_fusedprep_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_k\(p.kvHeads)_q\(qpt)_"
+                    + "\(storage)_\(p.isFull ? "full" : "swa")_n\(p.ntot)"
+                    + (write ? "_w" : "") + (p.capture ? "_cap" : "") + (p.referenceRounding ? "_rr" : "")
+                    + (rowLimited ? "_lr" : "")
+                    + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
@@ -1053,6 +1225,22 @@ public enum Inkling2PagedAttention {
                 if let made = kernels[name] { return made }
                 let made: MLXFast.MLXFastKernel
                 switch pass {
+                case .fusedPrep:
+                    let binding = storageBinding(variant.storageBindings, mapped: false)
+                    let pageInputs = binding.names.filter { $0 != "segoff" }
+                    let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
+                    made = MLXFast.metalKernel(
+                        name: name,
+                        inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
+                            + binding.names + ["tables", "rowinfo", "wfence"] + extra,
+                        outputNames: ["out", "fence", "cn"],
+                        source: Inkling2PagedAttentionMetal.fused8PrepBody
+                            .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
+                            .replacingOccurrences(
+                                of: "LIVE_CAP_EXPR",
+                                with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)"),
+                        header: Inkling2PagedAttentionMetal.header + Inkling2PagedAttentionMetal.fusedPrepHeader,
+                        mutableInputs: (variant.write ? pageInputs : []) + ["counters", "work"])
                 case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                     let items = pass == .splitItemsFirst || pass == .splitItems
                     let binding = storageBinding(variant.storageBindings, mapped: items)

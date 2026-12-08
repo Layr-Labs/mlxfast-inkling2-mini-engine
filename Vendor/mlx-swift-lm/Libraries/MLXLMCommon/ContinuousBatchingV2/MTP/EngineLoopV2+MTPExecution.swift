@@ -758,31 +758,107 @@ extension EngineLoopV2 {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// Suffix length for prompt-lookup proposals; `0` turns lookup off.
-    static let mtpLookupMatch: Int =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"] ?? "") ?? 3
+    /// `DARKBLOOM_INKLING2_PL_SKIP_DSPARK=0` keeps running DSpark on lookup hits (default on).
+    static let mtpLookupSkipDSparkEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SKIP_DSPARK"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
+    static let mtpLookupMatch: Int? =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `3...4`).
+    static let mtpLookupMinN: Int = {
+        if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
+            return max(0, v)
+        }
+        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_N"] == nil,
+            let legacy = mtpLookupMatch
+        {
+            return max(0, legacy)
+        }
+        return 3
+    }()
+    static let mtpLookupMaxN: Int = {
+        guard mtpLookupMinN > 0 else { return 0 }
+        if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_N"].flatMap(Int.init) {
+            return max(mtpLookupMinN, v)
+        }
+        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"] == nil,
+            let legacy = mtpLookupMatch
+        {
+            return max(mtpLookupMinN, legacy)
+        }
+        return max(mtpLookupMinN, 4)
+    }()
+    /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`, default `0` = base depth).
+    static let mtpLookupExtendK: Int = {
+        let raw =
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
+            ?? ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_K"].flatMap(Int.init)
+            ?? 0
+        guard raw > 0 else { return 0 }
+        return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
+    }()
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
-    /// The `k` tokens that followed the most recent earlier occurrence of the
-    /// history's last `mtpLookupMatch` tokens (history = confirmed tokens + carry).
-    static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
-        guard mtpPromptLookupEnabled else { return nil }
-        let n = mtpLookupMatch
-        guard n > 0 else { return nil }
-        var history = confirmed
-        if history.last != carry { history.append(carry) }
-        let end = history.count
-        guard end > n + k else { return nil }
-        var start = end - n - 1
-        while start >= 0 {
-            if start + n + k <= end,
-                history[start ..< start + n].elementsEqual(history[(end - n) ..< end])
-            {
-                return Array(history[(start + n) ..< (start + n + k)])
+    /// Multi-N recency-first prompt-lookup over `confirmed + carry` (zero-copy):
+    /// cascades `n` from `maxN` down to `minN`, searching newest-first for an earlier
+    /// occurrence with at least `minK` following tokens. When `maxK > minK` and `n >= 3`
+    /// with at least `maxK` tokens available, returns `maxK` tokens (keeping at most two
+    /// verify widths `minK` and `maxK` to avoid Metal JIT churn); otherwise `minK` tokens.
+    static func mtpPromptLookup(
+        _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
+        minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN
+    ) -> [Int]? {
+        guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
+            return nil
+        }
+        let needsCarry = confirmed.last != carry
+        let confirmedCount = confirmed.count
+        let end = confirmedCount + (needsCarry ? 1 : 0)
+        @inline(__always)
+        func tokenAt(_ i: Int) -> Int {
+            i < confirmedCount ? confirmed[i] : carry
+        }
+        let hiN = min(maxN, end - minK - 1)
+        guard hiN >= minN else { return nil }
+        let lastTok = tokenAt(end - 1)
+        for n in stride(from: hiN, through: minN, by: -1) {
+            let firstTok = tokenAt(end - n)
+            var start = end - n - minK
+            while start >= 0 {
+                if tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok {
+                    var ok = true
+                    if n > 2 {
+                        var j = 1
+                        while j < n - 1 {
+                            if tokenAt(start + j) != tokenAt(end - n + j) {
+                                ok = false
+                                break
+                            }
+                            j += 1
+                        }
+                    }
+                    if ok {
+                        let avail = end - (start + n)
+                        let take = (n >= 3 && maxK > minK && avail >= maxK) ? maxK : minK
+                        var out: [Int] = []
+                        out.reserveCapacity(take)
+                        for i in 0 ..< take {
+                            out.append(tokenAt(start + n + i))
+                        }
+                        return out
+                    }
+                }
+                start -= 1
             }
-            start -= 1
         }
         return nil
+    }
+
+    static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
+        mtpPromptLookup(confirmed, carry: carry, minK: k, maxK: k)
     }
 
     /// Whether a row's block proposals may be coupled: a sampled row outside
@@ -875,6 +951,7 @@ extension EngineLoopV2 {
         var rowMetadata: [CBv2MTPRoundInFlight.VerifyRow] = []
         rowMetadata.reserveCapacity(batch)
         var assistantOwnersTransferred = false
+        var bypassedAssistant = false
         var consumedPrelaunched: CBv2MTPPrelaunchedDraft?
         defer {
             if !assistantOwnersTransferred {
@@ -884,6 +961,12 @@ extension EngineLoopV2 {
                         for row in rowMetadata {
                             if let st = row.assistantState { stateful.discardRound(requestState: st) }
                         }
+                    }
+                } else if bypassedAssistant,
+                    let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
+                {
+                    for row in rowMetadata {
+                        if let st = row.assistantState { stateful.discardRound(requestState: st) }
                     }
                 }
                 // Draft column zero may already be evaluating. Restore its
@@ -969,6 +1052,22 @@ extension EngineLoopV2 {
         var blockDraftIDs: MLXArray?
         var blockDraftColumns: [MLXArray]?
         var assistantEvalTargets: [MLXArray] = []
+        var lookupHit = false
+        var skippedDrafter = false
+        var externalBypassRefused = false
+        var lookupProposal: [Int]?
+        if batch == 1, mtp.drafter is any CBv2MTPBatchedBlockDrafter,
+            mtp.config.acceptance == .exact,
+            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            let carry = verifyRows[0].carry
+        {
+            lookupProposal =
+                mtp.takePlannedLookup(
+                    id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
+                    carryToken: carry.token, k: k)
+                ?? Self.mtpPromptLookup(
+                    verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k)
+        }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
                 batch == 1
@@ -984,6 +1083,22 @@ extension EngineLoopV2 {
                 batch == 1
                 ? [(rowMetadata[0].id, states[0])]
                 : zip(rowMetadata, states).map { ($0.id, $1) }
+            if Self.mtpLookupSkipDSparkEnabled, let proposal = lookupProposal,
+                let bypassing = blockDrafter as? any CBv2MTPExternalDraftBypassing
+            {
+                mtp.discardPrelaunchedDraft(detachedStates: detached)
+                if bypassing.stageExternalDraftRound(
+                    seedHidden: carryHiddens[0], depth: k, requestState: states[0])
+                {
+                    bypassedAssistant = true
+                    lookupHit = true
+                    skippedDrafter = true
+                    blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
+                } else {
+                    externalBypassRefused = true
+                }
+            }
+            if !skippedDrafter {
             if let prelaunched = mtp.takePrelaunchedDraft(
                 rowIDs: rowIDs, seedTokens: seedTokens, k: k, detachedStates: detached)
             {
@@ -1040,6 +1155,7 @@ extension EngineLoopV2 {
                 } else {
                     for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
                 }
+            }
             }
         } else if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
             mtp.discardPrelaunchedDraft()
@@ -1130,16 +1246,9 @@ extension EngineLoopV2 {
                 draftHidden = nextHidden
             }
         }
-        // Prompt lookup: when the request's own history repeats its last few
-        // tokens, propose what followed them instead of the drafter's block.
-        // The target still verifies every proposed token, so commits are unchanged.
-        var lookupHit = false
-        if batch == 1, blockDraftIDs != nil, mtp.config.acceptance == .exact,
-            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
-            let carry = verifyRows[0].carry,
-            let proposal = Self.mtpPromptLookup(
-                verifyRows[0].rec.tokens, carry: carry.token, k: k)
-        {
+        // Prompt lookup fallback when `PL_SKIP_DSPARK=0` (or non-bypassing block drafter):
+        // replace the drafter's block with the lookup proposal; target still verifies every token.
+        if !lookupHit, !externalBypassRefused, blockDraftIDs != nil, let proposal = lookupProposal {
             blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
             lookupHit = true
         }
@@ -1237,8 +1346,116 @@ extension EngineLoopV2 {
         result.constraintLogits = target.constraintLogits
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics
-        result.includesAssistantPrefill = includesAssistantPrefill
+        result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
+        result.skippedDrafter = skippedDrafter
         return result
+    }
+
+    private static let mtpExtendKWarmLock = NSLock()
+    private nonisolated(unsafe) static var mtpExtendKWarmed: Set<String> = []
+
+    /// When `DARKBLOOM_INKLING2_PL_EXTEND_K > 0`, pre-warm all target verify & certified-head
+    /// Metal pipelines for `rows = baseDepth + 1` and `rows = EXTEND_K + 1` once per process
+    /// before timed decode begins so neither extended lookup rounds nor base-depth rounds can
+    /// trigger cold Metal JIT inside timed decode. Zero overhead (`0 ms`) when `EXTEND_K == 0`.
+    func warmExtendKVerifyWidthIfNeeded() {
+        let extK = Self.mtpLookupExtendK
+        guard extK > 0, Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
+            nativeShutdownState == nil,
+            let mtp, mtp.drafter is any CBv2MTPExternalDraftBypassing
+        else { return }
+        let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        guard extK > baseDepth, baseDepth > 0,
+            let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
+            recurrentModel.supportsCapturedVerifyWindow,
+            let recSpec = recurrentModel.recurrentStateSpec
+        else { return }
+        let targetID = mtp.model.mtpTargetIdentity ?? ObjectIdentifier(mtp.model)
+        let depthsToWarm = [baseDepth, extK].filter { depth in
+            let warmKey = "\(targetID):\(depth)"
+            return Self.mtpExtendKWarmLock.withLock {
+                Self.mtpExtendKWarmed.insert(warmKey).inserted
+            }
+        }
+        guard !depthsToWarm.isEmpty else { return }
+        var warmedPacketKernel = false
+        for depth in depthsToWarm {
+            let width = depth + 1
+            guard let seqState = try? backend.makeSequenceState(
+                layerKinds: layerKinds, promptLength: width, maxLength: width + 16)
+            else { continue }
+            let storageRows = seqState.compactMap { $0 }
+            guard let recState = try? CBv2RecurrentRequestState(spec: recSpec),
+                let ev = try? recState.bind()
+            else {
+                backend.release(seqState)
+                continue
+            }
+            for row in storageRows { row.beginSpeculativeWrite() }
+            let caches = eagerCaches(rowStates: [seqState])
+            let serializing = caches.compactMap { $0 as? CBv2MTPRectangularSerializing }
+            for c in serializing {
+                c.mtpSerializesRectangularAttention = true
+                c.mtpBatchesRectangularAttention = mtp.drafter.prefersBatchedRectangularAttention
+            }
+            let tokens = MLXArray((0 ..< width).map { Int32($0 + 1) }, [1, width])
+            let certified: CBv2CertifiedTokenRequest? = {
+                guard CBv2CertifiedTokenRequest.enabled,
+                    let certifying = model as? any CBv2CertifiedTokenModel,
+                    certifying.cbv2SupportsCertifiedTokens
+                else { return nil }
+                return CBv2CertifiedTokenRequest(
+                    vocabularySize: certifying.cbv2CertifiedVocabularySize,
+                    greedy: Array(repeating: true, count: width),
+                    temperature: nil, noise: nil)
+            }()
+            let rowLimit: MLXArray? =
+                (depth == 2 || depth == 3 || depth == 4) ? Self.mtpLookupRowLimit : nil
+            let output = CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+                CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                    recurrentModel.forwardWithHiddenCaptured(
+                        tokens: tokens, caches: caches, recurrentState: [ev], positionIds: nil)
+                }
+            }
+            var targets: [MLXArray] = [output.logits, output.lastHidden]
+            if let evalArrs = try? ev.evaluate() { targets.append(contentsOf: evalArrs) }
+            targets.append(contentsOf: eagerCacheInnerState(caches))
+            if let ct = certified?.tokens, let cf = certified?.nonFinite {
+                targets.append(contentsOf: [ct, cf])
+            }
+            if !warmedPacketKernel {
+                let d0 = MLXArray.zeros([1, depth], dtype: .int32)
+                let t0 = MLXArray.zeros([width], dtype: .int32)
+                let f0 = MLXArray.zeros([width], dtype: .int32)
+                let tot = depth + width
+                let pkt = cbv2MTPAcceptancePacketKernel(
+                    [d0, t0, f0], grid: (tot, 1, 1), threadGroup: (min(tot, 256), 1, 1),
+                    outputShapes: [[tot]], outputDTypes: [.int32])[0]
+                targets.append(pkt)
+                warmedPacketKernel = true
+            }
+            if let limits = (model as? any CBv2DecodeCommandBufferLimitsProviding)?
+                .speculativeCommandBufferLimits
+            {
+                GPU.withCommandBufferLimits(limits) { eval(targets) }
+            } else {
+                eval(targets)
+            }
+            try? ev.rollback()
+            try? recState.release()
+            for c in serializing {
+                c.mtpSerializesRectangularAttention = false
+                c.mtpBatchesRectangularAttention = false
+            }
+            for row in storageRows {
+                if row.absoluteOffset > 0 { row.rollback(row.absoluteOffset) }
+                row.commitSpeculativeWrite()
+            }
+            _ = cacheProvider.layerCaches(rowStates: [])
+            eagerCompositionStale = true
+            backend.release(seqState)
+        }
+        Memory.clearCache()
     }
 
     /// Freeze the round's pre-write KV captures against the in-place writes

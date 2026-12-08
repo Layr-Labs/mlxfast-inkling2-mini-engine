@@ -409,7 +409,8 @@ extension EngineLoopV2 {
                         0 ..< 1, hiddenColumn ..< (hiddenColumn + 1), 0...]
                     let nextRemaining = rec.request.maxTokens - (rec.generatedTokenCount + confirmed)
                     var speculationConfirmed = false
-                    if let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
+                    if !verify.skippedDrafter,
+                        let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
                         let state = metadata.assistantState
                     {
                         let matchesDeviceExact =
@@ -429,6 +430,7 @@ extension EngineLoopV2 {
                     }
                     let prelaunchedAssistantFinalized =
                         !speculationConfirmed
+                        && !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled)
                         && !verify.includesAssistantPrefill && nextRemaining >= 2
                         && rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
                         && !rec.isPaused && !rec.cancelRequested
@@ -777,6 +779,7 @@ extension EngineLoopV2 {
         var speculationHandledEarly = false
         var fastAdaptiveObserved = false
         if CBv2MTPPrelaunchedDraft.enabled, nativeShutdownState == nil,
+            !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled),
             !outcomes.isEmpty, outcomes.count == verify.rows.count,
             verify.constraintLogits == nil, verify.logprobs == nil,
             verify.diagnostics.isEmpty, !verify.includesAssistantPrefill,
@@ -1232,6 +1235,7 @@ extension EngineLoopV2 {
         _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver
     ) {
         guard Self.mtpPostVerifySpeculationEnabled,
+            !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled),
             nativeShutdownState == nil,
             verify.rows.count == 1,
             verify.k > 0,

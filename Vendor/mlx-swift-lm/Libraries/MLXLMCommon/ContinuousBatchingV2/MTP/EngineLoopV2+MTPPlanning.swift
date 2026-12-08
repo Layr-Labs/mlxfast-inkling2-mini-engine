@@ -229,10 +229,38 @@ extension EngineLoopV2 {
         // Verify writes 1+k entries at [C-1, C-1+k]. A seed only pays off
         // when a full round can follow after its one generated token.
         switch mtp.validatedCarry(for: rec) {
-        case .valid:
+        case .valid(let carry):
             guard remainingToLength >= depth else {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
+            }
+            let extK = Self.mtpLookupExtendK
+            if extK > depth,
+                Self.mtpPromptLookupEnabled,
+                Self.mtpLookupSkipDSparkEnabled,
+                mtpPlanSingleStorageEligible?.id == rec.id,
+                scheduler.running.count == 1,
+                mtp.planDepthLimitForTesting == nil,
+                mtp.drafter is any CBv2MTPExternalDraftBypassing,
+                mtp.config.acceptance == .exact,
+                mtp.config.verificationMode == .rectangular
+                    || mtp.config.verificationMode == .rectangularExact,
+                rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+                rec.request.tokenConstraint == nil,
+                rec.request.stopStrings.isEmpty,
+                rec.request.sampling.topLogprobs == 0,
+                remainingToLength >= extK + 1,
+                1 + extK <= scheduler.config.maxBatchedTokensPerStep,
+                capacity?.hasHeadroom(
+                    additionalTokens: rec.capacityTokensForChunk(
+                        start: rec.numComputedTokens, count: 1 + extK)) ?? true,
+                let proposal = Self.mtpPromptLookup(
+                    rec.tokens, carry: carry.token, minK: depth, maxK: extK)
+            {
+                mtp.storePlannedLookup(
+                    id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
+                    proposal: proposal)
+                return .round(k: proposal.count)
             }
             return .round(k: depth)
         case .stale:

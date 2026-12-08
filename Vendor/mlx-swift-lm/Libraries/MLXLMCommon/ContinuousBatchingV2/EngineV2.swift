@@ -1235,6 +1235,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         {
             certifying.cbv2WarmCertifiedTokens()
         }
+        loop.warmExtendKVerifyWidthIfNeeded()
         loop.start()
     }
 

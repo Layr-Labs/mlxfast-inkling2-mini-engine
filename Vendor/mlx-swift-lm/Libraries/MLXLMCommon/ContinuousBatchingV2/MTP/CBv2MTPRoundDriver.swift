@@ -177,6 +177,8 @@ final class CBv2MTPRoundInFlight {
         /// major (`EngineLoopV2.mtpWindowLogprobs`); nil when no verify row
         /// requested logprobs. Finalize slices each row's committed prefix.
         var logprobs: CBv2Logprobs.Gathered? = nil
+        /// True when prompt lookup bypassed the drafter forward for this round.
+        var skippedDrafter = false
 
     }
 
@@ -350,6 +352,8 @@ final class CBv2MTPRoundDriver {
 
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
     private(set) var roundMarks: [CBv2RequestID: Int] = [:]
+    /// Plan-scoped cached prompt-lookup proposal chosen at planning time (when `EXTEND_K` is active).
+    private var plannedLookup: (id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int])?
     /// Plan-scoped: eligible rows without a valid carry — their decode step
     /// this plan is a SEED step (eager forwardWithHidden, hidden captured).
     private(set) var seedMarks: Set<CBv2RequestID> = []
@@ -553,6 +557,7 @@ final class CBv2MTPRoundDriver {
         }
         if !roundMarks.isEmpty { roundMarks = [:] }
         if !seedMarks.isEmpty { seedMarks = [] }
+        plannedLookup = nil
         forceSeedPlan = false
         controllerMeasurementEligible = canSpeculate
         controllerDecision = depthController.select(
@@ -722,6 +727,17 @@ final class CBv2MTPRoundDriver {
     func markRound(_ id: CBv2RequestID, k: Int) {
         guard !targetOnlyMediaRequests.contains(id) else { return }
         roundMarks[id] = k
+    }
+    func storePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int]) {
+        plannedLookup = (id, tokensCount, carryToken, proposal)
+    }
+    func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> [Int]? {
+        guard let cached = plannedLookup,
+            cached.id == id, cached.tokensCount == tokensCount,
+            cached.carryToken == carryToken, cached.proposal.count == k
+        else { return nil }
+        plannedLookup = nil
+        return cached.proposal
     }
     func markSeed(_ id: CBv2RequestID) {
         guard !targetOnlyMediaRequests.contains(id) else { return }
@@ -1331,6 +1347,7 @@ final class CBv2MTPRoundDriver {
         for id in Array(assistantStates.keys) { releaseAssistantState(id) }
         roundMarks.removeAll(keepingCapacity: false)
         seedMarks.removeAll(keepingCapacity: false)
+        plannedLookup = nil
         pendingSeedCosts.removeAll()
         requestAcceptance.removeAll(keepingCapacity: false)
         fastAdaptiveStates.removeAll(keepingCapacity: false)

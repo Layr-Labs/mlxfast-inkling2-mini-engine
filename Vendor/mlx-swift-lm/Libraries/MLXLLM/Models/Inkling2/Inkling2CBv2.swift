@@ -122,8 +122,9 @@ enum Inkling2EarlySubmit {
 }
 
 final class Inkling2EngineStepState: Inkling2StepState {
-    struct PackedConvSlot { let key, value, postAttention, postMLP: MLXArray }
+    struct PackedConvSlot { let conv, key, value, postAttention, postMLP: MLXArray }
     let positions: MLXArray
+    let hasCustomPositionIds: Bool
     let caches: [any CBv2AttendingLayerCache]
     let recurrentState: [CBv2RecurrentStateEvaluation]
     let rowOffsets: [Int]
@@ -175,8 +176,10 @@ final class Inkling2EngineStepState: Inkling2StepState {
             recurrentState.count == rowOffsets.count,
             "Inkling2 CBv2 recurrent rows \(recurrentState.count) != batch \(rowOffsets.count)")
         if let positionIds, positionIds.ndim == 2 {
+            hasCustomPositionIds = true
             positions = positionIds.dtype == .int32 ? positionIds : positionIds.asType(.int32)
         } else if rowOffsets.count == 1 {
+            hasCustomPositionIds = false
             let b0 = Int32(rowOffsets[0])
             switch length {
             case 1: positions = MLXArray([b0], [1, 1])
@@ -187,6 +190,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
             default: positions = MLXArray((0 ..< length).map { b0 + Int32($0) }, [1, length])
             }
         } else {
+            hasCustomPositionIds = false
             positions = MLXArray(rowOffsets.flatMap { o in (0 ..< length).map { Int32(o + $0) } }, [rowOffsets.count, length])
         }
     }
@@ -203,9 +207,10 @@ final class Inkling2EngineStepState: Inkling2StepState {
                     gatheredSlots[slot] = z
                     return z
                 }
-                let zk = MLXArray.zeros([1, k, kv], dtype: dtype)
+                let zc = MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
+                let (zk, zv) = split(zc, axis: -1)
                 let zh = MLXArray.zeros([1, k, h], dtype: dtype)
-                let z = PackedConvSlot(key: zk, value: zk, postAttention: zh, postMLP: zh)
+                let z = PackedConvSlot(conv: zc, key: zk, value: zv, postAttention: zh, postMLP: zh)
                 zeroSingleRowSlot = z
                 gatheredSlots[slot] = z
                 return z
@@ -224,7 +229,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
             conv = p?[0] ?? concatenated(cr, axis: 0); ssm = p?[1] ?? concatenated(sr, axis: 0)
         }
         let (ks, vs) = split(conv, axis: -1), (pas, pms) = split(ssm, axis: -1)
-        let res = PackedConvSlot(key: ks, value: vs, postAttention: pas, postMLP: pms)
+        let res = PackedConvSlot(conv: conv, key: ks, value: vs, postAttention: pas, postMLP: pms)
         gatheredSlots[slot] = res
         return res
     }
@@ -338,6 +343,23 @@ final class Inkling2EngineStepState: Inkling2StepState {
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray {
         pendingFlushSlots.append(slot)
         return core.attend(slot: slot, cache: caches[slot], rowOffsets: rowOffsets, inputs)
+    }
+
+    func attendFusedPrep(
+        slot: Int, batch: Int, queries: Int, queryHeads: Int, kvHeads: Int, headDim: Int,
+        window: Int?, scale: Float, relativeProjection: MLXArray,
+        prep: Inkling2PagedAttention.FusedPrepInputs,
+        fallback: () -> (inputs: Inkling2AttentionInputs, convState: MLXArray)
+    ) -> (output: MLXArray, convState: MLXArray)? {
+        guard !hasCustomPositionIds, let kernelCore = core as? Inkling2KernelAttentionCore else {
+            return nil
+        }
+        pendingFlushSlots.append(slot)
+        return kernelCore.attendFusedPrep(
+            slot: slot, cache: caches[slot], batch: batch, queries: queries,
+            queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim, dtype: dtype,
+            window: window, scale: scale, relativeProjection: relativeProjection,
+            prep: prep, fallback: fallback)
     }
 
     private func hasPendingWriteFault() -> Bool {
