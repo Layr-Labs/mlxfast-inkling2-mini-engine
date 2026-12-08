@@ -31,6 +31,11 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let isFull: Bool
     }
     private var workspaces: [WorkspaceKey: Inkling2PagedAttention.FusedWorkspace] = [:]
+    private struct ChainedWorkspaceKey: Hashable {
+        let base: WorkspaceKey
+        let slot: Int
+    }
+    private var chainedWorkspaces: [ChainedWorkspaceKey: Inkling2PagedAttention.FusedWorkspace] = [:]
     /// Live plans kept: two per engine per step, so a few engines fit.
     static let planCapacity = 16
 
@@ -87,9 +92,16 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             bucketing: prefillKernel ? nil : bucketing
         ) { pages in
             precondition(pages.window == inputs.window, "Inkling2 slot \(slot): window mismatch")
-            let plan = self.plan(
-                engine: engine, pages.rows, queries: l, window: pages.window,
-                scale: inputs.scale)
+            let plan: Inkling2PagedAttention.Plan
+            if let chain = CBv2ChainedVerifyContext.current {
+                plan = self.chainedPlan(
+                    chain, engine: engine, row: pages.rows[0], queries: l,
+                    window: pages.window, scale: inputs.scale)
+            } else {
+                plan = self.plan(
+                    engine: engine, pages.rows, queries: l, window: pages.window,
+                    scale: inputs.scale)
+            }
             let cache: Inkling2PagedAttention.PagedKV
             switch pages.storage {
             case .slab(let k, let v):
@@ -149,6 +161,29 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
     /// Sliding layers' prefill on the accelerators too (their 1,024-key window
     /// needs the relative bias on every tile).
     static let slidingPrefillOnAccelerators = true
+
+    private func chainedPlan(
+        _ chain: CBv2ChainedVerifyContext, engine: ObjectIdentifier, row: CBv2ModelAttentionPages.Row,
+        queries: Int, window: Int?, scale: Float
+    ) -> Inkling2PagedAttention.Plan {
+        let key = CBv2ChainedVerifyContext.PlanKey(row: row, queries: queries, window: window, scale: scale)
+        if let cached = chain.attentionPlans[key] as? Inkling2PagedAttention.Plan { return cached }
+        let wsKey = ChainedWorkspaceKey(
+            base: WorkspaceKey(engine: engine, isFull: window == nil), slot: chain.workspaceSlot)
+        let workspace = lock.withLock {
+            if let existing = chainedWorkspaces[wsKey] { return existing }
+            if chainedWorkspaces.count >= Self.planCapacity { chainedWorkspaces.removeAll(keepingCapacity: true) }
+            let created = Inkling2PagedAttention.FusedWorkspace()
+            chainedWorkspaces[wsKey] = created
+            return created
+        }
+        let plan = Inkling2PagedAttention.Plan(
+            chainedRow: .init(queryStart: row.queryStart, base: row.base, tableLength: row.tableLength),
+            queries: queries, window: window, scale: scale, deltaRowInfo: chain.deltaRowInfo,
+            maxDelta: chain.maxDelta, workspace: workspace)
+        chain.attentionPlans[key] = plan
+        return plan
+    }
 
     private func plan(
         engine: ObjectIdentifier, _ rows: [CBv2ModelAttentionPages.Row], queries: Int,

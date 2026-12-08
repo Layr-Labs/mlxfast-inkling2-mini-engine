@@ -56,6 +56,104 @@ import MLX
 import MLXFast
 import os
 
+package protocol CBv2ChainedVerifyModel: AnyObject {
+    var supportsPrivateChainedVerify: Bool { get }
+}
+
+/// Builds one successor against private, already allocated page tables.
+/// Neither the cache cursors nor the pool fences change until publication.
+package final class CBv2ChainedVerifyContext: @unchecked Sendable {
+    @TaskLocal package static var current: CBv2ChainedVerifyContext?
+
+    package let baseQueryStart: Int
+    package let maxDelta: Int
+    package let deltaRowInfo: MLXArray
+    package let workspaceSlot: Int
+    package struct PlanKey: Hashable {
+        let row: CBv2ModelAttentionPages.Row
+        let queries: Int
+        let window: Int?
+        let scaleBits: UInt32
+
+        package init(row: CBv2ModelAttentionPages.Row, queries: Int, window: Int?, scale: Float) {
+            self.row = row
+            self.queries = queries
+            self.window = window
+            self.scaleBits = scale.bitPattern
+        }
+    }
+    package var attentionPlans: [PlanKey: Any] = [:]
+    let previousStart: Int
+    let width: Int
+    private let bindings: [ObjectIdentifier: PagedLayerCache.ChainedBinding]
+    private var visited: Set<ObjectIdentifier> = []
+    private var fences: [ObjectIdentifier: (binding: PagedLayerCache.ChainedBinding, fence: MLXArray)] = [:]
+    private var refused = false
+
+    init?(caches: [PagedLayerCache], rows: [PagedSequenceKV], start: Int, width: Int, acceptance: MLXArray, workspaceSlot: Int) {
+        guard width == 3, !caches.isEmpty, caches.count == rows.count else { return nil }
+        var bindings: [ObjectIdentifier: PagedLayerCache.ChainedBinding] = [:]
+        bindings.reserveCapacity(caches.count)
+        for (cache, row) in zip(caches, rows) {
+            guard let binding = cache.chainedBinding(row: row, start: start, width: width) else { return nil }
+            bindings[ObjectIdentifier(cache)] = binding
+        }
+        guard bindings.count == caches.count, Set(rows.map { ObjectIdentifier($0) }).count == rows.count else { return nil }
+        self.bindings = bindings
+        self.previousStart = start
+        self.width = width
+        self.baseQueryStart = start + 1
+        self.maxDelta = width - 1
+        self.deltaRowInfo = concatenated(
+            [acceptance.reshaped([1, 1]), MLXArray.zeros([1, 7], type: Int32.self)], axis: 1)
+        self.workspaceSlot = workspaceSlot
+    }
+
+    package func refuse() { refused = true }
+
+    func attend(
+        cache: PagedLayerCache, keys: MLXArray, values: MLXArray, fusedWriteTokens: Int,
+        _ kernel: (CBv2ModelAttentionPages) -> (output: MLXArray, writeFence: MLXArray)
+    ) -> MLXArray? {
+        let id = ObjectIdentifier(cache)
+        guard !refused, let binding = bindings[id], fusedWriteTokens >= width,
+            keys.shape == binding.tensorShape, values.shape == binding.tensorShape,
+            keys.dtype == binding.dtype, values.dtype == binding.dtype, visited.insert(id).inserted
+        else {
+            refuse()
+            return nil
+        }
+        let groupID = ObjectIdentifier(binding.group)
+        let previousFence = fences[groupID]?.fence ?? binding.originalFence
+        let pages = CBv2ModelAttentionPages(
+            storage: binding.storage, tables: binding.tables, rows: [binding.descriptor],
+            window: binding.row.windowSize, writeFence: previousFence, writesTokens: true)
+        let result = kernel(pages)
+        fences[groupID] = (binding, result.writeFence)
+        return result.output
+    }
+
+    var canPublish: Bool {
+        !refused && visited.count == bindings.count && bindings.values.allSatisfy {
+            $0.cache.chainedBindingIsCurrent($0, start: previousStart, width: width)
+        }
+    }
+
+    var writeRoots: [MLXArray] { fences.values.map { $0.fence } }
+
+    func publish() {
+        precondition(canPublish)
+        for binding in bindings.values {
+            binding.cache.publishChainedBinding(binding, start: previousStart, width: width)
+        }
+        for (binding, fence) in fences.values {
+            binding.group.writeFence = fence
+            binding.group.lastFenceArray = fence
+            binding.group.lastFenceWriter = binding.cache
+        }
+    }
+}
+
 public final class PagedLayerCache: CBv2AttendingLayerCache {
     var attentionMetadata: CBv2AttentionMetadataForward?
     var attentionPacket: CBv2AttentionPacketForward?
@@ -109,6 +207,69 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         for i in hostPositionOffsets.indices {
             hostPositionOffsets[i] += delta
         }
+    }
+
+    func adjustPositionOffsets(by delta: Int) {
+        advancePositionOffsets(by: delta)
+    }
+
+    struct ChainedBinding {
+        let cache: PagedLayerCache
+        let row: PagedSequenceKV
+        let group: PagedKVGroup
+        let storage: CBv2ModelAttentionPages.Storage
+        let tables: MLXArray
+        let descriptor: CBv2ModelAttentionPages.Row
+        let originalFence: MLXArray
+        let originalTableVersion: Int
+        let dtype: DType
+        let tensorShape: [Int]
+    }
+
+    func chainedBinding(row: PagedSequenceKV, start: Int, width: Int) -> ChainedBinding? {
+        guard let group = ownedGroup, pagedRows.count == 1, pagedRows[0] === row,
+            boundSpanContext == nil, kind.sharesKVWithLayer == nil, kind.headDim == kind.valueHeadDim,
+            ownedGroupKey.quantization == nil, !ownedGroupKey.isAsymmetric,
+            row.canChainSpeculativeWrite(from: start, after: width, adding: width),
+            hostPositionOffsets.count == 1, Int(hostPositionOffsets[0]) == row.absoluteOffset,
+            cachedPositionOffsets == nil
+        else { return nil }
+        let storage: CBv2ModelAttentionPages.Storage
+        let tables: MLXArray
+        if group.segmentLayout != nil {
+            guard let bound = modelAttentionSegmentTables, bound.fingerprint.count == 1,
+                bound.fingerprint[0].serial == row.serial, bound.fingerprint[0].tableVersion == row.tableVersion,
+                bound.order.count == 1, let segment = group.segments[bound.order[0]],
+                let residentTables = bound.tables
+            else { return nil }
+            storage = .segments([segment.storage])
+            tables = residentTables
+        } else {
+            guard cachedTablesFingerprint.count == 1, cachedTablesFingerprint[0].serial == row.serial,
+                cachedTablesFingerprint[0].tableVersion == row.tableVersion, let cachedTables
+            else { return nil }
+            storage = .slab(keys: group.kSlab, values: group.vSlab)
+            tables = cachedTables
+        }
+        let groupKey = ownedGroupKey
+        return ChainedBinding(
+            cache: self, row: row, group: group, storage: storage, tables: tables,
+            descriptor: .init(queryStart: start + 1, base: row.baseOffset, tableLength: row.decodeTableLength),
+            originalFence: group.writeFence, originalTableVersion: row.tableVersion, dtype: ownedDType,
+            tensorShape: [1, groupKey.kvHeads, width, groupKey.headDim])
+    }
+
+    func chainedBindingIsCurrent(_ binding: ChainedBinding, start: Int, width: Int) -> Bool {
+        pagedRows.count == 1 && pagedRows[0] === binding.row
+            && binding.row.tableVersion == binding.originalTableVersion
+            && binding.group.writeFence === binding.originalFence
+            && binding.row.canChainSpeculativeWrite(from: start, after: width, adding: width)
+            && cachedPositionOffsets == nil && hostPositionOffsets == [Int32(start + width)]
+    }
+
+    func publishChainedBinding(_ binding: ChainedBinding, start: Int, width: Int) {
+        binding.row.publishChainedSpeculativeWrite(from: start, after: width, adding: width)
+        advancePositionOffsets(by: width)
     }
 
     private func recordGroupWriteFence() {
@@ -554,6 +715,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         queries: MLXArray, keys: MLXArray, values: MLXArray,
         scale: Float, sinks: MLXArray?
     ) -> MLXArray {
+        if let chain = CBv2ChainedVerifyContext.current {
+            chain.refuse()
+            return faultOutput(queries)
+        }
         guard
             pool.writeValidation.validate(
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
@@ -2280,6 +2445,9 @@ extension PagedLayerCache {
         bucketing: CBv2ModelAttentionBucketing? = nil,
         _ kernel: (CBv2ModelAttentionPages) -> (output: MLXArray, writeFence: MLXArray)
     ) -> MLXArray? {
+        if let chain = CBv2ChainedVerifyContext.current {
+            return chain.attend(cache: self, keys: keys, values: values, fusedWriteTokens: fusedWriteTokens, kernel)
+        }
         let dtype = ownedDType
         let groupKey = ownedGroupKey
         guard

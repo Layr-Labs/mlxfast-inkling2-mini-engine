@@ -1384,3 +1384,17 @@ extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
         return state(requestState).rowCount
     }
 }
+
+extension Inkling2DSparkDrafter: CBv2ChainedVerifyDrafter {
+    package func chainedVerifyDraft(
+        for requestState: any CBv2MTPRequestState
+    ) -> (ids: MLXArray, rowLimit: MLXArray?)? {
+        guard let state = requestState as? State, state.owner == ObjectIdentifier(self), !state.released,
+            let spec = state.speculation, spec.verifyDepth == 2, spec.blockDepth == 2,
+            spec.confirmedAccepted == nil, spec.nextContiguousKeys != nil, spec.nextContiguousValues != nil,
+            state.pending.isEmpty, state.restored == nil, !state.seedWritten,
+            state.contiguous?.written == spec.startWritten
+        else { return nil }
+        return (spec.ids, spec.rowCount)
+    }
+}

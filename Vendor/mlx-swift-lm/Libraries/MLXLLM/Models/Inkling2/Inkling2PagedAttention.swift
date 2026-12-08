@@ -206,6 +206,30 @@ public enum Inkling2PagedAttention {
         public init(rows: [Row], queries: Int, window: Int?, scale: Float) {
             self.init(rows: rows, queries: queries, window: window, scale: scale, workspace: nil)
         }
+
+        init(
+            chainedRow row: Row, queries: Int, window: Int?, scale: Float,
+            deltaRowInfo: MLXArray, maxDelta: Int, workspace: FusedWorkspace
+        ) {
+            self.rows = [row]
+            self.queries = queries
+            self.window = window
+            self.scale = scale
+            self.workspace = workspace
+            let windowTokens = window ?? 0
+            let maxPartitions = (0 ... maxDelta).map { delta in
+                Inkling2PagedAttention.partitionCount(
+                    row: .init(queryStart: row.queryStart + delta, base: row.base, tableLength: row.tableLength),
+                    queries: queries, window: windowTokens)
+            }.max()!
+            self.maxPartitions = maxPartitions
+            let scaleBits = Int32(bitPattern: (scale * Float(M_LOG2E)).bitPattern)
+            let baseInfo = MLXArray([
+                Int32(row.queryStart), Int32(row.base), Int32(row.tableLength), Int32(windowTokens),
+                scaleBits, Int32(maxPartitions), 1, 0,
+            ], [1, 8])
+            self.rowInfo = baseInfo + deltaRowInfo
+        }
     }
 
     /// Axis order of the call's per-query and new-token tensors. Token-major

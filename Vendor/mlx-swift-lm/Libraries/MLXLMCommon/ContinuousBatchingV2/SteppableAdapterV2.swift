@@ -78,6 +78,12 @@ extension CBv2SteppableLanguageModelAdapter: CBv2CertifiedTokenModel {
     }
 }
 
+extension CBv2SteppableLanguageModelAdapter: CBv2ChainedVerifyModel {
+    package var supportsPrivateChainedVerify: Bool {
+        (model as? any CBv2ChainedVerifyModel)?.supportsPrivateChainedVerify ?? false
+    }
+}
+
 extension CBv2SteppableLanguageModelAdapter: CBv2PositionAxisProviding {
     public var cbv2PositionAxisCount: Int? {
         (model as? any CBv2PositionAxisProviding)?.cbv2PositionAxisCount

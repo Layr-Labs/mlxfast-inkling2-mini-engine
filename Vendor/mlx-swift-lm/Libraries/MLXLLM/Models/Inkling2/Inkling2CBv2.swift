@@ -182,6 +182,21 @@ final class Inkling2EngineStepState: Inkling2StepState {
         }
     }
 
+    func pendingPackedHistory(
+        slot: Int
+    ) -> (conv: MLXArray, ssm: MLXArray, positionIndex: MLXArray)? {
+        let kvWidth = configuration.kvHeads * configuration.headDim
+        let history = configuration.convKernelSize - 1
+        guard recurrentState.count == 1,
+            let pending = recurrentState[0].pendingCapturedInputState(modelLayerIndex: slot),
+            let conv = pending.state.conv, let ssm = pending.state.ssm,
+            conv.dtype == dtype, ssm.dtype == dtype,
+            conv.shape == [3, history, 2 * kvWidth],
+            ssm.shape == [3, history, 2 * configuration.hiddenSize]
+        else { return nil }
+        return (conv, ssm, pending.positionIndex)
+    }
+
     func packedConvStates(slot: Int) -> PackedConvSlot {
         if let cached = gatheredSlots[slot] { return cached }
         let k = configuration.convKernelSize - 1
@@ -288,7 +303,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
     }
 
     func flushEarly(hidden: MLXArray) {
-        guard !hasPendingWriteFault() else { return }
+        guard CBv2ChainedVerifyContext.current == nil, !hasPendingWriteFault() else { return }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         guard !hasPendingWriteFault() else { return }
         var roots: [MLXArray] = []
@@ -444,6 +459,15 @@ extension Inkling2Model {
                 capture: captureVisits, capturesPositions: capturesPositions)
             return (logits(hidden), captured)
         }
+    }
+}
+
+extension Inkling2Model: CBv2ChainedVerifyModel {
+    package var supportsPrivateChainedVerify: Bool {
+        pagedAttentionCore is Inkling2KernelAttentionCore && activationDType == .bfloat16
+            && !Inkling2PrefillStep.active && Inkling2Diagnostics.section == nil
+            && Inkling2Diagnostics.routerIndices == nil && Inkling2Diagnostics.routerSelection == nil
+            && !Inkling2Diagnostics.hasStepHook(for: self)
     }
 }
 

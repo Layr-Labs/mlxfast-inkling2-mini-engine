@@ -218,7 +218,8 @@ public final class Inkling2TextModel: Module {
             lastRowOnly && Inkling2PromptTail.enabled && !rowExact && capture.isEmpty
             && visitOutput == nil && inputs.ndim == 3 && inputs.dim(1) > 1
             && Inkling2Diagnostics.section == nil
-        let early = (rowExact && engine != nil && Inkling2Diagnostics.section == nil)
+        let early = (rowExact && engine != nil && Inkling2Diagnostics.section == nil
+            && CBv2ChainedVerifyContext.current == nil)
             ? Inkling2EarlySubmit.plan(length: inputs.dim(1), prefill: false, rowExact: true) : nil
         var nextFlush = early?.first ?? 0
         let flushStride = early?.stride ?? 0

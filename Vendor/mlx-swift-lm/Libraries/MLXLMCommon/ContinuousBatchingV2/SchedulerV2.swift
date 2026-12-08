@@ -1085,6 +1085,34 @@ public final class SchedulerV2 {
         for (id, count) in counts { byID[id]?.pendingSamples += count }
     }
 
+    /// Reserve capacity and advance optimistic token/sample cursors for a
+    /// zero-bubble chained MTP verify successor launched before the predecessor
+    /// finalizes. Returns false without mutating if reservation fails.
+    func reserveChainedMTPVerify(id: CBv2RequestID, tokens count: Int) -> Bool {
+        guard count > 0, let rec = byID[id], rec.status == .running,
+            !rec.isPaused, !rec.cancelRequested
+        else { return false }
+        if let capacity {
+            let reservationTokens = rec.capacityTokensForChunk(
+                start: rec.numComputedTokens, count: count)
+            let reservationBytes =
+                rec.prefixReusePlan?.capacityBytesForChunk(
+                    start: rec.numComputedTokens, count: count) ?? 0
+            if reservationTokens > 0 || reservationBytes > 0 {
+                do {
+                    try capacity.reserve(
+                        id: id, additionalTokens: reservationTokens,
+                        additionalBytes: reservationBytes)
+                } catch {
+                    return false
+                }
+            }
+        }
+        rec.numComputedTokens += count
+        rec.pendingSamples += count
+        return true
+    }
+
     /// Finalize-side correction for speculative samples that were rejected
     /// or truncated: drop `count` launched-but-unconfirmed samples without
     /// confirming tokens (the accepted prefix is confirmed via

@@ -1171,6 +1171,174 @@ extension EngineLoopV2 {
         return result
     }
 
+    static let mtpChainedVerifyEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_CHAIN_VERIFY"].map { $0 == "1" } ?? true
+
+    func tryChainedMTPVerify(
+        after previous: CBv2InFlightStep, driver mtp: CBv2MTPRoundDriver
+    ) -> CBv2InFlightStep? {
+        let width = 3
+        let draftDepth = width - 1
+        guard Self.mtpChainedVerifyEnabled, nativeShutdownState == nil, quantizedStoragePool == nil,
+            completeCheckpointCapture == nil, residentPrefixBackend == nil,
+            scheduler.runningCount == 1, scheduler.waitingCount == 0,
+            previous.sampledRows.isEmpty, previous.logitDiagnostics.isEmpty,
+            previous.attentionMetadata == nil, previous.attentionPacket == nil,
+            previous.pagedAttentionWork == nil, previous.nativePagedMTPWork == nil,
+            previous.mimoKeyRangeWork.isEmpty, previous.historicalCheckpoints.isEmpty,
+            previous.discard.isEmpty, !eagerCompositionStale,
+            let prevRound = previous.mtpRound, prevRound.chainedSuccessor == nil,
+            prevRound.committedObservationRows.isEmpty, prevRound.seedHidden == nil,
+            prevRound.prefillCarries.isEmpty, let prevVerify = prevRound.verify,
+            prevVerify.rows.count == 1, prevVerify.k == draftDepth,
+            !prevVerify.includesAssistantPrefill, !prevVerify.hasAcceptMask,
+            prevVerify.shortlistIDs == nil, prevVerify.constraintLogits == nil,
+            prevVerify.logprobs == nil, prevVerify.diagnostics.isEmpty,
+            prevVerify.policyTopTwoValues == nil, let spec = prevVerify.chainedSpeculation,
+            mtp.config.fixedDraftTokens == draftDepth, mtp.config.acceptance == .exact,
+            mtp.config.verificationMode == .rectangularExact, !mtp.config.coupledProposals,
+            mtp.speculativeRoundsSuppression == nil, mtp.planDepthLimitForTesting == nil,
+            !mtp.usesFastAdaptiveDepth, !mtp.usesMarginalPolicy,
+            mtp.drafter is any CBv2ChainedVerifyDrafter,
+            mtp.drafter is any CBv2MTPBatchedBlockDrafter,
+            width <= scheduler.config.maxBatchedTokensPerStep,
+            (model as? any CBv2ChainedVerifyModel)?.supportsPrivateChainedVerify == true,
+            let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
+            recurrentModel.supportsCapturedVerifyWindow,
+            CBv2CertifiedTokenRequest.enabled, let certifying = model as? any CBv2CertifiedTokenModel,
+            certifying.cbv2SupportsCertifiedTokens, let bank = cacheProvider as? CBv2LayerCacheBank,
+            let caches = bank.kvCaches
+        else { return nil }
+
+        let metadata = prevVerify.rows[0]
+        let id = metadata.id
+        guard metadata.freeSpan == nil, metadata.assistantState != nil,
+            let rec = scheduler.record(for: id), rec.status == .running, !rec.isPaused, !rec.cancelRequested,
+            rec.request.positionState == nil, rec.request.tokenConstraint == nil, rec.request.stopStrings.isEmpty,
+            rec.request.sampling.topLogprobs == 0, rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            rec.request.sampling.logitBias.isEmpty, !CBv2MTPVerifyPenalties.appliesAny(rec.request.sampling),
+            rec.request.reasoningBudget == nil,
+            !(mtp.config.maxDraftPromptTokens.map { $0 > 0 && rec.request.promptTokens.count > $0 } ?? false),
+            rec.request.maxTokens - rec.generatedTokenCount >= 2 * width,
+            let range = previous.computedRanges[id], range.count == width, rec.numComputedTokens == range.upperBound,
+            range.lowerBound >= 0, range.lowerBound <= Int(Int32.max) - 2 * width,
+            let recurrentState = recurrentStates[id], let prevEvals = prevVerify.recurrentEvaluations[id],
+            prevEvals.count == 1, prevEvals[0].isCaptured, kvStates[id] != nil
+        else { return nil }
+
+        let start = range.lowerBound
+        let pagedCaches = caches.compactMap { $0 as? PagedLayerCache }
+        let pagedRows = metadata.storageRows.compactMap { $0 as? PagedSequenceKV }
+        guard pagedCaches.count == caches.count, pagedRows.count == metadata.storageRows.count,
+            let chain = CBv2ChainedVerifyContext(
+                caches: pagedCaches, rows: pagedRows, start: start, width: width, acceptance: spec.accepted,
+                workspaceSlot: stepCount & 1),
+            scheduler.reserveChainedMTPVerify(id: id, tokens: width)
+        else { return nil }
+
+        func undoSchedulerReservation() {
+            scheduler.discardPendingSamples(id: id, count: width)
+            scheduler.rollbackComputed(id: id, tokens: width)
+        }
+        let evalNext: CBv2RecurrentStateEvaluation
+        do {
+            evalNext = try recurrentState.bindCapturedDynamic(positionIndex: spec.accepted.reshaped([1]), width: width)
+        } catch {
+            undoSchedulerReservation()
+            return nil
+        }
+
+        let wallStartedNanos = DispatchTime.now().uptimeNanoseconds
+        let tokens = concatenated([spec.seedToken, spec.draftIDs], axis: 1)
+        let basePositions = MLXArray((0 ..< width).map { Int32(start + 1 + $0) }, [1, width])
+        let positions = basePositions + spec.accepted
+        let certified = CBv2CertifiedTokenRequest(
+            vocabularySize: certifying.cbv2CertifiedVocabularySize,
+            greedy: Array(repeating: true, count: width), temperature: nil, noise: nil)
+        let nextHidden: MLXArray
+        let packet: MLXArray
+        let roots: [MLXArray]
+        do {
+            let output = try CBv2ChainedVerifyContext.$current.withValue(chain) {
+                try CBv2MTPVerificationRowLimit.$current.withValue(spec.rowLimit.map { .init($0) }) {
+                    try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        try checkedModelForward(phase: .mtpVerification) {
+                            recurrentModel.forwardWithHiddenCaptured(
+                                tokens: tokens, caches: pagedCaches, recurrentState: [evalNext], positionIds: positions)
+                        }
+                    }
+                }
+            }
+            guard chain.canPublish, evalNext.isCaptured,
+                let scores = certified.tokens, scores.dtype == .int32, scores.shape == [width],
+                let flags = certified.nonFinite, flags.dtype == .int32, flags.shape == [width]
+            else {
+                throw CBv2RecurrentStateError.lifecycleViolation("chained verify refused before submission")
+            }
+            let total = draftDepth + width
+            if let rowLimit = spec.rowLimit {
+                packet = cbv2MTPRowLimitedPacketKernel(
+                    [spec.draftIDs, scores, flags, rowLimit], grid: (total, 1, 1),
+                    threadGroup: (total, 1, 1), outputShapes: [[total]], outputDTypes: [.int32])[0]
+            } else {
+                packet = cbv2MTPAcceptancePacketKernel(
+                    [spec.draftIDs, scores, flags], grid: (total, 1, 1),
+                    threadGroup: (total, 1, 1), outputShapes: [[total]], outputDTypes: [.int32])[0]
+            }
+            nextHidden = output.lastHidden
+            let capturedRoots = try evalNext.evaluate()
+            roots = [packet, spec.draftIDs, nextHidden] + chain.writeRoots + capturedRoots + spec.evalTargets
+        } catch {
+            // Successor KV roots exist only in the shadow context. Old physical
+            // fences and cursors are still live, so refusal has no GPU work to drain.
+            evalNext.abandonChainedBinding()
+            undoSchedulerReservation()
+            return nil
+        }
+
+        do {
+            try withError { fault in
+                if let limits = (model as? CBv2DecodeCommandBufferLimitsProviding)?.decodeCommandBufferLimits {
+                    GPU.withCommandBufferLimits(limits) { asyncEval(roots) }
+                } else {
+                    asyncEval(roots)
+                }
+                try fault.check()
+            }
+        } catch {
+            // Enqueue may have submitted part of the graph. Drain before any
+            // owner is released. Physical writes start after the predecessor's
+            // accepted prefix, so its ordinary finalization can still commit.
+            drainChainedVerifyRoots(roots)
+            do { try evalNext.rollback() } catch {
+                preconditionFailure("chained recurrent rollback after submission failure: \(error)")
+            }
+            undoSchedulerReservation()
+            return nil
+        }
+        // The engine queue owns publication and still holds the same bindings.
+        chain.publish()
+
+        let nextVerify = CBv2MTPRoundInFlight.Verify(
+            k: draftDepth, rows: [metadata], acceptancePacket: packet, draftIDs: spec.draftIDs,
+            lastHidden: nextHidden, shortlistIDs: nil, recurrentEvaluations: [id: [evalNext]],
+            policyTopTwoValues: nil, hasAcceptMask: false)
+        let nextRound = CBv2MTPRoundInFlight(
+            verify: nextVerify, seedRows: [], seedHidden: nil, seedPolicyTopTwoValues: nil,
+            committedObservationRows: [], committedObservationArrays: [],
+            prefillCarries: [], prefillCarryTopTwoValues: nil)
+        nextRound.chainedDiscardTargets = roots
+        let nextStep = CBv2InFlightStep(
+            assignments: [(id: id, numTokens: width)], participants: [id], sampledRows: [],
+            sampledTokens: nil, sampledReadback: nil, evalTargets: [],
+            computedRanges: [id: range.upperBound ..< (range.upperBound + width)],
+            wallStartedNanos: wallStartedNanos)
+        nextStep.chained = true
+        nextStep.mtpRound = nextRound
+        prevRound.chainedSuccessor = nextStep
+        return nextStep
+    }
+
     /// Freeze the round's pre-write KV captures against the in-place writes
     /// the very same graph is about to perform. See `CBv2MTPCaptureFence`
     /// for the hazard and the mechanism.

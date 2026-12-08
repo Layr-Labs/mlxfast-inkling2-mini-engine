@@ -115,6 +115,10 @@ public enum Inkling2Diagnostics {
         stepHook?(kind, length)
         modelHooksLock.withLock { modelHooks[ObjectIdentifier(model)] }?(kind, length)
     }
+
+    static func hasStepHook(for model: AnyObject) -> Bool {
+        stepHook != nil || modelHooksLock.withLock { modelHooks[ObjectIdentifier(model)] != nil }
+    }
 }
 
 /// Sigmoid scores, `gate.bias`-corrected top-k selection, renormalized weights

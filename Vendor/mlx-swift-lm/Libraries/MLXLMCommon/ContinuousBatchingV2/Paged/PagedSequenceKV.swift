@@ -363,6 +363,52 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         pool.drainDeferredFrees()
     }
 
+    /// The whole optimistic extent must already have private, direct slots.
+    /// Preparing a chain must never allocate or copy a physical page.
+    func canChainSpeculativeWrite(from start: Int, after previousWidth: Int, adding n: Int) -> Bool {
+        guard !released, n > 0, !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            baseOffset == 0, frozenHighWater == 0, speculativeBase == start,
+            absoluteOffset == start + previousWidth, absoluteOffset + n <= maxLength,
+            previousWidth + n <= speculativeHeadroom
+        else { return false }
+        let pageSize = pool.config.pageSize
+        let end = absoluteOffset + n
+        let lastPage = (end - 1) / pageSize
+        guard lastPage < table.count,
+            ringPages.map({ end <= $0 * pageSize && writtenHighWater <= $0 * pageSize }) ?? true
+        else { return false }
+        return ((start + 1) / pageSize ... lastPage).allSatisfy { slot in
+            let handle = pool.currentHandle(group: groupKey, page: table[slot])
+            return pool.refCount(for: handle) == 1
+        }
+    }
+
+    func publishChainedSpeculativeWrite(from start: Int, after previousWidth: Int, adding n: Int) {
+        precondition(canChainSpeculativeWrite(from: start, after: previousWidth, adding: n))
+        absoluteOffset += n
+        writtenHighWater = max(writtenHighWater, absoluteOffset)
+    }
+
+    /// Commit `committedCount` tokens from the finished predecessor round while
+    /// keeping the speculative transaction open for the already-launched chained
+    /// successor, rewinding `absoluteOffset` by `rejectedPrevious` so it matches
+    /// the successor's true end frontier `(base + committedCount + successorWidth)`.
+    func advanceSpeculativeChain(committedCount: Int, rejectedPrevious: Int) {
+        guard let base = speculativeBase else {
+            preconditionFailure("[PagedSequenceKV] advanceSpeculativeChain without active speculativeBase")
+        }
+        precondition(committedCount > 0 && rejectedPrevious >= 0)
+        let newBase = base + committedCount
+        let newOffset = absoluteOffset - rejectedPrevious
+        precondition(
+            newOffset >= newBase && newOffset >= frozenHighWater,
+            "[PagedSequenceKV] invalid chained advance (\(absoluteOffset) - \(rejectedPrevious) vs \(newBase))")
+        speculativeBase = newBase
+        absoluteOffset = newOffset
+        // The successor still owns the existing table. Release pages only in
+        // ordinary finalization, after its roots have completed.
+    }
+
     /// Trap before a transaction writes further past its base than the ring
     /// can absorb.
     ///
