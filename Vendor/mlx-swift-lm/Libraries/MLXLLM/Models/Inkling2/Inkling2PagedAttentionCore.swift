@@ -71,6 +71,13 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
         _ inputs: Inkling2AttentionInputs
     ) -> MLXArray {
+        attend(slot: slot, cache: cache, inputs, outputGate: nil).0
+    }
+
+    func attend(
+        slot: Int, cache: any CBv2AttendingLayerCache, _ inputs: Inkling2AttentionInputs,
+        outputGate: Inkling2PagedAttention.OutputGate?
+    ) -> (MLXArray, Bool) {
         guard let paged = cache as? PagedLayerCache else {
             preconditionFailure("Inkling2 slot \(slot): the paged kernel needs a PagedLayerCache")
         }
@@ -90,6 +97,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 window: inputs.window) == .prefill
         let bucketing = bucketing
         let engine = paged.poolIdentity
+        var gated = false
         let output = paged.attendWithModelKernel(
             keys: inputs.keys, values: inputs.values,
             // Prompt chunks keep the cache's write path so any chunk length can
@@ -127,10 +135,13 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 kernel: Self.kernel(
                     queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
                     dtype: keys.dtype, headDim: keys.dim(3),
-                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window))
+                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window),
+                outputGate: outputGate)
+            gated = result.outputGated
             return (result.output, result.writeFence)
         }
-        return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+        guard let output else { return (MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype), false) }
+        return (output, gated)
     }
 
     /// Prefill chunks run on the neural accelerators when the GPU has them:

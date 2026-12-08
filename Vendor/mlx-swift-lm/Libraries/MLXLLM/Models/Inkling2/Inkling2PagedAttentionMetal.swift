@@ -609,7 +609,8 @@ enum Inkling2PagedAttentionMetal {
     /// the last threadgroup of a (row, kv head, query group) to arrive merges
     /// the group's partitions exactly as the merge pass does. No threadgroup
     /// waits for another. Up to `FUSED_PARTS` partitions per query.
-    static let fusedBody = splitCore + "\n" + fusedEpilogue
+    static let fusedBody = splitCore + "\n" + fusedEpilogue(gated: false)
+    static let fusedGatedBody = splitCore + "\n" + fusedEpilogue(gated: true)
 
     /// The split kernel up to its partition state.
     static let splitCore = #"""
@@ -836,7 +837,25 @@ enum Inkling2PagedAttentionMetal {
             }
         """#
 
-    static let fusedEpilogue = #"""
+    private static func fusedEpilogue(gated: Bool) -> String {
+        let store = gated ? "const vec<T, 4> rounded = " : "orow[v * TPP] = "
+        let gate = gated ? """
+
+                    if (i < min(e_L, max(1, liveRows[0]))) {
+                        const size_t gateAt = size_t(e_b * e_L + i) * gateprod_shape[1]
+                            + GO + h * D + 4 * (sub_lane + v * TPP);
+                        const vec<T, 4> g = *reinterpret_cast<const device vec<T, 4>*>(gateprod + gateAt);
+                        orow[v * TPP] = vec<T, 4>(
+                            T(float(rounded.x) * ink2_sigmoid(float(g.x))),
+                            T(float(rounded.y) * ink2_sigmoid(float(g.y))),
+                            T(float(rounded.z) * ink2_sigmoid(float(g.z))),
+                            T(float(rounded.w) * ink2_sigmoid(float(g.w))));
+                    } else {
+                        orow[v * TPP] = vec<T, 4>(T(0));
+                    }
+            """ : ""
+
+        return #"""
             // Global split workspace inside `work` (total size `total_groups * (QPT*GQA) * maxparts * (D+2)`):
             // all D-vectors first (256B-aligned), then all (m, l) pairs (8B-aligned); coherent(device) float2/float4 IO.
             (void)maxparts; (void)nrows;
@@ -926,12 +945,13 @@ enum Inkling2PagedAttentionMetal {
                 device vec<T, 4>* orow = reinterpret_cast<device vec<T, 4>*>(out + ((size_t)(e_b * e_L + i) * e_QH + h) * D) + sub_lane;
                 _Pragma("clang loop unroll(full)")
                 for (int v = 0; v < V4; v++) {
-                    orow[v * TPP] = vec<T, 4>(
+                    \#(store)vec<T, 4>(
                         T(ink2::finish_value(o[v].x, f)), T(ink2::finish_value(o[v].y, f)),
-                        T(ink2::finish_value(o[v].z, f)), T(ink2::finish_value(o[v].w, f)));
+                        T(ink2::finish_value(o[v].z, f)), T(ink2::finish_value(o[v].w, f)));\#(gate)
                 }
             }
         """#
+    }
 
     /// Merge pass of the split kernel: one simdgroup per (query, head, row).
     static let mergeBody = #"""

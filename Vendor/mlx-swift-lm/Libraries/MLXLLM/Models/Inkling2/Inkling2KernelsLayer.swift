@@ -149,11 +149,15 @@ extension Inkling2Kernels {
                 }
             }
 
-            inline float ink2_sigmoid(float x) {
-                const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                return x < 0.0f ? y : 1.0f - y;
-            }
+            \(sigmoidHeader)
             """
+
+    static let sigmoidHeader = """
+        inline float ink2_sigmoid(float x) {
+            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+            return x < 0.0f ? y : 1.0f - y;
+        }
+        """
 
     // MARK: Row-state gather
 
@@ -2659,17 +2663,33 @@ extension Inkling2Kernels {
         }
         let relProj = attention.relativeProjection.proj, relativeStates = prepared[3].reshaped(b, l, heads, rel)
         let relativeLogits = step.needsRelativeLogits ? Inkling2RowExact.matmul(relativeStates, transposedWeight: relProj.T).transposed(0, 2, 1, 3) : step.dummyT
-        let attended = state.attend(
-            slot: slot,
-            Inkling2AttentionInputs(
-                queries: prepared[0].reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
-                keys: prepared[1].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
-                values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
-                relativeLogits: relativeLogits, relativeStates: relativeStates, relativeProjection: relProj,
-                sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
-                positions: state.positions, window: attention.window, scale: attention.scale))
+        let attnInputs = Inkling2AttentionInputs(
+            queries: prepared[0].reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
+            keys: prepared[1].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
+            values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
+            relativeLogits: relativeLogits, relativeStates: relativeStates, relativeProjection: relProj,
+            sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
+            positions: state.positions, window: attention.window, scale: attention.scale)
 
         let width = heads * headDim, go = prep.go
+        let wo = attention.outputProjection.weight
+        let gateBank: Inkling2BytesRows? =
+            Inkling2BytesProjection.verifyAttentionGateEnabled && b == 1 && l == 3
+                && dtype == .bfloat16 && engine?.core is Inkling2KernelAttentionCore
+                && Inkling2Diagnostics.section == nil
+            ? Inkling2BytesProjection.outputGateBank(
+                rows: rows, k: width, products: products, offset: go, weight: wo)
+            : nil
+        let attended: MLXArray
+        let preGated: Bool
+        if gateBank != nil, let engine {
+            (attended, preGated) = engine.attendWithOutputGate(
+                slot: slot, attnInputs,
+                outputGate: .init(products: products, offset: go, liveRows: liveRowsScalar()))
+        } else {
+            attended = state.attend(slot: slot, attnInputs)
+            preGated = false
+        }
         let flatAtt = attended.reshaped(rows, width)
         let fusedProjected = rows == 1
             ? prep.woSpec.flatMap {
@@ -2678,10 +2698,10 @@ extension Inkling2Kernels {
             }
             : Inkling2BytesProjection.outputGateProduct(
                 attended: flatAtt, products: products, offset: go,
-                weight: attention.outputProjection.weight, outType: dtype)
+                weight: wo, outType: dtype, preGated: preGated, preparedBank: gateBank)
         let projected: MLXArray
         if let fusedProjected { projected = fusedProjected }
-        else {
+        else if !preGated {
             var gateKey = LaunchKey(kernel: 33, dtype: dtype, a: width, b: rows, c: ntot); gateKey.d = go
             let gated = lc.launch(gateKey) {
                 outputGateKernel.prepare(
@@ -2696,6 +2716,8 @@ extension Inkling2Kernels {
                 else { preconditionFailure("Inkling2 fused layer: output projection not covered") }
                 projected = seg
             }
+        } else {
+            preconditionFailure("Inkling2 fused layer: prepared output projection rejected gated attention")
         }
         Inkling2Diagnostics.section?("attention", [projected])
 

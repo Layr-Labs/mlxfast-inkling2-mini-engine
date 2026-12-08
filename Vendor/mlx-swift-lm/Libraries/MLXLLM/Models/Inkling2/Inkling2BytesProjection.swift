@@ -896,7 +896,6 @@ const uint sh = (fm & 1) ? 16u : 0u;
 const int sub = fn / 2;
 const uint myR = uint(min(sub, lr - 1)), baseLane = lane & ~9u;
 const uint aBase = myR * uint(K) + uint((fm / 2) * 8);
-const uint pBase = myR * uint(PNTOT) + uint(GO + (fm / 2) * 8);
 const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, lr - 1)))
     | (uint(bytes_shuf_lane(baseLane, min(fn + 1, lr - 1))) << 16);
 const uint wrow0 = uint(nb0 + fm);
@@ -917,7 +916,11 @@ if (ks < NSB) {
     for (int s = ks; s < NSB; s += SK) {
         const uint kOff = uint(s) * 32u;
         const bfloat4 ab = as_type<bfloat4>(ushort4((*((const device uint4*)(att + aBase + kOff))) >> sh));
-        const bfloat4 gb = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + pBase + kOff))) >> sh));
+        bfloat4 gb;
+        if constexpr (!PRE_GATED) {
+            const uint pBase = myR * uint(PNTOT) + uint(GO + (fm / 2) * 8);
+            gb = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + pBase + kOff))) >> sh));
+        }
         uint2 ns0, ns1; uint nc0 = 0u, nc1 = 0u;
         const int sn = s + SK;
         if (sn < NSB) {
@@ -925,9 +928,14 @@ if (ks < NSB) {
             ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
             ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
         }
-        const uint2 g2 = as_type<uint2>(bfloat4(
-            bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))), bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
-            bfloat(float(ab.z) * ink2_sigmoid(float(gb.z))), bfloat(float(ab.w) * ink2_sigmoid(float(gb.w)))));
+        uint2 g2;
+        if constexpr (PRE_GATED) {
+            g2 = as_type<uint2>(ab);
+        } else {
+            g2 = as_type<uint2>(bfloat4(
+                bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))), bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
+                bfloat(float(ab.z) * ink2_sigmoid(float(gb.z))), bfloat(float(ab.w) * ink2_sigmoid(float(gb.w)))));
+        }
         const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
         const bfloat4 ub = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s0L), simd_shuffle(g2.y, s0L)));
         const bfloat4 vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
@@ -1112,6 +1120,8 @@ public enum Inkling2BytesProjection {
     }()
     @TaskLocal public static var override: Bool? = nil
     public static var active: Bool { override ?? enabled }
+    static let verifyAttentionGateEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_VERIFY_ATTENTION_OUTPUT_GATE"] != "0"
 
     /// Minimum weight elements before a segmented/transformed bank uses coded storage (512 KB raw).
     static let minimumSegmentedElements = 262_144
@@ -1391,17 +1401,13 @@ public enum Inkling2BytesProjection {
         return launch(xs + bankArrays + [Inkling2Kernels.liveRowsScalar()])[0]
     }
 
-    /// Fused `outputGate` + coded BF16 `oProj` for `2 ... 4` BF16 rows, eliminating the
-    /// standalone `outputGate` launch and hiding weight DRAM latency behind the sigmoid SFU ops.
-    static func outputGateProduct(
-        attended: MLXArray, products: MLXArray, offset: Int, weight: MLXArray, outType: DType
-    ) -> MLXArray? {
+    static func outputGateBank(
+        rows: Int, k: Int, products: MLXArray, offset: Int, weight: MLXArray
+    ) -> Inkling2BytesRows? {
         guard active, Inkling2Kernels.narrowOperands,
-            attended.ndim == 2, products.ndim == 2,
-            attended.dtype == .bfloat16, products.dtype == .bfloat16,
+            products.ndim == 2, products.dtype == .bfloat16,
             weight.ndim == 2, weight.dtype == .bfloat16
         else { return nil }
-        let (rows, k) = (attended.dim(0), attended.dim(1))
         let n = weight.dim(0)
         let pntot = products.dim(1)
         guard (1 ... 4).contains(rows), products.dim(0) == rows,
@@ -1410,17 +1416,32 @@ public enum Inkling2BytesProjection {
             n * k >= minimumSegmentedElements
         else { return nil }
         let opt = Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true)
-        guard opt == .bfloat16, let bank = codedBank([weight]) else { return nil }
+        return opt == .bfloat16 ? codedBank([weight]) : nil
+    }
+
+    /// Coded BF16 `oProj` with the gate applied by either attention or the product.
+    static func outputGateProduct(
+        attended: MLXArray, products: MLXArray, offset: Int, weight: MLXArray, outType: DType,
+        preGated: Bool = false, preparedBank: Inkling2BytesRows? = nil
+    ) -> MLXArray? {
+        guard attended.ndim == 2, attended.dtype == .bfloat16 else { return nil }
+        let (rows, k) = (attended.dim(0), attended.dim(1))
+        guard let bank = preparedBank ?? outputGateBank(
+            rows: rows, k: k, products: products, offset: offset, weight: weight)
+        else { return nil }
+        let n = weight.dim(0), pntot = products.dim(1)
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
         let tiles = (n + 15) / 16
         let key = LaunchKey(
             kind: 4, k: k, rows: rows, total: n, base: bank.base, sk: sk,
-            sizesHash: pntot, sourcesHash: offset, flags: outType == .float32 ? 1 : 0)
+            sizesHash: pntot, sourcesHash: offset,
+            flags: (outType == .float32 ? 1 : 0) + (preGated ? 2 : 0))
         let launch = launches.launch(key) {
             Inkling2BytesRows.outputGateSegmentedKernel.prepare(
                 template: [
                     ("OT", outType), ("N", n), ("K", k), ("SK", sk),
                     ("BASE", bank.base), ("PNTOT", pntot), ("GO", offset),
+                    ("PRE_GATED", preGated),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n]], outputDTypes: [outType])

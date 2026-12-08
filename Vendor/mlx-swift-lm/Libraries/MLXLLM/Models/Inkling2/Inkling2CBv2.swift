@@ -288,6 +288,17 @@ final class Inkling2EngineStepState: Inkling2StepState {
         return core.attend(slot: slot, cache: caches[slot], rowOffsets: rowOffsets, inputs)
     }
 
+    func attendWithOutputGate(
+        slot: Int, _ inputs: Inkling2AttentionInputs,
+        outputGate: Inkling2PagedAttention.OutputGate
+    ) -> (MLXArray, Bool) {
+        guard let core = core as? Inkling2KernelAttentionCore else {
+            return (attend(slot: slot, inputs), false)
+        }
+        pendingFlushSlots.append(slot)
+        return core.attend(slot: slot, cache: caches[slot], inputs, outputGate: outputGate)
+    }
+
     private func hasPendingWriteFault() -> Bool {
         if let pagedCaches { return pendingFlushSlots.contains { pagedCaches[$0].qwen4HasWriteFault } }
         return gatheredCaches.map { g in pendingFlushSlots.contains { g[$0]?.qwen4HasWriteFault == true } } ?? false
