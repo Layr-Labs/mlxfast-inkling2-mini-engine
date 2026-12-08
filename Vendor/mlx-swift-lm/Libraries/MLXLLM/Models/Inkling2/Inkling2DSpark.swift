@@ -479,7 +479,7 @@ public final class Inkling2DSparkModel: Module {
     }
 
     /// Quantization bit-width for DSpark layer-0 MLP weights (`INKLING2_DSPARK_BITS`: 4, 5, 6, 8, or 16; default 6).
-    static let dsparkBits: Int = parseBitsEnv("INKLING2_DSPARK_BITS", allowed: [4, 5, 6, 8, 16], default: 6)
+    static let dsparkBits: Int = parseBitsEnv("INKLING2_DSPARK_BITS", allowed: [4, 5, 6, 8, 16], default: 5)
     /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`INKLING2_DSPARK_DEEP_MLP_BITS`: 4, 5, 6, 8, or 16; default `dsparkBits` = 6).
     static let dsparkDeepMlpBits: Int = parseBitsEnv(
         "INKLING2_DSPARK_DEEP_MLP_BITS", allowed: [4, 5, 6, 8, 16],
@@ -487,12 +487,12 @@ public final class Inkling2DSparkModel: Module {
     /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
     static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
     /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
-    static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 4)
+    static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
     /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 6).
     /// `INKLING2_DSPARK_APPROX_BASE=0` maps to 16 (full bf16 unembedding).
     static let dsparkBaseBits: Int = {
         guard boolEnvDefaultOn("INKLING2_DSPARK_APPROX_BASE") else { return 16 }
-        return parseBitsEnv("INKLING2_DSPARK_BASE_BITS", allowed: [4, 6, 8, 16], default: 6)
+        return parseBitsEnv("INKLING2_DSPARK_BASE_BITS", allowed: [4, 6, 8, 16], default: 4)
     }()
     /// Use shared `Inkling2CertifiedHead.approximateBaseLogits` (int4, int6, or int8) when available.
     static var approxBaseEnabled: Bool { dsparkBaseBits == 4 || dsparkBaseBits == 6 || dsparkBaseBits == 8 }
@@ -513,7 +513,7 @@ public final class Inkling2DSparkModel: Module {
     static let contextQ8Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_CTX_Q8")
     /// Quantization bit-width for `markovContext` weight (`INKLING2_DSPARK_CTX_BITS`: 6, 8, or 16; default 8).
     static let dsparkContextBits: Int = contextQ8Enabled
-        ? parseBitsEnv("INKLING2_DSPARK_CTX_BITS", allowed: [6, 8, 16], default: 8) : 16
+        ? parseBitsEnv("INKLING2_DSPARK_CTX_BITS", allowed: [6, 8, 16], default: 6) : 16
     /// In-memory sym-Q8 quantization of `rnnStateW` in `markovStep` (`DARKBLOOM_INKLING2_DSPARK_GRU_Q8`, default ON).
     static let gruQ8Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_GRU_Q8")
     /// Fused 3-layer batched native-BF16 prefill `contextKV` (`DARKBLOOM_INKLING2_DSPARK_PREFILL_CTX_FUSED`, default ON).
