@@ -1838,7 +1838,9 @@ public final class Inkling2DSparkModel: Module {
             SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
             #undef SACC
             #undef LOAD_PAIR
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t0 + BK < tEnd) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
         device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * uint(Q_ROWS) * uint(D) + dh * 64u;
         if constexpr (Q_ROWS == 8) {
@@ -1946,6 +1948,175 @@ public final class Inkling2DSparkModel: Module {
             if (wsp != 0.0f) acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)), float4(wsp), acc);
         }
         ((device uint2*)(out + size_t(tok * uint(QH) + qh) * 128u))[lane] = uint2(dspark_pack2(acc.x, acc.y), dspark_pack2(acc.z, acc.w));
+        """, header: metalHeader)
+
+    /// Fused FlashDecoding merge + DSpark O-projection (`Q_ROWS <= 4`, `NSG = 8`, `NPT = 2` -> `128` cols/TG),
+    /// staging `[Q_ROWS, K]` BF16 in TG memory and decoding `Q_BITS in {6, 8}` (`TILED` true/false) directly.
+    private static let sdpaMergeOProjKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_sdpa_merge_oproj",
+        inputNames: ["pOut", "pMax", "pSum", "wq", "scales"],
+        outputNames: ["out"],
+        source: """
+        constexpr int D = 128, NSG = 8, NPT = 2;
+        constexpr uint NG = uint(K / 64);
+        threadgroup bfloat16_t tgX[Q_ROWS * K];
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const int totalPairs = Q_ROWS * QH;
+        for (int idx = int(sg); idx < totalPairs; idx += NSG) {
+            const uint qh = uint(idx % QH), tok = uint(idx / QH);
+            float m = -INFINITY, l = 0.0f;
+            if (lane < uint(SPLIT_K)) {
+                const size_t sIdx = size_t(qh * uint(SPLIT_K) + lane) * uint(Q_ROWS) + tok;
+                m = pMax[sIdx]; l = pSum[sIdx];
+            }
+            const float mMax = simd_max(m);
+            const float w = (lane < uint(SPLIT_K) && l > 0.0f) ? exp(m - mMax) : 0.0f;
+            const float lTot = simd_sum(l * w), myW = lTot > 0.0f ? (w / lTot) : 0.0f;
+            float4 acc = float4(0.0f);
+            for (int sp = 0; sp < SPLIT_K; sp++) {
+                const float wsp = simd_shuffle(myW, ushort(sp));
+                if (wsp != 0.0f) {
+                    acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * uint(Q_ROWS) + tok) * uint(D) + lane * 4u)), float4(wsp), acc);
+                }
+            }
+            ((threadgroup uint2*)(tgX + (size_t(tok) * uint(QH) + qh) * uint(D)))[lane] =
+                uint2(dspark_pack2(acc.x, acc.y), dspark_pack2(acc.z, acc.w));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int nbBase = int(threadgroup_position_in_grid.x) * (8 * NSG * NPT) + int(sg) * (8 * NPT);
+        if (nbBase >= N) return;
+        const int qid = int(lane) / 4, fm = (qid & 4) + ((int(lane) / 2) % 4), fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+        const uint q = uint(fn >> 1), sh = uint(fm & 1) * 16u;
+        const uint xo0 = uint(min(fn, Q_ROWS - 1)) * uint(K), xo1 = uint(min(fn + 1, Q_ROWS - 1)) * uint(K);
+        const int nb0 = nbBase, nb1 = nbBase + 8;
+        const bool has1 = (nb1 < N);
+        const int v0 = min(8, N - nb0), v1 = has1 ? min(8, N - nb1) : 1;
+        const int row0 = nb0 + min(fm, v0 - 1), row1 = has1 ? (nb1 + min(fm, v1 - 1)) : row0;
+        const device half* sRow0 = scales + size_t(row0) * NG;
+        const device half* sRow1 = scales + size_t(row1) * NG;
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        if constexpr (Q_BITS == 8) {
+            const device uint2* wq2 = (const device uint2*)wq;
+            const device uint2* w0p = TILED ? (wq2 + size_t(nb0 >> 3) * uint(K / 32) * 32u + uint(fm) * 4u + q) : (wq2 + size_t(row0) * uint(K / 8));
+            const device uint2* w1p = TILED ? (wq2 + size_t(nb1 >> 3) * uint(K / 32) * 32u + uint(fm) * 4u + q) : (wq2 + size_t(row1) * uint(K / 8));
+            for (int g = 0; g < int(NG); g++) {
+                const float sc0 = float(sRow0[g]), sc1 = has1 ? float(sRow1[g]) : 0.0f;
+                simdgroup_float8x8 part0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_float8x8 part1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                #pragma unroll
+                for (int half_ = 0; half_ < 2; half_++) {
+                    const uint gb = uint(g * 2 + half_);
+                    const uint2 u0 = TILED ? w0p[gb * 32u] : w0p[gb * 4u + q];
+                    const uint2 u1 = has1 ? (TILED ? w1p[gb * 32u] : w1p[gb * 4u + q]) : uint2(0u);
+                    const int kx = int(gb) * 32 + (fm / 2) * 8;
+                    const uint4 xu = *((const threadgroup uint4*)(tgX + xo0 + kx));
+                    const uint4 xv = *((const threadgroup uint4*)(tgX + xo1 + kx));
+                    simdgroup_matrix<bfloat16_t, 8, 8> B0, B1, B2, B3;
+                    B0.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.x >> sh)); B0.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.x >> sh));
+                    B1.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.y >> sh)); B1.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.y >> sh));
+                    B2.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.z >> sh)); B2.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.z >> sh));
+                    B3.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.w >> sh)); B3.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.w >> sh));
+                    {
+                        const char4 c0 = as_type<char4>(u0.x), c1 = as_type<char4>(u0.y);
+                        simdgroup_matrix<bfloat16_t, 8, 8> A0, A1, A2, A3;
+                        A0.thread_elements()[0] = dspark_i8_bf16(c0.x); A0.thread_elements()[1] = dspark_i8_bf16(c0.y);
+                        A1.thread_elements()[0] = dspark_i8_bf16(c0.z); A1.thread_elements()[1] = dspark_i8_bf16(c0.w);
+                        A2.thread_elements()[0] = dspark_i8_bf16(c1.x); A2.thread_elements()[1] = dspark_i8_bf16(c1.y);
+                        A3.thread_elements()[0] = dspark_i8_bf16(c1.z); A3.thread_elements()[1] = dspark_i8_bf16(c1.w);
+                        simdgroup_multiply_accumulate(part0, A0, B0, part0); simdgroup_multiply_accumulate(part0, A1, B1, part0);
+                        simdgroup_multiply_accumulate(part0, A2, B2, part0); simdgroup_multiply_accumulate(part0, A3, B3, part0);
+                    }
+                    if (has1) {
+                        const char4 c0 = as_type<char4>(u1.x), c1 = as_type<char4>(u1.y);
+                        simdgroup_matrix<bfloat16_t, 8, 8> A0, A1, A2, A3;
+                        A0.thread_elements()[0] = dspark_i8_bf16(c0.x); A0.thread_elements()[1] = dspark_i8_bf16(c0.y);
+                        A1.thread_elements()[0] = dspark_i8_bf16(c0.z); A1.thread_elements()[1] = dspark_i8_bf16(c0.w);
+                        A2.thread_elements()[0] = dspark_i8_bf16(c1.x); A2.thread_elements()[1] = dspark_i8_bf16(c1.y);
+                        A3.thread_elements()[0] = dspark_i8_bf16(c1.z); A3.thread_elements()[1] = dspark_i8_bf16(c1.w);
+                        simdgroup_multiply_accumulate(part1, A0, B0, part1); simdgroup_multiply_accumulate(part1, A1, B1, part1);
+                        simdgroup_multiply_accumulate(part1, A2, B2, part1); simdgroup_multiply_accumulate(part1, A3, B3, part1);
+                    }
+                }
+                acc0.thread_elements()[0] = fma(sc0, part0.thread_elements()[0], acc0.thread_elements()[0]);
+                acc0.thread_elements()[1] = fma(sc0, part0.thread_elements()[1], acc0.thread_elements()[1]);
+                if (has1) {
+                    acc1.thread_elements()[0] = fma(sc1, part1.thread_elements()[0], acc1.thread_elements()[0]);
+                    acc1.thread_elements()[1] = fma(sc1, part1.thread_elements()[1], acc1.thread_elements()[1]);
+                }
+            }
+        } else {
+            const uint tIdx = uint(fm) * 4u + q;
+            const device uint* w0t = wq + size_t(nb0 >> 3) * NG * 96u;
+            const device uint* w1t = wq + size_t(nb1 >> 3) * NG * 96u;
+            const device uint* w0r = wq + size_t(row0) * NG * 12u;
+            const device uint* w1r = wq + size_t(row1) * NG * 12u;
+            for (int g = 0; g < int(NG); g++) {
+                const float sc0 = float(sRow0[g]), sc1 = has1 ? float(sRow1[g]) : 0.0f;
+                const uint2 lo01_0 = TILED ? ((const device uint2*)(w0t + uint(g) * 96u))[tIdx] : uint2(w0r[uint(g) * 12u + q], w0r[uint(g) * 12u + 4u + q]);
+                const uint hi01_0 = TILED ? (w0t + uint(g) * 96u)[64u + tIdx] : 0u;
+                const uint2 lo01_1 = has1 ? (TILED ? ((const device uint2*)(w1t + uint(g) * 96u))[tIdx] : uint2(w1r[uint(g) * 12u + q], w1r[uint(g) * 12u + 4u + q])) : uint2(0u);
+                const uint hi01_1 = (has1 && TILED) ? (w1t + uint(g) * 96u)[64u + tIdx] : 0u;
+                simdgroup_float8x8 part0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_float8x8 part1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                #pragma unroll
+                for (int half_ = 0; half_ < 2; half_++) {
+                    const int kx = (g * 2 + half_) * 32 + (fm / 2) * 8;
+                    const uint4 xu = *((const threadgroup uint4*)(tgX + xo0 + kx));
+                    const uint4 xv = *((const threadgroup uint4*)(tgX + xo1 + kx));
+                    simdgroup_matrix<bfloat16_t, 8, 8> B0, B1, B2, B3;
+                    B0.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.x >> sh)); B0.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.x >> sh));
+                    B1.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.y >> sh)); B1.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.y >> sh));
+                    B2.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.z >> sh)); B2.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.z >> sh));
+                    B3.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.w >> sh)); B3.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.w >> sh));
+                    {
+                        const uint lo = (half_ == 0) ? lo01_0.x : lo01_0.y;
+                        const uint h = TILED ? ((half_ == 0) ? hi01_0 : (hi01_0 >> 16))
+                            : (w0r[uint(g) * 12u + uint(8 + half_ * 2) + (q >> 1)] >> ((q & 1u) * 16u));
+                        const char4 ev = as_type<char4>(((lo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(h & 0xFFu));
+                        const char4 od = as_type<char4>(((lo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand((h >> 8) & 0xFFu));
+                        simdgroup_matrix<bfloat16_t, 8, 8> A0, A1, A2, A3;
+                        A0.thread_elements()[0] = dspark_i8_bf16(ev.x); A0.thread_elements()[1] = dspark_i8_bf16(od.x);
+                        A1.thread_elements()[0] = dspark_i8_bf16(ev.y); A1.thread_elements()[1] = dspark_i8_bf16(od.y);
+                        A2.thread_elements()[0] = dspark_i8_bf16(ev.z); A2.thread_elements()[1] = dspark_i8_bf16(od.z);
+                        A3.thread_elements()[0] = dspark_i8_bf16(ev.w); A3.thread_elements()[1] = dspark_i8_bf16(od.w);
+                        simdgroup_multiply_accumulate(part0, A0, B0, part0); simdgroup_multiply_accumulate(part0, A1, B1, part0);
+                        simdgroup_multiply_accumulate(part0, A2, B2, part0); simdgroup_multiply_accumulate(part0, A3, B3, part0);
+                    }
+                    if (has1) {
+                        const uint lo = (half_ == 0) ? lo01_1.x : lo01_1.y;
+                        const uint h = TILED ? ((half_ == 0) ? hi01_1 : (hi01_1 >> 16))
+                            : (w1r[uint(g) * 12u + uint(8 + half_ * 2) + (q >> 1)] >> ((q & 1u) * 16u));
+                        const char4 ev = as_type<char4>(((lo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(h & 0xFFu));
+                        const char4 od = as_type<char4>(((lo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand((h >> 8) & 0xFFu));
+                        simdgroup_matrix<bfloat16_t, 8, 8> A0, A1, A2, A3;
+                        A0.thread_elements()[0] = dspark_i8_bf16(ev.x); A0.thread_elements()[1] = dspark_i8_bf16(od.x);
+                        A1.thread_elements()[0] = dspark_i8_bf16(ev.y); A1.thread_elements()[1] = dspark_i8_bf16(od.y);
+                        A2.thread_elements()[0] = dspark_i8_bf16(ev.z); A2.thread_elements()[1] = dspark_i8_bf16(od.z);
+                        A3.thread_elements()[0] = dspark_i8_bf16(ev.w); A3.thread_elements()[1] = dspark_i8_bf16(od.w);
+                        simdgroup_multiply_accumulate(part1, A0, B0, part1); simdgroup_multiply_accumulate(part1, A1, B1, part1);
+                        simdgroup_multiply_accumulate(part1, A2, B2, part1); simdgroup_multiply_accumulate(part1, A3, B3, part1);
+                    }
+                }
+                acc0.thread_elements()[0] = fma(sc0, part0.thread_elements()[0], acc0.thread_elements()[0]);
+                acc0.thread_elements()[1] = fma(sc0, part0.thread_elements()[1], acc0.thread_elements()[1]);
+                if (has1) {
+                    acc1.thread_elements()[0] = fma(sc1, part1.thread_elements()[0], acc1.thread_elements()[0]);
+                    acc1.thread_elements()[1] = fma(sc1, part1.thread_elements()[1], acc1.thread_elements()[1]);
+                }
+            }
+        }
+        if (fm < v0) {
+            const int orow = nb0 + fm;
+            if (fn < Q_ROWS) out[size_t(fn) * uint(N) + uint(orow)] = static_cast<bfloat16_t>(acc0.thread_elements()[0]);
+            if (fn + 1 < Q_ROWS) out[size_t(fn + 1) * uint(N) + uint(orow)] = static_cast<bfloat16_t>(acc0.thread_elements()[1]);
+        }
+        if (has1 && fm < v1) {
+            const int orow = nb1 + fm;
+            if (fn < Q_ROWS) out[size_t(fn) * uint(N) + uint(orow)] = static_cast<bfloat16_t>(acc1.thread_elements()[0]);
+            if (fn + 1 < Q_ROWS) out[size_t(fn + 1) * uint(N) + uint(orow)] = static_cast<bfloat16_t>(acc1.thread_elements()[1]);
+        }
         """, header: metalHeader)
 
     /// Fused post-verify speculation preamble + 4-way feature mix & RMSNorm (eliminates the
@@ -3878,15 +4049,40 @@ public final class Inkling2DSparkModel: Module {
                     ],
                     outputDTypes: [.float32, .float32, .float32])
             }
-            let mergeSG = qRows * c.numAttentionHeads
-            let attendedFlat = Self.runCached(9, qRows, c.numAttentionHeads, c.headDim, sk, part) {
-                Self.sdpaMergeKernel.prepare(
-                    template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk)],
-                    grid: (((mergeSG + 3) / 4) * 128, 1, 1), threadGroup: (128, 1, 1),
-                    outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
-                    outputDTypes: [.bfloat16])
-            }[0]
-            let attended = projectO(layer: index, attendedFlat)
+            let attended: MLXArray
+            if index < derivedLayers.count, let oQ = derivedLayers[index].o,
+                qRows >= 1, qRows <= 4, dtype == .bfloat16,
+                (oQ.fastKind == 6 || oQ.fastKind == 7 || oQ.fastKind == 8 || oQ.fastKind == 9),
+                oQ.inFeatures == c.numAttentionHeads * c.headDim,
+                qRows * oQ.inFeatures * 2 <= 16 * 1024
+            {
+                let tiled = (oQ.fastKind == 9 || oQ.fastKind == 7)
+                let tgs = (oQ.outFeatures + 127) / 128
+                let flags = (sk << 5) | (oQ.bits << 1) | (tiled ? 1 : 0)
+                attended = Self.runCached(
+                    32, qRows, c.numAttentionHeads, oQ.outFeatures, flags,
+                    [part[0], part[1], part[2], oQ.weight, oQ.scales]
+                ) {
+                    Self.sdpaMergeOProjKernel.prepare(
+                        template: [
+                            ("QH", c.numAttentionHeads), ("SPLIT_K", sk), ("Q_ROWS", qRows),
+                            ("K", oQ.inFeatures), ("N", oQ.outFeatures),
+                            ("Q_BITS", oQ.bits), ("TILED", tiled),
+                        ],
+                        grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [[1, qRows, oQ.outFeatures]], outputDTypes: [.bfloat16])
+                }[0]
+            } else {
+                let mergeSG = qRows * c.numAttentionHeads
+                let attendedFlat = Self.runCached(9, qRows, c.numAttentionHeads, c.headDim, sk, part) {
+                    Self.sdpaMergeKernel.prepare(
+                        template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk)],
+                        grid: (((mergeSG + 3) / 4) * 128, 1, 1), threadGroup: (128, 1, 1),
+                        outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
+                        outputDTypes: [.bfloat16])
+                }[0]
+                attended = projectO(layer: index, attendedFlat)
+            }
             let resCur = isTrim ? residual[0..., 1 ... qRows, 0...] : residual
             (h, residual) = addNorm(attended, resCur, layer.postAttentionNorm.weight)
             x = forwardMLP(layer: index, h)
