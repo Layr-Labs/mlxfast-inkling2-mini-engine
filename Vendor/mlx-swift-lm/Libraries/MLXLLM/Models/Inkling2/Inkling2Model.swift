@@ -108,6 +108,18 @@ public final class Inkling2TextModel: Module {
     /// and verification (`Inkling2RowExact.active`).
     static let earlyEvaluationStride = 4
 
+    /// Row-exact steps (decode steps, verify windows) also submit the trunk
+    /// after each of their first N visits, so the GPU gets target work one
+    /// visit of host build after the step starts instead of one stride.
+    /// Evaluation order only; values never depend on the partitioning.
+    /// `DARKBLOOM_INKLING2_EARLY_EVAL_FIRST` (0 to 3): 1 by default (visit 1);
+    /// 0 keeps the stride alone.
+    static let earlyEvaluationFirst: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EARLY_EVAL_FIRST"]
+        guard let value = raw.flatMap({ Int($0) }), (0 ... 3).contains(value) else { return 1 }
+        return value
+    }()
+
     /// Enlarged command-buffer limits for prefill submissions so prompt chunks
     /// do not commit every layer at MLX's 40 MB default or stall on the
     /// ten-command-buffer in-flight cap.
@@ -126,6 +138,7 @@ public final class Inkling2TextModel: Module {
         var blocks: [MLXArray] = []
         let rowExact = Inkling2RowExact.active
         let isLongPrefill = !rowExact && inputs.dim(1) > 16
+        let firstVisits = rowExact ? Self.earlyEvaluationFirst : 0
 
         func run(_ layer: Int, pass: Int, messages: MLXArray?) {
             if capture.contains(visit) { captured[visit] = hidden }
@@ -140,7 +153,9 @@ public final class Inkling2TextModel: Module {
             // Hand the partial trunk to the GPU every few visits while the
             // host builds the rest of the graph. Evaluation order only.
             if rowExact {
-                if visit % Self.earlyEvaluationStride == 0, visit < c.visitCount {
+                if visit < c.visitCount,
+                    visit % Self.earlyEvaluationStride == 0 || visit <= firstVisits
+                {
                     asyncEval(hidden)
                 }
             } else if isLongPrefill, visit == 8, visit < c.visitCount {
