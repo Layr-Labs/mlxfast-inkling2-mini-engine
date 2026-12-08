@@ -1,3 +1,4 @@
+// Derived from submission 113d113c-9b7c-49ba-8c4a-9757bcb36317's Inkling2CBv2.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 on the CBv2 paged engine. Each sequence owns 48 slots (pass 1 of
 // every stored layer, then passes 2 and 3 of the loop layers): 8 full and 40
 // sliding-window paged K/V layers, and per slot four short-convolution states
@@ -138,6 +139,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private var gatheredSlots: [PackedConvSlot?]
     private var zeroSingleRowSlot: PackedConvSlot?
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
+    // The current prefill visit stages this together with its two post-convolution states.
+    private var packedPrefillKV: (slot: Int, conv: MLXArray)?
     private(set) var stagedRoots: [MLXArray] = []
     private(set) var flushedStagedRootCount = 0
     private var pendingFlushSlots: [Int] = []
@@ -253,13 +256,54 @@ final class Inkling2EngineStepState: Inkling2StepState {
         } catch { preconditionFailure("Inkling2 CBv2 recurrent stage failed at slot \(slot): \(error)") }
     }
 
+    var allowsPackedPrefillKV: Bool {
+        isLongPrefill && !capturesPositions && recurrentState.count == 1
+    }
+
+    func setPackedPrefillKV(slot: Int, conv: MLXArray) {
+        precondition(allowsPackedPrefillKV && packedPrefillKV == nil && outputs[slot] == nil)
+        precondition(
+            conv.dtype == dtype && conv.shape == [
+                1, configuration.convKernelSize - 1,
+                2 * configuration.kvHeads * configuration.headDim,
+            ])
+        packedPrefillKV = (slot, conv)
+    }
+
+    func prefillAttentionStateForPackedSSM(slot: Int) -> MLXArray? {
+        guard isLongPrefill, !capturesPositions, let all = outputs[slot], all[.postMLP] == nil else { return nil }
+        if let packed = packedPrefillKV {
+            guard packed.slot == slot else { return nil }
+        } else {
+            guard all[.key] != nil, all[.value] != nil else { return nil }
+        }
+        return all[.postAttention]?.state
+    }
+
+    func stagePrefillPackedSSM(slot: Int, ssm: MLXArray, length: Int) {
+        let all = outputs.removeValue(forKey: slot)!
+        let packed = packedPrefillKV
+        precondition(packed == nil || packed?.slot == slot)
+        packedPrefillKV = nil
+        let conv = packed?.conv
+            ?? concatenated([all[.key]!.state, all[.value]!.state], axis: -1).asType(dtype)
+        stagePackedConvStates(slot: slot, conv: conv, ssm: ssm, length: length)
+    }
+
     func setConvState(slot: Int, _ kind: Inkling2ConvKind, _ state: MLXArray, input: MLXArray) {
+        let packed = packedPrefillKV
+        if let packed {
+            precondition(packed.slot == slot && (kind == .postAttention || kind == .postMLP))
+        }
         outputs[slot, default: [:]][kind] = (state, input)
-        guard let all = outputs[slot], all.count == Inkling2ConvKind.allCases.count else { return }
+        let required = packed == nil ? Inkling2ConvKind.allCases.count : 2
+        guard let all = outputs[slot], all.count == required else { return }
         outputs[slot] = nil
+        packedPrefillKV = nil
         do {
             if capturesPositions { try stageCaptured(slot: slot, all); return }
-            let conv = concatenated([all[.key]!.state, all[.value]!.state], axis: -1).asType(dtype)
+            let conv = packed?.conv
+                ?? concatenated([all[.key]!.state, all[.value]!.state], axis: -1).asType(dtype)
             let ssm = concatenated([all[.postAttention]!.state, all[.postMLP]!.state], axis: -1).asType(dtype)
             let single = recurrentState.count == 1
             for (row, ev) in recurrentState.enumerated() {

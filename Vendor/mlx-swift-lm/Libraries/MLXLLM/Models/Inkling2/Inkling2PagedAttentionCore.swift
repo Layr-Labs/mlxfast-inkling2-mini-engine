@@ -1,3 +1,4 @@
+// Derived from submission 113d113c-9b7c-49ba-8c4a-9757bcb36317's Inkling2PagedAttentionCore.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Copyright © 2026 Eigen Labs.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -127,11 +128,19 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 kernel: Self.kernel(
                     queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
                     dtype: keys.dtype, headDim: keys.dim(3),
-                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window))
+                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window),
+                // Bound (unlimited outside row-limited rounds) for every batch-1 window, so
+                // one pipeline serves both.
+                liveRows: Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
+                    && !inputs.isPrefill ? Inkling2RowSkip.rows : nil)
             return (result.output, result.writeFence)
         }
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
     }
+
+    /// `DARKBLOOM_INKLING2_ATTN_DEAD_TILE=0` computes every row of a row-limited window.
+    static let skipDeadTiles =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_DEAD_TILE"] != "0"
 
     /// Prefill chunks run on the neural accelerators when the GPU has them:
     /// every prompt chunk (`isPrefill`, any length), and, for callers that do

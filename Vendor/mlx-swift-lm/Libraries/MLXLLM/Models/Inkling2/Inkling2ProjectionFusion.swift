@@ -1,3 +1,4 @@
+// Derived from submission 113d113c-9b7c-49ba-8c4a-9757bcb36317's Inkling2ProjectionFusion.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 attention projection stage after the products, fused for prefill.
 // Reference: transformers PR 51050 `modeling_inkling2_loop.py` (Apache-2.0).
 import Foundation
@@ -15,6 +16,11 @@ enum Inkling2ProjectionFusion {
     static let prepAllEnabled: Bool = {
         let r = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREP_ALL"]?.lowercased()
         return r.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static let packedPrefillKVEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_KV"]?
+            .lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? true
     }()
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { (override ?? enabled) && Inkling2Fused.active }
@@ -148,6 +154,18 @@ enum Inkling2ProjectionFusion {
             (kPrev, vPrev) = (d, d)
         }
 
+        let packedEngine: Inkling2EngineStepState? =
+            if packedPrefillKVEnabled, Inkling2PrefillStep.active, Inkling2Diagnostics.section == nil,
+                b == 1, l > 16, let engine = state as? Inkling2EngineStepState,
+                engine.allowsPackedPrefillKV, engine.dtype == dtype,
+                kernel == engine.configuration.convKernelSize,
+                kvC == engine.configuration.kvHeads * engine.configuration.headDim
+            {
+                engine
+            } else {
+                nil
+            }
+        let packed = packedEngine != nil
         let bt = 8, nsg = 4, chunks = (l + bt - 1) / bt
         let tgs = (b * chunks * (qHeads + 2 * kvHeads) + nsg - 1) / nsg
         let divB = bits(sqrt(Float(isDyn ? 2 * kernel + 1 : kernel + 1)))
@@ -159,21 +177,27 @@ enum Inkling2ProjectionFusion {
             ("NEPS", epsB), ("CEPS", bits(clipEpsilon)), ("INV", bits(1 / Float(wideRow))),
             ("DIV", divB), ("FLR", floorB), ("ALP", alphaB),
         ]
-        let key = Key(kind: 4, types: [dtype, qs.dtype, kTaps.dtype, kDyn.dtype],
+        let key = Key(kind: packed ? 5 : 4, types: [dtype, qs.dtype, kTaps.dtype, kDyn.dtype],
                       values: [qHeads, kvHeads, kernel, b, l, (isDyn ? 2 : 0) | (hasPrev ? 1 : 0), tauMode, qThrB, rThrB, kThrB, epsB, floorB, alphaB])
         let launch = launches.launch(key) {
-            prepAllKernel.prepare(
+            let kernelVariant = packed ? prepAllPackedKVKernel : prepAllKernel
+            var shapes = [
+                [b, l, qHeads, wideRow], [b, l, qHeads, rDim], [b, l, qHeads],
+                [b, l, kvHeads, wideRow], [b, kernel - 1, packed ? 2 * kvC : kvC],
+                [b, l, kvHeads, wideRow],
+            ]
+            if !packed { shapes.append([b, kernel - 1, kvC]) }
+            return kernelVariant.prepare(
                 template: tpl, grid: (tgs * nsg * 32, 1, 1), threadGroup: (nsg * 32, 1, 1),
-                outputShapes: [
-                    [b, l, qHeads, wideRow], [b, l, qHeads, rDim], [b, l, qHeads],
-                    [b, l, kvHeads, wideRow], [b, kernel - 1, kvC],
-                    [b, l, kvHeads, wideRow], [b, kernel - 1, kvC],
-                ],
-                outputDTypes: [dtype, dtype, dtype, dtype, dtype, dtype, dtype])
+                outputShapes: shapes, outputDTypes: Array(repeating: dtype, count: shapes.count))
         }
         let out = launch([qx, qs, rx, rs, sx, tauValues, kx, kPrev, kTaps, kDyn, vx, vPrev, vTaps, vDyn])
-        state.setConvState(slot: slot, .key, out[4], input: kx)
-        state.setConvState(slot: slot, .value, out[6], input: vx)
+        if let packedEngine {
+            packedEngine.setPackedPrefillKV(slot: slot, conv: out[4])
+        } else {
+            state.setConvState(slot: slot, .key, out[4], input: kx)
+            state.setConvState(slot: slot, .value, out[6], input: vx)
+        }
         return (out[0], out[1], out[2], out[3], out[5])
     }
 
@@ -346,11 +370,19 @@ if (D%4==0&&((out&3)==0)&&((reinterpret_cast<ulong>(y)&(sizeof(vec<T,4>)-1ul))==
 } else { for (int i=0;i<D;++i) { T r=static_cast<T>(v[i]*f); if (TAU!=0) r=static_cast<T>(float(r)*tv); y[out+i]=r; } }
 """#, header: header, ensureRowContiguous: false)
 
-    static let prepAllKernel = MLXFast.metalKernel(
-        name: "inkling2_projection_prep_all",
-        inputNames: ["qx", "qs", "rx", "rs", "sx", "pos", "kx", "kprev", "ktaps", "kdyn", "vx", "vprev", "vtaps", "vdyn"],
-        outputNames: ["qy", "ry", "sy", "ky", "knext", "vy", "vnext"],
-        source: #"""
+    static let prepAllKernel = makePrepAllKernel(packedHistory: false)
+    static let prepAllPackedKVKernel = makePrepAllKernel(packedHistory: true)
+
+    private static func makePrepAllKernel(packedHistory: Bool) -> MLXFast.MLXFastKernel {
+        let historyPointer = packedHistory ? "knext + (isV ? HKV * 128 : 0)" : "isV?vnext:knext"
+        let historyChannels = packedHistory ? "2 * HKV * 128" : "HKV*128"
+        var outputNames = ["qy", "ry", "sy", "ky", "knext", "vy"]
+        if !packedHistory { outputNames.append("vnext") }
+        return MLXFast.metalKernel(
+            name: packedHistory ? "inkling2_projection_prep_all_packed_kv" : "inkling2_projection_prep_all",
+            inputNames: ["qx", "qs", "rx", "rs", "sx", "pos", "kx", "kprev", "ktaps", "kdyn", "vx", "vprev", "vtaps", "vdyn"],
+            outputNames: outputNames,
+            source: #"""
 #pragma clang fp contract(off)
 int lane=int(thread_index_in_simdgroup), chunks=(L+BT-1)/BT;
 constexpr int STREAMS=HQ+2*HKV;
@@ -392,7 +424,7 @@ if (s<HQ) {
     int kv=s-HQ; bool isV=(kv>=HKV); int head=isV?(kv-HKV):kv;
     const device T* x=isV?vx:kx; const device T* prev=isV?vprev:kprev;
     const device TW* taps=isV?vtaps:ktaps; const device Q* dyn=isV?vdyn:kdyn;
-    device T* y=isV?vy:ky; device T* next=isV?vnext:knext;
+    device T* y=isV?vy:ky; device T* next=\#(historyPointer);
     int64_t xs0=kx_strides[0], xs1=kx_strides[1];
     int c0=head*128+lane*4; int64_t xb=int64_t(b)*xs0+c0;
     bool vecX=((xb&3)==0)&&((xs1&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<T,4>)-1ul))==0ul);
@@ -434,9 +466,10 @@ if (s<HQ) {
         _Pragma("clang loop unroll(full)") for (int j=0;j<HM-1;++j) winT[j]=winT[j+1];
         winT[HM-1]=xcur;
     }
-    if (tEnd==L) { _Pragma("clang loop unroll(full)") for (int r=0;r<HM;++r) *(device vec<T,4>*)(next+(int64_t(b)*HM+r)*(HKV*128)+c0)=winT[r]; }
+    if (tEnd==L) { _Pragma("clang loop unroll(full)") for (int r=0;r<HM;++r) *(device vec<T,4>*)(next+(int64_t(b)*HM+r)*(\#(historyChannels))+c0)=winT[r]; }
 }
 """#, header: header, ensureRowContiguous: false)
+    }
 
     static let convolutionKernel = MLXFast.metalKernel(
         name: "inkling2_projection_convolution", inputNames: ["x", "prev", "taps", "dyn"],
