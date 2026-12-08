@@ -119,15 +119,39 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                             itemCount: $0.itemCount)
                     }, tables: pages.tables, writeFence: pages.writeFence)
             }
+            let selectedKernel = Self.kernel(
+                queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
+                dtype: keys.dtype, headDim: keys.dim(3),
+                relativeWidth: inputs.relativeProjection.dim(0), window: pages.window)
+            let canGateInKernel: Bool
+            if selectedKernel == .prefill, inputs.outputGate != nil {
+                if case .segments(let segs) = cache.storage { canGateInKernel = segs.count <= 14 }
+                else { canGateInKernel = true }
+            } else {
+                canGateInKernel = false
+            }
+            let lr: MLXArray? =
+                (Inkling2RowSkip.enabled && b == 1 && l > 1
+                    && l <= Inkling2PagedAttention.splitMaximumQueries
+                    && selectedKernel == .automatic)
+                ? Inkling2RowSkip.rows : nil
             let result = Inkling2PagedAttention.attend(
                 queries: queries, newKeys: keys, newValues: values,
                 relativeStates: inputs.relativeStates, proj: inputs.relativeProjection,
                 sinks: sinks, cache: cache, plan: plan, write: pages.writesTokens,
                 layout: .tokenMajor,
-                kernel: Self.kernel(
-                    queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
-                    dtype: keys.dtype, headDim: keys.dim(3),
-                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window))
+                kernel: selectedKernel,
+                outputGate: canGateInKernel ? inputs.outputGate : nil,
+                liveRows: lr)
+            if !canGateInKernel, let gate = inputs.outputGate {
+                let gated =
+                    Inkling2StageFusion.outputGate(result.output, gate: gate)
+                    ?? (Inkling2Fused.active
+                        ? Inkling2Fused.outputGate(result.output, gate: gate)
+                        : (result.output.asType(.float32) * sigmoid(gate.asType(.float32)))
+                            .asType(result.output.dtype))
+                return (gated, result.writeFence)
+            }
             return (result.output, result.writeFence)
         }
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
@@ -149,6 +173,16 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             && relativeWidth <= 16 && (window == nil || slidingPrefillOnAccelerators)
         return accelerated && (prefill || queries > Inkling2PagedAttention.splitMaximumQueries)
             ? .prefill : .automatic
+    }
+
+    static func canFuseOutputGate(
+        queries: Int, prefill: Bool, dtype: DType, headDim: Int, relativeWidth: Int, window: Int?,
+        gate: MLXArray?
+    ) -> Bool {
+        guard let gate, gate.dtype == dtype else { return false }
+        return kernel(
+            queries: queries, prefill: prefill, writes: false, dtype: dtype, headDim: headDim,
+            relativeWidth: relativeWidth, window: window) == .prefill
     }
 
     /// Calls over more segments than one dispatch binds run one split
