@@ -1171,6 +1171,62 @@ if (tid < OUTS * SK) {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN"] != "0"
     static let mixDownMultiRowEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_MULTI"] != "0"
+    /// Share each BF16 gate weight load across the three verification rows.
+    private static let splitMixDownEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SPLIT_MIXDOWN"] != "0"
+
+    private static func splitMixDownCovers(
+        _ gates: [Inkling2MessageGate], dtype: DType, rows: Int, hidden: Int
+    ) -> Bool {
+        let nn = gates.count
+        return splitMixDownEnabled && mixDownEnabled && mixDownMultiRowEnabled && referenceRounding
+            && rows == 3 && hidden == 2304 && (nn == 1 || nn == 3) && dtype == .bfloat16 && narrowOperands
+            && gemvSplitCovers(rows: 1, outputs: nn * 64, inputs: 2 * hidden, operand: dtype)
+            && gates.allSatisfy({ $0.down.dtype == dtype && $0.down.shape == [64, 2 * hidden] })
+    }
+
+    /// The same split-K FP32 FMA chains as `mixDownKernel`, with each weight reused across rows.
+    private static let sharedMixDownKernel = MLXFast.metalKernel(
+        name: "inkling2_shared_mix_down",
+        inputNames: ["pre", "dw0", "dw1", "dw2"], outputNames: ["out"],
+        source: """
+            const int tid = int(thread_position_in_grid.x);
+            const int col = tid / SK, sub = tid % SK, gate = col / RANK;
+            const device T* w = gate == 0 ? dw0 : gate == 1 ? dw1 : dw2;
+            const device uint4* wp = (const device uint4*)(w + size_t(col % RANK) * K);
+            const device uint4* xp = (const device uint4*)(pre + size_t(gate) * 3 * K);
+            float acc[3] = {0.0f, 0.0f, 0.0f};
+            #pragma clang loop unroll(disable)
+            for (int s = sub; s < K / 32; s += SK) {
+                uint4 cw[4];
+                #pragma unroll
+                for (int b = 0; b < 4; b++) cw[b] = wp[s * 4 + b];
+                #pragma unroll
+                for (int r = 0; r < 3; r++) {
+                    uint4 cx[4];
+                    #pragma unroll
+                    for (int b = 0; b < 4; b++) cx[b] = xp[r * (K / 8) + s * 4 + b];
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        #pragma unroll
+                        for (int b = 0; b < 4; b++) {
+                            const float2 wv = ink2_unpack_pair16<T>(cw[b][j]);
+                            const float2 xv = ink2_unpack_pair16<T>(cx[b][j]);
+                            acc[r] = fma(wv.x, xv.x, acc[r]);
+                            acc[r] = fma(wv.y, xv.y, acc[r]);
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 3; r++) {
+                const float v = acc[r];
+                float total = v;
+                for (int i = 1; i < SK; i++) total += simd_shuffle_down(v, ushort(i));
+                if (sub == 0) out[size_t(r) * NTOT + col] = static_cast<T>(total);
+            }
+            """,
+        header: header)
 
     static func rowMixDown(
         partial: MLXArray?,
@@ -1198,6 +1254,10 @@ if (tid < OUTS * SK) {
         guard rank % outs == 0, (outs * sk) % 32 == 0, outs * sk <= rowThreads,
             gemvSplitCovers(rows: 1, outputs: nn * rank, inputs: k, operand: opt)
         else { return nil }
+        // The split path uses the gate inputs from `rowMix`.
+        if splitMixDownCovers(gates, dtype: dtype, rows: rows, hidden: hidden) {
+            return nil
+        }
         let s = blocks.count + 1, nq = queries.map { $0.ndim == 1 ? 1 : $0.dim(0) } ?? 0
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32
         let downType: DType = referenceRounding ? dtype : .float32
@@ -2023,6 +2083,31 @@ extension Inkling2Kernels {
         return launch(inp)
     }
 
+    private static func messageGateDown(
+        _ gates: [Inkling2MessageGate], pre: MLXArray, dtype: DType, rows: Int, hidden: Int,
+        launchCache: LocalLaunchCache?
+    ) -> MLXArray? {
+        let nn = gates.count, k = 2 * hidden
+        if splitMixDownCovers(gates, dtype: dtype, rows: rows, hidden: hidden),
+            pre.dtype == dtype, pre.shape == [nn, rows, k]
+        {
+            let rank = gates[0].down.dim(0), total = nn * rank
+            let sk = segmentedSplitK(k, outputs: total)
+            let key = LaunchKey(kernel: 65, dtype: dtype, a: k, b: total, c: rank)
+            let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
+                sharedMixDownKernel.prepare(
+                    template: [("T", dtype), ("K", k), ("RANK", rank), ("NTOT", total), ("SK", sk)],
+                    grid: (total * sk, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[rows, total]], outputDTypes: [dtype])
+            }
+            return launch([pre, gates[0].down, gates[min(1, nn - 1)].down, gates[nn - 1].down])[0]
+        }
+        return segmentedProduct(
+            (0 ..< nn).map { plane(pre, $0) },
+            gates.enumerated().map { Segment(input: $0.offset, weight: $0.element.down) },
+            outType: referenceRounding ? dtype : .float32)
+    }
+
     private static func messageGatesPartial(
         _ gates: [Inkling2MessageGate], pre: MLXArray?, down precomputed: MLXArray? = nil,
         hg: MLXArray, messages: MLXArray, msg0: Int, norms: [MLXArray], dtype: DType, rows: Int, hidden: Int,
@@ -2037,7 +2122,7 @@ extension Inkling2Kernels {
             gateType = list[0].dtype; guard list.allSatisfy({ $0.dtype == gateType }) else { return nil }; fg = list
         }
         guard let down = precomputed ?? pre.flatMap({ pre in
-            segmentedProduct((0 ..< nn).map { plane(pre, $0) }, gates.enumerated().map { Segment(input: $0.offset, weight: $0.element.down) }, outType: referenceRounding ? dtype : .float32)
+            messageGateDown(gates, pre: pre, dtype: dtype, rows: rows, hidden: hidden, launchCache: launchCache)
         }) else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current, args = [down, hg, messages] + fg
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
@@ -2079,7 +2164,7 @@ extension Inkling2Kernels {
         }
         guard rows * rank * 4 <= 16 * 1024 else { return nil }
         guard let down = precomputed ?? pre.flatMap({ pre in
-            segmentedProduct((0 ..< nn).map { plane(pre, $0) }, gates.enumerated().map { Segment(input: $0.offset, weight: $0.element.down) }, outType: referenceRounding ? dtype : .float32)
+            messageGateDown(gates, pre: pre, dtype: dtype, rows: rows, hidden: hidden, launchCache: launchCache)
         }) else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
