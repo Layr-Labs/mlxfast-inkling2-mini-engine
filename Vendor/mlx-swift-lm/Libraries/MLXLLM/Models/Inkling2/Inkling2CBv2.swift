@@ -426,7 +426,12 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
     public func cbv2Forward(
         _ tokens: MLXArray, caches: [KVCache], recurrentState: [CBv2RecurrentStateEvaluation]
     ) -> MLXArray {
-        cbv2Forward(tokens, caches: caches, recurrentState: recurrentState, positionIds: nil)
+        // Only the last position's logits leave a whole-prompt forward.
+        let finalLayer: Int? =
+            tokens.dim(1) > Self.promptHeadRows ? configuration.text.hiddenLayers - 1 : nil
+        return Inkling2PromptTail.$finalLayer.withValue(finalLayer) {
+            cbv2Forward(tokens, caches: caches, recurrentState: recurrentState, positionIds: nil)
+        }
     }
 
     public func cbv2Forward(
