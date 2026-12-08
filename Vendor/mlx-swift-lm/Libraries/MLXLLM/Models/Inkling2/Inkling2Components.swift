@@ -230,16 +230,18 @@ final class Inkling2MessageGate: Module {
                 [Inkling2Math.unweightedRMSNorm(h), Inkling2Math.unweightedRMSNorm(m)], axis: -1
             ).asType(down.dtype)
         }
-        let g = Inkling2RowExact.matmul(mixed, transposedWeight: down).asType(.float32)
+        let gRaw = Inkling2RowExact.matmul(mixed, transposedWeight: down)
         let fl: MLXArray
         let gl: MLXArray
         if Inkling2Fused.concatenationActive, let fused = _fused.weight {
             // Inkling2StageFusion: both products and the tail in one kernel, same bits.
-            if let y = Inkling2StageFusion.messageGate(g, fused: fused, h: h, m: m) { return y }
+            if let y = Inkling2StageFusion.messageGate(gRaw, fused: fused, h: h, m: m) { return y }
+            let g = gRaw.asType(.float32)
             let both = Inkling2RowExact.fp32Rows(g, fused)
             let rows = forget.dim(0)
             (fl, gl) = (both[.ellipsis, ..<rows], both[.ellipsis, rows...])
         } else {
+            let g = gRaw.asType(.float32)
             fl = Inkling2RowExact.fp32Rows(g, forget)
             gl = Inkling2RowExact.fp32Rows(g, gain)
         }
