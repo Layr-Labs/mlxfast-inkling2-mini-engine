@@ -4,6 +4,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import os
 
 /// The CBv2 attention core on `Inkling2PagedAttention`: the step's tokens and
 /// the slot's pages go to the paged kernel, which also writes decode and
@@ -16,7 +17,7 @@ import MLXLMCommon
 /// behind `lock`. The kernel, launch and segment-offset caches it calls into
 /// have their own locks.
 public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     /// Plans of the current step, keyed by engine (the layer caches' pool) and
     /// row geometry: one engine's 48 slot calls of a step share two (sliding
     /// and full). A plan is immutable once stored, but its fused workspace is
@@ -24,6 +25,8 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
     /// within one engine (each call depends on the one before) and not across
     /// engines, so engines never share a plan. Guarded by `lock`.
     private var plans: [PlanKey: Inkling2PagedAttention.Plan] = [:]
+    private var lastSingleSliding: (SinglePlanKey, Inkling2PagedAttention.Plan)?
+    private var lastSingleFull: (SinglePlanKey, Inkling2PagedAttention.Plan)?
     /// Persistent per-(engine, windowKind) fused workspaces so incrementing
     /// `queryStart` across decode steps never reallocates or re-zeros buffers.
     private struct WorkspaceKey: Hashable {
@@ -33,6 +36,16 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
     private var workspaces: [WorkspaceKey: Inkling2PagedAttention.FusedWorkspace] = [:]
     /// Live plans kept: two per engine per step, so a few engines fit.
     static let planCapacity = 16
+
+    private struct SinglePlanKey: Equatable {
+        let engine: ObjectIdentifier
+        let queryStart: Int
+        let base: Int
+        let tableLength: Int
+        let queries: Int
+        let window: Int?
+        let scale: Float
+    }
 
     private struct PlanKey: Hashable {
         let engine: ObjectIdentifier
@@ -154,11 +167,48 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         engine: ObjectIdentifier, _ rows: [CBv2ModelAttentionPages.Row], queries: Int,
         window: Int?, scale: Float
     ) -> Inkling2PagedAttention.Plan {
+        let isFull = window == nil
+        let wsKey = WorkspaceKey(engine: engine, isFull: isFull)
+        if rows.count == 1 {
+            let r0 = rows[0]
+            let sKey = SinglePlanKey(
+                engine: engine, queryStart: r0.queryStart, base: r0.base,
+                tableLength: r0.tableLength, queries: queries, window: window, scale: scale)
+            let (hit, ws): (Inkling2PagedAttention.Plan?, Inkling2PagedAttention.FusedWorkspace) =
+                lock.withLockUnchecked {
+                    if isFull, let last = lastSingleFull, last.0 == sKey {
+                        return (last.1, last.1.workspace)
+                    }
+                    if !isFull, let last = lastSingleSliding, last.0 == sKey {
+                        return (last.1, last.1.workspace)
+                    }
+                    if let existing = workspaces[wsKey] { return (nil, existing) }
+                    if workspaces.count >= Self.planCapacity {
+                        workspaces.removeAll(keepingCapacity: true)
+                    }
+                    let created = Inkling2PagedAttention.FusedWorkspace()
+                    workspaces[wsKey] = created
+                    return (nil, created)
+                }
+            if let hit { return hit }
+            let made = Inkling2PagedAttention.Plan(
+                rows: [.init(queryStart: r0.queryStart, base: r0.base, tableLength: r0.tableLength)],
+                queries: queries, window: window, scale: scale, workspace: ws)
+            return lock.withLockUnchecked {
+                if isFull {
+                    if let last = lastSingleFull, last.0 == sKey { return last.1 }
+                    lastSingleFull = (sKey, made)
+                } else {
+                    if let last = lastSingleSliding, last.0 == sKey { return last.1 }
+                    lastSingleSliding = (sKey, made)
+                }
+                return made
+            }
+        }
         let key = PlanKey(
             engine: engine, rows: rows, queries: queries, window: window, scale: scale)
-        let wsKey = WorkspaceKey(engine: engine, isFull: window == nil)
         let (cached, ws): (Inkling2PagedAttention.Plan?, Inkling2PagedAttention.FusedWorkspace) =
-            lock.withLock {
+            lock.withLockUnchecked {
                 if let hit = plans[key] { return (hit, hit.workspace) }
                 if let existing = workspaces[wsKey] { return (nil, existing) }
                 if workspaces.count >= Self.planCapacity { workspaces.removeAll(keepingCapacity: true) }
@@ -174,7 +224,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             rows: rows.map {
                 .init(queryStart: $0.queryStart, base: $0.base, tableLength: $0.tableLength)
             }, queries: queries, window: window, scale: scale, workspace: ws)
-        return lock.withLock {
+        return lock.withLockUnchecked {
             if let cached = plans[key] { return cached }
             if plans.count >= Self.planCapacity { plans.removeAll(keepingCapacity: true) }
             plans[key] = made

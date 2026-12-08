@@ -2,6 +2,7 @@
 // expert's weights are read once per step for every row routed to it.
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// One expert bank as stored: dense `[E, out, in]`, or the checkpoint's packed
 /// NVFP4 / MXFP8 bytes viewed as `uint32` with `uint8` block scales and, for
@@ -41,6 +42,29 @@ public struct Inkling2ExpertWeights {
 }
 
 extension Inkling2Kernels {
+    nonisolated(unsafe) private static let unlimitedLiveRows: MLXArray = {
+        let a = MLXArray([Int32(1 << 20)])
+        eval(a)
+        return a
+    }()
+
+    /// Active GPU row-limit scalar when row-skipping is enabled and a verify limit is bound,
+    /// or `unlimitedLiveRows` (`1 << 20`, never truncating any `ROWS` in `1...1024`) otherwise.
+    /// Always passing one scalar keeps a single Metal PSO across warmup and active verification.
+    static func liveRowsScalar(allowSkip: Bool = true) -> MLXArray {
+        guard allowSkip, Inkling2RowSkip.enabled, Inkling2Diagnostics.section == nil,
+            let limit = CBv2MTPVerificationRowLimit.current?.array
+        else { return unlimitedLiveRows }
+        return limit
+    }
+
+    private static func expertRoutingInputs(_ inputs: [MLXArray]) -> [MLXArray] {
+        guard Inkling2RowSkip.enabled else { return inputs }
+        var result = inputs
+        result.append(liveRowsScalar())
+        return result
+    }
+
     private static func rowLimitedKernel(
         name: String, inputNames: [String], outputNames: [String], source: String,
         header: String = "", mutableInputs: [String] = []
@@ -55,21 +79,27 @@ extension Inkling2Kernels {
         else { names.append("liveRows") }
         var body = source.replacingOccurrences(
             of: "const int assignments = idx_shape[0] * TOPK;",
-            with: "const int assignments = (idx_shape[0] == 3 && liveRows[0] < 3) ? 2 * TOPK : idx_shape[0] * TOPK;")
+            with: "const int assignments = min(int(idx_shape[0]), max(1, liveRows[0])) * TOPK;")
         body = body.replacingOccurrences(
-            of: "i < PAIRS;", with: "i < ((ROWS == 3 && liveRows[0] < 3) ? 2 * TOPK : PAIRS);")
+            of: "const int _lr = ROWS;",
+            with: "const int _lr = min(ROWS, max(1, liveRows[0]));")
+        body = body.replacingOccurrences(
+            of: "i < PAIRS;",
+            with: "i < (min(ROWS, max(1, liveRows[0])) * TOPK);")
         // The register plan: a skipped row's lanes hold no pair, so no work item counts them.
         body = body.replacingOccurrences(
             of: "const int myE = (lane < PAIRS) ?",
-            with: "const int myE = (lane < ((ROWS == 3 && liveRows[0] < 3) ? 2 * TOPK : PAIRS)) ?")
+            with: "const int myE = (lane < (min(ROWS, max(1, liveRows[0])) * TOPK)) ?")
         if name.contains("_down") {
-            // Exactly one y work item initializes the omitted pair outputs; no other
-            // work item writes them, and no skipped activation is ever read.
+            // Exactly one y work item initializes omitted pair outputs for rows `_lr ..< ROWS`.
             let zero = """
-                if (ROWS == 3 && liveRows[0] < 3 && threadgroup_position_in_grid.y == 0) {
-                    for (uint z = thread_position_in_grid.x; z < uint(TOPK * N);
+                const int _lr_z = min(ROWS, max(1, liveRows[0]));
+                if (_lr_z < ROWS && threadgroup_position_in_grid.y == 0) {
+                    const uint _zOff = uint(_lr_z * TOPK * N);
+                    const uint _zTotal = uint((ROWS - _lr_z) * TOPK * N);
+                    for (uint z = thread_position_in_grid.x; z < _zTotal;
                          z += threads_per_grid.x) {
-                        out[uint(2 * TOPK * N) + z] = T(0);
+                        out[_zOff + z] = T(0);
                     }
                 }
 
@@ -2050,7 +2080,7 @@ extension Inkling2Kernels {
         let blockForm = [1, 3, 4].contains(expertGroupBlockForm) ? expertGroupBlockForm : 2
 
         func inputs(_ bank: Inkling2ExpertWeights) -> [MLXArray] {
-            Inkling2RowSkip.routingInputs(
+            expertRoutingInputs(
                 [bank.weight, bank.scales ?? constants.byte, bank.globalScale ?? constants.one])
         }
         func template(_ bank: Inkling2ExpertWeights, n: Int, k: Int, pf: Int, shared: Bool = false)
@@ -2190,7 +2220,7 @@ extension Inkling2Kernels {
                             grid: (planThreads, 1, 1), threadGroup: (planThreads, 1, 1),
                             outputShapes: [[slots * 3], [pairs]], outputDTypes: [.int32, .int32])
                     }
-                    groupRouting = planLaunch(Inkling2RowSkip.routingInputs([idx]))
+                    groupRouting = planLaunch(expertRoutingInputs([idx]))
                 }
             }
             let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
@@ -2252,7 +2282,7 @@ extension Inkling2Kernels {
                     grid: (planThreads, 1, 1), threadGroup: (planThreads, 1, 1),
                     outputShapes: [[slots * 3], [pairs]], outputDTypes: [.int32, .int32])
             }
-            routing = planLaunch(Inkling2RowSkip.routingInputs([idx]))
+            routing = planLaunch(expertRoutingInputs([idx]))
         }
 
         let upTiles = (gateUp.outputs + tm * nsg - 1) / (tm * nsg)
@@ -2633,6 +2663,7 @@ extension Inkling2Kernels {
             const uint grp = threadgroup_position_in_grid.x;
             const int sg = int(simdgroup_index_in_threadgroup);
             const int lane = int(thread_index_in_simdgroup);
+            const int _lr = ROWS;
             if constexpr (MMA_BURST) {
                 constexpr int NITER = MMA_BURST ? ((K / 32) / SK) : 1;
                 const int ks = sg, nb0 = int(grp) * 8;
@@ -2642,10 +2673,10 @@ extension Inkling2Kernels {
                 const uint sh = (fm & 1) ? 16u : 0u;
                 const int sub = fn / 2, xoff = (fm / 2) * 8;
                 const uint wrow0 = uint(nb0 + fm);
-                const uint xBase = uint(min(sub, ROWS - 1)) * uint(K) + uint(xoff);
+                const uint xBase = uint(min(sub, _lr - 1)) * uint(K) + uint(xoff);
                 const uint baseLane = uint(lane) & ~9u;
-                const ushort s0L = ink2e_r_shuf_lane(baseLane, min(fn, ROWS - 1));
-                const ushort s1L = ink2e_r_shuf_lane(baseLane, min(fn + 1, ROWS - 1));
+                const ushort s0L = ink2e_r_shuf_lane(baseLane, min(fn, _lr - 1));
+                const ushort s1L = ink2e_r_shuf_lane(baseLane, min(fn + 1, _lr - 1));
                 const device uint4* wp = (const device uint4*)(w + size_t(wrow0) * K + sub * 8);
                 uint4 wb[NITER];
                 #pragma unroll
@@ -2671,7 +2702,7 @@ extension Inkling2Kernels {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 device atomic_float* scOut = reinterpret_cast<device atomic_float*>(logits);
                 device atomic_float* selOut = reinterpret_cast<device atomic_float*>(selection);
-                if (tid < uint(ROWS * 8)) {
+                if (tid < uint(_lr * 8)) {
                     const int nl = int(tid) % 8, c = int(tid) / 8, at = nl * 8 + c;
                     float xv = ink2_mma_buf[at];
                     #pragma unroll
@@ -2703,7 +2734,7 @@ extension Inkling2Kernels {
                 if (ink2_arrival[0] != uint(G - 1)) {
                     return;
                 }
-                if (sg < ROWS) {
+                if (sg < _lr) {
                     const int row = sg;
                     int e0 = lane, e1 = lane + 32, e2 = lane + 64, e3 = lane + 96;
                     const size_t base = size_t(row) * E;
@@ -2746,6 +2777,9 @@ extension Inkling2Kernels {
                         }
                         weights[row * TOPK + lane] = myPk / total * params[0];
                     }
+                } else if (sg < ROWS && lane < TOPK) {
+                    indices[sg * TOPK + lane] = 0u;
+                    weights[sg * TOPK + lane] = 0.0f;
                 }
             } else {
             const device uint4* wsrc = (const device uint4*)(w + size_t(grp) * OPG * K);
@@ -2769,10 +2803,10 @@ extension Inkling2Kernels {
             const int o = (int(tid) / SK) % OPG;
             const int sub = int(tid) % SK;
             const threadgroup uint4* wq = ink2_w + o * RQ;
-            for (int r0 = 0; r0 < ROWS; r0 += R_BATCH) {
+            for (int r0 = 0; r0 < _lr; r0 += R_BATCH) {
                 const int r = r0 + rLocal;
                 float a = 0.0f;
-                if (r < ROWS) {
+                if (r < _lr) {
                     const device uint4* xq = (const device uint4*)(x + size_t(r) * K);
                     for (int s = sub; s < K / 32; s += SK) {
                         uint4 w4[4];
@@ -2789,7 +2823,7 @@ extension Inkling2Kernels {
                     }
                 }
                 const float total = ink2e_chain_total<SK>(a);
-                if (r < ROWS && sub == 0) {
+                if (r < _lr && sub == 0) {
                     atomic_store_explicit(
                         &lg[size_t(r) * E + grp * OPG + o], total, memory_order_relaxed);
                 }
@@ -2813,6 +2847,13 @@ extension Inkling2Kernels {
             // Parallel simdgroup top-k select: up to NSG rows simultaneously, zero barriers.
             constexpr int EPL = (E + 31) / 32;
             for (int row = sg; row < ROWS; row += NSG) {
+                if (row >= _lr) {
+                    if (lane < TOPK) {
+                        indices[row * TOPK + lane] = 0u;
+                        weights[row * TOPK + lane] = 0.0f;
+                    }
+                    continue;
+                }
                 float score[EPL];
                 float sel[EPL];
                 #pragma unroll
@@ -2883,7 +2924,7 @@ extension Inkling2Kernels {
                         int myCnt = 0;
                         int myPosInE = 0;
                         #pragma clang loop unroll(disable)
-                        for (int k = 0; k < PAIRS; k++) {
+                        for (int k = 0; k < _lr * TOPK; k++) {
                             const int ek = simd_shuffle(myE, ushort(k));
                             if (ek == myE) {
                                 myCnt++;
@@ -3110,7 +3151,7 @@ extension Inkling2Kernels {
                     outputShapes: [[1, topK], [1, topK], [1, experts], [1, experts], [1], [1]],
                     outputDTypes: [.uint32, .float32, .float32, .float32, .int32, .int32])
             }
-            let out = launch(Inkling2RowSkip.routingInputs([
+            let out = launch(expertRoutingInputs([
                 x, w, router.bias.asType(.float32), constants.routeParams(router.routeScale),
                 counters,
             ]))
@@ -3192,7 +3233,7 @@ extension Inkling2Kernels {
         var routerInputs: [MLXArray] = [x, w, router.bias.asType(.float32)]
         routerInputs.append(constants.routeParams(router.routeScale))
         routerInputs.append(counters)
-        let out = launch(Inkling2RowSkip.routingInputs(routerInputs))
+        let out = launch(expertRoutingInputs(routerInputs))
         if planOn {
             fusedPlans.store(
                 indices: out[0], items: out[4], order: out[5],
