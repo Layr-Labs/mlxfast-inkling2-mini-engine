@@ -3412,13 +3412,22 @@ extension Inkling2Kernels {
         }
         Inkling2Diagnostics.routerIndices?(indices); Inkling2Diagnostics.routerSelection?(selection)
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
-        guard let expertOutputs = expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
-        else { preconditionFailure("Inkling2 fused layer: experts not covered") }
-
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil
+        // Steps of 2 to 8 rows may run postMLP in the down launch (the sliding or capture kernel's bits).
+        let downPost = b == 1 && convKernel == 4 && (2 ... 8).contains(l) && Inkling2Diagnostics.section == nil
+            ? Inkling2DownPostMLP(
+                indices: indices, weights: routeWeights, previous: postMLPPrev, convWeight: prep.postMLPConvFlat,
+                residual: residual, postAttnState: postAttnState, capture: capture, writeRT: writeRT,
+                referenceRounding: referenceRounding, dtype: dtype)
+            : nil
+        guard let expertOutputs = expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap, postMLP: downPost)
+        else { preconditionFailure("Inkling2 fused layer: experts not covered") }
+
         let finished: [MLXArray]
-        if b == 1, (!capture || l == 1), convKernel == 4, (1 ... 8).contains(l) {
+        if let fused = downPost?.finished {
+            finished = fused
+        } else if b == 1, (!capture || l == 1), convKernel == 4, (1 ... 8).contains(l) {
             let tg = l == 1 ? 128 : 32
             var postKey = LaunchKey(kernel: 63, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
             finished = lc.launch(postKey) {

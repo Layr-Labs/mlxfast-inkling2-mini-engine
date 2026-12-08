@@ -122,8 +122,8 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             let result = Inkling2PagedAttention.attend(
                 queries: queries, newKeys: keys, newValues: values,
                 relativeStates: inputs.relativeStates, proj: inputs.relativeProjection,
-                sinks: sinks, cache: cache, plan: plan, write: pages.writesTokens,
-                layout: .tokenMajor,
+                sinks: sinks, outputGate: inputs.outputGate, cache: cache, plan: plan,
+                write: pages.writesTokens, layout: .tokenMajor,
                 kernel: Self.kernel(
                     queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
                     dtype: keys.dtype, headDim: keys.dim(3),
@@ -131,10 +131,13 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 // Bound (unlimited outside row-limited rounds) for every batch-1 window, so
                 // one pipeline serves both.
                 liveRows: Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
-                    && !inputs.isPrefill ? Inkling2RowSkip.rows : nil)
+                    && !inputs.isPrefill ? Inkling2RowSkip.rows : nil,
+                prefillLayout: inputs.prefillLayout)
             return (result.output, result.writeFence)
         }
-        return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+        if let output { return output }
+        let zeros = MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+        return inputs.outputGate.map { Inkling2StageFusion.applyOutputGate(zeros, gate: $0) } ?? zeros
     }
 
     /// `DARKBLOOM_INKLING2_ATTN_DEAD_TILE=0` computes every row of a row-limited window.

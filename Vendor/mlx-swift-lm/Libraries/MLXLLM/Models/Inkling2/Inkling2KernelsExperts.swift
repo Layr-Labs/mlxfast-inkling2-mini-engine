@@ -41,6 +41,34 @@ public struct Inkling2ExpertWeights {
     }
 }
 
+/// The `postMLP` operands of a one-sequence step of 2 to 8 rows (`KS == 4`) for the fused
+/// down + postMLP launch. `finished` holds `postMLP`'s `[out, rt, sn]` when the launch ran.
+final class Inkling2DownPostMLP {
+    let indices, weights, previous, convWeight, residual, postAttnState: MLXArray
+    let capture, writeRT, referenceRounding: Bool
+    let dtype: DType
+    var finished: [MLXArray]?
+
+    init(
+        indices: MLXArray, weights: MLXArray, previous: MLXArray, convWeight: MLXArray,
+        residual: MLXArray, postAttnState: MLXArray, capture: Bool, writeRT: Bool,
+        referenceRounding: Bool, dtype: DType
+    ) {
+        self.indices = indices
+        self.weights = weights
+        self.previous = previous
+        self.convWeight = convWeight
+        self.residual = residual
+        self.postAttnState = postAttnState
+        self.capture = capture
+        self.writeRT = writeRT
+        self.referenceRounding = referenceRounding
+        self.dtype = dtype
+    }
+
+    var launchBits: Int { (capture ? 1 : 0) + (writeRT ? 2 : 0) + (referenceRounding ? 4 : 0) }
+}
+
 extension Inkling2Kernels {
     nonisolated(unsafe) private static let unlimitedLiveRows: MLXArray = {
         let a = MLXArray([Int32(1 << 20)])
@@ -67,12 +95,13 @@ extension Inkling2Kernels {
 
     private static func rowLimitedKernel(
         name: String, inputNames: [String], outputNames: [String], source: String,
-        header: String = "", mutableInputs: [String] = []
+        header: String = "", mutableInputs: [String] = [], ensureRowContiguous: Bool = true
     ) -> MLXFast.MLXFastKernel {
         guard Inkling2RowSkip.enabled else {
             return MLXFast.metalKernel(
                 name: name, inputNames: inputNames, outputNames: outputNames,
-                source: source, header: header, mutableInputs: mutableInputs)
+                source: source, header: header, ensureRowContiguous: ensureRowContiguous,
+                mutableInputs: mutableInputs)
         }
         var names = inputNames
         if let cap = names.firstIndex(of: "caps") { names.insert("liveRows", at: cap) }
@@ -117,7 +146,8 @@ extension Inkling2Kernels {
         }
         return MLXFast.metalKernel(
             name: name + "_row_limited", inputNames: names, outputNames: outputNames,
-            source: body, header: header, mutableInputs: mutableInputs)
+            source: body, header: header, ensureRowContiguous: ensureRowContiguous,
+            mutableInputs: mutableInputs)
     }
 
     /// Most rows (tokens) of one step the grouped kernels take.
@@ -2059,38 +2089,151 @@ extension Inkling2Kernels {
             """,
         header: expertsGemvHeader)
 
+    /// The grouped NVFP4 down GEMV with five-bit scale codes, pairs in blocks of up to MAXP.
+    private static let downGroupBlocksSc5Body = """
+
+        const int sub = int(tid) % SK;
+        const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
+        const bool valid = n < N;
+        const uint row = uint(valid ? n : 0);
+        const size_t r0 = size_t(expert) * uint(N) + row;
+        const float inv = gs[expert] / 2688.0f;
+        const device uint* sc5p = (MODE == 1)
+            ? (sc5 + (size_t(expert) * uint(N / 4) + (row >> 2)) * 96u + (((row & 3u) << 3) | uint(sub)))
+            : (sc5 + r0 * 12u);
+        for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
+            const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+            float acc[MAXP];
+            ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, NP1PF>(
+                x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
+                sc + r0 * ink2_scale_stride<1, K>(), sc5p, sub, acc, 1);
+            #pragma unroll
+            for (int p = 0; p < MAXP; p++) {
+                if (p >= nb) break;
+                const float v = ink2e_chain_total<SK>(acc[p]);
+                if (valid && sub == 0) {
+                    out[size_t(ink2_list[first + p]) * N + n] = static_cast<T>(v * inv);
+                }
+            }
+        }
+        """
+
     private static let plannedDownGroupBlocksSc5Kernel = rowLimitedKernel(
         name: "inkling2_experts_down_group_blocks_sc5",
         inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs"],
         outputNames: ["out"],
-        source: plannedGroupPreamble + """
+        source: plannedGroupPreamble + downGroupBlocksSc5Body,
+        header: expertsGemvHeader)
 
-            const int sub = int(tid) % SK;
-            const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
-            const bool valid = n < N;
-            const uint row = uint(valid ? n : 0);
-            const size_t r0 = size_t(expert) * uint(N) + row;
-            const float inv = gs[expert] / 2688.0f;
-            const device uint* sc5p = (MODE == 1)
-                ? (sc5 + (size_t(expert) * uint(N / 4) + (row >> 2)) * 96u + (((row & 3u) << 3) | uint(sub)))
-                : (sc5 + r0 * 12u);
-            for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
-                const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
-                float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, NP1PF>(
-                    x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
-                    sc + r0 * ink2_scale_stride<1, K>(), sc5p, sub, acc, 1);
-                #pragma unroll
-                for (int p = 0; p < MAXP; p++) {
-                    if (p >= nb) break;
-                    const float v = ink2e_chain_total<SK>(acc[p]);
-                    if (valid && sub == 0) {
-                        out[size_t(ink2_list[first + p]) * N + n] = static_cast<T>(v * inv);
-                    }
+    /// The blocked grouped down GEMV fused with `postMLP` (`ROWS` rows of one sequence, `KS == 4`).
+    /// Each threadgroup counts in on its column tile once its GEMV is done (idle work items
+    /// too), and the last to arrive runs `postMLP` on that tile's columns: the sliding
+    /// kernel's bits, or with `CAP` the capture kernel's. Rows from the live limit on combine
+    /// zero products, as the unfused down kernel's zeroed pairs do.
+    private static func downPostMLPSource(_ body: String) -> String {
+        let gemv = body.replacingOccurrences(
+            of: "out[size_t(ink2_list", with: "ink2_out[size_t(ink2_list")
+        precondition(gemv != body, "downPostMLPSource: the GEMV body no longer writes `out`")
+        return """
+            threadgroup uint ink2_arrival[1];
+            threadgroup int ink2_ord[ROWS * TOPK];
+            threadgroup float ink2_wl[ROWS * TOPK];
+            const uint tid = thread_index_in_threadgroup;
+            const uint nt = threads_per_threadgroup.x;
+            // Coherent: the column tile's last threadgroup reads every work item's products.
+            device coherent(device) T* ink2_out = reinterpret_cast<device coherent(device) T*>(out);
+            const int expert = items[int(threadgroup_position_in_grid.y) * 3];
+            const int pairs = items[int(threadgroup_position_in_grid.y) * 3 + 2];
+            if (expert >= 0 && pairs > 0) {
+                const auto ink2_list = order + items[int(threadgroup_position_in_grid.y) * 3 + 1];
+            \(gemv)
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            device atomic_uint* ink2_ctr = reinterpret_cast<device atomic_uint*>(counters);
+            const uint ink2_last = threadgroups_per_grid.y - 1u;
+            if (tid == 0) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                const uint arr = atomic_fetch_add_explicit(
+                    &ink2_ctr[threadgroup_position_in_grid.x], 1u, memory_order_relaxed);
+                ink2_arrival[0] = arr;
+                if (arr == ink2_last) {
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    atomic_store_explicit(&ink2_ctr[threadgroup_position_in_grid.x], 0u, memory_order_relaxed);
                 }
             }
-            """,
-        header: expertsGemvHeader)
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (ink2_arrival[0] != ink2_last) {
+                return;
+            }
+            const int _lr = ROWS;
+            const device coherent(device) T* ink2_y = ink2_out;
+            if (int(tid) < ROWS) {
+                const int r = int(tid);
+                uint ids[TOPK];
+                for (int u = 0; u < TOPK; u++) ids[u] = idx[r * TOPK + u];
+                for (int s = 0; s < TOPK; s++) {
+                    int rank = 0;
+                    for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
+                    ink2_ord[r * TOPK + rank] = r * TOPK + s;
+                    ink2_wl[r * TOPK + rank] = wts[r * TOPK + s];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int cols = int(nt) / SK;
+            const float norm = 1.0f / metal::precise::sqrt(float(5));
+            for (int ink2_i = int(tid); ink2_i < ROWS * cols; ink2_i += int(nt)) {
+                const int t = ink2_i / cols;
+                const int e = int(threadgroup_position_in_grid.x) * cols + ink2_i % cols;
+                if (e >= N || (CAP && t >= _lr)) continue;
+                auto combineRow = [&](int src) -> T {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) {
+                        const T yv = src < _lr ? ink2_y[size_t(ink2_ord[src * TOPK + k]) * N + e] : T(0);
+                        sum += float(yv) * ink2_wl[src * TOPK + k];
+                    }
+                    return static_cast<T>(sum);
+                };
+                const int64_t mps1 = mp_strides[1], mpe = e * mp_strides[2];
+                const T h0 = t >= 3 ? combineRow(t - 3) : static_cast<T>(mp[t * mps1 + mpe]);
+                const T h1 = t >= 2 ? combineRow(t - 2) : static_cast<T>(mp[(t + 1) * mps1 + mpe]);
+                const T h2 = t >= 1 ? combineRow(t - 1) : static_cast<T>(mp[(t + 2) * mps1 + mpe]);
+                const T h3 = combineRow(t);
+                const float4 c4 = ((const device float4*)cw)[e];
+                float acc = fma(float(h0), c4.x, 0.0f);
+                acc = fma(float(h1), c4.y, acc);
+                acc = fma(float(h2), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) yv = float(static_cast<T>(yv));
+                fin[size_t(t) * N + e] = static_cast<T>(res[size_t(t) * N + e] + yv);
+                if constexpr (WRITE_RT) rt[size_t(t) * N + e] = h3;
+                if (CAP || t == ROWS - 1) {
+                    const size_t base = CAP ? size_t(t) * 3 : 0;
+                    sn[(base + 0) * (2 * N) + e] = an[(base + 0) * N + e]; sn[(base + 0) * (2 * N) + N + e] = h1;
+                    sn[(base + 1) * (2 * N) + e] = an[(base + 1) * N + e]; sn[(base + 1) * (2 * N) + N + e] = h2;
+                    sn[(base + 2) * (2 * N) + e] = an[(base + 2) * N + e]; sn[(base + 2) * (2 * N) + N + e] = h3;
+                }
+            }
+            """
+    }
+
+    private static let downPostMLPInputs = ["idx", "wts", "mp", "cw", "res", "an", "counters"]
+
+    private static let plannedDownGroupBlocksPostMLPKernel = rowLimitedKernel(
+        name: "inkling2_experts_down_group_blocks_post_mlp",
+        inputNames: ["x", "items", "order", "w", "sc", "gs"] + downPostMLPInputs,
+        outputNames: ["out", "fin", "rt", "sn"],
+        source: downPostMLPSource(downGroupBlocksBody),
+        header: expertsGemvHeader, mutableInputs: ["counters"], ensureRowContiguous: false)
+
+    private static let plannedDownGroupBlocksSc5PostMLPKernel = rowLimitedKernel(
+        name: "inkling2_experts_down_group_blocks_sc5_post_mlp",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs"] + downPostMLPInputs,
+        outputNames: ["out", "fin", "rt", "sn"],
+        source: downPostMLPSource(downGroupBlocksSc5Body),
+        header: expertsGemvHeader, mutableInputs: ["counters"], ensureRowContiguous: false)
 
     /// Work items of TILEAT pairs or more of the blocked grouped GEMVs run as
     /// MMA tiles instead (eight columns per MMA whatever the pair count): TPT
@@ -2411,7 +2554,8 @@ extension Inkling2Kernels {
     /// `r * topK + s` (no combine).
     static func expertsUpDown(
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
-        down: Inkling2ExpertWeights, gateCap: Float, upCap: Float
+        down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
+        postMLP: Inkling2DownPostMLP? = nil
     ) -> MLXArray? {
         guard active, x.ndim == 2, indices.ndim == 2, indices.dim(0) == x.dim(0),
             covers(
@@ -2638,32 +2782,102 @@ extension Inkling2Kernels {
                 activated = upLaunch(
                     [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
             }
+            // The blocked GEMVs (no MMA tiles) of 64-thread planned work items fuse `postMLP`.
+            // Flat-indexed evaluated weight banks must be row-contiguous (`ensureRowContiguous: false` keeps strided `mp` copy-free).
+            let bankContiguous: Bool = {
+                func ok(_ a: MLXArray?) -> Bool {
+                    guard let a else { return true }
+                    return (try? a.evaluatedBufferInfo())?.isRowContiguous ?? true
+                }
+                return ok(down.weight) && ok(down.scales) && ok(down.globalScale)
+            }()
+            let fusedPost = postMLP.flatMap { post in
+                downPostMLPFuse && bankContiguous && tileAt == 0 && block > 0 && groupPlanned
+                    && groupThreads == 64 && rows <= 8 && (x.dtype == .bfloat16 || x.dtype == .float16)
+                    && post.dtype == x.dtype && post.indices.shape == [rows, topK]
+                    && post.weights.shape == [rows, topK]
+                    && ((try? post.convWeight.evaluatedBufferInfo())?.isRowContiguous ?? true)
+                    ? post : nil
+            }
+            func downPostMLP(
+                _ post: Inkling2DownPostMLP, _ kernel: MLXFast.MLXFastKernel,
+                template: [(String, any KernelTemplateArg)], key: LaunchKey, weights: [MLXArray]
+            ) -> MLXArray {
+                let tiles = (hidden + downPerTile - 1) / downPerTile
+                var t = template
+                if !t.contains(where: { $0.0 == "ROWS" }) { t.append(("ROWS", rows)) }
+                t += [("RR", post.referenceRounding), ("WRITE_RT", post.writeRT), ("CAP", post.capture)]
+                let launch = launches.launch(key) {
+                    kernel.prepare(
+                        template: t,
+                        grid: (tiles * groupThreads, slots, 1),
+                        threadGroup: (groupThreads, 1, 1),
+                        outputShapes: [
+                            [pairs, hidden], [rows, hidden], post.writeRT ? [rows, hidden] : [1],
+                            [post.capture ? rows : 1, 3, 2 * hidden],
+                        ],
+                        outputDTypes: [x.dtype, x.dtype, x.dtype, x.dtype])
+                }
+                let counters = downPostMLPCounters.counters(
+                    tiles: tiles, stream: MLX.Stream.defaultStream)
+                let outs = launch(
+                    expertRoutingInputs(
+                        [activated] + groupRouting + weights + [
+                            post.indices, post.weights, post.previous, post.convWeight,
+                            post.residual, post.postAttnState, counters,
+                        ]))
+                post.finished = Array(outs[1...])
+                return outs[0]
+            }
             let downSc5 = (down.format == .nvfp4 && tileAt == 0 && block > 0 && groupPlanned
                 && expertSK(intermediate) == 8 && maxPairs <= 4 && (x.dtype == .bfloat16 || x.dtype == .float16))
                 ? down.scales.flatMap { Inkling2NVFP4Scales5.lookup($0) } : nil
             if let s5 = downSc5 {
+                let sc5Weights = [down.weight, s5.packed, down.scales!, down.globalScale ?? constants.one]
+                var t: [(String, any KernelTemplateArg)] = [
+                    ("T", x.dtype), ("WT", down.weight.dtype), ("N", hidden), ("K", intermediate),
+                    ("E", experts), ("TOPK", topK), ("SK", 8),
+                    ("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", s5.mode),
+                    ("NP1PF", np1pf),
+                ]
+                if Inkling2RowSkip.enabled { t.append(("ROWS", rows)) }
+                if let post = fusedPost {
+                    return downPostMLP(
+                        post, plannedDownGroupBlocksSc5PostMLPKernel, template: t,
+                        key: LaunchKey(
+                            kernel: 87 + flags + 10_000_000 * np1pf, dtype: x.dtype,
+                            weightType: down.weight.dtype,
+                            a: s5.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * post.launchBits,
+                            b: hidden, c: intermediate, d: experts, e: topK, f: rows),
+                        weights: sc5Weights)
+                }
                 let downKey = LaunchKey(
                     kernel: 79 + flags + 10_000_000 * np1pf, dtype: x.dtype,
                     weightType: down.weight.dtype,
                     a: s5.mode + 10 * maxPairs + (singleBlock ? 100 : 0),
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
                 let downLaunch = launches.launch(downKey) {
-                    var t: [(String, any KernelTemplateArg)] = [
-                        ("T", x.dtype), ("WT", down.weight.dtype), ("N", hidden), ("K", intermediate),
-                        ("E", experts), ("TOPK", topK), ("SK", 8),
-                        ("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", s5.mode),
-                        ("NP1PF", np1pf),
-                    ]
-                    if Inkling2RowSkip.enabled { t.append(("ROWS", rows)) }
-                    return plannedDownGroupBlocksSc5Kernel.prepare(
+                    plannedDownGroupBlocksSc5Kernel.prepare(
                         template: t,
                         grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
                         threadGroup: (groupThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
                 }
-                let sc5In = expertRoutingInputs(
-                    [down.weight, s5.packed, down.scales!, down.globalScale ?? constants.one])
+                let sc5In = expertRoutingInputs(sc5Weights)
                 return downLaunch([activated] + groupRouting + sc5In)[0]
+            }
+            if let post = fusedPost {
+                return downPostMLP(
+                    post, plannedDownGroupBlocksPostMLPKernel,
+                    template: template(down, n: hidden, k: intermediate, pf: 1, shared: true)
+                        + [("MAXP", maxPairs), ("NP1PF", np1pf), ("SINGLE", singleBlock)],
+                    key: LaunchKey(
+                        kernel: 88 + flags + 10_000_000 * np1pf, dtype: x.dtype,
+                        weightType: down.weight.dtype,
+                        a: down.formatCode + 1000 * block + 1_000_000 * blockForm
+                            + 10_000_000 * post.launchBits,
+                        b: hidden, c: intermediate, d: experts, e: topK, f: rows),
+                    weights: [down.weight, down.scales ?? constants.byte, down.globalScale ?? constants.one])
             }
             let downKey = LaunchKey(
                 kernel: 55 + flags + 10_000_000 * np1pf, dtype: x.dtype,
@@ -3613,6 +3827,49 @@ extension Inkling2Kernels {
     }
 
     private static let routerWorkspaces = RouterWorkspaces()
+
+    /// Column-tile arrival counters of the fused down + postMLP launch, one zeroed workspace
+    /// per MLX stream, passed as a mutable input: MLX orders the launches that share it, and
+    /// each tile's last threadgroup clears its word for the next launch.
+    private final class DownPostMLPCounters: @unchecked Sendable {
+        private struct Entry {
+            let counters: MLXArray
+            // Held so the stream's identity is not reused while its entry lives.
+            let stream: MLX.Stream
+        }
+        private let lock = NSLock()
+        private var entries: [ObjectIdentifier: Entry] = [:]
+
+        func counters(tiles: Int, stream: MLX.Stream) -> MLXArray {
+            let key = ObjectIdentifier(stream)
+            let (counters, fresh): (MLXArray, Bool) = lock.withLock {
+                if let entry = entries[key], entry.counters.dim(0) >= tiles {
+                    return (entry.counters, false)
+                }
+                if entries.count > 64 { entries.removeAll() }
+                let c = MLXArray([UInt32](repeating: 0, count: max(tiles, 1024)))
+                entries[key] = Entry(counters: c, stream: stream)
+                return (c, true)
+            }
+            if fresh { eval(counters) }
+            return counters
+        }
+    }
+
+    private static let downPostMLPCounters = DownPostMLPCounters()
+
+    /// `DARKBLOOM_INKLING2_DOWN_POSTMLP_FUSE=0` keeps the grouped down projection and
+    /// `postMLP` as two launches; `downPostMLPFuseOverride` sets it per task (tests).
+    /// Requires Metal 3.2+ (`coherent(device)` and device-scope fence, macOS 15+).
+    static let downPostMLPFuseEnabled: Bool = {
+        guard #available(macOS 15.0, *) else { return false }
+        return ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DOWN_POSTMLP_FUSE"] != "0"
+    }()
+    @TaskLocal static var downPostMLPFuseOverride: Bool? = nil
+    static var downPostMLPFuse: Bool {
+        guard #available(macOS 15.0, *) else { return false }
+        return downPostMLPFuseOverride ?? downPostMLPFuseEnabled
+    }
 
     static func expertSlots(experts: Int, pairs: Int) -> Int {
         min(experts, pairs) + (pairs - 1) / pairsPerChunk

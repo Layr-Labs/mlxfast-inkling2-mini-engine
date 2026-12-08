@@ -31,6 +31,8 @@ public struct Inkling2AttentionInputs {
     /// A prompt chunk (`Inkling2Model.cbv2RecurrentPrefill`), whatever its
     /// length; false for decode steps and verify windows.
     public var isPrefill: Bool = false
+    var outputGate: MLXArray? = nil
+    var prefillLayout: Inkling2PagedAttention.PrefillLayout? = nil
 }
 
 /// Set while `cbv2RecurrentPrefill` runs, so every attention call of a
@@ -391,6 +393,7 @@ final class Inkling2Attention: Module {
         let sinks: MLXArray
         let keys: MLXArray
         let values: MLXArray
+        let projectionsAreContiguous: Bool
         if let prepped = Inkling2ProjectionFusion.prepareAll(
             queryProducts: queryProducts, queryClip: queryClip,
             relativeProducts: relativeProducts, relativeClip: relativeClip,
@@ -406,7 +409,9 @@ final class Inkling2Attention: Module {
             sinks = prepped.sinks.transposed(0, 2, 1)
             keys = prepped.keys.transposed(0, 2, 1, 3)
             values = prepped.values.transposed(0, 2, 1, 3)
+            projectionsAreContiguous = true
         } else {
+            projectionsAreContiguous = false
             queries =
                 (Inkling2ProjectionFusion.clip(queryProducts, queryClip, logScale: logScale)
                 ?? logScaled(queryClip(queryProducts.reshaped(b, l, heads, headDim))))
@@ -446,20 +451,21 @@ final class Inkling2Attention: Module {
             ).transposed(0, 2, 1, 3)
             : relativeStates
 
+        let gateLogits = products?.gate ?? project(outputGate, x)
+        let isPrefill = Inkling2PrefillStep.active
+        let pagedGate = isPrefill && Inkling2PagedAttention.fusedPromptGateActive
+            && (state as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore
         let attended = state.attend(
             slot: slot,
             Inkling2AttentionInputs(
                 queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
                 relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
                 sinks: sinks, positions: state.positions, window: window, scale: scale,
-                isPrefill: Inkling2PrefillStep.active))
-        let gateLogits = products?.gate ?? project(outputGate, x)
-        let gated =
-            Inkling2StageFusion.outputGate(attended, gate: gateLogits)
-            ?? (Inkling2Fused.active
-                ? Inkling2Fused.outputGate(attended, gate: gateLogits)
-                : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
-                    .asType(attended.dtype))
+                isPrefill: isPrefill, outputGate: pagedGate ? gateLogits : nil,
+                prefillLayout: pagedGate ? .init(
+                    gateRowStride: products?.gateRowStride,
+                    projectionsAreContiguous: projectionsAreContiguous) : nil))
+        let gated = pagedGate ? attended : Inkling2StageFusion.applyOutputGate(attended, gate: gateLogits)
         return project(outputProjection, gated)
     }
 
@@ -468,6 +474,7 @@ final class Inkling2Attention: Module {
         var relative: MLXArray
         var sink: MLXArray
         var gate: MLXArray
+        var gateRowStride: Int
         var key: MLXArray?
         var value: MLXArray?
         var keyDynamic: MLXArray?
@@ -498,15 +505,18 @@ final class Inkling2Attention: Module {
             sinkProjection.weight.dim(0), outputGate.weight.dim(0),
         ]
         if let shared = buffers.shared, key === x, value === x {
+            let projected = Inkling2RowExact.matmul(x, transposedWeight: shared)
             let parts = split(
-                Inkling2RowExact.matmul(x, transposedWeight: shared),
+                projected,
                 querySizes + [keyProjection.weight.dim(0), valueProjection.weight.dim(0)])
             return ConcatenatedProducts(
                 query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
-                key: parts[4], value: parts[5])
+                gateRowStride: projected.dim(-1), key: parts[4], value: parts[5])
         }
-        let q = split(Inkling2RowExact.matmul(x, transposedWeight: queryWeight), querySizes)
-        var products = ConcatenatedProducts(query: q[0], relative: q[1], sink: q[2], gate: q[3])
+        let projected = Inkling2RowExact.matmul(x, transposedWeight: queryWeight)
+        let q = split(projected, querySizes)
+        var products = ConcatenatedProducts(
+            query: q[0], relative: q[1], sink: q[2], gate: q[3], gateRowStride: projected.dim(-1))
         if let keyWeight = buffers.key, let valueWeight = buffers.value {
             let kvRows = keyProjection.weight.dim(0)
             let k = Inkling2RowExact.matmul(key, transposedWeight: keyWeight)
