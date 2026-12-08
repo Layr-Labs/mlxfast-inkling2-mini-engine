@@ -3279,7 +3279,14 @@ extension Inkling2Kernels {
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: true, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
                 epsParams: prep.epsParams, launchCache: lc)
-            if rows > 1, let flatNormed = messageGatesFlatAndScale(
+            let gtRank = prep.attnGateFG?.rank ?? gateModules[0].down.dim(0)
+            let useGateTails = Inkling2Diagnostics.section == nil
+                && gateTailSharedEnabled
+                && rows >= 2 && rows <= Inkling2BytesProjection.maxRows
+                && rows * gtRank * 4 <= 16 * 1024
+                && Inkling2BytesProjection.coversGateTails(
+                    segments: prep.projDistinct?.segments, k: h, dtype: dtype)
+            if rows > 1, !useGateTails, let flatNormed = messageGatesFlatAndScale(
                 gateModules, pre: fusedDown == nil ? prepOut[0] : nil, down: fusedDown?[1],
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
@@ -3292,7 +3299,7 @@ extension Inkling2Kernels {
                     hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG, launchCache: lc)
                 else { return nil }
-                if rows == 1 { tailInputs = (partial, prep.tailNorms); normed = partial[0] }
+                if rows == 1 || useGateTails { tailInputs = (partial, prep.tailNorms); normed = partial[0] }
                 else { normed = gateTailScale(partial, norms: prep.tailNorms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) }
             }
         } else {
