@@ -22,9 +22,11 @@ extension EngineLoopV2 {
     /// its own opt-in (`mtpRepetitionPenaltyEligible`). Logprob capture and
     /// bias keep their gates.
     func mtpBasicEligible(_ rec: CBv2ScheduledRequest) -> Bool {
-        mtpHistoryEligible(rec)
-            && (rec.request.tokenConstraint == nil || grammarMTPEnabled
-                || mtpFreeSpan(rec) != nil)
+        mtpHistoryEligible(rec) && mtpDraftConstraintEligible(rec)
+    }
+
+    private func mtpDraftConstraintEligible(_ rec: CBv2ScheduledRequest) -> Bool {
+        rec.request.tokenConstraint == nil || grammarMTPEnabled || mtpFreeSpan(rec) != nil
     }
 
     /// Protected spans still own trusted history for later free-span rounds.
@@ -165,10 +167,7 @@ extension EngineLoopV2 {
     private func mtpDraftBatchRows(_ rows: [CBv2ScheduledRequest]) -> [CBv2ScheduledRequest] {
         guard let mtp,
             rows.contains(where: {
-                mtp.requiresTargetOnlyMedia($0.request)
-                    || (mtp.supportsRequestScopedMediaFallback
-                        && $0.request.sampling.topLogprobs != 0 && !mtpLogprobRowEligible($0))
-                    || (mtp.ineligibleRowsDecodeBesideSpeculation && !mtpBasicEligible($0))
+                mtpExcludesFromDraftBatch($0, driver: mtp, basicEligible: mtpBasicEligible($0))
             })
         else {
             return rows
@@ -177,6 +176,16 @@ extension EngineLoopV2 {
             guard mtpBasicEligible(rec), let state = kvStates[rec.id] else { return false }
             return Self.mtpStorageEligible(state)
         }
+    }
+
+    private func mtpExcludesFromDraftBatch(
+        _ rec: CBv2ScheduledRequest, driver mtp: CBv2MTPRoundDriver,
+        basicEligible: @autoclosure () -> Bool
+    ) -> Bool {
+        mtp.requiresTargetOnlyMedia(rec.request)
+            || (mtp.supportsRequestScopedMediaFallback
+                && rec.request.sampling.topLogprobs != 0 && !mtpLogprobRowEligible(rec))
+            || (mtp.ineligibleRowsDecodeBesideSpeculation && !basicEligible())
     }
 
     /// Every storage-owning row must support value-exact multi-token writes
@@ -216,7 +225,7 @@ extension EngineLoopV2 {
         }
 
         let remainingToLength = rec.request.maxTokens - rec.generatedTokenCount
-        if !mtpBasicEligible(rec) {
+        if !mtpDraftConstraintEligible(rec) {
             return mtp.tracksPersistentHistory && remainingToLength > 0 ? .seed : .none
         }
         if mtp.forceSeedPlan {
@@ -522,38 +531,49 @@ extension EngineLoopV2 {
         }
         guard let mtp else { return }
         let rows = mtpPlanDecodeRows()
-        if rows.count == 1 {
-            let rec = rows[0]
-            let eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
-            mtpPlanSingleStorageEligible = (rec.id, eligible)
-        } else if rows.count > 1 {
-            for rec in rows {
-                mtpPlanStorageEligibleByID[rec.id] =
-                    kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
+        let tracksHistory = mtp.tracksPersistentHistory
+        var invalidate: [CBv2RequestID] = []
+        var storageSkips = 0
+        var filteredEligible: [CBv2ScheduledRequest]?
+        var filtersDraftBatch = false
+        CBv2StepProfiler.time("v2.plan.mtp.batchRows") {
+            for (index, rec) in rows.enumerated() {
+                let state = kvStates[rec.id]
+                let storageEligible = state.map(Self.mtpStorageEligible) ?? false
+                if rows.count == 1 {
+                    mtpPlanSingleStorageEligible = (rec.id, storageEligible)
+                } else {
+                    mtpPlanStorageEligibleByID[rec.id] = storageEligible
+                }
+
+                let historyEligible = mtpHistoryEligible(rec)
+                let basicEligible = historyEligible && mtpDraftConstraintEligible(rec)
+                if !filtersDraftBatch {
+                    filtersDraftBatch = mtpExcludesFromDraftBatch(
+                        rec, driver: mtp, basicEligible: basicEligible)
+                }
+                if basicEligible && storageEligible {
+                    filteredEligible?.append(rec)
+                } else if filteredEligible == nil {
+                    filteredEligible = Array(rows[..<index])
+                }
+                if basicEligible, state != nil, !storageEligible { storageSkips += 1 }
+                if !storageEligible || (!basicEligible && !(tracksHistory && historyEligible)) {
+                    invalidate.append(rec.id)
+                }
             }
         }
-        let batchRows = CBv2StepProfiler.time("v2.plan.mtp.batchRows") { mtpDraftBatchRows(rows) }
-        let withinBatchGate = batchRows.count <= mtp.config.maxSpeculativeBatch
+        let eligibleRows = filteredEligible ?? rows
+        let batchCount = filtersDraftBatch ? eligibleRows.count : rows.count
+        let withinBatchGate = batchCount <= mtp.config.maxSpeculativeBatch
         let canSpeculate = CBv2StepProfiler.time("v2.plan.mtp.canSpeculate") {
-            withinBatchGate
-                && !batchRows.isEmpty
-                && batchRows.allSatisfy { rec in
-                    guard mtpBasicEligible(rec), let state = kvStates[rec.id] else { return false }
-                    return mtpCachedStorageEligible(for: rec.id, state: state)
-                }
+            withinBatchGate && batchCount > 0 && eligibleRows.count == batchCount
         }
         CBv2StepProfiler.time("v2.plan.mtp.begin") {
             mtp.beginPlan(
                 plannedDecodeRows: rows.count, canSpeculate: canSpeculate,
                 rowIDs: rows.map(\.id))
         }
-        let eligibleRows: [CBv2ScheduledRequest] =
-            (batchRows.count == rows.count && canSpeculate)
-            ? rows
-            : rows.filter { rec in
-                guard mtpBasicEligible(rec), let state = kvStates[rec.id] else { return false }
-                return mtpCachedStorageEligible(for: rec.id, state: state)
-            }
         _ = mtpClampedPlanDecision(
             mtp.planDecision, rows: rows, eligibleRows: eligibleRows, driver: mtp
         ) { depth, reason in
@@ -569,22 +589,14 @@ extension EngineLoopV2 {
             mtp.recordControllerFallback("synchronized_seed")
         }
 
-        for rec in rows {
-            let storageEligible =
-                kvStates[rec.id].map { mtpCachedStorageEligible(for: rec.id, state: $0) } ?? false
-            let basicEligible = mtpBasicEligible(rec)
-            if basicEligible, kvStates[rec.id] != nil, !storageEligible {
-                mtp.recordSkip("kv_unsupported")
-            }
-            let keepsHistory = mtp.tracksPersistentHistory && mtpHistoryEligible(rec)
-            if (!basicEligible && !keepsHistory) || !storageEligible
-                || (mtp.planDepth == 0 && !mtp.tracksPersistentHistory)
-            {
-                mtp.invalidateCarry(rec.id)
-            }
+        for _ in 0 ..< storageSkips { mtp.recordSkip("kv_unsupported") }
+        if mtp.planDepth == 0 && !tracksHistory {
+            for rec in rows { mtp.invalidateCarry(rec.id) }
+        } else {
+            for id in invalidate { mtp.invalidateCarry(id) }
         }
-        if !rows.isEmpty, !withinBatchGate {
-            for _ in batchRows { mtp.recordSkip("batch_gate") }
+        if !withinBatchGate {
+            for _ in 0 ..< batchCount { mtp.recordSkip("batch_gate") }
         }
     }
 

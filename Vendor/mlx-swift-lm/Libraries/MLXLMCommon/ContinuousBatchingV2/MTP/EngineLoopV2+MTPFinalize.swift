@@ -5,6 +5,11 @@
 import Foundation
 import MLX
 
+package protocol CBv2MTPDeferredPrefixFinalizing: CBv2MTPPostVerifySpeculating {
+    func finalizeConfirmedSpeculation(
+        requestState: any CBv2MTPRequestState, acceptedDrafts: Int, targetHidden: MLXArray)
+}
+
 extension EngineLoopV2 {
     /// Runs before ordinary token finalization and any deferred request frees.
     /// Sample-token readback alone need not fence independent assistant roots
@@ -483,17 +488,22 @@ extension EngineLoopV2 {
                         for sequence in metadata.storageRows { sequence.rollback(rejected) }
                     }
                     for sequence in metadata.storageRows { sequence.commitSpeculativeWrite() }
-                    if !prelaunchedAssistantFinalized,
-                        let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
-                        let state = metadata.assistantState
-                    {
-                        stateful.finalizeRound(
-                            requestState: state,
-                            confirmedInputTokens: 1 + committedDraftCount,
-                            committedDraftTokens: verify.draftIDs[
-                                0 ..< 1, 0 ..< committedDraftCount],
-                            committedTargetHidden: verify.lastHidden[
-                                0 ..< 1, 0 ..< committedDraftCount, 0...])
+                    if !prelaunchedAssistantFinalized, let state = metadata.assistantState {
+                        if speculationConfirmed,
+                            let deferred = mtp.drafter as? any CBv2MTPDeferredPrefixFinalizing
+                        {
+                            deferred.finalizeConfirmedSpeculation(
+                                requestState: state, acceptedDrafts: committedDraftCount,
+                                targetHidden: verify.lastHidden)
+                        } else if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
+                            stateful.finalizeRound(
+                                requestState: state,
+                                confirmedInputTokens: 1 + committedDraftCount,
+                                committedDraftTokens: verify.draftIDs[
+                                    0 ..< 1, 0 ..< committedDraftCount],
+                                committedTargetHidden: verify.lastHidden[
+                                    0 ..< 1, 0 ..< committedDraftCount, 0...])
+                        }
                     }
                     if rejected > 0 {
                         scheduler.discardPendingSamples(id: id, count: rejected)

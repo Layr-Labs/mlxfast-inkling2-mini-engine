@@ -16,6 +16,12 @@ enum Inkling2ProjectionFusion {
         let r = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREP_ALL"]?.lowercased()
         return r.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    static let prepAllTile = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREPARE_ALL_BT"]
+            .flatMap(Int.init) ?? 32
+        // Q, relative state and sink work shares one token per lane.
+        return (1 ... 32).contains(value) ? value : 32
+    }()
     static let packedPrefillKVEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_KV"]?
             .lowercased()
@@ -165,7 +171,7 @@ enum Inkling2ProjectionFusion {
                 nil
             }
         let packed = packedEngine != nil
-        let bt = 8, nsg = 4, chunks = (l + bt - 1) / bt
+        let bt = prepAllTile, nsg = 4, chunks = (l + bt - 1) / bt
         let tgs = (b * chunks * (qHeads + 2 * kvHeads) + nsg - 1) / nsg
         let divB = bits(sqrt(Float(isDyn ? 2 * kernel + 1 : kernel + 1)))
         let qThrB = bits(qc.threshold), rThrB = bits(rc.threshold), kThrB = bits(qkThreshold), epsB = bits(eps)

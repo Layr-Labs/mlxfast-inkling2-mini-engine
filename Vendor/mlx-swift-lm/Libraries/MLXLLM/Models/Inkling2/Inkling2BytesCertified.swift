@@ -692,7 +692,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Zero-fill-free compaction for `greedyDetailed`: mutates pre-zeroed `counts[COUNT_IDX]`
     /// directly (eliminating 1.61 MB `list`+`count` `fill_gpu` dispatches/round) and vectorizes
-    /// Stage-1 `ushort4` reads (4× fewer threadgroups).
+    /// Stage-1 reads in pairs (four entries per thread).
     private static let compactFastKernel = MLXFast.metalKernel(
         name: "inkling2_certified_compact_fast",
         inputNames: ["hi", "tau", "inList", "counts", "liveRows"],
@@ -701,25 +701,26 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         const uint totalIn = FROM_LIST ? counts[0] : uint(N);
         const int R = int(hi_shape[0]), lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
         device atomic_uint* cntA = reinterpret_cast<device atomic_uint*>(counts) + COUNT_IDX;
-        if constexpr (!FROM_LIST && HI16 && (N % 4 == 0)) {
+        if constexpr (!FROM_LIST && HI16 && (N % 2 == 0)) {
             const uint base4 = thread_position_in_grid.x * 4u;
             if (threadgroup_position_in_grid.x * 1024u >= totalIn) return;
             uint keepMask = 0u;
-            if (base4 + 3u < totalIn) {
+            if (base4 < totalIn) {
+                const bool has23 = N % 4 == 0 || base4 + 2u < uint(N);
+                const uint fullMask = has23 ? 15u : 3u;
                 for (int r = 0; r < lr; r++) {
                     const uint thr = tau[r];
-                    const ushort4 v = *((const device ushort4*)(hi + size_t(r) * N + base4));
-                    if (uint(v.x) >= thr) keepMask |= 1u;
-                    if (uint(v.y) >= thr) keepMask |= 2u;
-                    if (uint(v.z) >= thr) keepMask |= 4u;
-                    if (uint(v.w) >= thr) keepMask |= 8u;
-                    if (keepMask == 15u) break;
-                }
-            } else {
-                for (uint j = 0u; j < 4u && base4 + j < totalIn; j++) {
-                    for (int r = 0; r < lr; r++) {
-                        if (uint(hi[size_t(r) * N + base4 + j]) >= tau[r]) { keepMask |= (1u << j); break; }
+                    // Even vocabularies keep row starts aligned to a ushort2.
+                    const device ushort2* p = (const device ushort2*)(hi + size_t(r) * N + base4);
+                    const ushort2 v01 = p[0];
+                    if (uint(v01.x) >= thr) keepMask |= 1u;
+                    if (uint(v01.y) >= thr) keepMask |= 2u;
+                    if (has23) {
+                        const ushort2 v23 = p[1];
+                        if (uint(v23.x) >= thr) keepMask |= 4u;
+                        if (uint(v23.y) >= thr) keepMask |= 8u;
                     }
+                    if (keepMask == fullMask) break;
                 }
             }
             const uint vote = popcount(keepMask), total = simd_sum(vote);
@@ -2456,16 +2457,27 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         countIdx: Int, fromList: Bool, liveRows: MLXArray? = nil
     ) -> MLXArray {
         let isHi16 = hi.dtype == .uint16, hasLR = liveRows != nil
-        let gridThreads = (!fromList && isHi16 && rows % 4 == 0) ? ((rows + 1023) / 1024 * 256) : ((rows + 255) / 256 * 256)
-        return Self.launch(
-            Self.compactFastKernel, "compactFastKernel",
-            [hi, tau, inList, counts, liveRows ?? Self.emptyI32],
-            template: [
+        let entriesPerGroup = !fromList && isHi16 && rows % 2 == 0 ? 1024 : 256
+        let grid = ((rows + entriesPerGroup - 1) / entriesPerGroup * 256, 1, 1)
+        let inputs = [hi, tau, inList, counts, liveRows ?? Self.emptyI32]
+        func template() -> [(String, any KernelTemplateArg)] {
+            [
                 ("N", rows), ("FROM_LIST", fromList), ("HI16", isHi16),
                 ("COUNT_IDX", countIdx), ("HAS_LIVE_ROWS", hasLR),
-            ],
-            grid: (gridThreads, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[rows]], outputDTypes: [.uint32])[0]
+            ]
+        }
+        if Self.censusEnabled {
+            return Self.launch(
+                Self.compactFastKernel, "compactFastKernel", inputs, template: template(),
+                grid: grid, threadGroup: (256, 1, 1),
+                outputShapes: [[rows]], outputDTypes: [.uint32])[0]
+        }
+        let flags = (fromList ? 1 : 0) | (isHi16 ? 2 : 0) | (hasLR ? 4 : 0)
+        return Self.launchCache.launch(LaunchKey(kind: 10, a: rows, b: countIdx, c: flags, d: 0)) {
+            Self.compactFastKernel.prepare(
+                template: template(), grid: grid, threadGroup: (256, 1, 1),
+                outputShapes: [[rows]], outputDTypes: [.uint32])
+        }(inputs)[0]
     }
 
     private func compact(

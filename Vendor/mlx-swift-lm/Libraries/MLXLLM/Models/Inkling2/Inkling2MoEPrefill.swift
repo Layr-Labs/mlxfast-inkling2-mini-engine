@@ -49,7 +49,7 @@ enum Inkling2MoEPrefill {
         var rowGroups = 4
         var columnGroups = 2
         /// Padding of each weight-tile row in threadgroup memory (elements).
-        /// `0` enables the bank-conflict-free XOR-swizzled 64-wide layout (`16.0 KiB` TG).
+        /// `0` enables XOR-swizzled rows on supported 64-wide tiles.
         var padding = 0
         /// Single-buffered threadgroup weight staging (halves TG memory for higher occupancy).
         var singleBuffered = false
@@ -100,9 +100,14 @@ enum Inkling2MoEPrefill {
     static let smallTile = Tile(
         rows: 64, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 0)
 
-    /// Single-buffered high-occupancy `c1k64_p8` tile (`64x64 k64 2x2 pad=8 SB`, `9.2 KiB` TG, 3 TG/core).
+    static let pair2Enabled = envFlag("DARKBLOOM_INKLING2_PREFILL_PAIR2")
+    static let swizPad0Enabled = envFlag("DARKBLOOM_INKLING2_PREFILL_SWIZ_PAD0")
+    static let scales5Enabled = envFlag("DARKBLOOM_INKLING2_PREFILL_SC5")
+
+    /// Single-buffered `64x64 k64 2x2` tile (8 KiB of threadgroup memory with XOR swizzling).
     static let c1k64P8Tile = Tile(
-        rows: 64, columns: 64, depth: 64, rowGroups: 2, columnGroups: 2, padding: 8,
+        rows: 64, columns: 64, depth: 64, rowGroups: 2, columnGroups: 2,
+        padding: swizPad0Enabled ? 0 : 8,
         singleBuffered: true)
     /// `DARKBLOOM_INKLING2_MOE_USE_C1K64P8=0` reverts from `c1k64P8Tile` to `adaptiveTile` (default `1`).
     static let useC1k64P8: Bool =
@@ -120,6 +125,7 @@ enum Inkling2MoEPrefill {
         let format: Inkling2ExpertFormat
         let weight: MLXArray
         let scales: MLXArray?
+        let scales5: Inkling2NVFP4Scales5Bank?
         let globalScale: MLXArray?
         let experts: Int
         let outputs: Int
@@ -130,11 +136,14 @@ enum Inkling2MoEPrefill {
                 format = q.format
                 weight = q.weight
                 scales = q.scales
+                scales5 = pair2Enabled && scales5Enabled && q.format == .nvfp4
+                    ? Inkling2NVFP4Scales5.lookup(q.scales) : nil
                 globalScale = q.globalScale
             } else if let d = bank as? Inkling2DenseExpertBank {
                 format = .dense
                 weight = d.weight
                 scales = nil
+                scales5 = nil
                 globalScale = nil
             } else {
                 return nil
@@ -231,6 +240,12 @@ enum Inkling2MoEPrefill {
         ).reshaped(shape)
     }
 
+    static let combineBT: Int = {
+        let override = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_COMBINE_BT"]
+        guard let override, let bt = Int(override), (1...32).contains(bt) else { return 32 }
+        return bt
+    }()
+
     /// Fused prefill `Inkling2SparseMoE` + `postMLPConvolution` + FP32 residual + next conv state.
     static func sparseMoEWithPostMLP(
         _ moe: Inkling2SparseMoE, _ x: MLXArray, _ conv: Inkling2ShortConvolution,
@@ -241,11 +256,14 @@ enum Inkling2MoEPrefill {
             dtype == .bfloat16, let gateUp = Bank(moe.experts.gateUp), let down = Bank(moe.experts.down)
         else { return nil }
         let (b, l, hidden) = (x.dim(0), x.dim(1), x.dim(2))
-        let (kConv, topK, bt) = (conv.kernel, moe.router.topK, 16)
+        let (kConv, topK) = (conv.kernel, moe.router.topK)
         guard b > 0, l > 0, kConv >= 2, kConv <= 8, topK <= 255, conv.weight.size == hidden * kConv,
-            hidden % 4 == 0, (bt + kConv - 1) * topK * 8 <= 16_384,
+            hidden % 4 == 0,
             !((state as? Inkling2EngineStepState)?.capturesPositions ?? false)
         else { return nil }
+        let bt = (combineBT + kConv - 1) * topK * 8 <= 16_384 ? combineBT : 16
+        guard (bt + kConv - 1) * topK * 8 <= 16_384 else { return nil }
+        let tg = 32
         let flat = x.reshaped(b * l, hidden)
         guard let tile = selectTile(
             rows: b * l, hidden: hidden, dtype: x.dtype, topK: topK, gateUp: gateUp, down: down)
@@ -288,7 +306,7 @@ enum Inkling2MoEPrefill {
                     ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
                     ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                 ],
-                grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
+                grid: ((hidden / 4 + tg - 1) / tg * tg, chunks * b, 1), threadGroup: (tg, 1, 1),
                 outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
         }
         let out = launch([
@@ -334,11 +352,21 @@ enum Inkling2MoEPrefill {
 
         func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
             let (n, k) = (bank.outputs, bank.inputs)
+            let pair2 = pair2Enabled && useTile.threads == 128 && useTile.columns == 64 && useTile.depth == 64
+            let scales5: Inkling2NVFP4Scales5Bank? = if pair2, let cached = bank.scales5,
+                cached.experts == experts, cached.outputs == n, cached.inputs == k,
+                (k == 2304 && cached.mode == 1) || (k == 1152 && cached.mode == 3)
+            {
+                cached
+            } else {
+                nil
+            }
+            let sc5 = scales5?.mode ?? 0
             let table = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
                 && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
             let key = Key(
                 kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode, n: n, k: k, experts: experts,
-                topK: topK, rows: rows, tile: useTile)
+                topK: topK, rows: rows, tile: useTile, scaleMode: sc5)
             let launch = launches.launch(key) {
                 gemmKernel.prepare(
                     template: [
@@ -346,7 +374,7 @@ enum Inkling2MoEPrefill {
                         ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
                         ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
                         ("PAD", useTile.padding), ("SB", useTile.singleBuffered), ("RELAX", true),
-                        ("UP", up), ("TABLE", table),
+                        ("UP", up), ("TABLE", table), ("PAIR2", pair2), ("SC5", sc5),
                     ],
                     grid: (n / useTile.columns * useTile.threads, maximumTiles, 1),
                     threadGroup: (useTile.threads, 1, 1),
@@ -356,6 +384,7 @@ enum Inkling2MoEPrefill {
                 input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
                 bank.globalScale ?? constants.ones,
                 table ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap),
+                scales5?.packed ?? constants.words,
             ])[0]
         }
 
@@ -409,6 +438,7 @@ enum Inkling2MoEPrefill {
         let topK: Int
         let rows: Int
         let tile: Tile
+        var scaleMode = 0
     }
 
     final class Launches: @unchecked Sendable {
@@ -439,6 +469,7 @@ enum Inkling2MoEPrefill {
         // Eight elements: smaller inputs bind in the constant address space.
         let bytes = MLXArray([UInt8](repeating: 0, count: 8))
         let ones = MLXArray([Float](repeating: 1, count: 8))
+        let words = MLXArray([UInt32](repeating: 0, count: 8))
         let bf16Zeros = MLXArray.zeros([8], dtype: .bfloat16)
         let f16Zeros = MLXArray.zeros([8], dtype: .float16)
         let f32Zeros = MLXArray.zeros([8], dtype: .float32)
@@ -565,14 +596,14 @@ for (int row = ntiles + tid; row < MAXT; row += nt) {
 """#)
 
     /// Grouped expert product on the neural accelerators, one threadgroup per
-    /// (column tile, row tile), weight tiles dequantized into double-buffered
+    /// (column tile, row tile), weight tiles dequantized into
     /// threadgroup memory. UP: rows are token rows read by index, epilogue is
     /// the softcapped SwiGLU on interleaved gate/up columns, written in plan
     /// order `[P, N/2]`. Down: rows in plan order, each pair's row written at
     /// the pair's index `[P, N]`.
     static let gemmKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_gemm",
-        inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps"], outputNames: ["out"],
+        inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps", "sc5"], outputNames: ["out"],
         source: #"""
 constexpr int NSG = WM * WN;
 constexpr int NT = NSG * 32;
@@ -585,7 +616,8 @@ constexpr int UPR = BK / moe::unit_values<FMT>();
 constexpr int UPT = (BN * UPR + NT - 1) / NT;
 constexpr int KB = K / BK;
 constexpr bool EXACT1 = (UPT == 1 && BN * UPR == NT);
-constexpr bool SWIZ = (PAD == 0 && BK == 64 && EXACT1);
+constexpr bool SWIZ = PAD == 0 && BK == 64 && (EXACT1 || (NT == 128 && BN == 64));
+constexpr int SC5_MODE = FMT == 1 && PAIR2 ? SC5 : 0;
 threadgroup T ws[(SB ? 1 : 2) * BN * LDW];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
@@ -627,6 +659,17 @@ if (vf > 0) {
 }
 const device uchar* wb = (const device uchar*)w;
 moe::wunit_t<FMT> u[UPT];
+moe::wpair_t<FMT> pair;
+moe::pair_scales_t<SC5_MODE> packed;
+// The grid dispatches only full BN-wide column tiles.
+const int prow = int(tid) >> 1;
+const int pc = int(tid) & 1;
+const size_t grow_p = size_t(expert) * N + size_t(n0 + prow);
+const device uchar* wp_p = FMT == 1 ? wb + grow_p * (K >> 1) + pc * 16
+    : (FMT == 2 ? wb + grow_p * K + pc * 32 : wb + grow_p * (K * 2) + pc * 64);
+const device uchar* scp_p = FMT == 1 ? sc + grow_p * (K >> 4) + pc * 2
+    : (FMT == 2 ? sc + grow_p * (K >> 5) + pc : sc);
+const int ws_p0 = moe::weight_offset<SWIZ, LDW>(prow, pc << 2);
 const int wrow = EXACT1 ? (int(tid) / UPR) : 0;
 const int wc = EXACT1 ? (int(tid) % UPR) : 0;
 const size_t grow1 = size_t(expert) * N + size_t(n0 + wrow);
@@ -634,31 +677,30 @@ const device uchar* wp_base = FMT == 1 ? (wb + grow1 * (K / 2) + size_t(wc * 8))
     : (FMT == 2 ? (wb + grow1 * K + size_t(wc * 16)) : (wb + (grow1 * K + size_t(wc * 8)) * 2));
 const device uchar* scp_base = FMT == 1 ? (sc + grow1 * (K / 16) + size_t(wc))
     : (FMT == 2 ? (sc + grow1 * (K / 32) + size_t((wc * 16) / 32)) : sc);
-const int ws_off = SWIZ
-    ? ((wrow << 3) | ((wc * 2) ^ (((wrow & 3) << 1) | ((wrow >> 2) & 1))))
-    : (wrow * LDW + wc * moe::unit_values<FMT>());
-if constexpr (SWIZ) {
-    moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
-    threadgroup uint4* ws_u4 = (threadgroup uint4*)ws;
-    moe::store_one<T, FMT>(ws_u4 + ws_off, ws_u4 + (ws_off ^ 1), u[0]);
+const int ws_off = moe::weight_offset<SWIZ, LDW>(wrow, wc * (moe::unit_values<FMT>() / 8));
+if constexpr (PAIR2) {
+    packed.load(sc5, grow_p, pc);
+    moe::fetch_pair(pair, wp_p, scp_p, packed, 0);
+    moe::store_pair<T, FMT, SWIZ>((threadgroup uint4*)ws, ws_p0, pair);
 } else if constexpr (EXACT1) {
     moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
-    threadgroup uint4* dst = (threadgroup uint4*)(ws + ws_off);
-    moe::store_one<T, FMT>(dst, dst + 1, u[0]);
+    threadgroup uint4* dst = (threadgroup uint4*)ws;
+    moe::store_one<T, FMT>(dst + ws_off, dst + moe::weight_chunk<SWIZ>(ws_off, 1), u[0]);
 } else {
     moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
-    moe::store<T, FMT, BN, BK, LDW, NT, UPT>(ws, u, tid);
+    moe::store<T, FMT, BN, BK, LDW, NT, UPT, SWIZ>(ws, u, tid);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int wp_sg = SWIZ
-    ? (((sn * SN + int(fc.y)) << 6) | (int(fc.x) ^ (((int(fc.y) & 3) << 4) | (((int(fc.y) >> 2) & 1) << 3))))
+    ? (((sn * SN + int(fc.y)) << 6) | (int(fc.x) ^ (moe::swizzle(fc.y) << 3)))
     : ((sn * SN + fc.y) * LDW + fc.x);
 for (int kb = 0; kb < KB; kb++) {
     const threadgroup T* cur = SB ? ws : (ws + (kb & 1) * (BN * LDW));
     threadgroup T* nxt = SB ? ws : (ws + ((kb + 1) & 1) * (BN * LDW));
     const bool more = kb + 1 < KB;
     if (more) {
-        if constexpr (EXACT1) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
+        if constexpr (PAIR2) moe::fetch_pair(pair, wp_p, scp_p, packed, kb + 1);
+        else if constexpr (EXACT1) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
         else moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
     }
     const uint k0 = uint(kb * BK);
@@ -786,14 +828,13 @@ for (int kb = 0; kb < KB; kb++) {
     }
     if (more) {
         if constexpr (SB) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (SWIZ) {
-            threadgroup uint4* nxt_u4 = (threadgroup uint4*)nxt;
-            moe::store_one<T, FMT>(nxt_u4 + ws_off, nxt_u4 + (ws_off ^ 1), u[0]);
+        if constexpr (PAIR2) {
+            moe::store_pair<T, FMT, SWIZ>((threadgroup uint4*)nxt, ws_p0, pair);
         } else if constexpr (EXACT1) {
-            threadgroup uint4* dst = (threadgroup uint4*)(nxt + ws_off);
-            moe::store_one<T, FMT>(dst, dst + 1, u[0]);
+            threadgroup uint4* dst = (threadgroup uint4*)nxt;
+            moe::store_one<T, FMT>(dst + ws_off, dst + moe::weight_chunk<SWIZ>(ws_off, 1), u[0]);
         } else {
-            moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
+            moe::store<T, FMT, BN, BK, LDW, NT, UPT, SWIZ>(nxt, u, tid);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1096,6 +1137,98 @@ template <> struct wunit_t<0> { uint4 d; };
 template <int FMT>
 constexpr int unit_values() { return FMT == 0 ? 8 : 16; }
 
+inline int swizzle(int row) { return ((row & 3) << 1) | ((row >> 2) & 1); }
+
+template <bool SWIZ, int LDW>
+inline int weight_offset(int row, int col) {
+    return SWIZ ? ((row << 3) | (col ^ swizzle(row))) : row * (LDW / 8) + col;
+}
+
+template <bool SWIZ>
+inline int weight_chunk(int off, int i) { return SWIZ ? off ^ i : off + i; }
+
+// Each adjacent lane pair owns a row, with four interleaved codec lanes per thread.
+template <int SC5>
+struct pair_scales_t {
+    uint4 sw0, sw1, sw2;
+    uint bases;
+
+    inline void load(const device uint* sc5, size_t grow, int pc) {
+        if constexpr (SC5 == 1) {
+            const device uint* src = sc5 + (grow >> 2) * 96u + (grow & 3u) * 8u + pc;
+            sw0 = uint4(src[0], src[2], src[4], src[6]);
+            sw1 = uint4(src[32], src[34], src[36], src[38]);
+            sw2 = uint4(src[64], src[66], src[68], src[70]);
+            const uint4 codes = (sw0 >> 30) | ((sw1 >> 28) & 0xCu) | ((sw2 >> 26) & 0x30u);
+            bases = codes.x | (codes.y << 6) | (codes.z << 12) | (codes.w << 18);
+        } else if constexpr (SC5 == 3) {
+            const device uint* tile = sc5 + (grow >> 2) * 48u;
+            const device uint* src = tile + (grow & 3u) * 8u + pc;
+            const device uint* tail = tile + 32u + (grow & 3u) * 4u + pc;
+            sw0 = uint4(src[0], src[2], src[4], src[6]);
+            sw1.xy = uint2(tail[0], tail[2]);
+            const uint my = (sw0.x >> 30) | ((sw1.x >> 28) & 0xCu);
+            const uint other = simd_shuffle_xor(my, 1u);
+            bases = pc == 0 ? ((my & 0xFu) | ((other & 3u) << 4))
+                            : ((other & 0xFu) | ((my & 3u) << 4));
+        }
+    }
+
+    inline uint read(const device uchar* scp, int kb) const {
+        if constexpr (SC5 != 0) {
+            // One prefill tile step consumes two of the codec's 32-value pairs.
+            const int j = kb & 3;
+            const int it = kb >> 2;
+            uint code = bases;
+            if constexpr (SC5 == 1) code = (bases >> (j * 6)) & 63u;
+            if (code != 63u) {
+                uint pair;
+                if constexpr (SC5 == 1) {
+                    const uint word = it < 3 ? sw0[j] : (it < 6 ? sw1[j] : sw2[j]);
+                    pair = word >> ((it % 3) * 10);
+                } else {
+                    pair = it < 3 ? sw0[j] >> (it * 10)
+                        : sw1[j & 1] >> (j < 2 ? (it - 3) * 10 : 20);
+                }
+                const uint base = code + 64u;
+                return (base + (pair & 31u)) | ((base + ((pair >> 5) & 31u)) << 8);
+            }
+        }
+        const size_t off = size_t(kb) * 4;
+        return uint(scp[off]) | (uint(scp[off + 1]) << 8);
+    }
+};
+
+template <int FMT> struct wpair_t { uint4 d0, d1; uint s; };
+template <> struct wpair_t<1> { uint4 d; uint s; };
+template <> struct wpair_t<0> { uint4 d0, d1, d2, d3; };
+
+template <int FMT, int SC5>
+inline void fetch_pair(thread wpair_t<FMT>& p, const device uchar* wp, const device uchar* scp,
+                       thread const pair_scales_t<SC5>& packed, int kb) {
+    if constexpr (FMT == 1) {
+        const device uchar* src = wp + size_t(kb) * 32;
+        if ((reinterpret_cast<ulong>(src) & 15ul) == 0ul) {
+            p.d = *(const device uint4*)src;
+        } else {
+            const device uint2* s2 = (const device uint2*)src;
+            p.d = uint4(s2[0], s2[1]);
+        }
+        p.s = packed.read(scp, kb);
+    } else if constexpr (FMT == 2) {
+        const device uint4* src = (const device uint4*)(wp + size_t(kb) * 64);
+        p.d0 = src[0];
+        p.d1 = src[1];
+        p.s = scp[kb * 2];
+    } else {
+        const device uint4* src = (const device uint4*)(wp + size_t(kb) * 128);
+        p.d0 = src[0];
+        p.d1 = src[1];
+        p.d2 = src[2];
+        p.d3 = src[3];
+    }
+}
+
 template <int FMT, int BK>
 inline void fetch_at(thread wunit_t<FMT>& u, const device uchar* wp, const device uchar* scp, int kb) {
     if constexpr (FMT == 1) {
@@ -1178,7 +1311,29 @@ inline void store_one(threadgroup uint4* dst0, threadgroup uint4* dst1, thread c
     }
 }
 
-template <typename T, int FMT, int BN, int BK, int LDW, int NT, int UPT>
+template <typename T, int FMT, bool SWIZ>
+inline void store_pair(threadgroup uint4* dst, int off, thread const wpair_t<FMT>& p) {
+    threadgroup uint4* d0 = dst + off;
+    threadgroup uint4* d1 = dst + weight_chunk<SWIZ>(off, 1);
+    threadgroup uint4* d2 = dst + weight_chunk<SWIZ>(off, 2);
+    threadgroup uint4* d3 = dst + weight_chunk<SWIZ>(off, 3);
+    if constexpr (FMT == 1) {
+        const wunit_t<1> lo = {p.d.xy, p.s & 0xFFu}, hi = {p.d.zw, p.s >> 8};
+        store_one<T, 1>(d0, d1, lo);
+        store_one<T, 1>(d2, d3, hi);
+    } else if constexpr (FMT == 2) {
+        const wunit_t<2> lo = {p.d0, p.s}, hi = {p.d1, p.s};
+        store_one<T, 2>(d0, d1, lo);
+        store_one<T, 2>(d2, d3, hi);
+    } else {
+        *d0 = p.d0;
+        *d1 = p.d1;
+        *d2 = p.d2;
+        *d3 = p.d3;
+    }
+}
+
+template <typename T, int FMT, int BN, int BK, int LDW, int NT, int UPT, bool SWIZ>
 inline void store(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
     constexpr int UPR = BK / unit_values<FMT>();
     _Pragma("clang loop unroll(full)")
@@ -1187,8 +1342,9 @@ inline void store(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
         if (BN * UPR % NT != 0 && q >= BN * UPR) break;
         const int row = q / UPR;
         const int c = q % UPR;
-        threadgroup uint4* dst = (threadgroup uint4*)(ws + row * LDW + c * unit_values<FMT>());
-        store_one<T, FMT>(dst, dst + 1, u[j]);
+        const int off = weight_offset<SWIZ, LDW>(row, c * (unit_values<FMT>() / 8));
+        threadgroup uint4* dst = (threadgroup uint4*)ws;
+        store_one<T, FMT>(dst + off, dst + weight_chunk<SWIZ>(off, 1), u[j]);
     }
 }
 }  // namespace moe

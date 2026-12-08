@@ -58,6 +58,13 @@ private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 }()
 
+package protocol CBv2MTPVerificationStorageCaching: CBv2MTPRequestState {
+    func verificationStorageRows(from state: [CBv2SequenceKV?]) -> [CBv2SequenceKV]
+    func verificationLayerCaches(
+        bank: CBv2LayerCacheBank, attending: [any CBv2AttendingLayerCache]
+    ) -> CBv2MTPVerificationCaches?
+}
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -814,47 +821,49 @@ extension EngineLoopV2 {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
-        let needsCarry = confirmed.last != carry
         let confirmedCount = confirmed.count
+        let needsCarry = confirmed.last != carry
         let end = confirmedCount + (needsCarry ? 1 : 0)
-        @inline(__always)
-        func tokenAt(_ i: Int) -> Int {
-            i < confirmedCount ? confirmed[i] : carry
-        }
         let hiN = min(maxN, end - minK - 1)
         guard hiN >= minN else { return nil }
-        let lastTok = tokenAt(end - 1)
-        for n in stride(from: hiN, through: minN, by: -1) {
-            let firstTok = tokenAt(end - n)
-            var start = end - n - minK
-            while start >= 0 {
-                if tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok {
-                    var ok = true
-                    if n > 2 {
-                        var j = 1
-                        while j < n - 1 {
-                            if tokenAt(start + j) != tokenAt(end - n + j) {
-                                ok = false
-                                break
-                            }
-                            j += 1
-                        }
-                    }
-                    if ok {
-                        let avail = end - (start + n)
-                        let take = (n >= 3 && maxK > minK && avail >= maxK) ? maxK : minK
-                        var out: [Int] = []
-                        out.reserveCapacity(take)
-                        for i in 0 ..< take {
-                            out.append(tokenAt(start + n + i))
-                        }
-                        return out
-                    }
-                }
-                start -= 1
+        return confirmed.withUnsafeBufferPointer { buf in
+            @inline(__always)
+            func tokenAt(_ i: Int) -> Int {
+                i < confirmedCount ? buf[i] : carry
             }
+            let lastTok = tokenAt(end - 1)
+            for n in stride(from: hiN, through: minN, by: -1) {
+                let firstTok = tokenAt(end - n)
+                var start = end - n - minK
+                while start >= 0 {
+                    if tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok {
+                        var ok = true
+                        if n > 2 {
+                            var j = 1
+                            while j < n - 1 {
+                                if tokenAt(start + j) != tokenAt(end - n + j) {
+                                    ok = false
+                                    break
+                                }
+                                j += 1
+                            }
+                        }
+                        if ok {
+                            let avail = end - (start + n)
+                            let take = (n >= 3 && maxK > minK && avail >= maxK) ? maxK : minK
+                            var out: [Int] = []
+                            out.reserveCapacity(take)
+                            for i in 0 ..< take {
+                                out.append(tokenAt(start + n + i))
+                            }
+                            return out
+                        }
+                    }
+                    start -= 1
+                }
+            }
+            return nil
         }
-        return nil
     }
 
     static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
@@ -996,7 +1005,12 @@ extension EngineLoopV2 {
         for row in verifyRows {
             let state = kvStates[row.rec.id]!
             let carry = row.carry!
-            let storageRows = state.compactMap { $0 }
+            let assistantState =
+                mtp.usesRequestStatefulDrafter
+                ? mtp.takeAssistantState(for: row.rec.id) : nil
+            let storageRows =
+                (assistantState as? any CBv2MTPVerificationStorageCaching)?
+                .verificationStorageRows(from: state) ?? state.compactMap { $0 }
             if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
@@ -1025,10 +1039,7 @@ extension EngineLoopV2 {
             }
             rowMetadata.append(
                 CBv2MTPRoundInFlight.VerifyRow(
-                    id: row.rec.id, storageRows: storageRows,
-                    assistantState:
-                        mtp.usesRequestStatefulDrafter
-                        ? mtp.takeAssistantState(for: row.rec.id) : nil,
+                    id: row.rec.id, storageRows: storageRows, assistantState: assistantState,
                     freeSpan: mtpFreeSpan(row.rec)))
             if let assistantState = rowMetadata.last?.assistantState,
                 mtp.drafter is any CBv2MTPRequestStatefulDrafter
@@ -1284,7 +1295,8 @@ extension EngineLoopV2 {
         }
         let target = try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
             try mtpBuildTargetVerification(
-                columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+                columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp,
+                assistantState: rowMetadata.first?.assistantState)
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
