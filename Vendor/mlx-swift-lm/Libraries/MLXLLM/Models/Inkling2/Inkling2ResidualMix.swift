@@ -220,32 +220,54 @@ if (h<H) { float acc=0.0f; acc=fma(w0,v0[j],acc); acc=fma(w1,v1[j],acc); out[out
             source: """
 constexpr int NQ=\(outputs), NG=H/128;
 \(pass1AndSoftmax(states: states))
-threadgroup float tmp[H], sh[32];
+constexpr int GROUP_ITERS=(NG+SIMDS-1)/SIMDS;
+threadgroup float sh[32];
 const device W* nws[NQ]={\(wNames.joined(separator: ","))};
 device Y* outs[NQ]={\(oNames.joined(separator: ","))};
 for (int q=0; q<NQ; ++q) {
 float wq[S]; for (int s=0; s<S; ++s) wq[s]=weights[q*S+s];
-for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; if (h<H) { float acc=0.0f; \(mixAccum) tmp[h]=acc; } }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-{
+// Each lane retains the four adjacent channels it will reduce and normalize.
+float4 mixed[GROUP_ITERS];
+#pragma unroll
+for (int it=0; it<GROUP_ITERS; ++it) {
+    const int g=int(simd)+it*SIMDS;
+    if (g>=NG) break;
+    const int c0=g*128+int(lane)*4;
+    float4 v;
+    #pragma unroll
+    for (int j=0; j<4; ++j) {
+        const int h=c0+j;
+        float acc=0.0f;
+        \(mixAccum)
+        v[j]=acc;
+    }
+    mixed[it]=v;
+    {
 #pragma clang fp contract(off)
-for (int g=int(simd); g<NG; g+=SIMDS) {
-const int c0=g*128+int(lane)*4;
-const float v0=tmp[c0], v1=tmp[c0+1], v2=tmp[c0+2], v3=tmp[c0+3];
-float total=0.0f; total=(v0*v0)+total; total=(v1*v1)+total; total=(v2*v2)+total; total=(v3*v3)+total;
-total=simd_sum(total); if (lane==0) sh[g]=total;
+        float total=0.0f;
+        total=v.x*v.x+total; total=v.y*v.y+total;
+        total=v.z*v.z+total; total=v.w*v.w+total;
+        total=simd_sum(total);
+        if (lane==0) sh[g]=total;
+    }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (simd==0) { const float red=simd_sum(int(lane)<NG?sh[lane]:0.0f); if (lane==0) sh[0]=red; }
 threadgroup_barrier(mem_flags::mem_threadgroup);
+{
+#pragma clang fp contract(off)
 const float ninv=metal::precise::rsqrt(sh[0]*as_type<float>(INV_C)+as_type<float>(NORM_EPS));
 const device W* nw=nws[q]; device Y* op=outs[q]+base;
 const bool vecW=(reinterpret_cast<ulong>(nw)&(sizeof(vec<W,4>)-1ul))==0ul, vecY=(reinterpret_cast<ulong>(outs[q])&(sizeof(vec<Y,4>)-1ul))==0ul;
-for (int g=int(simd); g<NG; g+=SIMDS) {
+#pragma unroll
+for (int it=0; it<GROUP_ITERS; ++it) {
+const int g=int(simd)+it*SIMDS;
+if (g>=NG) break;
+const float4 v=mixed[it];
 const int c0=g*128+int(lane)*4; float4 wv;
 if (vecW) { const vec<W,4> wt=*(const device vec<W,4>*)(nw+c0); wv=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
 else { wv=float4(float(nw[c0]),float(nw[c0+1]),float(nw[c0+2]),float(nw[c0+3])); }
-const vec<Y,4> ov=vec<Y,4>(static_cast<Y>(wv.x*(tmp[c0]*ninv)),static_cast<Y>(wv.y*(tmp[c0+1]*ninv)),static_cast<Y>(wv.z*(tmp[c0+2]*ninv)),static_cast<Y>(wv.w*(tmp[c0+3]*ninv)));
+const vec<Y,4> ov=vec<Y,4>(static_cast<Y>(wv.x*(v.x*ninv)),static_cast<Y>(wv.y*(v.y*ninv)),static_cast<Y>(wv.z*(v.z*ninv)),static_cast<Y>(wv.w*(v.w*ninv)));
 if (vecY) { *(device vec<Y,4>*)(op+c0)=ov; }
 else { op[c0]=ov[0]; op[c0+1]=ov[1]; op[c0+2]=ov[2]; op[c0+3]=ov[3]; }
 }
