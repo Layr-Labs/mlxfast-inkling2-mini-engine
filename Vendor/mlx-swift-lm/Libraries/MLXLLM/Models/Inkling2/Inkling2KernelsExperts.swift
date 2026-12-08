@@ -1600,14 +1600,30 @@ extension Inkling2Kernels {
                 return uint(((const device ushort*)srow)[s]);
             }
 
+            // Tile-contiguous or row-major NVFP4 superblock uint4 load.
+            template <int K, bool TILEW>
+            __attribute__((always_inline))
+            inline uint4 ink2e_sc5_w_load(
+                const device uint4* wq, int s, uint it, uint lr, int ks) {
+                if constexpr (!TILEW) {
+                    return wq[s];
+                } else if constexpr (K == 2304) {
+                    return wq[it * 64u];
+                } else {
+                    return (it < 4u)
+                        ? wq[it * 64u + lr * 8u + uint(ks)]
+                        : wq[256u + lr * 4u + uint(ks)];
+                }
+            }
+
             // Bit-identical NVFP4 R=1 grouped GEMV loop using preloaded 5-bit scales.
             template <
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
-                typename PL>
+                bool TILEW, typename PL>
             __attribute__((always_inline))
             inline void ink2e_group_nvfp4_sc5_r1(
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
-                ink2e_sc5_regs sc, int ks, thread float* acc, int accStride) {
+                ink2e_sc5_regs sc, uint lr, int ks, thread float* acc, int accStride) {
                 const device uint4* xb = (const device uint4*)x;
                 const device uint4* wq = (const device uint4*)row;
                 const uint o0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
@@ -1620,7 +1636,7 @@ extension Inkling2Kernels {
                         for (int p = 0; p < PF1; p++) {
                             const int ps = ks + p * SK;
                             if (ps < K / 32) {
-                                q[p].q[0] = wq[ps];
+                                q[p].q[0] = ink2e_sc5_w_load<K, TILEW>(wq, ps, uint(p), lr, ks);
                                 q[p].s = ink2e_sc5_s16<MODE>(sc, srow, ps, uint(p));
                             }
                         }
@@ -1628,7 +1644,8 @@ extension Inkling2Kernels {
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             const int ns = s + PF1 * SK;
                             if (ns < K / 32) {
-                                q[PF1].q[0] = wq[ns];
+                                q[PF1].q[0] = ink2e_sc5_w_load<K, TILEW>(
+                                    wq, ns, it + uint(PF1), lr, ks);
                                 q[PF1].s = ink2e_sc5_s16<MODE>(sc, srow, ns, it + uint(PF1));
                             }
                             a0 = ink2e_dot_nvfp4_stream_u4<T>(q[0], xp0 + s * 4, a0);
@@ -1641,7 +1658,7 @@ extension Inkling2Kernels {
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             ink2e_sb<WT, 1> sb0;
-                            sb0.q[0] = wq[s];
+                            sb0.q[0] = ink2e_sc5_w_load<K, TILEW>(wq, s, it, lr, ks);
                             sb0.s = ink2e_sc5_s16<MODE>(sc, srow, s, it);
                             a0 = ink2e_dot_nvfp4_stream_u4<T>(sb0, xp0 + s * 4, a0);
                         }
@@ -1656,7 +1673,7 @@ extension Inkling2Kernels {
                     const device uint2* x2_1 = (const device uint2*)(xb + o1);
                     uint it = 0u;
                     for (int s = ks; s < K / 32; s += SK, it++) {
-                        const uint4 wv = wq[s];
+                        const uint4 wv = ink2e_sc5_w_load<K, TILEW>(wq, s, it, lr, ks);
                         const uint s16 = ink2e_sc5_s16<MODE>(sc, srow, s, it);
                         const float sa = ink2_e4m3_shifted(s16 & 0xFFu) * 4194304.0f;
                         const float sb_ = ink2_e4m3_shifted(s16 >> 8) * 4194304.0f;
@@ -1692,7 +1709,7 @@ extension Inkling2Kernels {
                         const device uint* x1_2 = (const device uint*)(xb + o2);
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
-                            const uint4 wv = wq[s];
+                            const uint4 wv = ink2e_sc5_w_load<K, TILEW>(wq, s, it, lr, ks);
                             const uint s16 = ink2e_sc5_s16<MODE>(sc, srow, s, it);
                             const float sa = ink2_e4m3_shifted(s16 & 0xFFu) * 4194304.0f;
                             const float sb_ = ink2_e4m3_shifted(s16 >> 8) * 4194304.0f;
@@ -1724,7 +1741,7 @@ extension Inkling2Kernels {
                     const device uint* x1_3 = (const device uint*)(xb + o3);
                     uint it = 0u;
                     for (int s = ks; s < K / 32; s += SK, it++) {
-                        const uint4 wv = wq[s];
+                        const uint4 wv = ink2e_sc5_w_load<K, TILEW>(wq, s, it, lr, ks);
                         const uint s16 = ink2e_sc5_s16<MODE>(sc, srow, s, it);
                         const float sa = ink2_e4m3_shifted(s16 & 0xFFu) * 4194304.0f;
                         const float sb_ = ink2_e4m3_shifted(s16 >> 8) * 4194304.0f;
@@ -1978,12 +1995,17 @@ extension Inkling2Kernels {
             const device uint* tileBase = sc5
                 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+            const device WT* wBase = TILEW
+                ? (const device WT*)(((const device uint4*)w)
+                    + (size_t(expert) * uint(N >> 3) + (row >> 3)) * uint(K == 2304 ? 576u : 288u)
+                    + (K == 2304 ? (((row & 7u) << 3) | uint(sub)) : 0u))
+                : (w + r0 * ink2_row_stride<1, K>());
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1>(
-                    x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, TILEW>(
+                    x, ink2_list + first, nb, wBase,
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, row & 7u, sub, acc, 1);
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -2021,12 +2043,17 @@ extension Inkling2Kernels {
             const device uint* tileBase = sc5
                 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+            const device WT* wBase = TILEW
+                ? (const device WT*)(((const device uint4*)w)
+                    + (size_t(expert) * uint(N >> 3) + (row >> 3)) * uint(K == 2304 ? 576u : 288u)
+                    + (K == 2304 ? (((row & 7u) << 3) | uint(sub)) : 0u))
+                : (w + r0 * ink2_row_stride<1, K>());
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1>(
-                    x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, TILEW>(
+                    x, ink2_list + first, nb, wBase,
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, row & 7u, sub, acc, 1);
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -2544,9 +2571,17 @@ extension Inkling2Kernels {
             let activated: MLXArray
             if let s5 = upSc5 {
                 let upPF = expertSc5UpPrefetch
+                let tileW: Inkling2ExpertTileBank? =
+                    (groupThreads == 64 && (hidden == 2304 || hidden == 1152)
+                        && gateUp.outputs % 8 == 0)
+                    ? Inkling2ExpertTilePack.lookup(gateUp.weight).flatMap {
+                        $0.inputs == hidden ? $0 : nil
+                    } : nil
+                let useTileW = tileW != nil
                 let upKey = LaunchKey(
                     kernel: 78 + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
-                    a: s5.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * upPF,
+                    a: s5.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * upPF
+                        + (useTileW ? 10_000 : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
                 let upLaunch = launches.launch(upKey) {
                     plannedGateUpGroupBlocksSc5Kernel.prepare(
@@ -2554,14 +2589,14 @@ extension Inkling2Kernels {
                             gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true)
                             + [
                                 ("MAXP", maxPairs), ("SINGLE", singleBlock),
-                                ("MODE", s5.mode), ("PF1", upPF),
+                                ("MODE", s5.mode), ("PF1", upPF), ("TILEW", useTileW),
                             ],
                         grid: ((intermediate + upPerTile - 1) / upPerTile * groupThreads, slots, 1),
                         threadGroup: (groupThreads, 1, 1),
                         outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let sc5In = expertRoutingInputs([
-                    gateUp.weight, s5.packed, gateUp.scales!,
+                    tileW?.packed ?? gateUp.weight, s5.packed, gateUp.scales!,
                     gateUp.globalScale ?? constants.one,
                 ])
                 activated = upLaunch(
@@ -2599,9 +2634,17 @@ extension Inkling2Kernels {
                 } : nil
             if let s5 = downSc5 {
                 let dnPF = expertSc5DownPrefetch
+                let tileW: Inkling2ExpertTileBank? =
+                    (groupThreads == 64 && (intermediate == 2304 || intermediate == 1152)
+                        && hidden % 8 == 0)
+                    ? Inkling2ExpertTilePack.lookup(down.weight).flatMap {
+                        $0.inputs == intermediate ? $0 : nil
+                    } : nil
+                let useTileW = tileW != nil
                 let downKey = LaunchKey(
                     kernel: 79 + flags, dtype: x.dtype, weightType: down.weight.dtype,
-                    a: s5.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * dnPF,
+                    a: s5.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * dnPF
+                        + (useTileW ? 10_000 : 0),
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
                 let downLaunch = launches.launch(downKey) {
                     plannedDownGroupBlocksSc5Kernel.prepare(
@@ -2609,14 +2652,14 @@ extension Inkling2Kernels {
                             down, n: hidden, k: intermediate, pf: 1, shared: true)
                             + [
                                 ("MAXP", maxPairs), ("SINGLE", singleBlock),
-                                ("MODE", s5.mode), ("PF1", dnPF),
+                                ("MODE", s5.mode), ("PF1", dnPF), ("TILEW", useTileW),
                             ],
                         grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
                         threadGroup: (groupThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
                 }
                 let sc5In = expertRoutingInputs([
-                    down.weight, s5.packed, down.scales!,
+                    tileW?.packed ?? down.weight, s5.packed, down.scales!,
                     down.globalScale ?? constants.one,
                 ])
                 return downLaunch([activated] + groupRouting + sc5In)[0]
