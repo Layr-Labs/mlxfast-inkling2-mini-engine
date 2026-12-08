@@ -197,15 +197,11 @@ final class Inkling2DecoderLayer: Module {
                 residual = hidden.asType(.float32) + residual
             }
         }
-        // The routed MLP stage over `residual` rows: mix, norm, experts, post-MLP
-        // convolution and residual. Conv state goes through `state`.
         func routedStage(
             _ residual: MLXArray, _ mlpBlocks: [MLXArray], _ state: Inkling2StepState
         ) -> (output: MLXArray, mlpState: MLXArray) {
             var mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
-            if let controllers, let mm = message(3) {
-                mlpIn = controllers.mlp(mlpIn, message: mm)
-            }
+            if let controllers, let mm = message(3) { mlpIn = controllers.mlp(mlpIn, message: mm) }
             let mlpNormed = Inkling2StageFusion.rmsNormCast(mlpNorm, mlpIn, dtype: dtype)
             Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
             let output: MLXArray
@@ -236,89 +232,62 @@ final class Inkling2DecoderLayer: Module {
             return (output, mlpState)
         }
 
-        // Last visit of a prompt forward that reads only its last position: the
-        // routed stage runs on the tail rows. The last tail row and the next
-        // conv state equal the full run's; earlier output rows are never read.
         let length = hidden.dim(1)
         if messages == nil, controllers == nil, hidden.ndim == 3,
+            !((state as? Inkling2EngineStepState)?.capturesPositions ?? false),
             let tail = Inkling2PromptTail.rows(
                 layer: index, length: length, kernel: postMLPConvolution.kernel,
                 grouped: Inkling2PromptTail.groupedExperts(
                     mlp, rows: postMLPConvolution.kernel, hidden: hidden.dim(2), dtype: dtype))
         {
             let start = length - tail
-            let tailState = Inkling2PromptTailState(positions: state.positions)
             let (tailOutput, mlpState) = routedStage(
                 residual[0..., start..., 0...], mlpBlocks.map { $0[0..., start..., 0...] },
-                tailState)
+                Inkling2PromptTailState(positions: state.positions))
             state.setConvState(slot: slot, .postMLP, mlpState, input: tailOutput)
-            return concatenated([hidden[0..., ..<start, 0...], tailOutput], axis: 1)
+            return Inkling2PromptTail.dropPrefix
+                ? tailOutput
+                : concatenated([hidden[0..., ..<start, 0...], tailOutput], axis: 1)
         }
         return routedStage(residual, mlpBlocks, state).output
     }
 }
 
-/// A prompt forward whose caller reads the last position only
-/// (`Inkling2Model.cbv2Forward` without positions) needs, in its last visit,
-/// the routed MLP and the post-MLP convolution for the last `kernel` rows:
-/// no later visit reads the other rows. K/V, the attention stage and the
-/// conv states of every slot still cover all rows.
+/// Last-visit prompt-tail pruning when callers read only the final row.
 enum Inkling2PromptTail {
-    /// `DARKBLOOM_INKLING2_PROMPT_TAIL=0` keeps every row of the last visit.
     static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL"]?
-            .lowercased()
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-
-    /// `DARKBLOOM_INKLING2_PROMPT_TAIL_ROWS` overrides the tail length (cost studies).
-    static let rowsOverride: Int? = {
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL_ROWS"]
-            .flatMap { Int($0) }
-    }()
-
-    /// The stored layer whose visit ends the current forward; nil when the
-    /// caller reads more than the last position.
+    static let rowsOverride: Int? =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL_ROWS"].flatMap(Int.init)
     @TaskLocal static var finalLayer: Int? = nil
+    @TaskLocal static var dropPrefix = false
 
-    /// Whether the grouped prefill kernels take `rows` tokens of this MLP.
-    static func groupedExperts(_ mlp: Inkling2SparseMoE, rows: Int, hidden: Int, dtype: DType)
-        -> Bool
-    {
+    static func groupedExperts(_ mlp: Inkling2SparseMoE, rows: Int, hidden: Int, dtype: DType) -> Bool {
         guard let gateUp = Inkling2MoEPrefill.Bank(mlp.experts.gateUp),
             let down = Inkling2MoEPrefill.Bank(mlp.experts.down)
         else { return false }
-        return Inkling2MoEPrefill.covers(
-            rows: rows, hidden: hidden, dtype: dtype, topK: mlp.router.topK, gateUp: gateUp,
-            down: down, tile: Inkling2MoEPrefill.tileOverride ?? Inkling2MoEPrefill.defaultTile)
+        return Inkling2MoEPrefill.selectTile(
+            rows: rows, hidden: hidden, dtype: dtype, topK: mlp.router.topK,
+            gateUp: gateUp, down: down) != nil
     }
 
-    /// Tail rows for `layer`, or nil when the visit keeps every row. The
-    /// grouped prefill kernels (`grouped`) give a pair the same bits in any
-    /// call, so the tail is the convolution's reach; other routes keep the
-    /// 64-row sorted route.
     static func rows(layer: Int, length: Int, kernel: Int, grouped: Bool) -> Int? {
-        guard enabled, !Inkling2RowExact.active, layer == finalLayer, kernel >= 2 else {
-            return nil
-        }
-        let floor = grouped ? kernel : Inkling2DecoderLayer.prefillExpertMinimumTokens
-        let rows = max(kernel, rowsOverride ?? floor)
+        guard enabled, !Inkling2RowExact.active, layer == finalLayer, kernel >= 2,
+            Inkling2Diagnostics.section == nil, Inkling2Diagnostics.routerIndices == nil,
+            Inkling2Diagnostics.routerSelection == nil
+        else { return nil }
+        let rows = max(kernel, rowsOverride ?? (grouped ? kernel : Inkling2DecoderLayer.prefillExpertMinimumTokens))
         return length >= 2 * rows ? rows : nil
     }
 }
 
-/// Conv states of a tail slice: an empty history in, the next state out.
 final class Inkling2PromptTailState: Inkling2StepState {
     let positions: MLXArray
-
     init(positions: MLXArray) { self.positions = positions }
-
     func convState(slot: Int, _ kind: Inkling2ConvKind) -> MLXArray? { nil }
-
-    func setConvState(
-        slot: Int, _ kind: Inkling2ConvKind, _ state: MLXArray, input: MLXArray
-    ) {}
-
+    func setConvState(slot: Int, _ kind: Inkling2ConvKind, _ state: MLXArray, input: MLXArray) {}
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray {
         preconditionFailure("Inkling2PromptTailState does not attend")
     }
