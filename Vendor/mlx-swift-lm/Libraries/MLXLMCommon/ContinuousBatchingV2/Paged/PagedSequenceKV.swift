@@ -528,10 +528,17 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         // Physical destination (page * pageSize + slot) per token.
         var slots = [Int32]()
         slots.reserveCapacity(n)
-        for i in 0 ..< n {
-            let pos = absoluteOffset + i
-            let physical = ensurePage(logicalPage: pos / s)
-            slots.append(physical * Int32(s) + Int32(pos % s))
+        let end = absoluteOffset + n
+        var position = absoluteOffset
+        while position < end {
+            let physical = ensurePage(logicalPage: position / s)
+            let slot = position % s
+            let count = min(s - slot, end - position)
+            let first = physical * Int32(s) + Int32(slot)
+            for i in 0 ..< count {
+                slots.append(first + Int32(i))
+            }
+            position += count
         }
         do { try appendNativeRecent(keys: keys, values: values) } catch {
             pool.writeValidation.record(error)

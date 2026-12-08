@@ -234,7 +234,7 @@ enum Inkling2MoEPrefill {
             flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
             gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile)
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
-        let taps = conv.weight.reshaped(hidden, kConv).asType(.float32)
+        let taps = Inkling2StageFusion.fp32ConvTaps(conv.weight, c: hidden, kernel: kConv)
         let chunks = (l + bt - 1) / bt
         let key = Key(kind: 4, format: kConv, n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
         let launch = launches.launch(key) {

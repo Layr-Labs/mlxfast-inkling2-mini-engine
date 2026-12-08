@@ -107,50 +107,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     /// Tracks which `PagedLayerCache` last updated each `PagedKVGroup`'s
     /// `writeFence` using weak references only (zero retention, zero ABA).
-    /// When multiple layers share one group, only the layer that produced its
-    /// current `writeFence` emits it from `innerState()`, avoiding N duplicate
-    /// copies of the same fence in `asyncEval`. Falls back to emitting whenever
-    /// a fence was updated outside `PagedLayerCache`.
-    private final class GroupFenceWriters: @unchecked Sendable {
-        struct Entry {
-            weak var group: PagedKVGroup?
-            weak var fence: MLXArray?
-            weak var writer: PagedLayerCache?
-        }
-
-        private let lock = NSLock()
-        private var entries: [ObjectIdentifier: Entry] = [:]
-
-        func record(group: PagedKVGroup, fence: MLXArray, writer: PagedLayerCache) {
-            let key = ObjectIdentifier(group)
-            lock.lock()
-            if entries.count >= 64 {
-                entries = entries.filter { $0.value.group != nil }
-            }
-            entries[key] = Entry(group: group, fence: fence, writer: writer)
-            lock.unlock()
-        }
-
-        func shouldEmit(group: PagedKVGroup, fence: MLXArray, cache: PagedLayerCache) -> Bool {
-            let key = ObjectIdentifier(group)
-            lock.lock()
-            let entry = entries[key]
-            lock.unlock()
-            guard let entry, entry.group === group, entry.fence === fence,
-                let writer = entry.writer
-            else {
-                return true
-            }
-            return writer === cache
-        }
-    }
-
-    private static let groupFenceWriters = GroupFenceWriters()
-
     private func recordGroupWriteFence() {
         guard kind.sharesKVWithLayer == nil, !pool.writeValidation.isFaulted else { return }
         let group = pool.group(pool.groupKey(forLayer: layerIndex))
-        Self.groupFenceWriters.record(group: group, fence: group.writeFence, writer: self)
+        group.recordWriteFenceWriter(self)
     }
     /// Times `positionOffsets` was rebuilt from host integers (test hook);
     /// must only move on batch membership changes, never inside the step loop.
@@ -1954,30 +1914,36 @@ extension PagedLayerCache: KVCache {
     /// lazy fence can retain source/segment arrays after the row is retired.
     /// The position chain also rides this set so it cannot grow with steps.
     public func innerState() -> [MLXArray] {
-        guard !pool.writeValidation.isFaulted else { return [] }
-        guard kind.sharesKVWithLayer == nil, !pagedRows.isEmpty else {
-            return cachedPositionOffsets.map { [$0] } ?? []
-        }
         var arrays: [MLXArray] = []
+        forEachInnerState { arrays.append($0) }
+        return arrays
+    }
+
+    /// Visit roots directly when the caller is gathering across a cache bank.
+    package func forEachInnerState(_ visit: (MLXArray) -> Void) {
+        guard !pool.writeValidation.isFaulted else { return }
         if let offsets = cachedPositionOffsets {
-            arrays.append(offsets)
+            visit(offsets)
         }
+        guard kind.sharesKVWithLayer == nil, !pagedRows.isEmpty else { return }
         let group = pool.group(pool.groupKey(forLayer: layerIndex))
-        let fence = group.writeFence
-        if Self.groupFenceWriters.shouldEmit(group: group, fence: fence, cache: self) {
-            arrays.append(fence)
+        if group.shouldEmitWriteFence(for: self) {
+            visit(group.writeFence)
         }
         // The mirror's in-place writes ride the step evaluation, as a
         // contiguous row's buffer does, so the next chunk's update can donate.
         for mirror in prefillMirrors.values {
-            arrays.append(mirror.keys)
-            arrays.append(mirror.values)
+            visit(mirror.keys)
+            visit(mirror.values)
         }
         if pagedRows.count > 1 {
-            arrays.append(contentsOf: pagedRows.flatMap(CBv2Qwen4IndexerFrontier.evaluationState))
+            for row in pagedRows {
+                CBv2Qwen4IndexerFrontier.evaluationState(row).forEach(visit)
+            }
         }
-        arrays.append(contentsOf: pagedRows.flatMap(\.nativeRecentEvaluationRoots))
-        return arrays
+        for row in pagedRows {
+            row.nativeRecentEvaluationRoots.forEach(visit)
+        }
     }
 
     public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {

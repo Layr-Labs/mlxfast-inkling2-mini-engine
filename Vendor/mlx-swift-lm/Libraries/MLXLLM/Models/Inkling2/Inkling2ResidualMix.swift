@@ -173,6 +173,35 @@ enum Inkling2ResidualMix {
         let wNames = (0 ..< outputs).map { "w\($0)" }
         let oNames = (0 ..< outputs).map { "o\($0)" }
         let mixAccum = sNames.enumerated().map { "acc = fma(wq[\($0)], float(\($1)[base + h]) * inv[\($0)], acc);" }.joined(separator: "\n")
+        let mixAccum3 = sNames.enumerated().map {
+            "const float sv\($0) = float(\($1)[base + h]) * inv[\($0)]; a0 = fma(mw0[\($0)], sv\($0), a0); a1 = fma(mw1[\($0)], sv\($0), a1); a2 = fma(mw2[\($0)], sv\($0), a2);"
+        }.joined(separator: "\n")
+        let preMix3 = outputs == 3 ? """
+                float acc0[PER], acc1[PER], acc2[PER];
+                float mw0[S], mw1[S], mw2[S];
+                for (int s = 0; s < S; ++s) { mw0[s] = weights[s]; mw1[s] = weights[S + s]; mw2[s] = weights[2 * S + s]; }
+                for (int j = 0; j < PER; ++j) {
+                    const int h = int(tid) + j * T;
+                    if (h < H) {
+                        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+                        \(mixAccum3)
+                        acc0[j] = a0; acc1[j] = a1; acc2[j] = a2;
+                    }
+                }
+                """ : ""
+        let loadTmp = outputs == 3 ? """
+                    for (int j = 0; j < PER; ++j) {
+                        const int h = int(tid) + j * T;
+                        if (h < H) { tmp[h] = (q == 0) ? acc0[j] : (q == 1 ? acc1[j] : acc2[j]); }
+                    }
+                    """ : """
+                    float wq[S];
+                    for (int s = 0; s < S; ++s) wq[s] = weights[q * S + s];
+                    for (int j = 0; j < PER; ++j) {
+                        const int h = int(tid) + j * T;
+                        if (h < H) { float acc = 0.0f; \(mixAccum) tmp[h] = acc; }
+                    }
+                    """
         return MLXFast.metalKernel(
             name: "inkling2_residual_mix_norm_s\(states)_q\(outputs)",
             inputNames: sNames + ["queries"] + wNames,
@@ -183,13 +212,9 @@ enum Inkling2ResidualMix {
                 threadgroup float tmp[H], sh[32];
                 const device W* nws[NQ] = { \(wNames.joined(separator: ", ")) };
                 device Y* outs[NQ] = { \(oNames.joined(separator: ", ")) };
+                \(preMix3)
                 for (int q = 0; q < NQ; ++q) {
-                    float wq[S];
-                    for (int s = 0; s < S; ++s) wq[s] = weights[q * S + s];
-                    for (int j = 0; j < PER; ++j) {
-                        const int h = int(tid) + j * T;
-                        if (h < H) { float acc = 0.0f; \(mixAccum) tmp[h] = acc; }
-                    }
+                    \(loadTmp)
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     {
                         #pragma clang fp contract(off)

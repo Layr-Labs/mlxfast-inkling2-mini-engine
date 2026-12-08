@@ -1121,6 +1121,38 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     nonisolated(unsafe) private static var census = Set<String>()
     public static var censusVariants: Set<String> { censusLock.withLock { census } }
 
+    private struct LaunchKey: Hashable { let kind, a, b, c, d: Int }
+
+    private final class PreparedCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        let emptyU32: MLXArray = {
+            let a = MLXArray([UInt32(0)])
+            eval(a)
+            return a
+        }()
+        func get(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
+            lock.withLock {
+                if let hit = cache[key] { return hit }
+                if cache.count > 1024 { cache.removeAll() }
+                let built = make()
+                cache[key] = built
+                return built
+            }
+        }
+    }
+
+    private static let preparedCache = PreparedCache()
+    private static var emptyU32: MLXArray { preparedCache.emptyU32 }
+
+    @inline(__always)
+    private static func runPrepared(
+        _ kind: Int, _ a: Int, _ b: Int, _ c: Int, _ d: Int,
+        _ inputs: [MLXArray], _ make: () -> MLXFast.MLXFastKernel.Launch
+    ) -> [MLXArray] {
+        preparedCache.get(LaunchKey(kind: kind, a: a, b: b, c: c, d: d), make)(inputs)
+    }
+
     private static func launch(
         _ kernel: MLXFast.MLXFastKernel, _ name: String, _ inputs: [MLXArray],
         template: [(String, any KernelTemplateArg)], grid: (Int, Int, Int),
@@ -1178,7 +1210,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
                 && (1 ... 64).contains(hidden.dim(0)),
             "certified head needs bf16 [1...64, K]")
-        let norm = Self.upperNorm(hidden), empty = MLXArray([UInt32(0)])
+        let norm = Self.upperNorm(hidden), empty = Self.emptyU32
         let tauBits = MLXArray([UInt32](repeating: 0, count: 192), [192])
         // Stage 1: centered int5 bounds + proxy argmax j* -> 1-row exact MMA tau tightening.
         let hi5 = boundsTau(
@@ -1206,11 +1238,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let r = hidden.dim(0)
         let sk = Inkling2Kernels.splitK(columns)
         let threads = 32 * sk
-        return Self.exactTauKernel(
-            [hidden, weight, norm, softcapTable, tauBits, dep],
-            template: [("T", DType.bfloat16), ("K", columns), ("N", rows), ("SK", sk)],
-            grid: (r * threads, 1, 1), threadGroup: (threads, 1, 1),
-            outputShapes: [[64]], outputDTypes: [.uint32])[0]
+        return Self.runPrepared(1, r, columns, rows, sk, [hidden, weight, norm, softcapTable, tauBits, dep]) {
+            Self.exactTauKernel.prepare(
+                template: [("T", DType.bfloat16), ("K", columns), ("N", rows), ("SK", sk)],
+                grid: (r * threads, 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[64]], outputDTypes: [.uint32])
+        }[0]
     }
 
     /// Exact bf16 logits `[R, N]` of the listed rows (other entries are not written).
@@ -1221,6 +1254,17 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let r = hidden.dim(0)
         let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
         let sk = Inkling2Kernels.splitK(columns)
+        if !Self.censusEnabled {
+            return Self.runPrepared(2, r, columns, rows, (sk << 12) | tileGroups, [hidden, weight, list, count]) {
+                Self.exactKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("K", columns), ("N", rows), ("RB", rb),
+                        ("SK", sk), ("TILEGROUPS", tileGroups),
+                    ],
+                    grid: (tileGroups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+                    outputShapes: [[r, rows]], outputDTypes: [.bfloat16])
+            }[0]
+        }
         return Self.launch(
             Self.exactKernel, "exactKernel",
             [hidden, weight, list, count],
@@ -1237,6 +1281,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         tokens: MLXArray, flags: MLXArray
     ) {
         let r = exact.dim(0)
+        if !Self.censusEnabled {
+            let out = Self.runPrepared(3, r, rows, 0, 0, [exact, softcapTable, list, count]) {
+                Self.selectKernel.prepare(
+                    template: [("N", rows), ("THREADS", 256)],
+                    grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[r], [r]], outputDTypes: [.int32, .int32])
+            }
+            return (out[0], out[1])
+        }
         let out = Self.launch(
             Self.selectKernel, "selectKernel",
             [exact, softcapTable, list, count],
@@ -1250,12 +1303,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// non-finite or larger than 1e30 in magnitude (then every vocabulary row is a candidate).
     static func upperNorm(_ hidden: MLXArray) -> MLXArray {
         if hidden.ndim == 2, hidden.dtype == .bfloat16, hidden.dim(1) % 8 == 0, hidden.dim(0) > 0 {
-            let r = hidden.dim(0)
-            return Self.upperNormKernel(
-                [hidden],
-                template: [("K", hidden.dim(1))],
-                grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[r]], outputDTypes: [.float32])[0]
+            let r = hidden.dim(0), k = hidden.dim(1)
+            return Self.runPrepared(0, r, k, 0, 0, [hidden]) {
+                Self.upperNormKernel.prepare(
+                    template: [("K", k)],
+                    grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[r]], outputDTypes: [.float32])
+            }[0]
         }
         let h = hidden.asType(.float32)
         let peak = abs(h).max(axis: -1)
@@ -1284,6 +1338,21 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let nsg = listed ? 1 : 4
         let groups = listed ? Self.listTileGroups : (rows + 8 * nsg - 1) / (8 * nsg)
         let threads = 32 * sk * nsg
+        if !Self.censusEnabled {
+            return Self.runPrepared(
+                4, r, columns, rows, (bits << 4) | (listed ? 1 : 0),
+                [codes, scales, bound, x, norm, lowerEnvelope, upperEnvelope, list, count, tauBits]
+            ) {
+                Self.proxyTileKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("QB", bits), ("K", columns), ("N", rows), ("RB", rb),
+                        ("SK", sk), ("LIST", listed), ("TAU_MODE", true),
+                        ("TILEGROUPS", Self.listTileGroups),
+                    ],
+                    grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+                    outputShapes: [[1], [r, rows]], outputDTypes: [.float32, .float32])
+            }[1]
+        }
         return Self.launch(
             Self.proxyTileKernel, "proxyTileKernel",
             [codes, scales, bound, x, norm, lowerEnvelope, upperEnvelope, list, count, tauBits],
@@ -1357,7 +1426,19 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         _ hi: MLXArray, _ tau: MLXArray, inList: MLXArray? = nil, inCount: MLXArray? = nil,
         fromList: Bool = false
     ) -> (MLXArray, MLXArray) {
-        let empty = MLXArray([UInt32(0)])
+        let empty = Self.emptyU32
+        if !Self.censusEnabled {
+            let out = Self.runPrepared(
+                5, hi.dim(0), rows, fromList ? 1 : 0, 0,
+                [hi, tau, inList ?? empty, inCount ?? empty]
+            ) {
+                Self.compactKernel.prepare(
+                    template: [("N", rows), ("FROM_LIST", fromList)],
+                    grid: ((rows + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32], initValue: 0)
+            }
+            return (out[0], out[1])
+        }
         let out = Self.launch(
             Self.compactKernel, "compactKernel",
             [hi, tau, inList ?? empty, inCount ?? empty],
@@ -1726,7 +1807,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "approximateBaseLogits needs bits 4, 5, 6 or 8 and bf16 [V, K]")
         if let list { precondition(list.ndim == 1 && list.dtype == .uint32 && list.dim(0) > 0) }
         let (codes, scales, effectiveBits, listed, listInput): (MLXArray, MLXArray, Int, Bool, MLXArray)
-        let empty = MLXArray([UInt32(0)]), outCols = list?.dim(0) ?? rows
+        let empty = Self.emptyU32, outCols = list?.dim(0) ?? rows
         if bits == 8 {
             (codes, scales, effectiveBits, listed, listInput) = (codes8, scales8, 8, list != nil, list ?? empty)
         } else if let list, Self.dsparkQ4Enabled && bits != 5 {
@@ -1738,11 +1819,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let v = inputRows.dim(0)
         if v == 1 {
             let bm = 4, groups = (outCols + 4 * bm - 1) / (4 * bm)
-            return Self.dsparkBaseGemvKernel(
-                [codes, scales, inputRows, listInput],
-                template: [("QB", effectiveBits), ("K", columns), ("N", outCols), ("BM", bm), ("LISTED", listed)],
-                grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
-                outputShapes: [[1, outCols]], outputDTypes: [.bfloat16])[0]
+            return Self.runPrepared(
+                6, columns, outCols, (effectiveBits << 2) | (listed ? 1 : 0), bm,
+                [codes, scales, inputRows, listInput]
+            ) {
+                Self.dsparkBaseGemvKernel.prepare(
+                    template: [("QB", effectiveBits), ("K", columns), ("N", outCols), ("BM", bm), ("LISTED", listed)],
+                    grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
+                    outputShapes: [[1, outCols]], outputDTypes: [.bfloat16])
+            }[0]
         }
         if v <= 64 {
             return approximateBaseLogitsChunk(
@@ -1784,14 +1869,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let nsg = 4
         let groups = (outCols + 8 * nsg - 1) / (8 * nsg)
         let threads = 32 * nsg
-        return Self.dsparkBaseTileKernel(
-            [codes, scales, x, list],
-            template: [
-                ("T", DType.bfloat16), ("QB", bits), ("K", columns), ("N", outCols), ("RB", rb),
-                ("LISTED", listed),
-            ],
-            grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
-            outputShapes: [[r, outCols]], outputDTypes: [.bfloat16])[0]
+        return Self.runPrepared(
+            7, r, columns, outCols, (bits << 2) | (listed ? 1 : 0),
+            [codes, scales, x, list]
+        ) {
+            Self.dsparkBaseTileKernel.prepare(
+                template: [
+                    ("T", DType.bfloat16), ("QB", bits), ("K", columns), ("N", outCols), ("RB", rb),
+                    ("LISTED", listed),
+                ],
+                grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[r, outCols]], outputDTypes: [.bfloat16])
+        }[0]
     }
 
     // MARK: Research check

@@ -1,4 +1,3 @@
-// Derived from submission 2a0c78e6-4674-4ed9-95f1-117b77a73696's PagedSegmentTransfers.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 import Foundation
 import MLX
 import MLXFast
@@ -6,74 +5,6 @@ import MLXFast
 /// Bounded page transfers. A dispatch binds one segment and the request's input
 /// or final output, never a concatenation of the pool's native backing.
 enum PagedSegmentTransfers {
-    /// `DARKBLOOM_PAGED_TRANSFER_V2=0` keeps the stock contiguous-copy scalar transfer kernels.
-    static let v2Enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_PAGED_TRANSFER_V2"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-
-    private static let vec4Header = """
-        template <typename Elem>
-        inline vec<Elem, 4> cbv2_xfer_load4(const device Elem* ptr) {
-            if ((reinterpret_cast<uintptr_t>(ptr) & (alignof(vec<Elem, 4>) - 1)) == 0) {
-                return *reinterpret_cast<const device vec<Elem, 4>*>(ptr);
-            }
-            return vec<Elem, 4>(ptr[0], ptr[1], ptr[2], ptr[3]);
-        }
-
-        template <typename Elem>
-        inline vec<Elem, 4> cbv2_xfer_load4(const constant Elem* ptr) {
-            return vec<Elem, 4>(ptr[0], ptr[1], ptr[2], ptr[3]);
-        }
-
-        """
-
-    private static let writeBodyV2 = """
-        const int h = int(thread_position_in_grid.y);
-        const int d4 = int(thread_position_in_grid.x) * 4;
-        const int r = int(thread_position_in_grid.z);
-        if (h >= H) {
-            return;
-        }
-        const int token = records[r * 3];
-        const int page = records[r * 3 + 1];
-        const int slot = records[r * 3 + 2];
-        if (page > 0) {
-            const int64_t ks = int64_t(h) * keys_strides[0] + int64_t(token) * keys_strides[1] + d4;
-            const int64_t vs =
-                int64_t(h) * values_strides[0] + int64_t(token) * values_strides[1] + d4;
-            const size_t target = (((size_t)page * H + h) * S + slot) * D + d4;
-            device T* destination = storage;
-            *reinterpret_cast<device vec<T, 4>*>(destination + target) =
-                cbv2_xfer_load4(keys + ks);
-            *reinterpret_cast<device vec<T, 4>*>(destination + VBASE + target) =
-                cbv2_xfer_load4(values + vs);
-        }
-        if (h == 0 && d4 == 0 && r == 0) fence[0] = previous[0] + 1;
-        """
-
-    private static let readBodyV2 = """
-        const int h = int(thread_position_in_grid.y);
-        const int d4 = int(thread_position_in_grid.x) * 4;
-        const int r = int(thread_position_in_grid.z);
-        if (h >= H) {
-            return;
-        }
-        const int token = records[r * 3];
-        const int page = records[r * 3 + 1];
-        const int slot = records[r * 3 + 2];
-        const int count = output_shape[3];
-        const size_t source = (((size_t)page * H + h) * S + slot) * D + d4;
-        const size_t target = ((size_t)h * count + token) * D + d4;
-        device T* destination = output;
-        *reinterpret_cast<device vec<T, 4>*>(destination + target) =
-            cbv2_xfer_load4(storage + source);
-        *reinterpret_cast<device vec<T, 4>*>(destination + (size_t)H * count * D + target) =
-            cbv2_xfer_load4(storage + VBASE + source);
-        if (h == 0 && d4 == 0 && r == 0) fence[0] = previous[0] + 1;
-        """
-
     private static let writeBody = """
         const int h = int(thread_position_in_grid.y);
         const int d = int(thread_position_in_grid.x);
@@ -122,36 +53,15 @@ enum PagedSegmentTransfers {
 
     private static func kernel(
         reading: Bool, dtype: DType,
-        quantization: PagedKVQuantizationConfig? = nil,
-        vec4Strided: Bool = false
+        quantization: PagedKVQuantizationConfig? = nil
     ) -> MLXFast.MLXFastKernel {
         let key =
             "cbv2_segment_\(reading ? "read" : "write")_\(dtype)"
-            + (vec4Strided ? "_v4s" : "")
             + (quantization.map {
                 "_k\($0.keyBits)v\($0.valueBits)g\($0.groupSize)r\($0.rotationBlockSize)"
             } ?? "")
         return lock.withLock {
             if let existing = kernels[key] { return existing }
-            let source: String
-            let header: String
-            let ensureContig: Bool
-            if quantization == nil {
-                if vec4Strided {
-                    source = reading ? readBodyV2 : writeBodyV2
-                    header = vec4Header
-                    ensureContig = false
-                } else {
-                    source = reading ? readBody : writeBody
-                    header = ""
-                    ensureContig = true
-                }
-            } else {
-                source = reading
-                    ? PagedQuantizedTransfers.readBody : PagedQuantizedTransfers.writeBody
-                header = PagedQuantizedMetal.header
-                ensureContig = false
-            }
             let made = MLXFast.metalKernel(
                 name: key,
                 inputNames: (reading
@@ -159,9 +69,12 @@ enum PagedSegmentTransfers {
                     : ["keys", "values", "storage", "records", "previous"])
                     + (quantization == nil ? [] : ["value_base"]),
                 outputNames: ["fence"],
-                source: source,
-                header: header,
-                ensureRowContiguous: ensureContig,
+                source: quantization == nil
+                    ? (reading ? readBody : writeBody)
+                    : (reading
+                        ? PagedQuantizedTransfers.readBody : PagedQuantizedTransfers.writeBody),
+                header: quantization == nil ? "" : PagedQuantizedMetal.header,
+                ensureRowContiguous: quantization == nil,
                 mutableInputs: [reading ? "output" : "storage"])
             kernels[key] = made
             return made
@@ -252,39 +165,21 @@ enum PagedSegmentTransfers {
         precondition(values.shape == keys.shape)
         let k = keys
         let v = values
-        let d = group.key.headDim
-        let h = group.key.kvHeads
-        let canVec4 =
-            Self.v2Enabled && group.key.quantization == nil && (d & 3) == 0
-            && k.strides[2] == 1 && v.strides[2] == 1
         for (segment, triples) in buckets(group: group, slots: slots) {
-            let useVec4 = canVec4 && (segment.valueOffset & 3) == 0
             let offset = group.key.quantization == nil ? [] : [quantizedValueBase(segment)]
-            let (gridX, gridY, tgX, tgY): (Int, Int, Int, Int)
-            if useVec4 {
-                let d4 = d >> 2
-                tgX = min(256, d4)
-                tgY = (d4 <= 64 && h >= 4) ? 4 : 1
-                gridX = d4
-                gridY = ((h + tgY - 1) / tgY) * tgY
-            } else {
-                gridX = d
-                gridY = h
-                tgX = group.key.quantization == nil ? min(256, d) : d
-                tgY = 1
-            }
             group.writeFence =
-                kernel(
-                    reading: false, dtype: group.dtype, quantization: group.key.quantization,
-                    vec4Strided: useVec4)(
+                kernel(reading: false, dtype: group.dtype, quantization: group.key.quantization)(
                     [k, v, segment.storage, records(triples), group.writeFence] + offset,
                     template: [
-                        ("T", group.dtype), ("H", h),
-                        ("D", d), ("S", group.pageSize),
+                        ("T", group.dtype), ("H", group.key.kvHeads),
+                        ("D", group.key.headDim), ("S", group.pageSize),
                     ] + (group.key.quantization == nil ? [("VBASE", segment.valueOffset)] : [])
                         + quantizationTemplate(group),
-                    grid: (gridX, gridY, triples.count / 3),
-                    threadGroup: (tgX, tgY, 1),
+                    grid: (group.key.headDim, group.key.kvHeads, triples.count / 3),
+                    threadGroup: (
+                        group.key.quantization == nil
+                            ? min(256, group.key.headDim) : group.key.headDim, 1, 1
+                    ),
                     outputShapes: [[1]], outputDTypes: [.int32])[0]
         }
     }
@@ -325,35 +220,18 @@ enum PagedSegmentTransfers {
         }
         let output = MLXArray.zeros([2, 1, h, count, d], dtype: group.dtype, stream: stream)
         var fence = group.writeFence
-        let canVec4 = Self.v2Enabled && group.key.quantization == nil && (d & 3) == 0
         for (segment, triples) in buckets(group: group, slots: slots) {
-            let useVec4 = canVec4 && (segment.valueOffset & 3) == 0
             let offset = group.key.quantization == nil ? [] : [quantizedValueBase(segment)]
-            let (gridX, gridY, tgX, tgY): (Int, Int, Int, Int)
-            if useVec4 {
-                let d4 = d >> 2
-                tgX = min(256, d4)
-                tgY = (d4 <= 64 && h >= 4) ? 4 : 1
-                gridX = d4
-                gridY = ((h + tgY - 1) / tgY) * tgY
-            } else {
-                gridX = d
-                gridY = h
-                tgX = group.key.quantization == nil ? min(256, d) : d
-                tgY = 1
-            }
             fence =
-                kernel(
-                    reading: true, dtype: group.dtype, quantization: group.key.quantization,
-                    vec4Strided: useVec4)(
+                kernel(reading: true, dtype: group.dtype, quantization: group.key.quantization)(
                     [segment.storage, records(triples), output, fence] + offset,
                     template: [
                         ("T", group.dtype), ("H", h), ("D", d),
                         ("S", group.pageSize),
                     ] + (group.key.quantization == nil ? [("VBASE", segment.valueOffset)] : [])
                         + quantizationTemplate(group),
-                    grid: (gridX, gridY, triples.count / 3),
-                    threadGroup: (tgX, tgY, 1),
+                    grid: (d, h, triples.count / 3),
+                    threadGroup: (group.key.quantization == nil ? min(256, d) : d, 1, 1),
                     outputShapes: [[1]], outputDTypes: [.int32], stream: stream)[0]
         }
         fence =

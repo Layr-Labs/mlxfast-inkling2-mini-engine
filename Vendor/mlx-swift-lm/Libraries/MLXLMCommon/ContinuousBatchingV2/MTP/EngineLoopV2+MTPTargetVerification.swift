@@ -37,7 +37,8 @@ extension EngineLoopV2 {
     /// A window position whose target logits hold NaN or infinity scores
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
-        columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver
+        seedColumn: MLXArray, draftIDs: MLXArray, unpackedDraftColumns: [MLXArray]?,
+        rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver
     ) throws -> (
         scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
         constraintLogits: MLXArray?,
@@ -48,7 +49,13 @@ extension EngineLoopV2 {
         recurrent: [CBv2RequestID: [CBv2RecurrentStateEvaluation]],
         logprobs: CBv2Logprobs.Gathered?
     ) {
-        precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
+        // A single packed block can go straight into rectangular verification.
+        // Serial verification still takes one column at a time.
+        let depth = unpackedDraftColumns?.count ?? draftIDs.dim(1)
+        let width = depth + 1
+        func packedDrafts() -> MLXArray {
+            unpackedDraftColumns.map { concatenated($0, axis: 1) } ?? draftIDs
+        }
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
         // Raw logits are retained only for grammar-verified rows; rows in an
         // opted-in free span are scored on the masked window below.
@@ -119,9 +126,7 @@ extension EngineLoopV2 {
                     CBv2MTPVerifyPenalties.appliesRepetition($0.rec.request.sampling)
                 }
             ? rows.map { $0.rec.request.promptTokens[...] } : []
-        let penaltyDrafts: MLXArray? =
-            penaltyOutputs != nil && columns.count > 1
-            ? concatenated(Array(columns.dropFirst()), axis: 1) : nil
+        let penaltyDrafts = penaltyOutputs != nil && depth > 0 ? packedDrafts() : nil
         let verifyParams = useTargetPrefix ? rows.map(\.rec.request.sampling) : []
         let spanSampler =
             rows.contains { mtpFreeSpan($0.rec) != nil }
@@ -136,7 +141,7 @@ extension EngineLoopV2 {
         // batch keeps the argmax packet, and rounds without drafts have no
         // position to decide.
         let typicalDelta: Float? = {
-            guard useTargetPrefix, columns.count > 1,
+            guard useTargetPrefix, depth > 0,
                 case .typical(let delta) = mtp.config.acceptance
             else { return nil }
             return delta
@@ -202,7 +207,7 @@ extension EngineLoopV2 {
                     logits: logits[batchIndex, localColumn], requestID: row.rec.id,
                     outputIndex: verifyStepBases[batchIndex] + column, phase: phase,
                     batchIndex: batchIndex, batchSize: rows.count, column: column,
-                    verificationWidth: columns.count, draftDepth: columns.count - 1,
+                    verificationWidth: width, draftDepth: depth,
                     seedToken: row.carry?.token, cacheOffset: diagnosticOffsets[batchIndex],
                     policyTopTwo: retainedTopTwo)
                 {
@@ -216,7 +221,7 @@ extension EngineLoopV2 {
             case .serialTarget: false
             case .rectangular, .rectangularExact: true
             case .automatic:
-                columns.count * columns[0].dim(0) <= mtp.config.maxAutomaticRectangularTokens
+                width * seedColumn.dim(0) <= mtp.config.maxAutomaticRectangularTokens
             }
 
         // A recurrent target may only verify rectangularly through the
@@ -267,6 +272,8 @@ extension EngineLoopV2 {
         mtp.recordVerificationStrategy(rectangular: useRectangular)
 
         if !useRectangular {
+            let columns = [seedColumn] + (unpackedDraftColumns
+                ?? (0 ..< depth).map { draftIDs[0..., $0 ..< ($0 + 1)] })
             var scoreColumnsAccum: [MLXArray] = []
             var acceptColumnsAccum: [MLXArray] = []
             var nonFiniteColumns: [MLXArray] = []
@@ -375,7 +382,7 @@ extension EngineLoopV2 {
                     cache.mtpBatchesRectangularAttention = false
                 }
             }
-            let tokens = concatenated(columns, axis: 1)
+            let tokens = concatenated([seedColumn] + (unpackedDraftColumns ?? [draftIDs]), axis: 1)
             // A native paged rectangular step plans the whole window as one
             // attention owner; its reads must finish construction before sealing.
             let nativePagedWork = CBv2NativePagedMTPWork.current
@@ -475,9 +482,7 @@ extension EngineLoopV2 {
                     )
                 }
                 if useTargetPrefix || spanSampler != nil {
-                    let drafts: MLXArray? =
-                        typicalDelta != nil
-                        ? concatenated(Array(columns.dropFirst()), axis: 1) : nil
+                    let drafts = typicalDelta != nil ? packedDrafts() : nil
                     let scored = scoreColumns(output.logits, columnOffset: 0, drafts: drafts)
                     scores = scored.scores
                     accept = scored.accept

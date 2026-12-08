@@ -40,6 +40,9 @@ final class PagedKVGroup {
     /// Latest fence of the group's bulk-write chain (`[1]` int32). Gathers
     /// consume it so page reads order after every prior bulk write.
     var writeFence: MLXArray
+    // Like the fence itself, its emitter is tracked on the owning pool's queue.
+    private weak var recordedWriteFence: MLXArray?
+    private weak var writeFenceWriter: PagedLayerCache?
     /// Cached empty gathered slab & table for single-row fresh prefill chunks
     /// (`start <= lowest`), avoiding 48x zero-fill + concat allocations.
     var emptyGatheredSlab: (slab: MLXArray, tables: MLXArray)?
@@ -61,7 +64,7 @@ final class PagedKVGroup {
     /// (WS-3.2c). They keep `refCount > 0` until `drainDeferredFrees()`, so
     /// they cannot be recycled to another row while a round's captures
     /// still name them.
-    var deferredFrees: [Int32] = []
+    private(set) var deferredFrees: [Int32] = []
     /// Which of this group's slabs `materializeSlabs` has ACTUALLY made
     /// resident. Tracked explicitly — set only after the slab's blocking
     /// eval returned — because MLX exposes no public "is this array
@@ -140,6 +143,17 @@ final class PagedKVGroup {
         if retainedSegmentBytes != 0 {
             CBv2RetainedKVSegments.recordRetained(-retainedSegmentBytes)
         }
+    }
+
+    func recordWriteFenceWriter(_ cache: PagedLayerCache) {
+        recordedWriteFence = writeFence
+        writeFenceWriter = cache
+    }
+
+    func shouldEmitWriteFence(for cache: PagedLayerCache) -> Bool {
+        // A write outside PagedLayerCache or a retired writer emits from any cache.
+        guard recordedWriteFence === writeFence, let writer = writeFenceWriter else { return true }
+        return writer === cache
     }
 
     /// True when `page` is a page a sequence row can own. The poison page
@@ -249,6 +263,7 @@ final class PagedKVGroup {
     }
 
     func drainDeferredFrees(isCached: (PagedKVPageHandle) -> Bool) {
+        guard !deferredFrees.isEmpty else { return }
         release(deferredFrees, isCached: isCached)
         deferredFrees.removeAll(keepingCapacity: true)
     }

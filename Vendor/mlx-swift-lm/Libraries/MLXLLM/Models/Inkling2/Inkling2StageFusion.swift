@@ -36,6 +36,43 @@ enum Inkling2StageFusion {
 
     static let floatTypes: Set<DType> = [.bfloat16, .float16, .float32]
 
+    private final class FP32WeightCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var weights: [ObjectIdentifier: (source: MLXArray, fp32: MLXArray)] = [:]
+        private var taps: [ObjectIdentifier: (source: MLXArray, c: Int, k: Int, fp32: MLXArray)] = [:]
+
+        func fp32(_ w: MLXArray) -> MLXArray {
+            if w.dtype == .float32 { return w }
+            let id = ObjectIdentifier(w)
+            return lock.withLock {
+                if let hit = weights[id], hit.source === w { return hit.fp32 }
+                if weights.count >= 512 { weights.removeAll() }
+                let converted = w.asType(.float32)
+                eval(converted)
+                weights[id] = (w, converted)
+                return converted
+            }
+        }
+
+        func convTaps(_ w: MLXArray, c: Int, kernel: Int) -> MLXArray {
+            let id = ObjectIdentifier(w)
+            return lock.withLock {
+                if let hit = taps[id], hit.source === w, hit.c == c, hit.k == kernel { return hit.fp32 }
+                if taps.count >= 512 { taps.removeAll() }
+                let converted = w.reshaped(c, kernel).asType(.float32)
+                eval(converted)
+                taps[id] = (w, c, kernel, converted)
+                return converted
+            }
+        }
+    }
+
+    private static let fp32Cache = FP32WeightCache()
+    static func fp32Weight(_ w: MLXArray) -> MLXArray { fp32Cache.fp32(w) }
+    static func fp32ConvTaps(_ w: MLXArray, c: Int, kernel: Int) -> MLXArray {
+        fp32Cache.convTaps(w, c: c, kernel: kernel)
+    }
+
     /// What follows the convolution output `y` (in the input's dtype).
     enum Tail {
         /// `y.asType(.float32)`.
@@ -77,7 +114,7 @@ enum Inkling2StageFusion {
         let previous = stored ?? MLXArray.zeros([b, kernel - 1, c], dtype: x.dtype)
         guard previous.shape == [b, kernel - 1, c], previous.dtype == x.dtype else { return nil }
 
-        let taps = module.weight.reshaped(c, kernel).asType(.float32)
+        let taps = Self.fp32ConvTaps(module.weight, c: c, kernel: kernel)
         let baseTpl: [(String, any KernelTemplateArg)] = [
             ("T", x.dtype), ("O", other.dtype), ("Y", outputType), ("K", kernel),
             ("TAIL", tailCode), ("DIV", bits(sqrt(Float(kernel + 1)))),

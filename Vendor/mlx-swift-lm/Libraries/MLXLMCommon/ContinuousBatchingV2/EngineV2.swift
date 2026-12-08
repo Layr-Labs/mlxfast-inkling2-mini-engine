@@ -1,4 +1,3 @@
-// Derived from submission 5c7d73b5-a5b3-4bff-a724-461b89d472ca's EngineV2.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Copyright © 2026 Eigen Labs.
 //
 // ContinuousBatchingV2 — WS-B: the public engine (`CBv2Engine`).
@@ -305,9 +304,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     nonisolated(unsafe) private static var wiredLimitApplied = false
 
     /// Raises Metal's wired residency budget once per process so model weights
-    /// stay resident across steps without page-in stalls. Clamped to the memory
-    /// active at the first engine build, at most min(48 GiB, 80% of
-    /// maxRecommendedWorkingSetSize), and never
+    /// and active KV pages stay resident across steps without page-in stalls.
+    /// Clamped to min(48 GiB, 80% of maxRecommendedWorkingSetSize) and never
     /// lowers a higher limit already installed; `Memory.clearCache()` still
     /// drains cached buffers to 0.
     private static func ensureMetalWiredResidency() {
@@ -320,11 +318,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         guard maxRec > 0 else { return }
         let ceiling = UInt64(48) * 1024 * 1024 * 1024
         let fraction = UInt64(Double(maxRec) * 0.80)
-        // Wire only what is allocated when the first engine is built (the weights).
-        // Past the limit MLX tracks a new buffer but leaves it out of the residency
-        // sets, so the buffers of each timed phase skip the per-buffer set commit.
-        let active = UInt64(max(0, Memory.activeMemory))
-        let desired = min(min(ceiling, fraction), active)
+        let desired = min(ceiling, fraction)
         guard desired > 0, desired <= maxRec else { return }
         var previous: size_t = 0
         let status = mlx_set_wired_limit(&previous, size_t(desired))

@@ -88,7 +88,6 @@ struct CBv2MTPPrelaunchedDraft {
     let seedTokens: [Int32]
     let k: Int
     let draftIDs: MLXArray
-    let draftColumns: [MLXArray]
     let evalTargets: [MLXArray]
 }
 

@@ -25,6 +25,9 @@ private let cbv2MTPAcceptancePacketKernel = MLXFast.metalKernel(
         }
         """)
 
+private let cbv2MTPAcceptancePacketLaunch5 = cbv2MTPAcceptancePacketKernel.prepare(
+    grid: (5, 1, 1), threadGroup: (5, 1, 1), outputShapes: [[5]], outputDTypes: [.int32])
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -901,7 +904,6 @@ extension EngineLoopV2 {
         let seedColumn = MLXArray(seedTokens, [batch, 1])
         var draftSteps: [MLXArray] = []
         var blockDraftIDs: MLXArray?
-        var blockDraftColumns: [MLXArray]?
         var assistantEvalTargets: [MLXArray] = []
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
@@ -923,7 +925,6 @@ extension EngineLoopV2 {
             {
                 consumedPrelaunched = prelaunched
                 blockDraftIDs = prelaunched.draftIDs
-                blockDraftColumns = prelaunched.draftColumns
                 assistantEvalTargets.append(contentsOf: prelaunched.evalTargets)
                 mtp.recordEarlyDraftSubmission()
             } else {
@@ -954,7 +955,6 @@ extension EngineLoopV2 {
                 assistantEvalTargets.append(contentsOf: evalTargets)
                 if ids.ndim == 2 && ids.dim(0) == batch && ids.dim(1) == k {
                     blockDraftIDs = ids
-                    blockDraftColumns = (0 ..< k).map { ids[0..., $0 ..< $0 + 1] }
                 } else {
                     for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
                 }
@@ -1061,11 +1061,18 @@ extension EngineLoopV2 {
         for metadata in rowMetadata {
             for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
         }
-        let targetColumns =
-            [seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) })
-
+        let unpackedDraftColumns: [MLXArray]?
+        if let blockDraftIDs {
+            let usePacked = batch == 1 && blockDraftIDs.ndim == 2 && blockDraftIDs.dtype == .int32
+            unpackedDraftColumns = usePacked ? nil : (0 ..< k).map {
+                blockDraftIDs[0..., $0 ..< ($0 + 1)]
+            }
+        } else {
+            unpackedDraftColumns = draftSteps.map { $0.reshaped([batch, 1]) }
+        }
         let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp)
+            seedColumn: seedColumn, draftIDs: draftIDs, unpackedDraftColumns: unpackedDraftColumns,
+            rows: verifyRows, driver: mtp)
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {
@@ -1079,12 +1086,14 @@ extension EngineLoopV2 {
             flags.ndim == 1, flags.dtype == .int32
         {
             let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
-            acceptancePacket = cbv2MTPAcceptancePacketKernel(
-                [draftIDs, target.scores, flags],
-                grid: (total, 1, 1),
-                threadGroup: (min(total, 256), 1, 1),
-                outputShapes: [[total]],
-                outputDTypes: [.int32])[0]
+            let inputs = [draftIDs, target.scores, flags]
+            if total == 5 {
+                acceptancePacket = cbv2MTPAcceptancePacketLaunch5(inputs)[0]
+            } else {
+                acceptancePacket = cbv2MTPAcceptancePacketKernel(
+                    inputs, grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
+                    outputShapes: [[total]], outputDTypes: [.int32])[0]
+            }
         } else {
             let targetScores =
                 target.nonFinite.map {

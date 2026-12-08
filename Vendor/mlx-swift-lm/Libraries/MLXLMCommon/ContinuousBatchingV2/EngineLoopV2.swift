@@ -3949,7 +3949,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         var result: [MLXArray] = []
         result.reserveCapacity(caches.count * 2)
         for cache in caches {
-            if let inner = (cache as? KVCache)?.innerState(), !inner.isEmpty {
+            if let paged = cache as? PagedLayerCache {
+                paged.forEachInnerState { result.append($0) }
+            } else if let inner = (cache as? KVCache)?.innerState(), !inner.isEmpty {
                 result.append(contentsOf: inner)
             }
         }

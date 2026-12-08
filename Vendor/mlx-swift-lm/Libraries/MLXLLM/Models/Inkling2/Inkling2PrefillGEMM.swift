@@ -54,17 +54,20 @@ enum Inkling2PrefillGEMM {
         let k = shape.last!
         let rows = x.size / k
         let n = w.dim(0)
+        let wn = n <= 64 ? 2 : columnGroups
+        let tc = 32 * columnPairs * wn
+        let thr = 32 * rowGroups * wn
         let launch = launches.launch(Key(n: n, k: k, rows: rows, dtype: x.dtype)) {
             kernel.prepare(
                 template: [
                     ("T", x.dtype), ("N", n), ("K", k), ("TM", rowFragments),
-                    ("TP", columnPairs), ("WM", rowGroups), ("WN", columnGroups),
+                    ("TP", columnPairs), ("WM", rowGroups), ("WN", wn),
                 ],
                 grid: (
-                    (n + tileColumns - 1) / tileColumns * threads,
+                    (n + tc - 1) / tc * thr,
                     (rows + tileRows - 1) / tileRows, 1
                 ),
-                threadGroup: (threads, 1, 1), outputShapes: [[rows, n]],
+                threadGroup: (thr, 1, 1), outputShapes: [[rows, n]],
                 outputDTypes: [x.dtype])
         }
         return launch([x.reshaped(rows, k), w])[0].reshaped(Array(shape.dropLast()) + [n])
@@ -137,14 +140,43 @@ enum Inkling2PrefillGEMM {
                 _Pragma("clang loop unroll(full)")
                 for (int t = 0; t < TP * 2; t++) acc[f][t] = 0.0f;
             }
-            _Pragma("clang loop unroll(disable)")
-            for (int k0 = 0; k0 < K; k0 += 32) {
-                volatile int compiler_barrier;
-                vec<T, 8> a[TM][2];
-                vec<T, 8> b[TP * 2][2];
+            if (vf == TM && K >= 64 && K % 64 == 0) {
+                // Keep just the current and next 16-wide operands live.
+                vec<T, 8> a[2][TM], b[2][TP * 2];
                 _Pragma("clang loop unroll(full)")
-                for (int f = 0; f < TM; f++) {
-                    if (f < vf) {
+                for (int f = 0; f < TM; f++) a[0][f] = dg::load(arow[f * 2], arow[f * 2 + 1], 0);
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TP * 2; t++) b[0][t] = dg::load(wrow[t * 2], wrow[t * 2 + 1], 0);
+                _Pragma("clang loop unroll(disable)")
+                for (int k0 = 0; k0 < K; k0 += 64) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < 4; h++) {
+                        const int cur = h & 1, next = cur ^ 1;
+                        const int kNext = k0 + (h + 1) * 16;
+                        if (h < 3 || kNext < K) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int f = 0; f < TM; f++)
+                                a[next][f] = dg::load(arow[f * 2], arow[f * 2 + 1], kNext);
+                            _Pragma("clang loop unroll(full)")
+                            for (int t = 0; t < TP * 2; t++)
+                                b[next][t] = dg::load(wrow[t * 2], wrow[t * 2 + 1], kNext);
+                        }
+                        _Pragma("clang loop unroll(full)")
+                        for (int f = 0; f < TM; f++) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int t = 0; t < TP * 2; t += 2)
+                                dg::mma<T>(acc[f][t], acc[f][t + 1], a[cur][f], b[cur][t], b[cur][t + 1]);
+                        }
+                    }
+                }
+            } else if (vf == TM) {
+                _Pragma("clang loop unroll(disable)")
+                for (int k0 = 0; k0 < K; k0 += 32) {
+                    volatile int compiler_barrier;
+                    vec<T, 8> a[TM][2];
+                    vec<T, 8> b[TP * 2][2];
+                    _Pragma("clang loop unroll(full)")
+                    for (int f = 0; f < TM; f++) {
                         _Pragma("clang loop unroll(full)")
                         for (int h = 0; h < 2; h++) {
                             _Pragma("clang loop unroll(full)")
@@ -155,30 +187,72 @@ enum Inkling2PrefillGEMM {
                             }
                         }
                     }
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int t = 0; t < TP * 2; t++) {
                     _Pragma("clang loop unroll(full)")
-                    for (int h = 0; h < 2; h++) {
+                    for (int t = 0; t < TP * 2; t++) {
                         _Pragma("clang loop unroll(full)")
-                        for (int i = 0; i < 2; i++) {
-                            const vec<T, 4> v = *(const device vec<T, 4>*)(wrow[t * 2 + i] + k0 + h * 16);
+                        for (int h = 0; h < 2; h++) {
                             _Pragma("clang loop unroll(full)")
-                            for (int j = 0; j < 4; j++) b[t][h][i * 4 + j] = v[j];
+                            for (int i = 0; i < 2; i++) {
+                                const vec<T, 4> v = *(const device vec<T, 4>*)(wrow[t * 2 + i] + k0 + h * 16);
+                                _Pragma("clang loop unroll(full)")
+                                for (int j = 0; j < 4; j++) b[t][h][i * 4 + j] = v[j];
+                            }
                         }
                     }
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int f = 0; f < TM; f++) {
-                    if (f < vf) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int f = 0; f < TM; f++) {
                         _Pragma("clang loop unroll(full)")
                         for (int t = 0; t < TP * 2; t += 2) {
                             _Pragma("clang loop unroll(full)")
                             for (int h = 0; h < 2; h++) dg::mma<T>(acc[f][t], acc[f][t + 1], a[f][h], b[t][h], b[t + 1][h]);
                         }
                     }
+                    (void)compiler_barrier;
                 }
-                (void)compiler_barrier;
+            } else {
+                _Pragma("clang loop unroll(disable)")
+                for (int k0 = 0; k0 < K; k0 += 32) {
+                    volatile int compiler_barrier;
+                    vec<T, 8> a[TM][2];
+                    vec<T, 8> b[TP * 2][2];
+                    _Pragma("clang loop unroll(full)")
+                    for (int f = 0; f < TM; f++) {
+                        if (f < vf) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int h = 0; h < 2; h++) {
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < 2; i++) {
+                                    const vec<T, 4> v = *(const device vec<T, 4>*)(arow[f * 2 + i] + k0 + h * 16);
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int j = 0; j < 4; j++) a[f][h][i * 4 + j] = v[j];
+                                }
+                            }
+                        }
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int t = 0; t < TP * 2; t++) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int h = 0; h < 2; h++) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int i = 0; i < 2; i++) {
+                                const vec<T, 4> v = *(const device vec<T, 4>*)(wrow[t * 2 + i] + k0 + h * 16);
+                                _Pragma("clang loop unroll(full)")
+                                for (int j = 0; j < 4; j++) b[t][h][i * 4 + j] = v[j];
+                            }
+                        }
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int f = 0; f < TM; f++) {
+                        if (f < vf) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int t = 0; t < TP * 2; t += 2) {
+                                _Pragma("clang loop unroll(full)")
+                                for (int h = 0; h < 2; h++) dg::mma<T>(acc[f][t], acc[f][t + 1], a[f][h], b[t][h], b[t + 1][h]);
+                            }
+                        }
+                    }
+                    (void)compiler_barrier;
+                }
             }
             _Pragma("clang loop unroll(full)")
             for (int f = 0; f < TM; f++) {
@@ -217,6 +291,15 @@ enum Inkling2PrefillGEMM {
             const short fm = (qid & 4) | short((lane >> 1) & 3);
             const short fn = short(((qid & 2) | short(lane & 1)) * 4);
             return short2(fn, fm);
+        }
+        template <typename AT>
+        inline vec<AT, 8> load(const device AT* row0, const device AT* row1, int k) {
+            const vec<AT, 4> lo = *(const device vec<AT, 4>*)(row0 + k);
+            const vec<AT, 4> hi = *(const device vec<AT, 4>*)(row1 + k);
+            vec<AT, 8> result;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; j++) { result[j] = lo[j]; result[4 + j] = hi[j]; }
+            return result;
         }
         template <typename AT>
         inline void mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const vec<AT, 8>& a,

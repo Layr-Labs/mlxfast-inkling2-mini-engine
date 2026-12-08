@@ -232,6 +232,7 @@ public final class PagedKVPool {
     /// At most one page-native prefix index may observe a pool. Weak avoids a
     /// cache↔backend ownership cycle; the cache retains the backend/pool.
     weak var pageReuseObserver: (any PagedKVPageReuseObserver)?
+    private var hasDeferredFrees = false
 
     /// Monotonic identity for every `PagedSequenceKV` minted against this
     /// pool. Unlike `ObjectIdentifier` (a heap address, reusable after
@@ -989,6 +990,7 @@ public final class PagedKVPool {
         let g = group(key)
         for page in pages {
             g.deferFree(page)
+            hasDeferredFrees = true
         }
     }
 
@@ -1006,11 +1008,13 @@ public final class PagedKVPool {
     /// would break this and must not be introduced without making the
     /// queue per-row.
     func drainDeferredFrees() {
+        guard hasDeferredFrees else { return }
         for g in groups.values {
             g.drainDeferredFrees { [unowned self] handle in
                 pageReuseObserver?.pagedKVPool(self, isCached: handle) ?? false
             }
         }
+        hasDeferredFrees = false
     }
 
     // MARK: - Writes

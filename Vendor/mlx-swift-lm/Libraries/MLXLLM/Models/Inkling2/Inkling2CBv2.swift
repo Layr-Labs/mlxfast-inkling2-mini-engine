@@ -105,7 +105,7 @@ enum Inkling2EarlySubmit {
     static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? 4)
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
-    static let firstFlush: Int? = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST").flatMap { $0 > 0 ? $0 : nil }
+    static let firstFlush: Int? = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST").flatMap { $0 > 0 ? $0 : nil } ?? 1
     @TaskLocal static var strideOverride: Int? = nil
 
     static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
@@ -129,10 +129,19 @@ final class Inkling2EngineStepState: Inkling2StepState {
     let dtype: DType
     let capturesPositions: Bool
     private var gatheredSlots: [PackedConvSlot?]
+    private lazy var emptyPackedConvSlot: PackedConvSlot = {
+        let k = configuration.convKernelSize - 1
+        let kv = configuration.kvHeads * configuration.headDim
+        let h = configuration.hiddenSize
+        let (key, value) = split(MLXArray.zeros([1, k, 2 * kv], dtype: dtype), axis: -1)
+        let (postAttention, postMLP) = split(MLXArray.zeros([1, k, 2 * h], dtype: dtype), axis: -1)
+        return PackedConvSlot(key: key, value: value, postAttention: postAttention, postMLP: postMLP)
+    }()
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
     private(set) var stagedRoots: [MLXArray] = []
     private(set) var flushedStagedRootCount = 0
     private var pendingFlushSlots: [Int] = []
+    private var seenCacheRoots = Set<ObjectIdentifier>()
     var hasPendingFlushSlots: Bool { !pendingFlushSlots.isEmpty }
 
     init(
@@ -169,9 +178,14 @@ final class Inkling2EngineStepState: Inkling2StepState {
         let kv = configuration.kvHeads * configuration.headDim, h = configuration.hiddenSize
         let conv, ssm: MLXArray
         if recurrentState.count == 1 {
-            let st = recurrentState[0].inputState(modelLayerIndex: slot)
-            conv = st?.conv ?? MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
-            ssm = st?.ssm ?? MLXArray.zeros([1, k, 2 * h], dtype: dtype)
+            guard let st = recurrentState[0].inputState(modelLayerIndex: slot) else {
+                // Fresh layers share the same read-only zero views for this step.
+                let empty = emptyPackedConvSlot
+                gatheredSlots[slot] = empty
+                return empty
+            }
+            conv = st.conv ?? MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
+            ssm = st.ssm ?? MLXArray.zeros([1, k, 2 * h], dtype: dtype)
         } else {
             var cr: [MLXArray] = [], sr: [MLXArray] = []
             cr.reserveCapacity(recurrentState.count); sr.reserveCapacity(recurrentState.count)
@@ -255,6 +269,20 @@ final class Inkling2EngineStepState: Inkling2StepState {
         pendingFlushSlots.contains { (caches[$0] as? any CBv2Qwen4GatheredCache)?.qwen4HasWriteFault == true }
     }
 
+    func appendCacheRoots(slots: some Sequence<Int>, to roots: inout [MLXArray]) {
+        func append(_ array: MLXArray) {
+            if seenCacheRoots.insert(ObjectIdentifier(array)).inserted { roots.append(array) }
+        }
+        for slot in slots {
+            if let paged = caches[slot] as? PagedLayerCache {
+                paged.forEachInnerState(append)
+            } else if let kv = caches[slot] as? any KVCache {
+                kv.innerState().forEach(append)
+            }
+        }
+        seenCacheRoots.removeAll(keepingCapacity: true)
+    }
+
     func flushEarly(hidden: MLXArray) {
         guard !hasPendingWriteFault() else { return }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
@@ -265,11 +293,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
             flushedStagedRootCount = stagedRoots.count
         }
         if !pendingFlushSlots.isEmpty {
-            var seen = Set<ObjectIdentifier>()
-            for slot in pendingFlushSlots {
-                guard let kv = caches[slot] as? any KVCache else { continue }
-                for arr in kv.innerState() where seen.insert(ObjectIdentifier(arr)).inserted { roots.append(arr) }
-            }
+            appendCacheRoots(slots: pendingFlushSlots, to: &roots)
             pendingFlushSlots.removeAll(keepingCapacity: true)
         }
         if CBv2StepProfiler.enabled {
@@ -363,11 +387,7 @@ extension Inkling2Model {
                     !attending.contains(where: { ($0 as? any CBv2Qwen4GatheredCache)?.qwen4HasWriteFault == true })
                 {
                     var roots: [MLXArray] = [res.hidden] + Array(res.captured.values) + state.stagedRoots[state.flushedStagedRootCount...]
-                    var seen = Set<ObjectIdentifier>()
-                    for lc in attending {
-                        guard let kv = lc as? any KVCache else { continue }
-                        for a in kv.innerState() where seen.insert(ObjectIdentifier(a)).inserted { roots.append(a) }
-                    }
+                    state.appendCacheRoots(slots: attending.indices, to: &roots)
                     asyncEval(roots)
                 }
                 return res

@@ -172,12 +172,11 @@ extension EngineLoopV2 {
         let draftIDs =
             (ids.ndim == 2 && ids.dim(0) == batch && ids.dim(1) == nextDepth)
             ? ids : stacked((0 ..< nextDepth).map { ids[0..., $0] }, axis: 1)
-        let draftColumns = (0 ..< nextDepth).map { draftIDs[0..., $0 ..< ($0 + 1)] }
         mtp.storePrelaunchedDraft(
             CBv2MTPPrelaunchedDraft(
                 rowIDs: batch == 1 ? [rows[0].id] : rows.map(\.id),
                 seedTokens: seedTokens, k: nextDepth,
-                draftIDs: draftIDs, draftColumns: draftColumns, evalTargets: evalTargets))
+                draftIDs: draftIDs, evalTargets: evalTargets))
         return true
     }
 
@@ -1240,7 +1239,11 @@ extension EngineLoopV2 {
             let state = verify.rows[0].assistantState
         else { return }
         let k = verify.k
-        let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
+        let draftIDs = verify.draftIDs
+        let draftTokens =
+            draftIDs.ndim == 2 && draftIDs.dim(0) == 1 && draftIDs.dim(1) == k
+                && draftIDs.dtype == verify.acceptancePacket.dtype
+            ? draftIDs : verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
         let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
         guard nextDraftDepth > 0 else { return }

@@ -109,7 +109,7 @@ public final class Inkling2TextModel: Module {
     /// Normed token embeddings in the model dtype.
     public func embed(_ tokens: MLXArray) -> MLXArray {
         let raw = embedding(tokens)
-        return embeddingNorm(raw).asType(raw.dtype)
+        return Inkling2StageFusion.rmsNormCast(embeddingNorm, raw, dtype: raw.dtype)
     }
 
     /// Runs every visit. `inputs`: normed embeddings `[B, L, hidden]`. Returns
@@ -437,9 +437,26 @@ public final class Inkling2Model: Module, LLMModel {
     /// message gates per layer (`Inkling2DecoderLayer.prepareForInference`),
     /// plus exact BF16 router weight copies for prefill.
     public func prepare() throws {
+        let h = configuration.text.hiddenSize
         for layer in model.layers {
             layer.prepareForInference()
             _ = Inkling2ExactFP32.exactWeight(layer.mlp.router.weight)
+            _ = Inkling2StageFusion.fp32ConvTaps(
+                layer.postAttentionConvolution.weight, c: h,
+                kernel: layer.postAttentionConvolution.kernel)
+            _ = Inkling2StageFusion.fp32ConvTaps(
+                layer.postMLPConvolution.weight, c: h, kernel: layer.postMLPConvolution.kernel)
+            let kvWidth = layer.attention.kvHeads * layer.attention.headDim
+            if let dynK = layer.attention.keyConvolution as? Inkling2DynamicShortConvolution {
+                _ = Inkling2StageFusion.fp32Weight(dynK.staticWeight)
+            } else if let sK = layer.attention.keyConvolution as? Inkling2ShortConvolution {
+                _ = Inkling2StageFusion.fp32ConvTaps(sK.weight, c: kvWidth, kernel: sK.kernel)
+            }
+            if let dynV = layer.attention.valueConvolution as? Inkling2DynamicShortConvolution {
+                _ = Inkling2StageFusion.fp32Weight(dynV.staticWeight)
+            } else if let sV = layer.attention.valueConvolution as? Inkling2ShortConvolution {
+                _ = Inkling2StageFusion.fp32ConvTaps(sV.weight, c: kvWidth, kernel: sV.kernel)
+            }
         }
         model.prepareFusedLayers(dtype: activationDType)
         Inkling2BytesProjection.warm(self)

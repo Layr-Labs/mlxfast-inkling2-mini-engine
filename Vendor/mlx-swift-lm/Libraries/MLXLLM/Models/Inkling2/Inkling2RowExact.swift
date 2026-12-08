@@ -55,11 +55,12 @@ enum Inkling2RowExact {
         // which streams their rows faster than a 64-column tile.
         if !active, Inkling2ExactFP32.active, w.dim(0) >= 16 {
             return Inkling2ExactFP32.matmul(
-                x.asType(.float32).reshaped(rows, k), transposedWeight: w.asType(.float32)
+                x.reshaped(rows, k), transposedWeight: w
             ).reshaped(Array(shape.dropLast()) + [w.dim(0)])
         }
+        let w32 = Inkling2StageFusion.fp32Weight(w)
         let y = MLX.matmul(
-            w.asType(.float32).expandedDimensions(axis: 0),
+            w32.expandedDimensions(axis: 0),
             x.asType(.float32).reshaped(rows, k, 1))
         return y.reshaped(Array(shape.dropLast()) + [w.dim(0)])
     }

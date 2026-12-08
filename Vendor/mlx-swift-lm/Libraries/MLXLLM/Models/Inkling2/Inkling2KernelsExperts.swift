@@ -1,4 +1,3 @@
-// Derived from submission 4d3a5694-52f3-405d-b91b-61e83a4ccdb6's Inkling2KernelsExperts.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Grouped routed experts for Inkling 2 decode and verify steps: each selected
 // expert's weights are read once per step for every row routed to it.
 import Foundation
@@ -81,114 +80,71 @@ extension Inkling2Kernels {
         const uint sg = simdgroup_index_in_threadgroup;
         const uint nsg = (nt + 31) / 32;
         const int assignments = idx_shape[0] * TOPK;
-        int expert;
-        int pairs;
-        if (assignments <= 32) {
-            if (sg == 0) {
-                const int myE = int(lane) < assignments ? int(idx[lane]) : -1;
-                bool firstOcc = myE >= 0;
-                for (int k = 0; k < assignments; k++) {
-                    const int ek = simd_shuffle(myE, ushort(k));
-                    if (k < int(lane) && ek == myE) {
-                        firstOcc = false;
-                    }
-                }
-                const int uniqE = firstOcc ? myE : -1;
-                int rank = 0;
-                uint umask = uint(simd_vote::vote_t(simd_ballot(firstOcc)));
-                while (umask != 0u) {
-                    const uint k = ctz(umask);
-                    umask &= umask - 1u;
-                    const int ek = simd_shuffle(uniqE, ushort(k));
-                    if (ek < myE) {
-                        rank++;
-                    }
-                }
-                const int item = int(threadgroup_position_in_grid.y);
-                const int chosen = simd_max((firstOcc && rank == item) ? myE : -1);
-                const uint hit = (chosen >= 0 && myE == chosen) ? 1u : 0u;
-                const uint pos = simd_prefix_exclusive_sum(hit);
-                if (hit != 0u) {
-                    ink2_pairs[pos] = ushort(lane);
-                }
-                if (lane == 31) {
-                    ink2_work[0] = chosen;
-                    ink2_work[2] = int(pos + hit);
-                }
+        for (uint i = tid; i < uint(E); i += nt) {
+            atomic_store_explicit(&ink2_counts[i], 0u, memory_order_relaxed);
+        }
+        if (tid == 0) {
+            ink2_work[0] = -1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = int(tid); i < assignments; i += int(nt)) {
+            atomic_fetch_add_explicit(&ink2_counts[idx[i]], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            int chunks[EPL];
+            int mine = 0;
+            for (int j = 0; j < EPL; j++) {
+                const int e = int(lane) * EPL + j;
+                const int c = e < E
+                    ? int(atomic_load_explicit(&ink2_counts[e], memory_order_relaxed)) : 0;
+                chunks[j] = (c + 63) / 64;
+                mine += chunks[j];
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            expert = ink2_work[0];
-            if (expert < 0) {
-                return;
-            }
-            pairs = ink2_work[2];
-        } else {
-            for (uint i = tid; i < uint(E); i += nt) {
-                atomic_store_explicit(&ink2_counts[i], 0u, memory_order_relaxed);
-            }
-            if (tid == 0) {
-                ink2_work[0] = -1;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int i = int(tid); i < assignments; i += int(nt)) {
-                atomic_fetch_add_explicit(&ink2_counts[idx[i]], 1u, memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
-                int chunks[EPL];
-                int mine = 0;
+            const int before = simd_prefix_exclusive_sum(mine);
+            const int item = int(threadgroup_position_in_grid.y);
+            if (item >= before && item < before + mine) {
+                int at = before;
                 for (int j = 0; j < EPL; j++) {
-                    const int e = int(lane) * EPL + j;
-                    const int c = e < E
-                        ? int(atomic_load_explicit(&ink2_counts[e], memory_order_relaxed)) : 0;
-                    chunks[j] = (c + 63) / 64;
-                    mine += chunks[j];
-                }
-                const int before = simd_prefix_exclusive_sum(mine);
-                const int item = int(threadgroup_position_in_grid.y);
-                if (item >= before && item < before + mine) {
-                    int at = before;
-                    for (int j = 0; j < EPL; j++) {
-                        if (item < at + chunks[j]) {
-                            const int e = int(lane) * EPL + j;
-                            ink2_work[0] = e;
-                            ink2_work[1] = item - at;
-                            ink2_work[2] = int(atomic_load_explicit(&ink2_counts[e], memory_order_relaxed));
-                            break;
-                        }
-                        at += chunks[j];
+                    if (item < at + chunks[j]) {
+                        const int e = int(lane) * EPL + j;
+                        ink2_work[0] = e;
+                        ink2_work[1] = item - at;
+                        ink2_work[2] = int(atomic_load_explicit(&ink2_counts[e], memory_order_relaxed));
+                        break;
                     }
+                    at += chunks[j];
                 }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int expert = ink2_work[0];
+        if (expert < 0) {
+            return;
+        }
+        const int first = ink2_work[1] * 64;
+        const int pairs = min(64, ink2_work[2] - first);
+        int base = 0;
+        for (int i0 = 0; i0 < assignments; i0 += int(nt)) {
+            const int i = i0 + int(tid);
+            const uint hit = (i < assignments && idx[i] == uint(expert)) ? 1u : 0u;
+            const uint before = simd_prefix_exclusive_sum(hit);
+            if (lane == 31) {
+                ink2_scan[sg] = before + hit;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            expert = ink2_work[0];
-            if (expert < 0) {
-                return;
+            int offset = base;
+            int total = 0;
+            for (uint s = 0; s < nsg; s++) {
+                offset += s < sg ? int(ink2_scan[s]) : 0;
+                total += int(ink2_scan[s]);
             }
-            const int first = ink2_work[1] * 64;
-            pairs = min(64, ink2_work[2] - first);
-            int base = 0;
-            for (int i0 = 0; i0 < assignments; i0 += int(nt)) {
-                const int i = i0 + int(tid);
-                const uint hit = (i < assignments && idx[i] == uint(expert)) ? 1u : 0u;
-                const uint before = simd_prefix_exclusive_sum(hit);
-                if (lane == 31) {
-                    ink2_scan[sg] = before + hit;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                int offset = base;
-                int total = 0;
-                for (uint s = 0; s < nsg; s++) {
-                    offset += s < sg ? int(ink2_scan[s]) : 0;
-                    total += int(ink2_scan[s]);
-                }
-                const int at = offset + int(before) - first;
-                if (hit != 0 && at >= 0 && at < 64) {
-                    ink2_pairs[at] = ushort(i);
-                }
-                base += total;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int at = offset + int(before) - first;
+            if (hit != 0 && at >= 0 && at < 64) {
+                ink2_pairs[at] = ushort(i);
             }
+            base += total;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         threadgroup const ushort* ink2_list = ink2_pairs;
         """
@@ -1079,33 +1035,6 @@ extension Inkling2Kernels {
                 return fma(wf.y, xv.y, fma(wf.x, xv.x, a));
             }
 
-            template <typename T, typename WT>
-            __attribute__((always_inline))
-            inline float ink2e_dot_nvfp4_stream_u4(
-                ink2e_sb<WT, 1> sb, const device uint4* xp, float a) {
-                const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-                const float sa = ink2_e4m3_shifted(sb.s & 0xFFu) * 4194304.0f;
-                const float sb_ = ink2_e4m3_shifted(sb.s >> 8) * 4194304.0f;
-                const uint q0 = sb.q[0].x, q1 = sb.q[0].y, q2 = sb.q[0].z, q3 = sb.q[0].w;
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q0) * sa, x0.x, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q1) * sa, x1.x, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q2) * sb_, x2.x, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q3) * sb_, x3.x, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q0) * sa, x0.y, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q1) * sa, x1.y, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q2) * sb_, x2.y, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q3) * sb_, x3.y, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q0) * sa, x0.z, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q1) * sa, x1.z, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q2) * sb_, x2.z, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q3) * sb_, x3.z, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q0) * sa, x0.w, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q1) * sa, x1.w, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q2) * sb_, x2.w, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q3) * sb_, x3.w, a);
-                return a;
-            }
-
             template <typename T>
             __attribute__((always_inline))
             inline float ink2e_dot_h2_u4(
@@ -1128,19 +1057,41 @@ extension Inkling2Kernels {
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
                 int ks, thread float* acc, int accStride) {
                 const device uint4* xb = (const device uint4*)x;
-                const uint o0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
+                const uint o0 = uint(int(list[0]) / DIV) * uint(K / 8);
                 if (np == 1) {
                     float a0 = 0.0f;
                     const device uint4* xp0 = xb + o0;
                     for (int s = ks; s < K / 32; s += SK) {
-                        a0 = ink2e_dot_nvfp4_stream_u4<T>(ink2e_load<WT, 1>(row, srow, s), xp0 + s * 4, a0);
+                        const auto sb = ink2e_load<WT, 1>(row, srow, s);
+                        const float sa = ink2_e4m3_shifted(sb.s & 0xFFu) * 4194304.0f;
+                        const float sb_ = ink2_e4m3_shifted(sb.s >> 8) * 4194304.0f;
+                        const uint q0 = sb.q[0].x, q1 = sb.q[0].y, q2 = sb.q[0].z, q3 = sb.q[0].w;
+                        const device uint4* xp = xp0 + s * 4;
+                        const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                        // Scaled weights are exact in FP32 and FP16; keep the exact FMA order.
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q0) * sa, x0.x, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q1) * sa, x1.x, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q2) * sb_, x2.x, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q3) * sb_, x3.x, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q0) * sa, x0.y, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q1) * sa, x1.y, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q2) * sb_, x2.y, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q3) * sb_, x3.y, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q0) * sa, x0.z, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q1) * sa, x1.z, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q2) * sb_, x2.z, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q3) * sb_, x3.z, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q0) * sa, x0.w, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q1) * sa, x1.w, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q2) * sb_, x2.w, a0);
+                        a0 = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q3) * sb_, x3.w, a0);
                     }
                     acc[0] = a0;
                     return;
                 }
-                const uint o1 = (uint(list[1]) / uint(DIV)) * uint(K / 8);
-                const uint o2 = (MAXP >= 3 && np >= 3) ? (uint(list[2]) / uint(DIV)) * uint(K / 8) : o0;
-                const uint o3 = (MAXP >= 4 && np >= 4) ? (uint(list[3]) / uint(DIV)) * uint(K / 8) : o0;
+                const uint o1 = uint(int(list[1]) / DIV) * uint(K / 8);
+                const uint o2 = (MAXP >= 3 && np >= 3) ? uint(int(list[2]) / DIV) * uint(K / 8) : o0;
+                const uint o3 = (MAXP >= 4 && np >= 4) ? uint(int(list[3]) / DIV) * uint(K / 8) : o0;
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 for (int s = ks; s < K / 32; s += SK) {
                     const ink2e_nvfp4_h2 w = ink2e_dec_nvfp4_h2(ink2e_load<WT, 1>(row, srow, s));
@@ -1203,10 +1154,10 @@ extension Inkling2Kernels {
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
                 int ks, thread float* acc, int accStride) {
                 const device uint2* xb = (const device uint2*)x;
-                const uint o0 = (uint(list[0]) / uint(DIV)) * uint(K / 4);
-                const uint o1 = (uint(list[1]) / uint(DIV)) * uint(K / 4);
-                const uint o2 = (MAXP >= 3 && np >= 3) ? (uint(list[2]) / uint(DIV)) * uint(K / 4) : o0;
-                const uint o3 = (MAXP >= 4 && np >= 4) ? (uint(list[3]) / uint(DIV)) * uint(K / 4) : o0;
+                const uint o0 = uint(int(list[0]) / DIV) * uint(K / 4);
+                const uint o1 = uint(int(list[1]) / DIV) * uint(K / 4);
+                const uint o2 = (MAXP >= 3 && np >= 3) ? uint(int(list[2]) / DIV) * uint(K / 4) : o0;
+                const uint o3 = (MAXP >= 4 && np >= 4) ? uint(int(list[3]) / DIV) * uint(K / 4) : o0;
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 for (int s = ks; s < K / 32; s += SK) {
                     const ink2e_sb<WT, 2> cur = ink2e_load<WT, 2>(row, srow, s);
@@ -1959,10 +1910,10 @@ extension Inkling2Kernels {
                     downGemv2Kernel.prepare(
                         template: template(down, n: hidden, k: intermediate, pf: 1) + [("RD", rd)],
                         grid: (
-                            (pairs * (hidden / rd) * expertSK(intermediate) + 127) / 128 * 128, 1,
+                            (pairs * (hidden / rd) * expertSK(intermediate) + 255) / 256 * 256, 1,
                             1
                         ),
-                        threadGroup: (128, 1, 1),
+                        threadGroup: (256, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
                 }
                 return downLaunch([activated, idx] + inputs(down))[0]
@@ -1992,9 +1943,9 @@ extension Inkling2Kernels {
                         ("RU", ru)
                     ],
                     grid: (
-                        (pairs * intermediate * expertSK(hidden) * (3 - ru) + 127) / 128 * 128, 1, 1
+                        (pairs * intermediate * expertSK(hidden) * (3 - ru) + 255) / 256 * 256, 1, 1
                     ),
-                    threadGroup: (128, 1, 1),
+                    threadGroup: (256, 1, 1),
                     outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
             }
             gemvActivated =
@@ -2028,6 +1979,8 @@ extension Inkling2Kernels {
             upOperand != .float32, downOperand != .float32, gemvSite("up"), gemvSite("down")
         {
             let gru = expertGroupUpRowsPerLane == 1 && 2 * expertSK(hidden) <= 32 ? 1 : 2
+            let upPerTile = 256 / expertSK(hidden) / (3 - gru)
+            let downPerTile = 256 / expertSK(intermediate)
             // Work items: gathered in every threadgroup, or once by the `plan` launch.
             let groupPlanned = expertGroupPlanned
             // Items of `tileAt` pairs or more as MMA tiles (threadgroups of eight simdgroups).
@@ -2037,11 +1990,6 @@ extension Inkling2Kernels {
                 block > 0 && expertGroupTileAt >= 2 && expertGroupTileAt <= rows
                     && expertSK(hidden) == 8 && expertSK(intermediate) == 8
                 ? min(expertGroupTileAt, 99) : 0
-            // 64-thread (2-simdgroup) TGs for zero-TG-memory planned grouped GEMVs pack evenly
-            // at every GPR occupancy tier and eliminate tail-wave quantization across active experts.
-            let groupThreads = (tileAt > 0 || !groupPlanned) ? 256 : 64
-            let upPerTile = groupThreads / expertSK(hidden) / (3 - gru)
-            let downPerTile = groupThreads / expertSK(intermediate)
             let maxPairs =
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]
@@ -2079,8 +2027,8 @@ extension Inkling2Kernels {
                             + [("RU", gru), ("MAXP", maxPairs)]
                             + (block > 0 ? [("SINGLE", singleBlock)] : [])
                             + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", upPerTile / 4)] : []),
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((intermediate + upPerTile - 1) / upPerTile * 256, slots, 1),
+                        threadGroup: (256, 1, 1),
                         outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
             }
             let activated = upLaunch(
@@ -2101,8 +2049,8 @@ extension Inkling2Kernels {
                             + [("MAXP", maxPairs)]
                             + (block > 0 ? [("SINGLE", singleBlock)] : [])
                             + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", downPerTile / 8)] : []),
-                        grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((hidden + downPerTile - 1) / downPerTile * 256, slots, 1),
+                        threadGroup: (256, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
             }
             return downLaunch([activated] + groupRouting + inputs(down))[0]
