@@ -1763,6 +1763,8 @@ extension Inkling2Kernels {
 
     private static let constants = Constants()
 
+    static func routerParameters(_ scale: Float) -> MLXArray { constants.routeParams(scale) }
+
     static func covers(_ bank: Inkling2ExpertWeights, dtype: DType, inputs k: Int) -> Bool {
         guard bank.weight.ndim == 3, bank.inputs == k, k % 32 == 0, k >= 32,
             bank.outputs >= 8

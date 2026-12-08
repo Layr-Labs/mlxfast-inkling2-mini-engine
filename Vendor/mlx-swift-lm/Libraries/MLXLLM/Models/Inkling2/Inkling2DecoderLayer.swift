@@ -61,6 +61,7 @@ final class Inkling2DecoderLayer: Module {
 
     func invalidatePreparedState() {
         attention.invalidateDecodeProjections()
+        Inkling2PrefillRouter.invalidate(mlp.router.weight)
         for gate in controllers?.gates ?? [] { gate.invalidateFusedGates() }
     }
 
