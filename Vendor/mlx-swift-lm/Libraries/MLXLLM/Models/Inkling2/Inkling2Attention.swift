@@ -53,13 +53,14 @@ public protocol Inkling2StepState: AnyObject {
     func setConvState(slot: Int, _ kind: Inkling2ConvKind, _ state: MLXArray, input: MLXArray)
     /// Store the step's K/V for `slot` and attend. Returns `[B, L, heads * headDim]`.
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray
-    /// Whether `attend` reads `inputs.relativeLogits` (reference / gathered attention) or computes
-    /// relative bias directly from `inputs.relativeStates` and `inputs.relativeProjection` (paged).
-    var needsRelativeLogits: Bool { get }
 }
 
 extension Inkling2StepState {
-    public var needsRelativeLogits: Bool { true }
+    /// Whether `attend` consumes `inputs.relativeLogits` rather than factoring
+    /// `relativeStates @ relativeProjection` in-kernel.
+    var needsRelativeLogits: Bool {
+        !((self as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore)
+    }
 }
 
 public enum Inkling2ReferenceAttention {
@@ -425,10 +426,11 @@ final class Inkling2Attention: Module {
                 isPrefill: Inkling2PrefillStep.active))
         let gateLogits = products?.gate ?? project(outputGate, x)
         let gated =
-            Inkling2Fused.active
-            ? Inkling2Fused.outputGate(attended, gate: gateLogits)
-            : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
-                .asType(attended.dtype)
+            Inkling2StageFusion.outputGate(attended, gate: gateLogits)
+            ?? (Inkling2Fused.active
+                ? Inkling2Fused.outputGate(attended, gate: gateLogits)
+                : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
+                    .asType(attended.dtype))
         return project(outputProjection, gated)
     }
 

@@ -47,8 +47,6 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
 
     public init() {}
 
-    public var needsRelativeLogits: Bool { false }
-
     public func attend(
         slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
         _ inputs: Inkling2AttentionInputs

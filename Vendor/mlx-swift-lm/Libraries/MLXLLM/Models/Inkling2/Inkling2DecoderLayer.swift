@@ -153,20 +153,23 @@ final class Inkling2DecoderLayer: Module {
                 k = controllers.key(k, message: mk)
                 v = controllers.value(v, message: mv)
             }
-            queryInput = queryNorm!(q).asType(dtype)
-            keyInput = keyNorm!(k).asType(dtype)
-            valueInput = valueNorm!(v).asType(dtype)
+            queryInput = Inkling2StageFusion.rmsNormCast(queryNorm!, q, dtype: dtype)
+            keyInput = Inkling2StageFusion.rmsNormCast(keyNorm!, k, dtype: dtype)
+            valueInput = Inkling2StageFusion.rmsNormCast(valueNorm!, v, dtype: dtype)
         } else {
             let x =
                 attentionInput.map { $0(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...] }
                 ?? hidden
             let norm = inputNorm!
             if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
-                queryInput = norm(controllers.query(x, message: mq)).asType(dtype)
-                keyInput = norm(controllers.key(x, message: mk)).asType(dtype)
-                valueInput = norm(controllers.value(x, message: mv)).asType(dtype)
+                queryInput = Inkling2StageFusion.rmsNormCast(
+                    norm, controllers.query(x, message: mq), dtype: dtype)
+                keyInput = Inkling2StageFusion.rmsNormCast(
+                    norm, controllers.key(x, message: mk), dtype: dtype)
+                valueInput = Inkling2StageFusion.rmsNormCast(
+                    norm, controllers.value(x, message: mv), dtype: dtype)
             } else {
-                queryInput = norm(x).asType(dtype)
+                queryInput = Inkling2StageFusion.rmsNormCast(norm, x, dtype: dtype)
                 keyInput = queryInput
                 valueInput = queryInput
             }
@@ -198,7 +201,7 @@ final class Inkling2DecoderLayer: Module {
         if let controllers, let mm = message(3) {
             mlpIn = controllers.mlp(mlpIn, message: mm)
         }
-        let mlpNormed = mlpNorm(mlpIn).asType(dtype)
+        let mlpNormed = Inkling2StageFusion.rmsNormCast(mlpNorm, mlpIn, dtype: dtype)
         Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
         let output: MLXArray
         let mlpState: MLXArray

@@ -967,3 +967,231 @@ enum CBv2MTPMarginalDepthPolicy {
         return exponential / (1.0 + exponential)
     }
 }
+
+/// Configuration for the zero-sync fast-adapting cost-curve depth selector.
+///
+/// Unlike `CBv2MTPMarginalDepthPolicy`, this policy requires ZERO extra host
+/// syncs (no `cbv2TopTwoRows` top-two margin extraction), so it preserves the
+/// certified greedy verification head (`CBv2CertifiedTokenRequest`) and works
+/// cleanly even when a runner supplies `fixedDraftTokens != nil` as its
+/// declared maximum depth.
+enum CBv2MTPFastAdaptiveConfig {
+    static let maximumDepth = CBv2MTPRequestAcceptanceState.maximumDepth
+
+    /// Compile-time default switch. Kept `false` so fixed-depth A/B sweeps
+    /// (`k = 2...7`) remain bit-identical unless `INKLING2_ADAPTIVE_DEPTH=1`
+    /// is set or this constant is flipped to `true`.
+    static let defaultAdaptiveDepth = false
+
+    /// `INKLING2_ADAPTIVE_DEPTH` environment override (`1/true/yes/on` enables,
+    /// `0/false/no/off` disables, unset uses `defaultAdaptiveDepth`). Read once.
+    static let envAdaptiveDepth: Bool? = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_DEPTH"] else {
+            return nil
+        }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["1", "true", "yes", "on"].contains(normalized) { return true }
+        if ["0", "false", "no", "off"].contains(normalized) { return false }
+        return nil
+    }()
+
+    static func effectiveEnabled(maxDraftTokens: Int) -> Bool {
+        guard maxDraftTokens >= 2 else { return false }
+        return envAdaptiveDepth ?? defaultAdaptiveDepth
+    }
+
+    /// Lower bound on selected draft depth when output budget allows
+    /// (`INKLING2_ADAPTIVE_MIN_DEPTH`, default `2`, clamped to `1...maximumDepth`).
+    /// Keeping `minDepth >= 2` prevents dropping to `k = 1` on transient prose
+    /// rejections while `tail_depth` still clamps cleanly at the end of a stream.
+    static let minDepth: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_MIN_DEPTH"],
+            let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return 2 }
+        return min(max(value, 1), maximumDepth)
+    }()
+
+    /// Prior pseudocount strength for the per-position Beta-EWMA estimator
+    /// (`INKLING2_ADAPTIVE_PRIOR_STRENGTH`, default `2.0` -> adapts within 2-4 rounds).
+    static let priorStrength: Double = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_PRIOR_STRENGTH"],
+            let value = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            value.isFinite, value > 0
+        else { return 2.0 }
+        return value
+    }()
+
+    /// Calibrated relative per-round wall cost `cost(k)` for `k = 1...7`
+    /// (index `k - 1`) on M5 Max Inkling 2 Mini (DSpark drafter + 48-visit MoE
+    /// verify window, normalized to `cost(1) = 1.0`).
+    /// Overridable via comma-separated `INKLING2_ADAPTIVE_COST_CURVE` (7 positive floats).
+    static let defaultCostCurve: [Double] = [1.00, 1.10, 1.21, 1.33, 1.46, 1.60, 1.75]
+
+    static let costCurve: [Double] = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_COST_CURVE"] else {
+            return defaultCostCurve
+        }
+        let parsed = raw.split(separator: ",").compactMap {
+            Double($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        guard parsed.count == maximumDepth, parsed.allSatisfy({ $0.isFinite && $0 > 0 }) else {
+            return defaultCostCurve
+        }
+        return parsed
+    }()
+}
+
+/// Request-owned zero-sync fast-adapting Beta-EWMA estimator for conditional
+/// draft acceptance probabilities `p_j = P(accept pos j | accepted 1..<j)`.
+///
+/// Updates strictly from each finalized round's `(drafted, naturalAccepted)`
+/// with zero extra host syncs, zero allocations on the hot path, and rapid
+/// 2-4 round adaptation across prose (peaks at d2-d3) and code (peaks at d5-d7).
+struct CBv2MTPFastAdaptiveRequestState: Equatable {
+    static let maximumDepth = CBv2MTPFastAdaptiveConfig.maximumDepth
+    /// Exponential decay per observed round (half-life ~3.1 rounds).
+    static let decay = 0.80
+    /// Calibrated prior conditional acceptance probabilities for positions `1...7`.
+    /// With `defaultCostCurve`, Round 1 starts at `k = min(3, maxDepth)`.
+    static let priorMeans: [Double] = [0.80, 0.72, 0.64, 0.56, 0.50, 0.45, 0.40]
+
+    private var alpha: [Double] = [Double](repeating: 0, count: maximumDepth)
+    private var beta: [Double] = [Double](repeating: 0, count: maximumDepth)
+
+    /// Update conditional acceptance posteriors from one finalized verify round.
+    /// - Parameters:
+    ///   - drafted: Actual draft depth `k` proposed by this round.
+    ///   - accepted: Observed accepted draft count (`0...k`).
+    ///   - endedByTruncation: True when the committed prefix was cut short by
+    ///     `maxTokens`, a stop token, or batch common-width truncation before
+    ///     any rejection was observed.
+    mutating func observe(drafted: Int, accepted: Int, endedByTruncation: Bool) {
+        let k = min(max(drafted, 0), Self.maximumDepth)
+        let a = min(max(accepted, 0), k)
+        guard k > 0 else { return }
+
+        for position in 0 ..< a {
+            alpha[position] = Self.decay * alpha[position] + 1.0
+            beta[position] = Self.decay * beta[position]
+        }
+
+        if !endedByTruncation {
+            if a < k {
+                // Observed rejection at position `a`: pull down `a` and decay
+                // deeper unobserved tail positions toward the prior so a
+                // code->prose regime shift adapts immediately.
+                alpha[a] = Self.decay * alpha[a]
+                beta[a] = Self.decay * beta[a] + 1.0
+                if a + 1 < Self.maximumDepth {
+                    for tail in (a + 1) ..< Self.maximumDepth {
+                        alpha[tail] *= Self.decay
+                        beta[tail] *= Self.decay
+                    }
+                }
+            } else if a == k, k < Self.maximumDepth {
+                // Full acceptance at depth `k`: bounded optimistic evidence
+                // for the frontier position `k` so high-acceptance prompts ramp
+                // up smoothly (`3 -> 4 -> 5 -> 6 -> 7`) within 1-2 rounds/step.
+                alpha[k] = Self.decay * alpha[k] + 1.0
+                beta[k] = Self.decay * beta[k]
+            }
+        }
+    }
+
+    @inline(__always)
+    func probability(at position: Int, priorStrength: Double) -> Double {
+        guard position >= 0 && position < Self.maximumDepth else { return 0 }
+        let priorA = Self.priorMeans[position] * priorStrength
+        let total = priorStrength + alpha[position] + beta[position]
+        guard total > 0 else { return Self.priorMeans[position] }
+        return (priorA + alpha[position]) / total
+    }
+
+    /// Maximize `E[committed(k)] / cost(k)` over `k in lower...upper` where
+    /// `upper = min(maximumDepth, offeredDepth, verificationLimit, minRemaining - 1)`
+    /// and `lower = min(max(1, minDepth), upper)`.
+    static func selectDepth(
+        states: [CBv2MTPFastAdaptiveRequestState],
+        offeredDepth: Int,
+        minDepth: Int = CBv2MTPFastAdaptiveConfig.minDepth,
+        remainingTokens: [Int],
+        verificationLimit: Int,
+        costCurve: [Double] = CBv2MTPFastAdaptiveConfig.costCurve,
+        priorStrength: Double = CBv2MTPFastAdaptiveConfig.priorStrength
+    ) -> Int {
+        guard offeredDepth > 0, verificationLimit > 0, !states.isEmpty,
+            states.count == remainingTokens.count,
+            let shortestRemaining = remainingTokens.min(), shortestRemaining > 1
+        else { return 0 }
+
+        let upper = min(
+            maximumDepth,
+            min(offeredDepth, min(verificationLimit, min(shortestRemaining - 1, costCurve.count))))
+        guard upper >= 1 else { return 0 }
+        let lower = min(max(1, minDepth), upper)
+        if lower == upper { return lower }
+
+        let rowCount = states.count
+        var reach = [Double](repeating: 1.0, count: rowCount)
+        var expected = Double(rowCount)
+        var bestDepth = lower
+        var bestScore = -1.0
+
+        for k in 1 ... upper {
+            let pos = k - 1
+            for row in 0 ..< rowCount {
+                reach[row] *= states[row].probability(at: pos, priorStrength: priorStrength)
+                expected += reach[row]
+            }
+            if k >= lower {
+                let cost = costCurve[pos]
+                guard cost.isFinite, cost > 0 else { break }
+                let score = expected / cost
+                if score > bestScore {
+                    bestScore = score
+                    bestDepth = k
+                }
+            }
+        }
+        return bestDepth
+    }
+
+    /// Single-row zero-allocation fast path of `selectDepth`.
+    func selectDepthSingleRow(
+        offeredDepth: Int,
+        minDepth: Int = CBv2MTPFastAdaptiveConfig.minDepth,
+        remainingTokens: Int,
+        verificationLimit: Int,
+        costCurve: [Double] = CBv2MTPFastAdaptiveConfig.costCurve,
+        priorStrength: Double = CBv2MTPFastAdaptiveConfig.priorStrength
+    ) -> Int {
+        guard offeredDepth > 0, verificationLimit > 0, remainingTokens > 1 else { return 0 }
+        let upper = min(
+            Self.maximumDepth,
+            min(offeredDepth, min(verificationLimit, min(remainingTokens - 1, costCurve.count))))
+        guard upper >= 1 else { return 0 }
+        let lower = min(max(1, minDepth), upper)
+        if lower == upper { return lower }
+
+        var reach = 1.0
+        var expected = 1.0
+        var bestDepth = lower
+        var bestScore = -1.0
+
+        for k in 1 ... upper {
+            let pos = k - 1
+            reach *= probability(at: pos, priorStrength: priorStrength)
+            expected += reach
+            if k >= lower {
+                let cost = costCurve[pos]
+                guard cost.isFinite, cost > 0 else { break }
+                let score = expected / cost
+                if score > bestScore {
+                    bestScore = score
+                    bestDepth = k
+                }
+            }
+        }
+        return bestDepth
+    }
+}

@@ -39,7 +39,8 @@ extension EngineLoopV2 {
     func mtpBuildTargetVerification(
         columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver
     ) throws -> (
-        scores: MLXArray, accept: MLXArray?, hidden: MLXArray, constraintLogits: MLXArray?,
+        scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
+        constraintLogits: MLXArray?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
         policyTopTwo: (ids: MLXArray, values: MLXArray)?,
         cacheInnerState: [MLXArray],
@@ -121,15 +122,16 @@ extension EngineLoopV2 {
         let penaltyDrafts: MLXArray? =
             penaltyOutputs != nil && columns.count > 1
             ? concatenated(Array(columns.dropFirst()), axis: 1) : nil
-        let verifyParams = rows.map(\.rec.request.sampling)
-        let verifyIDs = rows.map(\.rec.id)
+        let verifyParams = useTargetPrefix ? rows.map(\.rec.request.sampling) : []
         let spanSampler =
             rows.contains { mtpFreeSpan($0.rec) != nil }
             ? sampler as? any CBv2FreeSpanSampler : nil
+        let verifyIDs = (useTargetPrefix || spanSampler != nil) ? rows.map(\.rec.id) : []
         // Per-request output-step index of window position 0: the seed token
         // (already confirmed output) was drawn at index base-1, so position j
         // of the window is output index base + j.
-        let verifyStepBases = rows.map(\.rec.generatedTokenCount)
+        let verifyStepBases =
+            (useTargetPrefix || logitDiagnostic != nil) ? rows.map(\.rec.generatedTokenCount) : []
         // Typical acceptance rides the target-prefix path only: an all-greedy
         // batch keeps the argmax packet, and rounds without drafts have no
         // position to decide.
@@ -450,16 +452,14 @@ extension EngineLoopV2 {
             if logprobK > 0 { windowLogits = output.logits }
             if let certified, let targets = certified.tokens, let flags = certified.nonFinite {
                 // `output.logits` is a placeholder; tokens and flags are the
-                // full product's, one per window position.
-                let window = [tokens.dim(0), tokens.dim(1)]
-                scores = targets.reshaped(window)
-                nonFinite = flags.reshaped(window)
+                // full product's 1D `[B * W]` int32 arrays. Defer invalidation
+                // so `mtpBuildVerifyGraph` fuses invalidation + packet concat into 1 op.
+                scores = targets
+                nonFinite = flags
             } else {
                 // Flag the model's logits before a host sampler sees them.
                 nonFinite = CBv2NonFiniteLogits.flags(output.logits, keptAxes: 2)
-                if mtp.usesRequestStatefulDrafter
-                    && (mtp.usesMarginalPolicy || logitDiagnostic != nil)
-                {
+                if mtp.usesRequestStatefulDrafter && mtp.usesMarginalPolicy {
                     guard let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding else {
                         preconditionFailure(
                             "CBv2 request-stateful rectangular MTP target lacks top-two provider")
@@ -509,9 +509,18 @@ extension EngineLoopV2 {
         let logprobs = windowLogits.map {
             Self.mtpWindowLogprobs(logits: $0, tokens: scores, k: logprobK)
         }
-        scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+        let deferredNonFinite: MLXArray?
+        if windowLogits == nil && shortlist == nil && accept == nil
+            && scores.ndim == 1 && scores.dtype == .int32
+            && nonFinite.ndim == 1 && nonFinite.dtype == .int32
+        {
+            deferredNonFinite = nonFinite
+        } else {
+            scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+            deferredNonFinite = nil
+        }
         return (
-            scores, accept, hidden, constraintLogits, shortlist, policyTopTwo,
+            scores, deferredNonFinite, accept, hidden, constraintLogits, shortlist, policyTopTwo,
             eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
             logprobs
         )
