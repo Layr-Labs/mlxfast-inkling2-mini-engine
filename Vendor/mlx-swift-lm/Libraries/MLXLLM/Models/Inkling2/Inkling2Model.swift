@@ -117,7 +117,8 @@ public final class Inkling2TextModel: Module {
     /// `visitOutput` receives each visit's output as it is produced.
     public func callAsFunction(
         embeddings inputs: MLXArray, state: Inkling2StepState, capture: Set<Int> = [],
-        visitOutput: ((Int, MLXArray) -> Void)? = nil
+        visitOutput: ((Int, MLXArray) -> Void)? = nil,
+        lastVisitTailRows: Int? = nil
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
         let c = configuration
         var captured = Inkling2CapturedHidden()
@@ -126,13 +127,21 @@ public final class Inkling2TextModel: Module {
         var blocks: [MLXArray] = []
         let rowExact = Inkling2RowExact.active
         let isLongPrefill = !rowExact && inputs.dim(1) > 16
+        let tailRows: Int? =
+            (lastVisitTailRows != nil && !rowExact && capture.isEmpty && visitOutput == nil
+                && inputs.dim(1) > lastVisitTailRows!)
+            ? lastVisitTailRows : nil
 
         func run(_ layer: Int, pass: Int, messages: MLXArray?) {
             if capture.contains(visit) { captured[visit] = hidden }
             let decoder = layers[layer]
+            let isLastVisit = visit == c.visitCount - 1
+            let routedTail =
+                (isLastVisit && !decoder.isBlockBoundary) ? tailRows : nil
             let next = decoder(
                 hidden, blocks: blocks, messages: messages,
-                slot: c.slot(layer: layer, pass: pass), state: state)
+                slot: c.slot(layer: layer, pass: pass), state: state,
+                routedTailRows: routedTail)
             if decoder.isBlockBoundary { blocks.append(hidden) }
             hidden = next
             visitOutput?(visit, next)
@@ -179,7 +188,14 @@ public final class Inkling2TextModel: Module {
         }
         for layer in c.loop.coreEnd ..< c.hiddenLayers { run(layer, pass: 0, messages: nil) }
 
-        let output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
+        let output: MLXArray
+        if tailRows != nil {
+            let lastBlocks = blocks.map { $0[0..., ($0.dim(1) - 1) ..< $0.dim(1), 0...] }
+            let lastHidden = hidden[0..., (hidden.dim(1) - 1) ..< hidden.dim(1), 0...]
+            output = finalNorm(blocks: lastBlocks, hidden: lastHidden, dtype: inputs.dtype)
+        } else {
+            output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
+        }
         if capture.contains(c.visitCount) { captured[c.visitCount] = output }
         if isLongPrefill, let engineState = state as? Inkling2EngineStepState {
             // Submit the completed prefill trunk and KV-write fences under the

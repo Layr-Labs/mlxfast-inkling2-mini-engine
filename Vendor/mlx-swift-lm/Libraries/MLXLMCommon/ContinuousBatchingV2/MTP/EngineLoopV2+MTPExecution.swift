@@ -191,7 +191,7 @@ extension EngineLoopV2 {
             let observationDrafter = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
             func retainObservationFence() {
                 if let observationDrafter,
-                    observationDrafter.requiresCommittedObservationFence
+                    observationDrafter.requiresCommittedObservationFence || row.count > 1
                 {
                     committedObservationEvalTargets.append(
                         contentsOf: observationDrafter.evaluationTargets(for: state))
@@ -621,6 +621,7 @@ extension EngineLoopV2 {
 
         if let verify { diagnostics.append(contentsOf: verify.diagnostics) }
         var asyncEvalTargets = prefillEvalTargets
+        asyncEvalTargets.append(contentsOf: committedObservationEvalTargets)
         for packet in diagnostics { asyncEvalTargets.append(contentsOf: packet.evaluationTargets) }
         if let sampledTokens { asyncEvalTargets.append(sampledTokens) }
         if let sampledReadback { asyncEvalTargets.append(sampledReadback) }
@@ -649,7 +650,6 @@ extension EngineLoopV2 {
         let prefillCarryTopTwoValues =
             prefillCarryTopTwo.isEmpty ? nil : concatenated(prefillCarryTopTwo, axis: 0)
         if let prefillCarryTopTwoValues { asyncEvalTargets.append(prefillCarryTopTwoValues) }
-        asyncEvalTargets.append(contentsOf: committedObservationEvalTargets)
         if !cacheInnerState.isEmpty {
             asyncEvalTargets.append(contentsOf: cacheInnerState)
             offsetChainEvalSteps += 1
