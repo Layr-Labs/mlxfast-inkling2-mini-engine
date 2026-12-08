@@ -1,3 +1,4 @@
+// Derived from submission 2a0c78e6-4674-4ed9-95f1-117b77a73696's PagedAttentionKernel.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // PagedAttentionKernel.swift
 //
 // Swift dispatch wrapper for the CBv2 paged-attention decode kernels
@@ -772,6 +773,51 @@ public enum PagedAttentionKernel {
     /// chain. Callers MUST route every subsequent read of the group's
     /// slabs through the returned fence (see pagedattention.metal,
     /// "In-place slab writes") — `PagedKVPool` owns that discipline.
+    private static let bulkWriteVec4Kernel = MLXFast.metalKernel(
+        name: "cbv2_paged_write_v4_strided",
+        inputNames: ["ktile", "vtile", "slots", "prev", "kcache", "vcache"],
+        outputNames: ["fence"],
+        source: """
+            const int d4 = int(thread_position_in_grid.x) * 4;
+            const int h = int(thread_position_in_grid.y);
+            const int t = int(thread_position_in_grid.z);
+            const int kvh = ktile_shape[0];
+            const int n = ktile_shape[1];
+            const int d = ktile_shape[2];
+            if (d4 >= d || h >= kvh || t >= n) {
+                return;
+            }
+            const int idx = slots[t];
+            const int page = idx / S;
+            const int slot = idx % S;
+            const size_t dst = (((size_t)page * (size_t)kvh + (size_t)h) * S + (size_t)slot) * d + d4;
+            const int64_t ks = int64_t(h) * ktile_strides[0] + int64_t(t) * ktile_strides[1] + d4;
+            const int64_t vs = int64_t(h) * vtile_strides[0] + int64_t(t) * vtile_strides[1] + d4;
+            device T* kd = kcache;
+            device T* vd = vcache;
+            *reinterpret_cast<device vec<T, 4>*>(kd + dst) = cbv2_bw_load4(ktile + ks);
+            *reinterpret_cast<device vec<T, 4>*>(vd + dst) = cbv2_bw_load4(vtile + vs);
+            if (d4 == 0 && h == 0 && t == 0) {
+                fence[0] = prev[0] + 1;
+            }
+            """,
+        header: """
+            template <typename Elem>
+            inline vec<Elem, 4> cbv2_bw_load4(const device Elem* ptr) {
+                if ((reinterpret_cast<uintptr_t>(ptr) & (alignof(vec<Elem, 4>) - 1)) == 0) {
+                    return *reinterpret_cast<const device vec<Elem, 4>*>(ptr);
+                }
+                return vec<Elem, 4>(ptr[0], ptr[1], ptr[2], ptr[3]);
+            }
+            template <typename Elem>
+            inline vec<Elem, 4> cbv2_bw_load4(const constant Elem* ptr) {
+                return vec<Elem, 4>(ptr[0], ptr[1], ptr[2], ptr[3]);
+            }
+            """,
+        ensureRowContiguous: false,
+        mutableInputs: ["kcache", "vcache"]
+    )
+
     public static func bulkWrite(
         kSlab: MLXArray,
         vSlab: MLXArray,
@@ -795,6 +841,28 @@ public enum PagedAttentionKernel {
         precondition(kSlab.dim(1) == kvHeads && kSlab.dim(3) == headDim)
         precondition(kSlab.dim(2) == pageSize)
         precondition(slots.dim(0) >= max(n, 8) && n > 0, "pad slots to >= 8 entries")
+
+        if PagedSegmentTransfers.v2Enabled, (headDim & 3) == 0,
+            keys.strides[2] == 1, values.strides[2] == 1
+        {
+            let d4 = headDim >> 2
+            let tgX = min(256, d4)
+            let tgY = (d4 <= 64 && kvHeads >= 4) ? 4 : 1
+            let gridY = ((kvHeads + tgY - 1) / tgY) * tgY
+            let outputs = bulkWriteVec4Kernel(
+                [keys, values, slots, prevFence, kSlab, vSlab],
+                template: [
+                    ("T", dtype),
+                    ("S", pageSize),
+                ],
+                grid: (d4, gridY, n),
+                threadGroup: (tgX, tgY, 1),
+                outputShapes: [[1]],
+                outputDTypes: [.int32],
+                stream: stream
+            )
+            return outputs[0]
+        }
 
         // The write kernel has no PTOK template parameter; 0 keeps its
         // variant identity independent of the decode partition sizing.
