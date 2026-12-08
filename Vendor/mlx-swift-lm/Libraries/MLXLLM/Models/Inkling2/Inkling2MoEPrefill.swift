@@ -84,23 +84,30 @@ enum Inkling2MoEPrefill {
     /// The tuned tile for large batches (> 48 avg pairs/expert), or `envTile`.
     static let defaultTile: Tile = envTile ?? Tile()
 
-    /// Low-GPR, conflict-free adaptive `BM = 128` tile (`4x2` simdgroups, `TM = 2`,
-    /// `TN = 2`, `20.0 KiB` TG mem, 0-way bank conflicts, 0 B spill on `applegpu_g17s`):
-    /// strided row mapping gives identical 1-pass `kk += 32` load balance for
-    /// `<= 64`-pair experts while eliminating 2x weight DRAM re-reads on `65..128`-pair
-    /// hot experts.
+    /// High-occupancy, conflict-free `BM = 64, BN = 32, BK = 32` tile (`2x1` simdgroups,
+    /// `NT = 64`, `TM = 2`, `TN = 2`, `5.0 KiB` TG mem, period-8 conflict-free `PAD = 8`,
+    /// `76-80 GPR`, `0 B` spill on `applegpu_g17s`): cuts per-TG SRAM 4x (`100 -> 25 KiB`),
+    /// unlocking 5-6 TGs/core (vs 1 TG/core at `20 KiB` / `NT = 256`), 100% active SGs on
+    /// 17..64-pair experts, and 2-SG barriers.
+    static let compactTile = Tile(
+        rows: 64, columns: 32, depth: 32, rowGroups: 2, columnGroups: 1, padding: 8)
+
+    /// High-occupancy `BM = 128, BN = 32, BK = 64` tile (`4x1` simdgroups, `NT = 128`,
+    /// `9.0 KiB` TG mem, period-8 conflict-free `PAD = 8`, `80 GPR`, `0 B` spill on `g17s`)
+    /// for large prefill batches (`avg pairs/expert > 96`, e.g. `M >= 2048`).
     static let adaptiveTile = Tile(
-        rows: 128, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
+        rows: 128, columns: 32, depth: 64, rowGroups: 4, columnGroups: 1, padding: 8)
 
     /// Legacy `BM = 64` tile kept selectable via `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`.
     static let smallTile = Tile(
         rows: 64, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
 
     /// Selects the tile for a prefill call: honors `tileOverride` and
-    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `adaptiveTile`.
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `compactTile` for
+    /// `avg pairs/expert <= 96` (`M <= 1536` at `topK=8, E=128`) and `adaptiveTile` above.
     static func tileFor(rows: Int, topK: Int, experts: Int) -> Tile {
         if let explicit = tileOverride ?? envTile { return explicit }
-        return adaptiveTile
+        return rows * topK <= 96 * experts ? compactTile : adaptiveTile
     }
 
     /// One expert bank as the kernels read it.
@@ -519,13 +526,11 @@ if (simdgroup_index_in_threadgroup == 0) {
         const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
         tot[j] = c;
         pairs += c;
-        for (int q = 0; q * BM < c; q++) {
-            const int cnt = min(BM, c - q * BM);
-            if (cnt > 64) b0++;
-            else if (cnt > 32) b1++;
-            else if (cnt > 16) b2++;
-            else b3++;
-        }
+        const int nt_e = (c + BM - 1) / BM;
+        if (c > 64) b0 += nt_e;
+        else if (c > 32) b1 += nt_e;
+        else if (c > 16) b2 += nt_e;
+        else if (c > 0) b3 += nt_e;
     }
     int at = simd_prefix_exclusive_sum(pairs);
     const int p0 = simd_prefix_exclusive_sum(b0);
@@ -544,17 +549,20 @@ if (simdgroup_index_in_threadgroup == 0) {
         const int x = lane * EPL + j;
         if (x < E) {
             atomic_store_explicit(&counts[x], at, memory_order_relaxed);
-            for (int q = 0; q * BM < tot[j]; q++) {
-                const int cnt = min(BM, tot[j] - q * BM);
-                int dst;
-                if (cnt > 64) dst = i0++;
-                else if (cnt > 32) dst = i1++;
-                else if (cnt > 16) dst = i2++;
-                else dst = i3++;
-                *reinterpret_cast<device int4*>(tiles + dst * 4) =
-                    int4(x, at + q * BM, cnt, 0);
+            const int c = tot[j];
+            if (c > 0) {
+                int dst = c > 64 ? i0 : (c > 32 ? i1 : (c > 16 ? i2 : i3));
+                for (int q = 0; q * BM < c; q++) {
+                    const int cnt = min(BM, c - q * BM);
+                    *reinterpret_cast<device int4*>(tiles + (dst++) * 4) =
+                        int4(x, at + q * BM, cnt, 0);
+                }
+                if (c > 64) i0 = dst;
+                else if (c > 32) i1 = dst;
+                else if (c > 16) i2 = dst;
+                else i3 = dst;
             }
-            at += tot[j];
+            at += c;
         }
     }
     if (lane == 31) ntiles = t0 + t1 + t2 + t3;
@@ -677,21 +685,21 @@ for (int kb = 0; kb < KB; kb++) {
                 vec<T, 8> b[2][2];
                 _Pragma("clang loop unroll(full)")
                 for (int t = 0; t < 2; t++) {
-                    const threadgroup T* wp = cur + wp_sg + t * 16 * LDW + kk;
+                    const threadgroup T* wp0 = cur + wp_sg + t * 16 * LDW + kk;
+                    const threadgroup T* wp1 = wp0 + 16;
                     _Pragma("clang loop unroll(full)")
-                    for (int h = 0; h < 2; h++) {
+                    for (int i = 0; i < 2; i++) {
+                        const vec<T, 4> p0 = *(const threadgroup vec<T, 4>*)(wp0 + i * 8 * LDW);
+                        const vec<T, 4> p1 = *(const threadgroup vec<T, 4>*)(wp1 + i * 8 * LDW);
                         _Pragma("clang loop unroll(full)")
-                        for (int i = 0; i < 2; i++) {
-                            const vec<T, 4> p = *(const threadgroup vec<T, 4>*)(wp + i * 8 * LDW + h * 16);
-                            _Pragma("clang loop unroll(full)")
-                            for (int j = 0; j < 4; j++) b[t][h][i * 4 + j] = p[j];
+                        for (int j = 0; j < 4; j++) {
+                            b[t][0][i * 4 + j] = p0[j];
+                            b[t][1][i * 4 + j] = p1[j];
                         }
                     }
                 }
-                _Pragma("clang loop unroll(full)")
-                for (int h = 0; h < 2; h++) {
-                    moe::mma<T, RELAX>(acc[0][0], acc[0][1], a[h], b[0][h], b[1][h]);
-                }
+                moe::mma<T, RELAX>(acc[0][0], acc[0][1], a[0], b[0][0], b[1][0]);
+                moe::mma<T, RELAX>(acc[0][0], acc[0][1], a[1], b[0][1], b[1][1]);
             } else {
                 _Pragma("clang loop unroll(full)")
                 for (int h = 0; h < 2; h++) {
