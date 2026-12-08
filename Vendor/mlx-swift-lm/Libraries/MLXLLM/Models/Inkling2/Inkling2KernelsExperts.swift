@@ -3089,6 +3089,8 @@ extension Inkling2Kernels {
                 }
             }
             float picked[TOPK];
+            uint orderKey = ~0u;
+            float laneScore = 0.0f;
             for (int k = 0; k < TOPK; k++) {
                 float best = -INFINITY;
                 int bestE = E;
@@ -3109,16 +3111,42 @@ extension Inkling2Kernels {
                     }
                 }
                 picked[k] = simd_sum(s);
-                if (lane == 0) {
+                if constexpr (EXPERT_ORDER) {
+                    if (lane == k) {
+                        orderKey = (uint(winner) << 3) | uint(k);
+                        laneScore = picked[k];
+                    }
+                } else if (lane == 0) {
                     indices[row * TOPK + k] = uint(winner);
                 }
             }
+            float total = 0.0f;
             if (lane == 0) {
-                float total = 0.0f;
                 for (int k = 0; k < TOPK; k++) {
                     total += picked[k];
                 }
                 total += params[1];
+            }
+            if constexpr (EXPERT_ORDER) {
+                static_assert(TOPK == 8, "expert-order selector requires eight pairs");
+                const float denom = simd_broadcast(total, 0);
+                const uint routeWeight = as_type<uint>(laneScore / denom * params[0]);
+                // Preserve the original pair index in the low bits for stable expert ties.
+                _Pragma("clang loop unroll(full)")
+                for (int width = 2; width <= TOPK; width <<= 1) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int distance = width >> 1; distance > 0; distance >>= 1) {
+                        const uint other = simd_shuffle_xor(orderKey, ushort(distance));
+                        const bool low = ((lane & width) == 0) == ((lane & distance) == 0);
+                        orderKey = low ? min(orderKey, other) : max(orderKey, other);
+                    }
+                }
+                const uint sortedWeight = simd_shuffle(routeWeight, ushort(orderKey & 7u));
+                if (lane < TOPK) {
+                    indices[row * TOPK + lane] = orderKey >> 3;
+                    weights[row * TOPK + lane] = as_type<float>(sortedWeight);
+                }
+            } else if (lane == 0) {
                 for (int k = 0; k < TOPK; k++) {
                     weights[row * TOPK + k] = picked[k] / total * params[0];
                 }
@@ -3132,14 +3160,31 @@ extension Inkling2Kernels {
         select(router, logits: Inkling2RowExact.fp32Rows(x, router.weight))
     }
 
+    /// The fused post-MLP consumer can read the selected pairs in expert order.
+    static func selectExpertOrderedForPrefill(
+        _ router: Inkling2Router, _ x: MLXArray
+    ) -> (MLXArray, MLXArray)? {
+        guard Inkling2PrefillStep.active, !Inkling2RowExact.active, router.topK == 8,
+            Inkling2Router.selectKernelOverride ?? Inkling2Router.selectKernelEnabled,
+            Inkling2Diagnostics.section == nil, Inkling2Diagnostics.routerIndices == nil,
+            Inkling2Diagnostics.routerSelection == nil, router.bias.dtype == .float32,
+            router.weight.dim(0) >= router.topK
+        else { return nil }
+        let (indices, weights, _) = select(
+            router, logits: Inkling2RowExact.fp32Rows(x, router.weight), expertOrdered: true)
+        return (indices, weights)
+    }
+
     /// The fused select over FP32 router logits `[R, E]`.
-    static func select(_ router: Inkling2Router, logits: MLXArray) -> (MLXArray, MLXArray, MLXArray)
-    {
+    static func select(
+        _ router: Inkling2Router, logits: MLXArray, expertOrdered: Bool = false
+    ) -> (MLXArray, MLXArray, MLXArray) {
         let (rows, experts, topK) = (logits.dim(0), router.weight.dim(0), router.topK)
-        let key = LaunchKey(kernel: 9, dtype: .float32, a: experts, b: topK, c: rows)
+        let key = LaunchKey(kernel: 9, dtype: .float32, a: experts, b: topK, c: rows, d: expertOrdered ? 1 : 0)
         let launch = launches.launch(key) {
             selectKernel.prepare(
-                template: [("E", experts), ("TOPK", topK)], grid: (32 * rows, 1, 1),
+                template: [("E", experts), ("TOPK", topK), ("EXPERT_ORDER", expertOrdered)],
+                grid: (32 * rows, 1, 1),
                 threadGroup: (32, 1, 1),
                 outputShapes: [[rows, topK], [rows, topK], [rows, experts]],
                 outputDTypes: [.uint32, .float32, .float32])

@@ -487,10 +487,16 @@ public enum Inkling2PagedAttention {
         // partition); the sequential and prefill kernels one.
         let passPSUB = pass == .split || pass == .fused ? psub : 1
         let threads = 32 * blocks * passPSUB
+        // A fresh prompt contained in its window reads all keys and values from
+        // the current chunk. Full tiles also avoid missing query-head lanes.
+        let densePrefill = pass == .prefill && densePrefillEnabled
+            && l % 32 == 0 && l % qpt == 0 && (qpt * gqa) % 16 == 0
+            && (plan.window ?? l) >= l
+            && plan.rows.allSatisfy { $0.queryStart == 0 && $0.base == 0 }
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
-            write: write, psub: passPSUB)
+            write: write, psub: passPSUB, densePrefill: densePrefill)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -838,6 +844,9 @@ public enum Inkling2PagedAttention {
     /// Queries per prefill threadgroup (16 x GQA rows, three simdgroups at GQA 3).
     static let prefillQueriesPerThreadgroup = 16
 
+    static let densePrefillEnabled =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
+
     /// Everything a kernel's source and template depend on.
     struct Variant: Hashable {
         let dtype: DType
@@ -853,6 +862,7 @@ public enum Inkling2PagedAttention {
         /// Simdgroups per block of the split family: 2 take a partition's two
         /// halves in parallel, 1 takes them in order. Same bits.
         var psub: Int = 1
+        var densePrefill: Bool = false
 
         /// The merge pass depends on the dtype, head dim and layout only.
         var mergeVariant: Variant {
@@ -876,6 +886,7 @@ public enum Inkling2PagedAttention {
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
+                    ("DENSE_PREFILL", densePrefill),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -899,6 +910,7 @@ public enum Inkling2PagedAttention {
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
+                    + (densePrefill ? "_dense" : "")
             }
         }
     }

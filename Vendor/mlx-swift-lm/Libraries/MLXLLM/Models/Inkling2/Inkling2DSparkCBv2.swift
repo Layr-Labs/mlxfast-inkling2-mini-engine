@@ -31,14 +31,15 @@ extension Inkling2Model {
         return visits == Self.defaultDSparkVisits ? Self.defaultDSparkVisitSet : Set(visits)
     }
 
-    func dsparkFeatures(_ captured: Inkling2CapturedHidden) -> MLXArray {
-        concatenated(
-            dsparkVisits.map { visit in
-                guard let row = captured[visit] else {
-                    preconditionFailure("Inkling2 DSpark: visit \(visit) was not captured")
-                }
-                return row
-            }, axis: -1)
+    func dsparkFeatures(_ captured: Inkling2CapturedHidden, forVerification: Bool = false) -> MLXArray {
+        let rows = dsparkVisits.map { visit in
+            guard let row = captured[visit] else {
+                preconditionFailure("Inkling2 DSpark: visit \(visit) was not captured")
+            }
+            return row
+        }
+        if forVerification, let packed = Inkling2DSparkFeaturePacking.pack(rows) { return packed }
+        return concatenated(rows, axis: -1)
     }
 }
 
@@ -64,8 +65,48 @@ extension Inkling2Model: CBv2RecurrentCaptureMTPForwardable {
         let (logits, captured) = cbv2ForwardCapturing(
             tokens, caches: caches, recurrentState: recurrentState, positionIds: positionIds,
             captureVisits: dsparkVisitSet, capturesPositions: true)
-        return (logits, dsparkFeatures(captured))
+        return (logits, dsparkFeatures(captured, forVerification: true))
     }
+}
+
+private enum Inkling2DSparkFeaturePacking {
+    static let enabled = (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSED_FEATURE_COPY"] ?? "1") == "1"
+
+    static func pack(_ rows: [MLXArray]) -> MLXArray? {
+        guard enabled, rows.count == 4, Device.defaultDevice().deviceType == .gpu,
+            rows.allSatisfy({ $0.shape == [1, 3, 2304] && $0.dtype == .bfloat16 })
+        else { return nil }
+        return launch(rows)[0]
+    }
+
+    private static let launch = MLXFast.metalKernel(
+        name: "inkling2_dspark_pack_verify_features",
+        inputNames: ["c0", "c1", "c2", "c3"], outputNames: ["packed"],
+        source: #"""
+constexpr uint channelVectors = 2304 / 4;
+const uint i = thread_position_in_grid.x;
+const uint segment = i / channelVectors;
+const uint token = segment / 4;
+const uint part = segment % 4;
+const uint channel = (i % channelVectors) * 4;
+const device T* source;
+int64_t rowStride, channelStride;
+switch (part) {
+    case 0: source = c0; rowStride = c0_strides[1]; channelStride = c0_strides[2]; break;
+    case 1: source = c1; rowStride = c1_strides[1]; channelStride = c1_strides[2]; break;
+    case 2: source = c2; rowStride = c2_strides[1]; channelStride = c2_strides[2]; break;
+    default: source = c3; rowStride = c3_strides[1]; channelStride = c3_strides[2]; break;
+}
+const device ushort* bits = reinterpret_cast<const device ushort*>(source)
+    + int64_t(token) * rowStride + int64_t(channel) * channelStride;
+device ushort4* dst = reinterpret_cast<device ushort4*>(packed) + i;
+*dst = ushort4(bits[0], bits[channelStride], bits[2 * channelStride], bits[3 * channelStride]);
+"""#,
+        ensureRowContiguous: false
+    ).prepare(
+        template: [("T", DType.bfloat16)],
+        grid: (3 * 2304, 1, 1), threadGroup: (64, 1, 1),
+        outputShapes: [[1, 3, 4 * 2304]], outputDTypes: [.bfloat16])
 }
 
 extension Inkling2Model: CBv2RecurrentPrefillHiddenForwardable {

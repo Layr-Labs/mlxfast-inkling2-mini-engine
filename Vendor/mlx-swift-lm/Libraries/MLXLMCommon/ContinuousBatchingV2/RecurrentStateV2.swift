@@ -722,6 +722,17 @@ public final class CBv2RecurrentStateEvaluation {
             ssm: raw.ssm.map { $0[range] })
     }
 
+    /// Returns the capture stack and its single committed position for a
+    /// consumer that can index the leading dimension directly.
+    public func capturedInputState(
+        modelLayerIndex: Int
+    ) -> (state: CBv2RecurrentLayerState, position: Int)? {
+        guard let range = inputSliceRange, range.count == 1,
+            !input.isEmpty, let slot = layout.slot(for: modelLayerIndex)
+        else { return nil }
+        return (input[slot], range.lowerBound)
+    }
+
     public func stage(modelLayerIndex: Int, conv: MLXArray, ssm: MLXArray) throws {
         guard stagedCapturedPositions == nil, stagedPrefixReplayCount == 0 else {
             throw CBv2RecurrentStateError.lifecycleViolation(

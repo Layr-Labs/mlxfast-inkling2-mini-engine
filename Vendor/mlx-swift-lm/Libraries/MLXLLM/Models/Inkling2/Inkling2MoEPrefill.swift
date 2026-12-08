@@ -28,6 +28,13 @@ enum Inkling2MoEPrefill {
 
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
+    static let packedSSMEnabled = (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_SSM"] ?? "1") == "1"
+
+    static let expertOrderedRoutesEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_EXPERT_ORDER"]?
+            .lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? true
+    }()
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -234,7 +241,9 @@ enum Inkling2MoEPrefill {
         }
         let prev = stored ?? constants.dummy(x.dtype)
         guard [.bfloat16, .float16, .float32].contains(conv.weight.dtype) else { return nil }
-        let (indices, weights) = moe.router(flat)
+        let orderedRoutes = expertOrderedRoutesEnabled
+            ? Inkling2Kernels.selectExpertOrderedForPrefill(moe.router, flat) : nil
+        let (indices, weights) = orderedRoutes ?? moe.router(flat)
         Inkling2Diagnostics.section?("router", [indices, weights])
         let pairs = b * l * topK
         let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32)).reshaped(pairs)
@@ -244,23 +253,41 @@ enum Inkling2MoEPrefill {
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
+        let engine = state as? Inkling2EngineStepState
+        let attentionNext: MLXArray? = {
+            guard packedSSMEnabled, let engine, engine.dtype == dtype, l > 16,
+                let next = engine.prefillAttentionStateForPackedSSM(slot: slot),
+                next.shape == [b, kConv - 1, hidden], next.dtype == x.dtype
+            else { return nil }
+            return next
+        }()
+        let packedSSM = attentionNext != nil
+        let ordered = orderedRoutes != nil
         let key = Key(
-            kind: 4, format: (kConv << 4) | (twCode << 1) | (hasPrev ? 1 : 0),
+            kind: packedSSM ? 6 : 4,
+            format: (kConv << 5) | (twCode << 2) | (hasPrev ? 2 : 0) | (ordered ? 1 : 0),
             n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
         let launch = launches.launch(key) {
-            combinePostMLPKernel.prepare(
+            let kernel = packedSSM ? combinePackedPostMLPKernel : combinePostMLPKernel
+            return kernel.prepare(
                 template: [
                     ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
                     ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev),
+                    ("EXPERT_ORDER", ordered),
                     ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                 ],
                 grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
-                outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
+                outputShapes: [[b, l, hidden], [b, kConv - 1, packedSSM ? 2 * hidden : hidden]],
+                outputDTypes: [dtype, x.dtype])
         }
-        let out = launch([
-            projected, flatIndices, invOrder, w, prev, conv.weight,
-            residual.reshaped(b, l, hidden),
-        ])
+        var inputs = [projected, flatIndices, invOrder, w, prev, conv.weight, residual.reshaped(b, l, hidden)]
+        if let attentionNext, let engine {
+            inputs.append(attentionNext)
+            let out = launch(inputs)
+            engine.stagePrefillPackedSSM(slot: slot, ssm: out[1], length: l)
+            return (out[0], out[1][0..., 0..., hidden...])
+        }
+        let out = launch(inputs)
         state.setConvState(slot: slot, .postMLP, out[1], input: out[0])
         return (out[0], out[1])
     }
@@ -847,11 +874,25 @@ for (int n = tid * 8; n < N; n += nt * 8) {
 """#)
 
     /// Fused prefill MoE combine + post-MLP conv + FP32 residual + next conv state (1 barrier/chunk, contiguous y).
-    static let combinePostMLPKernel = MLXFast.metalKernel(
-        name: "inkling2_moe_prefill_combine_post_mlp",
-        inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"],
-        outputNames: ["out", "next"],
-        source: #"""
+    static let combinePostMLPKernel = makeCombinePostMLPKernel(packedSSM: false)
+    static let combinePackedPostMLPKernel = makeCombinePostMLPKernel(packedSSM: true)
+
+    private static func makeCombinePostMLPKernel(packedSSM: Bool) -> MLXFast.MLXFastKernel {
+        let store = packedSSM ? """
+    for (int r = 0; r < HM; ++r) {
+            const size_t offset = size_t(b * HM + r) * N + n;
+            device T* packed = next + size_t(b * HM + r) * (2 * N) + n;
+            *(device vec<T, 4>*)packed = *(const device vec<T, 4>*)(attNext + offset);
+            *(device vec<T, 4>*)(packed + N) = win[r];
+        }
+    """ : """
+    for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
+    """
+        return MLXFast.metalKernel(
+            name: packedSSM ? "inkling2_moe_prefill_combine_packed_post_mlp" : "inkling2_moe_prefill_combine_post_mlp",
+            inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"] + (packedSSM ? ["attNext"] : []),
+            outputNames: ["out", "next"],
+            source: #"""
 #pragma clang fp contract(off)
 const int B = res_shape[0], L = res_shape[1], n = int(thread_position_in_grid.x) * 4;
 const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
@@ -865,13 +906,19 @@ const int tok0 = max(0, t0 - HM), nSort = tEnd - tok0;
 threadgroup int s_row[(BT + HM) * TOPK];
 threadgroup float s_wt[(BT + HM) * TOPK];
 for (int p = tid; p < nSort * TOPK; p += nt) {
-    const int u = p / TOPK, s = p - u * TOPK, gt = b * L + tok0 + u;
-    const uint myE = idx[gt * TOPK + s];
-    int rank = 0;
-    _Pragma("clang loop unroll(full)")
-    for (int q = 0; q < TOPK; ++q) { const uint eq = idx[gt * TOPK + q]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
-    s_row[u * TOPK + rank] = inv[gt * TOPK + s];
-    s_wt[u * TOPK + rank] = wts[gt * TOPK + s];
+    if constexpr (EXPERT_ORDER) {
+        const int pair = (b * L + tok0) * TOPK + p;
+        s_row[p] = inv[pair];
+        s_wt[p] = wts[pair];
+    } else {
+        const int u = p / TOPK, s = p - u * TOPK, gt = b * L + tok0 + u;
+        const uint myE = idx[gt * TOPK + s];
+        int rank = 0;
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < TOPK; ++q) { const uint eq = idx[gt * TOPK + q]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
+        s_row[u * TOPK + rank] = inv[gt * TOPK + s];
+        s_wt[u * TOPK + rank] = wts[gt * TOPK + s];
+    }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (n >= N) return;
@@ -922,9 +969,10 @@ for (int t = t0; t < tEnd; ++t) {
 }
 if (tEnd == L) {
     _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
+    \#(store)
 }
 """#)
+    }
 
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""
