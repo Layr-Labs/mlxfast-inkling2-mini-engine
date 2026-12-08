@@ -34,6 +34,19 @@ extension Inkling2Kernels {
     static let gateTailCoalescedEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_COALESCED"] != "0"
     static let gateTailFlatThreads = 128
+    /// Flat gate tail and its scale reduce in one dispatch
+    /// (`DARKBLOOM_INKLING2_TAIL_FUSED`: 1 = both sites (default), 2 = the
+    /// attention gates only, 3 = the MLP gate only, 0 = the two launches);
+    /// `DARKBLOOM_INKLING2_TAIL_FUSED_TA`: 64, 128 or 256 threads per
+    /// threadgroup (default 128: 16 threadgroups per gate).
+    static let gateTailFusedSites: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_FUSED"] ?? "") ?? 1
+        return [0, 1, 2, 3].contains(v) ? v : 1
+    }()
+    static let gateTailFusedThreads: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_FUSED_TA"] ?? "") ?? 128
+        return [64, 128, 256].contains(v) ? v : 128
+    }()
 
     fileprivate final class LayerConstants: @unchecked Sendable {
         private let lock = NSLock()
@@ -1714,6 +1727,160 @@ for (int i = 0; i < EPT; i++) {
 """,
         header: rowHeader)
 
+    /// `gateTailFlatKernel` + `gateTailScaleReduceKernel` in one dispatch. A
+    /// threadgroup (gate `g`) takes TA / 2 of the reduce kernel's 1024 logical
+    /// threads `tid`: a thread pair computes each element `e = tid + 1024 i` as
+    /// Flat does (same loads, FMA chains and tail expression), the forget
+    /// thread adds the squares in `i` order, and each 32-tid logical simdgroup
+    /// runs the same lane ladder. It publishes the values and its ladder totals
+    /// and counts in; the last threadgroup of the gate adds each row's 32
+    /// totals in simdgroup order and scales, as the reduce kernel does. No
+    /// threadgroup waits for another; the last one clears the gate's counter.
+    private static let gateTailFusedKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_fused",
+        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "nw0", "nw1", "nw2", "prm", "cnt"],
+        outputNames: ["out", "vals", "parts"],
+        source: """
+constexpr int NT = 1024, EPT = (H + NT - 1) / NT, VPT = TA / 2, NVS = VPT / 32;
+alignas(16) threadgroup float dv[ROWS * RANK];
+threadgroup float sq[ROWS * VPT];
+threadgroup float scl[ROWS];
+threadgroup uint arrival[1];
+const int local = int(thread_index_in_threadgroup), lane = int(thread_index_in_simdgroup);
+const int sgi = int(simdgroup_index_in_threadgroup);
+const int k = int(threadgroup_position_in_grid.x), g = int(threadgroup_position_in_grid.y);
+const int isG = local & 1, vt = k * VPT + (local >> 1);
+const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
+device coherent(device) float* cv = reinterpret_cast<device coherent(device) float*>(vals);
+device coherent(device) float* cp = reinterpret_cast<device coherent(device) float*>(parts);
+for (int idx = local; idx < ROWS * RANK; idx += TA)
+    dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float ss[ROWS];
+#pragma unroll
+for (int r = 0; r < ROWS; r++) ss[r] = 0.0f;
+for (int i = 0; i < EPT; i++) {
+    if (k * VPT + NT * i >= H) break;
+    const int e0 = vt + NT * i;
+    const bool live = e0 < H;
+    const int e = live ? e0 : H - 1;
+    float acc[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
+    if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
+        const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+        const device uint4* wp = (const device uint4*)(w + size_t(e) * RANK);
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wp[c];
+            const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+            const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                float a = acc[r];
+                a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                acc[r] = a;
+            }
+        }
+    } else if constexpr (RANK % 8 == 0) {
+        for (int j0 = 0; j0 < RANK; j0 += 8) {
+            const ink2_v8 wv = ink2_load8<GWT>(w + size_t(e) * RANK + j0);
+            const float wa[8] = {wv.lo.x, wv.lo.y, wv.lo.z, wv.lo.w, wv.hi.x, wv.hi.y, wv.hi.z, wv.hi.w};
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) acc[r] = fma(dv[r * RANK + j0 + j], wa[j], acc[r]);
+            }
+        }
+    } else {
+        for (int j = 0; j < RANK; j++) {
+            const float wv = float(w[size_t(e) * RANK + j]);
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) acc[r] = fma(dv[r * RANK + j], wv, acc[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, ushort(1));
+        if (!isG && live) {
+            const size_t base = (size_t(g) * ROWS + r) * H;
+            const float v = (1.0f - tv) * hg[base + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+            cv[base + e] = v;
+            ss[r] = fma(v, v, ss[r]);
+        }
+    }
+}
+if (!isG) {
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) sq[r * VPT + (local >> 1)] = ss[r];
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sgi < NVS) {
+    for (int r = 0; r < ROWS; r++) {
+        const float t = ink2_simd_total(sq[r * VPT + sgi * 32 + lane]);
+        if (lane == 0) cp[(size_t(g) * ROWS + r) * 32 + k * NVS + sgi] = t;
+    }
+}
+device atomic_uint* counter = reinterpret_cast<device atomic_uint*>(cnt) + g;
+threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+if (local == 0) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    arrival[0] = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (arrival[0] != uint(threadgroups_per_grid.x - 1)) return;
+threadgroup_barrier(mem_flags::mem_device);
+if (local == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
+const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
+if (local < ROWS) {
+    float t = 0.0f;
+    for (int s = 0; s < 32; s++) t += cp[(size_t(g) * ROWS + local) * 32 + s];
+    scl[local] = metal::precise::rsqrt(t / float(H) + prm[0]);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (int idx = local; idx < ROWS * H; idx += TA) {
+    const int r = idx / H, e = idx % H;
+    const size_t row = size_t(g) * ROWS + r;
+    out[row * H + e] = static_cast<T>(float(nw[e]) * (cv[row * H + e] * scl[r]));
+}
+""",
+        header: rowHeader, mutableInputs: ["cnt"])
+
+    /// Arrival counters of the fused gate tail: one workspace (a word per
+    /// gate) per MLX stream, passed as a mutable input, so MLX orders the
+    /// launches that share it on one stream and other streams use other words.
+    /// The last threadgroup of a gate clears its word: no fill dispatch.
+    private final class GateTailWorkspaces: @unchecked Sendable {
+        private struct Entry {
+            let counters: MLXArray
+            // Held so the stream's identity is not reused while its entry lives.
+            let stream: MLX.Stream
+        }
+        private let lock = NSLock()
+        private var entries: [ObjectIdentifier: Entry] = [:]
+
+        func counters(stream: MLX.Stream) -> MLXArray {
+            let key = ObjectIdentifier(stream)
+            let (counters, fresh): (MLXArray, Bool) = lock.withLock {
+                if let hit = entries[key] { return (hit.counters, false) }
+                // Bounded: a workspace in use stays alive in its graph.
+                if entries.count > 64 { entries.removeAll() }
+                let c = MLXArray([UInt32](repeating: 0, count: 8))
+                entries[key] = Entry(counters: c, stream: stream)
+                return (c, true)
+            }
+            if fresh { eval(counters) }
+            return counters
+        }
+    }
+
+    private static let gateTailWorkspaces = GateTailWorkspaces()
+
     private static let gateTailScaleKernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_scale",
         inputNames: ["vals", "parts", "nw0", "nw1", "nw2", "prm"],
@@ -2353,6 +2520,28 @@ extension Inkling2Kernels {
         }) else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
+        if gateTailFusedSites == 1 || gateTailFusedSites == (msg0 == 0 ? 2 : 3) {
+            // Flat + scale reduce in one launch: the same values, sums and roundings.
+            let fta = gateTailFusedThreads, fln = nn - 1, nt = norms[0].dtype
+            var fkey = LaunchKey(kernel: 71, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
+            fkey.c = nn * 100 + msg0; fkey.d = rank
+            fkey.e = (gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0)
+                + 10 * (nt == .float32 ? 1 : nt == .float16 ? 2 : 0)
+            fkey.f = mf + 4 * fta
+            let counters = gateTailWorkspaces.counters(stream: MLX.Stream.defaultStream)
+            return lc.launch(fkey) {
+                gateTailFusedKernel.prepare(
+                    template: [
+                        ("T", dtype), ("GWT", gateType), ("NWT", nt), ("H", hidden), ("RANK", rank),
+                        ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", fta), ("ROWS", rows),
+                    ],
+                    grid: (2048, nn, 1), threadGroup: (fta, 1, 1),
+                    outputShapes: [[nn, rows, hidden], [nn, rows, hidden], [nn, rows, 32]],
+                    outputDTypes: [dtype, .float32, .float32])
+            }([down, hg, messages] + fg + [
+                norms[0], norms[min(1, fln)], norms[min(2, fln)], epsParams ?? layerConstants.param(eps), counters,
+            ])[0]
+        }
         let ta = gateTailFlatThreads
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = nn * 100 + msg0; key.d = rank
