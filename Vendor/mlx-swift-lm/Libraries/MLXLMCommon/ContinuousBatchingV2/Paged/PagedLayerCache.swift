@@ -2443,7 +2443,10 @@ extension PagedLayerCache {
             }
         } else if !fused {
             for (index, row) in rows.enumerated() {
-                row.write(keys: keys[index], values: values[index])
+                // Slice views, not `take` gathers (a copy each): the write kernel reads strides.
+                row.write(
+                    keys: keys[index ..< index + 1].squeezed(axis: 0),
+                    values: values[index ..< index + 1].squeezed(axis: 0))
             }
         }
         retainedPrefillKV = []
