@@ -978,9 +978,8 @@ enum CBv2MTPMarginalDepthPolicy {
 enum CBv2MTPFastAdaptiveConfig {
     static let maximumDepth = CBv2MTPRequestAcceptanceState.maximumDepth
 
-    /// Compile-time default switch. Kept `false` so fixed-depth A/B sweeps
-    /// (`k = 2...7`) remain bit-identical unless `INKLING2_ADAPTIVE_DEPTH=1`
-    /// is set or this constant is flipped to `true`.
+    /// Compile-time default switch. Off by default on pure `d = 2` (`W = 3`);
+    /// opt-in via `INKLING2_ADAPTIVE_DEPTH=1`.
     static let defaultAdaptiveDepth = false
 
     /// `INKLING2_ADAPTIVE_DEPTH` environment override (`1/true/yes/on` enables,
@@ -1039,6 +1038,55 @@ enum CBv2MTPFastAdaptiveConfig {
         }
         return parsed
     }()
+
+    /// Per-token confidence-gated adaptive depth (`INKLING2_CONF_ADAPTIVE`, default `true`
+    /// when adaptive depth is active): uses DSpark's exact top-K softmax probabilities from
+    /// post-verify speculation to choose the exact verify width `W = 1 + a` (`a in 1...maxDepth`)
+    /// per round with online per-request calibration.
+    static let confidenceEnabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_CONF_ADAPTIVE"] else {
+            return false
+        }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(normalized)
+    }()
+
+    /// Lower bound on confidence-gated depth (`INKLING2_CONF_MIN_DEPTH`, default `1`, keeping
+    /// `verify.k >= 1` so post-verify speculation remains 100% pipelined).
+    static let confidenceMinDepth: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_CONF_MIN_DEPTH"],
+            let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return 1 }
+        return min(max(value, 1), maximumDepth)
+    }()
+
+    /// Exponent shaping raw DSpark top-K softmax probability (`INKLING2_CONF_GAMMA`, default `1.0`).
+    static let confidenceGamma: Double = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_CONF_GAMMA"],
+            let value = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            value.isFinite, value > 0
+        else { return 1.0 }
+        return value
+    }()
+
+    /// Blend weight on the Beta-EWMA positional prior (`INKLING2_CONF_PRIOR_BLEND`, default `0.15`).
+    static let confidencePriorBlend: Double = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_CONF_PRIOR_BLEND"],
+            let value = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            value.isFinite, value >= 0, value <= 1
+        else { return 0.15 }
+        return value
+    }()
+
+    /// Optional relative wall cost of a 0-draft (`W = 1`, 8-expert) ordinary decode round
+    /// (`INKLING2_CONF_ZERO_COST`, e.g. `0.80`; `<= 0` disables `k = 0` early exit).
+    static let confidenceZeroCost: Double = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_CONF_ZERO_COST"],
+            let value = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            value.isFinite, value > 0
+        else { return 0.0 }
+        return value
+    }()
 }
 
 /// Request-owned zero-sync fast-adapting Beta-EWMA estimator for conditional
@@ -1057,6 +1105,23 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
 
     private var alpha: [Double] = [Double](repeating: 0, count: maximumDepth)
     private var beta: [Double] = [Double](repeating: 0, count: maximumDepth)
+    /// Online calibration ratio `actualHits / predictedHits` for DSpark per-token
+    /// top-K softmax probabilities (exponentially decayed per round, zero syncs).
+    private var calObsNum: Double = 5.4
+    private var calObsDen: Double = 6.0
+    private var pendingPredictedProbs: [Double] = []
+
+    /// Record raw per-position DSpark probabilities for the round about to verify so
+    /// the subsequent `observe(...)` call updates the online calibration factor `kappa`.
+    mutating func recordPendingConfidence(rawProbs: [Float], draftedDepth: Int) {
+        let k = min(max(draftedDepth, 0), min(Self.maximumDepth, rawProbs.count))
+        let gamma = CBv2MTPFastAdaptiveConfig.confidenceGamma
+        pendingPredictedProbs.removeAll(keepingCapacity: true)
+        for i in 0 ..< k {
+            let p = min(max(Double(rawProbs[i]), 0.01), 0.995)
+            pendingPredictedProbs.append(gamma == 1.0 ? p : pow(p, gamma))
+        }
+    }
 
     /// Update conditional acceptance posteriors from one finalized verify round.
     /// - Parameters:
@@ -1073,6 +1138,18 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
         for position in 0 ..< a {
             alpha[position] = Self.decay * alpha[position] + 1.0
             beta[position] = Self.decay * beta[position]
+        }
+
+        if !pendingPredictedProbs.isEmpty {
+            let obsPositions = endedByTruncation ? a : min(a + 1, k)
+            let count = min(obsPositions, pendingPredictedProbs.count)
+            if count > 0 {
+                var pred = 0.0
+                for i in 0 ..< count { pred += pendingPredictedProbs[i] }
+                calObsNum = 0.85 * calObsNum + Double(min(a, count))
+                calObsDen = 0.85 * calObsDen + max(pred, 0.25)
+            }
+            pendingPredictedProbs.removeAll(keepingCapacity: true)
         }
 
         if !endedByTruncation {
@@ -1143,6 +1220,62 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
                 reach[row] *= states[row].probability(at: pos, priorStrength: priorStrength)
                 expected += reach[row]
             }
+            if k >= lower {
+                let cost = costCurve[pos]
+                guard cost.isFinite, cost > 0 else { break }
+                let score = expected / cost
+                if score > bestScore {
+                    bestScore = score
+                    bestDepth = k
+                }
+            }
+        }
+        return bestDepth
+    }
+
+    /// Single-row per-round confidence-gated depth selection: maximizes
+    /// `E[committed(k) | rawProbs] / cost(k)` over `k in lower...upper` using
+    /// DSpark's exact top-K softmax probabilities calibrated by online `kappa`
+    /// and blended lightly with the Beta-EWMA positional prior.
+    func selectDepthWithConfidence(
+        rawProbs: [Float],
+        offeredDepth: Int,
+        minDepth: Int = CBv2MTPFastAdaptiveConfig.confidenceMinDepth,
+        remainingTokens: Int,
+        verificationLimit: Int,
+        costCurve: [Double] = CBv2MTPFastAdaptiveConfig.costCurve,
+        priorStrength: Double = CBv2MTPFastAdaptiveConfig.priorStrength
+    ) -> Int {
+        guard offeredDepth > 0, verificationLimit > 0, remainingTokens > 1 else { return 0 }
+        let upper = min(
+            Self.maximumDepth,
+            min(
+                offeredDepth,
+                min(verificationLimit, min(remainingTokens - 1, min(costCurve.count, rawProbs.count)))))
+        guard upper >= 1 else { return 0 }
+        let lower = min(max(1, minDepth), upper)
+        if lower == upper { return lower }
+
+        let gamma = CBv2MTPFastAdaptiveConfig.confidenceGamma
+        let priorBlend = CBv2MTPFastAdaptiveConfig.confidencePriorBlend
+        let confWeight = 1.0 - priorBlend
+        let zeroCost = CBv2MTPFastAdaptiveConfig.confidenceZeroCost
+        let kappa = min(max(calObsNum / max(calObsDen, 1e-6), 0.45), 1.15)
+
+        var reach = 1.0
+        var expected = 1.0
+        var bestDepth = zeroCost > 0 ? 0 : lower
+        var bestScore = zeroCost > 0 ? (1.0 / zeroCost) : -1.0
+
+        for k in 1 ... upper {
+            let pos = k - 1
+            let pRaw = min(max(Double(rawProbs[pos]), 0.01), 0.995)
+            let pShaped = gamma == 1.0 ? pRaw : pow(pRaw, gamma)
+            let pConf = min(max(pShaped * kappa, 0.01), 0.995)
+            let pPrior = probability(at: pos, priorStrength: priorStrength)
+            let p = confWeight * pConf + priorBlend * pPrior
+            reach *= p
+            expected += reach
             if k >= lower {
                 let cost = costCurve[pos]
                 guard cost.isFinite, cost > 0 else { break }

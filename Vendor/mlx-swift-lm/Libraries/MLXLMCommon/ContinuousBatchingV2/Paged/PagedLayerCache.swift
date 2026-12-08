@@ -2443,7 +2443,9 @@ extension PagedLayerCache {
             }
         } else if !fused {
             for (index, row) in rows.enumerated() {
-                row.write(keys: keys[index], values: values[index])
+                let rk = rows.count == 1 ? keys.squeezed(axis: 0) : keys[index ..< (index + 1)].squeezed(axis: 0)
+                let rv = rows.count == 1 ? values.squeezed(axis: 0) : values[index ..< (index + 1)].squeezed(axis: 0)
+                row.write(keys: rk, values: rv)
             }
         }
         retainedPrefillKV = []

@@ -219,9 +219,7 @@ final class Inkling2MessageGate: Module {
         _gain.wrappedValue = MLXArray.zeros([hidden, rank], dtype: .float32)
     }
 
-    func callAsFunction(_ h: MLXArray, message m: MLXArray) -> MLXArray {
-        let h = h.asType(.float32)
-        let m = m.asType(.float32)
+    private func projectGateInput(_ h: MLXArray, message m: MLXArray) -> MLXArray {
         let mixed: MLXArray
         if !Inkling2RowExact.active, Inkling2GateInput.supported(h, m, dtype: down.dtype) {
             mixed = Inkling2GateInput.normalized(h, m, dtype: down.dtype)
@@ -230,7 +228,10 @@ final class Inkling2MessageGate: Module {
                 [Inkling2Math.unweightedRMSNorm(h), Inkling2Math.unweightedRMSNorm(m)], axis: -1
             ).asType(down.dtype)
         }
-        let g = Inkling2RowExact.matmul(mixed, transposedWeight: down).asType(.float32)
+        return Inkling2RowExact.matmul(mixed, transposedWeight: down).asType(.float32)
+    }
+
+    private func finishGate(_ g: MLXArray, h: MLXArray, m: MLXArray) -> MLXArray {
         let fl: MLXArray
         let gl: MLXArray
         if Inkling2Fused.concatenationActive, let fused = _fused.weight {
@@ -247,6 +248,28 @@ final class Inkling2MessageGate: Module {
             return Inkling2Fused.messageGateTail(h, m, f: fl, g: gl)
         }
         return (1 - tanh(fl)) * h + tanh(gl) * m
+    }
+
+    func callAsFunction(_ h: MLXArray, message m: MLXArray) -> MLXArray {
+        let h = h.asType(.float32)
+        let m = m.asType(.float32)
+        let g = projectGateInput(h, message: m)
+        return finishGate(g, h: h, m: m)
+    }
+
+    func normCast(_ h: MLXArray, message m: MLXArray, norm: Inkling2RMSNorm, dtype: DType)
+        -> MLXArray
+    {
+        let h = h.asType(.float32)
+        let m = m.asType(.float32)
+        let g = projectGateInput(h, message: m)
+        if Inkling2Fused.concatenationActive, let fused = _fused.weight,
+            let y = Inkling2StageFusion.messageGateNormCast(
+                g, fused: fused, h: h, m: m, norm: norm, dtype: dtype)
+        {
+            return y
+        }
+        return Inkling2StageFusion.rmsNormCast(norm, finishGate(g, h: h, m: m), dtype: dtype)
     }
 }
 

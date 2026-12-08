@@ -406,11 +406,17 @@ extension EngineLoopV2 {
             let adaptiveDepth: Int
             if eligibleRows.count == 1 {
                 let rec = eligibleRows[0]
-                adaptiveDepth = mtp.fastAdaptiveDepth(
-                    singleRowID: rec.id,
-                    remainingTokens: rec.request.maxTokens - rec.generatedTokenCount,
-                    offeredDepth: depth,
-                    verificationLimit: verificationLimit)
+                if mtp.hasPendingZeroConfidence(for: rec.id) {
+                    adaptiveDepth = 0
+                } else if let confDepth = mtp.prelaunchedConfidenceDepth(for: rec.id) {
+                    adaptiveDepth = min(confDepth, min(depth, verificationLimit))
+                } else {
+                    adaptiveDepth = mtp.fastAdaptiveDepth(
+                        singleRowID: rec.id,
+                        remainingTokens: rec.request.maxTokens - rec.generatedTokenCount,
+                        offeredDepth: depth,
+                        verificationLimit: verificationLimit)
+                }
             } else {
                 adaptiveDepth = mtp.fastAdaptiveDepth(
                     rows: eligibleRows.map {
@@ -530,6 +536,9 @@ extension EngineLoopV2 {
             mtp.planDecision, rows: rows, eligibleRows: eligibleRows, driver: mtp
         ) { depth, reason in
             mtp.clampPlanDepth(to: depth, reason: reason)
+        }
+        if !rows.isEmpty {
+            mtp.clearPendingZeroConfidence(for: rows.map(\.id))
         }
         if mtp.planDepth > 0,
             eligibleRows.contains(where: { !mtp.hasValidCarry(for: $0) })

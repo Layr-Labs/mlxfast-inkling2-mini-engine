@@ -508,6 +508,16 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     func dropSpeculation(requestState: any CBv2MTPRequestState)
 }
 
+/// Optional extension of `CBv2MTPPostVerifySpeculating` that exposes exact
+/// per-token top-K draft probabilities `[depth]` from the confirmed post-verify
+/// speculation block so the host can pick the exact per-round verify width
+/// `W = 1 + a` (`a in 1...depth`) before launching the next target verify pass.
+public protocol CBv2MTPConfidenceSpeculating: CBv2MTPPostVerifySpeculating {
+    /// Returns per-position draft confidence probabilities `[depth]` in `(0, 1]`
+    /// for the confirmed pending speculation, or `nil` if unavailable.
+    func speculatedConfidences(requestState: any CBv2MTPRequestState) -> [Float]?
+}
+
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
 /// given draft index `step`'s draft logits `[rows, vocab]` for the round's
 /// rows in order, each sampled row's proposal is the keyed race the target's

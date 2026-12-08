@@ -194,6 +194,68 @@ enum Inkling2StageFusion {
         return y.reshaped(h.shape)
     }
 
+    /// `DARKBLOOM_INKLING2_MGATE_NORM_FUSE=0` keeps separate messageGate + rmsNormCast.
+    static let mgateNormFuseEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MGATE_NORM_FUSE"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static let mgateNormBM: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MGATE_NORM_BM"] ?? "") ?? 4
+        return [2, 4, 6, 8].contains(v) ? v : 4
+    }()
+
+    /// Fused `messageGate + rmsNormCast` for loop-pass prefill gates: eliminates the
+    /// `[rows, hidden]` FP32 intermediate write+read and merges 2 dispatches into 1 (`0-ULP` exact).
+    static func messageGateNormCast(
+        _ g: MLXArray, fused: MLXArray, h: MLXArray, m: MLXArray,
+        norm: Inkling2RMSNorm, dtype: DType
+    ) -> MLXArray? {
+        guard active, rmsNormCastFuseEnabled, mgateNormFuseEnabled,
+            !Inkling2RowExact.active, Inkling2ExactFP32.active, fused.ndim == 2,
+            g.dtype == .float32, (fused.dtype == .float32 || fused.dtype == .bfloat16),
+            h.dtype == .float32, m.dtype == .float32, h.shape == m.shape
+        else { return nil }
+        let (rank, hidden) = (fused.dim(1), fused.dim(0) / 2)
+        let rows = h.size / max(h.dim(-1), 1)
+        let nw = norm.weight
+        guard fused.dim(0) == 2 * hidden, h.dim(-1) == hidden, g.dim(-1) == rank,
+            rank > 0, rank <= 128, rows > 0, g.size == rows * rank,
+            hidden > 1024, hidden <= 4096, hidden % 128 == 0,
+            nw.ndim == 1, nw.strides[0] == 1, nw.dim(0) == hidden,
+            floatTypes.contains(nw.dtype), floatTypes.contains(dtype)
+        else { return nil }
+        let weight = Inkling2ExactFP32.exactWeight(fused)
+        let ng = hidden / 128
+        let simds = ng <= 16 ? ng : (ng % 2 == 0 ? ng / 2 : 8)
+        let bm = min(mgateNormBM, simds)
+        let epsB = bits(norm.eps)
+        let invB = bits(Float(1.0 / Double(hidden)))
+        let key = Key(
+            kind: 5, types: [weight.dtype, nw.dtype, dtype],
+            values: [rows, hidden, rank, epsB, bm, simds])
+        let launch = launches.launch(key) {
+            messageGateNormCastKernel.prepare(
+                template: [
+                    ("WT", weight.dtype), ("W", nw.dtype), ("Y", dtype),
+                    ("C", hidden), ("K", rank), ("BM", bm), ("SIMDS", simds),
+                    ("INV_C", invB), ("EPS", epsB),
+                ],
+                grid: (simds * 32, (rows + bm - 1) / bm, 1),
+                threadGroup: (simds * 32, 1, 1),
+                outputShapes: [[rows, hidden]], outputDTypes: [dtype])
+        }
+        func view2D(_ a: MLXArray, cols: Int) -> MLXArray {
+            if a.ndim == 2 { return a }
+            if a.ndim == 3 && a.dim(0) == 1 { return a.squeezed(axis: 0) }
+            return a.reshaped(rows, cols)
+        }
+        let y = launch([
+            view2D(g, cols: rank), weight, view2D(h, cols: hidden), view2D(m, cols: hidden), nw,
+        ])[0]
+        return y.reshaped(h.shape)
+    }
+
     static func bits(_ value: Float) -> Int { Int(Int32(bitPattern: value.bitPattern)) }
 
     // MARK: - Launches
@@ -586,6 +648,216 @@ if (c0 + 7 < C && ((ab & 3) == 0) && ((gb & 3) == 0) && ((yb & 3) == 0)
             const float gv = static_cast<float>(g[gb + c]);
             const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
             y[yb + c] = static_cast<T>(static_cast<float>(a[ab + c]) * (gv < 0.0f ? s : 1.0f - s));
+        }
+    }
+}
+"""#,
+        ensureRowContiguous: false)
+
+    /// Fused `messageGate + rmsNormCast` (BM rows/TG, SIMDS=9 for H=2304, 0 idle SGs, 0-ULP exact).
+    static let messageGateNormCastKernel = MLXFast.metalKernel(
+        name: "inkling2_stage_message_gate_norm_cast",
+        inputNames: ["x", "w", "h", "m", "nw"], outputNames: ["y"],
+        source: #"""
+#pragma clang fp contract(off)
+constexpr int NG = C / 128;
+constexpr int ITERS = (NG + SIMDS - 1) / SIMDS;
+constexpr int NT = SIMDS * 32;
+threadgroup float xs[BM][K];
+threadgroup float sh[BM][32];
+const int M = x_shape[0];
+const int lane = int(thread_index_in_simdgroup);
+const int simd = int(simdgroup_index_in_threadgroup);
+const int tid = simd * 32 + lane;
+const int m0 = int(threadgroup_position_in_grid.y) * BM;
+const int64_t xs0 = x_strides[0], xs1 = x_strides[1];
+const int64_t ws0 = w_strides[0], ws1 = w_strides[1];
+const int64_t hs0 = h_strides[0], hs1 = h_strides[1];
+const int64_t ms0 = m_strides[0], ms1 = m_strides[1];
+for (int e = tid; e < BM * K; e += NT) {
+    const int r = e / K, k = e - r * K, gm = m0 + r;
+    xs[r][k] = (gm < M) ? x[int64_t(gm) * xs0 + int64_t(k) * xs1] : 0.0f;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const bool wFast8 = (sizeof(WT) == 2) && (ws1 == 1) && ((ws0 & 7) == 0)
+    && ((reinterpret_cast<ulong>(w) & 15ul) == 0ul);
+const bool wFast4 = (ws1 == 1) && ((ws0 & 3) == 0)
+    && ((reinterpret_cast<ulong>(w) & (sizeof(vec<WT, 4>) - 1ul)) == 0ul);
+const bool hmFast = (hs1 == 1 && ms1 == 1 && (hs0 & 3) == 0 && (ms0 & 3) == 0
+    && ((reinterpret_cast<ulong>(h) & 15ul) == 0ul)
+    && ((reinterpret_cast<ulong>(m) & 15ul) == 0ul));
+const bool vecW = (reinterpret_cast<ulong>(nw) & (sizeof(vec<W, 4>) - 1ul)) == 0ul;
+const bool vecY = (reinterpret_cast<ulong>(y) & (sizeof(vec<Y, 4>) - 1ul)) == 0ul;
+float4 yv[ITERS][BM];
+_Pragma("clang loop unroll(full)")
+for (int it = 0; it < ITERS; ++it) {
+    const int g = simd + it * SIMDS;
+    if (g < NG) {
+        const int c0 = g * 128 + lane * 4;
+        float af[BM][4], ag[BM][4];
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < BM; ++r) {
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) af[r][j] = ag[r][j] = 0.0f;
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+            const int64_t wfOff = int64_t(c0 + j) * ws0;
+            const int64_t wgOff = int64_t(C + c0 + j) * ws0;
+            if constexpr (sizeof(WT) == 2) {
+                if (wFast8) {
+                    int k0 = 0;
+                    for (; k0 + 8 <= K; k0 += 8) {
+                        const uint4 rf = *(const device uint4*)(w + wfOff + k0);
+                        const uint4 rg = *(const device uint4*)(w + wgOff + k0);
+                        const vec<WT, 4> f0 = as_type<vec<WT, 4>>(rf.xy), f1 = as_type<vec<WT, 4>>(rf.zw);
+                        const vec<WT, 4> g0 = as_type<vec<WT, 4>>(rg.xy), g1 = as_type<vec<WT, 4>>(rg.zw);
+                        _Pragma("clang loop unroll(full)")
+                        for (int kk = 0; kk < 4; ++kk) {
+                            const float fv = static_cast<float>(f0[kk]), gv = static_cast<float>(g0[kk]);
+                            _Pragma("clang loop unroll(full)")
+                            for (int r = 0; r < BM; ++r) {
+                                const float a = xs[r][k0 + kk];
+                                af[r][j] = fma(a, fv, af[r][j]);
+                                ag[r][j] = fma(a, gv, ag[r][j]);
+                            }
+                        }
+                        _Pragma("clang loop unroll(full)")
+                        for (int kk = 0; kk < 4; ++kk) {
+                            const float fv = static_cast<float>(f1[kk]), gv = static_cast<float>(g1[kk]);
+                            _Pragma("clang loop unroll(full)")
+                            for (int r = 0; r < BM; ++r) {
+                                const float a = xs[r][k0 + 4 + kk];
+                                af[r][j] = fma(a, fv, af[r][j]);
+                                ag[r][j] = fma(a, gv, ag[r][j]);
+                            }
+                        }
+                    }
+                    for (int k = k0; k < K; ++k) {
+                        const float fv = static_cast<float>(w[wfOff + k]), gv = static_cast<float>(w[wgOff + k]);
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < BM; ++r) {
+                            const float a = xs[r][k];
+                            af[r][j] = fma(a, fv, af[r][j]);
+                            ag[r][j] = fma(a, gv, ag[r][j]);
+                        }
+                    }
+                } else {
+                    for (int k = 0; k < K; ++k) {
+                        const float fv = static_cast<float>(w[wfOff + int64_t(k) * ws1]);
+                        const float gv = static_cast<float>(w[wgOff + int64_t(k) * ws1]);
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < BM; ++r) {
+                            const float a = xs[r][k];
+                            af[r][j] = fma(a, fv, af[r][j]);
+                            ag[r][j] = fma(a, gv, ag[r][j]);
+                        }
+                    }
+                }
+            } else {
+                if (wFast4) {
+                    int k0 = 0;
+                    for (; k0 + 4 <= K; k0 += 4) {
+                        const vec<WT, 4> f0 = *(const device vec<WT, 4>*)(w + wfOff + k0);
+                        const vec<WT, 4> g0 = *(const device vec<WT, 4>*)(w + wgOff + k0);
+                        _Pragma("clang loop unroll(full)")
+                        for (int kk = 0; kk < 4; ++kk) {
+                            const float fv = static_cast<float>(f0[kk]), gv = static_cast<float>(g0[kk]);
+                            _Pragma("clang loop unroll(full)")
+                            for (int r = 0; r < BM; ++r) {
+                                const float a = xs[r][k0 + kk];
+                                af[r][j] = fma(a, fv, af[r][j]);
+                                ag[r][j] = fma(a, gv, ag[r][j]);
+                            }
+                        }
+                    }
+                    for (int k = k0; k < K; ++k) {
+                        const float fv = static_cast<float>(w[wfOff + k]), gv = static_cast<float>(w[wgOff + k]);
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < BM; ++r) {
+                            const float a = xs[r][k];
+                            af[r][j] = fma(a, fv, af[r][j]);
+                            ag[r][j] = fma(a, gv, ag[r][j]);
+                        }
+                    }
+                } else {
+                    for (int k = 0; k < K; ++k) {
+                        const float fv = static_cast<float>(w[wfOff + int64_t(k) * ws1]);
+                        const float gv = static_cast<float>(w[wgOff + int64_t(k) * ws1]);
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < BM; ++r) {
+                            const float a = xs[r][k];
+                            af[r][j] = fma(a, fv, af[r][j]);
+                            ag[r][j] = fma(a, gv, ag[r][j]);
+                        }
+                    }
+                }
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < BM; ++r) {
+            const int gm = m0 + r;
+            if (gm >= M) continue;
+            float4 hv, mv;
+            if (hmFast) {
+                hv = *(const device float4*)(h + int64_t(gm) * hs0 + c0);
+                mv = *(const device float4*)(m + int64_t(gm) * ms0 + c0);
+            } else {
+                const int64_t hb = int64_t(gm) * hs0, mb = int64_t(gm) * ms0;
+                hv = float4(h[hb + int64_t(c0 + 0) * hs1], h[hb + int64_t(c0 + 1) * hs1],
+                            h[hb + int64_t(c0 + 2) * hs1], h[hb + int64_t(c0 + 3) * hs1]);
+                mv = float4(m[mb + int64_t(c0 + 0) * ms1], m[mb + int64_t(c0 + 1) * ms1],
+                            m[mb + int64_t(c0 + 2) * ms1], m[mb + int64_t(c0 + 3) * ms1]);
+            }
+            const float4 v(
+                (1.0f - metal::precise::tanh(af[r][0])) * hv.x + metal::precise::tanh(ag[r][0]) * mv.x,
+                (1.0f - metal::precise::tanh(af[r][1])) * hv.y + metal::precise::tanh(ag[r][1]) * mv.y,
+                (1.0f - metal::precise::tanh(af[r][2])) * hv.z + metal::precise::tanh(ag[r][2]) * mv.z,
+                (1.0f - metal::precise::tanh(af[r][3])) * hv.w + metal::precise::tanh(ag[r][3]) * mv.w);
+            yv[it][r] = v;
+            float total = 0.0f;
+            total = (v.x * v.x) + total; total = (v.y * v.y) + total;
+            total = (v.z * v.z) + total; total = (v.w * v.w) + total;
+            total = simd_sum(total);
+            if (lane == 0) sh[r][g] = total;
+        }
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simd < BM && m0 + simd < M) {
+    const float red = simd_sum(lane < NG ? sh[simd][lane] : 0.0f);
+    if (lane == 0) sh[simd][0] = red;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float inv[BM];
+_Pragma("clang loop unroll(full)")
+for (int r = 0; r < BM; ++r) {
+    inv[r] = (m0 + r < M) ? metal::precise::rsqrt(sh[r][0] * as_type<float>(INV_C) + as_type<float>(EPS)) : 0.0f;
+}
+_Pragma("clang loop unroll(full)")
+for (int it = 0; it < ITERS; ++it) {
+    const int g = simd + it * SIMDS;
+    if (g < NG) {
+        const int c0 = g * 128 + lane * 4;
+        float4 wv;
+        if (vecW) {
+            const vec<W, 4> wt = *(const device vec<W, 4>*)(nw + c0);
+            wv = float4(float(wt[0]), float(wt[1]), float(wt[2]), float(wt[3]));
+        } else {
+            wv = float4(float(nw[c0]), float(nw[c0 + 1]), float(nw[c0 + 2]), float(nw[c0 + 3]));
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < BM; ++r) {
+            const int gm = m0 + r;
+            if (gm >= M) continue;
+            const float4 v = yv[it][r];
+            const float ir = inv[r];
+            const vec<Y, 4> ov(
+                static_cast<Y>(wv.x * (v.x * ir)), static_cast<Y>(wv.y * (v.y * ir)),
+                static_cast<Y>(wv.z * (v.z * ir)), static_cast<Y>(wv.w * (v.w * ir)));
+            device Y* yp = y + size_t(gm) * C + c0;
+            if (vecY) { *(device vec<Y, 4>*)yp = ov; }
+            else { yp[0] = ov[0]; yp[1] = ov[1]; yp[2] = ov[2]; yp[3] = ov[3]; }
         }
     }
 }
