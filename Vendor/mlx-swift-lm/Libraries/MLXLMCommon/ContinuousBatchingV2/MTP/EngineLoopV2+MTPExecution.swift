@@ -751,9 +751,9 @@ extension EngineLoopV2 {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// Suffix length for prompt-lookup proposals; `0` turns lookup off.
+    /// Suffix length for prompt-lookup proposals (default 6); `0` turns lookup off.
     static let mtpLookupMatch: Int =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"] ?? "") ?? 3
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"] ?? "") ?? 6
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
     /// The `k` tokens that followed the most recent earlier occurrence of the

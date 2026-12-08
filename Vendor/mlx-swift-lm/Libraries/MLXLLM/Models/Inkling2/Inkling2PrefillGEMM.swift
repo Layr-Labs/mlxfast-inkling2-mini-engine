@@ -19,6 +19,14 @@ enum Inkling2PrefillGEMM {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    /// Register-pipelined threadgroup-staged NAX prefill GEMM (`4x` fewer `x` loads, `2x` fewer
+    /// `w` loads, 0-ULP identical K-order; `DARKBLOOM_INKLING2_PREFILL_GEMM_TG=0` disables).
+    static let tgStagedEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_GEMM_TG"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
 
@@ -54,8 +62,10 @@ enum Inkling2PrefillGEMM {
         let k = shape.last!
         let rows = x.size / k
         let n = w.dim(0)
+        let useTG = tgStagedEnabled && rows >= 32
         let launch = launches.launch(Key(n: n, k: k, rows: rows, dtype: x.dtype)) {
-            kernel.prepare(
+            let kObj = useTG ? tgKernel : kernel
+            return kObj.prepare(
                 template: [
                     ("T", x.dtype), ("N", n), ("K", k), ("TM", rowFragments),
                     ("TP", columnPairs), ("WM", rowGroups), ("WN", columnGroups),
@@ -180,6 +190,142 @@ enum Inkling2PrefillGEMM {
                 }
                 (void)compiler_barrier;
             }
+            _Pragma("clang loop unroll(full)")
+            for (int f = 0; f < TM; f++) {
+                if (f >= vf) continue;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 2; i++) {
+                    const int r = r0 + f * 16 + fc.y + i * 8;
+                    if (r >= M) continue;
+                    _Pragma("clang loop unroll(full)")
+                    for (int t = 0; t < TP * 2; t++) {
+                        const int n = c0 + t * 16 + fc.x;
+                        if (n + 3 < N) {
+                            vec<T, 4> o;
+                            _Pragma("clang loop unroll(full)")
+                            for (int j = 0; j < 4; j++) o[j] = static_cast<T>(acc[f][t][i * 4 + j]);
+                            *(device vec<T, 4>*)(y + size_t(r) * N + n) = o;
+                        } else {
+                            _Pragma("clang loop unroll(full)")
+                            for (int j = 0; j < 4; j++) {
+                                if (n + j < N) y[size_t(r) * N + n + j] = static_cast<T>(acc[f][t][i * 4 + j]);
+                            }
+                        }
+                    }
+                }
+            }
+            """#,
+        header: header)
+
+    /// Register-pipelined threadgroup-staged NAX prefill GEMM (`BM=64, BN=128, BK=32, SA=40`,
+    /// 15.0 KB TG = 2 TGs/core, zero bank conflicts, `4x` fewer `x` loads & `2x` fewer `w` loads,
+    /// 0-ULP identical K accumulation order to `kernel`).
+    static let tgKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_tg", inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+            constexpr int SM = 16 * TM;
+            constexpr int SN = 32 * TP;
+            constexpr int BM_T = WM * SM;
+            constexpr int BN_T = WN * SN;
+            constexpr int SA = 40;
+            const uint tid = thread_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const int M = int(x_shape[0]);
+            const int tg_r0 = int(threadgroup_position_in_grid.y) * BM_T;
+            const int tg_c0 = int(threadgroup_position_in_grid.x) * BN_T;
+            const int sg_r = (int(sg) / WN) * SM;
+            const int sg_c = (int(sg) % WN) * SN;
+            const int r0 = tg_r0 + sg_r;
+            const int c0 = tg_c0 + sg_c;
+            const bool sg_live = (r0 < M && c0 < N);
+            const int vf = sg_live ? min(TM, (M - r0 + 15) / 16) : 0;
+            const short2 fc = dg::coord(lane);
+
+            threadgroup uint4 xs_buf[BM_T * (SA / 8)];
+            threadgroup uint4 ws_buf[BN_T * (SA / 8)];
+            threadgroup T* xs = reinterpret_cast<threadgroup T*>(xs_buf);
+            threadgroup T* ws = reinterpret_cast<threadgroup T*>(ws_buf);
+
+            const int xr = int(tid) >> 2;
+            const int xc = (int(tid) & 3) * 8;
+            const int gx_r = min(tg_r0 + xr, M - 1);
+            const int gw_0 = min(tg_c0 + xr, N - 1);
+            const int gw_1 = min(tg_c0 + xr + BM_T, N - 1);
+            const device uint4* x_src = reinterpret_cast<const device uint4*>(x + size_t(gx_r) * K + xc);
+            const device uint4* w_src0 = reinterpret_cast<const device uint4*>(w + size_t(gw_0) * K + xc);
+            const device uint4* w_src1 = reinterpret_cast<const device uint4*>(w + size_t(gw_1) * K + xc);
+            threadgroup uint4* x_dst = xs_buf + xr * (SA / 8) + (int(tid) & 3);
+            threadgroup uint4* w_dst0 = ws_buf + xr * (SA / 8) + (int(tid) & 3);
+            threadgroup uint4* w_dst1 = ws_buf + (xr + BM_T) * (SA / 8) + (int(tid) & 3);
+
+            vec<float, 8> acc[TM][TP * 2];
+            _Pragma("clang loop unroll(full)")
+            for (int f = 0; f < TM; f++) {
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TP * 2; t++) acc[f][t] = 0.0f;
+            }
+
+            uint4 px = x_src[0];
+            uint4 pw0 = w_src0[0];
+            uint4 pw1 = w_src1[0];
+            _Pragma("clang loop unroll(disable)")
+            for (int k0 = 0; k0 < K; k0 += 32) {
+                *x_dst = px;
+                *w_dst0 = pw0;
+                *w_dst1 = pw1;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (k0 + 32 < K) {
+                    const int ko = (k0 + 32) >> 3;
+                    px = x_src[ko];
+                    pw0 = w_src0[ko];
+                    pw1 = w_src1[ko];
+                }
+                if (sg_live) {
+                    vec<T, 8> a[TM][2];
+                    vec<T, 8> b[TP * 2][2];
+                    _Pragma("clang loop unroll(full)")
+                    for (int f = 0; f < TM; f++) {
+                        if (f < vf) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int h = 0; h < 2; h++) {
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < 2; i++) {
+                                    const vec<T, 4> v = *reinterpret_cast<const threadgroup vec<T, 4>*>(
+                                        xs + (sg_r + f * 16 + fc.y + i * 8) * SA + h * 16 + fc.x);
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int j = 0; j < 4; j++) a[f][h][i * 4 + j] = v[j];
+                                }
+                            }
+                        }
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int t = 0; t < TP * 2; t++) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int h = 0; h < 2; h++) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int i = 0; i < 2; i++) {
+                                const vec<T, 4> v = *reinterpret_cast<const threadgroup vec<T, 4>*>(
+                                    ws + (sg_c + t * 16 + fc.y + i * 8) * SA + h * 16 + fc.x);
+                                _Pragma("clang loop unroll(full)")
+                                for (int j = 0; j < 4; j++) b[t][h][i * 4 + j] = v[j];
+                            }
+                        }
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int f = 0; f < TM; f++) {
+                        if (f < vf) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int t = 0; t < TP * 2; t += 2) {
+                                _Pragma("clang loop unroll(full)")
+                                for (int h = 0; h < 2; h++) dg::mma<T>(acc[f][t], acc[f][t + 1], a[f][h], b[t][h], b[t + 1][h]);
+                            }
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (!sg_live) return;
             _Pragma("clang loop unroll(full)")
             for (int f = 0; f < TM; f++) {
                 if (f >= vf) continue;
