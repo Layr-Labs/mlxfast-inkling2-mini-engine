@@ -753,31 +753,43 @@ if constexpr (NR == 2) {
     const bool sameX = (xo1 == xo0);
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    #pragma clang loop unroll(disable)
-    for (int s = ks; s < NSB; s += SK) {
-        const uint sb0 = sbBase + uint(s) * 12u;
-        const uint2 s0 = *((const device uint2*)(packed + sb0));
-        const uint c0 = packed[sb0 + cOff];
-        const uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta));
-        const uint c1 = packed[sb0 + sbDelta + cOff];
-        bfloat4 ub, vb;
-        if constexpr (SHUF) {
-            const uint xOff = xBase + uint(s) * 32u;
-            const uint4 xw = srcId == 0 ? *((const device uint4*)(x0 + xOff))
-                           : srcId == 1 ? *((const device uint4*)(x1 + xOff))
-                                        : *((const device uint4*)(x2 + xOff));
-            const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
-            const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
-            ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
-            vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
-        } else {
-            const device T* xsel = srcId == 0 ? x0 : srcId == 1 ? x1 : x2;
-            const int kx = s * 32 + xoff;
-            ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xsel + xo0 + kx))) >> sh));
-            vb = sameX ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xsel + xo1 + kx))) >> sh));
+    if (ks < NSB) {
+        uint sb0 = sbBase + uint(ks) * 12u;
+        uint2 s0 = *((const device uint2*)(packed + sb0));
+        uint c0 = packed[sb0 + cOff];
+        uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta));
+        uint c1 = packed[sb0 + sbDelta + cOff];
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+            uint2 ns0, ns1; uint nc0, nc1;
+            const int sn = s + SK;
+            if (sn < NSB) {
+                const uint nsb = sb0 + uint(SK * 12);
+                ns0 = *((const device uint2*)(packed + nsb));
+                nc0 = packed[nsb + cOff];
+                ns1 = *((const device uint2*)(packed + nsb + sbDelta));
+                nc1 = packed[nsb + sbDelta + cOff];
+            }
+            bfloat4 ub, vb;
+            if constexpr (SHUF) {
+                const uint xOff = xBase + uint(s) * 32u;
+                const uint4 xw = srcId == 0 ? *((const device uint4*)(x0 + xOff))
+                               : srcId == 1 ? *((const device uint4*)(x1 + xOff))
+                                            : *((const device uint4*)(x2 + xOff));
+                const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
+                ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
+                vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
+            } else {
+                const device T* xsel = srcId == 0 ? x0 : srcId == 1 ? x1 : x2;
+                const int kx = s * 32 + xoff;
+                ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xsel + xo0 + kx))) >> sh));
+                vb = sameX ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xsel + xo1 + kx))) >> sh));
+            }
+            bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, s * 32 + sub * 8, uint(BASE), ub, vb);
+            bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
+            s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1; sb0 += uint(SK * 12);
         }
-        bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, s * 32 + sub * 8, uint(BASE), ub, vb);
-        bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
     }
     threadgroup float* mine0 = buf + ks * 128;
     simdgroup_store(acc0, mine0, 8); simdgroup_store(acc1, mine0 + 64, 8);
@@ -863,24 +875,36 @@ const uint cOff = 8u - uint(sub);
 threadgroup float buf[SK * 128];
 simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-#pragma clang loop unroll(disable)
-for (int s = ks; s < NSB; s += SK) {
-    const uint sb0 = sbBase + uint(s) * 12u;
-    const uint2 s0 = *((const device uint2*)(packed + sb0));
-    const uint c0 = packed[sb0 + cOff];
-    const uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta));
-    const uint c1 = packed[sb0 + sbDelta + cOff];
-    const uint kOff = uint(s) * 32u;
-    const bfloat4 ab = as_type<bfloat4>(ushort4((*((const device uint4*)(att + aBase + kOff))) >> sh));
-    const bfloat4 gb = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + pBase + kOff))) >> sh));
-    const uint2 g2 = as_type<uint2>(bfloat4(
-        bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))), bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
-        bfloat(float(ab.z) * ink2_sigmoid(float(gb.z))), bfloat(float(ab.w) * ink2_sigmoid(float(gb.w)))));
-    const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
-    const bfloat4 ub = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s0L), simd_shuffle(g2.y, s0L)));
-    const bfloat4 vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
-    bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, s * 32 + sub * 8, uint(BASE), ub, vb);
-    bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
+if (ks < NSB) {
+    uint sb0 = sbBase + uint(ks) * 12u;
+    uint2 s0 = *((const device uint2*)(packed + sb0));
+    uint c0 = packed[sb0 + cOff];
+    uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta));
+    uint c1 = packed[sb0 + sbDelta + cOff];
+    #pragma clang loop unroll(disable)
+    for (int s = ks; s < NSB; s += SK) {
+        uint2 ns0, ns1; uint nc0, nc1;
+        const int sn = s + SK;
+        if (sn < NSB) {
+            const uint nsb = sb0 + uint(SK * 12);
+            ns0 = *((const device uint2*)(packed + nsb));
+            nc0 = packed[nsb + cOff];
+            ns1 = *((const device uint2*)(packed + nsb + sbDelta));
+            nc1 = packed[nsb + sbDelta + cOff];
+        }
+        const uint kOff = uint(s) * 32u;
+        const bfloat4 ab = as_type<bfloat4>(ushort4((*((const device uint4*)(att + aBase + kOff))) >> sh));
+        const bfloat4 gb = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + pBase + kOff))) >> sh));
+        const uint2 g2 = as_type<uint2>(bfloat4(
+            bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))), bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
+            bfloat(float(ab.z) * ink2_sigmoid(float(gb.z))), bfloat(float(ab.w) * ink2_sigmoid(float(gb.w)))));
+        const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
+        const bfloat4 ub = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s0L), simd_shuffle(g2.y, s0L)));
+        const bfloat4 vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
+        bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, s * 32 + sub * 8, uint(BASE), ub, vb);
+        bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
+        s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1; sb0 += uint(SK * 12);
+    }
 }
 threadgroup float* mine0 = buf + ks * 128;
 simdgroup_store(acc0, mine0, 8); simdgroup_store(acc1, mine0 + 64, 8);
@@ -1219,6 +1243,12 @@ public enum Inkling2BytesProjection {
                     if total * downs[0].dim(1) >= minimumSegmentedElements {
                         candidates.append(downs)
                     }
+                }
+                let mlpDown = controllers.mlp.down
+                if mlpDown.dtype == .bfloat16 && mlpDown.ndim == 2 && mlpDown.dim(1) % 32 == 0
+                    && mlpDown.dim(0) * mlpDown.dim(1) >= minimumSegmentedElements
+                {
+                    candidates.append([mlpDown])
                 }
             }
         }

@@ -362,15 +362,18 @@ enum Inkling2GateInput {
             const uint tid = thread_position_in_threadgroup.x;
             const uint lane = thread_index_in_simdgroup;
             const uint simd = simdgroup_index_in_threadgroup;
-            const size_t base = size_t(row) * H;
+            const size_t hBase = size_t(row) * size_t(h_strides[0]);
+            const size_t mBase = size_t(row) * size_t(m_strides[0]);
+            const size_t hS1 = size_t(h_strides[1]);
+            const size_t mS1 = size_t(m_strides[1]);
             float xh[PER];
             float xm[PER];
             float sh = 0.0f;
             float sm = 0.0f;
             for (int j = 0; j < PER; ++j) {
                 const int i = int(tid) + j * T;
-                xh[j] = i < H ? float(h[base + i]) : 0.0f;
-                xm[j] = i < H ? float(m[base + i]) : 0.0f;
+                xh[j] = i < H ? float(h[hBase + size_t(i) * hS1]) : 0.0f;
+                xm[j] = i < H ? float(m[mBase + size_t(i) * mS1]) : 0.0f;
                 sh = fma(xh[j], xh[j], sh);
                 sm = fma(xm[j], xm[j], sm);
             }
@@ -398,26 +401,28 @@ enum Inkling2GateInput {
                 }
             }
             """,
-        ensureRowContiguous: true
+        ensureRowContiguous: false
     )
 
     static func supported(_ h: MLXArray, _ m: MLXArray, dtype: DType) -> Bool {
         enabled && h.shape == m.shape && [DType.bfloat16, .float16].contains(dtype)
     }
 
-    /// `h`, `m` `[..., H]`. Returns `[..., 2H]` in `dtype`.
+    /// `h`, `m` `[..., H]` (may be strided views). Returns `[..., 2H]` in `dtype`.
     static func normalized(_ h: MLXArray, _ m: MLXArray, dtype: DType) -> MLXArray {
         let hidden = h.dim(-1)
         var outer = h.shape
         outer.removeLast()
         let rows = outer.reduce(1, *)
+        let h2 = h.ndim == 2 ? h : (h.ndim == 3 && h.dim(0) == 1 ? h.squeezed(axis: 0) : h.reshaped(rows, hidden))
+        let m2 = m.ndim == 2 ? m : (m.ndim == 3 && m.dim(0) == 1 ? m.squeezed(axis: 0) : m.reshaped(rows, hidden))
         let launch = launches.launch(LaunchKey(rows: rows, hidden: hidden, dtype: dtype)) {
             kernel.prepare(
                 template: [("H", hidden), ("OutT", dtype)],
                 grid: (256, rows, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[rows, 2 * hidden]], outputDTypes: [dtype])
         }
-        return launch([h.reshaped(rows, hidden), m.reshaped(rows, hidden)])[0]
+        return launch([h2, m2])[0]
             .reshaped(outer + [2 * hidden])
     }
 }
