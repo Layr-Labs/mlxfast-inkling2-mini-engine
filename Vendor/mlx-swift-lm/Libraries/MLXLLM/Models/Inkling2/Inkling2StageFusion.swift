@@ -88,7 +88,7 @@ enum Inkling2StageFusion {
             ("DIV", bits(sqrt(Float(kernel + 1)))),
         ]
         if convPrefillStreamEnabled, l >= 16, c >= 8, c % 4 == 0, kernel <= 8 {
-            let bt = 8
+            let bt = 32
             let chunks = (l + bt - 1) / bt
             let key = Key(
                 kind: 3, types: [x.dtype, module.weight.dtype, other.dtype, outputType],

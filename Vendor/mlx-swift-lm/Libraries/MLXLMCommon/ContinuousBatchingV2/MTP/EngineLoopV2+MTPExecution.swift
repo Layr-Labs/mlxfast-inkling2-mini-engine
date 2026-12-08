@@ -6,6 +6,20 @@ import Foundation
 import MLX
 import MLXFast
 
+public enum CBv2MTPBlockDraft {
+    case pending(MLXArray)
+    /// The draft IDs and all state roots that need evaluation were already submitted.
+    case submitted(MLXArray)
+}
+
+/// Lets a block drafter report reuse of work submitted behind the previous verify.
+public protocol CBv2MTPBlockDraftSubmissionReporting: CBv2MTPBatchedBlockDrafter {
+    func draftBlockWithSubmission(
+        tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
+        depth: Int
+    ) -> CBv2MTPBlockDraft
+}
+
 /// Fuses non-finite target invalidation (`flags[j] != 0 ? -1 : targets[j]`) and
 /// `[drafts, targets]` concatenation into one op so the acceptance packet rides
 /// the final target command buffer instead of splitting a tiny trailing CB.
@@ -751,31 +765,49 @@ extension EngineLoopV2 {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// Suffix length for prompt-lookup proposals; `0` turns lookup off.
-    static let mtpLookupMatch: Int =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"] ?? "") ?? 3
+    /// Overrides the default suffix lengths (5 through 3) with a fixed length. `0` disables lookup.
+    static let mtpLookupMatch: Int? =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].map { Int($0) ?? 3 }
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
-    /// The `k` tokens that followed the most recent earlier occurrence of the
-    /// history's last `mtpLookupMatch` tokens (history = confirmed tokens + carry).
+    /// The `k` tokens after the most recent occurrence of the longest eligible suffix.
     static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
-        guard mtpPromptLookupEnabled else { return nil }
-        let n = mtpLookupMatch
-        guard n > 0 else { return nil }
-        var history = confirmed
-        if history.last != carry { history.append(carry) }
-        let end = history.count
-        guard end > n + k else { return nil }
-        var start = end - n - 1
-        while start >= 0 {
-            if start + n + k <= end,
-                history[start ..< start + n].elementsEqual(history[(end - n) ..< end])
-            {
-                return Array(history[(start + n) ..< (start + n + k)])
+        guard mtpPromptLookupEnabled, k > 0 else { return nil }
+        let count = confirmed.count
+        let end = confirmed.last == carry ? count : count + 1
+        guard k < end else { return nil }
+        let fixedN = mtpLookupMatch
+        let minN = fixedN ?? 3
+        let maxN = min(fixedN ?? 5, end - k - 1)
+        guard minN > 0, maxN >= minN else { return nil }
+
+        // Scan from newest to oldest once. Only a longer match can replace the best one.
+        // Once a minN match is found, cap extra lookback for longer matches so huge contexts stay O(1).
+        var bestFollow: Int?
+        var bestLength = minN - 1
+        var follow = end - k
+        let upgradeFloor = max(0, end - 8192)
+        while follow > bestLength {
+            if bestFollow != nil && follow < upgradeFloor { break }
+            if confirmed[follow - 1] == carry {
+                let limit = min(maxN, follow)
+                var length = 1
+                while length < limit, confirmed[follow - length - 1] == confirmed[end - length - 1] {
+                    length += 1
+                }
+                if length > bestLength {
+                    bestLength = length
+                    bestFollow = follow
+                    if length == maxN { break }
+                }
             }
-            start -= 1
+            follow -= 1
         }
-        return nil
+        guard let bestFollow else { return nil }
+        let stop = bestFollow + k
+        var proposal = Array(confirmed[bestFollow ..< min(stop, count)])
+        if stop > count { proposal.append(carry) }
+        return proposal
     }
 
     /// Whether a row's block proposals may be coupled: a sampled row outside
@@ -988,26 +1020,37 @@ extension EngineLoopV2 {
             } else {
                 let seeds =
                     batch == 1 ? [seedColumn] : (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
-                let ids: MLXArray
+                let draft: CBv2MTPBlockDraft
                 if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
                     let selection = mtpCoupledBlockSelection(
                         verifyRows, rowMetadata: rowMetadata, driver: mtp)
                 {
-                    ids = coupled.draftBlock(
+                    draft = .pending(coupled.draftBlock(
                         tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k,
-                        selection: selection)
-                } else {
-                    ids = blockDrafter.draftBlock(
+                        selection: selection))
+                } else if let reporting = blockDrafter as? any CBv2MTPBlockDraftSubmissionReporting {
+                    draft = reporting.draftBlockWithSubmission(
                         tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
+                } else {
+                    draft = .pending(blockDrafter.draftBlock(
+                        tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k))
                 }
-                var evalTargets: [MLXArray] = [ids]
-                for st in states { evalTargets.append(contentsOf: blockDrafter.evaluationTargets(for: st)) }
-                retainNativeWork(
-                    evalTargets,
-                    owners: batch == 1 ? [states[0] as AnyObject] : states.map { $0 as AnyObject })
-                try requireNativeWork()
-                asyncEval(evalTargets)
-                try nativeWorkSubmitted()
+                let ids: MLXArray
+                switch draft {
+                case .submitted(let submitted) where nativeShutdownState == nil:
+                    ids = submitted
+                case .pending(let pending), .submitted(let pending):
+                    ids = pending
+                    var evalTargets: [MLXArray] = [ids]
+                    for st in states { evalTargets.append(contentsOf: blockDrafter.evaluationTargets(for: st)) }
+                    retainNativeWork(
+                        evalTargets,
+                        owners: batch == 1 ? [states[0] as AnyObject] : states.map { $0 as AnyObject })
+                    try requireNativeWork()
+                    asyncEval(evalTargets)
+                    try nativeWorkSubmitted()
+                    assistantEvalTargets.append(contentsOf: evalTargets)
+                }
                 mtp.recordEarlyDraftSubmission()
                 // Post-verify speculating drafters already started on GPU at
                 // acceptancePacket completion; keep post-finalize deferred
@@ -1015,7 +1058,6 @@ extension EngineLoopV2 {
                 if !(blockDrafter is any CBv2MTPPostVerifySpeculating) {
                     flushPendingMTPPostFinalize()
                 }
-                assistantEvalTargets.append(contentsOf: evalTargets)
                 if ids.ndim == 2 && ids.dim(0) == batch && ids.dim(1) == k {
                     blockDraftIDs = ids
                 } else {

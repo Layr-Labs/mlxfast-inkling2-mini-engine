@@ -872,6 +872,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
         depth: Int
     ) -> MLXArray {
+        switch draftBlockWithSubmission(
+            tokens: tokens, hidden: hidden, requestStates: requestStates, depth: depth)
+        {
+        case .pending(let ids), .submitted(let ids): return ids
+        }
+    }
+
+    public func draftBlockWithSubmission(
+        tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
+        depth: Int
+    ) -> CBv2MTPBlockDraft {
         draftBlock(
             tokens: tokens, hidden: hidden, requestStates: requestStates, depth: depth,
             coupled: nil)
@@ -886,9 +897,12 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
         depth: Int, selection: CBv2MTPBlockProposalSelection
     ) -> MLXArray {
-        draftBlock(
+        switch draftBlock(
             tokens: tokens, hidden: hidden, requestStates: requestStates, depth: depth,
             coupled: selection)
+        {
+        case .pending(let ids), .submitted(let ids): return ids
+        }
     }
 
     /// Rounds drafted with a coupled selection (tests).
@@ -897,7 +911,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     private func draftBlock(
         tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
         depth: Int, coupled selection: CBv2MTPBlockProposalSelection?
-    ) -> MLXArray {
+    ) -> CBv2MTPBlockDraft {
         let c = configuration
         let batch = requestStates.count
         precondition(
@@ -911,12 +925,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted
         {
             var matched = false
+            var alreadySubmitted = false
             if let contiguous = s.contiguous, contiguous.written == spec.startWritten,
                 let nextKeys = spec.nextContiguousKeys, let nextValues = spec.nextContiguousValues
             {
                 contiguous.installSpeculated(
                     keys: nextKeys, values: nextValues, advanceBy: accepted + 1)
                 matched = true
+                alreadySubmitted = spec.blockDepth == depth
             } else if let paged = s.paged, paged.written == spec.startWritten,
                 let projectedKV = spec.projectedKV
             {
@@ -941,7 +957,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.stagedInputCount = depth
                 s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
                 s.roots.append(drafted)
-                return drafted
+                // Paged installation appends new writes, and a shorter depth creates a new slice.
+                return alreadySubmitted ? .submitted(drafted) : .pending(drafted)
             }
         }
         for s in states { s.speculation = nil; s.rowCount = nil }
@@ -953,7 +970,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.stagedInputCount = depth
                 s.roots.append(result)
             }
-            return result
+            return .pending(result)
         }
         let rawSeeds = batch == 1 ? tokens[0] : concatenated(tokens, axis: 0)
         let seeds = rawSeeds.dtype == .int32 ? rawSeeds : rawSeeds.asType(.int32)
@@ -1121,7 +1138,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.roots.append(result)
             }
         }
-        return result
+        return .pending(result)
     }
 
     /// Right-pads per-row context K/V to one length and masks the padding.
@@ -1215,7 +1232,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     }
 }
 
-extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
+extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter, CBv2MTPBlockDraftSubmissionReporting {
     /// The engine configuration the drafter ships with: on, up to the
     /// checkpoint's full block (7 drafts), up to eight speculating rows, one
     /// verify window per round. `adaptive` lets the engine's marginal policy

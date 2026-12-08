@@ -540,6 +540,9 @@ extension Inkling2Kernels {
     /// superblock first.
     nonisolated(unsafe) static var expertInOrderDecode =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_INORDER"] != "0"
+    /// Use the original grouped MXFP8 chains with `DARKBLOOM_INKLING2_MXFP8_TURBO=0`.
+    private static let mxfp8Turbo =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MXFP8_TURBO"] != "0"
     /// Grouped GEMVs of 2 to 8 rows take their work items from one `plan`
     /// launch instead of gathering the pairs in every threadgroup (same
     /// chains, same bits). `DARKBLOOM_INKLING2_EXPERT_GROUP_PLAN=0` keeps the
@@ -638,6 +641,8 @@ extension Inkling2Kernels {
     /// input value is exact in the operand type, so they are identities.
     static let expertsGemvHeader =
         header + """
+
+            constant constexpr bool ink2e_mxfp8_turbo = \(mxfp8Turbo ? "true" : "false");
 
             // Superblock s (32 values) of one stored row: NVFP4 16 bytes and
             // two scale bytes, MXFP8 32 bytes and one, dense 32 elements.
@@ -1308,11 +1313,106 @@ extension Inkling2Kernels {
                 }
             }
 
+            template <typename T, typename WT, int MAXP>
+            __attribute__((always_inline))
+            inline void ink2e_mxfp8_dot_u4(
+                thread const ink2e_sb<WT, 2>& cur, const device T* x, uint sBase,
+                thread const uint* offsets, thread float* sums, int np, bool xAligned16) {
+                const float sc = as_type<float>((cur.s + 8u) << 23);
+                // Keep the four activation vectors of one pair live at a time.
+                #pragma clang loop unroll(disable)
+                for (int p = 0; p < np; p++) {
+                    const uint offset = (MAXP == 1 || p == 0) ? offsets[0]
+                        : (MAXP == 2 || p == 1) ? offsets[1] : offsets[2];
+                    uint4 xr[4];
+                    if (__builtin_expect(xAligned16, 1)) {
+                        const device uint4* xp = (const device uint4*)x + sBase + offset;
+                        #pragma unroll
+                        for (int q = 0; q < 4; q++) {
+                            xr[q] = xp[q];
+                        }
+                    } else {
+                        const device ushort* xs = (const device ushort*)x + (size_t(sBase + offset) * 8u);
+                        #pragma unroll
+                        for (int q = 0; q < 4; q++) {
+                            const device ushort* xq = xs + q * 8;
+                            xr[q] = uint4(
+                                uint(xq[0]) | (uint(xq[1]) << 16),
+                                uint(xq[2]) | (uint(xq[3]) << 16),
+                                uint(xq[4]) | (uint(xq[5]) << 16),
+                                uint(xq[6]) | (uint(xq[7]) << 16));
+                        }
+                    }
+                    float a = (MAXP == 1 || p == 0) ? sums[0]
+                        : (MAXP == 2 || p == 1) ? sums[1] : sums[2];
+                    // Preserve word order 16*s + 4*q + j, with x before y in each word.
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        #pragma unroll
+                        for (int q = 0; q < 4; q++) {
+                            const float2 w = ink2e_mxfp8_pair_j<WT>(cur, j, q) * sc;
+                            a = ink2e_fma_f2<T>(w, xr[q][j], a);
+                        }
+                    }
+                    if (MAXP == 1 || p == 0) sums[0] = a;
+                    else if (MAXP == 2 || p == 1) sums[1] = a;
+                    else sums[2] = a;
+                }
+            }
+
+            template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF, typename PL>
+            __attribute__((always_inline))
+            inline void ink2e_group_mxfp8_stream_u4(
+                const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
+                int ks, thread float* acc, int accStride) {
+                const bool xAligned16 = (reinterpret_cast<uintptr_t>(x) & 15u) == 0u;
+                uint offsets[MAXP];
+                float sums[MAXP] = {};
+                #pragma unroll
+                for (int p = 0; p < MAXP; p++) {
+                    offsets[p] = (uint(list[min(p, np - 1)]) / uint(DIV)) * uint(K / 8);
+                }
+                ink2e_sb<WT, 2> blocks[PF + 1] = {};
+                #pragma unroll
+                for (int d = 0; d < PF; d++) {
+                    if (ks + d * SK < K / 32) {
+                        blocks[d] = ink2e_load<WT, 2>(row, srow, ks + d * SK);
+                    }
+                }
+                for (int s = ks; s < K / 32; s += SK) {
+                    if (s + PF * SK < K / 32) {
+                        blocks[PF] = ink2e_load<WT, 2>(row, srow, s + PF * SK);
+                    }
+                    ink2e_mxfp8_dot_u4<T, WT, MAXP>(blocks[0], x, uint(s) * 4u, offsets, sums, np, xAligned16);
+                    #pragma unroll
+                    for (int d = 0; d < PF; d++) {
+                        blocks[d] = blocks[d + 1];
+                    }
+                }
+                #pragma unroll
+                for (int p = 0; p < MAXP; p++) {
+                    acc[p * accStride] = sums[p];
+                }
+            }
+
             template <typename T, typename WT, int K, int SK, int MAXP, int DIV, typename PL>
             __attribute__((always_inline))
             inline void ink2e_group_mxfp8_r1(
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
                 int ks, thread float* acc, int accStride) {
+                if constexpr (ink2e_mxfp8_turbo) {
+                    if (MAXP == 1 || np == 1) {
+                        ink2e_group_mxfp8_stream_u4<T, WT, K, SK, 1, DIV, 2>(
+                            x, list, 1, row, srow, ks, acc, accStride);
+                        return;
+                    }
+                    if (MAXP < 4 || np < 4) {
+                        constexpr int multiMax = MAXP < 3 ? MAXP : 3;
+                        ink2e_group_mxfp8_stream_u4<T, WT, K, SK, multiMax, DIV, 1>(
+                            x, list, np, row, srow, ks, acc, accStride);
+                        return;
+                    }
+                }
                 const device uint2* xb = (const device uint2*)x;
                 const uint o0 = (uint(list[0]) / uint(DIV)) * uint(K / 4);
                 const uint o1 = (uint(list[1]) / uint(DIV)) * uint(K / 4);
@@ -1410,8 +1510,7 @@ extension Inkling2Kernels {
             }
 
             // Chain `ks` of R consecutive stored rows (from `row0`) against np
-            // pairs (of up to MAXP). np == 1 delegates straight to ink2e_chains;
-            // IO 4 / IO 2 hoist xoff and np outside the K-loop.
+            // pairs (of up to MAXP). IO 4 / IO 2 hoist xoff and np outside the K-loop.
             template <typename T, typename WT, int FMT, int K, int SK, int R, int MAXP, int DIV, int IO, typename PL>
             inline void ink2e_group_chains(
                 const device T* x, PL list, int np, const device WT* row0, const device uchar* srow0,
@@ -1426,7 +1525,9 @@ extension Inkling2Kernels {
                     }
                     return;
                 }
-                if (np == 1) {
+                constexpr bool mxfp8R1 = IO == 2 && FMT == 2 && sizeof(T) == 2 && MAXP <= 4
+                    && (MAXP >= 2 || ink2e_mxfp8_turbo);
+                if (np == 1 && !(ink2e_mxfp8_turbo && mxfp8R1)) {
                     ink2e_chains<T, ink2e_xdev<T>, WT, FMT, K, SK, R, (IO > 0 ? 1 : 0)>(
                         ink2e_xdev<T>{x + size_t(int(list[0]) / DIV) * K}, row0, srow0, ks, acc);
                     return;
@@ -1443,7 +1544,7 @@ extension Inkling2Kernels {
                     }
                     return;
                 }
-                if constexpr (IO == 2 && FMT == 2 && sizeof(T) == 2 && MAXP >= 2 && MAXP <= 4) {
+                if constexpr (mxfp8R1) {
                     const size_t rs = ink2_row_stride<2, K>();
                     const size_t ss = ink2_scale_stride<2, K>();
                     #pragma unroll

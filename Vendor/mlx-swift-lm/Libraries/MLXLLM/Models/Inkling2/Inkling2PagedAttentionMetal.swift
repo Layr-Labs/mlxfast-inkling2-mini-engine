@@ -1241,7 +1241,7 @@ enum Inkling2PagedAttentionMetal {
             const int pair0 = (int)sg * 16;
             if (!DENSE_PREFILL && pair0 >= pairs) return;
             const short2 fc = na::coord(lane);
-            // Compact per-thread row indices (streams Q/rel from L1 instead of holding qf[NF] across loop).
+            // Compact per-thread row indices (streams Q from L1 instead of holding qf[NF] across loop).
             uint qrow[2];
             int qpos[2];
             _Pragma("clang loop unroll(full)")
@@ -1274,6 +1274,17 @@ enum Inkling2PagedAttentionMetal {
             const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const int k_beg = (kmin / BK) * BK;
+            vec<T, 8> rf;
+            if (BIAS == 1) {
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < 2; r++) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < 4; e++) {
+                        const int t = fc.x + e;
+                        rf[r * 4 + e] = ((DENSE_PREFILL || qpos[r] >= 0) && t < DREL) ? rel[(size_t)qrow[r] * DREL + t] : T(0);
+                    }
+                }
+            }
             uint pg_cur = (tlen > 0u) ? ((uint(k_beg) / uint(S)) % tlen) : 0u;
             for (int k0 = k_beg; k0 <= qlast; k0 += BK) {
                 const uint pg_next = (pg_cur + 1u < tlen) ? (pg_cur + 1u) : 0u;
@@ -1285,15 +1296,6 @@ enum Inkling2PagedAttentionMetal {
                 const int dspan = qlast - k0 - dbase;
                 const bool do_bias = (BIAS == 1 && dbase < REL);
                 if (do_bias) {
-                    vec<T, 8> rf;
-                    _Pragma("clang loop unroll(full)")
-                    for (int r = 0; r < 2; r++) {
-                        _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) {
-                            const int t = fc.x + e;
-                            rf[r * 4 + e] = ((DENSE_PREFILL || qpos[r] >= 0) && t < DREL) ? rel[(size_t)qrow[r] * DREL + t] : T(0);
-                        }
-                    }
                     const int nbi = ((dspan >= 32) && (dbase + 32 < REL)) ? 2 : 1;
                     _Pragma("clang loop unroll(disable)")
                     for (int bi = 0; bi < nbi; bi++) {

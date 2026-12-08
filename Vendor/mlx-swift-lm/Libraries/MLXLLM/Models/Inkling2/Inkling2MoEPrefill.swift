@@ -29,6 +29,9 @@ enum Inkling2MoEPrefill {
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
 
+    /// `DARKBLOOM_INKLING2_MOE_PAIR2=0` keeps the generic NVFP4 fetch.
+    static let pair2Enabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_PAIR2")
+
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
 
@@ -346,7 +349,7 @@ enum Inkling2MoEPrefill {
                         ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
                         ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
                         ("PAD", useTile.padding), ("SB", useTile.singleBuffered), ("RELAX", true),
-                        ("UP", up), ("TABLE", table),
+                        ("UP", up), ("TABLE", table), ("ENABLE_PAIR2", pair2Enabled),
                     ],
                     grid: (n / useTile.columns * useTile.threads, maximumTiles, 1),
                     threadGroup: (useTile.threads, 1, 1),
@@ -586,7 +589,9 @@ constexpr int UPT = (BN * UPR + NT - 1) / NT;
 constexpr int KB = K / BK;
 constexpr bool EXACT1 = (UPT == 1 && BN * UPR == NT);
 constexpr bool SWIZ = (PAD == 0 && BK == 64 && EXACT1);
-threadgroup T ws[(SB ? 1 : 2) * BN * LDW];
+constexpr bool PAIR2 = ENABLE_PAIR2 && !SWIZ && !EXACT1 && FMT == 1 &&
+    UPT == 2 && BN * UPR == 2 * NT && (UPR % 2 == 0);
+alignas(16) threadgroup T ws[(SB ? 1 : 2) * BN * LDW];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint tid = thread_index_in_threadgroup;
@@ -627,6 +632,13 @@ if (vf > 0) {
 }
 const device uchar* wb = (const device uchar*)w;
 moe::wunit_t<FMT> u[UPT];
+moe::wpair_t pair;
+const int wrow2 = PAIR2 ? int(tid) / (UPR / 2) : 0;
+const int wp2 = PAIR2 ? int(tid) % (UPR / 2) : 0;
+const size_t grow2 = size_t(expert) * N + size_t(n0 + wrow2);
+const device uchar* wp2_base = PAIR2 ? wb + grow2 * (K / 2) + size_t(wp2 * 16) : wb;
+const device uchar* scp2_base = PAIR2 ? sc + grow2 * (K / 16) + size_t(wp2 * 2) : sc;
+const int ws2_off = wrow2 * LDW + wp2 * 32;
 const int wrow = EXACT1 ? (int(tid) / UPR) : 0;
 const int wc = EXACT1 ? (int(tid) % UPR) : 0;
 const size_t grow1 = size_t(expert) * N + size_t(n0 + wrow);
@@ -645,6 +657,9 @@ if constexpr (SWIZ) {
     moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
     threadgroup uint4* dst = (threadgroup uint4*)(ws + ws_off);
     moe::store_one<T, FMT>(dst, dst + 1, u[0]);
+} else if constexpr (PAIR2) {
+    pair = moe::fetch_pair<BK>(wp2_base, scp2_base, 0);
+    moe::store_pair(ws + ws2_off, pair);
 } else {
     moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
     moe::store<T, FMT, BN, BK, LDW, NT, UPT>(ws, u, tid);
@@ -659,6 +674,7 @@ for (int kb = 0; kb < KB; kb++) {
     const bool more = kb + 1 < KB;
     if (more) {
         if constexpr (EXACT1) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
+        else if constexpr (PAIR2) pair = moe::fetch_pair<BK>(wp2_base, scp2_base, kb + 1);
         else moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
     }
     const uint k0 = uint(kb * BK);
@@ -792,6 +808,8 @@ for (int kb = 0; kb < KB; kb++) {
         } else if constexpr (EXACT1) {
             threadgroup uint4* dst = (threadgroup uint4*)(nxt + ws_off);
             moe::store_one<T, FMT>(dst, dst + 1, u[0]);
+        } else if constexpr (PAIR2) {
+            moe::store_pair(nxt + ws2_off, pair);
         } else {
             moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
         }
@@ -1093,8 +1111,23 @@ template <int FMT> struct wunit_t { uint4 d; uint s; };
 template <> struct wunit_t<1> { uint2 d; uint s; };
 template <> struct wunit_t<0> { uint4 d; };
 
+struct wpair_t { uint4 d; ushort s; };
+
 template <int FMT>
 constexpr int unit_values() { return FMT == 0 ? 8 : 16; }
+
+template <int BK>
+inline wpair_t fetch_pair(const device uchar* wp_base, const device uchar* scp_base, int kb) {
+    const device uchar* wp = wp_base + size_t(kb * (BK / 2));
+    const device uchar* scp = scp_base + size_t(kb * (BK / 16));
+    // A contiguous view can start at an offset. Tile strides preserve base alignment.
+    if (((reinterpret_cast<uintptr_t>(wp_base) & 15u) |
+         (reinterpret_cast<uintptr_t>(scp_base) & 1u)) == 0u) {
+        return {*(const device uint4*)wp, *(const device ushort*)scp};
+    }
+    const device uint* words = (const device uint*)wp;
+    return {uint4(words[0], words[1], words[2], words[3]), ushort(uint(scp[0]) | (uint(scp[1]) << 8))};
+}
 
 template <int FMT, int BK>
 inline void fetch_at(thread wunit_t<FMT>& u, const device uchar* wp, const device uchar* scp, int kb) {
@@ -1176,6 +1209,15 @@ inline void store_one(threadgroup uint4* dst0, threadgroup uint4* dst1, thread c
     } else {
         *dst0 = u.d;
     }
+}
+
+template <typename T>
+inline void store_pair(threadgroup T* ws, thread const wpair_t& pair) {
+    threadgroup uint4* dst = (threadgroup uint4*)ws;
+    const wunit_t<1> first{pair.d.xy, uint(pair.s) & 0xFFu};
+    const wunit_t<1> second{pair.d.zw, uint(pair.s) >> 8};
+    store_one<T, 1>(dst, dst + 1, first);
+    store_one<T, 1>(dst + 2, dst + 3, second);
 }
 
 template <typename T, int FMT, int BN, int BK, int LDW, int NT, int UPT>

@@ -58,6 +58,69 @@ struct BaseNAXFrag {
     return short2{fn, fm};
   }
 
+  template <typename T, typename Ptr>
+  METAL_FUNC static constexpr void load_contiguous_row(
+      thread dtype_frag_t<T>& dst,
+      Ptr src,
+      short row) {
+    constexpr bool is_device = metal::is_same_v<Ptr, const device T*> ||
+        metal::is_same_v<Ptr, device T*>;
+    constexpr bool is_threadgroup =
+        metal::is_same_v<Ptr, const threadgroup T*> ||
+        metal::is_same_v<Ptr, threadgroup T*>;
+    if constexpr (sizeof(T) == 2 && kElemCols == 4 &&
+                  (is_device || is_threadgroup)) {
+      using VecPtr = metal::conditional_t<
+          is_device,
+          const device vec<T, 4>*,
+          const threadgroup vec<T, 4>*>;
+      if ((reinterpret_cast<uintptr_t>(src) & 7u) == 0u) {
+        const auto values = *reinterpret_cast<VecPtr>(src);
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < kElemCols; j++) {
+          dst[row * kElemCols + j] = values[j];
+        }
+        return;
+      }
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < kElemCols; j++) {
+      dst[row * kElemCols + j] = static_cast<T>(src[j]);
+    }
+  }
+
+  template <typename T, typename Ptr>
+  METAL_FUNC static constexpr void store_contiguous_row(
+      const thread dtype_frag_t<T>& src,
+      Ptr dst,
+      short row) {
+    using U = pointer_element_t<Ptr>;
+    constexpr bool is_device = metal::is_same_v<Ptr, device U*>;
+    constexpr bool is_threadgroup = metal::is_same_v<Ptr, threadgroup U*>;
+    if constexpr (sizeof(U) == 2 && kElemCols == 4 &&
+                  (is_device || is_threadgroup)) {
+      using VecPtr = metal::conditional_t<
+          is_device,
+          device vec<U, 4>*,
+          threadgroup vec<U, 4>*>;
+      if ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u) {
+        vec<U, 4> values;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < kElemCols; j++) {
+          values[j] = static_cast<U>(src[row * kElemCols + j]);
+        }
+        *reinterpret_cast<VecPtr>(dst) = values;
+        return;
+      }
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < kElemCols; j++) {
+      dst[j] = static_cast<U>(src[row * kElemCols + j]);
+    }
+  }
+
   template <
       typename T,
       typename SrcPtrType,
@@ -81,10 +144,7 @@ struct BaseNAXFrag {
       const auto c = off_y;
 
       if constexpr (metal::is_same_v<StrY, Int<1>>) {
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < kElemCols; j++) {
-          dst[i * kElemCols + j] = static_cast<T>(src[r * str_x + c + j]);
-        }
+        load_contiguous_row(dst, src + r * str_x + c, i);
       } else {
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < kElemCols; j++) {
@@ -122,10 +182,7 @@ struct BaseNAXFrag {
 
       if (r < lx) {
         if constexpr (metal::is_same_v<StrY, Int<1>>) {
-          STEEL_PRAGMA_UNROLL
-          for (short j = 0; j < kElemCols; j++) {
-            dst[i * kElemCols + j] = static_cast<T>(src[r * str_x + (c + j)]);
-          }
+          load_contiguous_row(dst, src + r * str_x + c, i);
         } else {
           STEEL_PRAGMA_UNROLL
           for (short j = 0; j < kElemCols; j++) {
@@ -207,10 +264,7 @@ struct BaseNAXFrag {
       const auto c = off_y;
 
       if constexpr (metal::is_same_v<StrY, Int<1>>) {
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < kElemCols; j++) {
-          dst[r * str_x + c + j] = static_cast<U>(src[i * kElemCols + j]);
-        }
+        store_contiguous_row(src, dst + r * str_x + c, i);
       } else {
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < kElemCols; j++) {
@@ -250,10 +304,7 @@ struct BaseNAXFrag {
 
       if (r < lx) {
         if constexpr (metal::is_same_v<StrY, Int<1>>) {
-          STEEL_PRAGMA_UNROLL
-          for (short j = 0; j < kElemCols; j++) {
-            dst[r * str_x + c + j] = static_cast<U>(src[i * kElemCols + j]);
-          }
+          store_contiguous_row(src, dst + r * str_x + c, i);
         } else {
           STEEL_PRAGMA_UNROLL
           for (short j = 0; j < kElemCols; j++) {

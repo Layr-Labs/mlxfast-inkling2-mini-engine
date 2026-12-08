@@ -51,7 +51,6 @@ auto gemm_loop(
 
   STEEL_PRAGMA_NO_UNROLL
   for (int kk0 = 0; kk0 < gemm_k_iterations_; kk0++) {
-    threadgroup_barrier(mem_flags::mem_none);
     if constexpr (!kAlignedM || !kAlignedN) {
       if (!has_output)
         continue;
@@ -62,8 +61,6 @@ auto gemm_loop(
       NAXTile<T, RA, CA> Atile;
       NAXTile<T, RB, CB> Btile;
       const int k = kk1;
-
-      volatile int compiler_barrier;
 
       const int A_offset = transpose_a ? k * lda : k;
       const int B_offset = transpose_b ? k : k * ldb;
@@ -90,8 +87,6 @@ auto gemm_loop(
           metal::bool_constant<transpose_a>{},
           Btile,
           metal::bool_constant<transpose_b>{});
-
-      (void)compiler_barrier;
     }
 
     A += transpose_a ? (BK * lda) : BK;

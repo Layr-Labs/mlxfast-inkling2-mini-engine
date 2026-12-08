@@ -691,8 +691,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         mutableInputs: ["tauBits"])
 
     /// Zero-fill-free compaction for `greedyDetailed`: mutates pre-zeroed `counts[COUNT_IDX]`
-    /// directly (eliminating 1.61 MB `list`+`count` `fill_gpu` dispatches/round) and vectorizes
-    /// Stage-1 `ushort4` reads (4× fewer threadgroups).
+    /// directly (eliminating 1.61 MB `list`+`count` `fill_gpu` dispatches/round) and batches
+    /// four Stage-1 scores per thread.
     private static let compactFastKernel = MLXFast.metalKernel(
         name: "inkling2_certified_compact_fast",
         inputNames: ["hi", "tau", "inList", "counts", "liveRows"],
@@ -701,14 +701,24 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         const uint totalIn = FROM_LIST ? counts[0] : uint(N);
         const int R = int(hi_shape[0]), lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
         device atomic_uint* cntA = reinterpret_cast<device atomic_uint*>(counts) + COUNT_IDX;
-        if constexpr (!FROM_LIST && HI16 && (N % 4 == 0)) {
+        if constexpr (!FROM_LIST && HI16) {
             const uint base4 = thread_position_in_grid.x * 4u;
             if (threadgroup_position_in_grid.x * 1024u >= totalIn) return;
             uint keepMask = 0u;
             if (base4 + 3u < totalIn) {
                 for (int r = 0; r < lr; r++) {
                     const uint thr = tau[r];
-                    const ushort4 v = *((const device ushort4*)(hi + size_t(r) * N + base4));
+                    const device ushort* row = reinterpret_cast<const device ushort*>(hi) + size_t(r) * N + base4;
+                    ushort4 v;
+                    if constexpr (N % 4 == 0) {
+                        v = *reinterpret_cast<const device ushort4*>(row);
+                    } else if constexpr (N % 2 == 0) {
+                        // An even row stride preserves four-byte alignment.
+                        const device ushort2* halves = reinterpret_cast<const device ushort2*>(row);
+                        v = ushort4(halves[0], halves[1]);
+                    } else {
+                        v = ushort4(row[0], row[1], row[2], row[3]);
+                    }
                     if (uint(v.x) >= thr) keepMask |= 1u;
                     if (uint(v.y) >= thr) keepMask |= 2u;
                     if (uint(v.z) >= thr) keepMask |= 4u;
@@ -2456,7 +2466,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         countIdx: Int, fromList: Bool, liveRows: MLXArray? = nil
     ) -> MLXArray {
         let isHi16 = hi.dtype == .uint16, hasLR = liveRows != nil
-        let gridThreads = (!fromList && isHi16 && rows % 4 == 0) ? ((rows + 1023) / 1024 * 256) : ((rows + 255) / 256 * 256)
+        let threads = !fromList && isHi16 ? (rows + 3) / 4 : rows
+        let gridThreads = (threads + 255) / 256 * 256
         return Self.launch(
             Self.compactFastKernel, "compactFastKernel",
             [hi, tau, inList, counts, liveRows ?? Self.emptyI32],
