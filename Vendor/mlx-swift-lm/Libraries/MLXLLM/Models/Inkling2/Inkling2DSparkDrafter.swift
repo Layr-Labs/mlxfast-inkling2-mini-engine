@@ -1,3 +1,4 @@
+// Derived from submission 57fe56e4-8822-4f62-8839-c0750aab7fbc's Inkling2DSparkDrafter.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -162,6 +163,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 Inkling2RowSkip.threshold3, Inkling2RowSkip.threshold4,
                 Inkling2RowSkip.marginal1, Inkling2RowSkip.marginal2,
                 Inkling2RowSkip.marginal3, Inkling2RowSkip.marginal4,
+                Inkling2RowSkip.tailAlpha,
             ]
             rowSkipParameters = MLXArray(values)
         } else { rowSkipParameters = nil }
@@ -188,6 +190,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     head: folded, vocabularySize: model.configuration.vocabularySize)
             {
                 folded.shortlist = shortlist
+                model.prepareShortlistFold(&folded)
                 // Prewarm listed base-logit, Stage-1 fold, Stage-2 top-K/final, and Markov/block
                 // fused kernels at load so no timed round pays Metal JIT compilation.
                 let c = model.configuration
@@ -215,12 +218,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                 (0, [] as [MLXArray]), (1, []), (1, [tok]),
                                 (2, []), (2, [tok, tok]), (3, [tok, tok, tok]),
                             ] {
+                                let gStep = (Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                                 let selected = model.draftWithRowSkip(
                                     base: listed[0 ..< 1], latent: latent, head: folded,
                                     hiddenRow: hidden[0 ..< 1], shortlist: shortlist, step: step,
                                     previousProbability: Inkling2RowSkip.one,
-                                    previousRowCount: Inkling2RowSkip.oneRow,
-                                    parameters: rowSkipParameters, appendPrev: prev)
+                                    previousRowCount: Inkling2RowSkip.five,
+                                    parameters: rowSkipParameters, appendPrev: prev, gateStep: gStep)
                                 warm.append(contentsOf: [selected.ids, selected.probability, selected.rowCount])
                             }
                         }
@@ -235,7 +239,23 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     let wc4 = model.markovContext(rows: MLXArray.zeros([1, 4, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
                     let ws0 = model.markovStep(state: wf, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...], zeroState: true)
                     let ws = model.markovStep(state: ws0.state, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
-                    eval(wi.h, wi.residual, wc, wc3, wc4, ws0.state, ws0.latent, ws.state, ws.latent)
+                    var warmStep: [MLXArray] = [wi.h, wi.residual, wc, wc3, wc4, ws0.state, ws0.latent, ws.state, ws.latent]
+                    if Inkling2RowSkip.enabled && Inkling2RowSkip.gateDeadSteps {
+                        for gs in [1, 2, 3] {
+                            let wsg = model.markovStep(
+                                state: ws0.state, previous: MLXArray([Int32(0)]),
+                                context: wc[0..., 0, 0...], gateStep: gs,
+                                previousRowCount: Inkling2RowSkip.five)
+                            warmStep.append(contentsOf: [wsg.state, wsg.latent])
+                        }
+                    }
+                    if model.canUseFusedPrefillCtx3 {
+                        let pf = model.fusedPrefillContextKV(
+                            features: MLXArray.zeros([32, c.featureWidth], dtype: .bfloat16),
+                            start: 0, cap: 64)
+                        warmStep.append(contentsOf: pf.keys + pf.values)
+                    }
+                    eval(warmStep)
                     if model.canUseFusedContiguousSDPA {
                         let kDummy = MLXArray.zeros([1, c.numKeyValueHeads, 512, c.headDim], dtype: .bfloat16)
                         for warmCtx in [64, 192, 512] {
@@ -703,6 +723,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let rows = s.pending.count == 1 ? s.pending[0] : concatenated(s.pending, axis: 1)
             s.pending.removeAll(keepingCapacity: true)
             let total = rows.dim(1)
+            if contiguous.keys.isEmpty, contiguous.written == 0, total >= 32,
+                rows.dtype == .bfloat16, model.canUseFusedPrefillCtx3
+            {
+                let aligned = ((total + 128 + 255) / 256) * 256
+                let cap = max(total, min(contiguous.maximumSequenceLength, max(1024, aligned)))
+                let features = rows.reshaped(total, configuration.featureWidth)
+                let (newK, newV) = model.fusedPrefillContextKV(
+                    features: features, start: 0, cap: cap)
+                contiguous.installSpeculated(keys: newK, values: newV, advanceBy: total)
+                return true
+            }
             for start in stride(from: 0, to: total, by: Self.contextChunk) {
                 let end = min(start + Self.contextChunk, total)
                 let features =
@@ -1049,20 +1080,22 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             drafts.reserveCapacity(depth)
             var fusedResult: MLXArray? = nil
             var probability: MLXArray?
+            let useRowSkip = (batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
             for step in 0 ..< depth {
+                let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
-                    zeroState: step == 0)
+                    zeroState: step == 0, gateStep: gStep, previousRowCount: rowCount)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
-                if batch == 1, (depth == 2 || depth == 3 || depth == 4), let rowSkipParameters {
+                if useRowSkip, let rowSkipParameters {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: rowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
-                        appendPrev: isFinalAppend ? drafts : [])
+                        appendPrev: isFinalAppend ? drafts : [], gateStep: gStep)
                     previous = selected.ids
                     probability = selected.probability
                     rowCount = selected.rowCount
@@ -1249,20 +1282,22 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             var proposals: [MLXArray] = []
             proposals.reserveCapacity(depth)
             var probability: MLXArray?
+            let useRowSkip = ((depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
             for step in 0 ..< depth {
+                let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
-                    zeroState: step == 0)
+                    zeroState: step == 0, gateStep: gStep, previousRowCount: nextRowCount)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
-                if (depth == 2 || depth == 3 || depth == 4), let rowSkipParameters {
+                if useRowSkip, let rowSkipParameters {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: nextRowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
-                        appendPrev: isFinalAppend ? proposals : [])
+                        appendPrev: isFinalAppend ? proposals : [], gateStep: gStep)
                     previous = selected.ids
                     probability = selected.probability
                     nextRowCount = selected.rowCount

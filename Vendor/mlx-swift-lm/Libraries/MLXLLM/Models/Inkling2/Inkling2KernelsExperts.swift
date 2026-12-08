@@ -1,3 +1,4 @@
+// Derived from submission 57fe56e4-8822-4f62-8839-c0750aab7fbc's Inkling2KernelsExperts.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Grouped routed experts for Inkling 2 decode and verify steps: each selected
 // expert's weights are read once per step for every row routed to it.
 import Foundation
@@ -97,9 +98,18 @@ extension Inkling2Kernels {
                 if (_lr_z < ROWS && threadgroup_position_in_grid.y == 0) {
                     const uint _zOff = uint(_lr_z * TOPK * N);
                     const uint _zTotal = uint((ROWS - _lr_z) * TOPK * N);
-                    for (uint z = thread_position_in_grid.x; z < _zTotal;
-                         z += threads_per_grid.x) {
-                        out[_zOff + z] = T(0);
+                    if constexpr (sizeof(T) == 2 && (N % 8) == 0) {
+                        device uint4* _zDst = (device uint4*)(out + _zOff);
+                        const uint _zVec = _zTotal >> 3;
+                        for (uint z = thread_position_in_grid.x; z < _zVec;
+                             z += threads_per_grid.x) {
+                            _zDst[z] = uint4(0);
+                        }
+                    } else {
+                        for (uint z = thread_position_in_grid.x; z < _zTotal;
+                             z += threads_per_grid.x) {
+                            out[_zOff + z] = T(0);
+                        }
                     }
                 }
 
@@ -3244,6 +3254,23 @@ extension Inkling2Kernels {
     }
 
     private static let fusedPlans = FusedPlans()
+
+    static func nextRouterWorkspace(_ router: Inkling2Router) -> (counters: MLXArray, slot: Int) {
+        routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+    }
+
+    static func storeFusedPlan(
+        indices: MLXArray, items: MLXArray, order: MLXArray,
+        experts: Int, topK: Int, rows: Int, slots: Int
+    ) {
+        fusedPlans.store(
+            indices: indices, items: items, order: order,
+            experts: experts, topK: topK, rows: rows, slots: slots)
+    }
+
+    static func routerParamsArray(_ scale: Float) -> MLXArray {
+        constants.routeParams(scale)
+    }
 
     /// The fused one-launch router of one row (`routerFusedKernel`), or nil
     /// when it does not cover the shapes.

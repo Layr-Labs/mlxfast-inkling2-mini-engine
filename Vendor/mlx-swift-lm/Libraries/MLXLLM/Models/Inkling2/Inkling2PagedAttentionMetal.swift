@@ -1,3 +1,5 @@
+// Derived from submission 57fe56e4-8822-4f62-8839-c0750aab7fbc's Inkling2PagedAttentionMetal.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
+// Derived from submission 8601c1b6-1ac2-41c9-a080-91492af6418a's Inkling2PagedAttentionMetal.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Copyright © 2026 Eigen Labs.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -1693,7 +1695,6 @@ enum Inkling2PagedAttentionMetal {
             constexpr int E = D / 32;
             constexpr int HALF = PTOK / 2;
             constexpr int PAIRS_CAP = QPT * GQA;
-            constexpr int TG_STAGE_FLOATS = (2 * PAIRS_CAP * D > 8 * 128) ? (2 * PAIRS_CAP * D) : (8 * 128);
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tid = thread_position_in_threadgroup.x;
@@ -1722,6 +1723,7 @@ enum Inkling2PagedAttentionMetal {
                 ink2::write_new_tokens<T, S, D, 256, TM>(
                     b, kvh, KVH, L, i0, i1, knew, vnew, table, tlen, qstart, pages, tid);
             }
+            DEAD_TILE
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             const int p = pfirst + z;
             const int q0 = qstart + i0, q_max = qstart + i1;
@@ -1729,10 +1731,13 @@ enum Inkling2PagedAttentionMetal {
             const int klo = max(p * PTOK, lo_min), khi = min((p + 1) * PTOK - 1, q_max);
             const bool part_active = klo <= khi;
 
-            threadgroup float tg_buf[TG_STAGE_FLOATS];
+            threadgroup float tg_pf[8 * 128];
+            threadgroup float tg_o[2 * PAIRS_CAP * D];
             threadgroup float tg_tmax[8 * 8];
             threadgroup float tg_corr[8 * 8];
             threadgroup float tg_ps[8 * 8];
+            threadgroup float tg_hm[16];
+            threadgroup float tg_hl[16];
             threadgroup int tg_page_id[8];
             threadgroup uchar tg_page_act[8];
 
@@ -1790,7 +1795,7 @@ enum Inkling2PagedAttentionMetal {
                 const float4 pfv(
                     exp2(s0.thread_elements()[0] - mn), exp2(s0.thread_elements()[1] - mn),
                     exp2(s1.thread_elements()[0] - mn), exp2(s1.thread_elements()[1] - mn));
-                *reinterpret_cast<threadgroup float4*>(tg_buf + sg * 128 + lane * 4) = pfv;
+                *reinterpret_cast<threadgroup float4*>(tg_pf + sg * 128 + lane * 4) = pfv;
                 float ps = (pfv.x + pfv.y) + (pfv.z + pfv.w);
                 ps += simd_shuffle_xor(ps, ushort(1));
                 ps += simd_shuffle_xor(ps, ushort(8));
@@ -1816,7 +1821,7 @@ enum Inkling2PagedAttentionMetal {
                     const float ps = tg_ps[pg_slot * 8 + fc.y];
                     half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
                     half_l = fma(half_l, corr, ps);
-                    const float4 pfv = *reinterpret_cast<threadgroup const float4*>(tg_buf + pg_slot * 128 + lane * 4);
+                    const float4 pfv = *reinterpret_cast<threadgroup const float4*>(tg_pf + pg_slot * 128 + lane * 4);
                     ink2::frag pf0, pf1;
                     ink2::set_frag(pf0, pfv.x, pfv.y);
                     ink2::set_frag(pf1, pfv.z, pfv.w);
@@ -1862,17 +1867,16 @@ enum Inkling2PagedAttentionMetal {
                 }
             }
 
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (part_active && present) {
-                threadgroup float* dst = tg_buf + (h_idx * PAIRS_CAP + fc.y) * D;
+                threadgroup float* dst = tg_o + (h_idx * PAIRS_CAP + fc.y) * D;
                 _Pragma("clang loop unroll(full)")
                 for (int ci = 0; ci < C_PER_SG; ci++) {
                     *reinterpret_cast<threadgroup float2*>(dst + (c_base + ci) * 8 + fc.x) =
                         float2(o[ci].thread_elements()[0], o[ci].thread_elements()[1]);
                 }
                 if (d_blk == 0 && fc.x == 0) {
-                    tg_corr[h_idx * 8 + fc.y] = half_m;
-                    tg_ps[h_idx * 8 + fc.y] = half_l;
+                    tg_hm[h_idx * 8 + fc.y] = half_m;
+                    tg_hl[h_idx * 8 + fc.y] = half_l;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1887,12 +1891,12 @@ enum Inkling2PagedAttentionMetal {
             const int sg_lo = ink2::lowest_key(sg_qpos, base, window);
             const bool sg_valid = ((int)sg < pairs) && part_active && (sg_lo <= (p + 1) * PTOK - 1) && (sg_qpos >= p * PTOK);
             if (sg_valid) {
-                my_m = tg_corr[sg];
-                my_l = tg_ps[sg];
+                my_m = tg_hm[sg];
+                my_l = tg_hl[sg];
                 float ma, mw;
-                ink2::merge_partition_scalars(my_m, my_l, tg_corr[8 + sg], tg_ps[8 + sg], ma, mw);
-                const VecF h0v = reinterpret_cast<threadgroup const VecF*>(tg_buf + (int)sg * D)[lane];
-                const VecF h1v = reinterpret_cast<threadgroup const VecF*>(tg_buf + (PAIRS_CAP + (int)sg) * D)[lane];
+                ink2::merge_partition_scalars(my_m, my_l, tg_hm[8 + sg], tg_hl[8 + sg], ma, mw);
+                const VecF h0v = reinterpret_cast<threadgroup const VecF*>(tg_o + (int)sg * D)[lane];
+                const VecF h1v = reinterpret_cast<threadgroup const VecF*>(tg_o + (PAIRS_CAP + (int)sg) * D)[lane];
                 my_merged = fma(h1v, mw, h0v * ma);
             }
         """#
@@ -1906,6 +1910,22 @@ enum Inkling2PagedAttentionMetal {
                 if (lane == 0) {
                     *reinterpret_cast<device float2*>(partials + slots * D + slot * 2) = float2(my_m, my_l);
                 }
+            }
+        """#
+
+    /// A tile of `fused8Body` whose rows are all at or past a batch-1 verify window's row
+    /// limit: nothing reads them, so no partition of the tile reads keys or values or
+    /// counts in, and the first one stores zeros. Other tiles are untouched.
+    static let deadTile = #"""
+            if (i0 >= max(1, int(liveRows[0]))) {
+                if (z == 0) {
+                    for (int k = (int)tid; k < pairs * (D / 4); k += 256) {
+                        const int pair = k / (D / 4);
+                        const size_t row = (size_t)(b * L + i0 + pair / GQA) * QH + kvh * GQA + pair % GQA;
+                        *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
+                    }
+                }
+                return;
             }
         """#
 
