@@ -1,3 +1,4 @@
+// Derived from submission 113d113c-9b7c-49ba-8c4a-9757bcb36317's Inkling2PagedAttention.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Copyright © 2026 Eigen Labs.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -355,6 +356,7 @@ public enum Inkling2PagedAttention {
         layout: Layout = .headMajor,
         kernel: Kernel = .automatic,
         subPartitions: Int? = nil,
+        liveRows: MLXArray? = nil,
         stream: StreamOrDevice = .default
     ) -> Output {
         // Read dimensions directly without copying MLX shape vectors to Swift `[Int]`.
@@ -543,10 +545,17 @@ public enum Inkling2PagedAttention {
             passPSUB = 1
         }
         let threads = 32 * blocks * passPSUB
+        // A fresh prompt contained in its window reads all keys and values from
+        // the current chunk. Full tiles also avoid missing query-head lanes.
+        let densePrefill = pass == .prefill && densePrefillEnabled
+            && l % 32 == 0 && l % qpt == 0 && (qpt * gqa) % 16 == 0
+            && (plan.window ?? l) >= l
+            && plan.rows.allSatisfy { $0.queryStart == 0 && $0.base == 0 }
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
-            write: write, psub: passPSUB)
+            write: write, psub: passPSUB, densePrefill: densePrefill,
+            rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -569,6 +578,7 @@ public enum Inkling2PagedAttention {
             args.append(contentsOf: storageInputs)
             args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
             args.append(counters); args.append(states)
+            if variant.rowLimited, let liveRows { args.append(liveRows) }
             let outputs = launch(args, stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
@@ -912,6 +922,9 @@ public enum Inkling2PagedAttention {
     /// Queries per prefill threadgroup (16 x GQA rows, three simdgroups at GQA 3).
     static let prefillQueriesPerThreadgroup = 16
 
+    static let densePrefillEnabled =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
+
     /// Everything a kernel's source and template depend on.
     struct Variant: Hashable {
         let dtype: DType
@@ -927,6 +940,10 @@ public enum Inkling2PagedAttention {
         /// Simdgroups per block of the split family: 2 take a partition's two
         /// halves in parallel, 1 takes them in order. Same bits.
         var psub: Int = 1
+        /// Prefill pass only: fresh prompt contained in its window with full 32-key tiles.
+        var densePrefill: Bool = false
+        /// The fused kernel takes a batch-1 verify window's row limit (`deadTile`).
+        var rowLimited = false
 
         /// The merge pass depends on the dtype, head dim and layout only.
         var mergeVariant: Variant {
@@ -950,6 +967,7 @@ public enum Inkling2PagedAttention {
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
+                    ("DENSE_PREFILL", densePrefill),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -973,6 +991,7 @@ public enum Inkling2PagedAttention {
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
+                    + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
             }
         }
     }
@@ -1064,7 +1083,8 @@ public enum Inkling2PagedAttention {
                     switch pass {
                     case .fused:
                         (extra, workspace, outputs) = (
-                            ["counters", "work"], ["counters", "work"], ["out", "fence"]
+                            ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : []),
+                            ["counters", "work"], ["out", "fence"]
                         )
                     case .split: (extra, workspace, outputs) = ([], [], ["partials", "fence"])
                     case .splitItemsFirst:
@@ -1090,7 +1110,10 @@ public enum Inkling2PagedAttention {
                         source: body.replacingOccurrences(
                             of: "PAGES_DECL", with: binding.declaration
                         ).replacingOccurrences(
-                            of: "ITEM_DECL", with: items ? bucketItems : gridItems),
+                            of: "ITEM_DECL", with: items ? bucketItems : gridItems
+                        ).replacingOccurrences(
+                            of: "DEAD_TILE",
+                            with: variant.rowLimited ? Inkling2PagedAttentionMetal.deadTile : ""),
                         header: Inkling2PagedAttentionMetal.header
                             + (pass == .prefill ? Inkling2PagedAttentionMetal.prefillHeader : ""),
                         mutableInputs: (variant.write ? pageInputs : []) + workspace)

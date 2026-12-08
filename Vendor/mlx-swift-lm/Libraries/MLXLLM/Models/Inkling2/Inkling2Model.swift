@@ -1,3 +1,4 @@
+// Derived from submission 113d113c-9b7c-49ba-8c4a-9757bcb36317's Inkling2Model.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 (`inkling2_loop`) text model: normed embedding, 24 stored layers
 // with layers 6..<18 run three times (passes 2 and 3 restart from the pre-loop
 // state and take messages from the previous pass), block attention residuals,
@@ -491,6 +492,7 @@ public final class Inkling2Model: Module, LLMModel {
                 first.mlp.gateSoftcap, first.mlp.upSoftcap)
         }
         Inkling2BytesProjection.warm(self)
+        Inkling2NVFP4Scales5.warm(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections
