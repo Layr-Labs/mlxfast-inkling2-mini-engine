@@ -1,3 +1,4 @@
+// Derived from submission 113d113c-9b7c-49ba-8c4a-9757bcb36317's Inkling2NVFP4Scales5.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Zero-escape 5-bit packed E4M3 scale codec for NVFP4 MoE expert banks (layers 0..19).
 // Cuts NVFP4 scale DRAM traffic by 33.3% (144 B -> 96 B/row on gateUp; 72 B -> 48 B/row on down)
 // with ZERO escapes on 99.999%+ of lanes/rows (sentinel baseCode == 63 falls back to raw `sc`),
@@ -45,18 +46,6 @@ enum Inkling2NVFP4Scales5 {
         guard enabled else { return nil }
         let id = ObjectIdentifier(scales)
         return lock.withLock { banks[id]?.1 }
-    }
-
-    /// Encodes, verifies and registers one bank's scales outside `warm(_:)`
-    /// (expert-kernel tests and benchmarks on synthetic banks).
-    @discardableResult
-    static func warm(scales sc: MLXArray, k: Int) -> Inkling2NVFP4Scales5Bank? {
-        guard enabled else { return nil }
-        let id = ObjectIdentifier(sc)
-        if let hit = lock.withLock({ banks[id] }) { return hit.1 }
-        let built = encodeAndVerify(sc, k: k)
-        lock.withLock { if banks[id] == nil { banks[id] = (sc, built) } }
-        return built
     }
 
     static func warm(_ model: Inkling2Model) {
