@@ -225,8 +225,11 @@ enum Inkling2MoEPrefill {
         guard let tile = selectTile(
             rows: b * l, hidden: hidden, dtype: x.dtype, topK: topK, gateUp: gateUp, down: down)
         else { return nil }
-        let prev = state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, kConv - 1, hidden], dtype: x.dtype)
-        guard prev.shape == [b, kConv - 1, hidden], prev.dtype == x.dtype else { return nil }
+        let prevOpt = state.convState(slot: slot, .postMLP)
+        let hasPrev = prevOpt != nil
+        if let p = prevOpt {
+            guard p.shape == [b, kConv - 1, hidden], p.dtype == x.dtype else { return nil }
+        }
         let (indices, weights) = moe.router(flat)
         Inkling2Diagnostics.section?("router", [indices, weights])
         let pairs = b * l * topK
@@ -235,20 +238,26 @@ enum Inkling2MoEPrefill {
             flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
             gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile)
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
-        let taps = conv.weight.reshaped(hidden, kConv).asType(.float32)
+        let taps = conv.weight.reshaped(hidden, kConv)
+        guard taps.dtype == .float32 || taps.dtype == .bfloat16 || taps.dtype == .float16 else { return nil }
+        let twCode = taps.dtype == .float32 ? 0 : (taps.dtype == .bfloat16 ? 1 : 2)
         let chunks = (l + bt - 1) / bt
-        let key = Key(kind: 4, format: kConv, n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
+        let key = Key(
+            kind: 4, format: kConv * 8 + twCode * 2 + (hasPrev ? 1 : 0), n: hidden, k: b,
+            experts: l, topK: topK, rows: b * l, tile: Tile())
         let launch = launches.launch(key) {
             combinePostMLPKernel.prepare(
                 template: [
-                    ("T", x.dtype), ("N", hidden), ("TOPK", topK), ("KCONV", kConv),
+                    ("T", x.dtype), ("TW", taps.dtype), ("HAS_PREV", hasPrev),
+                    ("N", hidden), ("TOPK", topK), ("KCONV", kConv),
                     ("BT", bt), ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                 ],
                 grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
         }
+        let prevArg = prevOpt?.reshaped(b, kConv - 1, hidden) ?? constants.zerosBF16
         let out = launch([
-            projected, flatIndices, invOrder, w, prev.reshaped(b, kConv - 1, hidden), taps,
+            projected, flatIndices, invOrder, w, prevArg, taps,
             residual.reshaped(b, l, hidden),
         ])
         state.setConvState(slot: slot, .postMLP, out[1], input: out[0])
@@ -386,6 +395,7 @@ enum Inkling2MoEPrefill {
         // Eight elements: smaller inputs bind in the constant address space.
         let bytes = MLXArray([UInt8](repeating: 0, count: 8))
         let ones = MLXArray([Float](repeating: 1, count: 8))
+        let zerosBF16 = MLXArray.zeros([8], dtype: .bfloat16)
 
         func caps(_ gate: Float, _ up: Float) -> MLXArray {
             lock.withLock {
@@ -558,7 +568,6 @@ for (int kb = 0; kb < KB; kb++) {
     if (vf == 1 && (BK % 32 == 0)) {
         _Pragma("clang loop unroll(disable)")
         for (int kk = 0; kk < BK; kk += 32) {
-            volatile int compiler_barrier;
             vec<T, 8> a[2];
             _Pragma("clang loop unroll(full)")
             for (int h = 0; h < 2; h++) {
@@ -823,13 +832,17 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (n >= N) return;
 float4 tap[KCONV];
 if constexpr (KCONV == 4) {
-    const float4 c0 = *(const device float4*)(taps + (n + 0) * 4), c1 = *(const device float4*)(taps + (n + 1) * 4);
-    const float4 c2 = *(const device float4*)(taps + (n + 2) * 4), c3 = *(const device float4*)(taps + (n + 3) * 4);
-    tap[0] = float4(c0.x, c1.x, c2.x, c3.x); tap[1] = float4(c0.y, c1.y, c2.y, c3.y);
-    tap[2] = float4(c0.z, c1.z, c2.z, c3.z); tap[3] = float4(c0.w, c1.w, c2.w, c3.w);
+    const vec<TW, 4> c0 = *(const device vec<TW, 4>*)(taps + (n + 0) * 4);
+    const vec<TW, 4> c1 = *(const device vec<TW, 4>*)(taps + (n + 1) * 4);
+    const vec<TW, 4> c2 = *(const device vec<TW, 4>*)(taps + (n + 2) * 4);
+    const vec<TW, 4> c3 = *(const device vec<TW, 4>*)(taps + (n + 3) * 4);
+    tap[0] = float4(float(c0[0]), float(c1[0]), float(c2[0]), float(c3[0]));
+    tap[1] = float4(float(c0[1]), float(c1[1]), float(c2[1]), float(c3[1]));
+    tap[2] = float4(float(c0[2]), float(c1[2]), float(c2[2]), float(c3[2]));
+    tap[3] = float4(float(c0[3]), float(c1[3]), float(c2[3]), float(c3[3]));
 } else {
     _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < KCONV; ++j) tap[j] = float4(taps[(n+0)*KCONV+j], taps[(n+1)*KCONV+j], taps[(n+2)*KCONV+j], taps[(n+3)*KCONV+j]);
+    for (int j = 0; j < KCONV; ++j) tap[j] = float4(float(taps[(n+0)*KCONV+j]), float(taps[(n+1)*KCONV+j]), float(taps[(n+2)*KCONV+j]), float(taps[(n+3)*KCONV+j]));
 }
 auto combineTok = [&](int u) -> vec<T, 4> {
     const int base = u * TOPK;
@@ -846,7 +859,15 @@ vec<T, 4> win[HM];
 _Pragma("clang loop unroll(full)")
 for (int h = 0; h < HM; ++h) {
     const int r = t0 + h;
-    win[h] = r < HM ? *(const device vec<T, 4>*)(prev + size_t(b * HM + r) * N + n) : combineTok(r - HM - tok0);
+    if (r < HM) {
+        if constexpr (HAS_PREV) {
+            win[h] = *(const device vec<T, 4>*)(prev + size_t(b * HM + r) * N + n);
+        } else {
+            win[h] = vec<T, 4>(static_cast<T>(0.0f));
+        }
+    } else {
+        win[h] = combineTok(r - HM - tok0);
+    }
 }
 for (int t = t0; t < tEnd; ++t) {
     const int gt = b * L + t;
