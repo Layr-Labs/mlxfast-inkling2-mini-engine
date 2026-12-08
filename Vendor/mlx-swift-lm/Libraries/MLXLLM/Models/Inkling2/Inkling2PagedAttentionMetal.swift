@@ -802,31 +802,23 @@ enum Inkling2PagedAttentionMetal {
                     pl = atomic_load_explicit(
                         src + (size_t)lane * (D + 2) + D + 1, memory_order_relaxed);
                 }
-                float pv[FUSED_PARTS][EPT];
-                _Pragma("clang loop unroll(full)")
-                for (int k = 0; k < FUSED_PARTS; k++) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < EPT; e++) {
-                        pv[k][e] = k < np
-                            ? atomic_load_explicit(
-                                src + (size_t)k * (D + 2) + lane * EPT + e, memory_order_relaxed)
-                            : 0.0f;
-                    }
-                }
                 float m = -FLT_MAX;
                 float l = 0.0f;
                 float o[EPT];
                 _Pragma("clang loop unroll(full)")
                 for (int e = 0; e < EPT; e++) o[e] = 0.0f;
-                _Pragma("clang loop unroll(full)")
-                for (int k = 0; k < FUSED_PARTS; k++) {
-                    if (k < np) {
-                        float a;
-                        float w;
-                        ink2::merge_partition_scalars(
-                            m, l, simd_shuffle(pm, ushort(k)), simd_shuffle(pl, ushort(k)), a, w);
-                        _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < EPT; e++) o[e] = ink2::merge_value(o[e], pv[k][e], a, w);
+                // Stream one partition's EPT=4 values at a time instead of staging
+                // pv[FUSED_PARTS][EPT] (64 FP32 regs) to avoid register spilling in splitCore.
+                for (int k = 0; k < np; k++) {
+                    float a;
+                    float w;
+                    ink2::merge_partition_scalars(
+                        m, l, simd_shuffle(pm, ushort(k)), simd_shuffle(pl, ushort(k)), a, w);
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < EPT; e++) {
+                        const float v = atomic_load_explicit(
+                            src + (size_t)k * (D + 2) + lane * EPT + e, memory_order_relaxed);
+                        o[e] = ink2::merge_value(o[e], v, a, w);
                     }
                 }
                 const float2 f =

@@ -147,6 +147,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             folded.proxyHead = certified
         }
         self.head = folded
+        // Warm fused Q4 folded-head argmax kernels at load, not in a timed round.
+        if folded.foldWeightQuantized != nil {
+            eval(
+                model.draftTokens(
+                    base: MLXArray.zeros([1, folded.unembedding.dim(0)], dtype: .bfloat16),
+                    latent: MLXArray.zeros([1, model.configuration.markovRank], dtype: .bfloat16),
+                    head: folded))
+        }
         self.compiledChain = compile(inputs: [], outputs: [], shapeless: false) {
             [model, folded] args in
             [
