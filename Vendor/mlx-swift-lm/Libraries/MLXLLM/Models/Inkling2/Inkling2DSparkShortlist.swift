@@ -68,6 +68,73 @@ public struct Inkling2DSparkShortlist {
         eval(self.rows, self.tokens, foldBias, foldWeight, foldScales, foldBiases)
     }
 
+    /// Argmax (first maximum) of one row of listed logits, and its softmax probability after the
+    /// drafter's softcap. The cap bounds every exponent, so one pass without a shift is safe.
+    private static let confidenceKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_draft_confidence",
+        inputNames: ["logits", "tokens", "cap"],
+        outputNames: ["token", "confidence"],
+        source: """
+            const uint tid = thread_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const float c = cap[0];
+            float best = -INFINITY;
+            uint index = 0xFFFFFFFFu;
+            float total = 0.0f;
+            for (uint j = tid; j < uint(COUNT); j += uint(THREADS)) {
+                const float v = float(logits[j]);
+                if (v > best) {
+                    best = v;
+                    index = j;
+                }
+                total += metal::exp(c * metal::tanh(v / c));
+            }
+            const float sgBest = simd_max(best);
+            const uint sgIndex = simd_min(best == sgBest ? index : 0xFFFFFFFFu);
+            const float sgTotal = simd_sum(total);
+            threadgroup float bests[THREADS / 16];
+            threadgroup uint indices[THREADS / 16];
+            threadgroup float totals[THREADS / 16];
+            if (lane == 0) {
+                bests[sg] = sgBest;
+                indices[sg] = sgIndex;
+                totals[sg] = sgTotal;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float b = bests[0];
+                uint i = indices[0];
+                float t = totals[0];
+                for (uint s = 1; s < simdgroups_per_threadgroup; s++) {
+                    if (bests[s] > b || (bests[s] == b && indices[s] < i)) {
+                        b = bests[s];
+                        i = indices[s];
+                    }
+                    t += totals[s];
+                }
+                token[0] = tokens[min(i, uint(COUNT) - 1)];
+                confidence[0] = metal::exp(c * metal::tanh(b / c)) / t;
+            }
+            """)
+
+    /// One row's greedy draft [1] int32 and its probability [1] float32.
+    func draftWithConfidence(base: MLXArray, latent: MLXArray, cap: Float) -> (
+        token: MLXArray, confidence: MLXArray
+    ) {
+        let product = quantizedMM(
+            latent.asType(foldScales.dtype), foldWeight, scales: foldScales, biases: foldBiases,
+            transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
+        let logits = (base + (foldBias + product)).reshaped(-1)
+        let threads = 512
+        let out = Self.confidenceKernel(
+            [logits, tokens, MLXArray([cap])],
+            template: [("COUNT", tokens.dim(0)), ("THREADS", threads)],
+            grid: (threads, 1, 1), threadGroup: (threads, 1, 1),
+            outputShapes: [[1], [1]], outputDTypes: [.int32, .float32])
+        return (out[0], out[1])
+    }
+
     /// Greedy draft ids [B] int32 from the listed base logits [B, M] and the step's latent [B, r].
     func draftTokens(base: MLXArray, latent: MLXArray) -> MLXArray {
         if let fused = Inkling2DSparkModel.foldQ4ArgmaxListed(
