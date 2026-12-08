@@ -200,11 +200,22 @@ enum Inkling2MoEPrefill {
             rows: flat.dim(0), hidden: flat.dim(1), dtype: x.dtype, topK: moe.router.topK,
             gateUp: gateUp, down: down)
         else { return nil }
-        let (indices, weights) = moe.router(flat)
+        let presorted: Bool
+        let indices: MLXArray
+        let weights: MLXArray
+        if let routed = Inkling2ExactFP32.routePrefill(
+            moe.router, flat, sortAscending: Inkling2Diagnostics.routerIndices == nil)
+        {
+            (indices, weights) = routed
+            presorted = Inkling2Diagnostics.routerIndices == nil
+        } else {
+            (indices, weights) = moe.router(flat)
+            presorted = false
+        }
         Inkling2Diagnostics.section?("router", [indices, weights])
         return experts(
             flat, indices: indices, weights: weights, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, presorted: presorted
         ).reshaped(shape)
     }
 
@@ -218,7 +229,7 @@ enum Inkling2MoEPrefill {
             dtype == .bfloat16, let gateUp = Bank(moe.experts.gateUp), let down = Bank(moe.experts.down)
         else { return nil }
         let (b, l, hidden) = (x.dim(0), x.dim(1), x.dim(2))
-        let (kConv, topK, bt) = (conv.kernel, moe.router.topK, 32)
+        let (kConv, topK, bt) = (conv.kernel, moe.router.topK, 16)
         guard b > 0, l > 0, kConv >= 2, kConv <= 8, topK <= 255, conv.weight.size == hidden * kConv,
             hidden % 4 == 0, (bt + kConv - 1) * topK * 8 <= 16_384,
             !((state as? Inkling2EngineStepState)?.capturesPositions ?? false)
@@ -234,7 +245,18 @@ enum Inkling2MoEPrefill {
         }
         let prev = stored ?? constants.dummy(x.dtype)
         guard [.bfloat16, .float16, .float32].contains(conv.weight.dtype) else { return nil }
-        let (indices, weights) = moe.router(flat)
+        let presorted: Bool
+        let indices: MLXArray
+        let weights: MLXArray
+        if let routed = Inkling2ExactFP32.routePrefill(
+            moe.router, flat, sortAscending: Inkling2Diagnostics.routerIndices == nil)
+        {
+            (indices, weights) = routed
+            presorted = Inkling2Diagnostics.routerIndices == nil
+        } else {
+            (indices, weights) = moe.router(flat)
+            presorted = false
+        }
         Inkling2Diagnostics.section?("router", [indices, weights])
         let pairs = b * l * topK
         let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32)).reshaped(pairs)
@@ -245,13 +267,13 @@ enum Inkling2MoEPrefill {
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
         let key = Key(
-            kind: 4, format: (kConv << 4) | (twCode << 1) | (hasPrev ? 1 : 0),
+            kind: 4, format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
             n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
         let launch = launches.launch(key) {
             combinePostMLPKernel.prepare(
                 template: [
                     ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
-                    ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev),
+                    ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
                     ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                 ],
                 grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
@@ -300,7 +322,7 @@ enum Inkling2MoEPrefill {
 
         func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
             let (n, k) = (bank.outputs, bank.inputs)
-            let table = up && useActivationFactors && pairs >= 1024
+            let table = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
                 && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
             let key = Key(
                 kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode, n: n, k: k, experts: experts,
@@ -336,7 +358,7 @@ enum Inkling2MoEPrefill {
     /// The caller checks `covers`.
     static func experts(
         _ x: MLXArray, indices: MLXArray, weights: MLXArray, gateUp: Bank, down: Bank,
-        gateCap: Float, upCap: Float, tile: Tile
+        gateCap: Float, upCap: Float, tile: Tile, presorted: Bool = false
     ) -> MLXArray {
         let (rows, hidden, topK) = (x.dim(0), x.dim(1), indices.dim(1))
         let pairs = rows * topK
@@ -348,10 +370,14 @@ enum Inkling2MoEPrefill {
 
         let tg = min(512, max(32, ((hidden / 8 + 31) / 32) * 32))
         let combine = launches.launch(
-            Key(kind: 3, format: 0, n: hidden, k: 0, experts: 0, topK: topK, rows: rows, tile: tile)
+            Key(
+                kind: 3, format: presorted ? 1 : 0, n: hidden, k: 0, experts: 0, topK: topK,
+                rows: rows, tile: tile)
         ) {
             combineKernel.prepare(
-                template: [("T", x.dtype), ("N", hidden), ("TOPK", topK)],
+                template: [
+                    ("T", x.dtype), ("N", hidden), ("TOPK", topK), ("SORTED_ASC", presorted),
+                ],
                 grid: (tg, rows, 1), threadGroup: (tg, 1, 1),
                 outputShapes: [[rows, hidden]], outputDTypes: [x.dtype])
         }
@@ -454,7 +480,7 @@ inline float up(float z, float cap) {
 }
 """#
 
-    /// The GEMM rounds gate and up to BF16 before applying SwiGLU. Cache the
+    /// The GEMM rounds gate and up to BF16 before activation; cache the two
     /// separate Float32 factors, keeping the final product and BF16 cast intact.
     static let activationTableKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_act_factors", inputNames: ["caps"], outputNames: ["out"],
@@ -464,7 +490,6 @@ const float z = as_type<float>((i & 65535u) << 16);
 out[i] = i < 65536u ? inkling_prefill_act::gate(z, caps[0]) : inkling_prefill_act::up(z, caps[1]);
 """#,
         header: activationHeader)
-
 
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
     /// lists the pairs by ascending expert and `tiles` has one
@@ -793,7 +818,12 @@ const int tid = int(thread_index_in_threadgroup);
 const int nt = int(threads_per_threadgroup.x);
 threadgroup int slots[TOPK];
 threadgroup float rwts[TOPK];
-if (tid == 0) {
+if constexpr (SORTED_ASC) {
+    for (int k = tid; k < TOPK; k += nt) {
+        slots[k] = inv[t * TOPK + k];
+        rwts[k] = wts[t * TOPK + k];
+    }
+} else if (tid == 0) {
     uint e[TOPK];
     int ord[TOPK];
     _Pragma("clang loop unroll(full)")
@@ -864,14 +894,34 @@ const float div = as_type<float>(DIV);
 const int tok0 = max(0, t0 - HM), nSort = tEnd - tok0;
 threadgroup int s_row[(BT + HM) * TOPK];
 threadgroup float s_wt[(BT + HM) * TOPK];
-for (int p = tid; p < nSort * TOPK; p += nt) {
-    const int u = p / TOPK, s = p - u * TOPK, gt = b * L + tok0 + u;
-    const uint myE = idx[gt * TOPK + s];
-    int rank = 0;
-    _Pragma("clang loop unroll(full)")
-    for (int q = 0; q < TOPK; ++q) { const uint eq = idx[gt * TOPK + q]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
-    s_row[u * TOPK + rank] = inv[gt * TOPK + s];
-    s_wt[u * TOPK + rank] = wts[gt * TOPK + s];
+if constexpr (SORTED_ASC) {
+    const int baseTok = (b * L + tok0) * TOPK;
+    const int nPairs = nSort * TOPK;
+    if (((baseTok & 3) == 0) && ((nPairs & 3) == 0)
+        && ((reinterpret_cast<ulong>(inv) & 15ul) == 0ul)
+        && ((reinterpret_cast<ulong>(wts) & 15ul) == 0ul)) {
+        const int nVec4 = nPairs >> 2;
+        for (int p = tid; p < nVec4; p += nt) {
+            const int off = p << 2;
+            *(threadgroup int4*)(s_row + off) = *(const device int4*)(inv + baseTok + off);
+            *(threadgroup float4*)(s_wt + off) = *(const device float4*)(wts + baseTok + off);
+        }
+    } else {
+        for (int p = tid; p < nPairs; p += nt) {
+            s_row[p] = inv[baseTok + p];
+            s_wt[p] = wts[baseTok + p];
+        }
+    }
+} else {
+    for (int p = tid; p < nSort * TOPK; p += nt) {
+        const int u = p / TOPK, s = p - u * TOPK, gt = b * L + tok0 + u;
+        const uint myE = idx[gt * TOPK + s];
+        int rank = 0;
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < TOPK; ++q) { const uint eq = idx[gt * TOPK + q]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
+        s_row[u * TOPK + rank] = inv[gt * TOPK + s];
+        s_wt[u * TOPK + rank] = wts[gt * TOPK + s];
+    }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (n >= N) return;
@@ -890,16 +940,30 @@ if constexpr (KCONV == 4) {
 auto combineTok = [&](int u) -> vec<T, 4> {
     const int base = u * TOPK;
     float4 s = 0.0f;
-    _Pragma("clang loop unroll(full)")
-    for (int k = 0; k < TOPK; ++k) {
-        const vec<T, 4> v = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
-        const float wt = s_wt[base + k];
-        s = s + float4(float(v[0]) * wt, float(v[1]) * wt, float(v[2]) * wt, float(v[3]) * wt);
+    if constexpr (TOPK <= 16) {
+        vec<T, 4> vv[TOPK];
+        float ww[TOPK];
+        _Pragma("clang loop unroll(full)")
+        for (int k = 0; k < TOPK; ++k) {
+            vv[k] = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
+            ww[k] = s_wt[base + k];
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int k = 0; k < TOPK; ++k) {
+            const float wt = ww[k];
+            s = s + float4(float(vv[k][0]) * wt, float(vv[k][1]) * wt, float(vv[k][2]) * wt, float(vv[k][3]) * wt);
+        }
+    } else {
+        for (int k = 0; k < TOPK; ++k) {
+            const vec<T, 4> v = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
+            const float wt = s_wt[base + k];
+            s = s + float4(float(v[0]) * wt, float(v[1]) * wt, float(v[2]) * wt, float(v[3]) * wt);
+        }
     }
     return vec<T, 4>(static_cast<T>(s.x), static_cast<T>(s.y), static_cast<T>(s.z), static_cast<T>(s.w));
 };
 vec<T, 4> win[HM];
-_Pragma("clang loop unroll(full)")
+_Pragma("clang loop unroll(disable)")
 for (int h = 0; h < HM; ++h) {
     const int r = t0 + h;
     win[h] = r < HM ? (HAS_PREV ? *(const device vec<T, 4>*)(prev + size_t(b * HM + r) * N + n) : vec<T, 4>(T(0))) : combineTok(r - HM - tok0);
@@ -1088,7 +1152,6 @@ inline void store(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
         store_one<T, FMT>(ws + row * LDW + c * unit_values<FMT>(), u[j]);
     }
 }
-
 }  // namespace moe
 
 """#

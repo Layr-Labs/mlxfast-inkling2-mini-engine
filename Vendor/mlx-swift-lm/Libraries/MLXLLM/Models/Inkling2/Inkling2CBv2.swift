@@ -564,11 +564,16 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
             }
         }
         Inkling2Diagnostics.step(self, "prefill-built", length)
+        let last = hidden.dim(1) - 1
+        let tail =
+            hidden.dim(1) == 1
+            ? hidden.squeezed(axis: 1)
+            : hidden[0..., last ..< last + 1, 0...].squeezed(axis: 1)
         switch requirement {
         case .evaluationOnly:
-            return hidden[0..., -1, 0 ..< 1]
+            return tail[0..., 0 ..< 1]
         case .lastPositionLogits:
-            return logits(hidden[0..., -1, 0...])
+            return logits(tail)
         }
     }
 }
