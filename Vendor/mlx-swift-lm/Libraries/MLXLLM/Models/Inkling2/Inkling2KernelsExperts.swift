@@ -55,11 +55,11 @@ extension Inkling2Kernels {
     /// Pairs per work item: each threadgroup takes one (expert, chunk of up to
     /// 64 pairs) work item, eight MMA columns per tile.
     static let pairsPerChunk = 64
-    /// NVFP4 decode through a threadgroup byte table (default) or bit
-    /// placement; both give the same exact weights (tests compare them).
-    /// `DARKBLOOM_INKLING2_NVFP4_TABLE=0` uses the bit placement.
+    /// NVFP4 decode through bit placement (default) or a threadgroup byte
+    /// table; both give the same exact weights (tests compare them).
+    /// `DARKBLOOM_INKLING2_NVFP4_TABLE=1` uses the threadgroup byte table.
     nonisolated(unsafe) static var nvfp4Table =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NVFP4_TABLE"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NVFP4_TABLE"] == "1"
     /// Steps with more (row, slot) pairs than this use the `plan` launch
     /// (`DARKBLOOM_INKLING2_PLAN_THRESHOLD` overrides; same bits either way).
     static let planThreshold =
