@@ -60,6 +60,11 @@ enum Inkling2MoEPrefill {
         }
     }
 
+    private static let directPrefillEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_REGISTER_DIRECT"] != "0"
+    private static let directTile = Tile(
+        rows: 64, columns: 128, depth: 64, rowGroups: 1, columnGroups: 4, padding: 0)
+
     /// Bench and test hook: overrides `defaultTile` for the current task.
     @TaskLocal static var tileOverride: Tile? = nil
 
@@ -174,9 +179,23 @@ enum Inkling2MoEPrefill {
             && gateUp.stored(dtype: dtype) && down.stored(dtype: dtype)
     }
 
+    private static func usesDirectPrefill(rows: Int, gateUp: Bank, down: Bank) -> Bool {
+        directPrefillEnabled && Inkling2PrefillStep.active && rows >= 128
+            && tileOverride == nil && envTile == nil && envDownTile == nil
+            && gateUp.inputs == 2304 && gateUp.outputs == 2304 && gateUp.experts == 128
+            && down.inputs == 1152 && down.outputs == 2304 && down.experts == 128
+            && gateUp.format == down.format && (gateUp.format == .nvfp4 || gateUp.format == .mxfp8)
+    }
+
     static func selectTile(
         rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank
     ) -> Tile? {
+        if usesDirectPrefill(rows: rows, gateUp: gateUp, down: down),
+            covers(rows: rows, hidden: hidden, dtype: dtype, topK: topK,
+                   gateUp: gateUp, down: down, tile: directTile)
+        {
+            return directTile
+        }
         let preferred = tileFor(rows: rows, topK: topK, experts: gateUp.experts)
         if covers(rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down, tile: preferred) {
             return preferred
@@ -324,17 +343,23 @@ enum Inkling2MoEPrefill {
             let (n, k) = (bank.outputs, bank.inputs)
             let table = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
                 && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
+            let direct = useTile == directTile && usesDirectPrefill(rows: rows, gateUp: gateUp, down: down)
             let key = Key(
-                kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode, n: n, k: k, experts: experts,
+                kind: (table ? 5 : (up ? 1 : 2)) + (direct ? 16 : 0),
+                format: bank.formatCode, n: n, k: k, experts: experts,
                 topK: topK, rows: rows, tile: useTile)
             let launch = launches.launch(key) {
-                gemmKernel.prepare(
-                    template: [
-                        ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
-                        ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
-                        ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
-                        ("PAD", useTile.padding), ("RELAX", true), ("UP", up), ("TABLE", table),
-                    ],
+                var template: [(String, any KernelTemplateArg)] = [
+                    ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
+                    ("E", experts), ("TOPK", topK), ("BM", useTile.rows),
+                ]
+                if !direct {
+                    template += [("BN", useTile.columns), ("BK", useTile.depth),
+                        ("WM", useTile.rowGroups), ("WN", useTile.columnGroups), ("PAD", useTile.padding)]
+                }
+                template += [("RELAX", true), ("UP", up), ("TABLE", table)]
+                return (direct ? gemmDirectKernel : gemmKernel).prepare(
+                    template: template,
                     grid: (n / useTile.columns * useTile.threads, maximumTiles, 1),
                     threadGroup: (useTile.threads, 1, 1),
                     outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
@@ -581,7 +606,10 @@ for (int row = ntiles + tid; row < MAXT; row += nt) {
     static let gemmKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_gemm",
         inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps"], outputNames: ["out"],
-        source: #"""
+        source: gemmMain + "\n" + gemmEpilogue,
+        header: header + "\n" + activationHeader)
+
+    private static let gemmMain = #"""
 constexpr int NSG = WM * WN;
 constexpr int NT = NSG * 32;
 constexpr int SM = BM / WM;
@@ -785,6 +813,9 @@ for (int kb = 0; kb < KB; kb++) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+"""#
+
+    private static let gemmEpilogue = #"""
 if (vf == 0) return;
 const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
 const float gc = UP && !TABLE ? caps[0] : 1.0f;
@@ -828,8 +859,88 @@ for (int f = 0; f < TM; f++) {
         }
     }
 }
-"""#,
-        header: header + "\n" + activationHeader)
+"""#
+
+    // Register staging adapted from arihantbansal's Yukon 0a438707 (PR 292).
+    private static let gemmDirectKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_gemm_direct",
+        inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps"], outputNames: ["out"],
+        source: gemmDirectMain + "\n" + gemmEpilogue,
+        header: header + "\n" + activationHeader + "\n" + directWeightHeader)
+
+    private static let gemmDirectMain = #"""
+constexpr int BK = 64;
+constexpr int SN = 32;
+constexpr int TN = 2;
+constexpr int TM = BM / 16;
+constexpr int ROW_STRIDE = 16;
+constexpr int KB = K / BK;
+static_assert((FMT == 1 || FMT == 2) && (BM == 32 || BM == 64) && K % BK == 0 && N % 128 == 0,
+              "direct GEMM: NVFP4 or MXFP8, BM 32 or 64");
+const uint lane = thread_index_in_simdgroup;
+const int sn = int(simdgroup_index_in_threadgroup);
+const int item = int(threadgroup_position_in_grid.y);
+const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
+const int expert = tmeta.x;
+if (expert < 0) return;
+const int start = tmeta.y;
+const int count = tmeta.z;
+const int n0 = int(threadgroup_position_in_grid.x) * 128;
+const int r0 = 0;
+const int vf = min(TM, (count + ROW_STRIDE - 1) / ROW_STRIDE);
+const short2 fc = moe::coord(lane);
+// Rows past `count` read the tile's first row; their results are never stored.
+const device T* xbase = x + fc.x;
+uint aoff[TM * 2];
+vec<float, 8> acc[TM][TN];
+_Pragma("clang loop unroll(full)")
+for (int f = 0; f < TM; f++) {
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 2; i++) {
+        const int r = f * ROW_STRIDE + fc.y + i * 8;
+        const int rr = r < count ? r : 0;
+        const int src = UP ? order[start + rr] / TOPK : start + rr;
+        aoff[f * 2 + i] = uint(src) * uint(K);
+    }
+    acc[f][0] = 0.0f;
+    acc[f][1] = 0.0f;
+}
+// The lane's weight rows n0 + 32 sn + fm + {0, 8, 16, 24}.
+const size_t grow = size_t(expert) * N + size_t(n0 + sn * SN + fc.y);
+const device uchar* wr = (const device uchar*)w + grow * size_t(FMT == 1 ? K / 2 : K)
+    + size_t(FMT == 1 ? 8u * (lane & 1u) + 4u * ((lane >> 3) & 1u) : uint(fc.x));
+const device uchar* sr = sc + grow * size_t(FMT == 1 ? K / 16 : K / 32);
+moe::draw_t<FMT> ra, rb;
+moe::dfetch<FMT, K>(ra, wr, sr, 0);
+if (KB > 1) moe::dfetch<FMT, K>(rb, wr, sr, 1);
+// Decode block kb, refill its registers with block kb + 2, then multiply in ascending K.
+auto step = [&](thread moe::draw_t<FMT>& raw, int kb) {
+    vec<T, 8> b[8];
+    moe::ddequant<T, FMT>(raw, b, lane);
+    if (kb + 2 < KB) moe::dfetch<FMT, K>(raw, wr, sr, kb + 2);
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < 4; q++) {
+        const uint k0 = uint(kb * BK + q * 16);
+        _Pragma("clang loop unroll(full)")
+        for (int f = 0; f < TM; f++) {
+            if (f < vf) {
+                vec<T, 8> a;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 2; i++) {
+                    const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0);
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 4; j++) a[i * 4 + j] = v[j];
+                }
+                moe::mma<T, RELAX>(acc[f][0], acc[f][1], a, b[q * 2], b[q * 2 + 1]);
+            }
+        }
+    }
+};
+for (int kb = 0; kb < KB; kb += 2) {
+    step(ra, kb);
+    if (kb + 1 < KB) step(rb, kb + 1);
+}
+"""#
 
     /// Each token's rows times their route weights, summed in FP32 in ascending
     /// expert order from zero, rounded to T. One threadgroup per token sorts
@@ -1176,6 +1287,111 @@ inline void store(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
         const int row = q / UPR;
         const int c = q % UPR;
         store_one<T, FMT>(ws + row * LDW + c * unit_values<FMT>(), u[j]);
+    }
+}
+}  // namespace moe
+
+"""#
+
+    private static let directWeightHeader = #"""
+namespace moe {
+using namespace metal;
+
+// Exact dequant shared by the staged and direct GEMMs (bit-identical weights).
+// NVFP4 E4M3 block scale times 2^22 (undoes e2m1_pair's 2^-14 and the half bias).
+inline float dq_nvfp4_scale(uint sb) {
+    return float(as_type<half>(ushort(((sb & 0x7Fu) << 7) | ((sb & 0x80u) << 8)))) * 4194304.0f;
+}
+
+// Four E2M1 nibbles per 16-bit half of t (k ascending); half h times s[h], as BF16 bits.
+inline void dq_nvfp4_x2(uint t, float2 s, thread uint2& lo, thread uint2& hi) {
+    const float2 a0 = e2m1_pair(t) * s;
+    const float2 a1 = e2m1_pair(t >> 4) * s;
+    const float2 a2 = e2m1_pair(t >> 8) * s;
+    const float2 a3 = e2m1_pair(t >> 12) * s;
+    lo = uint2(pack2(a0.x, a1.x), pack2(a2.x, a3.x));
+    hi = uint2(pack2(a0.y, a1.y), pack2(a2.y, a3.y));
+}
+
+// MXFP8 E8M0 scale as (pre, s). Keep `(v * pre) * s`: pre * s overflows for sb >= 247.
+inline float2 dq_mxfp8_scale(uint sb) {
+    return sb < 247u ? float2(1.0f, as_type<float>((sb + 8u) << 23)) : float2(256.0f, as_type<float>(sb << 23));
+}
+
+// Four E4M3 bytes of w (k ascending) as two T pairs.
+template <typename T>
+inline uint2 dq_mxfp8_x4(uint w, float2 ps) {
+    const float2 a0 = (e4m3_pair(w) * ps.x) * ps.y;
+    const float2 a1 = (e4m3_pair(w >> 8) * ps.x) * ps.y;
+    return uint2(as_type<uint>(vec<T, 2>(static_cast<T>(a0.x), static_cast<T>(a1.x))),
+                 as_type<uint>(vec<T, 2>(static_cast<T>(a0.y), static_cast<T>(a1.y))));
+}
+
+// Direct GEMM: raw bytes of one K block (64) for the lane's rows (t, i) = n0 + 32 sn + fm
+// + 16 t + 8 i. NVFP4: [t][i][sub-block pair] uint (see ddequant) + 4 E4M3 scales;
+// MXFP8: [t][i][sub-block] 4 bytes at k = 16 q + fn + 2 E8M0 scales.
+template <int FMT> struct draw_t { uint w[2][2][4]; uint s[2][2]; };
+template <> struct draw_t<1> { uint w[2][2][2]; uint s[2][2]; };
+
+template <int FMT, int K>
+inline void dfetch(thread draw_t<FMT>& r, const device uchar* wr, const device uchar* sr, int kb) {
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < 2; t++) {
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 2; i++) {
+            const int ro = 16 * t + 8 * i;
+            if constexpr (FMT == 1) {
+                _Pragma("clang loop unroll(full)")
+                for (int p = 0; p < 2; p++) r.w[t][i][p] = *(const device uint*)(wr + ro * (K / 2) + kb * 32 + p * 16);
+                r.s[t][i] = *(const device uint*)(sr + ro * (K / 16) + kb * 4);
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < 4; q++) r.w[t][i][q] = *(const device uint*)(wr + ro * K + kb * 64 + q * 16);
+                r.s[t][i] = *(const device ushort*)(sr + ro * (K / 32) + kb * 2);
+            }
+        }
+    }
+}
+
+// One K block to B fragments: b[2 q + t] = rows (t, i = 0, 1) x k = 16 q + fn .. fn + 3.
+// NVFP4: lane (b3, b0) loaded k 8 b3 .. 8 b3 + 7 of sub-block 2 p + b0; one xor-1 shuffle
+// gives each lane its fn nibbles of sub-block 2 p (low half) and 2 p + 1 (high half).
+template <typename T, int FMT>
+inline void ddequant(thread const draw_t<FMT>& r, thread vec<T, 8>* b, uint lane) {
+    uint2 h[4][2][2];
+    if constexpr (FMT == 1) {
+        const bool odd = (lane & 1u) != 0u;
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < 2; t++) {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 2; i++) {
+                _Pragma("clang loop unroll(full)")
+                for (int p = 0; p < 2; p++) {
+                    const uint u = r.w[t][i][p];
+                    const uint got = simd_shuffle_xor(odd ? (u & 0xFFFFu) : (u >> 16), ushort(1));
+                    const uint piece = odd ? ((u & 0xFFFF0000u) | got) : ((u & 0xFFFFu) | (got << 16));
+                    const uint sw = r.s[t][i] >> (16 * p);
+                    dq_nvfp4_x2(piece, float2(dq_nvfp4_scale(sw & 0xFFu), dq_nvfp4_scale((sw >> 8) & 0xFFu)),
+                                h[2 * p][t][i], h[2 * p + 1][t][i]);
+                }
+            }
+        }
+    } else {
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < 2; t++) {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 2; i++) {
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < 4; q++) {
+                    h[q][t][i] = dq_mxfp8_x4<T>(r.w[t][i][q], dq_mxfp8_scale((r.s[t][i] >> (8 * (q >> 1))) & 0xFFu));
+                }
+            }
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < 4; q++) {
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < 2; t++) b[q * 2 + t] = as_type<vec<T, 8>>(uint4(h[q][t][0], h[q][t][1]));
     }
 }
 }  // namespace moe
