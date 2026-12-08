@@ -132,10 +132,20 @@ template <typename T, typename Op, int N_READS = 4>
     uint32_t offset = current_index;
     const device T* current_in = in + in_idx + current_index * axis_stride;
     T vals[N_READS];
-    for (int i = 0; i < N_READS; i++) {
-      vals[i] = (current_index < axis_size) ? *current_in : T(Op::init);
-      current_index++;
-      current_in += axis_stride;
+    if (axis_stride == 1 && current_index + N_READS <= axis_size && N_READS == 4 &&
+        sizeof(T) <= 4 && !metal::is_same_v<T, bool> &&
+        ((size_t(current_in) & (sizeof(vec<T, 4>) - 1)) == 0)) {
+      const vec<T, 4> v = *reinterpret_cast<const device vec<T, 4>*>(current_in);
+      #pragma unroll
+      for (int i = 0; i < N_READS; i++) {
+        vals[i] = v[i];
+      }
+    } else {
+      for (int i = 0; i < N_READS; i++) {
+        vals[i] = (current_index < axis_size) ? *current_in : T(Op::init);
+        current_index++;
+        current_in += axis_stride;
+      }
     }
     best = op.template reduce_many<N_READS>(best, vals, offset);
   }

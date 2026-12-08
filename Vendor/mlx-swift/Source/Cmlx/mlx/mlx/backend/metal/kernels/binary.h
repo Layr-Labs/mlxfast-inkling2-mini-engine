@@ -60,6 +60,27 @@ template <typename T, typename U, typename Op, int N = WorkPerThread<T>::n>
       c[index + i] = Op()(a[index + i], b[index + i]);
     }
   } else {
+    if constexpr (
+        N > 1 && !is_complex_v<T> && !is_complex_v<U> &&
+        !metal::is_same_v<T, bool> && !metal::is_same_v<U, bool>) {
+      if ((reinterpret_cast<uintptr_t>(a + index) &
+           (sizeof(metal::vec<T, N>) - 1)) == 0 &&
+          (reinterpret_cast<uintptr_t>(b + index) &
+           (sizeof(metal::vec<T, N>) - 1)) == 0 &&
+          (reinterpret_cast<uintptr_t>(c + index) &
+           (sizeof(metal::vec<U, N>) - 1)) == 0) {
+        const auto av =
+            *reinterpret_cast<const device metal::vec<T, N>*>(a + index);
+        const auto bv =
+            *reinterpret_cast<const device metal::vec<T, N>*>(b + index);
+        metal::vec<U, N> cv;
+        for (int i = 0; i < N; ++i) {
+          cv[i] = Op()(av[i], bv[i]);
+        }
+        *reinterpret_cast<device metal::vec<U, N>*>(c + index) = cv;
+        return;
+      }
+    }
     for (int i = 0; i < N; ++i) {
       c[index + i] = Op()(a[index + i], b[index + i]);
     }
@@ -120,6 +141,27 @@ template <typename T, typename U, typename Op, int N = WorkPerThread<T>::n>
       c[offset + i] = Op()(a[offset + i], b[offset + i]);
     }
   } else {
+    if constexpr (
+        N > 1 && !is_complex_v<T> && !is_complex_v<U> &&
+        !metal::is_same_v<T, bool> && !metal::is_same_v<U, bool>) {
+      if ((reinterpret_cast<uintptr_t>(a + offset) &
+           (sizeof(metal::vec<T, N>) - 1)) == 0 &&
+          (reinterpret_cast<uintptr_t>(b + offset) &
+           (sizeof(metal::vec<T, N>) - 1)) == 0 &&
+          (reinterpret_cast<uintptr_t>(c + offset) &
+           (sizeof(metal::vec<U, N>) - 1)) == 0) {
+        const auto av =
+            *reinterpret_cast<const device metal::vec<T, N>*>(a + offset);
+        const auto bv =
+            *reinterpret_cast<const device metal::vec<T, N>*>(b + offset);
+        metal::vec<U, N> cv;
+        for (int i = 0; i < N; ++i) {
+          cv[i] = Op()(av[i], bv[i]);
+        }
+        *reinterpret_cast<device metal::vec<U, N>*>(c + offset) = cv;
+        return;
+      }
+    }
     for (int i = 0; i < N; ++i) {
       c[offset + i] = Op()(a[offset + i], b[offset + i]);
     }

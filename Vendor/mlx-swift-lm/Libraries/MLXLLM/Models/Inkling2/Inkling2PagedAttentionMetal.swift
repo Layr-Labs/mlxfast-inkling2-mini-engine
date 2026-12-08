@@ -207,6 +207,18 @@ enum Inkling2PagedAttentionMetal {
             int lo_first;                 // block-uniform: lowest key of the first row
         };
 
+        template <typename T>
+        inline uint4 load_v4_tile(const device T* row_ptr, uint lane) {
+            const uint slot = ((lane & 8u) >> 2u) | (lane & 1u);
+            const uint4 raw = *reinterpret_cast<const device uint4*>(row_ptr + slot * 8u);
+            const bool bit0 = (lane & 1u) != 0u;
+            const uint2 p1 = simd_shuffle_xor(bit0 ? uint2(raw.x, raw.z) : uint2(raw.y, raw.w), ushort(1));
+            uint4 t = bit0 ? uint4(p1.x, raw.y, p1.y, raw.w) : uint4(raw.x, p1.x, raw.z, p1.y);
+            const bool bit8 = (lane & 8u) != 0u;
+            const uint2 p8 = simd_shuffle_xor(bit8 ? uint2(t.x, t.y) : uint2(t.z, t.w), ushort(8));
+            return bit8 ? uint4(p8.x, p8.y, t.z, t.w) : uint4(t.x, t.y, p8.x, p8.y);
+        }
+
         template <int NF>
         inline void reset_accum(thread float& m, thread float& l, thread frag* o) {
             m = -FLT_MAX;
@@ -614,15 +626,24 @@ enum Inkling2PagedAttentionMetal {
                 constexpr int U = (NF >= QK_U && NF % QK_U == 0) ? QK_U : NF;
                 #pragma clang loop unroll(disable)
                 for (int c0 = 0; c0 < NF; c0 += U) {
+                    vec<T, 2> qva[U];
+                    T k0a[U], k0b[U], k1a[U], k1b[U];
                     _Pragma("clang loop unroll(full)")
                     for (int ci = 0; ci < U; ci++) {
-                        const int c = c0 + ci;
-                        const vec<T, 2> qv = *reinterpret_cast<const device vec<T, 2>*>(qptr + c * 8);
+                        const int off = (c0 + ci) * 8;
+                        qva[ci] = *reinterpret_cast<const device vec<T, 2>*>(qptr + off);
+                        k0a[ci] = kp0_ptr[off];
+                        k0b[ci] = kp0_ptr[off + kstr];
+                        k1a[ci] = kp1_ptr[off];
+                        k1b[ci] = kp1_ptr[off + kstr];
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int ci = 0; ci < U; ci++) {
                         frag qc, kt0, kt1;
-                        set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
-                        set_frag(kt0, float(kp0_ptr[c * 8]), float(kp0_ptr[c * 8 + kstr]));
+                        set_frag(qc, float(qva[ci][0]) * sc_l2e, float(qva[ci][1]) * sc_l2e);
+                        set_frag(kt0, float(k0a[ci]), float(k0b[ci]));
                         simdgroup_multiply_accumulate(s0, qc, kt0, s0);
-                        set_frag(kt1, float(kp1_ptr[c * 8]), float(kp1_ptr[c * 8 + kstr]));
+                        set_frag(kt1, float(k1a[ci]), float(k1b[ci]));
                         simdgroup_multiply_accumulate(s1, qc, kt1, s1);
                     }
                 }
@@ -636,12 +657,13 @@ enum Inkling2PagedAttentionMetal {
                 const device T* k11 = p11 >= qstart ? (kn + (size_t)(p11 - qstart) * dense_stride + fc.y) : (kpage + (size_t)(fc.x + 9) * D + fc.y);
                 #pragma clang loop unroll(disable)
                 for (int c = 0; c < NF; c++) {
-                    const vec<T, 2> qv = *reinterpret_cast<const device vec<T, 2>*>(qptr + c * 8);
+                    const int off = c * 8;
+                    const vec<T, 2> qv = *reinterpret_cast<const device vec<T, 2>*>(qptr + off);
                     frag qc, kt0, kt1;
                     set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
-                    set_frag(kt0, ok00 ? float(k00[c * 8]) : 0.0f, ok01 ? float(k01[c * 8]) : 0.0f);
+                    set_frag(kt0, ok00 ? float(k00[off]) : 0.0f, ok01 ? float(k01[off]) : 0.0f);
                     simdgroup_multiply_accumulate(s0, qc, kt0, s0);
-                    set_frag(kt1, ok10 ? float(k10[c * 8]) : 0.0f, ok11 ? float(k11[c * 8]) : 0.0f);
+                    set_frag(kt1, ok10 ? float(k10[off]) : 0.0f, ok11 ? float(k11[off]) : 0.0f);
                     simdgroup_multiply_accumulate(s1, qc, kt1, s1);
                 }
             }
@@ -652,6 +674,8 @@ enum Inkling2PagedAttentionMetal {
                 frag a2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 const bool all_in = (dbase >= 0 && dbase + 15 + (has_second ? 1 : 0) < REL);
                 const int d_extra = q0 - kp0 + 1;
+                const int d0a = q0 - (kp0 + fc.x), d1a = d0a - 1;
+                const int d0b = d0a - 8, d1b = d0b - 1;
                 constexpr int NKC = (DREL + 7) / 8;
                 _Pragma("clang loop unroll(full)")
                 for (int kc = 0; kc < NKC; kc++) {
@@ -670,12 +694,17 @@ enum Inkling2PagedAttentionMetal {
                     const bool live = (DREL == 16) || (kr < DREL);
                     const device PT* pr = proj + ((DREL == 16) ? kr : min(kr, DREL - 1)) * REL;
                     if (all_in && (DREL == 16 || live)) {
-                        const int d0a = q0 - (kp0 + fc.x);
-                        const int d0b = d0a - 8;
                         frag pfr0, pfr1;
-                        set_frag(pfr0, float(pr[d0a]), float(pr[d0a - 1]));
+                        if (((reinterpret_cast<size_t>(pr + d1a) & (sizeof(vec<PT, 2>) - 1)) == 0)) {
+                            const vec<PT, 2> pv0 = *reinterpret_cast<const device vec<PT, 2>*>(pr + d1a);
+                            const vec<PT, 2> pv1 = *reinterpret_cast<const device vec<PT, 2>*>(pr + d1b);
+                            set_frag(pfr0, float(pv0[1]), float(pv0[0]));
+                            set_frag(pfr1, float(pv1[1]), float(pv1[0]));
+                        } else {
+                            set_frag(pfr0, float(pr[d0a]), float(pr[d1a]));
+                            set_frag(pfr1, float(pr[d0b]), float(pr[d1b]));
+                        }
                         simdgroup_multiply_accumulate(a0, rf, pfr0, a0);
-                        set_frag(pfr1, float(pr[d0b]), float(pr[d0b - 1]));
                         simdgroup_multiply_accumulate(a1, rf, pfr1, a1);
                         if (has_second) {
                             frag pfr2;
@@ -683,8 +712,6 @@ enum Inkling2PagedAttentionMetal {
                             simdgroup_multiply_accumulate(a2, rf, pfr2, a2);
                         }
                     } else {
-                        const int d0a = q0 - (kp0 + fc.x), d1a = d0a - 1;
-                        const int d0b = d0a - 8, d1b = d0b - 1;
                         frag pfr0, pfr1;
                         set_frag(pfr0, (live && uint(d0a) < uint(REL)) ? float(pr[d0a]) : 0.0f,
                                        (live && uint(d1a) < uint(REL)) ? float(pr[d1a]) : 0.0f);
@@ -1832,36 +1859,69 @@ enum Inkling2PagedAttentionMetal {
                         o[ci].thread_elements()[1] *= corr;
                     }
                     if (act == 1) {
-                        const device T* vp0 = vpage + (size_t)fc.y * D + c_base * 8 + fc.x;
-                        const device T* vp1 = vp0 + 8 * D;
-                        float2 va[C_PER_SG], vb[C_PER_SG];
-                        _Pragma("clang loop unroll(full)")
-                        for (int ci = 0; ci < C_PER_SG; ci++) {
-                            va[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));
-                            vb[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));
-                        }
-                        _Pragma("clang loop unroll(full)")
-                        for (int ci = 0; ci < C_PER_SG; ci++) {
-                            ink2::frag vf0, vf1;
-                            ink2::set_frag(vf0, va[ci].x, va[ci].y);
-                            simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
-                            ink2::set_frag(vf1, vb[ci].x, vb[ci].y);
-                            simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                        if constexpr (sizeof(T) == 2 && C_PER_SG == 4) {
+                            const device T* vp0_row = vpage + (size_t)fc.y * D + c_base * 8;
+                            const device T* vp1_row = vp0_row + 8 * D;
+                            const uint4 ta = ink2::load_v4_tile(vp0_row, lane);
+                            const uint4 tb = ink2::load_v4_tile(vp1_row, lane);
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                const float2 va = float2(as_type<vec<T, 2>>(ta[ci]));
+                                const float2 vb = float2(as_type<vec<T, 2>>(tb[ci]));
+                                ink2::frag vf0, vf1;
+                                ink2::set_frag(vf0, va.x, va.y);
+                                simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                                ink2::set_frag(vf1, vb.x, vb.y);
+                                simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                            }
+                        } else {
+                            const device T* vp0 = vpage + (size_t)fc.y * D + c_base * 8 + fc.x;
+                            const device T* vp1 = vp0 + 8 * D;
+                            float2 va[C_PER_SG], vb[C_PER_SG];
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                va[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));
+                                vb[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));
+                            }
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                ink2::frag vf0, vf1;
+                                ink2::set_frag(vf0, va[ci].x, va[ci].y);
+                                simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                                ink2::set_frag(vf1, vb[ci].x, vb[ci].y);
+                                simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                            }
                         }
                     } else {
                         const int kp0 = p * PTOK + pg_slot * S;
                         const int pv0 = kp0 + fc.y, pv1 = pv0 + 8;
                         const bool vok0 = pv0 >= base && pv0 < qstart + L, vok1 = pv1 >= base && pv1 < qstart + L;
-                        const device T* vp0 = (pv0 >= qstart ? (vn + (size_t)(pv0 - qstart) * dense_stride) : (vpage + (size_t)fc.y * D)) + c_base * 8 + fc.x;
-                        const device T* vp1 = (pv1 >= qstart ? (vn + (size_t)(pv1 - qstart) * dense_stride) : (vpage + (size_t)(fc.y + 8) * D)) + c_base * 8 + fc.x;
-                        _Pragma("clang loop unroll(full)")
-                        for (int ci = 0; ci < C_PER_SG; ci++) {
-                            const float2 v0 = vok0 ? float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8)) : float2(0.0f);
-                            ink2::frag vf0; ink2::set_frag(vf0, v0.x, v0.y);
-                            simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
-                            const float2 v1 = vok1 ? float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8)) : float2(0.0f);
-                            ink2::frag vf1; ink2::set_frag(vf1, v1.x, v1.y);
-                            simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                        if constexpr (sizeof(T) == 2 && C_PER_SG == 4) {
+                            const device T* vp0_row = (pv0 >= qstart ? (vn + (size_t)(pv0 - qstart) * dense_stride) : (vpage + (size_t)fc.y * D)) + c_base * 8;
+                            const device T* vp1_row = (pv1 >= qstart ? (vn + (size_t)(pv1 - qstart) * dense_stride) : (vpage + (size_t)(fc.y + 8) * D)) + c_base * 8;
+                            const uint4 ta = vok0 ? ink2::load_v4_tile(vp0_row, lane) : uint4(0u);
+                            const uint4 tb = vok1 ? ink2::load_v4_tile(vp1_row, lane) : uint4(0u);
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                const float2 v0 = vok0 ? float2(as_type<vec<T, 2>>(ta[ci])) : float2(0.0f);
+                                ink2::frag vf0; ink2::set_frag(vf0, v0.x, v0.y);
+                                simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                                const float2 v1 = vok1 ? float2(as_type<vec<T, 2>>(tb[ci])) : float2(0.0f);
+                                ink2::frag vf1; ink2::set_frag(vf1, v1.x, v1.y);
+                                simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                            }
+                        } else {
+                            const device T* vp0 = (pv0 >= qstart ? (vn + (size_t)(pv0 - qstart) * dense_stride) : (vpage + (size_t)fc.y * D)) + c_base * 8 + fc.x;
+                            const device T* vp1 = (pv1 >= qstart ? (vn + (size_t)(pv1 - qstart) * dense_stride) : (vpage + (size_t)(fc.y + 8) * D)) + c_base * 8 + fc.x;
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                const float2 v0 = vok0 ? float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8)) : float2(0.0f);
+                                ink2::frag vf0; ink2::set_frag(vf0, v0.x, v0.y);
+                                simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                                const float2 v1 = vok1 ? float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8)) : float2(0.0f);
+                                ink2::frag vf1; ink2::set_frag(vf1, v1.x, v1.y);
+                                simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                            }
                         }
                     }
                 }
@@ -2188,32 +2248,64 @@ enum Inkling2PagedAttentionMetal {
                         const device T* vbase_p = (act == 3)
                             ? (vn + (size_t)(kp0 - qstart) * dense_stride)
                             : (pages.value_page(tg_page_id[pg_slot]) + head);
-                        const device T* vp0 = vbase_p + (size_t)fc.y * vstr + c_base * 8 + fc.x;
-                        const device T* vp1 = vp0 + (size_t)8 * vstr;
-                        _Pragma("clang loop unroll(full)")
-                        for (int ci = 0; ci < C_PER_SG; ci++) {
-                            const float2 v0 = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));
-                            ink2::frag vf0; ink2::set_frag(vf0, v0.x, v0.y);
-                            simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
-                            const float2 v1 = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));
-                            ink2::frag vf1; ink2::set_frag(vf1, v1.x, v1.y);
-                            simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                        if constexpr (sizeof(T) == 2 && C_PER_SG == 4) {
+                            const device T* vp0_row = vbase_p + (size_t)fc.y * vstr + c_base * 8;
+                            const device T* vp1_row = vp0_row + (size_t)8 * vstr;
+                            const uint4 ta = ink2::load_v4_tile(vp0_row, lane);
+                            const uint4 tb = ink2::load_v4_tile(vp1_row, lane);
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                const float2 va = float2(as_type<vec<T, 2>>(ta[ci]));
+                                const float2 vb = float2(as_type<vec<T, 2>>(tb[ci]));
+                                ink2::frag vf0; ink2::set_frag(vf0, va.x, va.y);
+                                simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                                ink2::frag vf1; ink2::set_frag(vf1, vb.x, vb.y);
+                                simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                            }
+                        } else {
+                            const device T* vp0 = vbase_p + (size_t)fc.y * vstr + c_base * 8 + fc.x;
+                            const device T* vp1 = vp0 + (size_t)8 * vstr;
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                const float2 v0 = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));
+                                ink2::frag vf0; ink2::set_frag(vf0, v0.x, v0.y);
+                                simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                                const float2 v1 = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));
+                                ink2::frag vf1; ink2::set_frag(vf1, v1.x, v1.y);
+                                simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                            }
                         }
                     } else {
                         const int kp0 = p * PTOK + pg_slot * S;
                         const int pv0 = kp0 + fc.y, pv1 = pv0 + 8;
                         const bool vok0 = pv0 >= base && pv0 < qstart + L, vok1 = pv1 >= base && pv1 < qstart + L;
                         const device T* vpage = pages.value_page(tg_page_id[pg_slot]) + head;
-                        const device T* vp0 = (pv0 >= qstart ? (vn + (size_t)(pv0 - qstart) * dense_stride) : (vpage + (size_t)fc.y * D)) + c_base * 8 + fc.x;
-                        const device T* vp1 = (pv1 >= qstart ? (vn + (size_t)(pv1 - qstart) * dense_stride) : (vpage + (size_t)(fc.y + 8) * D)) + c_base * 8 + fc.x;
-                        _Pragma("clang loop unroll(full)")
-                        for (int ci = 0; ci < C_PER_SG; ci++) {
-                            const float2 v0 = vok0 ? float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8)) : float2(0.0f);
-                            ink2::frag vf0; ink2::set_frag(vf0, v0.x, v0.y);
-                            simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
-                            const float2 v1 = vok1 ? float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8)) : float2(0.0f);
-                            ink2::frag vf1; ink2::set_frag(vf1, v1.x, v1.y);
-                            simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                        if constexpr (sizeof(T) == 2 && C_PER_SG == 4) {
+                            const device T* vp0_row = (pv0 >= qstart ? (vn + (size_t)(pv0 - qstart) * dense_stride) : (vpage + (size_t)fc.y * D)) + c_base * 8;
+                            const device T* vp1_row = (pv1 >= qstart ? (vn + (size_t)(pv1 - qstart) * dense_stride) : (vpage + (size_t)(fc.y + 8) * D)) + c_base * 8;
+                            const uint4 ta = vok0 ? ink2::load_v4_tile(vp0_row, lane) : uint4(0u);
+                            const uint4 tb = vok1 ? ink2::load_v4_tile(vp1_row, lane) : uint4(0u);
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                const float2 v0 = vok0 ? float2(as_type<vec<T, 2>>(ta[ci])) : float2(0.0f);
+                                ink2::frag vf0; ink2::set_frag(vf0, v0.x, v0.y);
+                                simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                                const float2 v1 = vok1 ? float2(as_type<vec<T, 2>>(tb[ci])) : float2(0.0f);
+                                ink2::frag vf1; ink2::set_frag(vf1, v1.x, v1.y);
+                                simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                            }
+                        } else {
+                            const device T* vp0 = (pv0 >= qstart ? (vn + (size_t)(pv0 - qstart) * dense_stride) : (vpage + (size_t)fc.y * D)) + c_base * 8 + fc.x;
+                            const device T* vp1 = (pv1 >= qstart ? (vn + (size_t)(pv1 - qstart) * dense_stride) : (vpage + (size_t)(fc.y + 8) * D)) + c_base * 8 + fc.x;
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                const float2 v0 = vok0 ? float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8)) : float2(0.0f);
+                                ink2::frag vf0; ink2::set_frag(vf0, v0.x, v0.y);
+                                simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                                const float2 v1 = vok1 ? float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8)) : float2(0.0f);
+                                ink2::frag vf1; ink2::set_frag(vf1, v1.x, v1.y);
+                                simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                            }
                         }
                     }
                 }
@@ -2766,21 +2858,38 @@ enum Inkling2PagedAttentionMetal {
                         o[ci].thread_elements()[1] *= corr;
                     }
                     if (act == 1) {
-                        const device T* vp0 = vpage + (size_t)fc.y * D + c_base * 8 + fc.x;
-                        const device T* vp1 = vp0 + 8 * D;
-                        float2 va[C_PER_SG], vb[C_PER_SG];
-                        _Pragma("clang loop unroll(full)")
-                        for (int ci = 0; ci < C_PER_SG; ci++) {
-                            va[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));
-                            vb[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));
-                        }
-                        _Pragma("clang loop unroll(full)")
-                        for (int ci = 0; ci < C_PER_SG; ci++) {
-                            ink2::frag vf0, vf1;
-                            ink2::set_frag(vf0, va[ci].x, va[ci].y);
-                            simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
-                            ink2::set_frag(vf1, vb[ci].x, vb[ci].y);
-                            simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                        if constexpr (sizeof(T) == 2 && C_PER_SG == 4) {
+                            const device T* vp0_row = vpage + (size_t)fc.y * D + c_base * 8;
+                            const device T* vp1_row = vp0_row + 8 * D;
+                            const uint4 ta = ink2::load_v4_tile(vp0_row, lane);
+                            const uint4 tb = ink2::load_v4_tile(vp1_row, lane);
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                const float2 va = float2(as_type<vec<T, 2>>(ta[ci]));
+                                const float2 vb = float2(as_type<vec<T, 2>>(tb[ci]));
+                                ink2::frag vf0, vf1;
+                                ink2::set_frag(vf0, va.x, va.y);
+                                simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                                ink2::set_frag(vf1, vb.x, vb.y);
+                                simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                            }
+                        } else {
+                            const device T* vp0 = vpage + (size_t)fc.y * D + c_base * 8 + fc.x;
+                            const device T* vp1 = vp0 + 8 * D;
+                            float2 va[C_PER_SG], vb[C_PER_SG];
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                va[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));
+                                vb[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));
+                            }
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                ink2::frag vf0, vf1;
+                                ink2::set_frag(vf0, va[ci].x, va[ci].y);
+                                simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                                ink2::set_frag(vf1, vb[ci].x, vb[ci].y);
+                                simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                            }
                         }
                     } else {
                         const int kp0 = p * PTOK + pg_slot * S;

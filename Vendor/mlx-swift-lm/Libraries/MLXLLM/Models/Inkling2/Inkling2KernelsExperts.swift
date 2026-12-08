@@ -1649,6 +1649,7 @@ extension Inkling2Kernels {
                     acc[0] = a0;
                     return;
                 }
+                if constexpr (MAXP >= 2) {
                 const uint o1 = (uint(list[1]) / uint(DIV)) * uint(K / 8);
                 if (MAXP == 2 || np == 2) {
                     float a0 = 0.0f, a1 = 0.0f;
@@ -1687,9 +1688,9 @@ extension Inkling2Kernels {
                     const uint o2 = (uint(list[2]) / uint(DIV)) * uint(K / 8);
                     if (MAXP == 3 || np == 3) {
                         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-                        const device uint* x1_0 = (const device uint*)(xb + o0);
-                        const device uint* x1_1 = (const device uint*)(xb + o1);
-                        const device uint* x1_2 = (const device uint*)(xb + o2);
+                        const device uint2* x2_0 = (const device uint2*)(xb + o0);
+                        const device uint2* x2_1 = (const device uint2*)(xb + o1);
+                        const device uint2* x2_2 = (const device uint2*)(xb + o2);
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             const uint4 wv = wq[s];
@@ -1698,16 +1699,24 @@ extension Inkling2Kernels {
                             const float sb_ = ink2_e4m3_shifted(s16 >> 8) * 4194304.0f;
                             const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
                             #pragma clang loop unroll(disable)
-                            for (int j = 0; j < 4; j++) {
-                                const uint sh = j * 8;
-                                const device uint* p0 = x1_0 + s * 16 + j;
-                                const device uint* p1 = x1_1 + s * 16 + j;
-                                const device uint* p2 = x1_2 + s * 16 + j;
+                            for (int h = 0; h < 2; h++) {
+                                const uint sh = h * 16;
+                                const uint r0 = q0 >> sh, r1 = q1 >> sh, r2 = q2 >> sh, r3 = q3 >> sh;
+                                const device uint2* p0 = x2_0 + s * 8 + h;
+                                const device uint2* p1 = x2_1 + s * 8 + h;
+                                const device uint2* p2 = x2_2 + s * 8 + h;
+                                const uint2 u00 = p0[0], u01 = p0[2], u02 = p0[4], u03 = p0[6];
+                                const uint2 u10 = p1[0], u11 = p1[2], u12 = p1[4], u13 = p1[6];
+                                const uint2 u20 = p2[0], u21 = p2[2], u22 = p2[4], u23 = p2[6];
                                 float2 w;
-                                w = ink2e_e2m1_byte<0>(q0 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[0],  a0); a1 = ink2e_fma_f2<T>(w, p1[0],  a1); a2 = ink2e_fma_f2<T>(w, p2[0],  a2);
-                                w = ink2e_e2m1_byte<0>(q1 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[4],  a0); a1 = ink2e_fma_f2<T>(w, p1[4],  a1); a2 = ink2e_fma_f2<T>(w, p2[4],  a2);
-                                w = ink2e_e2m1_byte<0>(q2 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[8],  a0); a1 = ink2e_fma_f2<T>(w, p1[8],  a1); a2 = ink2e_fma_f2<T>(w, p2[8],  a2);
-                                w = ink2e_e2m1_byte<0>(q3 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[12], a0); a1 = ink2e_fma_f2<T>(w, p1[12], a1); a2 = ink2e_fma_f2<T>(w, p2[12], a2);
+                                w = ink2e_e2m1_byte<0>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.x, a0); a1 = ink2e_fma_f2<T>(w, u10.x, a1); a2 = ink2e_fma_f2<T>(w, u20.x, a2);
+                                w = ink2e_e2m1_byte<0>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.x, a0); a1 = ink2e_fma_f2<T>(w, u11.x, a1); a2 = ink2e_fma_f2<T>(w, u21.x, a2);
+                                w = ink2e_e2m1_byte<0>(r2) * sb_; a0 = ink2e_fma_f2<T>(w, u02.x, a0); a1 = ink2e_fma_f2<T>(w, u12.x, a1); a2 = ink2e_fma_f2<T>(w, u22.x, a2);
+                                w = ink2e_e2m1_byte<0>(r3) * sb_; a0 = ink2e_fma_f2<T>(w, u03.x, a0); a1 = ink2e_fma_f2<T>(w, u13.x, a1); a2 = ink2e_fma_f2<T>(w, u23.x, a2);
+                                w = ink2e_e2m1_byte<1>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.y, a0); a1 = ink2e_fma_f2<T>(w, u10.y, a1); a2 = ink2e_fma_f2<T>(w, u20.y, a2);
+                                w = ink2e_e2m1_byte<1>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.y, a0); a1 = ink2e_fma_f2<T>(w, u11.y, a1); a2 = ink2e_fma_f2<T>(w, u21.y, a2);
+                                w = ink2e_e2m1_byte<1>(r2) * sb_; a0 = ink2e_fma_f2<T>(w, u02.y, a0); a1 = ink2e_fma_f2<T>(w, u12.y, a1); a2 = ink2e_fma_f2<T>(w, u22.y, a2);
+                                w = ink2e_e2m1_byte<1>(r3) * sb_; a0 = ink2e_fma_f2<T>(w, u03.y, a0); a1 = ink2e_fma_f2<T>(w, u13.y, a1); a2 = ink2e_fma_f2<T>(w, u23.y, a2);
                             }
                         }
                         acc[0] = a0; acc[accStride] = a1; acc[2 * accStride] = a2;
@@ -1718,10 +1727,10 @@ extension Inkling2Kernels {
                     const uint o2 = (uint(list[2]) / uint(DIV)) * uint(K / 8);
                     const uint o3 = (uint(list[3]) / uint(DIV)) * uint(K / 8);
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    const device uint* x1_0 = (const device uint*)(xb + o0);
-                    const device uint* x1_1 = (const device uint*)(xb + o1);
-                    const device uint* x1_2 = (const device uint*)(xb + o2);
-                    const device uint* x1_3 = (const device uint*)(xb + o3);
+                    const device uint2* x2_0 = (const device uint2*)(xb + o0);
+                    const device uint2* x2_1 = (const device uint2*)(xb + o1);
+                    const device uint2* x2_2 = (const device uint2*)(xb + o2);
+                    const device uint2* x2_3 = (const device uint2*)(xb + o3);
                     uint it = 0u;
                     for (int s = ks; s < K / 32; s += SK, it++) {
                         const uint4 wv = wq[s];
@@ -1730,20 +1739,30 @@ extension Inkling2Kernels {
                         const float sb_ = ink2_e4m3_shifted(s16 >> 8) * 4194304.0f;
                         const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
                         #pragma clang loop unroll(disable)
-                        for (int j = 0; j < 4; j++) {
-                            const uint sh = j * 8;
-                            const device uint* p0 = x1_0 + s * 16 + j;
-                            const device uint* p1 = x1_1 + s * 16 + j;
-                            const device uint* p2 = x1_2 + s * 16 + j;
-                            const device uint* p3 = x1_3 + s * 16 + j;
+                        for (int h = 0; h < 2; h++) {
+                            const uint sh = h * 16;
+                            const uint r0 = q0 >> sh, r1 = q1 >> sh, r2 = q2 >> sh, r3 = q3 >> sh;
+                            const device uint2* p0 = x2_0 + s * 8 + h;
+                            const device uint2* p1 = x2_1 + s * 8 + h;
+                            const device uint2* p2 = x2_2 + s * 8 + h;
+                            const device uint2* p3 = x2_3 + s * 8 + h;
+                            const uint2 u00 = p0[0], u01 = p0[2], u02 = p0[4], u03 = p0[6];
+                            const uint2 u10 = p1[0], u11 = p1[2], u12 = p1[4], u13 = p1[6];
+                            const uint2 u20 = p2[0], u21 = p2[2], u22 = p2[4], u23 = p2[6];
+                            const uint2 u30 = p3[0], u31 = p3[2], u32 = p3[4], u33 = p3[6];
                             float2 w;
-                            w = ink2e_e2m1_byte<0>(q0 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[0],  a0); a1 = ink2e_fma_f2<T>(w, p1[0],  a1); a2 = ink2e_fma_f2<T>(w, p2[0],  a2); a3 = ink2e_fma_f2<T>(w, p3[0],  a3);
-                            w = ink2e_e2m1_byte<0>(q1 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[4],  a0); a1 = ink2e_fma_f2<T>(w, p1[4],  a1); a2 = ink2e_fma_f2<T>(w, p2[4],  a2); a3 = ink2e_fma_f2<T>(w, p3[4],  a3);
-                            w = ink2e_e2m1_byte<0>(q2 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[8],  a0); a1 = ink2e_fma_f2<T>(w, p1[8],  a1); a2 = ink2e_fma_f2<T>(w, p2[8],  a2); a3 = ink2e_fma_f2<T>(w, p3[8],  a3);
-                            w = ink2e_e2m1_byte<0>(q3 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[12], a0); a1 = ink2e_fma_f2<T>(w, p1[12], a1); a2 = ink2e_fma_f2<T>(w, p2[12], a2); a3 = ink2e_fma_f2<T>(w, p3[12], a3);
+                            w = ink2e_e2m1_byte<0>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.x, a0); a1 = ink2e_fma_f2<T>(w, u10.x, a1); a2 = ink2e_fma_f2<T>(w, u20.x, a2); a3 = ink2e_fma_f2<T>(w, u30.x, a3);
+                            w = ink2e_e2m1_byte<0>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.x, a0); a1 = ink2e_fma_f2<T>(w, u11.x, a1); a2 = ink2e_fma_f2<T>(w, u21.x, a2); a3 = ink2e_fma_f2<T>(w, u31.x, a3);
+                            w = ink2e_e2m1_byte<0>(r2) * sb_; a0 = ink2e_fma_f2<T>(w, u02.x, a0); a1 = ink2e_fma_f2<T>(w, u12.x, a1); a2 = ink2e_fma_f2<T>(w, u22.x, a2); a3 = ink2e_fma_f2<T>(w, u32.x, a3);
+                            w = ink2e_e2m1_byte<0>(r3) * sb_; a0 = ink2e_fma_f2<T>(w, u03.x, a0); a1 = ink2e_fma_f2<T>(w, u13.x, a1); a2 = ink2e_fma_f2<T>(w, u23.x, a2); a3 = ink2e_fma_f2<T>(w, u33.x, a3);
+                            w = ink2e_e2m1_byte<1>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.y, a0); a1 = ink2e_fma_f2<T>(w, u10.y, a1); a2 = ink2e_fma_f2<T>(w, u20.y, a2); a3 = ink2e_fma_f2<T>(w, u30.y, a3);
+                            w = ink2e_e2m1_byte<1>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.y, a0); a1 = ink2e_fma_f2<T>(w, u11.y, a1); a2 = ink2e_fma_f2<T>(w, u21.y, a2); a3 = ink2e_fma_f2<T>(w, u31.y, a3);
+                            w = ink2e_e2m1_byte<1>(r2) * sb_; a0 = ink2e_fma_f2<T>(w, u02.y, a0); a1 = ink2e_fma_f2<T>(w, u12.y, a1); a2 = ink2e_fma_f2<T>(w, u22.y, a2); a3 = ink2e_fma_f2<T>(w, u32.y, a3);
+                            w = ink2e_e2m1_byte<1>(r3) * sb_; a0 = ink2e_fma_f2<T>(w, u03.y, a0); a1 = ink2e_fma_f2<T>(w, u13.y, a1); a2 = ink2e_fma_f2<T>(w, u23.y, a2); a3 = ink2e_fma_f2<T>(w, u33.y, a3);
                         }
                     }
                     acc[0] = a0; acc[accStride] = a1; acc[2 * accStride] = a2; acc[3 * accStride] = a3;
+                }
                 }
             }
 
@@ -3141,8 +3160,10 @@ extension Inkling2Kernels {
                     const float sc = xv < 0.0f ? y : 1.0f - y;
                     const int e = nb0 + nl;
                     atomic_store_explicit(&scOut[size_t(c) * E + e], sc, memory_order_relaxed);
-                    atomic_store_explicit(
-                        &selOut[size_t(c) * E + e], sc + bias[e], memory_order_relaxed);
+                    if constexpr (SEL_OUT) {
+                        atomic_store_explicit(
+                            &selOut[size_t(c) * E + e], sc + bias[e], memory_order_relaxed);
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
                 device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
@@ -3175,32 +3196,78 @@ extension Inkling2Kernels {
                     const int row = sg;
                     int e0 = lane, e1 = lane + 32, e2 = lane + 64, e3 = lane + 96;
                     const size_t base = size_t(row) * E;
-                    const float sv0 = atomic_load_explicit(&selOut[base + e0], memory_order_relaxed);
-                    const float sv1 = atomic_load_explicit(&selOut[base + e1], memory_order_relaxed);
-                    const float sv2 = atomic_load_explicit(&selOut[base + e2], memory_order_relaxed);
-                    const float sv3 = atomic_load_explicit(&selOut[base + e3], memory_order_relaxed);
-                    float s0 = metal::isnan(sv0) ? -INFINITY : sv0;
-                    float s1 = metal::isnan(sv1) ? -INFINITY : sv1;
-                    float s2 = metal::isnan(sv2) ? -INFINITY : sv2;
-                    float s3 = metal::isnan(sv3) ? -INFINITY : sv3;
-                    ink2e_cswap(s0, s2, e0, e2);
-                    ink2e_cswap(s1, s3, e1, e3);
-                    ink2e_cswap(s0, s1, e0, e1);
-                    ink2e_cswap(s2, s3, e2, e3);
-                    ink2e_cswap(s1, s2, e1, e2);
+                    float myPk = 0.0f;
                     int myWin = 0;
-                    #pragma clang loop unroll(disable)
-                    for (int k = 0; k < TOPK; k++) {
-                        const float top = simd_max(s0);
-                        const int winner = simd_min(s0 == top ? e0 : E);
-                        if (lane == k) myWin = winner;
-                        if (e0 == winner) {
-                            s0 = s1; e0 = e1; s1 = s2; e1 = e2;
-                            s2 = s3; e2 = e3; s3 = -INFINITY; e3 = E;
+                    if constexpr (SEL_OUT) {
+                        const float sv0 = atomic_load_explicit(&selOut[base + e0], memory_order_relaxed);
+                        const float sv1 = atomic_load_explicit(&selOut[base + e1], memory_order_relaxed);
+                        const float sv2 = atomic_load_explicit(&selOut[base + e2], memory_order_relaxed);
+                        const float sv3 = atomic_load_explicit(&selOut[base + e3], memory_order_relaxed);
+                        float s0 = metal::isnan(sv0) ? -INFINITY : sv0;
+                        float s1 = metal::isnan(sv1) ? -INFINITY : sv1;
+                        float s2 = metal::isnan(sv2) ? -INFINITY : sv2;
+                        float s3 = metal::isnan(sv3) ? -INFINITY : sv3;
+                        ink2e_cswap(s0, s2, e0, e2);
+                        ink2e_cswap(s1, s3, e1, e3);
+                        ink2e_cswap(s0, s1, e0, e1);
+                        ink2e_cswap(s2, s3, e2, e3);
+                        ink2e_cswap(s1, s2, e1, e2);
+                        #pragma clang loop unroll(disable)
+                        for (int k = 0; k < TOPK; k++) {
+                            const float top = simd_max(s0);
+                            const int winner = simd_min(s0 == top ? e0 : E);
+                            if (lane == k) myWin = winner;
+                            if (e0 == winner) {
+                                s0 = s1; e0 = e1; s1 = s2; e1 = e2;
+                                s2 = s3; e2 = e3; s3 = -INFINITY; e3 = E;
+                            }
+                        }
+                        if (lane < TOPK) {
+                            myPk = atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed);
+                        }
+                    } else {
+                        float sc0 = atomic_load_explicit(&scOut[base + e0], memory_order_relaxed);
+                        float sc1 = atomic_load_explicit(&scOut[base + e1], memory_order_relaxed);
+                        float sc2 = atomic_load_explicit(&scOut[base + e2], memory_order_relaxed);
+                        float sc3 = atomic_load_explicit(&scOut[base + e3], memory_order_relaxed);
+                        const float sv0 = sc0 + bias[e0];
+                        const float sv1 = sc1 + bias[e1];
+                        const float sv2 = sc2 + bias[e2];
+                        const float sv3 = sc3 + bias[e3];
+                        float s0 = metal::isnan(sv0) ? -INFINITY : sv0;
+                        float s1 = metal::isnan(sv1) ? -INFINITY : sv1;
+                        float s2 = metal::isnan(sv2) ? -INFINITY : sv2;
+                        float s3 = metal::isnan(sv3) ? -INFINITY : sv3;
+                        #define CSWAP_SC(sa, sb, ea, eb, ca, cb) \
+                            if (sb > sa || (sb == sa && eb < ea)) { \
+                                const float ts = sa; sa = sb; sb = ts; \
+                                const int te = ea; ea = eb; eb = te; \
+                                const float tc = ca; ca = cb; cb = tc; \
+                            }
+                        CSWAP_SC(s0, s2, e0, e2, sc0, sc2)
+                        CSWAP_SC(s1, s3, e1, e3, sc1, sc3)
+                        CSWAP_SC(s0, s1, e0, e1, sc0, sc1)
+                        CSWAP_SC(s2, s3, e2, e3, sc2, sc3)
+                        CSWAP_SC(s1, s2, e1, e2, sc1, sc2)
+                        #undef CSWAP_SC
+                        #pragma clang loop unroll(disable)
+                        for (int k = 0; k < TOPK; k++) {
+                            const float top = simd_max(s0);
+                            const int winner = simd_min(s0 == top ? e0 : E);
+                            const uint winScBits = (e0 == winner) ? as_type<uint>(sc0) : 0u;
+                            const float winSc = as_type<float>(simd_or(winScBits));
+                            if (lane == k) {
+                                myWin = winner;
+                                myPk = winSc;
+                            }
+                            if (e0 == winner) {
+                                s0 = s1; e0 = e1; sc0 = sc1;
+                                s1 = s2; e1 = e2; sc1 = sc2;
+                                s2 = s3; e2 = e3; sc2 = sc3;
+                                s3 = -INFINITY; e3 = E; sc3 = 0.0f;
+                            }
                         }
                     }
-                    const float myPk = (lane < TOPK)
-                        ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
                     float total = simd_shuffle(myPk, 0);
                     #pragma unroll
                     for (int k = 1; k < TOPK; k++) {
@@ -3316,7 +3383,9 @@ extension Inkling2Kernels {
                         const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
                         score[j] = xv < 0.0f ? y : 1.0f - y;
                         const float sv = score[j] + bias[e];
-                        selection[size_t(row) * E + e] = sv;
+                        if constexpr (SEL_OUT) {
+                            selection[size_t(row) * E + e] = sv;
+                        }
                         sel[j] = metal::isnan(sv) ? -INFINITY : sv;
                     } else {
                         score[j] = 0.0f;
@@ -3650,16 +3719,19 @@ extension Inkling2Kernels {
             && niter >= 1 && niter <= 9 && topK <= 32 && exact
         {
             let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+            let selOut = Inkling2Diagnostics.routerSelection != nil
             var key = LaunchKey(
                 kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
             key.d = 1 + 16 + 100 * slot
             key.e = 1
+            key.f = selOut ? 1 : 0
             let launch = launches.launch(key) {
                 routerFusedMultiKernel.prepare(
                     template: [
                         ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
                         ("TOPK", topK), ("OPG", 8), ("NT", 256), ("SLOT", slot), ("ROWS", 1),
                         ("ITEMS", 1), ("PLAN_ON", false), ("MMA_BURST", true),
+                        ("SEL_OUT", selOut),
                     ],
                     grid: (experts / 8 * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[1, topK], [1, topK], [1, experts], [1, experts], [1], [1]],
@@ -3726,16 +3798,19 @@ extension Inkling2Kernels {
         let pairs = rows * topK
         let planOn = pairs <= pairsPerChunk
         let slots = expertSlots(experts: experts, pairs: pairs)
+        let selOut = Inkling2Diagnostics.routerSelection != nil
         var key = LaunchKey(
             kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
         key.d = (mmaBurst ? 1 : 0) + 2 * opg + 100 * slot
         key.e = rows
+        key.f = selOut ? 1 : 0
         let launch = launches.launch(key) {
             routerFusedMultiKernel.prepare(
                 template: [
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
                     ("TOPK", topK), ("OPG", opg), ("NT", threads), ("SLOT", slot), ("ROWS", rows),
                     ("ITEMS", slots), ("PLAN_ON", planOn), ("MMA_BURST", mmaBurst),
+                    ("SEL_OUT", selOut),
                 ],
                 grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [

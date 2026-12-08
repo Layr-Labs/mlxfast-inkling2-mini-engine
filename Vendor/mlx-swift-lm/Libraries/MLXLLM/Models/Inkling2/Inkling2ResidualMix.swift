@@ -298,51 +298,100 @@ if (q+1<NQ) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     /// Single-launch factored loop messages for an entire pass (`1` launch vs `12` `residual_mix_s2`,
-    /// 0-ULP bit-identical to `make(states: 2)` `T=256, SIMDS=8, PER=9`).
+    /// 0-ULP bit-identical to `make(states: 2)` `T=256, SIMDS=8, PER=9`). `BM = 2` shares each
+    /// query row across 2 token rows via coalesced `uint4`/`float4` threadgroup staging, aliasing
+    /// `ts4` and `tq4` in one `9 KiB` `tq4` buffer (`14.2 -> 9.7 KiB` TG SRAM).
     private static let prepareLoopMsgsKernel = MLXFast.metalKernel(
         name: "inkling2_prepare_loop_msgs",
         inputNames: ["s0", "s1", "queries"], outputNames: ["inv0", "inv1", "out_w"],
         source: #"""
-constexpr int T=256, PER=(H+T-1)/T, SIMDS=T/32;
+constexpr int T=256, PER=(H+T-1)/T, SIMDS=T/32, BM=2;
 constexpr float EPS=1e-6f; const float SCALE=1.0f/sqrt(float(H));
-threadgroup float stat[2*SIMDS], partial[NQ*2*SIMDS];
-const int row=int(threadgroup_position_in_grid.y), M=int(threadgroups_per_grid.y);
+threadgroup float stat[2*BM*SIMDS], qstat[2*2*BM*SIMDS];
+threadgroup float4 tq4[H/4];
+threadgroup uint4* ts4=(threadgroup uint4*)tq4;
+const threadgroup bfloat* ts=(const threadgroup bfloat*)tq4;
+const threadgroup float* tq=(const threadgroup float*)tq4;
+const int row0=int(threadgroup_position_in_grid.y)*BM, M=int(s0_shape[0]);
+const bool has1=(row0+1<M);
 const uint tid=thread_position_in_threadgroup.x;
 const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
-const size_t base=size_t(row)*H;
-float v0[PER], v1[PER]; float ss0=0.0f, ss1=0.0f;
-for (int j=0; j<PER; ++j) {
-    const int h=int(tid)+j*T;
-    const float a=h<H?float(s0[base+h]):0.0f, b=h<H?float(s1[base+h]):0.0f;
-    v0[j]=a; ss0=fma(a,a,ss0); v1[j]=b; ss1=fma(b,b,ss1);
-}
-ss0=simd_sum(ss0); ss1=simd_sum(ss1);
-if (lane==0) { stat[simd]=ss0; stat[SIMDS+simd]=ss1; }
+const device uint4* s04_0=(const device uint4*)(s0+size_t(row0)*H);
+const device uint4* s14_0=(const device uint4*)(s1+size_t(row0)*H);
+const device uint4* s04_1=has1?(const device uint4*)(s0+size_t(row0+1)*H):s04_0;
+const device uint4* s14_1=has1?(const device uint4*)(s1+size_t(row0+1)*H):s14_0;
+float v0[BM][PER], v1[BM][PER];
+float ss0_0=0.0f, ss1_0=0.0f, ss0_1=0.0f, ss1_1=0.0f;
+for (uint k=tid; k<uint(H/8); k+=T) ts4[k]=s04_0[k];
 threadgroup_barrier(mem_flags::mem_threadgroup);
-float tot0=0.0f, tot1=0.0f;
-for (int g=0; g<SIMDS; ++g) { tot0+=stat[g]; tot1+=stat[SIMDS+g]; }
-const float is0=rsqrt(tot0/float(H)+EPS), is1=rsqrt(tot1/float(H)+EPS);
-if (tid==0) { inv0[row]=is0; inv1[row]=is1; }
-for (int j=0; j<PER; ++j) { v0[j]*=is0; v1[j]*=is1; }
+for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; const float a=h<H?float(ts[h]):0.0f; v0[0][j]=a; ss0_0=fma(a,a,ss0_0); }
+if (has1) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k=tid; k<uint(H/8); k+=T) ts4[k]=s04_1[k];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; const float a=h<H?float(ts[h]):0.0f; v0[1][j]=a; ss0_1=fma(a,a,ss0_1); }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint k=tid; k<uint(H/8); k+=T) ts4[k]=s14_0[k];
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; const float b=h<H?float(ts[h]):0.0f; v1[0][j]=b; ss1_0=fma(b,b,ss1_0); }
+if (has1) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k=tid; k<uint(H/8); k+=T) ts4[k]=s14_1[k];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; const float b=h<H?float(ts[h]):0.0f; v1[1][j]=b; ss1_1=fma(b,b,ss1_1); }
+}
+ss0_0=simd_sum(ss0_0); ss1_0=simd_sum(ss1_0);
+if (lane==0) { stat[0*SIMDS+simd]=ss0_0; stat[1*SIMDS+simd]=ss1_0; }
+if (has1) {
+    ss0_1=simd_sum(ss0_1); ss1_1=simd_sum(ss1_1);
+    if (lane==0) { stat[2*SIMDS+simd]=ss0_1; stat[3*SIMDS+simd]=ss1_1; }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float is0[BM], is1[BM];
+{
+    float t0=0.0f, t1=0.0f;
+    for (int g=0; g<SIMDS; ++g) { t0+=stat[0*SIMDS+g]; t1+=stat[1*SIMDS+g]; }
+    is0[0]=rsqrt(t0/float(H)+EPS); is1[0]=rsqrt(t1/float(H)+EPS);
+    if (tid==0) { inv0[row0]=is0[0]; inv1[row0]=is1[0]; }
+    for (int j=0; j<PER; ++j) { v0[0][j]*=is0[0]; v1[0][j]*=is1[0]; }
+}
+if (has1) {
+    float t0=0.0f, t1=0.0f;
+    for (int g=0; g<SIMDS; ++g) { t0+=stat[2*SIMDS+g]; t1+=stat[3*SIMDS+g]; }
+    is0[1]=rsqrt(t0/float(H)+EPS); is1[1]=rsqrt(t1/float(H)+EPS);
+    if (tid==0) { inv0[row0+1]=is0[1]; inv1[row0+1]=is1[1]; }
+    for (int j=0; j<PER; ++j) { v0[1][j]*=is0[1]; v1[1][j]*=is1[1]; }
+}
 _Pragma("clang loop unroll(disable)")
 for (int q=0; q<NQ; ++q) {
-    float a0=0.0f, a1=0.0f;
+    const device float4* q4=(const device float4*)(queries+size_t(q)*H);
+    for (uint k=tid; k<uint(H/4); k+=T) tq4[k]=q4[k];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float a0_0=0.0f, a1_0=0.0f, a0_1=0.0f, a1_1=0.0f;
     for (int j=0; j<PER; ++j) {
-        const int h=int(tid)+j*T; const float qv=h<H?queries[size_t(q)*H+h]:0.0f;
-        a0=fma(v0[j],qv,a0); a1=fma(v1[j],qv,a1);
+        const int h=int(tid)+j*T; const float qv=h<H?tq[h]:0.0f;
+        a0_0=fma(v0[0][j],qv,a0_0); a1_0=fma(v1[0][j],qv,a1_0);
+        if (has1) { a0_1=fma(v0[1][j],qv,a0_1); a1_1=fma(v1[1][j],qv,a1_1); }
     }
-    a0=simd_sum(a0); a1=simd_sum(a1);
-    if (lane==0) { partial[(q*2+0)*SIMDS+simd]=a0; partial[(q*2+1)*SIMDS+simd]=a1; }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (int(tid)<NQ) {
-    float sc0=0.0f, sc1=0.0f;
-    for (int g=0; g<SIMDS; ++g) { sc0+=partial[(tid*2+0)*SIMDS+g]; sc1+=partial[(tid*2+1)*SIMDS+g]; }
-    sc0*=SCALE; sc1*=SCALE; const float top=max(sc0,sc1);
-    sc0=exp(sc0-top); sc1=exp(sc1-top); const float sm=sc0+sc1;
-    const int lay=int(tid)>>2, qq=int(tid)&3;
-    const size_t o=((size_t(lay)*M+row)*4+qq)*2;
-    out_w[o+0]=sc0/sm; out_w[o+1]=sc1/sm;
+    const int qb=(q&1)*(2*BM*SIMDS);
+    a0_0=simd_sum(a0_0); a1_0=simd_sum(a1_0);
+    if (lane==0) { qstat[qb+0*SIMDS+simd]=a0_0; qstat[qb+1*SIMDS+simd]=a1_0; }
+    if (has1) {
+        a0_1=simd_sum(a0_1); a1_1=simd_sum(a1_1);
+        if (lane==0) { qstat[qb+2*SIMDS+simd]=a0_1; qstat[qb+3*SIMDS+simd]=a1_1; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid)<(has1?2:1)) {
+        const int r=int(tid);
+        float sc0=0.0f, sc1=0.0f;
+        for (int g=0; g<SIMDS; ++g) { sc0+=qstat[qb+(r*2+0)*SIMDS+g]; sc1+=qstat[qb+(r*2+1)*SIMDS+g]; }
+        sc0*=SCALE; sc1*=SCALE; const float top=max(sc0,sc1);
+        sc0=exp(sc0-top); sc1=exp(sc1-top); const float sm=sc0+sc1;
+        const int lay=q>>2, qq=q&3;
+        const size_t o=((size_t(lay)*M+(row0+r))*4+qq)*2;
+        out_w[o+0]=sc0/sm; out_w[o+1]=sc1/sm;
+    }
 }
 """#,
         ensureRowContiguous: true
@@ -363,7 +412,7 @@ if (int(tid)<NQ) {
         let launch = kernels.launch(key) {
             prepareLoopMsgsKernel.prepare(
                 template: [("H", hidden), ("NQ", nq)],
-                grid: (threads, rows, 1), threadGroup: (threads, 1, 1),
+                grid: (threads, (rows + 1) / 2, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[rows], [rows], [loopLayers, rows, 4, 2]],
                 outputDTypes: [.float32, .float32, .float32])
         }
@@ -629,37 +678,61 @@ if (i<H) { op[i]=static_cast<OutT>(xh[j]*ih); op[H+i]=static_cast<OutT>(xm[j]*im
 
     /// 0-ULP bit-identical `T=256, SIMDS=8, PER=9` gate input reading factored `(s0, s1, inv0, inv1, mw)` directly
     /// (4x less message DRAM traffic than reading `[M, 4, H]` FP32, 0 B spill on `g17s` & `g15d`).
+    /// Aliases `{ts04, ts14}` and `th4`/`outb` inside one `9 KiB` buffer (`18.5 -> 9.3 KiB` -> 3x occupancy).
     private static let kernelFactored1 = MLXFast.metalKernel(
         name: "inkling2_gate_input_fact1",
         inputNames: ["h", "s0", "s1", "inv0", "inv1", "mw"], outputNames: ["out"],
         source: #"""
 constexpr int T=256, PER=(H+T-1)/T, SIMDS=T/32;
 threadgroup float stat[2*SIMDS];
+threadgroup float4 th4[H/4];
+threadgroup uint4* ts04=(threadgroup uint4*)th4;
+threadgroup uint4* ts14=ts04+(H/8);
+const threadgroup float* th=(const threadgroup float*)th4;
+const threadgroup bfloat* ts0=(const threadgroup bfloat*)ts04;
+const threadgroup bfloat* ts1=(const threadgroup bfloat*)ts14;
 const uint row=threadgroup_position_in_grid.y, tid=thread_position_in_threadgroup.x;
 const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
 const size_t base=size_t(row)*H, ob=size_t(row)*2*H;
+const device uint4* s04=(const device uint4*)(s0+base);
+const device uint4* s14=(const device uint4*)(s1+base);
+for (uint k=tid; k<uint(H/8); k+=T) { ts04[k]=s04[k]; ts14[k]=s14[k]; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
 const float i0=inv0[row], i1=inv1[row], w0=mw[(row*4+QIDX)*2+0], w1=mw[(row*4+QIDX)*2+1];
-float xh[PER], xm[PER]; float sh=0.0f, sm=0.0f;
+float xm[PER]; float sm=0.0f;
 for (int j=0; j<PER; ++j) {
     const int i=int(tid)+j*T;
-    const float hv=i<H?h[base+i]:0.0f;
     float mv=0.0f;
     if (i<H) {
-        const float v0=float(s0[base+i])*i0, v1=float(s1[base+i])*i1;
+        const float v0=float(ts0[i])*i0, v1=float(ts1[i])*i1;
         mv=fma(w0,v0,mv); mv=fma(w1,v1,mv);
     }
-    xh[j]=hv; xm[j]=mv;
-    sh=fma(hv,hv,sh); sm=fma(mv,mv,sm);
+    xm[j]=mv; sm=fma(mv,mv,sm);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const device float4* h4=(const device float4*)(h+base);
+for (uint k=tid; k<uint(H/4); k+=T) th4[k]=h4[k];
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float xh[PER]; float sh=0.0f;
+for (int j=0; j<PER; ++j) {
+    const int i=int(tid)+j*T;
+    const float hv=i<H?th[i]:0.0f;
+    xh[j]=hv; sh=fma(hv,hv,sh);
 }
 sh=simd_sum(sh); sm=simd_sum(sm);
 if (lane==0) { stat[simd]=sh; stat[SIMDS+simd]=sm; }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-float th=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { th+=stat[g]; tm+=stat[SIMDS+g]; }
-const float ih=rsqrt(th/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
+float ths=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { ths+=stat[g]; tm+=stat[SIMDS+g]; }
+const float ih=rsqrt(ths/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
+threadgroup bfloat* outb=(threadgroup bfloat*)th4;
 for (int j=0; j<PER; ++j) {
     const int i=int(tid)+j*T;
-    if (i<H) { out[ob+i]=bfloat(xh[j]*ih); out[ob+H+i]=bfloat(xm[j]*im); }
+    if (i<H) { outb[i]=bfloat(xh[j]*ih); outb[H+i]=bfloat(xm[j]*im); }
 }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+device uint4* out4=(device uint4*)(out+ob);
+const threadgroup uint4* outb4=(const threadgroup uint4*)th4;
+for (uint k=tid; k<uint(H/4); k+=T) out4[k]=outb4[k];
 """#,
         ensureRowContiguous: true
     )
@@ -670,24 +743,40 @@ for (int j=0; j<PER; ++j) {
         source: #"""
 constexpr int T=256, PER=(H+T-1)/T, SIMDS=T/32;
 threadgroup float stat[4*SIMDS];
+threadgroup float4 th4[H/4];
+threadgroup uint4* ts04=(threadgroup uint4*)th4;
+threadgroup uint4* ts14=ts04+(H/8);
+const threadgroup float* th=(const threadgroup float*)th4;
+const threadgroup bfloat* ts0=(const threadgroup bfloat*)ts04;
+const threadgroup bfloat* ts1=(const threadgroup bfloat*)ts14;
 const uint row=threadgroup_position_in_grid.y, tid=thread_position_in_threadgroup.x;
 const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
 const size_t base=size_t(row)*H, ob=size_t(row)*2*H;
+const device uint4* s04=(const device uint4*)(s0+base);
+const device uint4* s14=(const device uint4*)(s1+base);
+for (uint k=tid; k<uint(H/8); k+=T) { ts04[k]=s04[k]; ts14[k]=s14[k]; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
 const float i0=inv0[row], i1=inv1[row];
 float v0[PER], v1[PER];
 for (int j=0; j<PER; ++j) {
     const int i=int(tid)+j*T;
-    v0[j]=i<H?(float(s0[base+i])*i0):0.0f;
-    v1[j]=i<H?(float(s1[base+i])*i1):0.0f;
+    v0[j]=i<H?(float(ts0[i])*i0):0.0f;
+    v1[j]=i<H?(float(ts1[i])*i1):0.0f;
 }
+threadgroup_barrier(mem_flags::mem_threadgroup);
 device bfloat* outs[3]={o0,o1,o2};
 if constexpr (SHARED_H) {
+    const device float4* h4=(const device float4*)(h+base);
+    for (uint k=tid; k<uint(H/4); k+=T) th4[k]=h4[k];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float xh[PER]; float sh=0.0f;
-    for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; xh[j]=i<H?h[base+i]:0.0f; sh=fma(xh[j],xh[j],sh); }
+    for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; xh[j]=i<H?th[i]:0.0f; sh=fma(xh[j],xh[j],sh); }
     sh=simd_sum(sh); if (lane==0) stat[simd]=sh; threadgroup_barrier(mem_flags::mem_threadgroup);
-    float th=0.0f; for (int g=0; g<SIMDS; ++g) th+=stat[g];
-    const float ih=rsqrt(th/float(H)+1e-6f);
+    float ths=0.0f; for (int g=0; g<SIMDS; ++g) ths+=stat[g];
+    const float ih=rsqrt(ths/float(H)+1e-6f);
     bfloat rh[PER]; for (int j=0; j<PER; ++j) rh[j]=bfloat(xh[j]*ih);
+    threadgroup bfloat* outb=(threadgroup bfloat*)th4;
+    const threadgroup uint4* outb4=(const threadgroup uint4*)th4;
     for (int q=0; q<3; ++q) {
         const float w0=mw[(row*4+q)*2+0], w1=mw[(row*4+q)*2+1];
         float xm[PER]; float sm=0.0f;
@@ -698,17 +787,25 @@ if constexpr (SHARED_H) {
         sm=simd_sum(sm); if (lane==0) stat[(q+1)*SIMDS+simd]=sm; threadgroup_barrier(mem_flags::mem_threadgroup);
         float tm=0.0f; for (int g=0; g<SIMDS; ++g) tm+=stat[(q+1)*SIMDS+g];
         const float im=rsqrt(tm/float(H)+1e-6f);
-        device bfloat* op=outs[q]+ob;
-        for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { op[i]=rh[j]; op[H+i]=bfloat(xm[j]*im); } }
+        for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { outb[i]=rh[j]; outb[H+i]=bfloat(xm[j]*im); } }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device uint4* op4=(device uint4*)(outs[q]+ob);
+        for (uint k=tid; k<uint(H/4); k+=T) op4[k]=outb4[k];
+        if (q<2) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 } else {
+    threadgroup bfloat* outb=(threadgroup bfloat*)th4;
+    const threadgroup uint4* outb4=(const threadgroup uint4*)th4;
     for (int q=0; q<3; ++q) {
         const size_t hb=(size_t(row)*3+q)*H;
+        const device float4* hq4=(const device float4*)(h+hb);
+        for (uint k=tid; k<uint(H/4); k+=T) th4[k]=hq4[k];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         const float w0=mw[(row*4+q)*2+0], w1=mw[(row*4+q)*2+1];
         float xh[PER], xm[PER]; float sh=0.0f, sm=0.0f;
         for (int j=0; j<PER; ++j) {
             const int i=int(tid)+j*T;
-            const float hv=i<H?h[hb+i]:0.0f;
+            const float hv=i<H?th[i]:0.0f;
             float mv=0.0f; mv=fma(w0,v0[j],mv); mv=fma(w1,v1[j],mv);
             xh[j]=hv; xm[j]=mv;
             sh=fma(hv,hv,sh); sm=fma(mv,mv,sm);
@@ -717,10 +814,13 @@ if constexpr (SHARED_H) {
         const int sb=(q&1)*2*SIMDS;
         if (lane==0) { stat[sb+simd]=sh; stat[sb+SIMDS+simd]=sm; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float th=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { th+=stat[sb+g]; tm+=stat[sb+SIMDS+g]; }
-        const float ih=rsqrt(th/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
-        device bfloat* op=outs[q]+ob;
-        for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { op[i]=bfloat(xh[j]*ih); op[H+i]=bfloat(xm[j]*im); } }
+        float ths=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { ths+=stat[sb+g]; tm+=stat[sb+SIMDS+g]; }
+        const float ih=rsqrt(ths/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
+        for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { outb[i]=bfloat(xh[j]*ih); outb[H+i]=bfloat(xm[j]*im); } }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device uint4* op4=(device uint4*)(outs[q]+ob);
+        for (uint k=tid; k<uint(H/4); k+=T) op4[k]=outb4[k];
+        if (q<2) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 """#,
