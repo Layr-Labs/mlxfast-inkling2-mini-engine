@@ -1248,46 +1248,78 @@ public final class Inkling2DSparkModel: Module {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int t0 = tStart; t0 < tEnd; t0 += BK) {
             const int tileLen = min(BK, tEnd - t0);
-            for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
-                const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
-                uint4 val = uint4(0u);
-                if (t < tEnd) {
-                    const bool inCtx = t < ctxLen;
-                    val = *((const device uint4*)(inCtx ? (ctxK + ctxOffH + size_t(startSlot + t) * D + d8)
-                                                        : (blkK + blkOffH + size_t(t - ctxLen) * D + d8)));
-                }
-                *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool direct0 = (tileLen == 8 || tileLen == 16) && ((t0 + 8 <= ctxLen) || (t0 >= ctxLen));
+            const bool direct1 = (tileLen == 16) && ((t0 + 16 <= ctxLen) || (t0 + 8 >= ctxLen));
+            const bool directTile = direct0 && (tileLen == 8 || direct1);
             simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             const device bfloat16_t* qPtr = q + size_t(qh) * BLOCK * D + dh * 64u;
-            #pragma clang loop unroll(disable)
-            for (int c = 0; c < 8; c++) {
-                simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
-                if constexpr (Q_ROWS == 8) {
-                    simdgroup_load(qm, qPtr + c * 8, D);
-                } else {
-                    qm.thread_elements()[0] = qRowPtr[c * 8];
-                    qm.thread_elements()[1] = qRowPtr[c * 8 + 1];
+            if (directTile) {
+                const device bfloat16_t* kPtr0 = (t0 < ctxLen)
+                    ? (ctxK + ctxOffH + size_t(startSlot + t0) * D + dh * 64u)
+                    : (blkK + blkOffH + size_t(t0 - ctxLen) * D + dh * 64u);
+                const device bfloat16_t* kPtr1 = direct1
+                    ? ((t0 + 8 < ctxLen)
+                        ? (ctxK + ctxOffH + size_t(startSlot + t0 + 8) * D + dh * 64u)
+                        : (blkK + blkOffH + size_t(t0 + 8 - ctxLen) * D + dh * 64u))
+                    : kPtr0;
+                #pragma clang loop unroll(disable)
+                for (int c = 0; c < 8; c++) {
+                    simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
+                    if constexpr (Q_ROWS == 8) {
+                        simdgroup_load(qm, qPtr + c * 8, D);
+                    } else {
+                        qm.thread_elements()[0] = qRowPtr[c * 8];
+                        qm.thread_elements()[1] = qRowPtr[c * 8 + 1];
+                    }
+                    simdgroup_load(k0, kPtr0 + c * 8, D, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s0, qm, k0, s0);
+                    if (direct1) {
+                        simdgroup_load(k1, kPtr1 + c * 8, D, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(s1, qm, k1, s1);
+                    }
                 }
-                simdgroup_load(k0, tgKV + dh * 64u + c * 8, D, ulong2(0, 0), true);
-                simdgroup_load(k1, tgKV + 8 * D + dh * 64u + c * 8, D, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(s0, qm, k0, s0);
-                simdgroup_multiply_accumulate(s1, qm, k1, s1);
+            } else {
+                for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
+                    const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
+                    uint4 val = uint4(0u);
+                    if (t < tEnd) {
+                        const bool inCtx = t < ctxLen;
+                        val = *((const device uint4*)(inCtx ? (ctxK + ctxOffH + size_t(startSlot + t) * D + d8)
+                                                            : (blkK + blkOffH + size_t(t - ctxLen) * D + d8)));
+                    }
+                    *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma clang loop unroll(disable)
+                for (int c = 0; c < 8; c++) {
+                    simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
+                    if constexpr (Q_ROWS == 8) {
+                        simdgroup_load(qm, qPtr + c * 8, D);
+                    } else {
+                        qm.thread_elements()[0] = qRowPtr[c * 8];
+                        qm.thread_elements()[1] = qRowPtr[c * 8 + 1];
+                    }
+                    simdgroup_load(k0, tgKV + dh * 64u + c * 8, D, ulong2(0, 0), true);
+                    simdgroup_load(k1, tgKV + 8 * D + dh * 64u + c * 8, D, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s0, qm, k0, s0);
+                    simdgroup_multiply_accumulate(s1, qm, k1, s1);
+                }
             }
             threadgroup float* myS = tgS + (dh * GQA + qIdx) * BLOCK * BK;
             simdgroup_store(s0, myS, BK); simdgroup_store(s1, myS + 8, BK);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
-                const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
-                uint4 val = uint4(0u);
-                if (t < tEnd) {
-                    const bool inCtx = t < ctxLen;
-                    val = *((const device uint4*)(inCtx ? (ctxV + ctxOffH + size_t(startSlot + t) * D + d8)
-                                                        : (blkV + blkOffH + size_t(t - ctxLen) * D + d8)));
+            if (!directTile) {
+                for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
+                    const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
+                    uint4 val = uint4(0u);
+                    if (t < tEnd) {
+                        const bool inCtx = t < ctxLen;
+                        val = *((const device uint4*)(inCtx ? (ctxV + ctxOffH + size_t(startSlot + t) * D + d8)
+                                                            : (blkV + blkOffH + size_t(t - ctxLen) * D + d8)));
+                    }
+                    *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
                 }
-                *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
             }
             threadgroup bfloat16_t* myP = reinterpret_cast<threadgroup bfloat16_t*>(tgS + qIdx * BLOCK * BK);
             if (dh == 0u) {
@@ -1323,12 +1355,29 @@ public final class Inkling2DSparkModel: Module {
             const float aL = tgAlpha[qIdx * BLOCK + fm];
             simdgroup_matrix<bfloat16_t, 8, 8> p0, p1, v0, v1;
             simdgroup_load(p0, myP, BK); simdgroup_load(p1, myP + 8, BK);
-            threadgroup bfloat16_t* tgVHalf = tgKV + dh * 64u;
-            #define SACC(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
-                simdgroup_load(v0, tgVHalf + (ci) * 8, D); simdgroup_load(v1, tgVHalf + 8 * D + (ci) * 8, D); \
-                simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi);
-            SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
-            #undef SACC
+            if (directTile) {
+                const device bfloat16_t* vPtr0 = (t0 < ctxLen)
+                    ? (ctxV + ctxOffH + size_t(startSlot + t0) * D + dh * 64u)
+                    : (blkV + blkOffH + size_t(t0 - ctxLen) * D + dh * 64u);
+                const device bfloat16_t* vPtr1 = direct1
+                    ? ((t0 + 8 < ctxLen)
+                        ? (ctxV + ctxOffH + size_t(startSlot + t0 + 8) * D + dh * 64u)
+                        : (blkV + blkOffH + size_t(t0 + 8 - ctxLen) * D + dh * 64u))
+                    : vPtr0;
+                #define SACCD(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
+                    simdgroup_load(v0, vPtr0 + (ci) * 8, D); \
+                    simdgroup_multiply_accumulate(oi, p0, v0, oi); \
+                    if (direct1) { simdgroup_load(v1, vPtr1 + (ci) * 8, D); simdgroup_multiply_accumulate(oi, p1, v1, oi); }
+                SACCD(o0,0) SACCD(o1,1) SACCD(o2,2) SACCD(o3,3) SACCD(o4,4) SACCD(o5,5) SACCD(o6,6) SACCD(o7,7)
+                #undef SACCD
+            } else {
+                threadgroup bfloat16_t* tgVHalf = tgKV + dh * 64u;
+                #define SACC(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
+                    simdgroup_load(v0, tgVHalf + (ci) * 8, D); simdgroup_load(v1, tgVHalf + 8 * D + (ci) * 8, D); \
+                    simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi);
+                SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
+                #undef SACC
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * uint(Q_ROWS) * uint(D) + dh * 64u;
@@ -1695,11 +1744,7 @@ public final class Inkling2DSparkModel: Module {
 
     /// Fused Stage-1 Q4/Q8/BF16 `foldWeight` dot + `base` + `foldBias` + per-TG top-`OUT_PER_TG`
     /// over `0 ..< V` (`R = 256`, `group_size = 64`), `TM = 4`, configurable `SG_PER_TG` (`4` or `8`).
-    private static let foldArgmaxPartKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_fold_argmax_part",
-        inputNames: ["base", "latent", "foldBias", "foldW", "foldScales", "foldBiases"],
-        outputNames: ["partVal", "partIdx"],
-        source: """
+    private static let foldArgmaxPartSource = """
         const uint tg = threadgroup_position_in_grid.x, b = tg / uint(GROUPS), gIdx = tg % uint(GROUPS);
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup;
         float4 xv0, xv1;
@@ -1802,7 +1847,24 @@ public final class Inkling2DSparkModel: Module {
             }
             partVal[tg] = bv; partIdx[tg] = bi;
         }
-        """,
+        """
+
+    private static let foldArgmaxPartKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_argmax_part",
+        inputNames: ["base", "latent", "foldBias", "foldW", "foldScales", "foldBiases"],
+        outputNames: ["partVal", "partIdx"],
+        source: foldArgmaxPartSource,
+        header: metalHeader)
+
+    /// Row-skip Stage-1 fold kernel: exits at instruction 1 when `previousRowCount[0] <= STEP`.
+    private static let foldArgmaxPartRowSkipKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_argmax_part_row_skip",
+        inputNames: [
+            "base", "latent", "foldBias", "foldW", "foldScales", "foldBiases", "previousRowCount",
+        ],
+        outputNames: ["partVal", "partIdx"],
+        source: "if constexpr (STEP > 0) { if (previousRowCount[0] <= STEP) return; }\n"
+            + foldArgmaxPartSource,
         header: metalHeader)
 
     /// Fused Stage-2 exact BF16 top-K refinement (`1024` threads = `32` SGs, `ulong`-packed
@@ -1850,6 +1912,22 @@ public final class Inkling2DSparkModel: Module {
         constexpr int K_LIM = K_TOP < M ? K_TOP : M;
         const uint b = threadgroup_position_in_grid.x;
         const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        \(rowSkip ? """
+        if constexpr (STEP > 0) {
+            const int prevRows = previousRowCount[b];
+            if (prevRows <= STEP) {
+                if (tid == 0u) {
+                    if constexpr (APPEND_PREV == 0) { token[b] = 0; }
+                    else if constexpr (APPEND_PREV == 1) { token[2u * b] = prev0[b]; token[2u * b + 1u] = 0; }
+                    else if constexpr (APPEND_PREV == 2) { token[3u * b] = prev0[b]; token[3u * b + 1u] = prev1[b]; token[3u * b + 2u] = 0; }
+                    else { token[4u * b] = prev0[b]; token[4u * b + 1u] = prev1[b]; token[4u * b + 2u] = prev2[b]; token[4u * b + 3u] = 0; }
+                    probability[b] = previousProbability[b];
+                    rowCount[b] = prevRows;
+                }
+                return;
+            }
+        }
+        """ : "")
         threadgroup uint4 tgH[K_DIM / 8], tgL[32];
         const device uint4* hSrc = (const device uint4*)(hiddenRow + size_t(b) * uint(K_DIM));
         for (uint i = tid; i < uint(K_DIM / 8); i += 1024u) tgH[i] = hSrc[i];
@@ -3169,16 +3247,36 @@ public final class Inkling2DSparkModel: Module {
         let totalCands = groups * outPerTg
         let tgThreads = sgPerTg * 32
         let partInputs: [MLXArray] = [base, latent, foldBias, w, scales, biases]
-        let part = Self.runCached(
-            12, 1, vocabCount, nPad, (groups << 14) | (sgPerTg << 10) | (bits << 4) | outPerTg, partInputs
-        ) {
-            let template: [(String, any KernelTemplateArg)] = [
-                ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groups), ("BITS", bits),
-                ("OUT_PER_TG", outPerTg), ("SG_PER_TG", sgPerTg),
-            ]
-            return Self.foldArgmaxPartKernel.prepare(
-                template: template, grid: (groups * tgThreads, 1, 1), threadGroup: (tgThreads, 1, 1),
-                outputShapes: [[totalCands], [totalCands]], outputDTypes: [.float32, .uint32])
+        let part: [MLXArray]
+        if step > 0 {
+            let rsInputs = partInputs + [previousRowCount]
+            part = Self.runCached(
+                116, 1, vocabCount, nPad,
+                (step << 24) | (groups << 14) | (sgPerTg << 10) | (bits << 4) | outPerTg, rsInputs
+            ) {
+                let template: [(String, any KernelTemplateArg)] = [
+                    ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groups), ("BITS", bits),
+                    ("OUT_PER_TG", outPerTg), ("SG_PER_TG", sgPerTg), ("STEP", step),
+                ]
+                return Self.foldArgmaxPartRowSkipKernel.prepare(
+                    template: template, grid: (groups * tgThreads, 1, 1),
+                    threadGroup: (tgThreads, 1, 1),
+                    outputShapes: [[totalCands], [totalCands]], outputDTypes: [.float32, .uint32])
+            }
+        } else {
+            part = Self.runCached(
+                12, 1, vocabCount, nPad,
+                (groups << 14) | (sgPerTg << 10) | (bits << 4) | outPerTg, partInputs
+            ) {
+                let template: [(String, any KernelTemplateArg)] = [
+                    ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groups), ("BITS", bits),
+                    ("OUT_PER_TG", outPerTg), ("SG_PER_TG", sgPerTg),
+                ]
+                return Self.foldArgmaxPartKernel.prepare(
+                    template: template, grid: (groups * tgThreads, 1, 1),
+                    threadGroup: (tgThreads, 1, 1),
+                    outputShapes: [[totalCands], [totalCands]], outputDTypes: [.float32, .uint32])
+            }
         }
         let nPrev = appendPrev.count <= 3 ? appendPrev.count : 0
         let prev0 = nPrev >= 1 ? appendPrev[0].reshaped(1) : Self.dummyI32

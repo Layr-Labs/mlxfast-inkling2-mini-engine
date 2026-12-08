@@ -772,7 +772,7 @@ enum Inkling2PagedAttentionMetal {
             const int tlen = info[2];
             const int window = info[3];
             const int i0 = qg * QPT;
-            const int i1 = min(L, i0 + QPT) - 1;
+            LIVE_ROWS_I1_DECL
             if (HAS_WRITE && z == 0) {
                 ink2::write_new_tokens<T, S, D, 32 * NB * PSUB, TM>(
                     b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, tlen, qstart,
@@ -783,7 +783,7 @@ enum Inkling2PagedAttentionMetal {
             // takes both halves in order. Same bits either way.
             const int bi = (int)sg % NB;
             const int half_index = PSUB == 2 ? (int)sg / NB : 0;
-            const int pairs = (i1 - i0 + 1) * GQA;
+            const int pairs = max(0, (i1 - i0 + 1) * GQA);
             const int pair0 = bi * 8;
             // A fused launch's threadgroups all count in, so none returns early:
             // simdgroups without rows or keys in the partition stay inactive.
@@ -1016,7 +1016,7 @@ enum Inkling2PagedAttentionMetal {
             const int e_NQG = (e_L + QPT - 1) / QPT;
             const int e_kvh = threadgroup_position_in_grid.x / e_NQG;
             const int e_i0 = (threadgroup_position_in_grid.x % e_NQG) * QPT;
-            const int e_pairs = (min(e_L, e_i0 + QPT) - e_i0) * GQA;
+            LIVE_ROWS_EPAIRS_DECL
             for (int pair = sub_id; pair < e_pairs; pair += SUBS) {
                 const int i = e_i0 + pair / GQA, h = e_kvh * GQA + pair % GQA;
                 const int qpos = e_qstart + i, lo = ink2::lowest_key(qpos, e_base, e_window);
@@ -1518,8 +1518,7 @@ enum Inkling2PagedAttentionMetal {
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
                     vec<T, 4> ov;
-                    _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    OGATE_PREFILL_EPILOGUE
                     *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
             }
@@ -1705,9 +1704,7 @@ enum Inkling2PagedAttentionMetal {
             const int kvh = (int)threadgroup_position_in_grid.x / groups;
             const int g = (int)threadgroup_position_in_grid.x % groups;
             const int i0 = g * QPT;
-            const int i1 = min(i0 + QPT - 1, L - 1);
-            const int pairs = (i1 - i0 + 1) * GQA;
-            const bool has_second = (QPT > 1) && (i1 > i0);
+            LIVE_ROWS_S8_DECL
             ITEM_DECL
             const int maxp = tables_shape[1];
             if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0

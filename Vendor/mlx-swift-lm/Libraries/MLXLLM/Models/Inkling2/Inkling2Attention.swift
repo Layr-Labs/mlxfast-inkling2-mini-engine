@@ -31,6 +31,9 @@ public struct Inkling2AttentionInputs {
     /// A prompt chunk (`Inkling2Model.cbv2RecurrentPrefill`), whatever its
     /// length; false for decode steps and verify windows.
     public var isPrefill: Bool = false
+    /// Optional `[B, L, heads * headDim]` gate logits to fuse `attended * sigmoid(gate)`
+    /// directly inside the prefill attention epilogue (falls back transparently if >14 segments).
+    public var outputGate: MLXArray? = nil
 }
 
 /// Set while `cbv2RecurrentPrefill` runs, so every attention call of a
@@ -446,20 +449,30 @@ final class Inkling2Attention: Module {
             ).transposed(0, 2, 1, 3)
             : relativeStates
 
+        let gateLogits = products?.gate ?? project(outputGate, x)
+        let fuseGate =
+            Inkling2PrefillStep.active
+            && (state as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore
+            && Inkling2KernelAttentionCore.canFuseOutputGate(
+                queries: l, prefill: true, dtype: queries.dtype, headDim: headDim,
+                relativeWidth: relativeProjection.proj.dim(0), window: window,
+                gate: gateLogits)
         let attended = state.attend(
             slot: slot,
             Inkling2AttentionInputs(
                 queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
                 relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
                 sinks: sinks, positions: state.positions, window: window, scale: scale,
-                isPrefill: Inkling2PrefillStep.active))
-        let gateLogits = products?.gate ?? project(outputGate, x)
+                isPrefill: Inkling2PrefillStep.active,
+                outputGate: fuseGate ? gateLogits : nil))
         let gated =
-            Inkling2StageFusion.outputGate(attended, gate: gateLogits)
-            ?? (Inkling2Fused.active
-                ? Inkling2Fused.outputGate(attended, gate: gateLogits)
-                : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
-                    .asType(attended.dtype))
+            fuseGate
+            ? attended
+            : (Inkling2StageFusion.outputGate(attended, gate: gateLogits)
+                ?? (Inkling2Fused.active
+                    ? Inkling2Fused.outputGate(attended, gate: gateLogits)
+                    : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
+                        .asType(attended.dtype)))
         return project(outputProjection, gated)
     }
 
