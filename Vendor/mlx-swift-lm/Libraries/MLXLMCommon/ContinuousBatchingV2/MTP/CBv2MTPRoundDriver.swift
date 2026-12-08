@@ -86,6 +86,7 @@ struct CBv2MTPPrelaunchedDraft {
     let draftIDs: MLXArray
     let draftSteps: [MLXArray]
     let evalTargets: [MLXArray]
+    var activeVerifyLength: MLXArray? = nil
 }
 
 /// Optional host-only adaptive depth selector for fixed-depth benchmark runs
@@ -227,6 +228,10 @@ final class CBv2MTPRoundInFlight {
         /// (`CBv2MTPAcceptance.typical` on a target-prefix batch). Finalize
         /// then walks the mask instead of comparing drafts to targets.
         let hasAcceptMask: Bool
+        /// True when the packet ends with one `[1]` int32 device-side active
+        /// verify length (`1 ... 1 + k`) after every other part. Finalize caps
+        /// accepted drafts at `activeVerifyLength - 1`.
+        var hasActiveVerifyLength: Bool = false
         var diagnostics: [CBv2LogitDiagnosticPacket] = []
         var includesAssistantPrefill = false
         /// Lazy logprob gather over every `[B, 1+k]` window position, row
