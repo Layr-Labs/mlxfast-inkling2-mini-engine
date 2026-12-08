@@ -28,6 +28,8 @@ enum Inkling2StageFusion {
     static let rmsNormCastFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE")
     /// `DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE=0` keeps separate `messageGate` + `rmsNormCast`.
     static let messageGateNormFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE")
+    /// `DARKBLOOM_INKLING2_NAX_MSG_GATE=0` keeps scalar FP32 `messageGateNormKernel`.
+    static let naxMessageGateEnabled: Bool = envFlag("DARKBLOOM_INKLING2_NAX_MSG_GATE")
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -249,6 +251,23 @@ enum Inkling2StageFusion {
         }
         let g2 = view2D(g, cols: rank), h2 = view2D(h, cols: hidden), m2 = view2D(m, cols: hidden)
         guard g2.strides[1] == 1, h2.strides[1] == 1, m2.strides[1] == 1 else { return nil }
+        // M5 Max NAX path: replace 29 GFLOPs of scalar FP32 FMAs (86 GPR) with zero-barrier
+        // hardware 16x32x16 BF16 NAX MMA (62 GPR / 0 B spill / 8 KB TG) + 9-simd rmsNormCast.
+        if naxMessageGateEnabled, Inkling2PagedAttention.neuralAcceleratorsAvailable,
+            g2.dtype == .bfloat16, wfe.dtype == .bfloat16,
+            rows >= 32, rank % 16 == 0, hidden % 4 == 0
+        {
+            let key = Key(kind: 6, types: [.bfloat16, .bfloat16], values: [rows, hidden, rank])
+            let launch = launches.launch(key) {
+                messageGateNaxSplitKernel.prepare(
+                    template: [("GT", DType.bfloat16), ("WT", DType.bfloat16)],
+                    grid: (((hidden + 63) / 64) * 128, (rows + 31) / 32, 1),
+                    threadGroup: (128, 1, 1), outputShapes: [[rows, hidden]],
+                    outputDTypes: [.float32])
+            }
+            let gated = launch([g2, wfe, wge, h2, m2])[0].reshaped(h.shape)
+            return rmsNormCast(norm, gated, dtype: dtype)
+        }
         let bm = 4, tg = simds * 32
         let (epsB, invB) = (bits(norm.eps), bits(Float(1.0 / Double(hidden))))
         let key = Key(
@@ -605,4 +624,105 @@ else { device Y* yp=y+size_t(m0+r)*C+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; 
 }
 """#,
         ensureRowContiguous: false)
+
+    /// Metal 4.0 NAX `16x32x16` split-weight message gate (`BM=32, BN=64, WM=2, WN=2`, 128 threads,
+    /// `62 GPR / 0 B spill / 8 KB TG mem = 3 TGs/core` on applegpu_g17s, zero barriers).
+    /// Computes forget from `wf` into `ft_tg` (16 float acc regs), reuses the same 16 acc regs
+    /// for gain from `wg`, and fuses `(1 - tanh(f)) * h + tanh(g) * m` in FP32.
+    static let messageGateNaxSplitKernel = MLXFast.metalKernel(
+        name: "inkling2_stage_message_gate_nax_split",
+        inputNames: ["g", "wf", "wg", "h", "m"], outputNames: ["y"],
+        source: #"""
+            constexpr uint WM = 2u;
+            constexpr uint WN = 2u;
+            threadgroup float ft_tg[WM * WN * 16 * 32];
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            threadgroup float* my_ft = ft_tg + sg * (16u * 32u);
+            const uint M = uint(g_shape[0]);
+            const uint K = uint(g_shape[1]);
+            const uint H = uint(wf_shape[0]);
+            const uint r0 = threadgroup_position_in_grid.y * (WM * 16u) + (sg / WN) * 16u;
+            const uint c0 = threadgroup_position_in_grid.x * (WN * 32u) + (sg % WN) * 32u;
+            if (r0 >= M || c0 >= H) return;
+            const short2 fc = dg::coord(lane);
+            const uint fcy = uint(fc.y);
+            const uint fcx = uint(fc.x);
+            {
+                vec<float, 8> a0 = 0.0f, a1 = 0.0f;
+                _Pragma("clang loop unroll(disable)")
+                for (uint k0 = 0u; k0 < K; k0 += 16u) {
+                    vec<bfloat, 8> a, b0, b1;
+                    const vec<GT, 4> x0 = *(const device vec<GT, 4>*)(g + min(r0 + fcy, M - 1u) * K + k0 + fcx);
+                    const vec<GT, 4> x1 = *(const device vec<GT, 4>*)(g + min(r0 + fcy + 8u, M - 1u) * K + k0 + fcx);
+                    const vec<WT, 4> v0 = *(const device vec<WT, 4>*)(wf + min(c0 + fcy, H - 1u) * K + k0 + fcx);
+                    const vec<WT, 4> v1 = *(const device vec<WT, 4>*)(wf + min(c0 + fcy + 8u, H - 1u) * K + k0 + fcx);
+                    const vec<WT, 4> v2 = *(const device vec<WT, 4>*)(wf + min(c0 + 16u + fcy, H - 1u) * K + k0 + fcx);
+                    const vec<WT, 4> v3 = *(const device vec<WT, 4>*)(wf + min(c0 + 16u + fcy + 8u, H - 1u) * K + k0 + fcx);
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 4; j++) {
+                        a[j] = bfloat(x0[j]); a[4 + j] = bfloat(x1[j]);
+                        b0[j] = bfloat(v0[j]); b0[4 + j] = bfloat(v1[j]);
+                        b1[j] = bfloat(v2[j]); b1[4 + j] = bfloat(v3[j]);
+                    }
+                    dg::mma<bfloat>(a0, a1, a, b0, b1);
+                }
+                _Pragma("clang loop unroll(full)")
+                for (uint i = 0u; i < 2u; i++) {
+                    *(threadgroup float4*)(my_ft + (fcy + i * 8u) * 32u + fcx) =
+                        float4(a0[i * 4u], a0[i * 4u + 1u], a0[i * 4u + 2u], a0[i * 4u + 3u]);
+                    *(threadgroup float4*)(my_ft + (fcy + i * 8u) * 32u + 16u + fcx) =
+                        float4(a1[i * 4u], a1[i * 4u + 1u], a1[i * 4u + 2u], a1[i * 4u + 3u]);
+                }
+            }
+            vec<float, 8> a0 = 0.0f, a1 = 0.0f;
+            _Pragma("clang loop unroll(disable)")
+            for (uint k0 = 0u; k0 < K; k0 += 16u) {
+                vec<bfloat, 8> a, b0, b1;
+                const vec<GT, 4> x0 = *(const device vec<GT, 4>*)(g + min(r0 + fcy, M - 1u) * K + k0 + fcx);
+                const vec<GT, 4> x1 = *(const device vec<GT, 4>*)(g + min(r0 + fcy + 8u, M - 1u) * K + k0 + fcx);
+                const vec<WT, 4> v0 = *(const device vec<WT, 4>*)(wg + min(c0 + fcy, H - 1u) * K + k0 + fcx);
+                const vec<WT, 4> v1 = *(const device vec<WT, 4>*)(wg + min(c0 + fcy + 8u, H - 1u) * K + k0 + fcx);
+                const vec<WT, 4> v2 = *(const device vec<WT, 4>*)(wg + min(c0 + 16u + fcy, H - 1u) * K + k0 + fcx);
+                const vec<WT, 4> v3 = *(const device vec<WT, 4>*)(wg + min(c0 + 16u + fcy + 8u, H - 1u) * K + k0 + fcx);
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; j++) {
+                    a[j] = bfloat(x0[j]); a[4 + j] = bfloat(x1[j]);
+                    b0[j] = bfloat(v0[j]); b0[4 + j] = bfloat(v1[j]);
+                    b1[j] = bfloat(v2[j]); b1[4 + j] = bfloat(v3[j]);
+                }
+                dg::mma<bfloat>(a0, a1, a, b0, b1);
+            }
+            _Pragma("clang loop unroll(disable)")
+            for (uint q = 0u; q < 2u; q++) {
+                const uint n = c0 + q * 16u + fcx;
+                const vec<float, 8> gv = (q == 0u) ? a0 : a1;
+                _Pragma("clang loop unroll(disable)")
+                for (uint i = 0u; i < 2u; i++) {
+                    const uint r = r0 + fcy + i * 8u;
+                    if (r >= M || n >= H) continue;
+                    const size_t rb = size_t(r) * H + n;
+                    const float4 f4 = *(const threadgroup float4*)(my_ft + (fcy + i * 8u) * 32u + q * 16u + fcx);
+                    const float4 g4 = (i == 0u)
+                        ? float4(gv[0], gv[1], gv[2], gv[3])
+                        : float4(gv[4], gv[5], gv[6], gv[7]);
+                    if (n + 3u < H) {
+                        const float4 hv = *(const device float4*)(h + rb);
+                        const float4 mv = *(const device float4*)(m + rb);
+                        float4 ov;
+                        for (int j = 0; j < 4; j++) {
+                            ov[j] = (1.0f - metal::precise::tanh(f4[j])) * hv[j]
+                                + metal::precise::tanh(g4[j]) * mv[j];
+                        }
+                        *(device float4*)(y + rb) = ov;
+                    } else {
+                        for (uint j = 0u; j < 4u && n + j < H; j++) {
+                            y[rb + j] = (1.0f - metal::precise::tanh(f4[j])) * h[rb + j]
+                                + metal::precise::tanh(g4[j]) * m[rb + j];
+                        }
+                    }
+                }
+            }
+            """#,
+        header: Inkling2PrefillGEMM.header, ensureRowContiguous: true)
 }

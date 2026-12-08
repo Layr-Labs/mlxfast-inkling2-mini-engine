@@ -1074,6 +1074,11 @@ enum Inkling2PagedAttentionMetal {
                 && thread_position_in_grid.z == 0) {
                 fence[0] = wfence[0] + 1;
             }
+            if (HAS_WRITE) {
+                ink2::write_new_tokens<T, S, D, 32 * NS, TM>(
+                    b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, int(tlen), qstart,
+                    pages, thread_position_in_threadgroup.x);
+            }
             const int pair0 = (int)sg * 16;
             if (pair0 >= pairs) return;
             const short2 fc = na::coord(lane);
@@ -1351,13 +1356,18 @@ enum Inkling2PagedAttentionMetal {
                 if (pair >= pairs) continue;
                 const int ir = i0 + pair / GQA;
                 const int hr = kvh * GQA + pair % GQA;
-                const float2 f = ink2::sink_factors(m[r], l[r], float(sinks[ink2::io_row<TM>(b, hr, ir, QH, L)]));
+                const float2 f = ink2::sink_factors(m[r], l[r], SINK_EXPR);
                 device T* orow = out + ((size_t)(b * L + ir) * QH + hr) * D;
+                GATE_ROW_DECL
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
+                    GATE_LOAD4
                     vec<T, 4> ov;
                     _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    for (int e = 0; e < 4; e++) {
+                        const T a_t = T(ink2::finish_value(o[c][r * 4 + e], f));
+                        GATE_STORE
+                    }
                     *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
             }

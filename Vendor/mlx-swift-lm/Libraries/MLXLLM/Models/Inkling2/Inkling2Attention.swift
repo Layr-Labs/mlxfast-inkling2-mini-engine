@@ -53,6 +53,8 @@ public protocol Inkling2StepState: AnyObject {
     func setConvState(slot: Int, _ kind: Inkling2ConvKind, _ state: MLXArray, input: MLXArray)
     /// Store the step's K/V for `slot` and attend. Returns `[B, L, heads * headDim]`.
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray
+    /// Optional fused attend + `attended * sigmoid(gate)` in prefill. Returns nil when unsupported.
+    func attendGated(slot: Int, _ inputs: Inkling2AttentionInputs, gate: MLXArray) -> MLXArray?
 }
 
 extension Inkling2StepState {
@@ -61,6 +63,9 @@ extension Inkling2StepState {
     var needsRelativeLogits: Bool {
         !((self as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore)
     }
+    public func attendGated(
+        slot: Int, _ inputs: Inkling2AttentionInputs, gate: MLXArray
+    ) -> MLXArray? { nil }
 }
 
 public enum Inkling2ReferenceAttention {
@@ -446,20 +451,24 @@ final class Inkling2Attention: Module {
             ).transposed(0, 2, 1, 3)
             : relativeStates
 
-        let attended = state.attend(
-            slot: slot,
-            Inkling2AttentionInputs(
-                queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
-                relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
-                sinks: sinks, positions: state.positions, window: window, scale: scale,
-                isPrefill: Inkling2PrefillStep.active))
         let gateLogits = products?.gate ?? project(outputGate, x)
-        let gated =
-            Inkling2StageFusion.outputGate(attended, gate: gateLogits)
-            ?? (Inkling2Fused.active
-                ? Inkling2Fused.outputGate(attended, gate: gateLogits)
-                : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
-                    .asType(attended.dtype))
+        let attnInputs = Inkling2AttentionInputs(
+            queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
+            relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
+            sinks: sinks, positions: state.positions, window: window, scale: scale,
+            isPrefill: Inkling2PrefillStep.active)
+        let gated: MLXArray
+        if let fusedGated = state.attendGated(slot: slot, attnInputs, gate: gateLogits) {
+            gated = fusedGated
+        } else {
+            let attended = state.attend(slot: slot, attnInputs)
+            gated =
+                Inkling2StageFusion.outputGate(attended, gate: gateLogits)
+                ?? (Inkling2Fused.active
+                    ? Inkling2Fused.outputGate(attended, gate: gateLogits)
+                    : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
+                        .asType(attended.dtype))
+        }
         return project(outputProjection, gated)
     }
 
