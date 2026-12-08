@@ -314,28 +314,52 @@ if (b >= B) return;
 const int t0 = chunk * BT, tEnd = min(L, t0 + BT);
 constexpr int HM = K - 1;
 const float div = as_type<float>(DIV);
+const int64_t ts0 = taps_strides[0], ts1 = taps_strides[1];
+const bool tFast = (K == 4 && ts1 == 1 && ts0 == 4 && ((reinterpret_cast<ulong>(taps) & 15ul) == 0ul));
 float4 tap[K];
 if constexpr (K == 4) {
-    const float4 t0v = *(const device float4*)(taps + (c0 + 0) * 4), t1v = *(const device float4*)(taps + (c0 + 1) * 4);
-    const float4 t2v = *(const device float4*)(taps + (c0 + 2) * 4), t3v = *(const device float4*)(taps + (c0 + 3) * 4);
-    tap[0] = float4(t0v.x, t1v.x, t2v.x, t3v.x); tap[1] = float4(t0v.y, t1v.y, t2v.y, t3v.y);
-    tap[2] = float4(t0v.z, t1v.z, t2v.z, t3v.z); tap[3] = float4(t0v.w, t1v.w, t2v.w, t3v.w);
-} else {
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < K; ++j) tap[j] = float4(taps[(c0+0)*K+j], taps[(c0+1)*K+j], taps[(c0+2)*K+j], taps[(c0+3)*K+j]);
+    if (tFast) {
+        const float4 t0v = *(const device float4*)(taps + (c0 + 0) * 4), t1v = *(const device float4*)(taps + (c0 + 1) * 4);
+        const float4 t2v = *(const device float4*)(taps + (c0 + 2) * 4), t3v = *(const device float4*)(taps + (c0 + 3) * 4);
+        tap[0] = float4(t0v.x, t1v.x, t2v.x, t3v.x); tap[1] = float4(t0v.y, t1v.y, t2v.y, t3v.y);
+        tap[2] = float4(t0v.z, t1v.z, t2v.z, t3v.z); tap[3] = float4(t0v.w, t1v.w, t2v.w, t3v.w);
+    }
 }
+if (!tFast) {
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < K; ++j) tap[j] = float4(
+        taps[int64_t(c0+0)*ts0+j*ts1], taps[int64_t(c0+1)*ts0+j*ts1],
+        taps[int64_t(c0+2)*ts0+j*ts1], taps[int64_t(c0+3)*ts0+j*ts1]);
+}
+const int64_t xb = int64_t(b) * x_strides[0], xs1 = x_strides[1], xs2 = x_strides[2];
+const int64_t pb = int64_t(b) * prev_strides[0], ps1 = prev_strides[1], ps2 = prev_strides[2];
+const int64_t ob = TAIL ? int64_t(b) * other_strides[0] : 0;
+const int64_t os1 = TAIL ? other_strides[1] : 0, os2 = TAIL ? other_strides[2] : 0;
+const bool xFast = (xs2 == 1 && ((xb & 3) == 0) && ((xs1 & 3) == 0) && ((reinterpret_cast<ulong>(x) & (sizeof(vec<T, 4>) - 1ul)) == 0ul));
+const bool oFast = (TAIL != 0 && os2 == 1 && ((ob & 3) == 0) && ((os1 & 3) == 0) && ((reinterpret_cast<ulong>(other) & (sizeof(vec<O, 4>) - 1ul)) == 0ul));
+auto loadX = [&](int t) -> float4 {
+    const int64_t o = xb + int64_t(t) * xs1;
+    if (xFast) {
+        const vec<T, 4> v = *(const device vec<T, 4>*)(x + o + c0);
+        return float4(float(v[0]), float(v[1]), float(v[2]), float(v[3]));
+    }
+    const int64_t p = o + int64_t(c0) * xs2;
+    return float4(float(x[p]), float(x[p + xs2]), float(x[p + 2 * xs2]), float(x[p + 3 * xs2]));
+};
 float4 win[HM];
 _Pragma("clang loop unroll(full)")
 for (int h = 0; h < HM; ++h) {
     const int r = t0 + h;
-    const vec<T, 4> pv = r < HM ? *(const device vec<T, 4>*)(prev + size_t(b * HM + r) * C + c0)
-        : *(const device vec<T, 4>*)(x + size_t(b * L + (r - HM)) * C + c0);
-    win[h] = float4(float(pv[0]), float(pv[1]), float(pv[2]), float(pv[3]));
+    if (r < HM) {
+        const int64_t pi = pb + int64_t(r) * ps1 + int64_t(c0) * ps2;
+        win[h] = float4(float(prev[pi]), float(prev[pi + ps2]), float(prev[pi + 2 * ps2]), float(prev[pi + 3 * ps2]));
+    } else {
+        win[h] = loadX(r - HM);
+    }
 }
 for (int t = t0; t < tEnd; ++t) {
     const size_t off = size_t(b * L + t) * C + c0;
-    const vec<T, 4> xv = *(const device vec<T, 4>*)(x + off);
-    const float4 cur = float4(float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]));
+    const float4 cur = loadX(t);
     float4 acc = win[0] * tap[0];
     _Pragma("clang loop unroll(full)")
     for (int j = 1; j < HM; ++j) acc = acc + (win[j] * tap[j]);
@@ -343,8 +367,14 @@ for (int t = t0; t < tEnd; ++t) {
     const float4 cv = (acc + cur) / div;
     float4 val = float4(float(static_cast<T>(cv.x)), float(static_cast<T>(cv.y)), float(static_cast<T>(cv.z)), float(static_cast<T>(cv.w)));
     if constexpr (TAIL != 0) {
-        const vec<O, 4> ov = *(const device vec<O, 4>*)(other + off);
-        val = float4(float(ov[0]), float(ov[1]), float(ov[2]), float(ov[3])) + val;
+        const int64_t oo = ob + int64_t(t) * os1;
+        if (oFast) {
+            const vec<O, 4> ov = *(const device vec<O, 4>*)(other + oo + c0);
+            val = float4(float(ov[0]), float(ov[1]), float(ov[2]), float(ov[3])) + val;
+        } else {
+            const int64_t p = oo + int64_t(c0) * os2;
+            val = float4(float(other[p]), float(other[p + os2]), float(other[p + 2 * os2]), float(other[p + 3 * os2])) + val;
+        }
     }
     *(device vec<Y, 4>*)(y + off) = vec<Y, 4>(static_cast<Y>(val.x), static_cast<Y>(val.y), static_cast<Y>(val.z), static_cast<Y>(val.w));
     _Pragma("clang loop unroll(full)")
@@ -357,7 +387,7 @@ if (tEnd == L) {
         vec<T, 4>(static_cast<T>(win[r].x), static_cast<T>(win[r].y), static_cast<T>(win[r].z), static_cast<T>(win[r].w));
 }
 """#,
-        ensureRowContiguous: true)
+        ensureRowContiguous: false)
 
     /// Single-pass power-of-2 (`tg = 256`) vectorized weighted RMSNorm + cast
     /// matching MLX's 128-element `row_reduce` tree bit-for-bit.

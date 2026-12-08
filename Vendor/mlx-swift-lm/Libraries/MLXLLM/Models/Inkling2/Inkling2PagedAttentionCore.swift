@@ -72,11 +72,11 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let engine = paged.poolIdentity
         let output = paged.attendWithModelKernel(
             keys: inputs.keys, values: inputs.values,
-            // Prompt chunks keep the cache's write path so any chunk length can
-            // take the prefill kernel (which reads only). Calls on the prefill
-            // kernel (one threadgroup reads a row's pages) take no buckets: past
-            // the binding limit they read a gathered copy.
-            fusedWriteTokens: inputs.isPrefill ? 0 : Inkling2PagedAttention.splitMaximumQueries,
+            // Fuse K/V page writes directly into the prefill kernel when the
+            // chunk does not wrap over attended ring history. Calls on the
+            // prefill kernel take no buckets: past the binding limit they read
+            // a gathered copy and scatter behind the fence.
+            fusedWriteTokens: inputs.isPrefill ? l : Inkling2PagedAttention.splitMaximumQueries,
             bucketing: prefillKernel ? nil : bucketing
         ) { pages in
             precondition(pages.window == inputs.window, "Inkling2 slot \(slot): window mismatch")
@@ -124,7 +124,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         relativeWidth: Int, window: Int?
     ) -> Inkling2PagedAttention.Kernel {
         let accelerated =
-            Inkling2PagedAttention.neuralAcceleratorsAvailable && !writes
+            Inkling2PagedAttention.neuralAcceleratorsAvailable
             && (dtype == .bfloat16 || dtype == .float16) && headDim % 32 == 0
             && relativeWidth <= 16 && (window == nil || slidingPrefillOnAccelerators)
         return accelerated && (prefill || queries > Inkling2PagedAttention.splitMaximumQueries)

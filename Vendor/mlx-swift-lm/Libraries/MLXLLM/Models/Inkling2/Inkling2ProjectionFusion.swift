@@ -167,10 +167,25 @@ enum Inkling2ProjectionFusion {
         // With the stage kernels on, the kernel also writes the carried state
         // (the same rows of `previous ++ products`, copied).
         let writesState = Inkling2StageFusion.active && previous.dtype == dtype
+        let useStream = streamConvActive && kernel <= 8 && l >= 16
         let key = Key(
-            kind: writesState ? 3 : 2, types: [dtype, previous.dtype, dynamicValues.dtype],
+            kind: useStream ? (writesState ? 5 : 4) : (writesState ? 3 : 2),
+            types: [dtype, previous.dtype, dynamicValues.dtype],
             values: [heads, kernel, b, l, dynamic != nil ? 1 : 0, tailCode, bits(tailValue)])
         let launch = launches.launch(key) {
+            if useStream {
+                let numTiles = (l + 15) / 16
+                let units = b * numTiles * heads
+                let grid = ((units + 7) / 8 * 256, 1, 1)
+                return writesState
+                    ? streamConvolutionStateKernel.prepare(
+                        template: template, grid: grid, threadGroup: (256, 1, 1),
+                        outputShapes: [[b, l, heads, wideRow], [b, kernel - 1, c]],
+                        outputDTypes: [dtype, dtype])
+                    : streamConvolutionKernel.prepare(
+                        template: template, grid: grid, threadGroup: (256, 1, 1),
+                        outputShapes: [[b, l, heads, wideRow]], outputDTypes: [dtype])
+            }
             let grid = ((rows + 7) / 8 * 256, 1, 1)
             return writesState
                 ? convolutionStateKernel.prepare(
@@ -453,6 +468,199 @@ enum Inkling2ProjectionFusion {
         const int64_t out = int64_t(token) * (H * 128) + first;
         for (int i = 0; i < 4; ++i) {
             y[out + i] = static_cast<T>(v[i] * factor);
+        }
+        """#
+
+    /// `DARKBLOOM_INKLING2_PROJ_STREAM_CONV=0` restores per-token convolution.
+    static let streamConvActive: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROJ_STREAM_CONV"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// `DARKBLOOM_INKLING2_PROJ_OGATE=0` disables the direct-slice output gate kernel.
+    static let outputGateActive: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROJ_OGATE"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Bit-exact `attended * sigmoid(gate)` in FP32, rounded to `attended.dtype`,
+    /// reading directly from strided `gate` slices with 4-wide vector loads.
+    static func outputGate(_ attended: MLXArray, gate: MLXArray) -> MLXArray? {
+        guard active, outputGateActive, attended.ndim == 3, gate.ndim == 3,
+            attended.shape == gate.shape, attended.dtype == gate.dtype,
+            floatTypes.contains(attended.dtype),
+            attended.strides[2] == 1, gate.strides[2] == 1
+        else { return nil }
+        let (b, l, c) = (attended.dim(0), attended.dim(1), attended.dim(2))
+        guard b > 0, l > 0, c > 0, c % 4 == 0 else { return nil }
+        let vecs = b * l * (c / 4)
+        let key = Key(kind: 6, types: [attended.dtype], values: [b, l, c])
+        let launch = launches.launch(key) {
+            outputGateKernel.prepare(
+                template: [("T", attended.dtype), ("C4", c / 4)],
+                grid: ((vecs + 255) / 256 * 256, 1, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[b, l, c]],
+                outputDTypes: [attended.dtype])
+        }
+        return launch([attended, gate])[0]
+    }
+
+    static let outputGateKernel = MLXFast.metalKernel(
+        name: "inkling2_projection_output_gate",
+        inputNames: ["a", "g"],
+        outputNames: ["y"],
+        source: #"""
+            const int idx = int(thread_position_in_grid.x);
+            const int L = a_shape[1];
+            const int total = a_shape[0] * L * C4;
+            if (idx >= total) {
+                return;
+            }
+            const int token = idx / C4;
+            const int c4 = idx - token * C4;
+            const int b = token / L;
+            const int t = token - b * L;
+            const int c = c4 * 4;
+            const int64_t aOff = b * a_strides[0] + t * a_strides[1] + c;
+            const int64_t gOff = b * g_strides[0] + t * g_strides[1] + c;
+            const int64_t yOff = int64_t(token) * (C4 * 4) + c;
+            for (int i = 0; i < 4; ++i) {
+                const float av = static_cast<float>(a[aOff + i]);
+                const float gv = static_cast<float>(g[gOff + i]);
+                const float p = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
+                const float s = gv < 0.0f ? p : 1.0f - p;
+                y[yOff + i] = static_cast<T>(av * s);
+            }
+            """#,
+        ensureRowContiguous: false)
+
+    /// Streaming 16-token short convolution + tail: one simdgroup streams 16
+    /// consecutive tokens through a rolling K-row register window with static
+    /// taps loaded once. Bit-identical to `convolutionKernel`.
+    static let streamConvolutionKernel = MLXFast.metalKernel(
+        name: "inkling2_projection_stream_conv",
+        inputNames: ["x", "prev", "taps", "dyn", "zeros"], outputNames: ["y"],
+        source: streamConvolutionSource, header: header, ensureRowContiguous: false)
+
+    static let streamConvolutionStateKernel = MLXFast.metalKernel(
+        name: "inkling2_projection_stream_conv_state",
+        inputNames: ["x", "prev", "taps", "dyn", "zeros"], outputNames: ["y", "next"],
+        source: streamConvolutionSource + #"""
+
+            if (tEnd == L) {
+                for (int r = 0; r < K - 1; ++r) {
+                    const int64_t nOff = (int64_t(b) * (K - 1) + r) * (H * 128) + first;
+                    for (int i = 0; i < 4; ++i) {
+                        next[nOff + i] = static_cast<T>(win[r][i]);
+                    }
+                }
+            }
+            """#, header: header, ensureRowContiguous: false)
+
+    static let streamConvolutionSource = #"""
+        constexpr int TILE_L = 16;
+        const int lane = int(thread_index_in_simdgroup);
+        const int unit = int(threadgroup_position_in_grid.x) * 8
+            + int(simdgroup_index_in_threadgroup);
+        const int B = x_shape[0];
+        const int L = x_shape[1];
+        const int numTiles = (L + TILE_L - 1) / TILE_L;
+        if (unit >= B * numTiles * H) {
+            return;
+        }
+        const int head = unit % H;
+        const int tileLinear = unit / H;
+        const int b = tileLinear / numTiles;
+        const int tileIdx = tileLinear - b * numTiles;
+        const int t0 = tileIdx * TILE_L;
+        const int tEnd = min(L, t0 + TILE_L);
+        const int first = head * 128 + lane * 4;
+        const uint zero = zeros[0];
+
+        float st[K][4];
+        for (int i = 0; i < 4; ++i) {
+            const int c = first + i;
+            for (int j = 0; j < K; ++j) {
+                if (DYN) {
+                    st[j][i] = taps[j * taps_strides[0] + c * taps_strides[1]];
+                } else {
+                    st[j][i] = taps[c * taps_strides[0] + j * taps_strides[1]];
+                }
+            }
+        }
+
+        float win[K][4];
+        for (int rIdx = 0; rIdx < K - 1; ++rIdx) {
+            const int r = t0 + rIdx;
+            if (r < K - 1) {
+                const int64_t pBase = b * prev_strides[0] + r * prev_strides[1];
+                for (int i = 0; i < 4; ++i) {
+                    win[rIdx][i] = static_cast<float>(prev[pBase + (first + i) * prev_strides[2]]);
+                }
+            } else {
+                const int64_t xBase = b * x_strides[0] + (r - (K - 1)) * x_strides[1] + first;
+                for (int i = 0; i < 4; ++i) {
+                    win[rIdx][i] = static_cast<float>(x[xBase + i]);
+                }
+            }
+        }
+
+        const float invDiv = as_type<float>(DIV);
+        for (int t = t0; t < tEnd; ++t) {
+            const int64_t xBase = b * x_strides[0] + t * x_strides[1] + first;
+            for (int i = 0; i < 4; ++i) {
+                win[K - 1][i] = static_cast<float>(x[xBase + i]);
+            }
+            float dt[K];
+            if (DYN) {
+                const int64_t dBase = b * dyn_strides[0] + t * dyn_strides[1];
+                for (int j = 0; j < K; ++j) {
+                    dt[j] = static_cast<float>(dyn[dBase + (head * K + j) * dyn_strides[2]]);
+                }
+            }
+            float v[4];
+            for (int i = 0; i < 4; ++i) {
+                float acc = 0.0f;
+                for (int j = 0; j < K; ++j) {
+                    const float wval = DYN ? win[K - 1 - j][i] : win[j][i];
+                    const float tap = DYN ? (st[j][i] + dt[j]) : st[j][i];
+                    const float term = wval * tap;
+                    if (j == 0) {
+                        acc = term;
+                    } else {
+                        acc = acc + term;
+                    }
+                }
+                const float sum = acc + win[K - 1][i];
+                const float conv = sum / invDiv;
+                v[i] = static_cast<float>(static_cast<T>(conv));
+            }
+            float total = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const float square = inkling2_pf_materialized(v[i] * v[i], zero);
+                total = square + total;
+            }
+            total = simd_sum(total);
+            float factor;
+            if (TAIL == 0) {
+                factor = inkling2_pf_clip_factor(total, as_type<float>(TV), as_type<float>(CEPS));
+            } else {
+                const float mean = total * as_type<float>(INV);
+                const float shifted = mean + as_type<float>(TV);
+                factor = metal::precise::rsqrt(shifted);
+            }
+            const int64_t out = (int64_t(b) * L + t) * (H * 128) + first;
+            for (int i = 0; i < 4; ++i) {
+                y[out + i] = static_cast<T>(v[i] * factor);
+            }
+            for (int s = 0; s < K - 1; ++s) {
+                for (int i = 0; i < 4; ++i) {
+                    win[s][i] = win[s + 1][i];
+                }
+            }
         }
         """#
 }

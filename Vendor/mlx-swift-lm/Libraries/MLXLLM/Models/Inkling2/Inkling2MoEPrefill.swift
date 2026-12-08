@@ -246,10 +246,7 @@ enum Inkling2MoEPrefill {
                 grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
         }
-        let out = launch([
-            projected, flatIndices, w, prev.reshaped(b, kConv - 1, hidden), taps,
-            residual.reshaped(b, l, hidden),
-        ])
+        let out = launch([projected, flatIndices, w, prev, taps, residual])
         state.setConvState(slot: slot, .postMLP, out[1], input: out[0])
         return (out[0], out[1])
     }
@@ -794,24 +791,32 @@ threadgroup uchar s_slot[(BT + HM) * TOPK];
 threadgroup float s_wt[(BT + HM) * TOPK];
 for (int p = tid; p < nSort * TOPK; p += nt) {
     const int u = p / TOPK, s = p - u * TOPK, gt = b * L + tok0 + u;
-    const uint myE = idx[gt * TOPK + s];
+    const int64_t ib = int64_t(gt * TOPK), is0 = idx_strides[0], ws0 = wts_strides[0];
+    const uint myE = idx[(ib + s) * is0];
     int rank = 0;
     _Pragma("clang loop unroll(full)")
-    for (int q = 0; q < TOPK; ++q) { const uint eq = idx[gt * TOPK + q]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
+    for (int q = 0; q < TOPK; ++q) { const uint eq = idx[(ib + q) * is0]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
     s_slot[u * TOPK + rank] = uchar(s);
-    s_wt[u * TOPK + rank] = wts[gt * TOPK + s];
+    s_wt[u * TOPK + rank] = wts[(ib + s) * ws0];
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (n >= N) return;
+const int64_t ts0 = taps_strides[0], ts1 = taps_strides[1];
+const bool tFast = (KCONV == 4 && ts1 == 1 && ts0 == 4 && ((reinterpret_cast<ulong>(taps) & 15ul) == 0ul));
 float4 tap[KCONV];
 if constexpr (KCONV == 4) {
-    const float4 c0 = *(const device float4*)(taps + (n + 0) * 4), c1 = *(const device float4*)(taps + (n + 1) * 4);
-    const float4 c2 = *(const device float4*)(taps + (n + 2) * 4), c3 = *(const device float4*)(taps + (n + 3) * 4);
-    tap[0] = float4(c0.x, c1.x, c2.x, c3.x); tap[1] = float4(c0.y, c1.y, c2.y, c3.y);
-    tap[2] = float4(c0.z, c1.z, c2.z, c3.z); tap[3] = float4(c0.w, c1.w, c2.w, c3.w);
-} else {
+    if (tFast) {
+        const float4 c0 = *(const device float4*)(taps + (n + 0) * 4), c1 = *(const device float4*)(taps + (n + 1) * 4);
+        const float4 c2 = *(const device float4*)(taps + (n + 2) * 4), c3 = *(const device float4*)(taps + (n + 3) * 4);
+        tap[0] = float4(c0.x, c1.x, c2.x, c3.x); tap[1] = float4(c0.y, c1.y, c2.y, c3.y);
+        tap[2] = float4(c0.z, c1.z, c2.z, c3.z); tap[3] = float4(c0.w, c1.w, c2.w, c3.w);
+    }
+}
+if (!tFast) {
     _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < KCONV; ++j) tap[j] = float4(taps[(n+0)*KCONV+j], taps[(n+1)*KCONV+j], taps[(n+2)*KCONV+j], taps[(n+3)*KCONV+j]);
+    for (int j = 0; j < KCONV; ++j) tap[j] = float4(
+        taps[int64_t(n+0)*ts0+j*ts1], taps[int64_t(n+1)*ts0+j*ts1],
+        taps[int64_t(n+2)*ts0+j*ts1], taps[int64_t(n+3)*ts0+j*ts1]);
 }
 auto combineTok = [&](int u) -> vec<T, 4> {
     const device T* tokY = y + size_t(b * L + tok0 + u) * TOPK * N + n;
@@ -824,11 +829,19 @@ auto combineTok = [&](int u) -> vec<T, 4> {
     }
     return vec<T, 4>(static_cast<T>(s.x), static_cast<T>(s.y), static_cast<T>(s.z), static_cast<T>(s.w));
 };
+const int64_t pb = int64_t(b) * prev_strides[0], ps1 = prev_strides[1], ps2 = prev_strides[2];
+const int64_t rb = int64_t(b) * res_strides[0], rs1 = res_strides[1], rs2 = res_strides[2];
+const bool rFast = (rs2 == 1 && ((rb & 3) == 0) && ((rs1 & 3) == 0) && ((reinterpret_cast<ulong>(res) & 15ul) == 0ul));
 vec<T, 4> win[HM];
 _Pragma("clang loop unroll(full)")
 for (int h = 0; h < HM; ++h) {
     const int r = t0 + h;
-    win[h] = r < HM ? *(const device vec<T, 4>*)(prev + size_t(b * HM + r) * N + n) : combineTok(r - HM - tok0);
+    if (r < HM) {
+        const int64_t pi = pb + int64_t(r) * ps1 + int64_t(n) * ps2;
+        win[h] = vec<T, 4>(prev[pi], prev[pi + ps2], prev[pi + 2 * ps2], prev[pi + 3 * ps2]);
+    } else {
+        win[h] = combineTok(r - HM - tok0);
+    }
 }
 for (int t = t0; t < tEnd; ++t) {
     const int gt = b * L + t;
@@ -840,7 +853,11 @@ for (int t = t0; t < tEnd; ++t) {
     acc = acc + (cur * tap[HM]);
     const float4 cs = (acc + cur) / div;
     const float4 rd = float4(float(static_cast<T>(cs.x)), float(static_cast<T>(cs.y)), float(static_cast<T>(cs.z)), float(static_cast<T>(cs.w)));
-    const float4 ad = *(const device float4*)(res + size_t(gt) * N + n) + rd;
+    const int64_t ro = rb + int64_t(t) * rs1;
+    const float4 rv = rFast ? *(const device float4*)(res + ro + n)
+        : float4(res[ro + int64_t(n) * rs2], res[ro + int64_t(n + 1) * rs2],
+                 res[ro + int64_t(n + 2) * rs2], res[ro + int64_t(n + 3) * rs2]);
+    const float4 ad = rv + rd;
     *(device vec<T, 4>*)(out + size_t(gt) * N + n) = vec<T, 4>(static_cast<T>(ad.x), static_cast<T>(ad.y), static_cast<T>(ad.z), static_cast<T>(ad.w));
     _Pragma("clang loop unroll(full)")
     for (int j = 0; j < HM - 1; ++j) win[j] = win[j + 1];
@@ -850,7 +867,8 @@ if (tEnd == L) {
     _Pragma("clang loop unroll(full)")
     for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
 }
-"""#)
+"""#,
+        ensureRowContiguous: false)
 
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""

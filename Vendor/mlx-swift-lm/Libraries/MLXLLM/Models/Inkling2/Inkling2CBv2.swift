@@ -163,26 +163,57 @@ final class Inkling2EngineStepState: Inkling2StepState {
         }
     }
 
+    private final class ZeroCache: @unchecked Sendable {
+        private struct Key: Hashable { let k, c: Int; let dtype: DType }
+        private let lock = NSLock()
+        private var entries: [Key: MLXArray] = [:]
+        func zeros(k: Int, c: Int, dtype: DType) -> MLXArray {
+            let key = Key(k: k, c: c, dtype: dtype)
+            if let hit = lock.withLock({ entries[key] }) { return hit }
+            let a = MLXArray.zeros([1, k, c], dtype: dtype)
+            eval(a)
+            return lock.withLock {
+                if let hit = entries[key] { return hit }
+                entries[key] = a
+                return a
+            }
+        }
+    }
+    private static let zeroCache = ZeroCache()
+
     func packedConvStates(slot: Int) -> PackedConvSlot {
         if let cached = gatheredSlots[slot] { return cached }
         let k = configuration.convKernelSize - 1
         let kv = configuration.kvHeads * configuration.headDim, h = configuration.hiddenSize
-        let conv, ssm: MLXArray
         if recurrentState.count == 1 {
             let st = recurrentState[0].inputState(modelLayerIndex: slot)
-            conv = st?.conv ?? MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
-            ssm = st?.ssm ?? MLXArray.zeros([1, k, 2 * h], dtype: dtype)
-        } else {
-            var cr: [MLXArray] = [], sr: [MLXArray] = []
-            cr.reserveCapacity(recurrentState.count); sr.reserveCapacity(recurrentState.count)
-            for ev in recurrentState {
-                let st = ev.inputState(modelLayerIndex: slot)
-                cr.append(st?.conv ?? MLXArray.zeros([1, k, 2 * kv], dtype: dtype))
-                sr.append(st?.ssm ?? MLXArray.zeros([1, k, 2 * h], dtype: dtype))
+            let cPair: (MLXArray, MLXArray)
+            if let c = st?.conv {
+                cPair = split(c, axis: -1)
+            } else {
+                let z = Self.zeroCache.zeros(k: k, c: kv, dtype: dtype)
+                cPair = (z, z)
             }
-            let p = Inkling2Kernels.gatherRowStates(conv: cr, ssm: sr)
-            conv = p?[0] ?? concatenated(cr, axis: 0); ssm = p?[1] ?? concatenated(sr, axis: 0)
+            let sPair: (MLXArray, MLXArray)
+            if let s = st?.ssm {
+                sPair = split(s, axis: -1)
+            } else {
+                let z = Self.zeroCache.zeros(k: k, c: h, dtype: dtype)
+                sPair = (z, z)
+            }
+            let res = PackedConvSlot(key: cPair.0, value: cPair.1, postAttention: sPair.0, postMLP: sPair.1)
+            gatheredSlots[slot] = res
+            return res
         }
+        var cr: [MLXArray] = [], sr: [MLXArray] = []
+        cr.reserveCapacity(recurrentState.count); sr.reserveCapacity(recurrentState.count)
+        for ev in recurrentState {
+            let st = ev.inputState(modelLayerIndex: slot)
+            cr.append(st?.conv ?? Self.zeroCache.zeros(k: k, c: 2 * kv, dtype: dtype))
+            sr.append(st?.ssm ?? Self.zeroCache.zeros(k: k, c: 2 * h, dtype: dtype))
+        }
+        let p = Inkling2Kernels.gatherRowStates(conv: cr, ssm: sr)
+        let conv = p?[0] ?? concatenated(cr, axis: 0), ssm = p?[1] ?? concatenated(sr, axis: 0)
         let (ks, vs) = split(conv, axis: -1), (pas, pms) = split(ssm, axis: -1)
         let res = PackedConvSlot(key: ks, value: vs, postAttention: pas, postMLP: pms)
         gatheredSlots[slot] = res
