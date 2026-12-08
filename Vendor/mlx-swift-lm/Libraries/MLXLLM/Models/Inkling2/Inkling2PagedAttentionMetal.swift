@@ -620,6 +620,9 @@ enum Inkling2PagedAttentionMetal {
             const int L = TM ? q_shape[1] : q_shape[2];
             const int QH = TM ? q_shape[2] : q_shape[1];
             const int KVH = TM ? knew_shape[2] : knew_shape[1];
+            // Verify rows at or past `actL` (batch 1: `rowinfo[7]`) are dead: no work, no K/V
+            // write, zero output.
+            const int actL = HAS_ROW_LIMIT ? min(L, max(1, rowinfo[7])) : L;
             PAGES_DECL
             const int NQG = (L + QPT - 1) / QPT;
             const int kvh = threadgroup_position_in_grid.x / NQG;
@@ -636,7 +639,7 @@ enum Inkling2PagedAttentionMetal {
             const int tlen = info[2];
             const int window = info[3];
             const int i0 = qg * QPT;
-            const int i1 = min(L, i0 + QPT) - 1;
+            const int i1 = min(actL, i0 + QPT) - 1;
             if (HAS_WRITE && z == 0) {
                 ink2::write_new_tokens<T, S, D, 32 * NB * PSUB, TM>(
                     b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, tlen, qstart,
@@ -661,7 +664,7 @@ enum Inkling2PagedAttentionMetal {
             int khi = 0;
             if (active) {
                 const int pair = pair0 + fc.y;
-                const bool present = pair < pairs && i0 + pair / GQA < L;
+                const bool present = pair < pairs && i0 + pair / GQA < actL;
                 const int i = i0 + pair / GQA;
                 const int h = kvh * GQA + pair % GQA;
                 const uint row = present ? ink2::io_row<TM>(b, h, i, QH, L) : 0u;
@@ -669,7 +672,7 @@ enum Inkling2PagedAttentionMetal {
                 blk.lo = present ? ink2::lowest_key(qstart + i, base, window) : 0;
                 const int last_pair = min(pair0 + 7, pairs - 1);
                 const int i_first = i0 + pair0 / GQA;
-                const int i_last = min(L - 1, i0 + last_pair / GQA);
+                const int i_last = min(actL - 1, i0 + last_pair / GQA);
                 blk.qpos_first = qstart + i_first;
                 blk.same_qpos = (i_first == i_last);
                 const int lo_first = ink2::lowest_key(qstart + i_first, base, window);
@@ -688,7 +691,7 @@ enum Inkling2PagedAttentionMetal {
             active = active && klo <= khi;
             if (active) ink2::reset_accum<NF>(blk.m, blk.l, blk_o);
             const int qpair = pair0 + fc.y;
-            const bool qpres = active && qpair < pairs && i0 + qpair / GQA < L;
+            const bool qpres = active && qpair < pairs && i0 + qpair / GQA < actL;
             const device T* qptr = qpres
                 ? q + (size_t)ink2::io_row<TM>(b, kvh * GQA + qpair % GQA, i0 + qpair / GQA, QH, L) * D + fc.x
                 : q + fc.x;
@@ -727,7 +730,7 @@ enum Inkling2PagedAttentionMetal {
                         const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
                         ink2::direct_boundary_tile<NF, REL, DREL, BIAS, QPT, D>(
                             blk, blk_o, pages.key_page(page) + head, pages.value_page(page) + head,
-                            kn, vn, TM ? KVH * D : D, qptr, sc_l2e, kp_beg, qstart, base, L, proj, lane);
+                            kn, vn, TM ? KVH * D : D, qptr, sc_l2e, kp_beg, qstart, base, actL, proj, lane);
                     }
                     // Interior fully-cached pages: unpredicated L1-cached K/V streams.
                     for (int kp0 = fast_beg; kp0 <= fast_end; kp0 += S) {
@@ -745,7 +748,7 @@ enum Inkling2PagedAttentionMetal {
                             const int page = ink2::page_of(table, kp0, S, tlen, qstart, base);
                             ink2::direct_boundary_tile<NF, REL, DREL, BIAS, QPT, D>(
                                 blk, blk_o, pages.key_page(page) + head, pages.value_page(page) + head,
-                                kn, vn, TM ? KVH * D : D, qptr, sc_l2e, kp0, qstart, base, L, proj, lane);
+                                kn, vn, TM ? KVH * D : D, qptr, sc_l2e, kp0, qstart, base, actL, proj, lane);
                         }
                     }
                 }
@@ -883,6 +886,12 @@ enum Inkling2PagedAttentionMetal {
             const int e_pairs = (min(e_L, e_i0 + QPT) - e_i0) * GQA;
             for (int pair = sub_id; pair < e_pairs; pair += SUBS) {
                 const int i = e_i0 + pair / GQA, h = e_kvh * GQA + pair % GQA;
+                if (i >= actL) {
+                    device vec<T, 4>* zrow = reinterpret_cast<device vec<T, 4>*>(out + ((size_t)(e_b * e_L + i) * e_QH + h) * D) + sub_lane;
+                    _Pragma("clang loop unroll(full)")
+                    for (int v = 0; v < V4; v++) zrow[v * TPP] = vec<T, 4>(T(0));
+                    continue;
+                }
                 const int qpos = e_qstart + i, lo = ink2::lowest_key(qpos, e_base, e_window);
                 const int pbeg = lo / PTOK - pfirst, np = qpos / PTOK - lo / PTOK + 1;
                 const size_t s0 = (size_t)pair * e_maxparts + pbeg;
@@ -943,6 +952,11 @@ enum Inkling2PagedAttentionMetal {
             const int h = threadgroup_position_in_grid.x;
             const int i = threadgroup_position_in_grid.y;
             const int b = threadgroup_position_in_grid.z;
+            if (HAS_ROW_LIMIT && i >= min(L, max(1, rowinfo[7]))) {
+                *reinterpret_cast<device vec<T, EPT>*>(
+                    out + ((size_t)(b * L + i) * QH + h) * D + lane * EPT) = vec<T, EPT>(T(0));
+                return;
+            }
             const device int32_t* info = rowinfo + b * 8;
             const int qstart = info[0];
             const int base = info[1];
@@ -1383,7 +1397,17 @@ enum Inkling2PagedAttentionMetal {
                 for (int c = 0; c < NF; c++) {
                     vec<T, 4> ov;
                     _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    for (int e = 0; e < 4; e++) {
+                        const T av = T(ink2::finish_value(o[c][r * 4 + e], f));
+                        if constexpr (HAS_GATE) {
+                            const size_t gi = size_t(b * L + ir) * GS + hr * D + c * 16 + fc.x + e;
+                            const float g = float(GATE_INPUT[gi]);
+                            const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+                            ov[e] = T(float(av) * (g < 0.0f ? s : 1.0f - s));
+                        } else {
+                            ov[e] = av;
+                        }
+                    }
                     *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
             }
@@ -1402,6 +1426,7 @@ enum Inkling2PagedAttentionMetal {
             const int L = TM ? q_shape[1] : q_shape[2];
             const int QH = TM ? q_shape[2] : q_shape[1];
             const int KVH = TM ? knew_shape[2] : knew_shape[1];
+            const int actL = HAS_ROW_LIMIT ? min(L, max(1, rowinfo[7])) : L;
             PAGES_DECL
             const int NQT = (L + QPT - 1) / QPT;
             const int kvh = threadgroup_position_in_grid.x / NQT;
@@ -1418,7 +1443,16 @@ enum Inkling2PagedAttentionMetal {
             const int tlen = info[2];
             const int window = info[3];
             const int i0 = qt * QPT;
-            const int i1 = min(L, i0 + QPT) - 1;
+            const int i1 = min(actL, i0 + QPT) - 1;
+            if (HAS_ROW_LIMIT && i1 < i0) {
+                const int d1 = min(L, i0 + QPT);
+                for (int idx = (int)tid; idx < (d1 - i0) * GQA * D; idx += 32 * NB) {
+                    const int i = i0 + idx / (GQA * D);
+                    const int h = kvh * GQA + (idx / D) % GQA;
+                    out[((size_t)(b * L + i) * QH + h) * D + idx % D] = T(0);
+                }
+                return;
+            }
             if (HAS_WRITE) {
                 ink2::write_new_tokens<T, S, D, 32 * NB, TM>(
                     b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, tlen, qstart,
@@ -1431,7 +1465,7 @@ enum Inkling2PagedAttentionMetal {
             ink2::Block<RelT> blk;
             ink2::frag blk_o[NF];
             ink2::load_block<GQA, DREL, REL, BIAS, TM>(
-                blk, rel, b, kvh, QH, L, i0, min(pair0, pairs - 1), pairs, qstart, base, window,
+                blk, rel, b, kvh, QH, L, i0, min(pair0, max(pairs, 1) - 1), pairs, qstart, base, window,
                 lane);
             if (!has_block) blk.qpos = -1;
             const short2 fc = ink2::frag_coord(lane);
@@ -1491,7 +1525,7 @@ enum Inkling2PagedAttentionMetal {
                         const int page = ink2::page_of(table, pg0, S, tlen, qstart, base);
                         const size_t head = (size_t)kvh * S * D;
                         ink2::stage_page<T, S, D, KS, RS, 32 * NB>(
-                            pg0, qstart, base, L, pages.key_page(page) + head,
+                            pg0, qstart, base, actL, pages.key_page(page) + head,
                             pages.value_page(page) + head, kn, vn, dense_stride, ks, vs,
                             (int)tid);
                         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1543,6 +1577,14 @@ enum Inkling2PagedAttentionMetal {
                 for (int c = 0; c < NF; c++) {
                     orow[c * 8 + fc.x] = T(ink2::finish_value(ro[c * 2], f));
                     orow[c * 8 + fc.x + 1] = T(ink2::finish_value(ro[c * 2 + 1], f));
+                }
+            }
+            if (HAS_ROW_LIMIT) {
+                const int d0 = max(i0, actL), d1 = min(L, i0 + QPT);
+                for (int idx = (int)tid; idx < (d1 - d0) * GQA * D; idx += 32 * NB) {
+                    const int i = d0 + idx / (GQA * D);
+                    const int h = kvh * GQA + (idx / D) % GQA;
+                    out[((size_t)(b * L + i) * QH + h) * D + idx % D] = T(0);
                 }
             }
         """#
