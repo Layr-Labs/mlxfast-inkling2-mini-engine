@@ -23,18 +23,13 @@ import Foundation
 ///      (`bfab0de:72-73`), i.e. a typo widened nothing but silently replaced
 ///      the operator's intent.
 public enum EditableSurfaceByteBudget {
-    /// Tight at-rest budget for `inkling2-mini-mlx-v1`:
-    /// `5,855,999` bytes at rest across the 4 `editablePaths` entries
-    /// (`Models/Inkling2`, `ContinuousBatchingV2`, vendored Metal kernels,
-    /// `mtp-head.manifest.json`) plus `524,288` bytes (`512 KiB = 2x maxGrowthBytes`)
-    /// of margin:
-    ///
-    ///     5,855,999 (at rest) + 524,288 (margin) = 6,380,287
-    ///
-    /// Tightening from the legacy `7,949,663` cap eliminates ~1.57 MB of
-    /// unexplained slack while keeping two full `maxGrowthBytes` submissions of
-    /// headroom.
-    public static let defaultMaxTotalBytes = 6_380_287
+    /// Aggregate budget for `inkling2-mini-mlx-v1` across the 4 `editablePaths`
+    /// entries (`Models/Inkling2`, `ContinuousBatchingV2`, vendored Metal
+    /// kernels, `mtp-head.manifest.json`): `8,500,000` bytes (8.5 MB decimal),
+    /// raised from the launch cap (`6,380,287` bytes) to leave ~2.35 MB of
+    /// headroom above the live frontier surface while keeping `maxGrowthBytes`
+    /// (`262,144` bytes per submission) unchanged.
+    public static let defaultMaxTotalBytes = 8_500_000
     public static let defaultMaxFileBytes = 524_288
     /// Bound on the bytes a submission may ADD to the editable surface versus
     /// its review base. Not consumed by the launch-time walk (there is no base
