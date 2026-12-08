@@ -1015,35 +1015,41 @@ public final class Inkling2DSparkModel: Module {
         inputNames: ["pOut", "pMax", "pSum"],
         outputNames: ["out"],
         source: """
-            constexpr int D = 128;
-            const uint Q_ROWS = uint(pMax_shape[2]);
-            const uint gid = thread_position_in_grid.x;
-            const uint total = Q_ROWS * uint(QH * D);
-            if (gid >= total) {
-                return;
+            constexpr uint D = 128;
+            const uint qRows = uint(pMax_shape[2]);
+            const uint row = threadgroup_position_in_grid.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint qh = row % uint(QH), tok = row / uint(QH);
+            const size_t base = size_t(qh) * SPLIT_K * qRows + tok;
+            // Each of the first SPLIT_K lanes owns one partition's metadata.
+            float localMax = -INFINITY, localSum = 0.0f;
+            if (lane < uint(SPLIT_K)) {
+                const size_t i = base + lane * qRows;
+                localMax = pMax[i];
+                localSum = pSum[i];
             }
-            const uint d = gid % uint(D);
-            const uint qh = (gid / uint(D)) % uint(QH);
-            const uint tok = gid / uint(QH * D);
             float mMax = -INFINITY;
             #pragma unroll
             for (int sp = 0; sp < SPLIT_K; sp++) {
-                const float m = pMax[size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok];
-                mMax = max(mMax, m);
+                mMax = max(mMax, simd_shuffle(localMax, ushort(sp)));
             }
+            const float localWeight = localSum > 0.0f ? exp(localMax - mMax) : 0.0f;
             float lTot = 0.0f;
-            float acc = 0.0f;
+            float4 acc = float4(0.0f);
             #pragma unroll
             for (int sp = 0; sp < SPLIT_K; sp++) {
-                const size_t sIdx = size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok;
-                const float l = pSum[sIdx];
+                const float l = simd_shuffle(localSum, ushort(sp));
+                const float w = simd_shuffle(localWeight, ushort(sp));
                 if (l > 0.0f) {
-                    const float w = exp(pMax[sIdx] - mMax);
+                    const size_t i = base + uint(sp) * qRows;
+                    const float4 v = ((const device float4*)pOut)[i * (D / 4) + lane];
                     lTot = fma(l, w, lTot);
-                    acc = fma(pOut[sIdx * uint(D) + d], w, acc);
+                    acc = fma(v, float4(w), acc);
                 }
             }
-            out[gid] = static_cast<bfloat16_t>(lTot > 0.0f ? (acc / lTot) : 0.0f);
+            const float4 value = lTot > 0.0f ? acc / lTot : float4(0.0f);
+            const size_t dst = size_t(row) * D + lane * 4u;
+            for (uint j = 0; j < 4; ++j) out[dst + j] = static_cast<bfloat16_t>(value[j]);
             """)
 
     /// Fused Markov GRU step: `R / 32 = 8` TGs per batch row with 4-way split-K (`128` threads/TG)
@@ -1919,12 +1925,11 @@ public final class Inkling2DSparkModel: Module {
                         [c.numAttentionHeads, sk, block],
                     ],
                     outputDTypes: [.float32, .float32, .float32])
-            let mergeTotal = qRows * c.numAttentionHeads * c.headDim
             let attendedFlat = Self.sdpaMergeKernel(
                 part,
                 template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk)],
-                grid: ((mergeTotal + 127) / 128 * 128, 1, 1),
-                threadGroup: (128, 1, 1),
+                grid: (qRows * c.numAttentionHeads * 32, 1, 1),
+                threadGroup: (32, 1, 1),
                 outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
                 outputDTypes: [.bfloat16])[0]
             let attended = projectO(layer: index, attendedFlat)
