@@ -1,4 +1,3 @@
-// Derived from submission 47802376-caf1-4f2f-8990-b7e68548894b's Inkling2DecoderLayer.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 decoder layer: block attention residual inputs, attention, the
 // post-attention and post-MLP short convolutions and the routed MLP; loop
 // layers also take messages from the previous pass. Reference: transformers
@@ -135,6 +134,27 @@ final class Inkling2DecoderLayer: Module {
         }
         let dtype = hidden.dtype
         let message: (Int) -> MLXArray? = { i in messages?[.ellipsis, i, 0...] }
+        func runGateNorm(
+            _ gate: Inkling2MessageGate, _ norm: Inkling2RMSNorm,
+            h: MLXArray, m: MLXArray, mixed: MLXArray? = nil
+        ) -> MLXArray {
+            if !Inkling2RowExact.active, Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled {
+                let hf = h.dtype == .float32 ? h : h.asType(.float32)
+                let mf = m.dtype == .float32 ? m : m.asType(.float32)
+                let mixIn = mixed
+                    ?? (Inkling2GateInput.supported(hf, mf, dtype: gate.down.dtype)
+                        ? Inkling2GateInput.normalized(hf, mf, dtype: gate.down.dtype) : nil)
+                if let mixIn {
+                    let g = Inkling2RowExact.matmul(mixIn, transposedWeight: gate.down)
+                    if let y = Inkling2StageFusion.messageGateNormCast(
+                        g, wf: gate.forget, wg: gate.gain, h: hf, m: mf, norm: norm, dtype: dtype)
+                    {
+                        return y
+                    }
+                }
+            }
+            return Inkling2StageFusion.rmsNormCast(norm, gate(h, message: m), dtype: dtype)
+        }
 
         let queryInput: MLXArray
         let keyInput: MLXArray
@@ -151,16 +171,26 @@ final class Inkling2DecoderLayer: Module {
                 var q = hidden
                 var k = hidden
                 var v = hidden
+                var mixedFull: MLXArray? = nil
                 if let attentionInput {
                     let mixed = attentionInput(blocks: blocks, partial: hidden)
+                    mixedFull = mixed
                     (q, k, v) = (
                         mixed[.ellipsis, 0, 0...], mixed[.ellipsis, 1, 0...], mixed[.ellipsis, 2, 0...]
                     )
                 }
-                if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
-                    queryInput = controllers.query.normCast(q, message: mq, norm: queryNorm!, dtype: dtype)
-                    keyInput = controllers.key.normCast(k, message: mk, norm: keyNorm!, dtype: dtype)
-                    valueInput = controllers.value.normCast(v, message: mv, norm: valueNorm!, dtype: dtype)
+                if let controllers, let messages,
+                    let mq = message(0), let mk = message(1), let mv = message(2)
+                {
+                    let gi3: (MLXArray, MLXArray, MLXArray)? =
+                        (!Inkling2RowExact.active && mixedFull != nil)
+                        ? Inkling2GateInput.normalized3(
+                            h: mixedFull!, sharedH: false, messages: messages,
+                            dtype: controllers.query.down.dtype)
+                        : nil
+                    queryInput = runGateNorm(controllers.query, queryNorm!, h: q, m: mq, mixed: gi3?.0)
+                    keyInput = runGateNorm(controllers.key, keyNorm!, h: k, m: mk, mixed: gi3?.1)
+                    valueInput = runGateNorm(controllers.value, valueNorm!, h: v, m: mv, mixed: gi3?.2)
                 } else {
                     queryInput = Inkling2StageFusion.rmsNormCast(queryNorm!, q, dtype: dtype)
                     keyInput = Inkling2StageFusion.rmsNormCast(keyNorm!, k, dtype: dtype)
@@ -180,10 +210,18 @@ final class Inkling2DecoderLayer: Module {
                 attentionInput.map { $0(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...] }
                 ?? hidden
             let norm = inputNorm!
-            if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
-                queryInput = controllers.query.normCast(x, message: mq, norm: norm, dtype: dtype)
-                keyInput = controllers.key.normCast(x, message: mk, norm: norm, dtype: dtype)
-                valueInput = controllers.value.normCast(x, message: mv, norm: norm, dtype: dtype)
+            if let controllers, let messages,
+                let mq = message(0), let mk = message(1), let mv = message(2)
+            {
+                let gi3: (MLXArray, MLXArray, MLXArray)? =
+                    (!Inkling2RowExact.active && x.dtype == .float32)
+                    ? Inkling2GateInput.normalized3(
+                        h: x, sharedH: true, messages: messages,
+                        dtype: controllers.query.down.dtype)
+                    : nil
+                queryInput = runGateNorm(controllers.query, norm, h: x, m: mq, mixed: gi3?.0)
+                keyInput = runGateNorm(controllers.key, norm, h: x, m: mk, mixed: gi3?.1)
+                valueInput = runGateNorm(controllers.value, norm, h: x, m: mv, mixed: gi3?.2)
             } else {
                 queryInput = Inkling2StageFusion.rmsNormCast(norm, x, dtype: dtype)
                 keyInput = queryInput
@@ -226,7 +264,7 @@ final class Inkling2DecoderLayer: Module {
             } else {
                 let mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
                 if let controllers, let mm = message(3) {
-                    mlpNormed = controllers.mlp.normCast(mlpIn, message: mm, norm: mlpNorm, dtype: dtype)
+                    mlpNormed = runGateNorm(controllers.mlp, mlpNorm, h: mlpIn, m: mm)
                 } else {
                     mlpNormed = Inkling2StageFusion.rmsNormCast(mlpNorm, mlpIn, dtype: dtype)
                 }

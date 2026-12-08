@@ -1,4 +1,3 @@
-// Derived from submission 47802376-caf1-4f2f-8990-b7e68548894b's Inkling2StageFusion.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 layer stages between the matmuls as single kernels.
 // Reference: transformers PR 51050 `modeling_inkling2_loop.py` (Apache-2.0).
 import Foundation
@@ -27,6 +26,8 @@ enum Inkling2StageFusion {
     static let convPrefillStreamEnabled: Bool = envFlag("DARKBLOOM_INKLING2_CONV_PREFILL_STREAM")
     /// `DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE=0` keeps `norm(x).asType(dtype)`.
     static let rmsNormCastFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE")
+    /// `DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE=0` keeps separate `messageGate` + `rmsNormCast`.
+    static let messageGateNormFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE")
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -74,31 +75,43 @@ enum Inkling2StageFusion {
         }
 
         let stored = state.convState(slot: slot, kind)
-        let previous = stored ?? MLXArray.zeros([b, kernel - 1, c], dtype: x.dtype)
-        guard previous.shape == [b, kernel - 1, c], previous.dtype == x.dtype else { return nil }
+        let hasPrev = stored != nil
+        if let stored {
+            guard stored.shape == [b, kernel - 1, c], stored.dtype == x.dtype else { return nil }
+        }
+        let previous = stored ?? constants.dummy(x.dtype)
+        guard floatTypes.contains(module.weight.dtype) else { return nil }
 
-        let taps = module.weight.reshaped(c, kernel).asType(.float32)
         let baseTpl: [(String, any KernelTemplateArg)] = [
-            ("T", x.dtype), ("O", other.dtype), ("Y", outputType), ("K", kernel),
-            ("TAIL", tailCode), ("DIV", bits(sqrt(Float(kernel + 1)))),
+            ("T", x.dtype), ("TW", module.weight.dtype), ("O", other.dtype), ("Y", outputType),
+            ("K", kernel), ("TAIL", tailCode), ("HAS_PREV", hasPrev),
+            ("DIV", bits(sqrt(Float(kernel + 1)))),
         ]
         if convPrefillStreamEnabled, l >= 16, c >= 8, c % 4 == 0, kernel <= 8 {
-            let bt = 32
+            let bt = 8
             let chunks = (l + bt - 1) / bt
-            let key = Key(kind: 3, types: [x.dtype, other.dtype, outputType], values: [kernel, b, l, c, tailCode])
+            let key = Key(
+                kind: 3, types: [x.dtype, module.weight.dtype, other.dtype, outputType],
+                values: [kernel, b, l, c, tailCode, hasPrev ? 1 : 0])
             let launch = launches.launch(key) {
                 convolutionPrefillKernel.prepare(
                     template: baseTpl + [("BT", bt)],
                     grid: (((c / 4) + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
                     outputShapes: [[b, l, c], [b, kernel - 1, c]], outputDTypes: [outputType, x.dtype])
             }
-            let out = launch([x, previous, taps, other])
+            let out = launch([x, previous, module.weight, other])
             state.setConvState(slot: slot, kind, out[1], input: x)
             return (out[0], out[1])
         }
+        let taps =
+            (module.weight.ndim == 3 && module.weight.dim(0) == c && module.weight.dim(1) == 1
+                && module.weight.dim(2) == kernel)
+            ? module.weight : module.weight.reshaped(c, 1, kernel)
         let tpt = l >= 16 ? 16 : 1
         let strips = (l + tpt - 1) / tpt
-        let key = Key(kind: 0, types: [x.dtype, other.dtype, outputType], values: [kernel, b, l, c, tailCode])
+        let key = Key(
+            kind: 0, types: [x.dtype, taps.dtype, other.dtype, outputType],
+            values: [kernel, b, l, c, tailCode, hasPrev ? 1 : 0])
         let launch = launches.launch(key) {
             convolutionKernel.prepare(
                 template: baseTpl + [("TPT", tpt)],
@@ -120,12 +133,18 @@ enum Inkling2StageFusion {
         {
             let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
             if b * l > 0, c > 1024, c <= 4096, c % 128 == 0, w.dim(0) == c {
+                let ng = c / 128
+                let simds = (ng % 9 == 0 && ng <= 36) ? 9 : (ng <= 8 ? ng : 8)
+                let tg = simds * 32
                 let (epsB, invB) = (bits(norm.eps), bits(Float(1.0 / Double(c))))
-                let key = Key(kind: 4, types: [x.dtype, w.dtype, dtype], values: [b, l, c, epsB])
+                let key = Key(kind: 4, types: [x.dtype, w.dtype, dtype], values: [b, l, c, epsB, simds])
                 let launch = launches.launch(key) {
                     rmsNormCastKernel.prepare(
-                        template: [("T", x.dtype), ("W", w.dtype), ("Y", dtype), ("C", c), ("INV_C", invB), ("EPS", epsB)],
-                        grid: (256, b * l, 1), threadGroup: (256, 1, 1),
+                        template: [
+                            ("T", x.dtype), ("W", w.dtype), ("Y", dtype), ("C", c),
+                            ("SIMDS", simds), ("INV_C", invB), ("EPS", epsB),
+                        ],
+                        grid: (tg, b * l, 1), threadGroup: (tg, 1, 1),
                         outputShapes: [[b, l, c]], outputDTypes: [dtype])
                 }
                 return launch([x, w])[0]
@@ -175,85 +194,77 @@ enum Inkling2StageFusion {
             g.dim(-1) == rank, rank > 0, rows > 0, g.size == rows * rank
         else { return nil }
         let weight = Inkling2ExactFP32.exactWeight(fused)
+        func view2D(_ a: MLXArray, cols: Int) -> MLXArray {
+            if a.ndim == 2 { return a }
+            if a.ndim == 3 && a.dim(0) == 1 { return a.squeezed(axis: 0) }
+            return a.reshaped(rows, cols)
+        }
+        let g2 = view2D(g, cols: rank)
+        let h2 = view2D(h, cols: hidden)
+        let m2 = view2D(m, cols: hidden)
         let key = Key(kind: 1, types: [weight.dtype], values: [rows, hidden, rank])
         let launch = launches.launch(key) {
             messageGateKernel.prepare(
                 template: [("WT", weight.dtype)],
-                grid: (((hidden + 63) / 64) * 16, ((rows + 31) / 32) * 16, 1),
-                threadGroup: (16, 16, 1), outputShapes: [[rows, hidden]],
+                grid: (((hidden + 31) / 32) * 32, ((rows + 31) / 32) * 8, 1),
+                threadGroup: (32, 8, 1), outputShapes: [[rows, hidden]],
                 outputDTypes: [.float32])
         }
-        func view2D(_ a: MLXArray, cols: Int) -> MLXArray {
-            if a.ndim == 2 { return a }
-            if a.ndim == 3 && a.dim(0) == 1 { return a.squeezed(axis: 0) }
-            return a.reshaped(rows, cols)
-        }
-        let y = launch([
-            view2D(g, cols: rank), weight, view2D(h, cols: hidden), view2D(m, cols: hidden),
-        ])[0]
+        let y = launch([g2, weight, h2, m2])[0]
         return y.reshaped(h.shape)
     }
 
-    /// `DARKBLOOM_INKLING2_MGATE_NORM_FUSE=0` keeps separate messageGate + rmsNormCast.
-    static let mgateNormFuseEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MGATE_NORM_FUSE"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    static let mgateNormBM: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MGATE_NORM_BM"] ?? "") ?? 4
-        return [2, 4, 6, 8].contains(v) ? v : 4
-    }()
-
-    /// Fused `messageGate + rmsNormCast` for loop-pass prefill gates: eliminates the
-    /// `[rows, hidden]` FP32 intermediate write+read and merges 2 dispatches into 1 (`0-ULP` exact).
+    /// Fused `messageGate` + `rmsNormCast` taking BF16/FP32 `g` directly (eliminating
+    /// `g.asType(.float32)`, FP32 intermediate `[rows, hidden]`, and `rmsNormCast` dispatch).
+    /// 0-ULP bit-identical to `messageGate` + `rmsNormCast`.
     static func messageGateNormCast(
-        _ g: MLXArray, fused: MLXArray, h: MLXArray, m: MLXArray,
+        _ g: MLXArray, wf: MLXArray, wg: MLXArray, h: MLXArray, m: MLXArray,
         norm: Inkling2RMSNorm, dtype: DType
     ) -> MLXArray? {
-        guard active, rmsNormCastFuseEnabled, mgateNormFuseEnabled,
-            !Inkling2RowExact.active, Inkling2ExactFP32.active, fused.ndim == 2,
-            g.dtype == .float32, (fused.dtype == .float32 || fused.dtype == .bfloat16),
-            h.dtype == .float32, m.dtype == .float32, h.shape == m.shape
+        guard active, messageGateNormFuseEnabled, rmsNormCastFuseEnabled,
+            !Inkling2RowExact.active, Inkling2ExactFP32.active,
+            wf.ndim == 2, wg.ndim == 2, wf.shape == wg.shape,
+            floatTypes.contains(g.dtype), h.dtype == .float32, m.dtype == .float32,
+            h.shape == m.shape, floatTypes.contains(dtype),
+            norm.weight.ndim == 1, floatTypes.contains(norm.weight.dtype)
         else { return nil }
-        let (rank, hidden) = (fused.dim(1), fused.dim(0) / 2)
+        let hidden = wf.dim(0), rank = wf.dim(1)
         let rows = h.size / max(h.dim(-1), 1)
-        let nw = norm.weight
-        guard fused.dim(0) == 2 * hidden, h.dim(-1) == hidden, g.dim(-1) == rank,
-            rank > 0, rank <= 128, rows > 0, g.size == rows * rank,
-            hidden > 1024, hidden <= 4096, hidden % 128 == 0,
-            nw.ndim == 1, nw.strides[0] == 1, nw.dim(0) == hidden,
-            floatTypes.contains(nw.dtype), floatTypes.contains(dtype)
+        guard hidden > 1024, hidden <= 4096, hidden % 128 == 0,
+            norm.weight.dim(0) == hidden, h.dim(-1) == hidden, g.dim(-1) == rank,
+            rank > 0, rank <= 128, rank % 4 == 0, rows > 0, g.size == rows * rank,
+            norm.weight.strides == [1]
         else { return nil }
-        let weight = Inkling2ExactFP32.exactWeight(fused)
         let ng = hidden / 128
-        let simds = ng <= 16 ? ng : (ng % 2 == 0 ? ng / 2 : 8)
-        let bm = min(mgateNormBM, simds)
-        let epsB = bits(norm.eps)
-        let invB = bits(Float(1.0 / Double(hidden)))
-        let key = Key(
-            kind: 5, types: [weight.dtype, nw.dtype, dtype],
-            values: [rows, hidden, rank, epsB, bm, simds])
-        let launch = launches.launch(key) {
-            messageGateNormCastKernel.prepare(
-                template: [
-                    ("WT", weight.dtype), ("W", nw.dtype), ("Y", dtype),
-                    ("C", hidden), ("K", rank), ("BM", bm), ("SIMDS", simds),
-                    ("INV_C", invB), ("EPS", epsB),
-                ],
-                grid: (simds * 32, (rows + bm - 1) / bm, 1),
-                threadGroup: (simds * 32, 1, 1),
-                outputShapes: [[rows, hidden]], outputDTypes: [dtype])
-        }
+        let simds = (ng % 9 == 0 && ng <= 36) ? 9 : (ng <= 8 ? ng : 8)
+        guard ng % simds == 0 else { return nil }
+        let wfe = Inkling2ExactFP32.exactWeight(wf), wge = Inkling2ExactFP32.exactWeight(wg)
+        guard wfe.dtype == wge.dtype, (wfe.dtype == .bfloat16 || wfe.dtype == .float32),
+            wfe.strides == [rank, 1], wge.strides == [rank, 1]
+        else { return nil }
         func view2D(_ a: MLXArray, cols: Int) -> MLXArray {
             if a.ndim == 2 { return a }
             if a.ndim == 3 && a.dim(0) == 1 { return a.squeezed(axis: 0) }
             return a.reshaped(rows, cols)
         }
-        let y = launch([
-            view2D(g, cols: rank), weight, view2D(h, cols: hidden), view2D(m, cols: hidden), nw,
-        ])[0]
-        return y.reshaped(h.shape)
+        let g2 = view2D(g, cols: rank), h2 = view2D(h, cols: hidden), m2 = view2D(m, cols: hidden)
+        guard g2.strides[1] == 1, h2.strides[1] == 1, m2.strides[1] == 1 else { return nil }
+        let bm = 4, tg = simds * 32
+        let (epsB, invB) = (bits(norm.eps), bits(Float(1.0 / Double(hidden))))
+        let key = Key(
+            kind: 5, types: [g2.dtype, wfe.dtype, norm.weight.dtype, dtype],
+            values: [rows, hidden, rank, epsB, simds])
+        let launch = launches.launch(key) {
+            messageGateNormKernel.prepare(
+                template: [
+                    ("GT", g2.dtype), ("WT", wfe.dtype), ("NW", norm.weight.dtype), ("Y", dtype),
+                    ("C", hidden), ("K", rank), ("BM", bm), ("SIMDS", simds),
+                    ("INV_C", invB), ("EPS", epsB),
+                ],
+                grid: (tg, (rows + bm - 1) / bm, 1), threadGroup: (tg, 1, 1),
+                outputShapes: [[rows, hidden]], outputDTypes: [dtype])
+        }
+        return launch([g2, wfe, wge, h2, m2, norm.weight])[0].reshaped(h.shape)
     }
 
     static func bits(_ value: Float) -> Int { Int(Int32(bitPattern: value.bitPattern)) }
@@ -290,10 +301,27 @@ enum Inkling2StageFusion {
     final class Constants: @unchecked Sendable {
         // Eight elements: smaller inputs bind in the constant address space.
         let floats: MLXArray = {
-            let a = MLXArray([Float](repeating: 0, count: 8))
+            let a = MLXArray([Float](repeating: 0, count: 8)).reshaped(1, 1, 8)
             eval(a)
             return a
         }()
+        let bf16s: MLXArray = {
+            let a = MLXArray([Float](repeating: 0, count: 8)).asType(.bfloat16).reshaped(1, 1, 8)
+            eval(a)
+            return a
+        }()
+        let fp16s: MLXArray = {
+            let a = MLXArray([Float](repeating: 0, count: 8)).asType(.float16).reshaped(1, 1, 8)
+            eval(a)
+            return a
+        }()
+        func dummy(_ dtype: DType) -> MLXArray {
+            switch dtype {
+            case .bfloat16: bf16s
+            case .float16: fp16s
+            default: floats
+            }
+        }
     }
 
     static let constants = Constants()
@@ -308,56 +336,37 @@ enum Inkling2StageFusion {
         inputNames: ["x", "prev", "taps", "other"], outputNames: ["y", "next"],
         source: #"""
 #pragma clang fp contract(off)
-const int L = x_shape[1], C = x_shape[2], strips = (L + TPT - 1) / TPT;
-const int sy = int(thread_position_in_grid.y), c0 = int(thread_position_in_grid.x) * 4;
-if (sy >= x_shape[0] * strips || c0 >= C) return;
-const int b = sy / strips, t0 = (sy - b * strips) * TPT, t1 = min(L, t0 + TPT);
-const int64_t xb = int64_t(b) * x_strides[0], xs1 = x_strides[1], xs2 = x_strides[2];
-const int64_t pb = int64_t(b) * prev_strides[0], ps1 = prev_strides[1], ps2 = prev_strides[2];
-const int64_t ob = TAIL ? int64_t(b) * other_strides[0] : 0;
-const int64_t os1 = TAIL ? other_strides[1] : 0, os2 = TAIL ? other_strides[2] : 0;
-const float div = as_type<float>(DIV);
-float tap[4][K];
-T win[4][K];
-_Pragma("clang loop unroll(full)")
-for (int i = 0; i < 4; ++i) {
-    const int c = c0 + i;
-    if (c < C) {
-        _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < K; ++j) tap[i][j] = taps[c * taps_strides[0] + j * taps_strides[1]];
-        _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < K - 1; ++j) {
-            const int r = t0 + j;
-            win[i][j] = r < K - 1 ? prev[pb + r * ps1 + c * ps2]
-                : x[xb + int64_t(r - (K - 1)) * xs1 + c * xs2];
-        }
-    }
+const int L=x_shape[1], C=x_shape[2], strips=(L+TPT-1)/TPT;
+const int sy=int(thread_position_in_grid.y), c0=int(thread_position_in_grid.x)*4;
+if (sy>=x_shape[0]*strips || c0>=C) return;
+const int b=sy/strips, t0=(sy-b*strips)*TPT, t1=min(L,t0+TPT);
+const int64_t xb=int64_t(b)*x_strides[0], xs1=x_strides[1], xs2=x_strides[2];
+const int64_t pb=HAS_PREV?int64_t(b)*prev_strides[0]:0, ps1=HAS_PREV?prev_strides[1]:0, ps2=HAS_PREV?prev_strides[2]:0;
+const int64_t ob=TAIL?int64_t(b)*other_strides[0]:0, os1=TAIL?other_strides[1]:0, os2=TAIL?other_strides[2]:0;
+const float div=as_type<float>(DIV);
+float tap[4][K]; T win[4][K];
+_Pragma("clang loop unroll(full)") for (int i=0; i<4; ++i) {
+const int c=c0+i; if (c<C) {
+_Pragma("clang loop unroll(full)") for (int j=0; j<K; ++j) tap[i][j]=static_cast<float>(taps[c*taps_strides[0]+j*taps_strides[2]]);
+_Pragma("clang loop unroll(full)") for (int j=0; j<K-1; ++j) {
+const int r=t0+j;
+win[i][j]=r<K-1?(HAS_PREV?prev[pb+r*ps1+c*ps2]:T(0)):x[xb+int64_t(r-(K-1))*xs1+c*xs2];
 }
-for (int t = t0; t < t1; ++t) {
-    const int64_t xt = xb + int64_t(t) * xs1, ot = ob + int64_t(t) * os1, yt = (int64_t(b) * L + t) * C;
-    _Pragma("clang loop unroll(full)")
-    for (int i = 0; i < 4; ++i) {
-        const int c = c0 + i;
-        if (c < C) {
-            const T cur = x[xt + c * xs2];
-            win[i][K - 1] = cur;
-            float acc = 0.0f;
-            _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < K; ++j) {
-                const float term = static_cast<float>(win[i][j]) * tap[i][j];
-                acc = j == 0 ? term : acc + term;
-            }
-            float value = static_cast<float>(static_cast<T>((acc + static_cast<float>(cur)) / div));
-            if (TAIL != 0) value = static_cast<float>(other[ot + c * os2]) + value;
-            y[yt + c] = static_cast<Y>(value);
-            if (t == L - 1) {
-                _Pragma("clang loop unroll(full)")
-                for (int r = 0; r < K - 1; ++r) next[(int64_t(b) * (K - 1) + r) * C + c] = win[i][r + 1];
-            }
-            _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < K - 1; ++j) win[i][j] = win[i][j + 1];
-        }
-    }
+}
+}
+for (int t=t0; t<t1; ++t) {
+const int64_t xt=xb+int64_t(t)*xs1, ot=ob+int64_t(t)*os1, yt=(int64_t(b)*L+t)*C;
+_Pragma("clang loop unroll(full)") for (int i=0; i<4; ++i) {
+const int c=c0+i; if (c<C) {
+const T cur=x[xt+c*xs2]; win[i][K-1]=cur; float acc=0.0f;
+_Pragma("clang loop unroll(full)") for (int j=0; j<K; ++j) { const float term=static_cast<float>(win[i][j])*tap[i][j]; acc=j==0?term:acc+term; }
+float value=static_cast<float>(static_cast<T>((acc+static_cast<float>(cur))/div));
+if (TAIL!=0) value=static_cast<float>(other[ot+c*os2])+value;
+y[yt+c]=static_cast<Y>(value);
+if (t==L-1) { _Pragma("clang loop unroll(full)") for (int r=0; r<K-1; ++r) next[(int64_t(b)*(K-1)+r)*C+c]=win[i][r+1]; }
+_Pragma("clang loop unroll(full)") for (int j=0; j<K-1; ++j) win[i][j]=win[i][j+1];
+}
+}
 }
 """#,
         ensureRowContiguous: false)
@@ -368,245 +377,128 @@ for (int t = t0; t < t1; ++t) {
         inputNames: ["x", "prev", "taps", "other"], outputNames: ["y", "next"],
         source: #"""
 #pragma clang fp contract(off)
-const int B = x_shape[0], L = x_shape[1], C = x_shape[2], c0 = int(thread_position_in_grid.x) * 4;
-if (c0 >= C) return;
-const int chunks = (L + BT - 1) / BT, cy = int(threadgroup_position_in_grid.y);
-const int b = cy / chunks, chunk = cy - b * chunks;
-if (b >= B) return;
-const int t0 = chunk * BT, tEnd = min(L, t0 + BT);
-constexpr int HM = K - 1;
-const float div = as_type<float>(DIV);
+const int B=x_shape[0], L=x_shape[1], C=x_shape[2], c0=int(thread_position_in_grid.x)*4;
+if (c0>=C) return;
+const int chunks=(L+BT-1)/BT, cy=int(threadgroup_position_in_grid.y), b=cy/chunks, chunk=cy-b*chunks;
+if (b>=B) return;
+const int t0=chunk*BT, tEnd=min(L,t0+BT); constexpr int HM=K-1; const float div=as_type<float>(DIV);
 float4 tap[K];
-if constexpr (K == 4) {
-    const float4 t0v = *(const device float4*)(taps + (c0 + 0) * 4), t1v = *(const device float4*)(taps + (c0 + 1) * 4);
-    const float4 t2v = *(const device float4*)(taps + (c0 + 2) * 4), t3v = *(const device float4*)(taps + (c0 + 3) * 4);
-    tap[0] = float4(t0v.x, t1v.x, t2v.x, t3v.x); tap[1] = float4(t0v.y, t1v.y, t2v.y, t3v.y);
-    tap[2] = float4(t0v.z, t1v.z, t2v.z, t3v.z); tap[3] = float4(t0v.w, t1v.w, t2v.w, t3v.w);
+if (K==4 && ((reinterpret_cast<ulong>(taps)&(sizeof(vec<TW,4>)-1ul))==0ul)) {
+const vec<TW,4> t0v=*(const device vec<TW,4>*)(taps+(c0+0)*4), t1v=*(const device vec<TW,4>*)(taps+(c0+1)*4);
+const vec<TW,4> t2v=*(const device vec<TW,4>*)(taps+(c0+2)*4), t3v=*(const device vec<TW,4>*)(taps+(c0+3)*4);
+tap[0]=float4(float(t0v[0]),float(t1v[0]),float(t2v[0]),float(t3v[0]));
+tap[1]=float4(float(t0v[1]),float(t1v[1]),float(t2v[1]),float(t3v[1]));
+tap[2]=float4(float(t0v[2]),float(t1v[2]),float(t2v[2]),float(t3v[2]));
+tap[3]=float4(float(t0v[3]),float(t1v[3]),float(t2v[3]),float(t3v[3]));
 } else {
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < K; ++j) tap[j] = float4(taps[(c0+0)*K+j], taps[(c0+1)*K+j], taps[(c0+2)*K+j], taps[(c0+3)*K+j]);
+_Pragma("clang loop unroll(full)") for (int j=0; j<K; ++j) tap[j]=float4(float(taps[(c0+0)*K+j]),float(taps[(c0+1)*K+j]),float(taps[(c0+2)*K+j]),float(taps[(c0+3)*K+j]));
 }
-float4 win[HM];
-_Pragma("clang loop unroll(full)")
-for (int h = 0; h < HM; ++h) {
-    const int r = t0 + h;
-    const vec<T, 4> pv = r < HM ? *(const device vec<T, 4>*)(prev + size_t(b * HM + r) * C + c0)
-        : *(const device vec<T, 4>*)(x + size_t(b * L + (r - HM)) * C + c0);
-    win[h] = float4(float(pv[0]), float(pv[1]), float(pv[2]), float(pv[3]));
+vec<T,4> win[HM];
+_Pragma("clang loop unroll(full)") for (int h=0; h<HM; ++h) {
+const int r=t0+h;
+win[h]=r<HM?(HAS_PREV?*(const device vec<T,4>*)(prev+size_t(b*HM+r)*C+c0):vec<T,4>(T(0))):*(const device vec<T,4>*)(x+size_t(b*L+(r-HM))*C+c0);
 }
-for (int t = t0; t < tEnd; ++t) {
-    const size_t off = size_t(b * L + t) * C + c0;
-    const vec<T, 4> xv = *(const device vec<T, 4>*)(x + off);
-    const float4 cur = float4(float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]));
-    float4 acc = win[0] * tap[0];
-    _Pragma("clang loop unroll(full)")
-    for (int j = 1; j < HM; ++j) acc = acc + (win[j] * tap[j]);
-    acc = acc + (cur * tap[HM]);
-    const float4 cv = (acc + cur) / div;
-    float4 val = float4(float(static_cast<T>(cv.x)), float(static_cast<T>(cv.y)), float(static_cast<T>(cv.z)), float(static_cast<T>(cv.w)));
-    if constexpr (TAIL != 0) {
-        const vec<O, 4> ov = *(const device vec<O, 4>*)(other + off);
-        val = float4(float(ov[0]), float(ov[1]), float(ov[2]), float(ov[3])) + val;
-    }
-    *(device vec<Y, 4>*)(y + off) = vec<Y, 4>(static_cast<Y>(val.x), static_cast<Y>(val.y), static_cast<Y>(val.z), static_cast<Y>(val.w));
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < HM - 1; ++j) win[j] = win[j + 1];
-    win[HM - 1] = cur;
+for (int t=t0; t<tEnd; ++t) {
+const size_t off=size_t(b*L+t)*C+c0;
+const vec<T,4> xv=*(const device vec<T,4>*)(x+off);
+const float4 cur=float4(float(xv[0]),float(xv[1]),float(xv[2]),float(xv[3]));
+const vec<T,4> w0v=win[0];
+float4 acc=float4(float(w0v[0]),float(w0v[1]),float(w0v[2]),float(w0v[3]))*tap[0];
+_Pragma("clang loop unroll(full)") for (int j=1; j<HM; ++j) {
+const vec<T,4> wv=win[j];
+acc=acc+(float4(float(wv[0]),float(wv[1]),float(wv[2]),float(wv[3]))*tap[j]);
 }
-if (tEnd == L) {
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * C + c0) =
-        vec<T, 4>(static_cast<T>(win[r].x), static_cast<T>(win[r].y), static_cast<T>(win[r].z), static_cast<T>(win[r].w));
+acc=acc+(cur*tap[HM]);
+const float4 cv=(acc+cur)/div;
+float4 val=float4(float(static_cast<T>(cv.x)),float(static_cast<T>(cv.y)),float(static_cast<T>(cv.z)),float(static_cast<T>(cv.w)));
+if constexpr (TAIL!=0) {
+const vec<O,4> ov=*(const device vec<O,4>*)(other+off);
+val=float4(float(ov[0]),float(ov[1]),float(ov[2]),float(ov[3]))+val;
 }
+*(device vec<Y,4>*)(y+off)=vec<Y,4>(static_cast<Y>(val.x),static_cast<Y>(val.y),static_cast<Y>(val.z),static_cast<Y>(val.w));
+_Pragma("clang loop unroll(full)") for (int j=0; j<HM-1; ++j) win[j]=win[j+1];
+win[HM-1]=xv;
+}
+if (tEnd==L) { _Pragma("clang loop unroll(full)") for (int r=0; r<HM; ++r) *(device vec<T,4>*)(next+size_t(b*HM+r)*C+c0)=win[r]; }
 """#,
         ensureRowContiguous: true)
 
-    /// Single-pass power-of-2 (`tg = 256`) vectorized weighted RMSNorm + cast
-    /// matching MLX's 128-element `row_reduce` tree bit-for-bit.
+    /// Single-pass `tg = 256/288` vectorized weighted RMSNorm + cast (0-ULP exact).
     static let rmsNormCastKernel = MLXFast.metalKernel(
-        name: "inkling2_stage_rmsnorm_cast",
-        inputNames: ["x", "w"], outputNames: ["y"],
+        name: "inkling2_stage_rmsnorm_cast", inputNames: ["x", "w"], outputNames: ["y"],
         source: #"""
 #pragma clang fp contract(off)
-const int L = x_shape[1], row = int(threadgroup_position_in_grid.y);
-if (row >= x_shape[0] * L) return;
-constexpr int NG = C / 128, SIMDS = 8, ITERS = (NG + SIMDS - 1) / SIMDS;
-const int b = row / L, t = row - b * L;
-const int lane = int(thread_index_in_simdgroup), simd = int(simdgroup_index_in_threadgroup);
-const int64_t xOff = int64_t(b) * x_strides[0] + int64_t(t) * x_strides[1];
-const bool vecX = ((xOff & 3) == 0) && ((reinterpret_cast<ulong>(x) & (sizeof(vec<T, 4>) - 1ul)) == 0ul);
-const bool vecW = (reinterpret_cast<ulong>(w) & (sizeof(vec<W, 4>) - 1ul)) == 0ul;
-const bool vecY = (reinterpret_cast<ulong>(y) & (sizeof(vec<Y, 4>) - 1ul)) == 0ul;
-threadgroup float sh[32];
-float4 xv[ITERS];
-_Pragma("clang loop unroll(full)")
-for (int it = 0; it < ITERS; ++it) {
-    const int g = simd + it * SIMDS;
-    if (g < NG) {
-        const int c0 = g * 128 + lane * 4;
-        float4 v;
-        if (vecX) {
-            const vec<T, 4> tv = *(const device vec<T, 4>*)(x + xOff + c0);
-            v = float4(float(tv[0]), float(tv[1]), float(tv[2]), float(tv[3]));
-        } else {
-            const device T* xp = x + xOff + c0;
-            v = float4(float(xp[0]), float(xp[1]), float(xp[2]), float(xp[3]));
-        }
-        xv[it] = v;
-        float total = 0.0f;
-        total = (v.x * v.x) + total; total = (v.y * v.y) + total;
-        total = (v.z * v.z) + total; total = (v.w * v.w) + total;
-        total = simd_sum(total);
-        if (lane == 0) sh[g] = total;
-    }
+const int L=x_shape[1], row=int(threadgroup_position_in_grid.y);
+if (row>=x_shape[0]*L) return;
+constexpr int NG=C/128, ITERS=(NG+SIMDS-1)/SIMDS;
+const int b=row/L, t=row-b*L, lane=int(thread_index_in_simdgroup), simd=int(simdgroup_index_in_threadgroup);
+const int64_t xOff=int64_t(b)*x_strides[0]+int64_t(t)*x_strides[1];
+const bool vecX=((xOff&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<T,4>)-1ul))==0ul);
+const bool vecW=(reinterpret_cast<ulong>(w)&(sizeof(vec<W,4>)-1ul))==0ul, vecY=(reinterpret_cast<ulong>(y)&(sizeof(vec<Y,4>)-1ul))==0ul;
+threadgroup float sh[32]; float4 xv[ITERS];
+_Pragma("clang loop unroll(full)") for (int it=0; it<ITERS; ++it) {
+const int g=simd+it*SIMDS; if (g<NG) {
+const int c0=g*128+lane*4; float4 v;
+if (vecX) { const vec<T,4> tv=*(const device vec<T,4>*)(x+xOff+c0); v=float4(float(tv[0]),float(tv[1]),float(tv[2]),float(tv[3])); }
+else { const device T* xp=x+xOff+c0; v=float4(float(xp[0]),float(xp[1]),float(xp[2]),float(xp[3])); }
+xv[it]=v; float total=0.0f; total=(v.x*v.x)+total; total=(v.y*v.y)+total; total=(v.z*v.z)+total; total=(v.w*v.w)+total;
+total=simd_sum(total); if (lane==0) sh[g]=total;
+}
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd == 0) {
-    const float red = simd_sum(lane < NG ? sh[lane] : 0.0f);
-    if (lane == 0) sh[0] = red;
-}
+if (simd==0) { const float red=simd_sum(lane<NG?sh[lane]:0.0f); if (lane==0) sh[0]=red; }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const float inv = metal::precise::rsqrt(sh[0] * as_type<float>(INV_C) + as_type<float>(EPS));
-const size_t yBase = size_t(row) * C;
-_Pragma("clang loop unroll(full)")
-for (int it = 0; it < ITERS; ++it) {
-    const int g = simd + it * SIMDS;
-    if (g < NG) {
-        const int c0 = g * 128 + lane * 4;
-        const float4 v = xv[it];
-        float4 wv;
-        if (vecW) {
-            const vec<W, 4> wt = *(const device vec<W, 4>*)(w + c0);
-            wv = float4(float(wt[0]), float(wt[1]), float(wt[2]), float(wt[3]));
-        } else {
-            const device W* wp = w + c0;
-            wv = float4(float(wp[0]), float(wp[1]), float(wp[2]), float(wp[3]));
-        }
-        const vec<Y, 4> ov = vec<Y, 4>(
-            static_cast<Y>(wv.x * (v.x * inv)), static_cast<Y>(wv.y * (v.y * inv)),
-            static_cast<Y>(wv.z * (v.z * inv)), static_cast<Y>(wv.w * (v.w * inv)));
-        if (vecY) {
-            *(device vec<Y, 4>*)(y + yBase + c0) = ov;
-        } else {
-            device Y* yp = y + yBase + c0;
-            yp[0] = ov[0]; yp[1] = ov[1]; yp[2] = ov[2]; yp[3] = ov[3];
-        }
-    }
+const float inv=metal::precise::rsqrt(sh[0]*as_type<float>(INV_C)+as_type<float>(EPS));
+const size_t yBase=size_t(row)*C;
+_Pragma("clang loop unroll(full)") for (int it=0; it<ITERS; ++it) {
+const int g=simd+it*SIMDS; if (g<NG) {
+const int c0=g*128+lane*4; const float4 v=xv[it]; float4 wv;
+if (vecW) { const vec<W,4> wt=*(const device vec<W,4>*)(w+c0); wv=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
+else { const device W* wp=w+c0; wv=float4(float(wp[0]),float(wp[1]),float(wp[2]),float(wp[3])); }
+const vec<Y,4> ov=vec<Y,4>(static_cast<Y>(wv.x*(v.x*inv)),static_cast<Y>(wv.y*(v.y*inv)),static_cast<Y>(wv.z*(v.z*inv)),static_cast<Y>(wv.w*(v.w*inv)));
+if (vecY) { *(device vec<Y,4>*)(y+yBase+c0)=ov; }
+else { device Y* yp=y+yBase+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3]; }
+}
 }
 """#,
         ensureRowContiguous: false)
 
-    /// Low-GPR (<= 61 GPR) BM=32xBN=64 message-gate matmul + exact MLX `tanh` tail.
-    /// Keeps `wf`/`wg` in `WT` (BK=32 for BF16 = 2 barriers for K=64) with vectorized loads/stores.
+    /// Zero-TG BM=32xBN=32 message-gate matmul + exact MLX `tanh` tail.
     static let messageGateKernel = MLXFast.metalKernel(
-        name: "inkling2_stage_message_gate", inputNames: ["x", "w", "h", "m"],
-        outputNames: ["y"],
+        name: "inkling2_stage_message_gate", inputNames: ["x", "w", "h", "m"], outputNames: ["y"],
         source: #"""
 #pragma clang fp contract(off)
-constexpr int BM = 32, BN = 64, BK = sizeof(WT) == 2 ? 32 : 16;
-constexpr int WPAD = sizeof(WT) == 2 ? 4 : 1;
-threadgroup float xs[BK][BM + 1];
-threadgroup WT wf[BK][BN + WPAD], wg[BK][BN + WPAD];
-const int M = x_shape[0], K = x_shape[1], N = w_shape[0] / 2;
-const int tx = int(thread_position_in_threadgroup.x), ty = int(thread_position_in_threadgroup.y);
-const int tid = ty * 16 + tx, m0 = int(threadgroup_position_in_grid.y) * BM, n0 = int(threadgroup_position_in_grid.x) * BN;
-float af[2][4], ag[2][4];
-_Pragma("clang loop unroll(full)") for (int i = 0; i < 2; ++i)
-    _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) af[i][j] = ag[i][j] = 0.0f;
-const int64_t xs0 = x_strides[0], xs1 = x_strides[1], ws0 = w_strides[0], ws1 = w_strides[1];
-const bool xFast = (xs1 == 1) && ((xs0 & 3) == 0) && ((reinterpret_cast<ulong>(x) & 15ul) == 0ul);
-const bool wFast = (ws1 == 1) && ((ws0 & 3) == 0) && ((reinterpret_cast<ulong>(w) & (sizeof(vec<WT, 4>) - 1ul)) == 0ul);
-for (int k0 = 0; k0 < K; k0 += BK) {
-    if (xFast) {
-        constexpr int NX4 = BM * (BK / 4);
-        if (NX4 == 256 || tid < NX4) {
-            const int r = tid / (BK / 4), c4 = (tid % (BK / 4)) * 4, gm = m0 + r, gk = k0 + c4;
-            const float4 v = (gm < M && gk + 3 < K) ? *(const device float4*)(x + int64_t(gm) * xs0 + gk)
-                : float4((gm < M && gk + 0 < K) ? x[int64_t(gm) * xs0 + gk + 0] : 0.0f,
-                         (gm < M && gk + 1 < K) ? x[int64_t(gm) * xs0 + gk + 1] : 0.0f,
-                         (gm < M && gk + 2 < K) ? x[int64_t(gm) * xs0 + gk + 2] : 0.0f,
-                         (gm < M && gk + 3 < K) ? x[int64_t(gm) * xs0 + gk + 3] : 0.0f);
-            xs[c4 + 0][r] = v.x; xs[c4 + 1][r] = v.y; xs[c4 + 2][r] = v.z; xs[c4 + 3][r] = v.w;
-        }
-    } else {
-        for (int e = tid; e < BM * BK; e += 256) {
-            const int r = e / BK, c = e % BK, gm = m0 + r, gk = k0 + c;
-            xs[c][r] = (gm < M && gk < K) ? x[int64_t(gm) * xs0 + int64_t(gk) * xs1] : 0.0f;
-        }
-    }
-    if (wFast) {
-        constexpr int NW4 = BN * (BK / 4);
-        _Pragma("clang loop unroll(full)")
-        for (int q = tid; q < NW4; q += 256) {
-            const int r = q / (BK / 4), c4 = (q % (BK / 4)) * 4, gn = n0 + r, gk = k0 + c4;
-            if (gn < N && gk + 3 < K) {
-                const vec<WT, 4> vf = *(const device vec<WT, 4>*)(w + int64_t(gn) * ws0 + gk);
-                const vec<WT, 4> vg = *(const device vec<WT, 4>*)(w + int64_t(N + gn) * ws0 + gk);
-                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) { wf[c4 + j][r] = vf[j]; wg[c4 + j][r] = vg[j]; }
-            } else {
-                _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
-                    const bool ok = gn < N && gk + j < K;
-                    wf[c4 + j][r] = ok ? w[int64_t(gn) * ws0 + gk + j] : WT(0);
-                    wg[c4 + j][r] = ok ? w[int64_t(N + gn) * ws0 + gk + j] : WT(0);
-                }
-            }
-        }
-    } else {
-        for (int e = tid; e < BN * BK; e += 256) {
-            const int r = e / BK, c = e % BK, gn = n0 + r, gk = k0 + c;
-            const bool ok = gn < N && gk < K;
-            wf[c][r] = ok ? w[int64_t(gn) * ws0 + int64_t(gk) * ws1] : WT(0);
-            wg[c][r] = ok ? w[int64_t(N + gn) * ws0 + int64_t(gk) * ws1] : WT(0);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const int kmax = min(BK, K - k0);
-    for (int kk = 0; kk < kmax; ++kk) {
-        const float a0 = xs[kk][ty], a1 = xs[kk][ty + 16];
-        const vec<WT, 4> bfv = *(const threadgroup vec<WT, 4>*)(&wf[kk][tx * 4]);
-        const vec<WT, 4> bgv = *(const threadgroup vec<WT, 4>*)(&wg[kk][tx * 4]);
-        _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
-            const float fv = static_cast<float>(bfv[j]), gv = static_cast<float>(bgv[j]);
-            af[0][j] = fma(a0, fv, af[0][j]); ag[0][j] = fma(a0, gv, ag[0][j]);
-            af[1][j] = fma(a1, fv, af[1][j]); ag[1][j] = fma(a1, gv, ag[1][j]);
-        }
-    }
-    if (k0 + BK < K) threadgroup_barrier(mem_flags::mem_threadgroup);
+const int M=x_shape[0], K=x_shape[1], N=w_shape[0]/2;
+const int tx=int(thread_position_in_threadgroup.x), ty=int(thread_position_in_threadgroup.y);
+const int m0=int(threadgroup_position_in_grid.y)*32, gn=int(threadgroup_position_in_grid.x)*32+tx;
+if (gn>=N) return;
+const int64_t xs0=x_strides[0], xs1=x_strides[1], ws0=w_strides[0], ws1=w_strides[1];
+const int64_t wfb=int64_t(gn)*ws0, wgb=int64_t(N+gn)*ws0;
+const int64_t xb0=int64_t(min(m0+ty+0,M-1))*xs0, xb1=int64_t(min(m0+ty+8,M-1))*xs0, xb2=int64_t(min(m0+ty+16,M-1))*xs0, xb3=int64_t(min(m0+ty+24,M-1))*xs0;
+float af[4]={0,0,0,0}, ag[4]={0,0,0,0};
+const bool vecOk=(xs1==1&&ws1==1&&(K&3)==0&&(xs0&3)==0&&(ws0&3)==0&&((reinterpret_cast<ulong>(x)&15ul)==0ul)&&((reinterpret_cast<ulong>(w)&(sizeof(vec<WT,4>)-1ul))==0ul));
+if (vecOk) {
+const device WT *wfp=w+wfb, *wgp=w+wgb;
+const device float *xp0=x+xb0, *xp1=x+xb1, *xp2=x+xb2, *xp3=x+xb3;
+for (int k=0; k<K; k+=4) {
+const vec<WT,4> vf=*(const device vec<WT,4>*)(wfp+k), vg=*(const device vec<WT,4>*)(wgp+k);
+const float f0=float(vf[0]),f1=float(vf[1]),f2=float(vf[2]),f3=float(vf[3]), g0=float(vg[0]),g1=float(vg[1]),g2=float(vg[2]),g3=float(vg[3]);
+const float4 x0=*(const device float4*)(xp0+k); af[0]=fma(x0.x,f0,af[0]); ag[0]=fma(x0.x,g0,ag[0]); af[0]=fma(x0.y,f1,af[0]); ag[0]=fma(x0.y,g1,ag[0]); af[0]=fma(x0.z,f2,af[0]); ag[0]=fma(x0.z,g2,ag[0]); af[0]=fma(x0.w,f3,af[0]); ag[0]=fma(x0.w,g3,ag[0]);
+const float4 x1=*(const device float4*)(xp1+k); af[1]=fma(x1.x,f0,af[1]); ag[1]=fma(x1.x,g0,ag[1]); af[1]=fma(x1.y,f1,af[1]); ag[1]=fma(x1.y,g1,ag[1]); af[1]=fma(x1.z,f2,af[1]); ag[1]=fma(x1.z,g2,ag[1]); af[1]=fma(x1.w,f3,af[1]); ag[1]=fma(x1.w,g3,ag[1]);
+const float4 x2=*(const device float4*)(xp2+k); af[2]=fma(x2.x,f0,af[2]); ag[2]=fma(x2.x,g0,ag[2]); af[2]=fma(x2.y,f1,af[2]); ag[2]=fma(x2.y,g1,ag[2]); af[2]=fma(x2.z,f2,af[2]); ag[2]=fma(x2.z,g2,ag[2]); af[2]=fma(x2.w,f3,af[2]); ag[2]=fma(x2.w,g3,ag[2]);
+const float4 x3=*(const device float4*)(xp3+k); af[3]=fma(x3.x,f0,af[3]); ag[3]=fma(x3.x,g0,ag[3]); af[3]=fma(x3.y,f1,af[3]); ag[3]=fma(x3.y,g1,ag[3]); af[3]=fma(x3.z,f2,af[3]); ag[3]=fma(x3.z,g2,ag[3]); af[3]=fma(x3.w,f3,af[3]); ag[3]=fma(x3.w,g3,ag[3]);
 }
-const int64_t hs0 = h_strides[0], hs1 = h_strides[1], ms0 = m_strides[0], ms1 = m_strides[1];
-const int gn0 = n0 + tx * 4;
-const bool outFast = (hs1 == 1 && ms1 == 1 && (hs0 & 3) == 0 && (ms0 & 3) == 0 && (N & 3) == 0
-    && gn0 + 3 < N && ((reinterpret_cast<ulong>(h) & 15ul) == 0ul)
-    && ((reinterpret_cast<ulong>(m) & 15ul) == 0ul) && ((reinterpret_cast<ulong>(y) & 15ul) == 0ul));
-_Pragma("clang loop unroll(full)")
-for (int i = 0; i < 2; ++i) {
-    const int gm = m0 + ty + i * 16;
-    if (gm >= M) continue;
-    float4 hv, mv;
-    if (outFast) {
-        hv = *(const device float4*)(h + int64_t(gm) * hs0 + gn0);
-        mv = *(const device float4*)(m + int64_t(gm) * ms0 + gn0);
-    } else {
-        const int64_t hb = int64_t(gm) * hs0, mb = int64_t(gm) * ms0;
-        hv = float4(gn0+0<N ? h[hb+int64_t(gn0+0)*hs1] : 0.0f, gn0+1<N ? h[hb+int64_t(gn0+1)*hs1] : 0.0f,
-                    gn0+2<N ? h[hb+int64_t(gn0+2)*hs1] : 0.0f, gn0+3<N ? h[hb+int64_t(gn0+3)*hs1] : 0.0f);
-        mv = float4(gn0+0<N ? m[mb+int64_t(gn0+0)*ms1] : 0.0f, gn0+1<N ? m[mb+int64_t(gn0+1)*ms1] : 0.0f,
-                    gn0+2<N ? m[mb+int64_t(gn0+2)*ms1] : 0.0f, gn0+3<N ? m[mb+int64_t(gn0+3)*ms1] : 0.0f);
-    }
-    const float4 outv(
-        (1.0f - metal::precise::tanh(af[i][0])) * hv.x + metal::precise::tanh(ag[i][0]) * mv.x,
-        (1.0f - metal::precise::tanh(af[i][1])) * hv.y + metal::precise::tanh(ag[i][1]) * mv.y,
-        (1.0f - metal::precise::tanh(af[i][2])) * hv.z + metal::precise::tanh(ag[i][2]) * mv.z,
-        (1.0f - metal::precise::tanh(af[i][3])) * hv.w + metal::precise::tanh(ag[i][3]) * mv.w);
-    if (outFast) {
-        *(device float4*)(y + size_t(gm) * N + gn0) = outv;
-    } else {
-        const size_t yb = size_t(gm) * N;
-        if (gn0 + 0 < N) y[yb + gn0 + 0] = outv.x;
-        if (gn0 + 1 < N) y[yb + gn0 + 1] = outv.y;
-        if (gn0 + 2 < N) y[yb + gn0 + 2] = outv.z;
-        if (gn0 + 3 < N) y[yb + gn0 + 3] = outv.w;
-    }
+} else {
+for (int k=0; k<K; ++k) {
+const float fv=float(w[wfb+int64_t(k)*ws1]), gv=float(w[wgb+int64_t(k)*ws1]); const int64_t kx=int64_t(k)*xs1;
+af[0]=fma(x[xb0+kx],fv,af[0]); ag[0]=fma(x[xb0+kx],gv,ag[0]); af[1]=fma(x[xb1+kx],fv,af[1]); ag[1]=fma(x[xb1+kx],gv,ag[1]);
+af[2]=fma(x[xb2+kx],fv,af[2]); ag[2]=fma(x[xb2+kx],gv,ag[2]); af[3]=fma(x[xb3+kx],fv,af[3]); ag[3]=fma(x[xb3+kx],gv,ag[3]);
+}
+}
+const int64_t hs0=h_strides[0], hs1=h_strides[1], ms0=m_strides[0], ms1=m_strides[1];
+for (int i=0; i<4; ++i) {
+const int gm=m0+ty+i*8;
+if (gm<M) y[size_t(gm)*N+gn]=(1.0f-metal::precise::tanh(af[i]))*h[int64_t(gm)*hs0+int64_t(gn)*hs1]+metal::precise::tanh(ag[i])*m[int64_t(gm)*ms0+int64_t(gn)*ms1];
 }
 """#,
         ensureRowContiguous: false)
@@ -615,251 +507,101 @@ for (int i = 0; i < 2; ++i) {
     static let outputGateKernel = MLXFast.metalKernel(
         name: "inkling2_stage_output_gate", inputNames: ["a", "g"], outputNames: ["y"],
         source: #"""
-const int L = a_shape[1], C = a_shape[2], token = int(thread_position_in_grid.y);
-if (token >= a_shape[0] * L) return;
-const int b = token / L, t = token - b * L;
-const int64_t ab = int64_t(b) * a_strides[0] + int64_t(t) * a_strides[1];
-const int64_t gb = int64_t(b) * g_strides[0] + int64_t(t) * g_strides[1];
-const int64_t yb = int64_t(token) * C;
-const int c0 = int(thread_position_in_grid.x) * 8;
-if (c0 >= C) return;
-constexpr ulong AM = sizeof(vec<T, 4>) - 1ul;
-if (c0 + 7 < C && ((ab & 3) == 0) && ((gb & 3) == 0) && ((yb & 3) == 0)
-    && ((reinterpret_cast<ulong>(a) & AM) == 0ul)
-    && ((reinterpret_cast<ulong>(g) & AM) == 0ul)
-    && ((reinterpret_cast<ulong>(y) & AM) == 0ul)) {
-    const vec<T, 4> a0 = *(const device vec<T, 4>*)(a + ab + c0);
-    const vec<T, 4> a1 = *(const device vec<T, 4>*)(a + ab + c0 + 4);
-    const vec<T, 4> g0 = *(const device vec<T, 4>*)(g + gb + c0);
-    const vec<T, 4> g1 = *(const device vec<T, 4>*)(g + gb + c0 + 4);
-    vec<T, 4> o0, o1;
-    _Pragma("clang loop unroll(full)") for (int i = 0; i < 4; ++i) {
-        const float gv0 = static_cast<float>(g0[i]), s0 = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv0)));
-        o0[i] = static_cast<T>(static_cast<float>(a0[i]) * (gv0 < 0.0f ? s0 : 1.0f - s0));
-        const float gv1 = static_cast<float>(g1[i]), s1 = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv1)));
-        o1[i] = static_cast<T>(static_cast<float>(a1[i]) * (gv1 < 0.0f ? s1 : 1.0f - s1));
-    }
-    *(device vec<T, 4>*)(y + yb + c0) = o0;
-    *(device vec<T, 4>*)(y + yb + c0 + 4) = o1;
+const int L=a_shape[1], C=a_shape[2], token=int(thread_position_in_grid.y);
+if (token>=a_shape[0]*L) return;
+const int b=token/L, t=token-b*L, c0=int(thread_position_in_grid.x)*8;
+if (c0>=C) return;
+const int64_t ab=int64_t(b)*a_strides[0]+int64_t(t)*a_strides[1], gb=int64_t(b)*g_strides[0]+int64_t(t)*g_strides[1], yb=int64_t(token)*C;
+constexpr ulong AM=sizeof(vec<T,4>)-1ul;
+if (c0+7<C&&((ab&3)==0)&&((gb&3)==0)&&((yb&3)==0)&&((reinterpret_cast<ulong>(a)&AM)==0ul)&&((reinterpret_cast<ulong>(g)&AM)==0ul)&&((reinterpret_cast<ulong>(y)&AM)==0ul)) {
+const vec<T,4> a0=*(const device vec<T,4>*)(a+ab+c0), a1=*(const device vec<T,4>*)(a+ab+c0+4);
+const vec<T,4> g0=*(const device vec<T,4>*)(g+gb+c0), g1=*(const device vec<T,4>*)(g+gb+c0+4);
+vec<T,4> o0, o1;
+_Pragma("clang loop unroll(full)") for (int i=0; i<4; ++i) {
+const float gv0=static_cast<float>(g0[i]), s0=1.0f/(1.0f+metal::precise::exp(metal::abs(gv0)));
+o0[i]=static_cast<T>(static_cast<float>(a0[i])*(gv0<0.0f?s0:1.0f-s0));
+const float gv1=static_cast<float>(g1[i]), s1=1.0f/(1.0f+metal::precise::exp(metal::abs(gv1)));
+o1[i]=static_cast<T>(static_cast<float>(a1[i])*(gv1<0.0f?s1:1.0f-s1));
+}
+*(device vec<T,4>*)(y+yb+c0)=o0; *(device vec<T,4>*)(y+yb+c0+4)=o1;
 } else {
-    for (int i = 0; i < 8; ++i) {
-        const int c = c0 + i;
-        if (c < C) {
-            const float gv = static_cast<float>(g[gb + c]);
-            const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
-            y[yb + c] = static_cast<T>(static_cast<float>(a[ab + c]) * (gv < 0.0f ? s : 1.0f - s));
-        }
-    }
+for (int i=0; i<8; ++i) {
+const int c=c0+i; if (c<C) {
+const float gv=static_cast<float>(g[gb+c]), s=1.0f/(1.0f+metal::precise::exp(metal::abs(gv)));
+y[yb+c]=static_cast<T>(static_cast<float>(a[ab+c])*(gv<0.0f?s:1.0f-s));
+}
+}
 }
 """#,
         ensureRowContiguous: false)
 
-    /// Fused `messageGate + rmsNormCast` (BM rows/TG, SIMDS=9 for H=2304, 0 idle SGs, 0-ULP exact).
-    static let messageGateNormCastKernel = MLXFast.metalKernel(
-        name: "inkling2_stage_message_gate_norm_cast",
-        inputNames: ["x", "w", "h", "m", "nw"], outputNames: ["y"],
+    /// Fused BF16-g messageGate + 128-element-tree weighted RMSNorm + cast (`BM=4, SIMDS=9`, 0-ULP exact).
+    static let messageGateNormKernel = MLXFast.metalKernel(
+        name: "inkling2_stage_message_gate_norm",
+        inputNames: ["g", "wf", "wg", "h", "m", "nw"], outputNames: ["y"],
         source: #"""
 #pragma clang fp contract(off)
-constexpr int NG = C / 128;
-constexpr int ITERS = (NG + SIMDS - 1) / SIMDS;
-constexpr int NT = SIMDS * 32;
-threadgroup float xs[BM][K];
-threadgroup float sh[BM][32];
-const int M = x_shape[0];
-const int lane = int(thread_index_in_simdgroup);
-const int simd = int(simdgroup_index_in_threadgroup);
-const int tid = simd * 32 + lane;
-const int m0 = int(threadgroup_position_in_grid.y) * BM;
-const int64_t xs0 = x_strides[0], xs1 = x_strides[1];
-const int64_t ws0 = w_strides[0], ws1 = w_strides[1];
-const int64_t hs0 = h_strides[0], hs1 = h_strides[1];
-const int64_t ms0 = m_strides[0], ms1 = m_strides[1];
-for (int e = tid; e < BM * K; e += NT) {
-    const int r = e / K, k = e - r * K, gm = m0 + r;
-    xs[r][k] = (gm < M) ? x[int64_t(gm) * xs0 + int64_t(k) * xs1] : 0.0f;
+constexpr int NG=C/128, ITERS=NG/SIMDS, NT=SIMDS*32, K4=K/4;
+const int M=g_shape[0], m0=int(threadgroup_position_in_grid.y)*BM;
+if (m0>=M) return;
+const int nRows=min(BM,M-m0), lane=int(thread_index_in_simdgroup), simd=int(simdgroup_index_in_threadgroup), tid=simd*32+lane;
+const int64_t gs0=g_strides[0], hs0=h_strides[0], ms0=m_strides[0];
+const bool vecG=((gs0&3)==0)&&((reinterpret_cast<ulong>(g)&(sizeof(vec<GT,4>)-1ul))==0ul);
+threadgroup float sg[BM][K];
+for (int e=tid; e<nRows*K4; e+=NT) {
+const int r=e/K4, k=(e%K4)<<2; const device GT* gp=g+int64_t(m0+r)*gs0+k;
+if (vecG) { const vec<GT,4> gv=*(const device vec<GT,4>*)gp; sg[r][k]=float(gv[0]); sg[r][k+1]=float(gv[1]); sg[r][k+2]=float(gv[2]); sg[r][k+3]=float(gv[3]); }
+else { sg[r][k]=float(gp[0]); sg[r][k+1]=float(gp[1]); sg[r][k+2]=float(gp[2]); sg[r][k+3]=float(gp[3]); }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const bool wFast8 = (sizeof(WT) == 2) && (ws1 == 1) && ((ws0 & 7) == 0)
-    && ((reinterpret_cast<ulong>(w) & 15ul) == 0ul);
-const bool wFast4 = (ws1 == 1) && ((ws0 & 3) == 0)
-    && ((reinterpret_cast<ulong>(w) & (sizeof(vec<WT, 4>) - 1ul)) == 0ul);
-const bool hmFast = (hs1 == 1 && ms1 == 1 && (hs0 & 3) == 0 && (ms0 & 3) == 0
-    && ((reinterpret_cast<ulong>(h) & 15ul) == 0ul)
-    && ((reinterpret_cast<ulong>(m) & 15ul) == 0ul));
-const bool vecW = (reinterpret_cast<ulong>(nw) & (sizeof(vec<W, 4>) - 1ul)) == 0ul;
-const bool vecY = (reinterpret_cast<ulong>(y) & (sizeof(vec<Y, 4>) - 1ul)) == 0ul;
-float4 yv[ITERS][BM];
-_Pragma("clang loop unroll(full)")
-for (int it = 0; it < ITERS; ++it) {
-    const int g = simd + it * SIMDS;
-    if (g < NG) {
-        const int c0 = g * 128 + lane * 4;
-        float af[BM][4], ag[BM][4];
-        _Pragma("clang loop unroll(full)")
-        for (int r = 0; r < BM; ++r) {
-            _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < 4; ++j) af[r][j] = ag[r][j] = 0.0f;
-        }
-        _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < 4; ++j) {
-            const int64_t wfOff = int64_t(c0 + j) * ws0;
-            const int64_t wgOff = int64_t(C + c0 + j) * ws0;
-            if constexpr (sizeof(WT) == 2) {
-                if (wFast8) {
-                    int k0 = 0;
-                    for (; k0 + 8 <= K; k0 += 8) {
-                        const uint4 rf = *(const device uint4*)(w + wfOff + k0);
-                        const uint4 rg = *(const device uint4*)(w + wgOff + k0);
-                        const vec<WT, 4> f0 = as_type<vec<WT, 4>>(rf.xy), f1 = as_type<vec<WT, 4>>(rf.zw);
-                        const vec<WT, 4> g0 = as_type<vec<WT, 4>>(rg.xy), g1 = as_type<vec<WT, 4>>(rg.zw);
-                        _Pragma("clang loop unroll(full)")
-                        for (int kk = 0; kk < 4; ++kk) {
-                            const float fv = static_cast<float>(f0[kk]), gv = static_cast<float>(g0[kk]);
-                            _Pragma("clang loop unroll(full)")
-                            for (int r = 0; r < BM; ++r) {
-                                const float a = xs[r][k0 + kk];
-                                af[r][j] = fma(a, fv, af[r][j]);
-                                ag[r][j] = fma(a, gv, ag[r][j]);
-                            }
-                        }
-                        _Pragma("clang loop unroll(full)")
-                        for (int kk = 0; kk < 4; ++kk) {
-                            const float fv = static_cast<float>(f1[kk]), gv = static_cast<float>(g1[kk]);
-                            _Pragma("clang loop unroll(full)")
-                            for (int r = 0; r < BM; ++r) {
-                                const float a = xs[r][k0 + 4 + kk];
-                                af[r][j] = fma(a, fv, af[r][j]);
-                                ag[r][j] = fma(a, gv, ag[r][j]);
-                            }
-                        }
-                    }
-                    for (int k = k0; k < K; ++k) {
-                        const float fv = static_cast<float>(w[wfOff + k]), gv = static_cast<float>(w[wgOff + k]);
-                        _Pragma("clang loop unroll(full)")
-                        for (int r = 0; r < BM; ++r) {
-                            const float a = xs[r][k];
-                            af[r][j] = fma(a, fv, af[r][j]);
-                            ag[r][j] = fma(a, gv, ag[r][j]);
-                        }
-                    }
-                } else {
-                    for (int k = 0; k < K; ++k) {
-                        const float fv = static_cast<float>(w[wfOff + int64_t(k) * ws1]);
-                        const float gv = static_cast<float>(w[wgOff + int64_t(k) * ws1]);
-                        _Pragma("clang loop unroll(full)")
-                        for (int r = 0; r < BM; ++r) {
-                            const float a = xs[r][k];
-                            af[r][j] = fma(a, fv, af[r][j]);
-                            ag[r][j] = fma(a, gv, ag[r][j]);
-                        }
-                    }
-                }
-            } else {
-                if (wFast4) {
-                    int k0 = 0;
-                    for (; k0 + 4 <= K; k0 += 4) {
-                        const vec<WT, 4> f0 = *(const device vec<WT, 4>*)(w + wfOff + k0);
-                        const vec<WT, 4> g0 = *(const device vec<WT, 4>*)(w + wgOff + k0);
-                        _Pragma("clang loop unroll(full)")
-                        for (int kk = 0; kk < 4; ++kk) {
-                            const float fv = static_cast<float>(f0[kk]), gv = static_cast<float>(g0[kk]);
-                            _Pragma("clang loop unroll(full)")
-                            for (int r = 0; r < BM; ++r) {
-                                const float a = xs[r][k0 + kk];
-                                af[r][j] = fma(a, fv, af[r][j]);
-                                ag[r][j] = fma(a, gv, ag[r][j]);
-                            }
-                        }
-                    }
-                    for (int k = k0; k < K; ++k) {
-                        const float fv = static_cast<float>(w[wfOff + k]), gv = static_cast<float>(w[wgOff + k]);
-                        _Pragma("clang loop unroll(full)")
-                        for (int r = 0; r < BM; ++r) {
-                            const float a = xs[r][k];
-                            af[r][j] = fma(a, fv, af[r][j]);
-                            ag[r][j] = fma(a, gv, ag[r][j]);
-                        }
-                    }
-                } else {
-                    for (int k = 0; k < K; ++k) {
-                        const float fv = static_cast<float>(w[wfOff + int64_t(k) * ws1]);
-                        const float gv = static_cast<float>(w[wgOff + int64_t(k) * ws1]);
-                        _Pragma("clang loop unroll(full)")
-                        for (int r = 0; r < BM; ++r) {
-                            const float a = xs[r][k];
-                            af[r][j] = fma(a, fv, af[r][j]);
-                            ag[r][j] = fma(a, gv, ag[r][j]);
-                        }
-                    }
-                }
-            }
-        }
-        _Pragma("clang loop unroll(full)")
-        for (int r = 0; r < BM; ++r) {
-            const int gm = m0 + r;
-            if (gm >= M) continue;
-            float4 hv, mv;
-            if (hmFast) {
-                hv = *(const device float4*)(h + int64_t(gm) * hs0 + c0);
-                mv = *(const device float4*)(m + int64_t(gm) * ms0 + c0);
-            } else {
-                const int64_t hb = int64_t(gm) * hs0, mb = int64_t(gm) * ms0;
-                hv = float4(h[hb + int64_t(c0 + 0) * hs1], h[hb + int64_t(c0 + 1) * hs1],
-                            h[hb + int64_t(c0 + 2) * hs1], h[hb + int64_t(c0 + 3) * hs1]);
-                mv = float4(m[mb + int64_t(c0 + 0) * ms1], m[mb + int64_t(c0 + 1) * ms1],
-                            m[mb + int64_t(c0 + 2) * ms1], m[mb + int64_t(c0 + 3) * ms1]);
-            }
-            const float4 v(
-                (1.0f - metal::precise::tanh(af[r][0])) * hv.x + metal::precise::tanh(ag[r][0]) * mv.x,
-                (1.0f - metal::precise::tanh(af[r][1])) * hv.y + metal::precise::tanh(ag[r][1]) * mv.y,
-                (1.0f - metal::precise::tanh(af[r][2])) * hv.z + metal::precise::tanh(ag[r][2]) * mv.z,
-                (1.0f - metal::precise::tanh(af[r][3])) * hv.w + metal::precise::tanh(ag[r][3]) * mv.w);
-            yv[it][r] = v;
-            float total = 0.0f;
-            total = (v.x * v.x) + total; total = (v.y * v.y) + total;
-            total = (v.z * v.z) + total; total = (v.w * v.w) + total;
-            total = simd_sum(total);
-            if (lane == 0) sh[r][g] = total;
-        }
-    }
+const bool vecW=((reinterpret_cast<ulong>(wf)&(sizeof(vec<WT,4>)-1ul))==0ul)&&((reinterpret_cast<ulong>(wg)&(sizeof(vec<WT,4>)-1ul))==0ul);
+const bool vecNW=(reinterpret_cast<ulong>(nw)&(sizeof(vec<NW,4>)-1ul))==0ul, vecY=(reinterpret_cast<ulong>(y)&(sizeof(vec<Y,4>)-1ul))==0ul;
+threadgroup float sh[BM][32]; float4 yv[BM][ITERS];
+for (int it=0; it<ITERS; ++it) {
+const int grp=simd+it*SIMDS, c0=grp*128+lane*4;
+float tot[BM]; for (int r=0; r<BM; ++r) tot[r]=0.0f;
+for (int j=0; j<4; ++j) {
+const int col=c0+j; const device WT *wfp=wf+size_t(col)*K, *wgp=wg+size_t(col)*K;
+float af[BM], ag[BM]; for (int r=0; r<BM; ++r) { af[r]=0.0f; ag[r]=0.0f; }
+_Pragma("clang loop unroll(disable)")
+for (int k=0; k<K; k+=4) {
+float f0,f1,f2,f3,g0,g1,g2,g3;
+if (vecW) {
+const vec<WT,4> vf=*(const device vec<WT,4>*)(wfp+k), vg=*(const device vec<WT,4>*)(wgp+k);
+f0=float(vf[0]); f1=float(vf[1]); f2=float(vf[2]); f3=float(vf[3]);
+g0=float(vg[0]); g1=float(vg[1]); g2=float(vg[2]); g3=float(vg[3]);
+} else {
+f0=float(wfp[k]); f1=float(wfp[k+1]); f2=float(wfp[k+2]); f3=float(wfp[k+3]);
+g0=float(wgp[k]); g1=float(wgp[k+1]); g2=float(wgp[k+2]); g3=float(wgp[k+3]);
+}
+for (int r=0; r<BM; ++r) {
+const float4 x=*(const threadgroup float4*)(&sg[r][k]);
+af[r]=fma(x.x,f0,af[r]); ag[r]=fma(x.x,g0,ag[r]); af[r]=fma(x.y,f1,af[r]); ag[r]=fma(x.y,g1,ag[r]);
+af[r]=fma(x.z,f2,af[r]); ag[r]=fma(x.z,g2,ag[r]); af[r]=fma(x.w,f3,af[r]); ag[r]=fma(x.w,g3,ag[r]);
+}
+}
+for (int r=0; r<BM; ++r) if (r<nRows) {
+const int gm=m0+r;
+const float val=(1.0f-metal::precise::tanh(af[r]))*h[int64_t(gm)*hs0+col]+metal::precise::tanh(ag[r])*m[int64_t(gm)*ms0+col];
+yv[r][it][j]=val; tot[r]=(val*val)+tot[r];
+}
+}
+for (int r=0; r<BM; ++r) if (r<nRows) { const float s=simd_sum(tot[r]); if (lane==0) sh[r][grp]=s; }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simd < BM && m0 + simd < M) {
-    const float red = simd_sum(lane < NG ? sh[simd][lane] : 0.0f);
-    if (lane == 0) sh[simd][0] = red;
-}
+if (simd<nRows) { const float red=simd_sum(lane<NG?sh[simd][lane]:0.0f); if (lane==0) sh[simd][0]=metal::precise::rsqrt(red*as_type<float>(INV_C)+as_type<float>(EPS)); }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-float inv[BM];
-_Pragma("clang loop unroll(full)")
-for (int r = 0; r < BM; ++r) {
-    inv[r] = (m0 + r < M) ? metal::precise::rsqrt(sh[r][0] * as_type<float>(INV_C) + as_type<float>(EPS)) : 0.0f;
+for (int it=0; it<ITERS; ++it) {
+const int grp=simd+it*SIMDS, c0=grp*128+lane*4;
+float4 wv;
+if (vecNW) { const vec<NW,4> wt=*(const device vec<NW,4>*)(nw+c0); wv=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
+else { wv=float4(float(nw[c0]),float(nw[c0+1]),float(nw[c0+2]),float(nw[c0+3])); }
+for (int r=0; r<BM; ++r) if (r<nRows) {
+const float inv=sh[r][0]; const float4 v=yv[r][it];
+const vec<Y,4> ov=vec<Y,4>(static_cast<Y>(wv.x*(v.x*inv)),static_cast<Y>(wv.y*(v.y*inv)),static_cast<Y>(wv.z*(v.z*inv)),static_cast<Y>(wv.w*(v.w*inv)));
+if (vecY) { *(device vec<Y,4>*)(y+size_t(m0+r)*C+c0)=ov; }
+else { device Y* yp=y+size_t(m0+r)*C+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3]; }
 }
-_Pragma("clang loop unroll(full)")
-for (int it = 0; it < ITERS; ++it) {
-    const int g = simd + it * SIMDS;
-    if (g < NG) {
-        const int c0 = g * 128 + lane * 4;
-        float4 wv;
-        if (vecW) {
-            const vec<W, 4> wt = *(const device vec<W, 4>*)(nw + c0);
-            wv = float4(float(wt[0]), float(wt[1]), float(wt[2]), float(wt[3]));
-        } else {
-            wv = float4(float(nw[c0]), float(nw[c0 + 1]), float(nw[c0 + 2]), float(nw[c0 + 3]));
-        }
-        _Pragma("clang loop unroll(full)")
-        for (int r = 0; r < BM; ++r) {
-            const int gm = m0 + r;
-            if (gm >= M) continue;
-            const float4 v = yv[it][r];
-            const float ir = inv[r];
-            const vec<Y, 4> ov(
-                static_cast<Y>(wv.x * (v.x * ir)), static_cast<Y>(wv.y * (v.y * ir)),
-                static_cast<Y>(wv.z * (v.z * ir)), static_cast<Y>(wv.w * (v.w * ir)));
-            device Y* yp = y + size_t(gm) * C + c0;
-            if (vecY) { *(device vec<Y, 4>*)yp = ov; }
-            else { yp[0] = ov[0]; yp[1] = ov[1]; yp[2] = ov[2]; yp[3] = ov[3]; }
-        }
-    }
 }
 """#,
         ensureRowContiguous: false)

@@ -105,52 +105,11 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         }
     }
 
-    /// Tracks which `PagedLayerCache` last updated each `PagedKVGroup`'s
-    /// `writeFence` using weak references only (zero retention, zero ABA).
-    /// When multiple layers share one group, only the layer that produced its
-    /// current `writeFence` emits it from `innerState()`, avoiding N duplicate
-    /// copies of the same fence in `asyncEval`. Falls back to emitting whenever
-    /// a fence was updated outside `PagedLayerCache`.
-    private final class GroupFenceWriters: @unchecked Sendable {
-        struct Entry {
-            weak var group: PagedKVGroup?
-            weak var fence: MLXArray?
-            weak var writer: PagedLayerCache?
-        }
-
-        private let lock = NSLock()
-        private var entries: [ObjectIdentifier: Entry] = [:]
-
-        func record(group: PagedKVGroup, fence: MLXArray, writer: PagedLayerCache) {
-            let key = ObjectIdentifier(group)
-            lock.lock()
-            if entries.count >= 64 {
-                entries = entries.filter { $0.value.group != nil }
-            }
-            entries[key] = Entry(group: group, fence: fence, writer: writer)
-            lock.unlock()
-        }
-
-        func shouldEmit(group: PagedKVGroup, fence: MLXArray, cache: PagedLayerCache) -> Bool {
-            let key = ObjectIdentifier(group)
-            lock.lock()
-            let entry = entries[key]
-            lock.unlock()
-            guard let entry, entry.group === group, entry.fence === fence,
-                let writer = entry.writer
-            else {
-                return true
-            }
-            return writer === cache
-        }
-    }
-
-    private static let groupFenceWriters = GroupFenceWriters()
-
     private func recordGroupWriteFence() {
         guard kind.sharesKVWithLayer == nil, !pool.writeValidation.isFaulted else { return }
         let group = pool.group(pool.groupKey(forLayer: layerIndex))
-        Self.groupFenceWriters.record(group: group, fence: group.writeFence, writer: self)
+        group.lastFenceArray = group.writeFence
+        group.lastFenceWriter = self
     }
     /// Times `positionOffsets` was rebuilt from host integers (test hook);
     /// must only move on batch membership changes, never inside the step loop.
@@ -1964,7 +1923,9 @@ extension PagedLayerCache: KVCache {
         }
         let group = pool.group(pool.groupKey(forLayer: layerIndex))
         let fence = group.writeFence
-        if Self.groupFenceWriters.shouldEmit(group: group, fence: fence, cache: self) {
+        if group.lastFenceArray !== fence || group.lastFenceWriter == nil
+            || group.lastFenceWriter === self
+        {
             arrays.append(fence)
         }
         // The mirror's in-place writes ride the step evaluation, as a
@@ -2443,9 +2404,7 @@ extension PagedLayerCache {
             }
         } else if !fused {
             for (index, row) in rows.enumerated() {
-                let rk = rows.count == 1 ? keys.squeezed(axis: 0) : keys[index ..< (index + 1)].squeezed(axis: 0)
-                let rv = rows.count == 1 ? values.squeezed(axis: 0) : values[index ..< (index + 1)].squeezed(axis: 0)
-                row.write(keys: rk, values: rv)
+                row.write(keys: keys[index], values: values[index])
             }
         }
         retainedPrefillKV = []

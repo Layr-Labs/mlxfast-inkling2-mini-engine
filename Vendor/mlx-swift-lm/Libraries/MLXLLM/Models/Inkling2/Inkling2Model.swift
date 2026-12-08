@@ -109,7 +109,7 @@ public final class Inkling2TextModel: Module {
     /// Normed token embeddings in the model dtype.
     public func embed(_ tokens: MLXArray) -> MLXArray {
         let raw = embedding(tokens)
-        return embeddingNorm(raw).asType(raw.dtype)
+        return Inkling2StageFusion.rmsNormCast(embeddingNorm, raw, dtype: raw.dtype)
     }
 
     /// Runs every visit. `inputs`: normed embeddings `[B, L, hidden]`. Returns
@@ -154,6 +154,12 @@ public final class Inkling2TextModel: Module {
                     eps: norm.eps, dtype: dtype, rows: rows, hidden: h)[0]
                 return out.squeezed(axis: 0).reshaped(hidden.shape)
             }
+        }
+        if !Inkling2RowExact.active,
+            let fused = Inkling2ResidualMix.mixNormCast1(
+                queries: finalInput.query, states: blocks + [hidden], norm: norm, dtype: dtype)
+        {
+            return fused
         }
         return Inkling2StageFusion.rmsNormCast(
             norm, finalInput(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...], dtype: dtype)
@@ -440,10 +446,13 @@ public final class Inkling2Model: Module, LLMModel {
         for layer in model.layers {
             layer.prepareForInference()
             _ = Inkling2ExactFP32.exactWeight(layer.mlp.router.weight)
+            for gate in layer.controllers?.gates ?? [] {
+                _ = Inkling2ExactFP32.exactWeight(gate.forget)
+                _ = Inkling2ExactFP32.exactWeight(gate.gain)
+            }
         }
         model.prepareFusedLayers(dtype: activationDType)
         Inkling2BytesProjection.warm(self)
-        Inkling2Kernels.prewarmDecodeWidths(self, maxWidth: 3)
     }
 
     /// A parameter update anywhere below drops the concatenated projections

@@ -131,17 +131,7 @@ extension EngineLoopV2 {
         else { return false }
         let limit = mtp.maximumAutomaticDepth(plannedDecodeRows: batch)
         var nextDepth = min(fixedBaseDepth, limit)
-        var usedConfidenceDepth = false
-        if mtp.usesConfidenceAdaptiveDepth, batch == 1,
-            let confSpec = mtp.drafter as? any CBv2MTPConfidenceSpeculating,
-            let probs = confSpec.speculatedConfidences(requestState: rows[0].state),
-            !probs.isEmpty
-        {
-            nextDepth = mtp.confidenceAdaptiveDepth(
-                singleRowID: rows[0].id, rawProbs: probs, remainingTokens: rows[0].remaining,
-                offeredDepth: nextDepth, verificationLimit: limit)
-            usedConfidenceDepth = true
-        } else if mtp.usesFastAdaptiveDepth {
+        if mtp.usesFastAdaptiveDepth {
             nextDepth =
                 batch == 1
                 ? mtp.fastAdaptiveDepth(
@@ -156,12 +146,6 @@ extension EngineLoopV2 {
             ? min(nextDepth, rows[0].remaining - 1)
             : Self.mtpDepthWithinOutputBudget(
                 offeredDepth: nextDepth, remainingTokens: rows.map(\.remaining))
-        if usedConfidenceDepth, batch == 1, nextDepth == 0 {
-            (mtp.drafter as? any CBv2MTPPostVerifySpeculating)?.dropSpeculation(
-                requestState: rows[0].state)
-            mtp.recordPendingZeroConfidence(for: rows[0].id)
-            return false
-        }
         guard nextDepth > 0, batch + batch * nextDepth <= scheduler.config.maxBatchedTokensPerStep
         else { return false }
         for row in rows {
@@ -194,9 +178,6 @@ extension EngineLoopV2 {
                 rowIDs: batch == 1 ? [rows[0].id] : rows.map(\.id),
                 seedTokens: seedTokens, k: nextDepth,
                 draftIDs: draftIDs, draftColumns: draftColumns, evalTargets: evalTargets))
-        if usedConfidenceDepth, batch == 1 {
-            mtp.recordPrelaunchedConfidenceDepth(nextDepth, for: rows[0].id)
-        }
         return true
     }
 
@@ -427,6 +408,7 @@ extension EngineLoopV2 {
                     let nextCarryHidden = verify.lastHidden[
                         0 ..< 1, hiddenColumn ..< (hiddenColumn + 1), 0...]
                     let nextRemaining = rec.request.maxTokens - (rec.generatedTokenCount + confirmed)
+                    var speculationConfirmed = false
                     if let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
                         let state = metadata.assistantState
                     {
@@ -440,12 +422,14 @@ extension EngineLoopV2 {
                             speculator.confirmSpeculation(
                                 acceptedDrafts: accepted, carryTokenIsTarget: true,
                                 requestState: state)
+                            speculationConfirmed = true
                         } else {
                             speculator.dropSpeculation(requestState: state)
                         }
                     }
                     let prelaunchedAssistantFinalized =
-                        !verify.includesAssistantPrefill && nextRemaining >= 2
+                        !speculationConfirmed
+                        && !verify.includesAssistantPrefill && nextRemaining >= 2
                         && rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
                         && !rec.isPaused && !rec.cancelRequested
                         && !(mtp.config.maxDraftPromptTokens.map {

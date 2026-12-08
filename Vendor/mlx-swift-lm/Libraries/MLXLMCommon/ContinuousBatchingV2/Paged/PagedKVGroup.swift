@@ -1,4 +1,3 @@
-// Derived from submission 89669f15-9e37-4fd4-a1eb-a0828fd6aa7f's PagedKVGroup.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 import Foundation
 import MLX
 
@@ -40,6 +39,10 @@ final class PagedKVGroup {
     /// Latest fence of the group's bulk-write chain (`[1]` int32). Gathers
     /// consume it so page reads order after every prior bulk write.
     var writeFence: MLXArray
+    /// Weak identity of the `PagedLayerCache` that last recorded `writeFence`
+    /// (engine-thread confined, zero locking/retention).
+    weak var lastFenceArray: MLXArray?
+    weak var lastFenceWriter: AnyObject?
     /// Cached empty gathered slab & table for single-row fresh prefill chunks
     /// (`start <= lowest`), avoiding 48x zero-fill + concat allocations.
     var emptyGatheredSlab: (slab: MLXArray, tables: MLXArray)?
@@ -249,6 +252,7 @@ final class PagedKVGroup {
     }
 
     func drainDeferredFrees(isCached: (PagedKVPageHandle) -> Bool) {
+        guard !deferredFrees.isEmpty else { return }
         release(deferredFrees, isCached: isCached)
         deferredFrees.removeAll(keepingCapacity: true)
     }

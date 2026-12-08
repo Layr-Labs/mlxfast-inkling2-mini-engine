@@ -346,11 +346,6 @@ final class CBv2MTPRoundDriver {
     private var requestAcceptance: [CBv2RequestID: CBv2MTPRequestAcceptanceState] = [:]
     /// Per-request zero-sync fast-adapting Beta-EWMA state (`usesFastAdaptiveDepth`).
     private var fastAdaptiveStates: [CBv2RequestID: CBv2MTPFastAdaptiveRequestState] = [:]
-    /// Prelaunched confidence-gated depth chosen in `mtpTryPrelaunchNextDraft` so the
-    /// immediately following planner step uses the exact matching verify width `k`.
-    private var pendingConfidenceDepth: [CBv2RequestID: Int] = [:]
-    /// One-shot `k = 0` (`W = 1`) confidence bypass for ultra-uncertain tokens.
-    private var pendingZeroConfidence: Set<CBv2RequestID> = []
     private var rawCostEstimators: [Int: CBv2MTPRawCostEstimator] = [:]
 
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
@@ -936,60 +931,6 @@ final class CBv2MTPRoundDriver {
             && CBv2MTPFastAdaptiveConfig.effectiveEnabled(maxDraftTokens: config.maxDraftTokens)
     }
 
-    var usesConfidenceAdaptiveDepth: Bool {
-        usesFastAdaptiveDepth && CBv2MTPFastAdaptiveConfig.confidenceEnabled
-            && drafter is any CBv2MTPConfidenceSpeculating
-    }
-
-    func confidenceAdaptiveDepth(
-        singleRowID id: CBv2RequestID,
-        rawProbs: [Float],
-        remainingTokens: Int,
-        offeredDepth: Int,
-        verificationLimit: Int
-    ) -> Int {
-        guard usesConfidenceAdaptiveDepth, !rawProbs.isEmpty else {
-            return fastAdaptiveDepth(
-                singleRowID: id, remainingTokens: remainingTokens,
-                offeredDepth: offeredDepth, verificationLimit: verificationLimit)
-        }
-        var state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
-        let chosen = state.selectDepthWithConfidence(
-            rawProbs: rawProbs,
-            offeredDepth: min(offeredDepth, config.maxDraftTokens),
-            remainingTokens: remainingTokens,
-            verificationLimit: verificationLimit)
-        state.recordPendingConfidence(rawProbs: rawProbs, draftedDepth: chosen)
-        fastAdaptiveStates[id] = state
-        return chosen
-    }
-
-    func recordPrelaunchedConfidenceDepth(_ depth: Int, for id: CBv2RequestID) {
-        pendingZeroConfidence.remove(id)
-        pendingConfidenceDepth[id] = depth
-    }
-
-    func recordPendingZeroConfidence(for id: CBv2RequestID) {
-        pendingConfidenceDepth.removeValue(forKey: id)
-        pendingZeroConfidence.insert(id)
-    }
-
-    func hasPendingZeroConfidence(for id: CBv2RequestID) -> Bool {
-        pendingZeroConfidence.contains(id)
-    }
-
-    func clearPendingZeroConfidence(for ids: [CBv2RequestID]) {
-        for id in ids { pendingZeroConfidence.remove(id) }
-    }
-
-    func prelaunchedConfidenceDepth(for id: CBv2RequestID) -> Int? {
-        guard let depth = pendingConfidenceDepth[id],
-            let draft = prelaunchedDraft,
-            draft.rowIDs.count == 1, draft.rowIDs[0] == id, draft.k == depth
-        else { return nil }
-        return depth
-    }
-
     func fastAdaptiveDepth(
         singleRowID id: CBv2RequestID,
         remainingTokens: Int,
@@ -1235,7 +1176,6 @@ final class CBv2MTPRoundDriver {
         guard let draft = prelaunchedDraft else { return nil }
         if draft.k == k && draft.rowIDs == rowIDs && draft.seedTokens == seedTokens {
             prelaunchedDraft = nil
-            for id in rowIDs { pendingConfidenceDepth.removeValue(forKey: id) }
             return draft
         }
         discardPrelaunchedDraft(detachedStates: detachedStates)
@@ -1247,7 +1187,6 @@ final class CBv2MTPRoundDriver {
     ) {
         guard let draft = prelaunchedDraft else { return }
         prelaunchedDraft = nil
-        pendingConfidenceDepth.removeAll(keepingCapacity: true)
         if !draft.evalTargets.isEmpty { eval(draft.evalTargets) }
         guard let stateful = drafter as? any CBv2MTPRequestStatefulDrafter else { return }
         let detachedByID: [CBv2RequestID: any CBv2MTPRequestState] =
@@ -1333,8 +1272,6 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
         fastAdaptiveStates.removeValue(forKey: id)
-        pendingConfidenceDepth.removeValue(forKey: id)
-        pendingZeroConfidence.remove(id)
     }
 
     /// The request left the engine for good — ids are legally reusable, so
@@ -1350,8 +1287,6 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
         fastAdaptiveStates.removeValue(forKey: id)
-        pendingConfidenceDepth.removeValue(forKey: id)
-        pendingZeroConfidence.remove(id)
     }
 
     /// Invalidate only adaptive stateless learning. Other live rows retain

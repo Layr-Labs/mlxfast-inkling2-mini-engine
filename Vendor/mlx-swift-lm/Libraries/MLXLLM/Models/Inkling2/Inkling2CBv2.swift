@@ -128,11 +128,16 @@ final class Inkling2EngineStepState: Inkling2StepState {
     let configuration: Inkling2TextConfiguration
     let dtype: DType
     let capturesPositions: Bool
+    let isLongPrefill: Bool
+    private let kvCaches: [(any KVCache)?]
+    private let gatheredCaches: [(any CBv2Qwen4GatheredCache)?]
     private var gatheredSlots: [PackedConvSlot?]
+    private var zeroSingleRowSlot: PackedConvSlot?
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
     private(set) var stagedRoots: [MLXArray] = []
     private(set) var flushedStagedRootCount = 0
     private var pendingFlushSlots: [Int] = []
+    private var seenFlushIDs = Set<ObjectIdentifier>()
     var hasPendingFlushSlots: Bool { !pendingFlushSlots.isEmpty }
 
     init(
@@ -146,9 +151,13 @@ final class Inkling2EngineStepState: Inkling2StepState {
         )
         self.configuration = configuration; self.caches = caches; self.recurrentState = recurrentState
         self.core = core; self.dtype = dtype; self.capturesPositions = capturesPositions
+        self.isLongPrefill = !Inkling2RowExact.active && length > 16
+        self.kvCaches = caches.map { $0 as? any KVCache }
+        self.gatheredCaches = caches.map { $0 as? any CBv2Qwen4GatheredCache }
         self.gatheredSlots = Array(repeating: nil, count: caches.count)
         stagedRoots.reserveCapacity(caches.count * 2 * recurrentState.count)
         pendingFlushSlots.reserveCapacity(16)
+        seenFlushIDs.reserveCapacity(16)
         rowOffsets = caches[0].rows.map(\.absoluteOffset)
         precondition(
             recurrentState.count == rowOffsets.count,
@@ -170,6 +179,18 @@ final class Inkling2EngineStepState: Inkling2StepState {
         let conv, ssm: MLXArray
         if recurrentState.count == 1 {
             let st = recurrentState[0].inputState(modelLayerIndex: slot)
+            if st == nil {
+                if let z = zeroSingleRowSlot {
+                    gatheredSlots[slot] = z
+                    return z
+                }
+                let zk = MLXArray.zeros([1, k, kv], dtype: dtype)
+                let zh = MLXArray.zeros([1, k, h], dtype: dtype)
+                let z = PackedConvSlot(key: zk, value: zk, postAttention: zh, postMLP: zh)
+                zeroSingleRowSlot = z
+                gatheredSlots[slot] = z
+                return z
+            }
             conv = st?.conv ?? MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
             ssm = st?.ssm ?? MLXArray.zeros([1, k, 2 * h], dtype: dtype)
         } else {
@@ -252,7 +273,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
     }
 
     private func hasPendingWriteFault() -> Bool {
-        pendingFlushSlots.contains { (caches[$0] as? any CBv2Qwen4GatheredCache)?.qwen4HasWriteFault == true }
+        pendingFlushSlots.contains { gatheredCaches[$0]?.qwen4HasWriteFault == true }
     }
 
     func flushEarly(hidden: MLXArray) {
@@ -265,17 +286,24 @@ final class Inkling2EngineStepState: Inkling2StepState {
             flushedStagedRootCount = stagedRoots.count
         }
         if !pendingFlushSlots.isEmpty {
-            var seen = Set<ObjectIdentifier>()
+            seenFlushIDs.removeAll(keepingCapacity: true)
             for slot in pendingFlushSlots {
-                guard let kv = caches[slot] as? any KVCache else { continue }
-                for arr in kv.innerState() where seen.insert(ObjectIdentifier(arr)).inserted { roots.append(arr) }
+                guard let kv = kvCaches[slot] else { continue }
+                for arr in kv.innerState() where seenFlushIDs.insert(ObjectIdentifier(arr)).inserted { roots.append(arr) }
             }
             pendingFlushSlots.removeAll(keepingCapacity: true)
         }
-        if CBv2StepProfiler.enabled {
-            let t0 = CFAbsoluteTimeGetCurrent(); asyncEval(roots)
-            CBv2StepProfiler.record("v2.inkling2.layer.early_submit", seconds: CFAbsoluteTimeGetCurrent() - t0)
-        } else { asyncEval(roots) }
+        func submit() {
+            if CBv2StepProfiler.enabled {
+                let t0 = CFAbsoluteTimeGetCurrent(); asyncEval(roots)
+                CBv2StepProfiler.record("v2.inkling2.layer.early_submit", seconds: CFAbsoluteTimeGetCurrent() - t0)
+            } else { asyncEval(roots) }
+        }
+        if isLongPrefill && Inkling2Model.prefillCommandBufferOperations == nil {
+            GPU.withCommandBufferLimits(GPU.CommandBufferLimits(operations: 0, megabytes: 0), submit)
+        } else {
+            submit()
+        }
     }
 }
 
@@ -355,8 +383,8 @@ extension Inkling2Model {
                     lastRowOnly: lastRowOnly)
             }
         }
-        if usePrefillLimits, let limits = Self.prefillCommandBufferLimits {
-            return GPU.withCommandBufferLimits(limits) {
+        if usePrefillLimits {
+            func flushRemaining() -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
                 let res = runModel()
                 if (!res.captured.isEmpty || state.flushedStagedRootCount < state.stagedRoots.count
                     || state.hasPendingFlushSlots),
@@ -372,6 +400,11 @@ extension Inkling2Model {
                 }
                 return res
             }
+            if let limits = Self.prefillCommandBufferLimits {
+                return GPU.withCommandBufferLimits(limits, flushRemaining)
+            }
+            return GPU.withCommandBufferLimits(
+                GPU.CommandBufferLimits(operations: 0, megabytes: 0), flushRemaining)
         }
         return runModel()
     }
@@ -555,7 +588,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
     static let mtpCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 80 }
+        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 40 }
         return v > 0 ? v : nil
     }()
 
@@ -565,7 +598,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let prefillCommandBufferOperationsKey = "DARKBLOOM_INKLING2_PREFILL_CB_OPS"
     static let prefillCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey], let v = Int(raw) else { return 400 }
+        guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey], let v = Int(raw) else { return nil }
         return v > 0 ? v : nil
     }()
 

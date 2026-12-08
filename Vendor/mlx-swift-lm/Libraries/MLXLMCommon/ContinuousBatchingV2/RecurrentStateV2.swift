@@ -365,9 +365,21 @@ public final class CBv2RecurrentRequestState {
     /// Empty until the first generation commits; otherwise dense slot-indexed
     /// (`count == layout.count`).
     private var committed: [CBv2RecurrentLayerState] = []
+    /// Non-nil when `committed` holds a captured verify stack whose per-slot
+    /// `[keep-1 ..< keep]` slice is applied lazily on read.
+    private var committedSliceRange: Range<Int>?
     private var committedTransitionGeneration: UInt64?
     private var committedTransitionRetainedByteCount = 0
     private var committedTransitionRetainedRoots: [MLXArray] = []
+
+    @inline(__always)
+    private static func sliceLayer(
+        _ layer: CBv2RecurrentLayerState, range: Range<Int>
+    ) -> CBv2RecurrentLayerState {
+        CBv2RecurrentLayerState(
+            conv: layer.conv.map { $0[range] },
+            ssm: layer.ssm.map { $0[range] })
+    }
 
     /// What a settled verify window still holds beside the committed state
     /// (its replay inputs, or the kept window's backing) until the next
@@ -453,8 +465,14 @@ public final class CBv2RecurrentRequestState {
         guard !isReleased, !committed.isEmpty else { return nil }
         var snapshot: [Int: CBv2RecurrentLayerState] = [:]
         snapshot.reserveCapacity(layout.count)
-        for (slot, layerIndex) in layout.sortedLayerIndices.enumerated() {
-            snapshot[layerIndex] = committed[slot]
+        if let range = committedSliceRange {
+            for (slot, layerIndex) in layout.sortedLayerIndices.enumerated() {
+                snapshot[layerIndex] = Self.sliceLayer(committed[slot], range: range)
+            }
+        } else {
+            for (slot, layerIndex) in layout.sortedLayerIndices.enumerated() {
+                snapshot[layerIndex] = committed[slot]
+            }
         }
         return snapshot
     }
@@ -481,7 +499,8 @@ public final class CBv2RecurrentRequestState {
         bindingOpen = true
         let input = last?.layers ?? committed
         let evaluation = CBv2RecurrentStateEvaluation(
-            owner: self, generation: nextGeneration, layout: layout, input: input)
+            owner: self, generation: nextGeneration, layout: layout, input: input,
+            inputSliceRange: last == nil ? committedSliceRange : nil)
         nextGeneration &+= 1
         return evaluation
     }
@@ -530,21 +549,15 @@ public final class CBv2RecurrentRequestState {
             }
             clearOlderTransitionRetention()
             let sliceRange = (keep - 1) ..< keep
-            let layerCount = first.layers.count
-            var nextCommitted: [CBv2RecurrentLayerState] = []
-            nextCommitted.reserveCapacity(layerCount)
+            committed = first.layers
+            committedSliceRange = sliceRange
             if captured > 1 {
                 var retainedRoots: [MLXArray] = []
-                retainedRoots.reserveCapacity(layerCount * 2)
+                retainedRoots.reserveCapacity(first.layers.count * 2)
                 for layer in first.layers {
-                    nextCommitted.append(
-                        CBv2RecurrentLayerState(
-                            conv: layer.conv.map { $0[sliceRange] },
-                            ssm: layer.ssm.map { $0[sliceRange] }))
                     if let conv = layer.conv { retainedRoots.append(conv) }
                     if let ssm = layer.ssm { retainedRoots.append(ssm) }
                 }
-                committed = nextCommitted
                 // MLX slices share their allocation: selecting one prefix does
                 // not release the other positions in the captured backing stack.
                 // Preserve that obligation through rollback of later work, until
@@ -553,14 +566,6 @@ public final class CBv2RecurrentRequestState {
                 committedTransitionGeneration = generation
                 committedTransitionRetainedByteCount = overflow ? Int.max : retained
                 committedTransitionRetainedRoots = retainedRoots
-            } else {
-                for layer in first.layers {
-                    nextCommitted.append(
-                        CBv2RecurrentLayerState(
-                            conv: layer.conv.map { $0[sliceRange] },
-                            ssm: layer.ssm.map { $0[sliceRange] }))
-                }
-                committed = nextCommitted
             }
         } else if let replay = first.prefixReplay {
             guard let positions = replay.first?.positions,
@@ -593,6 +598,7 @@ public final class CBv2RecurrentRequestState {
                         : stage.strictReplayRetainedRoots)
             }
             committed = nextCommitted
+            committedSliceRange = nil
             if retainedBytes > 0 || !retainedRoots.isEmpty {
                 committedTransitionGeneration = generation
                 committedTransitionRetainedByteCount = retainedBytes
@@ -605,6 +611,7 @@ public final class CBv2RecurrentRequestState {
             }
             clearOlderTransitionRetention()
             committed = first.layers
+            committedSliceRange = nil
         }
         pending.removeFirst()
     }
@@ -623,7 +630,9 @@ public final class CBv2RecurrentRequestState {
         if let last = pending.last {
             return last.layers[slot]
         }
-        return committed.isEmpty ? nil : committed[slot]
+        guard !committed.isEmpty else { return nil }
+        let raw = committed[slot]
+        return committedSliceRange.map { Self.sliceLayer(raw, range: $0) } ?? raw
     }
 
     /// The engine has stopped and synchronized a failed planned cohort. No
@@ -640,6 +649,7 @@ public final class CBv2RecurrentRequestState {
                 "release with recurrent work still in flight")
         }
         committed.removeAll(keepingCapacity: false)
+        committedSliceRange = nil
         committedTransitionGeneration = nil
         committedTransitionRetainedByteCount = 0
         committedTransitionRetainedRoots.removeAll(keepingCapacity: false)
@@ -657,6 +667,7 @@ public final class CBv2RecurrentStateEvaluation {
     private let layout: CBv2RecurrentLayerLayout
     /// Dense slot-indexed input states (empty before first committed generation).
     private var input: [CBv2RecurrentLayerState]
+    private let inputSliceRange: Range<Int>?
     /// Dense slot-indexed staged states (`count == layout.count`).
     private var staged: [CBv2RecurrentLayerState?]
     private var stagedCount = 0
@@ -677,12 +688,14 @@ public final class CBv2RecurrentStateEvaluation {
 
     fileprivate init(
         owner: CBv2RecurrentRequestState, generation: UInt64,
-        layout: CBv2RecurrentLayerLayout, input: [CBv2RecurrentLayerState]
+        layout: CBv2RecurrentLayerLayout, input: [CBv2RecurrentLayerState],
+        inputSliceRange: Range<Int>? = nil
     ) {
         self.owner = owner
         self.generation = generation
         self.layout = layout
         self.input = input
+        self.inputSliceRange = inputSliceRange
         self.staged = [CBv2RecurrentLayerState?](repeating: nil, count: layout.count)
     }
 
@@ -692,7 +705,11 @@ public final class CBv2RecurrentStateEvaluation {
 
     public func inputState(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
         guard !input.isEmpty, let slot = layout.slot(for: modelLayerIndex) else { return nil }
-        return input[slot]
+        let raw = input[slot]
+        guard let range = inputSliceRange else { return raw }
+        return CBv2RecurrentLayerState(
+            conv: raw.conv.map { $0[range] },
+            ssm: raw.ssm.map { $0[range] })
     }
 
     public func stage(modelLayerIndex: Int, conv: MLXArray, ssm: MLXArray) throws {

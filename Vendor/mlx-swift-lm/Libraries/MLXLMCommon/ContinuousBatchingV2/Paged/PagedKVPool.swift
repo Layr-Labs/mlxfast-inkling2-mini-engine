@@ -1,4 +1,3 @@
-// Derived from submission 89669f15-9e37-4fd4-a1eb-a0828fd6aa7f's PagedKVPool.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // One native paged KV pool per loaded model. Layers with equal
 // native storage layout share page ownership and a generation-checked free queue.
 //
@@ -229,6 +228,7 @@ public final class PagedKVPool {
     let groupDemandBytes: [PagedKVGroupKey: Int]
     let totalDemandBytes: Int
     private(set) var groups: [PagedKVGroupKey: PagedKVGroup] = [:]
+    private var hasDeferredFrees = false
     /// At most one page-native prefix index may observe a pool. Weak avoids a
     /// cache↔backend ownership cycle; the cache retains the backend/pool.
     weak var pageReuseObserver: (any PagedKVPageReuseObserver)?
@@ -989,6 +989,7 @@ public final class PagedKVPool {
         let g = group(key)
         for page in pages {
             g.deferFree(page)
+            hasDeferredFrees = true
         }
     }
 
@@ -1006,6 +1007,8 @@ public final class PagedKVPool {
     /// would break this and must not be introduced without making the
     /// queue per-row.
     func drainDeferredFrees() {
+        guard hasDeferredFrees else { return }
+        hasDeferredFrees = false
         for g in groups.values {
             g.drainDeferredFrees { [unowned self] handle in
                 pageReuseObserver?.pagedKVPool(self, isCached: handle) ?? false
