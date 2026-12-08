@@ -46,6 +46,10 @@ enum Inkling2MoEPrefill {
         var columnGroups = 2
         /// Padding of each weight-tile row in threadgroup memory (elements).
         var padding = 16
+        /// Row fragment `f` of simdgroup row `sm` starts at pair `(f * rowGroups + sm) * 16`
+        /// (default: `sm * rows / rowGroups + f * 16`). A tile holding at most half its
+        /// rows then has one fragment in every simdgroup. Same bits per pair.
+        var interleaved = false
 
         var threads: Int { 32 * rowGroups * columnGroups }
 
@@ -74,10 +78,10 @@ enum Inkling2MoEPrefill {
     static let defaultTile: Tile = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_TILE"]
         let v = raw?.split(separator: ",").compactMap { Int($0) } ?? []
-        guard v.count == 6 else { return Tile() }
+        guard v.count == 6 || v.count == 7 else { return Tile() }
         let tile = Tile(
             rows: v[0], columns: v[1], depth: v[2], rowGroups: v[3], columnGroups: v[4],
-            padding: v[5])
+            padding: v[5], interleaved: v.count == 7 && v[6] != 0)
         return tile.valid ? tile : Tile()
     }()
 
@@ -159,6 +163,7 @@ enum Inkling2MoEPrefill {
         else { return nil }
         let shape = x.shape
         let flat = x.reshaped(-1, shape.last!)
+        Inkling2MoETileTuner.tuneIfNeeded(moe, flat, gateUp: gateUp, down: down)
         let tunedTile: Tile? =
             hasEnvironmentTile
             ? nil
@@ -210,6 +215,7 @@ enum Inkling2MoEPrefill {
             return nil
         }
         let flat = x.reshaped(b * l, hidden)
+        Inkling2MoETileTuner.tuneIfNeeded(moe, flat, gateUp: gateUp, down: down)
         let tunedTile: Tile? =
             hasEnvironmentTile
             ? nil
@@ -332,6 +338,7 @@ enum Inkling2MoEPrefill {
                         ("BN", useTile.columns), ("BK", useTile.depth),
                         ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
                         ("PAD", useTile.padding), ("RELAX", true), ("UP", up),
+                        ("IL", useTile.interleaved),
                     ],
                     grid: (n / useTile.columns * useTile.threads, maxT, 1),
                     threadGroup: (useTile.threads, 1, 1),
@@ -530,7 +537,10 @@ enum Inkling2MoEPrefill {
             const int sm = int(sg) / WN;
             const int sn = int(sg) % WN;
             const int r0 = sm * SM;
-            const int vf = clamp((count - r0 + 15) / 16, 0, TM);
+            // IL: fragment f of this simdgroup starts at row (f * WM + sm) * 16.
+            const int vf = IL
+                ? clamp((count - sm * 16 + WM * 16 - 1) / (WM * 16), 0, TM)
+                : clamp((count - r0 + 15) / 16, 0, TM);
             const short2 fc = moe::coord(lane);
             // Rows past `count` read the tile's first row; their results are never stored.
             const device T* arow[TM * 2];
@@ -538,7 +548,7 @@ enum Inkling2MoEPrefill {
             for (int f = 0; f < TM; f++) {
                 _Pragma("clang loop unroll(full)")
                 for (int i = 0; i < 2; i++) {
-                    const int r = r0 + f * 16 + fc.y + i * 8;
+                    const int r = (IL ? (f * WM + sm) * 16 : r0 + f * 16) + fc.y + i * 8;
                     const int rr = r < count ? r : 0;
                     const int src = UP ? order[start + rr] / TOPK : start + rr;
                     arow[f * 2 + i] = x + size_t(src) * K + fc.x;
@@ -666,7 +676,7 @@ enum Inkling2MoEPrefill {
                 if (f >= vf) continue;
                 _Pragma("clang loop unroll(full)")
                 for (int i = 0; i < 2; i++) {
-                    const int r = r0 + f * 16 + fc.y + i * 8;
+                    const int r = (IL ? (f * WM + sm) * 16 : r0 + f * 16) + fc.y + i * 8;
                     if (r >= count) continue;
                     if (UP) {
                         device T* orow = out + size_t(start + r) * (N / 2);
@@ -1038,4 +1048,108 @@ enum Inkling2MoEPrefill {
         }  // namespace moe
 
         """#
+}
+
+/// Picks the grouped-GEMM tile of each expert format once per process, by
+/// timing the candidates on a prompt step's own rows and routes. Every
+/// candidate gives a pair the same bits (checked here against the default
+/// tile), so the choice changes speed only. It runs in the first long prompt
+/// forward of a process; the resident's boot warm pass is that forward.
+enum Inkling2MoETileTuner {
+    /// `DARKBLOOM_INKLING2_MOE_TILE_TUNE=0` keeps the default tile.
+    static let enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_TILE_TUNE"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Rows timed: the ranked prompt length, so tiles see its pairs per expert.
+    static let rows = 512
+    /// Prefill expert calls skipped first, so pipelines and the GPU are warm.
+    static let warmCalls = 16
+    static let rounds = 5
+    /// A candidate must beat the default by this factor.
+    static let margin = 0.97
+
+    static let candidates: [Inkling2MoEPrefill.Tile] = [
+        Inkling2MoEPrefill.Tile(
+            rows: 128, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16,
+            interleaved: true),
+        Inkling2MoEPrefill.Tile(
+            rows: 32, columns: 64, depth: 64, rowGroups: 2, columnGroups: 2, padding: 16),
+    ]
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var calls = 0
+    nonisolated(unsafe) private static var tuned: Set<Int> = []
+
+    static func tuneIfNeeded(
+        _ moe: Inkling2SparseMoE, _ flat: MLXArray, gateUp: Inkling2MoEPrefill.Bank,
+        down: Inkling2MoEPrefill.Bank
+    ) {
+        guard enabled, !Inkling2MoEPrefill.hasEnvironmentTile,
+            Inkling2MoEPrefill.tileOverride == nil, flat.ndim == 2, flat.dim(0) >= rows,
+            gateUp.format != .dense, gateUp.format == down.format
+        else { return }
+        let code = gateUp.formatCode
+        let due: Bool = lock.withLock {
+            calls += 1
+            guard calls > warmCalls, !tuned.contains(code) else { return false }
+            tuned.insert(code)
+            return true
+        }
+        guard due else { return }
+
+        let base = Inkling2MoEPrefill.defaultTile
+        let topK = moe.router.topK
+        var options = [base]
+        for tile in candidates
+        where tile != base
+            && Inkling2MoEPrefill.covers(
+                rows: rows, hidden: flat.dim(1), dtype: flat.dtype, topK: topK, gateUp: gateUp,
+                down: down, tile: tile)
+        {
+            options.append(tile)
+        }
+        guard options.count > 1,
+            Inkling2MoEPrefill.covers(
+                rows: rows, hidden: flat.dim(1), dtype: flat.dtype, topK: topK, gateUp: gateUp,
+                down: down, tile: base)
+        else { return }
+
+        let x = flat[0 ..< rows]
+        let (indices, _) = moe.router(x)
+        eval(x, indices)
+        func run(_ tile: Inkling2MoEPrefill.Tile) -> MLXArray {
+            Inkling2MoEPrefill.expertsProjected(
+                x, indices: indices, gateUp: gateUp, down: down, gateCap: moe.gateSoftcap,
+                upCap: moe.upSoftcap, tile: tile)
+        }
+        // First runs build the pipelines; a candidate must reproduce the default's bits.
+        let reference = run(base)
+        eval(reference)
+        var exact = [Bool](repeating: true, count: options.count)
+        for i in 1 ..< options.count {
+            let y = run(options[i])
+            eval(y)
+            exact[i] = arrayEqual(y, reference).item(Bool.self)
+        }
+        var best = [UInt64](repeating: UInt64.max, count: options.count)
+        for _ in 0 ..< rounds {
+            for i in 0 ..< options.count where exact[i] {
+                let y = run(options[i])
+                let start = DispatchTime.now().uptimeNanoseconds
+                eval(y)
+                best[i] = min(best[i], DispatchTime.now().uptimeNanoseconds &- start)
+            }
+        }
+        var pick = 0
+        for i in 1 ..< options.count where exact[i] && best[i] < best[pick] { pick = i }
+        guard pick != 0, Double(best[pick]) < Double(best[0]) * margin else { return }
+        if gateUp.format == .nvfp4 {
+            Inkling2MoEPrefill.nvfp4AutotunedTile = options[pick]
+        } else {
+            Inkling2MoEPrefill.mxfp8AutotunedTile = options[pick]
+        }
+    }
 }
