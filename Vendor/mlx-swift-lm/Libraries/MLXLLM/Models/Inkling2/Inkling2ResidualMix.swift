@@ -124,60 +124,85 @@ enum Inkling2ResidualMix {
         """
     }
 
-    /// Streaming zero-spill residual mix (0 B stack spills even at S=8, 0-ULP bit-identical).
+    /// Single-pass in-register `pass1 + softmax` for `states <= 5`: loads each
+    /// state ONCE into `v0..v{S-1}[PER]` (`T=256, SIMDS=8, PER=9`, 1 barrier for
+    /// all norms, 0-ULP bit-identical to `pass1AndSoftmax`, 0 B spill on `g17s` & `g15d`).
+    private static func singlePassAndSoftmax(states: Int) -> String {
+        let vDecls = (0 ..< states).map { "v\($0)[PER]" }.joined(separator: ", ")
+        let ssDecls = (0 ..< states).map { "ss\($0)=0.0f" }.joined(separator: ", ")
+        let loadLines = (0 ..< states).map {
+            "const float x\($0)=h<H?float(s\($0)[base+h]):0.0f; v\($0)[j]=x\($0); ss\($0)=fma(x\($0),x\($0),ss\($0));"
+        }.joined(separator: "\n")
+        let simdSS = (0 ..< states).map { "ss\($0)=simd_sum(ss\($0));" }.joined(separator: " ")
+        let statStore = (0 ..< states).map { "stat[\($0)*SIMDS+simd]=ss\($0);" }.joined(separator: " ")
+        let totDecls = (0 ..< states).map { "t\($0)=0.0f" }.joined(separator: ", ")
+        let totAdds = (0 ..< states).map { "t\($0)+=stat[\($0)*SIMDS+g];" }.joined(separator: " ")
+        let isDecls = (0 ..< states).map { "is\($0)=rsqrt(t\($0)/float(H)+EPS)" }.joined(separator: ", ")
+        let scaleVs = (0 ..< states).map { "v\($0)[j]*=is\($0);" }.joined(separator: " ")
+        let accDecls = (0 ..< states).map { "a\($0)=0.0f" }.joined(separator: ", ")
+        let accFmas = (0 ..< states).map { "a\($0)=fma(v\($0)[j],qv,a\($0));" }.joined(separator: " ")
+        let accSums = (0 ..< states).map { "a\($0)=simd_sum(a\($0));" }.joined(separator: " ")
+        let partStore = (0 ..< states).map { "partial[(q*S+\($0))*SIMDS+simd]=a\($0);" }.joined(separator: " ")
+        return """
+        constexpr int S=\(states), T=\(threads), PER=(H+T-1)/T, SIMDS=T/32;
+        constexpr float EPS=1e-6f; const float SCALE=1.0f/sqrt(float(H));
+        threadgroup float partial[NQ*S*SIMDS], stat[S*SIMDS], weights[NQ*S];
+        const uint row=threadgroup_position_in_grid.y, tid=thread_position_in_threadgroup.x;
+        const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
+        const size_t base=size_t(row)*H;
+        float \(vDecls); float \(ssDecls);
+        for (int j=0; j<PER; ++j) {
+        const int h=int(tid)+j*T;
+        \(loadLines)
+        }
+        \(simdSS)
+        if (lane==0) { \(statStore) }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float \(totDecls);
+        for (int g=0; g<SIMDS; ++g) { \(totAdds) }
+        const float \(isDecls);
+        for (int j=0; j<PER; ++j) { \(scaleVs) }
+        for (int q=0; q<NQ; ++q) {
+        float \(accDecls);
+        for (int j=0; j<PER; ++j) {
+        const int h=int(tid)+j*T; const float qv=h<H?queries[q*H+h]:0.0f;
+        \(accFmas)
+        }
+        \(accSums)
+        if (lane==0) { \(partStore) }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int q=int(tid); q<NQ; q+=T) {
+        float score[S]; float top=-INFINITY;
+        for (int s=0; s<S; ++s) { float total=0.0f; for (int g=0; g<SIMDS; ++g) total+=partial[(q*S+s)*SIMDS+g]; score[s]=total*SCALE; top=max(top,score[s]); }
+        float sum=0.0f;
+        for (int s=0; s<S; ++s) { score[s]=exp(score[s]-top); sum+=score[s]; }
+        for (int s=0; s<S; ++s) weights[q*S+s]=score[s]/sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+    }
+
+    /// Zero-spill residual mix: single-pass in-register for `S <= 4`, streaming for `S > 4` (0-ULP exact).
     private static func make(states: Int) -> MLXFast.MLXFastKernel {
         let names = (0 ..< states).map { "s\($0)" }
-        if states == 2 {
+        if states >= 2 && states <= 4 {
+            let wLoads = (0 ..< states).map { "wq\($0)=weights[q*S+\($0)]" }.joined(separator: ", ")
+            let outFmas = (0 ..< states).map { "acc=fma(wq\($0),v\($0)[j],acc);" }.joined(separator: " ")
             return MLXFast.metalKernel(
-                name: "inkling2_residual_mix_s2",
+                name: "inkling2_residual_mix_s\(states)",
                 inputNames: names + ["queries"], outputNames: ["out"],
-                source: #"""
-constexpr int S=2, T=256, PER=(H+T-1)/T, SIMDS=T/32;
-constexpr float EPS=1e-6f; const float SCALE=1.0f/sqrt(float(H));
-threadgroup float partial[NQ*S*SIMDS], stat[S*SIMDS], weights[NQ*S];
-const uint row=threadgroup_position_in_grid.y, tid=thread_position_in_threadgroup.x;
-const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
-const size_t base=size_t(row)*H;
-float v0[PER], v1[PER]; float ss0=0.0f, ss1=0.0f;
-for (int j=0; j<PER; ++j) {
-const int h=int(tid)+j*T;
-const float a=h<H?float(s0[base+h]):0.0f, b=h<H?float(s1[base+h]):0.0f;
-v0[j]=a; ss0=fma(a,a,ss0); v1[j]=b; ss1=fma(b,b,ss1);
-}
-ss0=simd_sum(ss0); ss1=simd_sum(ss1);
-if (lane==0) { stat[simd]=ss0; stat[SIMDS+simd]=ss1; }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float tot0=0.0f, tot1=0.0f;
-for (int g=0; g<SIMDS; ++g) { tot0+=stat[g]; tot1+=stat[SIMDS+g]; }
-const float is0=rsqrt(tot0/float(H)+EPS), is1=rsqrt(tot1/float(H)+EPS);
-for (int j=0; j<PER; ++j) { v0[j]*=is0; v1[j]*=is1; }
-for (int q=0; q<NQ; ++q) {
-float a0=0.0f, a1=0.0f;
-for (int j=0; j<PER; ++j) {
-const int h=int(tid)+j*T; const float qv=h<H?queries[q*H+h]:0.0f;
-a0=fma(v0[j],qv,a0); a1=fma(v1[j],qv,a1);
-}
-a0=simd_sum(a0); a1=simd_sum(a1);
-if (lane==0) { partial[(q*S+0)*SIMDS+simd]=a0; partial[(q*S+1)*SIMDS+simd]=a1; }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (int q=int(tid); q<NQ; q+=T) {
-float sc0=0.0f, sc1=0.0f;
-for (int g=0; g<SIMDS; ++g) { sc0+=partial[(q*S+0)*SIMDS+g]; sc1+=partial[(q*S+1)*SIMDS+g]; }
-sc0*=SCALE; sc1*=SCALE; const float top=max(sc0,sc1);
-sc0=exp(sc0-top); sc1=exp(sc1-top); const float sum=sc0+sc1;
-weights[q*S+0]=sc0/sum; weights[q*S+1]=sc1/sum;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const size_t outBase=size_t(row)*NQ*H;
-for (int q=0; q<NQ; ++q) {
-const float w0=weights[q*S+0], w1=weights[q*S+1];
-for (int j=0; j<PER; ++j) {
-const int h=int(tid)+j*T;
-if (h<H) { float acc=0.0f; acc=fma(w0,v0[j],acc); acc=fma(w1,v1[j],acc); out[outBase+size_t(q)*H+h]=acc; }
-}
-}
-"""#,
+                source: """
+                    \(singlePassAndSoftmax(states: states))
+                    const size_t outBase=size_t(row)*NQ*H;
+                    for (int q=0; q<NQ; ++q) {
+                    const float \(wLoads);
+                    for (int j=0; j<PER; ++j) {
+                    const int h=int(tid)+j*T;
+                    if (h<H) { float acc=0.0f; \(outFmas) out[outBase+size_t(q)*H+h]=acc; }
+                    }
+                    }
+                    """,
                 ensureRowContiguous: true
             )
         }
@@ -207,32 +232,47 @@ if (h<H) { float acc=0.0f; acc=fma(w0,v0[j],acc); acc=fma(w1,v1[j],acc); out[out
     }
 
     /// Fused zero-spill residual mix + exact 128-element-tree weighted RMSNorm + cast
-    /// for `outputs` in `{1, 3}` (0-ULP bit-identical to `mix` + `rmsNormCast`).
+    /// for `outputs` in `{1, 3}` (single-pass for `S <= 5`, 0-ULP bit-identical to `mix` + `rmsNormCast`).
     private static func makeNormCast(states: Int, outputs: Int) -> MLXFast.MLXFastKernel {
         let sNames = (0 ..< states).map { "s\($0)" }
         let wNames = (0 ..< outputs).map { "w\($0)" }
         let oNames = (0 ..< outputs).map { "o\($0)" }
-        let mixAccum = sNames.enumerated().map { "acc=fma(wq[\($0)],float(\($1)[base+h])*inv[\($0)],acc);" }.joined(separator: "\n")
+        let singlePass = states >= 2 && states <= 5
+        let pass1 = singlePass ? singlePassAndSoftmax(states: states) : pass1AndSoftmax(states: states)
+        let mixLine: String
+        if singlePass {
+            let wLoads = (0 ..< states).map { "wq\($0)=weights[q*S+\($0)]" }.joined(separator: ", ")
+            let fmas = (0 ..< states).map { "acc=fma(wq\($0),v\($0)[j],acc);" }.joined(separator: " ")
+            mixLine = """
+                const float \(wLoads);
+                for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; if (h<H) { float acc=0.0f; \(fmas) tmp[h]=acc; } }
+                """
+        } else {
+            let mixAccum = sNames.enumerated().map { "acc=fma(wq[\($0)],float(\($1)[base+h])*inv[\($0)],acc);" }.joined(separator: "\n")
+            mixLine = """
+                float wq[S]; for (int s=0; s<S; ++s) wq[s]=weights[q*S+s];
+                for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; if (h<H) { float acc=0.0f; \(mixAccum) tmp[h]=acc; } }
+                """
+        }
         return MLXFast.metalKernel(
             name: "inkling2_residual_mix_norm_s\(states)_q\(outputs)",
             inputNames: sNames + ["queries"] + wNames,
             outputNames: oNames,
             source: """
 constexpr int NQ=\(outputs), NG=H/128;
-\(pass1AndSoftmax(states: states))
+\(pass1)
 threadgroup float tmp[H], sh[32];
 const device W* nws[NQ]={\(wNames.joined(separator: ","))};
 device Y* outs[NQ]={\(oNames.joined(separator: ","))};
 for (int q=0; q<NQ; ++q) {
-float wq[S]; for (int s=0; s<S; ++s) wq[s]=weights[q*S+s];
-for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; if (h<H) { float acc=0.0f; \(mixAccum) tmp[h]=acc; } }
+\(mixLine)
 threadgroup_barrier(mem_flags::mem_threadgroup);
 {
 #pragma clang fp contract(off)
 for (int g=int(simd); g<NG; g+=SIMDS) {
 const int c0=g*128+int(lane)*4;
-const float v0=tmp[c0], v1=tmp[c0+1], v2=tmp[c0+2], v3=tmp[c0+3];
-float total=0.0f; total=(v0*v0)+total; total=(v1*v1)+total; total=(v2*v2)+total; total=(v3*v3)+total;
+const float tv0=tmp[c0], tv1=tmp[c0+1], tv2=tmp[c0+2], tv3=tmp[c0+3];
+float total=0.0f; total=(tv0*tv0)+total; total=(tv1*tv1)+total; total=(tv2*tv2)+total; total=(tv3*tv3)+total;
 total=simd_sum(total); if (lane==0) sh[g]=total;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);

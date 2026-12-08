@@ -570,11 +570,11 @@ extension Inkling2Kernels {
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_FORM"] ?? "")
         ?? 2
     /// Work items of this many pairs or more of the blocked grouped GEMVs run
-    /// as MMA tiles inside the same launch (0: none): default 5 so verify
-    /// windows of 2..4 rows stay on the zero-TG-memory grouped GEMV kernel.
+    /// as MMA tiles inside the same launch (0: none): default 6 so verify
+    /// windows of 2..5 rows stay on the zero-TG-memory grouped GEMV kernel.
     /// `DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT`.
     nonisolated(unsafe) static var expertGroupTileAt = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 5)
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 6)
     /// Fewest rows of a step the blocked grouped GEMVs take: 2 (default, so
     /// verify windows of 2 to 8 rows share NVFP4/MXFP8 weight decodes across
     /// colliding pairs and dispatch >= tileAt pairs as MMA tiles).
@@ -2652,12 +2652,16 @@ extension Inkling2Kernels {
             constexpr int R_BATCH = MMA_BURST ? 1 : NT / (OPG * SK);
             constexpr int NSG = NT / 32;
             constexpr int PAIRS = ROWS * TOPK;
+            constexpr bool BM_PLAN = MMA_BURST && PLAN_ON && PAIRS <= 64 && E <= NT;
+            constexpr int NSG_E = (E + 31) / 32;
             threadgroup uint4 ink2_w[MMA_BURST ? 1 : OPG * RQ];
             threadgroup float ink2_mma_buf[MMA_BURST ? SK * 64 : 1];
             threadgroup uint ink2_arrival[1];
-            threadgroup uint ink2_pidx[PLAN_ON ? PAIRS : 1];
-            threadgroup int ink2_sgp[(PLAN_ON && PAIRS > 32) ? NSG : 1];
-            threadgroup int ink2_sgi[(PLAN_ON && PAIRS > 32) ? NSG : 1];
+            threadgroup uint ink2_pidx[(PLAN_ON && !BM_PLAN) ? PAIRS : 1];
+            threadgroup atomic_uint ink2_mlo[BM_PLAN ? E : 1];
+            threadgroup atomic_uint ink2_mhi[(BM_PLAN && PAIRS > 32) ? E : 1];
+            threadgroup int ink2_sgp[(PLAN_ON && (BM_PLAN || PAIRS > 32)) ? (BM_PLAN ? NSG_E : NSG) : 1];
+            threadgroup int ink2_sgi[(PLAN_ON && (BM_PLAN || PAIRS > 32)) ? (BM_PLAN ? NSG_E : NSG) : 1];
             threadgroup float ink2_pick[MMA_BURST ? 1 : NSG * TOPK];
             const uint tid = thread_index_in_threadgroup;
             const uint grp = threadgroup_position_in_grid.x;
@@ -2673,30 +2677,79 @@ extension Inkling2Kernels {
                 const uint sh = (fm & 1) ? 16u : 0u;
                 const int sub = fn / 2, xoff = (fm / 2) * 8;
                 const uint wrow0 = uint(nb0 + fm);
-                const uint xBase = uint(min(sub, _lr - 1)) * uint(K) + uint(xoff);
-                const uint baseLane = uint(lane) & ~9u;
-                const ushort s0L = ink2e_r_shuf_lane(baseLane, min(fn, _lr - 1));
-                const ushort s1L = ink2e_r_shuf_lane(baseLane, min(fn + 1, _lr - 1));
                 const device uint4* wp = (const device uint4*)(w + size_t(wrow0) * K + sub * 8);
-                uint4 wb[NITER];
-                #pragma unroll
-                for (int i = 0; i < NITER; i++) {
-                    wb[i] = wp[(ks + i * SK) * 4];
-                }
                 simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                #pragma unroll
-                for (int i = 0; i < NITER; i++) {
-                    const int s = ks + i * SK;
-                    const uint4 xw = *((const device uint4*)(x + xBase + uint(s) * 32u));
-                    const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
-                    const vec<T, 4> ub = as_type<vec<T, 4>>(
-                        uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
-                    const vec<T, 4> vb = as_type<vec<T, 4>>(
-                        uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
-                    ink2e_r_mma_1pair<T>(acc, wb[i].x, ub.x, vb.x);
-                    ink2e_r_mma_1pair<T>(acc, wb[i].y, ub.y, vb.y);
-                    ink2e_r_mma_1pair<T>(acc, wb[i].z, ub.z, vb.z);
-                    ink2e_r_mma_1pair<T>(acc, wb[i].w, ub.w, vb.w);
+                if constexpr (ROWS <= 4) {
+                    const uint xBase = uint(min(sub, _lr - 1)) * uint(K) + uint(xoff);
+                    const uint baseLane = uint(lane) & ~9u;
+                    const ushort s0L = ink2e_r_shuf_lane(baseLane, min(fn, _lr - 1));
+                    const ushort s1L = ink2e_r_shuf_lane(baseLane, min(fn + 1, _lr - 1));
+                    uint4 wb[NITER];
+                    #pragma unroll
+                    for (int i = 0; i < NITER; i++) {
+                        wb[i] = wp[(ks + i * SK) * 4];
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < NITER; i++) {
+                        const int s = ks + i * SK;
+                        const uint4 xw = *((const device uint4*)(x + xBase + uint(s) * 32u));
+                        const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                        const vec<T, 4> ub = as_type<vec<T, 4>>(
+                            uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
+                        const vec<T, 4> vb = as_type<vec<T, 4>>(
+                            uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
+                        ink2e_r_mma_1pair<T>(acc, wb[i].x, ub.x, vb.x);
+                        ink2e_r_mma_1pair<T>(acc, wb[i].y, ub.y, vb.y);
+                        ink2e_r_mma_1pair<T>(acc, wb[i].z, ub.z, vb.z);
+                        ink2e_r_mma_1pair<T>(acc, wb[i].w, ub.w, vb.w);
+                    }
+                } else {
+                    const int r0 = min(fn, _lr - 1), r1 = min(fn + 1, _lr - 1);
+                    const device T* xp0 = x + uint(r0) * uint(K) + uint(xoff);
+                    const device T* xp1 = x + uint(r1) * uint(K) + uint(xoff);
+                    if constexpr (NITER % 3 == 0 && NITER >= 3) {
+                        uint4 w0 = wp[(ks + 0 * SK) * 4];
+                        uint4 w1 = wp[(ks + 1 * SK) * 4];
+                        uint4 w2 = wp[(ks + 2 * SK) * 4];
+                        #pragma clang loop unroll(disable)
+                        for (int i0 = 0; i0 < NITER; i0 += 3) {
+                            const uint4 c0 = w0, c1 = w1, c2 = w2;
+                            if (i0 + 3 < NITER) {
+                                w0 = wp[(ks + (i0 + 3) * SK) * 4];
+                                w1 = wp[(ks + (i0 + 4) * SK) * 4];
+                                w2 = wp[(ks + (i0 + 5) * SK) * 4];
+                            }
+                            const uint4 cw3[3] = {c0, c1, c2};
+                            #pragma unroll
+                            for (int p = 0; p < 3; p++) {
+                                const int s = ks + (i0 + p) * SK;
+                                const uint4 xw0 = *((const device uint4*)(xp0 + uint(s) * 32u));
+                                const uint4 xw1 = *((const device uint4*)(xp1 + uint(s) * 32u));
+                                const vec<T, 4> ub = as_type<vec<T, 4>>(ushort4(xw0 >> sh));
+                                const vec<T, 4> vb = as_type<vec<T, 4>>(ushort4(xw1 >> sh));
+                                ink2e_r_mma_1pair<T>(acc, cw3[p].x, ub.x, vb.x);
+                                ink2e_r_mma_1pair<T>(acc, cw3[p].y, ub.y, vb.y);
+                                ink2e_r_mma_1pair<T>(acc, cw3[p].z, ub.z, vb.z);
+                                ink2e_r_mma_1pair<T>(acc, cw3[p].w, ub.w, vb.w);
+                            }
+                        }
+                    } else {
+                        uint4 wb = wp[ks * 4];
+                        #pragma clang loop unroll(disable)
+                        for (int i = 0; i < NITER; i++) {
+                            const uint4 cur = wb;
+                            if (i + 1 < NITER) wb = wp[(ks + (i + 1) * SK) * 4];
+                            const int s = ks + i * SK;
+                            const uint4 xw0 = *((const device uint4*)(xp0 + uint(s) * 32u));
+                            const uint4 xw1 = *((const device uint4*)(xp1 + uint(s) * 32u));
+                            const vec<T, 4> ub = as_type<vec<T, 4>>(ushort4(xw0 >> sh));
+                            const vec<T, 4> vb = as_type<vec<T, 4>>(ushort4(xw1 >> sh));
+                            ink2e_r_mma_1pair<T>(acc, cur.x, ub.x, vb.x);
+                            ink2e_r_mma_1pair<T>(acc, cur.y, ub.y, vb.y);
+                            ink2e_r_mma_1pair<T>(acc, cur.z, ub.z, vb.z);
+                            ink2e_r_mma_1pair<T>(acc, cur.w, ub.w, vb.w);
+                        }
+                    }
                 }
                 simdgroup_store(acc, ink2_mma_buf + sg * 64, 8);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2730,10 +2783,19 @@ extension Inkling2Kernels {
                         atomic_store_explicit(&both[1], 0u, memory_order_relaxed);
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                if constexpr (BM_PLAN) {
+                    if (tid < uint(E)) {
+                        atomic_store_explicit(&ink2_mlo[tid], 0u, memory_order_relaxed);
+                        if constexpr (PAIRS > 32) {
+                            atomic_store_explicit(&ink2_mhi[tid], 0u, memory_order_relaxed);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (ink2_arrival[0] != uint(G - 1)) {
                     return;
                 }
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
                 if (sg < _lr) {
                     const int row = sg;
                     int e0 = lane, e1 = lane + 32, e2 = lane + 64, e3 = lane + 96;
@@ -2772,7 +2834,21 @@ extension Inkling2Kernels {
                     total += params[1];
                     if (lane < TOPK) {
                         indices[row * TOPK + lane] = uint(myWin);
-                        if constexpr (PLAN_ON) {
+                        if constexpr (BM_PLAN) {
+                            const int p = row * TOPK + lane;
+                            if constexpr (PAIRS <= 32) {
+                                atomic_fetch_or_explicit(
+                                    &ink2_mlo[myWin], 1u << uint(p), memory_order_relaxed);
+                            } else {
+                                if (p < 32) {
+                                    atomic_fetch_or_explicit(
+                                        &ink2_mlo[myWin], 1u << uint(p), memory_order_relaxed);
+                                } else {
+                                    atomic_fetch_or_explicit(
+                                        &ink2_mhi[myWin], 1u << uint(p - 32), memory_order_relaxed);
+                                }
+                            }
+                        } else if constexpr (PLAN_ON) {
                             ink2_pidx[row * TOPK + lane] = uint(myWin);
                         }
                         weights[row * TOPK + lane] = myPk / total * params[0];
@@ -2917,7 +2993,53 @@ extension Inkling2Kernels {
             }
             if constexpr (PLAN_ON) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if constexpr (PAIRS <= 32) {
+                if constexpr (BM_PLAN) {
+                    const uint m0 = int(tid) < E
+                        ? atomic_load_explicit(&ink2_mlo[tid], memory_order_relaxed) : 0u;
+                    const uint m1 = (PAIRS > 32 && int(tid) < E)
+                        ? atomic_load_explicit(&ink2_mhi[tid], memory_order_relaxed) : 0u;
+                    const int cnt = int(popcount(m0)) + int(popcount(m1));
+                    const int act = cnt > 0 ? 1 : 0;
+                    const int p_ex = simd_prefix_exclusive_sum(cnt);
+                    const int i_ex = simd_prefix_exclusive_sum(act);
+                    if (sg < NSG_E && lane == 31) {
+                        ink2_sgp[sg] = p_ex + cnt;
+                        ink2_sgi[sg] = i_ex + act;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    int p_off = p_ex;
+                    int i_off = i_ex;
+                    int nitems = 0;
+                    #pragma unroll
+                    for (int s = 0; s < NSG_E; s++) {
+                        p_off += (s < sg) ? ink2_sgp[s] : 0;
+                        i_off += (s < sg) ? ink2_sgi[s] : 0;
+                        nitems += ink2_sgi[s];
+                    }
+                    if (int(tid) < E && cnt > 0) {
+                        items[i_off * 3 + 0] = int(tid);
+                        items[i_off * 3 + 1] = p_off;
+                        items[i_off * 3 + 2] = cnt;
+                        int at = p_off;
+                        uint mm = m0;
+                        while (mm != 0u) {
+                            order[at++] = int(ctz(mm));
+                            mm &= mm - 1u;
+                        }
+                        if constexpr (PAIRS > 32) {
+                            uint mh = m1;
+                            while (mh != 0u) {
+                                order[at++] = 32 + int(ctz(mh));
+                                mh &= mh - 1u;
+                            }
+                        }
+                    }
+                    for (int row = nitems + int(tid); row < ITEMS; row += NT) {
+                        items[row * 3 + 0] = -1;
+                        items[row * 3 + 1] = 0;
+                        items[row * 3 + 2] = 0;
+                    }
+                } else if constexpr (PAIRS <= 32) {
                     if (sg == 0) {
                         const int myE = (lane < PAIRS) ? int(ink2_pidx[lane]) : -1;
                         bool firstOcc = myE >= 0;
@@ -3200,7 +3322,7 @@ extension Inkling2Kernels {
         let exact = x.dtype == w.dtype && (x.dtype == .bfloat16 || x.dtype == .float16)
         let niter = sk > 0 ? k / (32 * sk) : 0
         let mmaBurst = narrowOperands && sk == 8 && experts == 128 && k % 256 == 0
-            && niter >= 1 && niter <= 9 && rows >= 2 && rows <= 4 && rows * topK <= 32 && exact
+            && niter >= 1 && niter <= 9 && rows >= 2 && rows <= 8 && rows * topK <= 64 && exact
         let opg = mmaBurst ? 8 : fusedRouterOutputsPerGroup
         let bytes = opg * w.itemSize * k
         guard x.ndim == 2, rows >= 2, rows <= 8, x.dim(1) == k, exact, k % 32 == 0, 32 % sk == 0,

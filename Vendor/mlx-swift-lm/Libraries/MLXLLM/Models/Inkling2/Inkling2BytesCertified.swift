@@ -555,7 +555,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         source: "if (threadgroup_position_in_grid.x == 0u && thread_index_in_threadgroup < 192u) tauBits[thread_index_in_threadgroup] = 0u;\n" + upperNormBody,
         header: certifiedHeader)
 
-    /// Coalesced LM16-g32 Stage-1 proxy (`R_CONST = 1...4`, `TM = 4, BM = 8`, double-buffered prefetch,
+    /// Coalesced LM16-g32 Stage-1 proxy (`R_CONST = 1...5`, `TM = 4, BM = 8`, double-buffered prefetch,
     /// packed `float2(rowScale, bound)`, parallel `lane < lr` epilogue, 0 B spill on g17s & g15d).
     private static let proxyGemvMultiKernel = MLXFast.metalKernel(
         name: "inkling2_certified_proxy_gemv_multi",
@@ -570,6 +570,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
         if (base < uint(N)) {
             if (!HAS_LIVE_ROWS || lr == R_CONST) { ink2_lm16_kloop<R_CONST, TM, K, N>(codes, scales, x, base, lane, acc); }
+            else if (R_CONST >= 5 && lr == 4) { ink2_lm16_kloop<(R_CONST >= 4 ? 4 : 1), TM, K, N>(codes, scales, x, base, lane, acc); }
             else if (R_CONST >= 4 && lr == 3) { ink2_lm16_kloop<(R_CONST >= 3 ? 3 : 1), TM, K, N>(codes, scales, x, base, lane, acc); }
             else if (R_CONST >= 3 && lr == 2) { ink2_lm16_kloop<(R_CONST >= 2 ? 2 : 1), TM, K, N>(codes, scales, x, base, lane, acc); }
             else { ink2_lm16_kloop<1, TM, K, N>(codes, scales, x, base, lane, acc); }
@@ -1445,7 +1446,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     public func warm(maxRows: Int = 64) {
         precondition((1 ... 64).contains(maxRows), "warm-up covers 1 ... 64 rows")
-        for r in [1, 2, 3, 4, 8, 9, 17, 33] where r <= maxRows {
+        for r in [1, 2, 3, 4, 5, 8, 9, 17, 33] where r <= maxRows {
             let hidden = MLXRandom.normal([r, columns], key: MLXRandom.key(UInt64(r)))
                 .asType(.bfloat16)
             let u = MLXRandom.uniform(
@@ -1453,8 +1454,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             let noise = SamplerV2.exponentialNoise(fromUniform: u)
             let greedyRows = (0 ..< r).map { $0 % 2 == 1 }
             let g = greedy(hidden)
-            if (r == 3 || r == 4), Inkling2RowSkip.enabled {
-                let lrArr = r == 3 ? Inkling2RowSkip.three : MLXArray([Int32(4)])
+            if (r == 3 || r == 4 || r == 5), Inkling2RowSkip.enabled {
+                let lrArr = r == 3 ? Inkling2RowSkip.three : MLXArray([Int32(r)])
                 let gLR = greedy(hidden, liveRows: lrArr)
                 eval(gLR.tokens, gLR.nonFinite)
             }
@@ -1625,7 +1626,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         tauBits: MLXArray, liveRows: MLXArray? = nil
     ) -> MLXArray {
         let r = x.dim(0)
-        if bits == 4 && !listed && (1 ... 4).contains(r) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
+        if bits == 4 && !listed && (1 ... 5).contains(r) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
             let bm = 8, tm = 4, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
             let hasLR = liveRows != nil && r > 1
             return Self.launchCache.launch(
@@ -2122,7 +2123,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             (codes, scales, rsc, effectiveBits, listed, listInput) = (codes4, scales4, rowScale4, 4, list != nil, list ?? empty)
         }
         let v = inputRows.dim(0)
-        if v == 1 || (v <= 4 && effectiveBits == 4 && !listed) {
+        if v == 1 || (v <= 5 && effectiveBits == 4 && !listed) {
             let fastQ4 = (effectiveBits == 4 && !listed)
             let bm = fastQ4 ? 8 : 4, tm = fastQ4 ? 4 : (effectiveBits == 4 ? 2 : 4)
             let groups = (outCols + tm * bm - 1) / (tm * bm), threads = 32 * bm

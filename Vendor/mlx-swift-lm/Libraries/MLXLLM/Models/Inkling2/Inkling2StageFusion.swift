@@ -387,8 +387,8 @@ enum Inkling2StageFusion {
         let s1Launch = launches.launch(s1Key) {
             messageGateFactored1Kernel.prepare(
                 template: [("C", hidden), ("QIDX", qIndex)],
-                grid: (((hidden + 31) / 32) * 32, ((rows + 63) / 64) * 8, 1),
-                threadGroup: (32, 8, 1),
+                grid: (((hidden + 31) / 32) * 16, ((rows + 63) / 64) * 16, 1),
+                threadGroup: (16, 16, 1),
                 outputShapes: [[rows, hidden]], outputDTypes: [.float32])
         }
         let tmp = s1Launch([g2, wfe, wge, h2, f.s0, f.s1, f.inv0, f.inv1, f.weights])[0]
@@ -439,8 +439,8 @@ enum Inkling2StageFusion {
         let s1Launch = launches.launch(s1Key) {
             messageGateFactored3Kernel.prepare(
                 template: [("C", hidden), ("SHARED_H", sharedH)],
-                grid: (((hidden + 31) / 32) * 32, ((rows + 63) / 64) * 8, 3),
-                threadGroup: (32, 8, 1),
+                grid: (((hidden + 31) / 32) * 16, ((rows + 63) / 64) * 16, 3),
+                threadGroup: (16, 16, 1),
                 outputShapes: [[rows, hidden], [rows, hidden], [rows, hidden]],
                 outputDTypes: [.float32, .float32, .float32])
         }
@@ -997,41 +997,52 @@ const size_t hrow_stride=size_t(C), hq_off=0;
 """
         return """
 #pragma clang fp contract(off)
-constexpr int K=64, K8=8, BM=64, BN=32, RM=8, TX=32, NT=256;
+constexpr int K=64, K8=8, BM=64, BN=32, RM=4, RN=2, TX=16, NT=256;
 \(sel)
 const int tx=int(thread_position_in_threadgroup.x), ty=int(thread_position_in_threadgroup.y);
-const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=int(threadgroup_position_in_grid.x)*BN, gn=n0+tx;
+const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=int(threadgroup_position_in_grid.x)*BN, gn0=n0+tx*RN;
 threadgroup uint4 sg[BM*K8], swf[K8*BN], swg[K8*BN];
 for (int e=tid; e<BM*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, gm=m0+r; sg[r*K8+k8]=gm<M?*(const device uint4*)(gq+size_t(gm)*K+(k8<<3)):uint4(0); }
 for (int e=tid; e<BN*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, col=n0+r; swf[k8*BN+r]=col<C?*(const device uint4*)(wfp+size_t(col)*K+(k8<<3)):uint4(0); swg[k8*BN+r]=col<C?*(const device uint4*)(wgp+size_t(col)*K+(k8<<3)):uint4(0); }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if (gn>=C) return;
-float af[RM]={0,0,0,0,0,0,0,0}, ag[RM]={0,0,0,0,0,0,0,0};
+if (gn0>=C) return;
+float af[RM][RN]={{0,0},{0,0},{0,0},{0,0}}, ag[RM][RN]={{0,0},{0,0},{0,0},{0,0}};
 _Pragma("clang loop unroll(disable)")
 for (int k8=0; k8<K8; ++k8) {
-    const uint4 fu=swf[k8*BN+tx], gu=swg[k8*BN+tx];
-    const float4 flo=float4(as_type<bfloat4>(fu.xy)), fhi=float4(as_type<bfloat4>(fu.zw));
-    const float4 glo=float4(as_type<bfloat4>(gu.xy)), ghi=float4(as_type<bfloat4>(gu.zw));
+    float4 flo[RN], fhi[RN], glo[RN], ghi[RN];
+    _Pragma("clang loop unroll(full)")
+    for (int j=0; j<RN; ++j) {
+        const uint4 fu=swf[k8*BN+tx*RN+j], gu=swg[k8*BN+tx*RN+j];
+        flo[j]=float4(as_type<bfloat4>(fu.xy)); fhi[j]=float4(as_type<bfloat4>(fu.zw));
+        glo[j]=float4(as_type<bfloat4>(gu.xy)); ghi[j]=float4(as_type<bfloat4>(gu.zw));
+    }
     _Pragma("clang loop unroll(full)")
     for (int i=0; i<RM; ++i) {
         const uint4 xu=sg[(ty*RM+i)*K8+k8];
         const float4 xlo=float4(as_type<bfloat4>(xu.xy)), xhi=float4(as_type<bfloat4>(xu.zw));
-        float a=af[i], b=ag[i];
-        a=fma(xlo.x,flo.x,a); b=fma(xlo.x,glo.x,b); a=fma(xlo.y,flo.y,a); b=fma(xlo.y,glo.y,b);
-        a=fma(xlo.z,flo.z,a); b=fma(xlo.z,glo.z,b); a=fma(xlo.w,flo.w,a); b=fma(xlo.w,glo.w,b);
-        a=fma(xhi.x,fhi.x,a); b=fma(xhi.x,ghi.x,b); a=fma(xhi.y,fhi.y,a); b=fma(xhi.y,ghi.y,b);
-        a=fma(xhi.z,fhi.z,a); b=fma(xhi.z,ghi.z,b); a=fma(xhi.w,fhi.w,a); b=fma(xhi.w,ghi.w,b);
-        af[i]=a; ag[i]=b;
+        _Pragma("clang loop unroll(full)")
+        for (int j=0; j<RN; ++j) {
+            float a=af[i][j], b=ag[i][j];
+            a=fma(xlo.x,flo[j].x,a); b=fma(xlo.x,glo[j].x,b); a=fma(xlo.y,flo[j].y,a); b=fma(xlo.y,glo[j].y,b);
+            a=fma(xlo.z,flo[j].z,a); b=fma(xlo.z,glo[j].z,b); a=fma(xlo.w,flo[j].w,a); b=fma(xlo.w,glo[j].w,b);
+            a=fma(xhi.x,fhi[j].x,a); b=fma(xhi.x,ghi[j].x,b); a=fma(xhi.y,fhi[j].y,a); b=fma(xhi.y,ghi[j].y,b);
+            a=fma(xhi.z,fhi[j].z,a); b=fma(xhi.z,ghi[j].z,b); a=fma(xhi.w,fhi[j].w,a); b=fma(xhi.w,ghi[j].w,b);
+            af[i][j]=a; ag[i][j]=b;
+        }
     }
 }
 _Pragma("clang loop unroll(full)")
 for (int i=0; i<RM; ++i) {
     const int gm=m0+ty*RM+i;
     if (gm<M) {
-        const float hv=h[size_t(gm)*hrow_stride+hq_off+gn];
+        const float i0=inv0[gm], i1=inv1[gm];
         const float w0=mw[(gm*4+q)*2+0], w1=mw[(gm*4+q)*2+1];
-        const float mv=fma(w1,float(s1[size_t(gm)*C+gn])*inv1[gm],w0*(float(s0[size_t(gm)*C+gn])*inv0[gm]));
-        tp[size_t(gm)*C+gn]=(1.0f-metal::precise::tanh(af[i]))*hv+metal::precise::tanh(ag[i])*mv;
+        const size_t base=size_t(gm)*C+gn0;
+        const float2 hv=*(const device float2*)(h+size_t(gm)*hrow_stride+hq_off+gn0);
+        const bfloat2 b0=*(const device bfloat2*)(s0+base), b1=*(const device bfloat2*)(s1+base);
+        *(device float2*)(tp+base)=float2(
+            (1.0f-metal::precise::tanh(af[i][0]))*hv.x+metal::precise::tanh(ag[i][0])*fma(w1,float(b1.x)*i1,w0*(float(b0.x)*i0)),
+            (1.0f-metal::precise::tanh(af[i][1]))*hv.y+metal::precise::tanh(ag[i][1])*fma(w1,float(b1.y)*i1,w0*(float(b0.y)*i0)));
     }
 }
 """

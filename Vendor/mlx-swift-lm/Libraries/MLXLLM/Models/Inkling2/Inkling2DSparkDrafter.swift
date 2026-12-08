@@ -124,7 +124,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 state: markov, previous: previous,
                 context: context[0..., sr, 0...].squeezed(axis: 1))
             markov = next.state
-            let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3))
+            let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
             previous = model.draftTokens(
                 base: base[0..., sr, 0...].squeezed(axis: 1), latent: next.latent, head: head,
                 hiddenRow: rows.map { $0[0..., sr, 0...].squeezed(axis: 1) }, shortlist: shortlist,
@@ -158,7 +158,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if Inkling2RowSkip.enabled {
             let values: [Float] = [
                 model.configuration.finalLogitSoftcapping,
-                Inkling2RowSkip.threshold1, Inkling2RowSkip.threshold2, Inkling2RowSkip.threshold3,
+                Inkling2RowSkip.threshold1, Inkling2RowSkip.threshold2,
+                Inkling2RowSkip.threshold3, Inkling2RowSkip.threshold4,
+                Inkling2RowSkip.marginal1, Inkling2RowSkip.marginal2,
+                Inkling2RowSkip.marginal3, Inkling2RowSkip.marginal4,
             ]
             rowSkipParameters = MLXArray(values)
         } else { rowSkipParameters = nil }
@@ -204,8 +207,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         warm.append(model.draftTokens(
                             base: listed[0 ..< 1], latent: latent, head: folded,
                             hiddenRow: hidden[0 ..< 1], shortlist: shortlist, appendPrev: [tok, tok]))
+                        warm.append(model.draftTokens(
+                            base: listed[0 ..< 1], latent: latent, head: folded,
+                            hiddenRow: hidden[0 ..< 1], shortlist: shortlist, appendPrev: [tok, tok, tok]))
                         if let rowSkipParameters {
-                            for (step, prev) in [(0, [] as [MLXArray]), (1, []), (1, [tok]), (2, [tok, tok])] {
+                            for (step, prev) in [
+                                (0, [] as [MLXArray]), (1, []), (1, [tok]),
+                                (2, []), (2, [tok, tok]), (3, [tok, tok, tok]),
+                            ] {
                                 let selected = model.draftWithRowSkip(
                                     base: listed[0 ..< 1], latent: latent, head: folded,
                                     hiddenRow: hidden[0 ..< 1], shortlist: shortlist, step: step,
@@ -223,23 +232,26 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     let wi = model.initBlockNorm(anchors: wf)
                     let wc = model.markovContext(rows: MLXArray.zeros([1, 2, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
                     let wc3 = model.markovContext(rows: MLXArray.zeros([1, 3, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
+                    let wc4 = model.markovContext(rows: MLXArray.zeros([1, 4, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
                     let ws0 = model.markovStep(state: wf, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...], zeroState: true)
                     let ws = model.markovStep(state: ws0.state, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
-                    eval(wi.h, wi.residual, wc, wc3, ws0.state, ws0.latent, ws.state, ws.latent)
+                    eval(wi.h, wi.residual, wc, wc3, wc4, ws0.state, ws0.latent, ws.state, ws.latent)
                     if model.canUseFusedContiguousSDPA {
-                        let kDummy = MLXArray.zeros([1, c.numKeyValueHeads, 256, c.headDim], dtype: .bfloat16)
-                        let ctxs = (0 ..< c.numHiddenLayers).map { _ in
-                            (keys: kDummy, values: kDummy, startSlot: 0, ctxLen: 256)
-                        }
-                        for dWarm in [2, 3] where dWarm <= c.draftTokens {
-                            eval(model.blockHiddenContiguous(
-                                anchor: wf, position: 256, contexts: ctxs, activeDepth: dWarm))
+                        let kDummy = MLXArray.zeros([1, c.numKeyValueHeads, 512, c.headDim], dtype: .bfloat16)
+                        for warmCtx in [64, 192, 512] {
+                            let ctxs = (0 ..< c.numHiddenLayers).map { _ in
+                                (keys: kDummy, values: kDummy, startSlot: 0, ctxLen: warmCtx)
+                            }
+                            for dWarm in [2, 3, 4] where dWarm <= c.draftTokens {
+                                eval(model.blockHiddenContiguous(
+                                    anchor: wf, position: warmCtx, contexts: ctxs, activeDepth: dWarm))
+                            }
                         }
                         if model.canUseFusedSpec3 {
                             let wk = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             let wv = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             eval(wk + wv)
-                            for kWarm in [2, 3] where kWarm <= c.draftTokens {
+                            for kWarm in [2, 3, 4] where kWarm <= c.draftTokens {
                                 let fs = model.fusedSpecPreambleAndContextKV(
                                     targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
                                     drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
@@ -263,7 +275,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             inputs.append(contentsOf: [tau, list, count, Inkling2RowSkip.one, Inkling2RowSkip.oneRow, rowSkipParameters])
             let shapes: [[Int]] = [[1], [1], [1]]
             let dtypes: [DType] = [.int32, .float32, .int32]
-            for step in [0, 1, 2] {
+            for step in [0, 1, 2, 3] {
                 let warmed = Inkling2DSparkCertifiedUnembed.rowSkipSelectKernel(
                     inputs, template: [("N", n), ("V", certified.vocabularySize), ("THREADS", 256), ("STEP", step)],
                     grid: (256, 1, 1), threadGroup: (256, 1, 1), outputShapes: shapes, outputDTypes: dtypes)
@@ -895,7 +907,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
                 let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
                 s.stagedInputCount = depth
-                s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3)) ? spec.rowCount : nil
+                s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
                 s.roots.append(drafted)
                 return drafted
             }
@@ -1023,7 +1035,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
             result = stacked(drafts, axis: 1)
             coupledRoundCountForTesting += 1
-        } else if Self.compiledChainEnabled, !(batch == 1 && (depth == 2 || depth == 3) && rowSkipParameters != nil),
+        } else if Self.compiledChainEnabled, !(batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil),
             let base = plan.listedLogits ?? plan.baseLogits
         {
             let chainArgs =
@@ -1043,8 +1055,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
                     zeroState: step == 0)
                 markov = next.state
-                let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3))
-                if batch == 1, (depth == 2 || depth == 3), let rowSkipParameters {
+                let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
+                if batch == 1, (depth == 2 || depth == 3 || depth == 4), let rowSkipParameters {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
@@ -1243,8 +1255,8 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
                     zeroState: step == 0)
                 markov = next.state
-                let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3))
-                if (depth == 2 || depth == 3), let rowSkipParameters {
+                let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
+                if (depth == 2 || depth == 3 || depth == 4), let rowSkipParameters {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,

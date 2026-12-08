@@ -181,6 +181,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
             case 2: positions = MLXArray([b0, b0 + 1], [1, 2])
             case 3: positions = MLXArray([b0, b0 + 1, b0 + 2], [1, 3])
             case 4: positions = MLXArray([b0, b0 + 1, b0 + 2, b0 + 3], [1, 4])
+            case 5: positions = MLXArray([b0, b0 + 1, b0 + 2, b0 + 3, b0 + 4], [1, 5])
             default: positions = MLXArray((0 ..< length).map { b0 + Int32($0) }, [1, length])
             }
         } else {

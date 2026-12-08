@@ -18,6 +18,11 @@ enum Inkling2RowSkip {
         parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T2")
         ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_THRESHOLD") ?? 0.30
     static let threshold3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T3") ?? 0.30
+    static let threshold4: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T4") ?? 0.30
+    static let marginal1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M1") ?? 0.00
+    static let marginal2: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M2") ?? 0.00
+    static let marginal3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M3") ?? 0.00
+    static let marginal4: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M4") ?? 0.00
     static var threshold: Float { threshold2 }
 
     private final class Constants: @unchecked Sendable {
@@ -25,6 +30,7 @@ enum Inkling2RowSkip {
         let oneRow = MLXArray([Int32(1)])
         let three = MLXArray([Int32(3)])
         let four = MLXArray([Int32(4)])
+        let five = MLXArray([Int32(5)])
         let unlimited = MLXArray([Int32(1 << 20)])
     }
     private static let constants = Constants()
@@ -32,6 +38,7 @@ enum Inkling2RowSkip {
     static var oneRow: MLXArray { constants.oneRow }
     static var three: MLXArray { constants.three }
     static var four: MLXArray { constants.four }
+    static var five: MLXArray { constants.five }
     static var unlimited: MLXArray { constants.unlimited }
     static var current: MLXArray? { enabled ? CBv2MTPVerificationRowLimit.current?.array : nil }
     static var rows: MLXArray { CBv2MTPVerificationRowLimit.current?.array ?? unlimited }

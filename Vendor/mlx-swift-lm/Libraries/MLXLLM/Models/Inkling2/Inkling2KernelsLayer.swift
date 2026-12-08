@@ -121,10 +121,12 @@ extension Inkling2Kernels {
             template <int NV, int NSG, bool SYNC_OUT = true>
             inline void ink2_row_sums(
                 thread float* v, threadgroup float* red, int lane, int sgi) {
+                #pragma unroll
                 for (int k = 0; k < NV; k++) {
                     v[k] = ink2_simd_total(v[k]);
                 }
                 if (lane == 0) {
+                    #pragma unroll
                     for (int k = 0; k < NV; k++) {
                         red[k * NSG + sgi] = v[k];
                     }
@@ -135,12 +137,14 @@ extension Inkling2Kernels {
                 const int tid = sgi * 32 + lane;
                 if (tid < NV) {
                     float t = 0.0f;
+                    #pragma unroll
                     for (int s = 0; s < NSG; s++) {
                         t += red[tid * NSG + s];
                     }
                     red[NV * NSG + tid] = t;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
                 for (int k = 0; k < NV; k++) {
                     v[k] = red[NV * NSG + k];
                 }
@@ -814,6 +818,16 @@ extension Inkling2Kernels {
             const int t = LC == 1 ? 0 : r % L;
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
             const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
+            const size_t rH = size_t(r) * H;
+            const device T* aNow = a + rH;
+            const device T* hidR = hid + rH;
+            const bool u1 = (LC != 1 && t >= 1), u2 = (LC != 1 && t >= 2), u3 = (LC != 1 && t >= 3);
+            const device T* s0 = u3 ? (a + size_t(b * L + t - 3) * H) : (ap + b * aps0 + t * aps1);
+            const device T* s1 = u2 ? (a + size_t(b * L + t - 2) * H) : (ap + b * aps0 + (t + 1) * aps1);
+            const device T* s2 = u1 ? (a + size_t(b * L + t - 1) * H) : (ap + b * aps0 + (t + 2) * aps1);
+            const int64_t st0 = u3 ? 1 : aps2, st1 = u2 ? 1 : aps2, st2 = u1 ? 1 : aps2;
+            const device float4* cw4 = (const device float4*)cw;
+            #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
                 if (e >= H) {
@@ -825,12 +839,11 @@ extension Inkling2Kernels {
                 float acc = 0.0f;
                 float now = 0.0f;
                 if constexpr (KS == 4) {
-                    const float4 c4 = ((const device float4*)cw)[e];
-                    const int64_t eb = b * aps0 + e * aps2;
-                    const T h0 = (LC != 1 && t >= 3) ? a[size_t(b * L + t - 3) * H + e] : ap[eb + t * aps1];
-                    h1 = (LC != 1 && t >= 2) ? a[size_t(b * L + t - 2) * H + e] : ap[eb + (t + 1) * aps1];
-                    h2 = (LC != 1 && t >= 1) ? a[size_t(b * L + t - 1) * H + e] : ap[eb + (t + 2) * aps1];
-                    h3 = a[size_t(r) * H + e];
+                    const float4 c4 = cw4[e];
+                    const T h0 = s0[e * st0];
+                    h1 = s1[e * st1];
+                    h2 = s2[e * st2];
+                    h3 = aNow[e];
                     acc = fma(float(h0), c4.x, 0.0f);
                     acc = fma(float(h1), c4.y, acc);
                     acc = fma(float(h2), c4.z, acc);
@@ -851,7 +864,7 @@ extension Inkling2Kernels {
                 if (RR) {
                     y = float(static_cast<T>(y));
                 }
-                const float v = BOUNDARY ? y : float(hid[size_t(r) * H + e]) + y;
+                const float v = BOUNDARY ? y : float(hidR[e]) + y;
                 st[S - 1][i] = v;
                 res[size_t(r) * H + e] = v;
                 if (CAP || t == L - 1) {
@@ -874,63 +887,90 @@ extension Inkling2Kernels {
     /// unweighted RMS norm per state, scores with the NQ learned queries
     /// times H^-1/2, softmax over states, weighted sum. NQ 0: the partial.
     private static let mixBody = """
+        const size_t mixRowH = size_t(r) * H;
+        #pragma unroll
         for (int s = 0; s < S - 1; s++) {
-            const device T* bs = s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3
-                : s == 4 ? b4 : b5;
+            const device T* bs = (s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3
+                : s == 4 ? b4 : b5) + mixRowH;
+            #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
-                st[s][i] = e < H ? float(bs[size_t(r) * H + e]) : 0.0f;
+                st[s][i] = e < H ? float(bs[e]) : 0.0f;
             }
         }
         constexpr int MQ = NQ > 0 ? NQ : 1;
         float mix[MQ][EPT];
         if (NQ == 0) {
+            #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 mix[0][i] = st[S - 1][i];
             }
         } else {
             float ss[S];
+            #pragma unroll
             for (int s = 0; s < S; s++) {
-                ss[s] = 0.0f;
+                float a = 0.0f;
+                #pragma unroll
                 for (int i = 0; i < EPT; i++) {
-                    ss[s] = fma(st[s][i], st[s][i], ss[s]);
+                    a = fma(st[s][i], st[s][i], a);
                 }
+                ss[s] = a;
             }
             ink2_row_sums<S, NSGP, false>(ss, red, lane, sgi);
+            #pragma unroll
             for (int s = 0; s < S; s++) {
                 const float scale = metal::precise::rsqrt(ss[s] * rinv + 1e-6f);
+                #pragma unroll
                 for (int i = 0; i < EPT; i++) {
                     st[s][i] *= scale;
                 }
             }
             float sc[MQ * S];
+            #pragma unroll
             for (int q = 0; q < MQ; q++) {
+                float qv[EPT];
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) {
+                    const int e = tid + NT * i;
+                    qv[i] = e < H ? qy[q * H + e] : 0.0f;
+                }
+                #pragma unroll
                 for (int s = 0; s < S; s++) {
                     float d = 0.0f;
+                    #pragma unroll
                     for (int i = 0; i < EPT; i++) {
-                        const int e = tid + NT * i;
-                        d = e < H ? fma(st[s][i], qy[q * H + e], d) : d;
+                        d = fma(st[s][i], qv[i], d);
                     }
                     sc[q * S + s] = d;
                 }
             }
             ink2_row_sums<MQ * S, NSGP, false>(sc, red + RED_OFF, lane, sgi);
             const float qscale = metal::precise::rsqrt(float(H));
+            #pragma unroll
             for (int q = 0; q < MQ; q++) {
                 float mx = -INFINITY;
+                #pragma unroll
                 for (int s = 0; s < S; s++) {
                     sc[q * S + s] *= qscale;
                     mx = max(mx, sc[q * S + s]);
                 }
                 float total = 0.0f;
+                #pragma unroll
                 for (int s = 0; s < S; s++) {
                     sc[q * S + s] = metal::precise::exp(sc[q * S + s] - mx);
                     total += sc[q * S + s];
                 }
+                float ws[S];
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    ws[s] = sc[q * S + s] / total;
+                }
+                #pragma unroll
                 for (int i = 0; i < EPT; i++) {
                     float v = 0.0f;
+                    #pragma unroll
                     for (int s = 0; s < S; s++) {
-                        v = fma(sc[q * S + s] / total, st[s][i], v);
+                        v = fma(ws[s], st[s][i], v);
                     }
                     mix[q][i] = v;
                 }
@@ -1128,7 +1168,7 @@ extension Inkling2Kernels {
         let mmaFastPath = """
 if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>) {
     constexpr int TILES = OUTS / 8, NITER = MMA_DOWN ? ((KD / 32) / SK) : 1;
-    constexpr int PF = NITER < 6 ? NITER : 6;
+    constexpr int PF = NITER < 3 ? NITER : 3;
     const int tgi = int(threadgroup_position_in_grid.x), nb0 = tgi * OUTS;
     const int gsel = nb0 / RANK, nbLocal = nb0 % RANK, qsel = NQ == 3 ? gsel : 0;
     if (tid < TILES) atomic_store_explicit(&done_cnt[tid], 0u, memory_order_relaxed);
@@ -1161,19 +1201,31 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
             for (int i = 0; i < EPT; i++) st[s][i] *= scale;
         }
         const float qscale = metal::precise::rsqrt(float(H));
+        float qv[EPT];
+        #pragma unroll
+        for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; qv[i] = e < H ? qy[qsel * H + e] : 0.0f; }
         float sc[S];
+        #pragma unroll
         for (int s = 0; s < S; s++) {
             float d = 0.0f;
-            for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; d = e < H ? fma(st[s][i], qy[qsel * H + e], d) : d; }
+            #pragma unroll
+            for (int i = 0; i < EPT; i++) d = fma(st[s][i], qv[i], d);
             sc[s] = d;
         }
         ink2_row_sums<S, NSGP, false>(sc, red + RED_OFF, lane, sgi);
         float mx = -INFINITY, tot = 0.0f;
+        #pragma unroll
         for (int s = 0; s < S; s++) { sc[s] *= qscale; mx = max(mx, sc[s]); }
+        #pragma unroll
         for (int s = 0; s < S; s++) { sc[s] = metal::precise::exp(sc[s] - mx); tot += sc[s]; }
+        float ws[S];
+        #pragma unroll
+        for (int s = 0; s < S; s++) ws[s] = sc[s] / tot;
+        #pragma unroll
         for (int i = 0; i < EPT; i++) {
             float v = 0.0f;
-            for (int s = 0; s < S; s++) v = fma(sc[s] / tot, st[s][i], v);
+            #pragma unroll
+            for (int s = 0; s < S; s++) v = fma(ws[s], st[s][i], v);
             mix_q[i] = v;
         }
     }
@@ -1585,20 +1637,39 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
     const threadgroup float4* dv4 = (const threadgroup float4*)dv;
     const device uint4* wp = (const device uint4*)(w + size_t(e) * RANK);
     if (lr == ROWS) {
-        #pragma unroll
-        for (int c = 0; c < RANK / 8; c++) {
-            const uint4 wu = wp[c];
-            const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
-            const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+        if constexpr (ROWS >= 5) {
+            #pragma clang loop unroll(disable)
+            for (int c = 0; c < RANK / 8; c++) {
+                const uint4 wu = wp[c];
+                const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                    float a = acc[r];
+                    a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                    a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                    a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                    a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                    acc[r] = a;
+                }
+            }
+        } else {
             #pragma unroll
-            for (int r = 0; r < ROWS; r++) {
-                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
-                float a = acc[r];
-                a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
-                a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
-                a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
-                a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
-                acc[r] = a;
+            for (int c = 0; c < RANK / 8; c++) {
+                const uint4 wu = wp[c];
+                const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                    float a = acc[r];
+                    a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                    a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                    a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                    a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                    acc[r] = a;
+                }
             }
         }
     } else if (lr == 1) {
@@ -1750,7 +1821,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             constexpr int DPL = (D + 31) / 32;
             constexpr int RPL = (DR + 31) / 32;
             constexpr int C = KVH * D;
-            const int lane = int(thread_position_in_threadgroup.x);
+            const int lane = int(thread_index_in_simdgroup);
             const int u = int(threadgroup_position_in_grid.y);
             const int r = int(threadgroup_position_in_grid.z);
             if (r >= max(1, liveRows[0])) {
@@ -1789,33 +1860,35 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = LC == 1 ? r : r / L;
             const int t = LC == 1 ? 0 : r % L;
-            const float qkThr = prm[0];
-            const float relThr = prm[1];
-            const float eps = prm[2];
-            float tau = 1.0f;
-            if (FULL) {
-                const int pr0 = pos_shape[0] == 1 ? 0 : b;
-                const float ratio =
-                    (float(pos[pr0 * pos_strides[0] + t * pos_strides[1]]) + 1.0f) / prm[3];
-                tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
-            }
             const device T* pr = p + size_t(r) * NTOT;
             if (u < HEADS) {
                 const int h = u;
+                float tau = 1.0f;
+                if constexpr (FULL) {
+                    const int pr0 = pos_shape[0] == 1 ? 0 : b;
+                    const float ratio =
+                        (float(pos[pr0 * pos_strides[0] + t * pos_strides[1]]) + 1.0f) / prm[3];
+                    tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
+                }
+                const device T* pq = pr + QO + h * D;
+                const device T* pqs = qs + h * D;
                 float qv[DPL];
                 float ss = 0.0f;
+                #pragma unroll
                 for (int i = 0; i < DPL; i++) {
                     const int d = lane + 32 * i;
-                    qv[i] = d < D ? float(pr[QO + h * D + d]) * float(qs[h * D + d]) : 0.0f;
+                    qv[i] = d < D ? float(pq[d]) * float(pqs[d]) : 0.0f;
                     ss = fma(qv[i], qv[i], ss);
                 }
                 ss = simd_shuffle(ink2_simd_total(ss), 0);
-                const float f = min(qkThr / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
+                const float f = min(prm[0] / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
+                device T* qout = q + (size_t(r) * HEADS + h) * D;
+                #pragma unroll
                 for (int i = 0; i < DPL; i++) {
                     const int d = lane + 32 * i;
                     if (d < D) {
                         const float c = RR ? float(static_cast<T>(qv[i] * f)) : qv[i] * f;
-                        q[(size_t(r) * HEADS + h) * D + d] = static_cast<T>(c * tau);
+                        qout[d] = static_cast<T>(c * tau);
                     }
                 }
             } else if (u < HEADS + 2 * KVH) {
@@ -1831,38 +1904,88 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 const int64_t ps2 = isKey ? kp_strides[2] : vp_strides[2];
                 const float denom = metal::precise::sqrt(float(FULL ? (2 * KS + 1) : (KS + 1)));
                 const bool doCap = CAP || t == L - 1;
+                const int c0 = kh * D;
                 const size_t cnBase = size_t(CAP ? r : b) * (KS - 1) * (2 * C) + (isKey ? 0 : C);
-                const float dt0 = (FULL && KS == 4) ? float(pr[doff + kh * 4 + 0]) : 0.0f;
-                const float dt1 = (FULL && KS == 4) ? float(pr[doff + kh * 4 + 1]) : 0.0f;
-                const float dt2 = (FULL && KS == 4) ? float(pr[doff + kh * 4 + 2]) : 0.0f;
-                const float dt3 = (FULL && KS == 4) ? float(pr[doff + kh * 4 + 3]) : 0.0f;
                 float y[DPL];
                 float ss = 0.0f;
-                #pragma clang loop unroll(disable)
-                for (int i = 0; i < DPL; i++) {
-                    const int d = lane + 32 * i;
-                    if (d >= D) {
-                        y[i] = 0.0f;
-                        continue;
+                if constexpr (KS == 4) {
+                    const device T* pNow = pr + off + c0;
+                    const int64_t pb0 = b * ps0 + c0 * ps2;
+                    const bool u1 = (LC != 1 && t >= 1), u2 = (LC != 1 && t >= 2), u3 = (LC != 1 && t >= 3);
+                    const device T* s1 = u1 ? (p + size_t(b * L + t - 1) * NTOT + off + c0) : (prev + pb0 + (t + 2) * ps1);
+                    const device T* s2 = u2 ? (p + size_t(b * L + t - 2) * NTOT + off + c0) : (prev + pb0 + (t + 1) * ps1);
+                    const device T* s3 = u3 ? (p + size_t(b * L + t - 3) * NTOT + off + c0) : (prev + pb0 + t * ps1);
+                    const int64_t st1 = u1 ? 1 : ps2, st2 = u2 ? 1 : ps2, st3 = u3 ? 1 : ps2;
+                    const size_t cnOff = cnBase + c0;
+                    if constexpr (FULL) {
+                        const float dt0 = float(pr[doff + kh * 4 + 0]);
+                        const float dt1 = float(pr[doff + kh * 4 + 1]);
+                        const float dt2 = float(pr[doff + kh * 4 + 2]);
+                        const float dt3 = float(pr[doff + kh * 4 + 3]);
+                        const device float* cw0 = cw + 0 * C + c0;
+                        const device float* cw1 = cw + 1 * C + c0;
+                        const device float* cw2 = cw + 2 * C + c0;
+                        const device float* cw3 = cw + 3 * C + c0;
+                        #pragma unroll
+                        for (int i = 0; i < DPL; i++) {
+                            const int d = lane + 32 * i;
+                            if (d >= D) { y[i] = 0.0f; continue; }
+                            const T now_t = pNow[d];
+                            const T h1 = s1[d * st1];
+                            const T h2 = s2[d * st2];
+                            const T h3 = s3[d * st3];
+                            if (doCap) {
+                                cn[cnOff + 2 * (2 * C) + d] = now_t;
+                                cn[cnOff + 1 * (2 * C) + d] = h1;
+                                cn[cnOff + 0 * (2 * C) + d] = h2;
+                            }
+                            const float now = float(now_t);
+                            float acc = fma(now, cw0[d] + dt0, 0.0f);
+                            acc = fma(float(h1), cw1[d] + dt1, acc);
+                            acc = fma(float(h2), cw2[d] + dt2, acc);
+                            acc = fma(float(h3), cw3[d] + dt3, acc);
+                            float yi = (acc + now) / denom;
+                            if (RR) yi = float(static_cast<T>(yi));
+                            y[i] = yi;
+                            ss = fma(yi, yi, ss);
+                        }
+                    } else {
+                        const device float4* cw4 = ((const device float4*)cw) + c0;
+                        #pragma unroll
+                        for (int i = 0; i < DPL; i++) {
+                            const int d = lane + 32 * i;
+                            if (d >= D) { y[i] = 0.0f; continue; }
+                            const float4 c4 = cw4[d];
+                            const T now_t = pNow[d];
+                            const T h0 = s3[d * st3];
+                            const T h1 = s2[d * st2];
+                            const T h2 = s1[d * st1];
+                            if (doCap) {
+                                cn[cnOff + 0 * (2 * C) + d] = h1;
+                                cn[cnOff + 1 * (2 * C) + d] = h2;
+                                cn[cnOff + 2 * (2 * C) + d] = now_t;
+                            }
+                            const float now = float(now_t);
+                            float acc = fma(float(h0), c4.x, 0.0f);
+                            acc = fma(float(h1), c4.y, acc);
+                            acc = fma(float(h2), c4.z, acc);
+                            acc = fma(now, c4.w, acc);
+                            float yi = (acc + now) / denom;
+                            if (RR) yi = float(static_cast<T>(yi));
+                            y[i] = yi;
+                            ss = fma(yi, yi, ss);
+                        }
                     }
-                    const int c = kh * D + d;
-                    const T now_t = pr[off + c];
-                    const float now = float(now_t);
-                    float acc = 0.0f;
-                    if (FULL) {
-                        if constexpr (KS == 4) {
-                            const int64_t pb = b * ps0 + c * ps2;
-                            if (doCap) cn[cnBase + 2 * (2 * C) + c] = now_t;
-                            acc = fma(now, cw[0 * C + c] + dt0, 0.0f);
-                            const T h1 = (LC != 1 && t >= 1) ? p[size_t(b * L + t - 1) * NTOT + off + c] : prev[pb + 2 * ps1];
-                            if (doCap) cn[cnBase + 1 * (2 * C) + c] = h1;
-                            acc = fma(float(h1), cw[1 * C + c] + dt1, acc);
-                            const T h2 = (LC != 1 && t >= 2) ? p[size_t(b * L + t - 2) * NTOT + off + c] : prev[pb + (1 + t) * ps1];
-                            if (doCap) cn[cnBase + 0 * (2 * C) + c] = h2;
-                            acc = fma(float(h2), cw[2 * C + c] + dt2, acc);
-                            const T h3 = (LC != 1 && t >= 3) ? p[size_t(b * L + t - 3) * NTOT + off + c] : prev[pb + t * ps1];
-                            acc = fma(float(h3), cw[3 * C + c] + dt3, acc);
-                        } else {
+                } else {
+                    #pragma clang loop unroll(disable)
+                    for (int i = 0; i < DPL; i++) {
+                        const int d = lane + 32 * i;
+                        if (d >= D) { y[i] = 0.0f; continue; }
+                        const int c = c0 + d;
+                        const T now_t = pr[off + c];
+                        const float now = float(now_t);
+                        float acc = 0.0f;
+                        if (FULL) {
                             for (int lag = 0; lag < KS; lag++) {
                                 const int src = t - lag;
                                 const T hv = src >= 0
@@ -1874,23 +1997,6 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                                 const float tap = cw[size_t(lag) * C + c] + float(pr[doff + kh * KS + lag]);
                                 acc = fma(float(hv), tap, acc);
                             }
-                        }
-                    } else {
-                        if constexpr (KS == 4) {
-                            const float4 c4 = ((const device float4*)cw)[c];
-                            const int64_t pb = b * ps0 + c * ps2;
-                            const T h0 = (LC != 1 && t >= 3) ? p[size_t(b * L + t - 3) * NTOT + off + c] : prev[pb + t * ps1];
-                            const T h1 = (LC != 1 && t >= 2) ? p[size_t(b * L + t - 2) * NTOT + off + c] : prev[pb + (t + 1) * ps1];
-                            const T h2 = (LC != 1 && t >= 1) ? p[size_t(b * L + t - 1) * NTOT + off + c] : prev[pb + (t + 2) * ps1];
-                            if (doCap) {
-                                cn[cnBase + 0 * (2 * C) + c] = h1;
-                                cn[cnBase + 1 * (2 * C) + c] = h2;
-                                cn[cnBase + 2 * (2 * C) + c] = now_t;
-                            }
-                            acc = fma(float(h0), c4.x, 0.0f);
-                            acc = fma(float(h1), c4.y, acc);
-                            acc = fma(float(h2), c4.z, acc);
-                            acc = fma(now, c4.w, acc);
                         } else {
                             for (int j = 0; j < KS; j++) {
                                 const int src = t - (KS - 1) + j;
@@ -1903,30 +2009,32 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                                 acc = fma(float(hv), cw[size_t(c) * KS + j], acc);
                             }
                         }
+                        float yi = (acc + now) / denom;
+                        if (RR) yi = float(static_cast<T>(yi));
+                        y[i] = yi;
+                        ss = fma(yi, yi, ss);
                     }
-                    float yi = (acc + now) / denom;
-                    if (RR) {
-                        yi = float(static_cast<T>(yi));
-                    }
-                    y[i] = yi;
-                    ss = fma(yi, yi, ss);
                 }
                 ss = simd_shuffle(ink2_simd_total(ss), 0);
                 const float f = isKey
-                    ? min(qkThr / (metal::precise::sqrt(ss) + 1e-6f), 1.0f)
-                    : metal::precise::rsqrt(ss / float(D) + eps);
+                    ? min(prm[0] / (metal::precise::sqrt(ss) + 1e-6f), 1.0f)
+                    : metal::precise::rsqrt(ss / float(D) + prm[2]);
+                device T* dst = (isKey ? k : v) + (size_t(r) * KVH + kh) * D;
+                #pragma unroll
                 for (int i = 0; i < DPL; i++) {
                     const int d = lane + 32 * i;
                     if (d < D) {
-                        const size_t at = (size_t(r) * KVH + kh) * D + d;
-                        if (isKey) {
-                            k[at] = static_cast<T>(y[i] * f);
-                        } else {
-                            v[at] = static_cast<T>(y[i] * f);
-                        }
+                        dst[d] = static_cast<T>(y[i] * f);
                     }
                 }
             } else {
+                float tau = 1.0f;
+                if constexpr (FULL) {
+                    const int pr0 = pos_shape[0] == 1 ? 0 : b;
+                    const float ratio =
+                        (float(pos[pr0 * pos_strides[0] + t * pos_strides[1]]) + 1.0f) / prm[3];
+                    tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
+                }
                 // Relative-state heads: pack 2 heads per simdgroup when DR <= 16 (identical
                 // +8,+4,+2,+1 reduction order since upper 16 lanes of 32-lane reduction were 0).
                 if constexpr (DR <= 16) {
@@ -1943,7 +2051,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                     ss += simd_shuffle_down(ss, 2);
                     ss += simd_shuffle_down(ss, 1);
                     ss = simd_shuffle(ss, ushort(lane & 16));
-                    const float f = min(relThr / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
+                    const float f = min(prm[1] / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
                     if (validH && hl < DR) {
                         const float c = RR ? float(static_cast<T>(rv * f)) : rv * f;
                         rs[(size_t(r) * HEADS + h) * DR + hl] = static_cast<T>(c * tau);
@@ -1963,7 +2071,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                         ss = fma(rv[i], rv[i], ss);
                     }
                     ss = simd_shuffle(ink2_simd_total(ss), 0);
-                    const float f = min(relThr / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
+                    const float f = min(prm[1] / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
                     for (int i = 0; i < RPL; i++) {
                         const int d = lane + 32 * i;
                         if (d < DR) {
@@ -2152,9 +2260,9 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
         header: rowHeader,
         ensureRowContiguous: false)
 
-    /// 2D-parallel capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...4`,
+    /// 2D-parallel capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...8`,
     /// `KS == 4`): `grid.y` parallelizes across rows `t = 0..<ROWS` with `ROWS`-specialized
-    /// branchless combines, sunk `c4` load, and optional `rt` elision (`56 GPR` at `ROWS=3`, `0 B` spill).
+    /// branchless combines, sunk `c4` load, and optional `rt` elision (`0 B` spill).
     private static let postMLPCapture2DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap2d",
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows"],
@@ -2164,27 +2272,30 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int t = int(threadgroup_position_in_grid.y);
             if (t >= min(ROWS, max(1, liveRows[0]))) return;
             const int ltid = int(thread_index_in_threadgroup);
-            const int nLive = t + 1;
-            threadgroup int order[ROWS][TOPK];
-            threadgroup float wl_ord[ROWS][TOPK];
+            const int startRow = (ROWS <= 4) ? 0 : max(0, t - 3);
+            const int nLive = (ROWS <= 4) ? (t + 1) : (t - startRow + 1);
+            constexpr int MAXW = ROWS < 4 ? ROWS : 4;
+            threadgroup int order[MAXW][TOPK];
+            threadgroup float wl_ord[MAXW][TOPK];
             if (ltid < nLive) {
+                const int row = startRow + ltid;
                 uint ids[TOPK];
-                for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
+                for (int u = 0; u < TOPK; u++) ids[u] = idx[row * TOPK + u];
                 for (int s = 0; s < TOPK; s++) {
                     int rank = 0;
                     for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
-                    order[ltid][rank] = ltid * TOPK + s;
-                    wl_ord[ltid][rank] = wts[ltid * TOPK + s];
+                    order[ltid][rank] = row * TOPK + s;
+                    wl_ord[ltid][rank] = wts[row * TOPK + s];
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (e >= H) return;
             const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
             const device T* ye = y + e;
-            auto combineRow = [&](int row) -> T {
+            auto combineRow = [&](int slot) -> T {
                 float sum = 0.0f;
                 #pragma unroll
-                for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[row][k]) * H]) * wl_ord[row][k];
+                for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[slot][k]) * H]) * wl_ord[slot][k];
                 return static_cast<T>(sum);
             };
             T h0, h1, h2, h3;
@@ -2353,7 +2464,7 @@ extension Inkling2Kernels {
         }) else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
-        let ta = gateTailFlatThreads
+        let ta = nn == 1 ? 64 : gateTailFlatThreads
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = nn * 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta
@@ -2756,7 +2867,7 @@ extension Inkling2Kernels {
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil
         let finished: [MLXArray]
-        if b == 1, (!capture || l == 1), convKernel == 4, (1 ... 4).contains(l) {
+        if b == 1, (!capture || l == 1), convKernel == 4, (1 ... 8).contains(l) {
             let tg = l == 1 ? 128 : 32
             var postKey = LaunchKey(kernel: 63, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
             finished = lc.launch(postKey) {
@@ -2765,7 +2876,7 @@ extension Inkling2Kernels {
                     grid: ((h + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
-        } else if b == 1, capture, convKernel == 4, (2 ... 4).contains(l) {
+        } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
             let tg = 128
             var postKey = LaunchKey(kernel: 64, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
             finished = lc.launch(postKey) {

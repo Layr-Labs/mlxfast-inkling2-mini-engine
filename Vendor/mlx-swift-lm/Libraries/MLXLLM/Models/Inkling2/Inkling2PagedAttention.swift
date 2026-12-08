@@ -446,8 +446,14 @@ public enum Inkling2PagedAttention {
                     write: write, psub: psub),
                 kvHeads: kvHeads, queryHeads: queryHeads, b: b, l: l, stream: stream)
         }
+        let canSplitPhase8 =
+            headDim % 32 == 0 && gqa <= 8 && relativeWidth <= maximumRelativeDim
+            && pageSize == 16 && partitionTokens == 128
+        let splitPhase8QPT = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
+        let useFused8 = canSplitPhase8 && subPartitions == nil
+        let fusedQPT = useFused8 ? splitPhase8QPT : splitQPT
         var fusedStates =
-            b * kvHeads * ((l + splitQPT - 1) / splitQPT) * splitQPT * gqa * plan.maxPartitions
+            b * kvHeads * ((l + fusedQPT - 1) / fusedQPT) * fusedQPT * gqa * plan.maxPartitions
             * (headDim + 2)
         let pass: Pass
         switch kernel {
@@ -458,7 +464,7 @@ public enum Inkling2PagedAttention {
             } else if b <= fusedMaximumBatch && plan.maxPartitions <= fusedMaximumPartitions
                 && fusedStates * 4 <= fusedWorkspaceLimit
                 && segmentList.count <= fusedMaximumSegmentBindings
-                && !((splitQPT * gqa + 7) / 8 > 1
+                && !((fusedQPT * gqa + 7) / 8 > 1
                     && fusedMultiBlockCap.map { plan.maxPartitions > $0 } ?? false)
             {
                 pass = .fused
@@ -498,9 +504,10 @@ public enum Inkling2PagedAttention {
                 dtype: dtype, kvHeads: kvHeads, headDim: headDim)
         }
         // The one-dispatch kernel from `fusedOneSimdgroupRows` rows on runs one
-        // simdgroup per block (M5 Max, sliding 8K: 4 rows 50.7 vs 63.3 us, 8 rows
-        // 88.8 vs 97.5); same bits.
-        if subPartitions == nil && pass == .fused && b >= fusedOneSimdgroupRows && psub == 2 {
+        // simdgroup per block when falling back to classic `fusedBody`; same bits.
+        if !useFused8 && subPartitions == nil && pass == .fused && b >= fusedOneSimdgroupRows
+            && psub == 2
+        {
             psub = 1
             splitQPT = queriesPerThreadgroup(
                 split: true, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size)
@@ -508,19 +515,33 @@ public enum Inkling2PagedAttention {
                 b * kvHeads * ((l + splitQPT - 1) / splitQPT) * splitQPT * gqa * plan.maxPartitions
                 * (headDim + 2)
         }
+        let useSeq8 = pass == .sequential && canSplitPhase8
+        let useSplit8 = pass == .split && canSplitPhase8 && subPartitions == nil
         let qpt: Int
         switch pass {
         case .sequential:
-            qpt = queriesPerThreadgroup(
-                split: false, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size)
+            qpt =
+                useSeq8
+                ? splitPhase8QPT
+                : queriesPerThreadgroup(
+                    split: false, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size)
         case .prefill: qpt = min(l, prefillQueriesPerThreadgroup)
+        case .fused: qpt = fusedQPT
+        case .split: qpt = useSplit8 ? splitPhase8QPT : splitQPT
         default: qpt = splitQPT
         }
         let blocks = pass == .prefill ? (qpt * gqa + 15) / 16 : (qpt * gqa + 7) / 8
         let groups = (l + qpt - 1) / qpt
-        // The split family runs `psub` simdgroups per block (one per half
-        // partition); the sequential and prefill kernels one.
-        let passPSUB = pass == .split || pass == .fused ? psub : 1
+        // 8-simdgroup split-phase kernels (`fused8Body` / `split8Body` / `sequential8Body`)
+        // use `psub = 8` (256 threads/TG, `blocks = 1`); classic split/fused use `psub`.
+        let passPSUB: Int
+        if (pass == .fused && useFused8) || useSplit8 || useSeq8 {
+            passPSUB = 8
+        } else if pass == .split || pass == .fused {
+            passPSUB = psub
+        } else {
+            passPSUB = 1
+        }
         let threads = 32 * blocks * passPSUB
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
@@ -1018,10 +1039,21 @@ public enum Inkling2PagedAttention {
                     let body: String
                     switch pass {
                     case .split, .splitItemsFirst, .splitItems:
-                        body = Inkling2PagedAttentionMetal.splitBody
-                    case .fused: body = Inkling2PagedAttentionMetal.fusedBody
+                        body =
+                            variant.psub == 8
+                            ? Inkling2PagedAttentionMetal.split8Body
+                            : Inkling2PagedAttentionMetal.splitBody
+                    case .fused:
+                        body =
+                            variant.psub == 8
+                            ? Inkling2PagedAttentionMetal.fused8Body
+                            : Inkling2PagedAttentionMetal.fusedBody
                     case .prefill: body = Inkling2PagedAttentionMetal.prefillBody
-                    default: body = Inkling2PagedAttentionMetal.sequentialBody
+                    default:
+                        body =
+                            variant.psub == 8
+                            ? Inkling2PagedAttentionMetal.sequential8Body
+                            : Inkling2PagedAttentionMetal.sequentialBody
                     }
                     let pageInputs = binding.names.filter { $0 != "segoff" }
                     // Inputs after the tables, those the kernel writes in place,

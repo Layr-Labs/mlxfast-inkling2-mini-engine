@@ -493,7 +493,8 @@ out[i] = i < 65536u ? inkling_prefill_act::gate(z, caps[0]) : inkling_prefill_ac
 
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
     /// lists the pairs by ascending expert and `tiles` has one
-    /// (expert, first, count, 0) row per tile of at most BM pairs, expert -1 past the last.
+    /// (expert, first, count, 0) row per tile of at most BM pairs in 4-bucket
+    /// heavy-first LPT order (>64, 33..64, 17..32, 1..16), expert -1 past the last.
     static let planKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan", inputNames: ["idx"],
         outputNames: ["tiles", "order", "inv"],
@@ -512,28 +513,51 @@ if (simdgroup_index_in_threadgroup == 0) {
     const int lane = int(thread_index_in_simdgroup);
     int tot[EPL];
     int pairs = 0;
-    int chunks = 0;
+    int b0 = 0, b1 = 0, b2 = 0, b3 = 0;
     for (int j = 0; j < EPL; j++) {
         const int x = lane * EPL + j;
-        tot[j] = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
-        pairs += tot[j];
-        chunks += (tot[j] + BM - 1) / BM;
+        const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
+        tot[j] = c;
+        pairs += c;
+        for (int q = 0; q * BM < c; q++) {
+            const int cnt = min(BM, c - q * BM);
+            if (cnt > 64) b0++;
+            else if (cnt > 32) b1++;
+            else if (cnt > 16) b2++;
+            else b3++;
+        }
     }
     int at = simd_prefix_exclusive_sum(pairs);
-    int item = simd_prefix_exclusive_sum(chunks);
+    const int p0 = simd_prefix_exclusive_sum(b0);
+    const int p1 = simd_prefix_exclusive_sum(b1);
+    const int p2 = simd_prefix_exclusive_sum(b2);
+    const int p3 = simd_prefix_exclusive_sum(b3);
+    const int t0 = simd_broadcast(p0 + b0, 31);
+    const int t1 = simd_broadcast(p1 + b1, 31);
+    const int t2 = simd_broadcast(p2 + b2, 31);
+    const int t3 = simd_broadcast(p3 + b3, 31);
+    int i0 = p0;
+    int i1 = t0 + p1;
+    int i2 = t0 + t1 + p2;
+    int i3 = t0 + t1 + t2 + p3;
     for (int j = 0; j < EPL; j++) {
         const int x = lane * EPL + j;
         if (x < E) {
             atomic_store_explicit(&counts[x], at, memory_order_relaxed);
             for (int q = 0; q * BM < tot[j]; q++) {
-                *reinterpret_cast<device int4*>(tiles + (item + q) * 4) =
-                    int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
+                const int cnt = min(BM, tot[j] - q * BM);
+                int dst;
+                if (cnt > 64) dst = i0++;
+                else if (cnt > 32) dst = i1++;
+                else if (cnt > 16) dst = i2++;
+                else dst = i3++;
+                *reinterpret_cast<device int4*>(tiles + dst * 4) =
+                    int4(x, at + q * BM, cnt, 0);
             }
             at += tot[j];
-            item += (tot[j] + BM - 1) / BM;
         }
     }
-    if (lane == 31) ntiles = item;
+    if (lane == 31) ntiles = t0 + t1 + t2 + t3;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 // Order inside an expert is not fixed: every pair's result depends only on its own row.
@@ -574,10 +598,11 @@ const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint tid = thread_index_in_threadgroup;
 const int item = int(threadgroup_position_in_grid.y);
-const int expert = tiles[item * 4];
+const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
+const int expert = tmeta.x;
 if (expert < 0) return;
-const int start = tiles[item * 4 + 1];
-const int count = tiles[item * 4 + 2];
+const int start = tmeta.y;
+const int count = tmeta.z;
 const int n0 = int(threadgroup_position_in_grid.x) * BN;
 const int sm = int(sg) / WN;
 const int sn = int(sg) % WN;
@@ -648,7 +673,7 @@ for (int kb = 0; kb < KB; kb++) {
                     for (int j = 0; j < 4; j++) a[h][i * 4 + j] = v[j];
                 }
             }
-            if constexpr (TM == 1 && TN == 2) {
+            if constexpr (TN == 2) {
                 vec<T, 8> b[2][2];
                 _Pragma("clang loop unroll(full)")
                 for (int t = 0; t < 2; t++) {
@@ -760,6 +785,7 @@ for (int kb = 0; kb < KB; kb++) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+if (vf == 0) return;
 const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
 const float gc = UP && !TABLE ? caps[0] : 1.0f;
 const float uc = UP && !TABLE ? caps[1] : 1.0f;

@@ -1097,7 +1097,7 @@ extension EngineLoopV2 {
             : ([seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) }))
 
         let rowLimit: MLXArray?
-        if batch == 1, (k == 2 || k == 3), mtp.config.acceptance == .exact,
+        if batch == 1, (k == 2 || k == 3 || k == 4), mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             let state = rowMetadata[0].assistantState,
             let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider
