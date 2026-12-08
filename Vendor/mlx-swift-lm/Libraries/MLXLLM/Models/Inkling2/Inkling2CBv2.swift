@@ -715,6 +715,9 @@ enum Inkling2PrefillReserve {
     private nonisolated(unsafe) static var held: [MLXArray] = []
     private nonisolated(unsafe) static var heldBytes = 0
     private nonisolated(unsafe) static var builtRows = 0
+    private nonisolated(unsafe) static var generation = 0
+    private nonisolated(unsafe) static var building = false
+    private nonisolated(unsafe) static var lastConfig: Inkling2TextConfiguration?
 
     /// Byte sizes of every visit's largest intermediates at `rows` prompt rows, visit
     /// by visit up to `budget` bytes: the grouped MoE down and gate/up outputs, the
@@ -745,6 +748,7 @@ enum Inkling2PrefillReserve {
     /// Hands the held buffers to MLX's free-buffer cache.
     static func release() {
         let dropped: [MLXArray] = lock.withLock {
+            generation &+= 1
             defer {
                 held = []
                 heldBytes = 0
@@ -757,24 +761,50 @@ enum Inkling2PrefillReserve {
     /// Once per prompt row count: builds the reserve on a background queue, within
     /// what `capacityBytes` leaves. The queue only appends; only `release()`, on the
     /// forward's thread, ever hands buffers back to MLX.
-    static func refill(_ c: Inkling2TextConfiguration, rows: Int) {
-        let budget: Int? = lock.withLock {
-            guard builtRows != rows else { return nil }
-            builtRows = rows
-            return capacityBytes - heldBytes
+    /// Engine idle (no request in flight): when the last prompt forward consumed the reserve, rebuild it for
+    /// the same row count, so the next prompt forward finds it held. A forward that starts meanwhile
+    /// (`release()`) ends the build: it takes what is held so far.
+    static func refillIfIdle() {
+        let job: (c: Inkling2TextConfiguration, rows: Int)? = lock.withLock {
+            guard !building, heldBytes == 0, builtRows > 16, let c = lastConfig else { return nil }
+            let rows = builtRows
+            builtRows = 0
+            return (c, rows)
         }
-        guard let budget, budget > 0 else { return }
-        let sizes = sizes(c, rows: rows, budget: budget)
-        guard let largest = sizes.max() else { return }
-        let total = sizes.reduce(0, +)
+        guard let job else { return }
+        refill(job.c, rows: job.rows)
+    }
+
+    /// Builds the reserve for `rows` prompt rows on a background queue, within what `capacityBytes`
+    /// leaves, one buffer at a time. The queue only appends; only `release()`, on the forward's thread,
+    /// ever hands buffers back to MLX.
+    static func refill(_ c: Inkling2TextConfiguration, rows: Int) {
+        if CBv2IdleHooks.onIdle == nil { CBv2IdleHooks.onIdle = { Inkling2PrefillReserve.refillIfIdle() } }
+        let start: (budget: Int, generation: Int)? = lock.withLock {
+            lastConfig = c
+            guard !building, builtRows != rows else { return nil }
+            builtRows = rows
+            building = true
+            return (capacityBytes - heldBytes, generation)
+        }
+        guard let start else { return }
+        let sizes = start.budget > 0 ? sizes(c, rows: rows, budget: start.budget) : []
+        guard let largest = sizes.max() else { lock.withLock { building = false }; return }
         queue.async {
+            defer { lock.withLock { building = false } }
             let source = [UInt8](repeating: 0, count: largest)
-            let made: [MLXArray] = source.withUnsafeBufferPointer { all in
-                sizes.map { MLXArray(UnsafeBufferPointer(rebasing: all[0 ..< $0])) }
-            }
-            lock.withLock {
-                held.append(contentsOf: made)
-                heldBytes += total
+            source.withUnsafeBufferPointer { all in
+                for bytes in sizes {
+                    guard lock.withLock({ generation == start.generation }) else { return }
+                    let made = MLXArray(UnsafeBufferPointer(rebasing: all[0 ..< bytes]))
+                    let kept: Bool = lock.withLock {
+                        guard generation == start.generation else { return false }
+                        held.append(made)
+                        heldBytes += bytes
+                        return true
+                    }
+                    guard kept else { return }
+                }
             }
         }
     }

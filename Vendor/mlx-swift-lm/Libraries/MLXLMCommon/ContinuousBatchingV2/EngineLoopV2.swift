@@ -3479,6 +3479,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
 
     private func scheduleIdleRecheck() {
+        CBv2IdleHooks.onIdle?()
         engineQueue.asyncAfter(deadline: .now() + config.idleRecheckInterval) { [weak self] in
             self?.engineStep()
         }
@@ -7454,4 +7455,11 @@ public final class EngineLoopV2: @unchecked Sendable {
             operation.waiter.resume(returning: .capacityRejected)
         }
     }
+}
+
+
+/// Work a model may do only while the engine is idle (no request in flight), e.g. re-arming
+/// allocation reserves outside any timed forward. Called on the engine queue; must not block.
+public enum CBv2IdleHooks {
+    nonisolated(unsafe) public static var onIdle: (() -> Void)?
 }
