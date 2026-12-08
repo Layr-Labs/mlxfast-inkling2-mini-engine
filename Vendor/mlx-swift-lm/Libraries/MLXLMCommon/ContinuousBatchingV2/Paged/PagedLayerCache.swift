@@ -497,6 +497,20 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         return output
     }
 
+    private static let useKVRowViews: Bool = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_KV_ROW_VIEWS"]?.lowercased()
+        return value.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    // Segmented page writers consume the evaluated strides of the batch-row view.
+    private static func kvRow(
+        _ tensor: MLXArray, index: Int, singleRow: Bool, useView: Bool
+    ) -> MLXArray {
+        guard useView else { return tensor[index] }
+        if singleRow { return tensor.squeezed(axis: 0) }
+        return tensor[index ..< index + 1].squeezed(axis: 0)
+    }
+
     /// Append already-projected trusted K/V without evaluating attention.
     /// This is used by embedded assistants when authoritative target history
     /// advances their private paged cache. It deliberately shares the same
@@ -2392,6 +2406,8 @@ extension PagedLayerCache {
 
         let result = kernel(pages)
         group.writeFence = result.writeFence
+        let singleRow = rows.count == 1
+        let useView = Self.useKVRowViews && group.segmentLayout != nil
         if gatheredWrite {
             // Slots were reserved but the kernel read a gathered copy: scatter the
             // tokens into their reserved pages behind the kernel's fence.
@@ -2400,11 +2416,15 @@ extension PagedLayerCache {
                     $0.page * Int32(pageSize) + Int32($0.slot)
                 }
                 pool.writeTokens(
-                    group: row.groupKey, slots: slots, keys: keys[index], values: values[index])
+                    group: row.groupKey, slots: slots,
+                    keys: Self.kvRow(keys, index: index, singleRow: singleRow, useView: useView),
+                    values: Self.kvRow(values, index: index, singleRow: singleRow, useView: useView))
             }
         } else if !fused {
             for (index, row) in rows.enumerated() {
-                row.write(keys: keys[index], values: values[index])
+                row.write(
+                    keys: Self.kvRow(keys, index: index, singleRow: singleRow, useView: useView),
+                    values: Self.kvRow(values, index: index, singleRow: singleRow, useView: useView))
             }
         }
         retainedPrefillKV = []
