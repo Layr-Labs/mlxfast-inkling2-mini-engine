@@ -1361,17 +1361,36 @@ public final class Inkling2DSparkModel: Module {
                 #undef FB
             }
             const float t0 = simd_sum(p0), t1 = simd_sum(p1), t2 = simd_sum(p2), t3 = simd_sum(p3);
-            if (lane == 0u) {
-                #define FUPD(off, tot) if (j0 + (off) < uint(V)) { \
-                    const uint jj = j0 + (off); \
-                    const float sc = float(baseRow[jj]) + float(foldBias[jj]) + (tot); \
-                    if constexpr (OUT_PER_TG > 1) { \
-                        if (dspark_better(sc, jj, bestVal, bestIdx)) { secVal = bestVal; secIdx = bestIdx; bestVal = sc; bestIdx = jj; } \
-                        else if (dspark_better(sc, jj, secVal, secIdx)) { secVal = sc; secIdx = jj; } \
-                    } else if (dspark_better(sc, jj, bestVal, bestIdx)) { bestVal = sc; bestIdx = jj; } }
-                FUPD(0u, t0) FUPD(1u, t1) FUPD(2u, t2) FUPD(3u, t3)
-                #undef FUPD
+            const uint row = j0 + lane;
+            if (lane < 4u && row < uint(V)) {
+                const float product = lane < 2u ? (lane == 0u ? t0 : t1) : (lane == 2u ? t2 : t3);
+                const float score = float(baseRow[row]) + float(foldBias[row]) + product;
+                if (dspark_better(score, row, bestVal, bestIdx)) {
+                    if constexpr (OUT_PER_TG > 1) { secVal = bestVal; secIdx = bestIdx; }
+                    bestVal = score; bestIdx = row;
+                } else if constexpr (OUT_PER_TG > 1) {
+                    if (dspark_better(score, row, secVal, secIdx)) { secVal = score; secIdx = row; }
+                }
             }
+        }
+        // Combine the four disjoint row streams after the last weight load.
+        #pragma unroll
+        for (ushort distance = 1; distance <= 2; distance <<= 1) {
+            const float neighbor = simd_shuffle_xor(bestVal, distance);
+            const uint neighborIdx = simd_shuffle_xor(bestIdx, distance);
+            const bool wins = dspark_better(neighbor, neighborIdx, bestVal, bestIdx);
+            if constexpr (OUT_PER_TG > 1) {
+                const float neighborSecond = simd_shuffle_xor(secVal, distance);
+                const uint neighborSecondIdx = simd_shuffle_xor(secIdx, distance);
+                if (wins) {
+                    const bool takeSecond = dspark_better(neighborSecond, neighborSecondIdx, bestVal, bestIdx);
+                    secVal = takeSecond ? neighborSecond : bestVal;
+                    secIdx = takeSecond ? neighborSecondIdx : bestIdx;
+                } else if (dspark_better(neighbor, neighborIdx, secVal, secIdx)) {
+                    secVal = neighbor; secIdx = neighborIdx;
+                }
+            }
+            if (wins) { bestVal = neighbor; bestIdx = neighborIdx; }
         }
         threadgroup float tgVal[OUT_PER_TG > 1 ? 16 : 8];
         threadgroup uint tgIdx[OUT_PER_TG > 1 ? 16 : 8];
@@ -1411,9 +1430,7 @@ public final class Inkling2DSparkModel: Module {
         """,
         header: metalHeader)
 
-    /// Fused Stage-2 exact BF16 top-K refinement: 2-barrier hierarchical selection (`16` SGs x
-    /// top-4 -> `sg 0` register top-`K_TOP`, 28-30 GPR, 0 B spill), then scores exact BF16
-    /// `unembedding` + `foldWeight` + `foldBias` in FP32 across 16 SGs and returns argmax `[B]`.
+    /// Rank the 16 groups' four nominees concurrently, then rescore the same ordered BF16 shortlist.
     private static let exactTopKArgmaxSource = """
         constexpr int NSG = 16, THREADS = 512, ITEMS = (M + THREADS - 1) / THREADS;
         constexpr int K_LIM = K_TOP < M ? K_TOP : M, PER_SG = 4;
@@ -1435,6 +1452,7 @@ public final class Inkling2DSparkModel: Module {
         }
         threadgroup float smVal[NSG * PER_SG];
         threadgroup uint smIdx[NSG * PER_SG], candTok[K_LIM];
+        if (tid < uint(K_LIM)) candTok[tid] = 0xFFFFFFFFu;
         #pragma unroll
         for (int p = 0; p < PER_SG; p++) {
             float sv = mv; uint si = mi; uint sl = lane;
@@ -1457,24 +1475,20 @@ public final class Inkling2DSparkModel: Module {
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float v0 = smVal[lane], v1 = smVal[lane + 32u];
-            uint i0 = smIdx[lane], i1 = smIdx[lane + 32u];
-            for (int k = 0; k < K_LIM; k++) {
-                const bool pick1 = dspark_better(v1, i1, v0, i0);
-                float sv = pick1 ? v1 : v0; uint si = pick1 ? i1 : i0; uint sl = lane;
-                #pragma unroll
-                for (ushort d = 16; d > 0; d >>= 1) {
-                    const float ov = simd_shuffle_xor(sv, d);
-                    const uint oi = simd_shuffle_xor(si, d), ol = simd_shuffle_xor(sl, d);
-                    if (dspark_better(ov, oi, sv, si)) { sv = ov; si = oi; sl = ol; }
-                }
-                const uint winIdx = simd_broadcast_first(si), winLane = simd_broadcast_first(sl);
-                if (lane == 0u) candTok[k] = (HAS_MAP && winIdx != 0xFFFFFFFFu) ? tokenMap[winIdx] : winIdx;
-                if (lane == winLane) {
-                    if (pick1) { v1 = -INFINITY; i1 = 0xFFFFFFFFu; }
-                    else { v0 = -INFINITY; i0 = 0xFFFFFFFFu; }
-                }
+        // Each group ranks its own nominees against the same 64 entries.
+        const float opponent0 = smVal[lane], opponent1 = smVal[lane + 32u];
+        const uint id0 = smIdx[lane], id1 = smIdx[lane + 32u];
+        #pragma unroll
+        for (int p = 0; p < min(PER_SG, K_LIM); ++p) {
+            const uint slot = sg * uint(PER_SG) + uint(p);
+            const uint idx = smIdx[slot];
+            if (idx == 0xFFFFFFFFu) break;
+            const float value = smVal[slot];
+            const uint ahead = uint(dspark_better(opponent0, id0, value, idx))
+                + uint(dspark_better(opponent1, id1, value, idx));
+            const uint rank = simd_sum(ahead);
+            if (lane == 0u && rank < uint(K_LIM)) {
+                candTok[rank] = HAS_MAP ? tokenMap[idx] : idx;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
