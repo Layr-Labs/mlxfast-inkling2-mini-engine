@@ -49,6 +49,42 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
         out[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
         """)
 
+private let cbv2MTPAcceptancePacketForkKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_acceptance_packet_fork",
+    inputNames: ["drafts", "targets", "flags", "forkFlag"],
+    outputNames: ["packet"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]);
+        if (i < d) {
+            packet[i] = drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            packet[i] = flags[j] != 0 ? -1 : targets[j];
+        } else if (i == d + t) {
+            packet[i] = forkFlag[0];
+        }
+        """)
+
+private let cbv2MTPAcceptancePacketForkRowLimitKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_acceptance_packet_fork_row_limit",
+    inputNames: ["drafts", "targets", "flags", "forkFlag", "rowLimit"],
+    outputNames: ["packet"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]);
+        const bool skipRow2 = rowLimit[0] < 3;
+        if (i < d) {
+            packet[i] = (skipRow2 && i == 1u) ? -2 : drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            packet[i] = flags[j] != 0 ? -1 : targets[j];
+        } else if (i == d + t) {
+            packet[i] = skipRow2 ? 0 : forkFlag[0];
+        }
+        """)
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -962,8 +998,10 @@ extension EngineLoopV2 {
                         tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k,
                         selection: selection)
                 } else {
-                    ids = blockDrafter.draftBlock(
-                        tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
+                    ids = CBv2MTPTreeVerifyScope.withDeviceForkRequested(mtp.usesDeviceForkD2) {
+                        blockDrafter.draftBlock(
+                            tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
+                    }
                 }
                 var evalTargets: [MLXArray] = [ids]
                 for st in states { evalTargets.append(contentsOf: blockDrafter.evaluationTargets(for: st)) }
@@ -1093,19 +1131,40 @@ extension EngineLoopV2 {
             blockDraftIDs != nil
             ? [seedColumn]
             : ([seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) }))
-
         let rowLimit: MLXArray?
         if batch == 1, k == 2, mtp.config.acceptance == .exact,
-            let state = rowMetadata[0].assistantState,
-            let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider
+            let state = rowMetadata[0].assistantState
         {
-            rowLimit = provider.verificationRowLimit(for: state)
+            rowLimit =
+                consumedPrelaunched?.draftRowLimit
+                ?? (mtp.drafter as? any CBv2MTPVerificationRowLimitProvider)?
+                    .verificationRowLimit(for: state)
         } else {
             rowLimit = nil
         }
+        let activeDeviceFork: MLXArray?
+        if batch == 1, k == 2, mtp.usesDeviceForkD2,
+            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            verifyRows[0].rec.request.tokenConstraint == nil,
+            rowMetadata[0].freeSpan == nil
+        {
+            let qstart = verifyRows[0].carry!.kvOffset
+            if (qstart / 128) == ((qstart + 2) / 128) {
+                activeDeviceFork =
+                    consumedPrelaunched?.draftDeviceFork
+                    ?? (mtp.drafter as? any CBv2MTPDeviceForkDrafter)?.draftDeviceFork(
+                        for: [rowMetadata[0].assistantState!])
+            } else {
+                activeDeviceFork = nil
+            }
+        } else {
+            activeDeviceFork = nil
+        }
         let target = try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-            try mtpBuildTargetVerification(
-                columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+            try CBv2MTPTreeVerifyScope.withDeviceFork(activeDeviceFork) {
+                try mtpBuildTargetVerification(
+                    columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+            }
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
@@ -1114,18 +1173,38 @@ extension EngineLoopV2 {
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
         let acceptancePacket: MLXArray
+        let embedDeviceFork =
+            activeDeviceFork != nil && target.shortlist == nil && target.accept == nil
         if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
             draftIDs.ndim == 2, draftIDs.dtype == .int32,
             target.scores.ndim == 1, target.scores.dtype == .int32,
             flags.ndim == 1, flags.dtype == .int32
         {
-            let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
-            if let rowLimit {
+            if let forkFlag = activeDeviceFork, let rowLimit {
+                let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0) + 1
+                acceptancePacket = cbv2MTPAcceptancePacketForkRowLimitKernel(
+                    [
+                        draftIDs, target.scores, flags,
+                        forkFlag.reshaped([1]).asType(.int32), rowLimit,
+                    ],
+                    grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
+                    outputShapes: [[total]], outputDTypes: [.int32])[0]
+            } else if let forkFlag = activeDeviceFork {
+                let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0) + 1
+                acceptancePacket = cbv2MTPAcceptancePacketForkKernel(
+                    [draftIDs, target.scores, flags, forkFlag.reshaped([1]).asType(.int32)],
+                    grid: (total, 1, 1),
+                    threadGroup: (min(total, 256), 1, 1),
+                    outputShapes: [[total]],
+                    outputDTypes: [.int32])[0]
+            } else if let rowLimit {
+                let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
                 acceptancePacket = cbv2MTPRowLimitedPacketKernel(
                     [draftIDs, target.scores, flags, rowLimit],
                     grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
                     outputShapes: [[total]], outputDTypes: [.int32])[0]
             } else {
+                let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
                 acceptancePacket = cbv2MTPAcceptancePacketKernel(
                     [draftIDs, target.scores, flags],
                     grid: (total, 1, 1),
@@ -1145,6 +1224,12 @@ extension EngineLoopV2 {
                     outputShapes: [[1, 2]], outputDTypes: [.int32])[0]
             } else { packetDrafts = draftIDs }
             var packetParts = [packetDrafts.reshaped([-1]), targetScores.reshaped([-1])]
+            if let forkFlag = activeDeviceFork, embedDeviceFork {
+                let effFork =
+                    rowLimit.map { which($0 .< Int32(3), MLXArray([Int32(0)]), forkFlag.reshaped([1]).asType(.int32)) }
+                    ?? forkFlag.reshaped([1]).asType(.int32)
+                packetParts.append(effFork)
+            }
             if let shortlist = target.shortlist {
                 packetParts.append(shortlist.massScaled.reshaped([-1]))
             }
@@ -1168,6 +1253,8 @@ extension EngineLoopV2 {
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = includesAssistantPrefill
+        result.deviceForkFlag = embedDeviceFork ? activeDeviceFork : nil
+        result.hasDeviceForkFlag = embedDeviceFork
         return result
     }
 

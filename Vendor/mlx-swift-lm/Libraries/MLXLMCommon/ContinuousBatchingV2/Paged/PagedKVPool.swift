@@ -1175,6 +1175,61 @@ public final class PagedKVPool {
         return (keys, values)
     }
 
+    /// Compact non-contiguous winning tree-verification KV slots in place across all layer rows
+    /// (`base + winningPath[j] -> base + j`) before speculative rollback. Batches all layers
+    /// sharing a `PagedKVGroup` into a single GPU read + write pass and returns updated fences.
+    static func compactSpeculativeSlots(
+        rows: [CBv2SequenceKV], winningPath: [Int]
+    ) -> [MLXArray] {
+        guard winningPath.count > 1 else { return [] }
+        var moves: [(dst: Int, src: Int)] = []
+        moves.reserveCapacity(winningPath.count - 1)
+        for j in 1 ..< winningPath.count where winningPath[j] != j {
+            moves.append((dst: j, src: winningPath[j]))
+        }
+        guard !moves.isEmpty else { return [] }
+        var byPoolAndGroup: [ObjectIdentifier: (pool: PagedKVPool, groups: [PagedKVGroupKey: (src: [Int32], dst: [Int32])])] = [:]
+        for row in rows {
+            guard let paged = row as? PagedSequenceKV, let base = paged.speculativeBase else {
+                continue
+            }
+            let pid = ObjectIdentifier(paged.pool)
+            var entry = byPoolAndGroup[pid] ?? (pool: paged.pool, groups: [:])
+            var pair = entry.groups[paged.groupKey] ?? (src: [], dst: [])
+            for m in moves {
+                pair.src.append(paged.physicalSlot(at: base + m.src))
+                pair.dst.append(paged.physicalSlot(at: base + m.dst))
+            }
+            entry.groups[paged.groupKey] = pair
+            byPoolAndGroup[pid] = entry
+        }
+        var fences: [MLXArray] = []
+        for entry in byPoolAndGroup.values {
+            let pool = entry.pool
+            for (key, pair) in entry.groups {
+                let g = pool.group(key)
+                if g.segmentLayout != nil {
+                    PagedSegmentTransfers.compactSlots(
+                        group: g, srcSlots: pair.src, dstSlots: pair.dst)
+                } else {
+                    let s = g.pageSize
+                    let pageIds = MLXArray(pair.src.map { $0 / Int32(s) }) + g.writeFence * 0
+                    let slotIds = MLXArray(pair.src.map { $0 % Int32(s) })
+                    let rowIdx = MLXArray(Int32(0) ..< Int32(pair.src.count))
+                    let kSel = take(g.kSlab, pageIds, axis: 0)[rowIdx, 0..., slotIds, 0...]
+                        .transposed(1, 0, 2)
+                    let vSel = take(g.vSlab, pageIds, axis: 0)[rowIdx, 0..., slotIds, 0...]
+                        .transposed(1, 0, 2)
+                    let probe = kSel[0, 0, 0] + vSel[0, 0, 0]
+                    g.writeFence = g.writeFence + probe.asType(g.writeFence.dtype) * 0
+                    pool.writeTokens(group: key, slots: pair.dst, keys: kSel, values: vSel)
+                }
+                fences.append(g.writeFence)
+            }
+        }
+        return fences
+    }
+
     // MARK: - Accounting
 
     /// Truthful bytes behind pages sequences have actually touched.

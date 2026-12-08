@@ -777,6 +777,18 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// exceeds every logical page a full row can reach).
     var decodeTableLength: Int { ringPages ?? table.count }
 
+    /// Physical `page * pageSize + slot` for an already-written logical position.
+    func physicalSlot(at logicalPosition: Int) -> Int32 {
+        let pageSize = pool.config.pageSize
+        let logicalPage = logicalPosition / pageSize
+        let tableIndex = ringPages.map { logicalPage % $0 } ?? logicalPage
+        let physPage = table[tableIndex]
+        precondition(
+            physPage > 0,
+            "[PagedSequenceKV] unallocated page for logical position \(logicalPosition)")
+        return physPage * Int32(pageSize) + Int32(logicalPosition % pageSize)
+    }
+
     /// This row's `seqinfo` entry for a decode dispatch attending `range`.
     ///
     /// The only supported way to build one from a row: it is what stops a

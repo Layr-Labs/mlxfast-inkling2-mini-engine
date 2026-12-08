@@ -282,4 +282,44 @@ enum PagedSegmentTransfers {
         // storage/fence dependencies cross streams through MLX events.
         return depends(input: output, dependencies: [fence])
     }
+
+    /// Copy `srcSlots[i] -> dstSlots[i]` in place inside `group` (used by branching tree
+    /// verification to compact a non-contiguous winning branch before rollback). Reads all
+    /// sources into a tiny scratch tensor, barriers via `completionKernel`, then writes all
+    /// destinations and advances `group.writeFence`.
+    static func compactSlots(group: PagedKVGroup, srcSlots: [Int32], dstSlots: [Int32]) {
+        precondition(srcSlots.count == dstSlots.count)
+        let count = srcSlots.count
+        guard count > 0 else { return }
+        precondition(
+            !group.key.isAsymmetric && group.key.quantization == nil,
+            "compactSlots requires uniform unquantized segments")
+        let h = group.key.kvHeads
+        let d = group.key.headDim
+        let output = MLXArray.zeros([2, 1, h, count, d], dtype: group.dtype)
+        var fence = group.writeFence
+        let rVec = (v2Enabled && d % 4 == 0) ? 4 : 1
+        let rdx = d / rVec
+        let rtx = min(256, rdx)
+        let rty = min(h, max(1, 256 / rtx))
+        for (segment, triples) in buckets(group: group, slots: srcSlots) {
+            fence =
+                kernel(reading: true, dtype: group.dtype)(
+                    [segment.storage, records(triples), output, fence],
+                    template: [
+                        ("T", group.dtype), ("H", h), ("D", d), ("S", group.pageSize),
+                        ("VBASE", segment.valueOffset), ("V", rVec),
+                    ],
+                    grid: (rdx, h, triples.count / 3),
+                    threadGroup: (rtx, rty, 1),
+                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+        }
+        fence =
+            completionKernel(
+                [fence], grid: (1, 1, 1), threadGroup: (1, 1, 1),
+                outputShapes: [[1]], outputDTypes: [.int32])[0]
+        group.writeFence = fence
+        let ordered = depends(input: output, dependencies: [fence])
+        write(group: group, slots: dstSlots, keys: ordered[0, 0], values: ordered[1, 0])
+    }
 }

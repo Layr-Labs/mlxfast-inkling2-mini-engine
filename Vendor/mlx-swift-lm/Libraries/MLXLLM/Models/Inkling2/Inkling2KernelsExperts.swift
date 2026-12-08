@@ -2618,12 +2618,13 @@ extension Inkling2Kernels {
         outputNames: ["indices", "weights", "selection", "logits", "items", "order"],
         source: """
             constexpr int G = E / OPG;
+            constexpr int G_TOTAL = MMA_BURST ? (G * KSPLIT) : G;
             constexpr int RQ = K * int(sizeof(WT)) / 16;
             constexpr int R_BATCH = MMA_BURST ? 1 : NT / (OPG * SK);
             constexpr int NSG = NT / 32;
             constexpr int PAIRS = ROWS * TOPK;
             threadgroup uint4 ink2_w[MMA_BURST ? 1 : OPG * RQ];
-            threadgroup float ink2_mma_buf[MMA_BURST ? SK * 64 : 1];
+            threadgroup float ink2_mma_buf[MMA_BURST ? NSG * 64 : 1];
             threadgroup uint ink2_arrival[1];
             threadgroup uint ink2_pidx[PLAN_ON ? PAIRS : 1];
             threadgroup int ink2_sgp[(PLAN_ON && PAIRS > 32) ? NSG : 1];
@@ -2635,7 +2636,9 @@ extension Inkling2Kernels {
             const int lane = int(thread_index_in_simdgroup);
             if constexpr (MMA_BURST) {
                 constexpr int NITER = MMA_BURST ? ((K / 32) / SK) : 1;
-                const int ks = sg, nb0 = int(grp) * 8;
+                const int grp0 = KSPLIT == 1 ? int(grp) : int(grp) / KSPLIT;
+                const int ksp = KSPLIT == 1 ? 0 : int(grp) - grp0 * KSPLIT;
+                const int ks = ksp * NSG + sg, nb0 = grp0 * 8;
                 const int qid = lane / 4;
                 const int fm = (qid & 4) + ((lane / 2) % 4);
                 const int fn = (qid & 2) * 2 + (lane % 2) * 2;
@@ -2671,19 +2674,32 @@ extension Inkling2Kernels {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 device atomic_float* scOut = reinterpret_cast<device atomic_float*>(logits);
                 device atomic_float* selOut = reinterpret_cast<device atomic_float*>(selection);
-                if (tid < uint(ROWS * 8)) {
-                    const int nl = int(tid) % 8, c = int(tid) / 8, at = nl * 8 + c;
-                    float xv = ink2_mma_buf[at];
-                    #pragma unroll
-                    for (int s = 1; s < SK; s++) {
-                        xv += ink2_mma_buf[s * 64 + at];
+                device atomic_float* scratch = reinterpret_cast<device atomic_float*>(counters + 8);
+                if constexpr (KSPLIT == 1) {
+                    if (tid < uint(ROWS * 8)) {
+                        const int nl = int(tid) % 8, c = int(tid) / 8, at = nl * 8 + c;
+                        float xv = ink2_mma_buf[at];
+                        #pragma unroll
+                        for (int s = 1; s < SK; s++) {
+                            xv += ink2_mma_buf[s * 64 + at];
+                        }
+                        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
+                        const float sc = xv < 0.0f ? y : 1.0f - y;
+                        const int e = nb0 + nl;
+                        atomic_store_explicit(&scOut[size_t(c) * E + e], sc, memory_order_relaxed);
+                        atomic_store_explicit(
+                            &selOut[size_t(c) * E + e], sc + bias[e], memory_order_relaxed);
                     }
-                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
-                    const float sc = xv < 0.0f ? y : 1.0f - y;
-                    const int e = nb0 + nl;
-                    atomic_store_explicit(&scOut[size_t(c) * E + e], sc, memory_order_relaxed);
-                    atomic_store_explicit(
-                        &selOut[size_t(c) * E + e], sc + bias[e], memory_order_relaxed);
+                } else {
+                    for (int idx = int(tid); idx < NSG * ROWS * 8; idx += NT) {
+                        const int sLocal = idx / (ROWS * 8);
+                        const int rem = idx - sLocal * (ROWS * 8);
+                        const int nl = rem % 8, c = rem / 8;
+                        const int ksAbs = ksp * NSG + sLocal;
+                        atomic_store_explicit(
+                            &scratch[(grp0 * SK + ksAbs) * 32 + nl * 4 + c],
+                            ink2_mma_buf[sLocal * 64 + nl * 8 + c], memory_order_relaxed);
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
                 device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
@@ -2692,7 +2708,7 @@ extension Inkling2Kernels {
                         mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
                     const uint arr = atomic_fetch_add_explicit(&both[SLOT], 1u, memory_order_relaxed);
                     ink2_arrival[0] = arr;
-                    if (arr == uint(G - 1)) {
+                    if (arr == uint(G_TOTAL - 1)) {
                         atomic_thread_fence(
                             mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
                         atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
@@ -2700,11 +2716,28 @@ extension Inkling2Kernels {
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-                if (ink2_arrival[0] != uint(G - 1)) {
+                if (ink2_arrival[0] != uint(G_TOTAL - 1)) {
                     return;
                 }
-                if (sg < ROWS) {
-                    const int row = sg;
+                if constexpr (KSPLIT > 1) {
+                    for (int idx = int(tid); idx < E * ROWS; idx += NT) {
+                        const int e = idx % E, c = idx / E, g = e / 8, nl = e - g * 8;
+                        float xv = atomic_load_explicit(
+                            &scratch[(g * SK + 0) * 32 + nl * 4 + c], memory_order_relaxed);
+                        #pragma unroll
+                        for (int s = 1; s < SK; s++) {
+                            xv += atomic_load_explicit(
+                                &scratch[(g * SK + s) * 32 + nl * 4 + c], memory_order_relaxed);
+                        }
+                        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
+                        const float sc = xv < 0.0f ? y : 1.0f - y;
+                        atomic_store_explicit(&scOut[size_t(c) * E + e], sc, memory_order_relaxed);
+                        atomic_store_explicit(
+                            &selOut[size_t(c) * E + e], sc + bias[e], memory_order_relaxed);
+                    }
+                    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                }
+                for (int row = sg; row < ROWS; row += NSG) {
                     int e0 = lane, e1 = lane + 32, e2 = lane + 64, e3 = lane + 96;
                     const size_t base = size_t(row) * E;
                     const float sv0 = atomic_load_explicit(&selOut[base + e0], memory_order_relaxed);
@@ -3020,7 +3053,7 @@ extension Inkling2Kernels {
                     entries[key] = entry
                     return (entry.counters, Int(entry.launches & 1), false)
                 }
-                let c = MLXArray([UInt32](repeating: 0, count: 8))
+                let c = MLXArray([UInt32](repeating: 0, count: 8 + 16 * 8 * 32))
                 entries[key] = Entry(counters: c, launches: 1, stream: stream)
                 return (c, 1, true)
             }
@@ -3030,6 +3063,130 @@ extension Inkling2Kernels {
     }
 
     private static let routerWorkspaces = RouterWorkspaces()
+
+    /// `DARKBLOOM_INKLING2_ROUTER_KSPLIT`: `1` (16 TGs), `2` (32 TGs), `4` (64 TGs), or unset (`auto`).
+    private static let routerKSplitOverride: Int? = {
+        guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_KSPLIT"] ?? ""),
+            [1, 2, 4].contains(v)
+        else { return nil }
+        return v
+    }()
+
+    private final class RouterKSplitTune: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tuned = false
+        private var ksplit1 = 1
+        private var ksplitMulti = 1
+
+        func ksplit(rows: Int) -> Int {
+            if let o = Inkling2Kernels.routerKSplitOverride { return o }
+            return lock.withLock { rows == 1 ? ksplit1 : ksplitMulti }
+        }
+        func claimTune() -> Bool {
+            lock.withLock {
+                if tuned { return false }
+                tuned = true
+                return true
+            }
+        }
+        func set(r1: Int, rMulti: Int) {
+            lock.withLock {
+                ksplit1 = r1
+                ksplitMulti = rMulti
+            }
+        }
+    }
+    private static let routerKSplitTune = RouterKSplitTune()
+
+    /// One-time load-time 0-ULP hardware autotuner racing `{16, 32, 64}` TGs
+    /// (`KSPLIT ∈ {1, 2, 4}`) on cold-DRAM 24-layer router weights (strictly RNG-pure; < 8 ms).
+    static func tuneRouterOnce() {
+        guard fusedRouter, fusedRouterMultiRow, narrowOperands,
+            routerKSplitOverride == nil, routerKSplitTune.claimTune()
+        else { return }
+        let experts = 128, k = 2304, topK = 8, sk = 8, layers = 24
+        let ws = (0 ..< layers).map { i in
+            MLXRandom.normal([experts, k], dtype: .bfloat16, key: MLXRandom.key(UInt64(9200 + i)))
+        }
+        let bias = MLXRandom.normal([experts], dtype: .float32, key: MLXRandom.key(9250))
+        let x1 = MLXRandom.normal([1, k], dtype: .bfloat16, key: MLXRandom.key(9251))
+        let x3 = MLXRandom.normal([3, k], dtype: .bfloat16, key: MLXRandom.key(9252))
+        let params = constants.routeParams(8.0)
+        let counters = (0 ..< layers).map { _ in MLXArray([UInt32](repeating: 0, count: 8 + 16 * 8 * 32)) }
+        eval(ws + [bias, x1, x3, params] + counters)
+
+        func runLayer(_ li: Int, x: MLXArray, rows: Int, ksplit: Int, slot: Int) -> [MLXArray] {
+            let planOn = rows > 1
+            let pairs = rows * topK
+            let slots = planOn ? expertSlots(experts: experts, pairs: pairs) : 1
+            let threads = (sk / ksplit) * 32
+            var key = LaunchKey(
+                kernel: 56, dtype: .bfloat16, weightType: .bfloat16, a: experts, b: topK, c: k)
+            key.d = 1 + 16 + 100 * slot + 1000 * ksplit
+            key.e = rows
+            let launch = launches.launch(key) {
+                routerFusedMultiKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("WT", DType.bfloat16), ("K", k), ("SK", sk),
+                        ("E", experts), ("TOPK", topK), ("OPG", 8), ("NT", threads),
+                        ("SLOT", slot), ("ROWS", rows), ("ITEMS", slots),
+                        ("PLAN_ON", planOn), ("MMA_BURST", true), ("KSPLIT", ksplit),
+                    ],
+                    grid: (experts / 8 * ksplit * threads, 1, 1), threadGroup: (threads, 1, 1),
+                    outputShapes: [
+                        [rows, topK], [rows, topK], [rows, experts], [rows, experts],
+                        [planOn ? slots * 3 : 1], [planOn ? pairs : 1],
+                    ],
+                    outputDTypes: [.uint32, .float32, .float32, .float32, .int32, .int32])
+            }
+            return launch(Inkling2RowSkip.routingInputs([x, ws[li], bias, params, counters[li]]))
+        }
+
+        var slotTick = 0
+        func bestFor(x: MLXArray, rows: Int) -> Int {
+            let ref = runLayer(0, x: x, rows: rows, ksplit: 1, slot: slotTick & 1); slotTick += 1
+            eval(ref)
+            var valid: [Int] = [1]
+            for ks in [2, 4] {
+                let c = runLayer(0, x: x, rows: rows, ksplit: ks, slot: slotTick & 1); slotTick += 1
+                eval(c)
+                if arrayEqual(ref[0], c[0]).item(Bool.self),
+                    arrayEqual(ref[1], c[1]).item(Bool.self),
+                    arrayEqual(ref[2], c[2]).item(Bool.self)
+                {
+                    valid.append(ks)
+                }
+            }
+            var bestKs = 1, bestUs = Double.greatestFiniteMagnitude
+            for ks in valid {
+                func pass() -> [MLXArray] {
+                    let sl = slotTick & 1; slotTick += 1
+                    var outs: [MLXArray] = []
+                    outs.reserveCapacity(layers)
+                    for li in 0 ..< layers { outs.append(runLayer(li, x: x, rows: rows, ksplit: ks, slot: sl)[0]) }
+                    return outs
+                }
+                eval(pass())
+                eval(pass())
+                var samples: [Double] = []
+                samples.reserveCapacity(5)
+                for _ in 0 ..< 5 {
+                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    eval(pass())
+                    let t1 = DispatchTime.now().uptimeNanoseconds
+                    samples.append(Double(t1 - t0) / 1000.0)
+                }
+                samples.sort()
+                let med = samples[samples.count / 2]
+                if med < bestUs { bestUs = med; bestKs = ks }
+            }
+            return bestKs
+        }
+
+        let b1 = bestFor(x: x1, rows: 1)
+        let b3 = bestFor(x: x3, rows: 3)
+        routerKSplitTune.set(r1: b1, rMulti: b3)
+    }
 
     static func expertSlots(experts: Int, pairs: Int) -> Int {
         min(experts, pairs) + (pairs - 1) / pairsPerChunk
@@ -3094,19 +3251,21 @@ extension Inkling2Kernels {
         if narrowOperands && sk == 8 && experts == 128 && k % 256 == 0
             && niter >= 1 && niter <= 9 && topK <= 32 && exact
         {
+            let ksplit = routerKSplitTune.ksplit(rows: 1)
+            let threads = (sk / ksplit) * 32
             let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
             var key = LaunchKey(
                 kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
-            key.d = 1 + 16 + 100 * slot
+            key.d = 1 + 16 + 100 * slot + 1000 * ksplit
             key.e = 1
             let launch = launches.launch(key) {
                 routerFusedMultiKernel.prepare(
                     template: [
                         ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
-                        ("TOPK", topK), ("OPG", 8), ("NT", 256), ("SLOT", slot), ("ROWS", 1),
-                        ("ITEMS", 1), ("PLAN_ON", false), ("MMA_BURST", true),
+                        ("TOPK", topK), ("OPG", 8), ("NT", threads), ("SLOT", slot), ("ROWS", 1),
+                        ("ITEMS", 1), ("PLAN_ON", false), ("MMA_BURST", true), ("KSPLIT", ksplit),
                     ],
-                    grid: (experts / 8 * 256, 1, 1), threadGroup: (256, 1, 1),
+                    grid: (experts / 8 * ksplit * threads, 1, 1), threadGroup: (threads, 1, 1),
                     outputShapes: [[1, topK], [1, topK], [1, experts], [1, experts], [1], [1]],
                     outputDTypes: [.uint32, .float32, .float32, .float32, .int32, .int32])
             }
@@ -3166,14 +3325,15 @@ extension Inkling2Kernels {
             opg > 0, (mmaBurst || (opg * sk <= 32 && 32 % (opg * sk) == 0 && bytes <= 28 * 1024)),
             experts % opg == 0, experts >= topK, experts >= 32, experts <= 256
         else { return nil }
-        let threads = mmaBurst ? 256 : max(128, (experts + 31) / 32 * 32)
+        let ksplit = mmaBurst ? routerKSplitTune.ksplit(rows: rows) : 1
+        let threads = mmaBurst ? (sk / ksplit) * 32 : max(128, (experts + 31) / 32 * 32)
         let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
         let pairs = rows * topK
         let planOn = pairs <= pairsPerChunk
         let slots = expertSlots(experts: experts, pairs: pairs)
         var key = LaunchKey(
             kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
-        key.d = (mmaBurst ? 1 : 0) + 2 * opg + 100 * slot
+        key.d = (mmaBurst ? 1 : 0) + 2 * opg + 100 * slot + 1000 * ksplit
         key.e = rows
         let launch = launches.launch(key) {
             routerFusedMultiKernel.prepare(
@@ -3181,8 +3341,9 @@ extension Inkling2Kernels {
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
                     ("TOPK", topK), ("OPG", opg), ("NT", threads), ("SLOT", slot), ("ROWS", rows),
                     ("ITEMS", slots), ("PLAN_ON", planOn), ("MMA_BURST", mmaBurst),
+                    ("KSPLIT", ksplit),
                 ],
-                grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
+                grid: (experts / opg * ksplit * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [
                     [rows, topK], [rows, topK], [rows, experts], [rows, experts],
                     [planOn ? slots * 3 : 1], [planOn ? pairs : 1],

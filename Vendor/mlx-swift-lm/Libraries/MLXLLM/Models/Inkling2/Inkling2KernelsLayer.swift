@@ -824,9 +824,12 @@ extension Inkling2Kernels {
                 if constexpr (KS == 4) {
                     const float4 c4 = ((const device float4*)cw)[e];
                     const int64_t eb = b * aps0 + e * aps2;
-                    const T h0 = (LC != 1 && t >= 3) ? a[size_t(b * L + t - 3) * H + e] : ap[eb + t * aps1];
-                    h1 = (LC != 1 && t >= 2) ? a[size_t(b * L + t - 2) * H + e] : ap[eb + (t + 1) * aps1];
-                    h2 = (LC != 1 && t >= 1) ? a[size_t(b * L + t - 1) * H + e] : ap[eb + (t + 2) * aps1];
+                    const int s0 = TREE ? int(lp[1 + t * 4 + 0]) : (t - 3);
+                    const int s1 = TREE ? int(lp[1 + t * 4 + 1]) : (t - 2);
+                    const int s2 = TREE ? int(lp[1 + t * 4 + 2]) : (t - 1);
+                    const T h0 = (LC != 1 && s0 >= 0) ? a[size_t(b * L + s0) * H + e] : ap[eb + (3 + s0) * aps1];
+                    h1 = (LC != 1 && s1 >= 0) ? a[size_t(b * L + s1) * H + e] : ap[eb + (3 + s1) * aps1];
+                    h2 = (LC != 1 && s2 >= 0) ? a[size_t(b * L + s2) * H + e] : ap[eb + (3 + s2) * aps1];
                     h3 = a[size_t(r) * H + e];
                     acc = fma(float(h0), c4.x, 0.0f);
                     acc = fma(float(h1), c4.y, acc);
@@ -835,7 +838,7 @@ extension Inkling2Kernels {
                     acc = fma(now, c4.w, acc);
                 } else {
                     for (int j = 0; j < KS; j++) {
-                        const int src = t - (KS - 1) + j;
+                        const int src = TREE ? int(lp[1 + t * KS + j]) : (t - (KS - 1) + j);
                         const T hv = src >= 0 ? a[size_t(b * L + src) * H + e]
                             : ap[b * aps0 + (KS - 1 + src) * aps1 + e * aps2];
                         hist[j] = hv;
@@ -1354,7 +1357,8 @@ if (tid < OUTS * SK) {
         messages: MLXArray, msg0: Int, eps: Float, dtype: DType, rows: Int, hidden: Int,
         capture: Bool = false, flatWeight: MLXArray? = nil, convKernel: Int? = nil,
         preValidatedDown: (downs3: [MLXArray], rank: Int, dtype: DType)? = nil,
-        epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil
+        epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, treeActive: Bool = false,
+        launchCache: LocalLaunchCache? = nil
     ) -> [MLXArray]? {
         let nn = norms.count, maxRows = mixDownMultiRowEnabled ? 8 : 1
         guard mixDownEnabled, rows >= 1, rows <= maxRows, (mixDownMultiRowEnabled || !capture), gates.count == nn, nn <= 3 else { return nil }
@@ -1388,6 +1392,7 @@ if (tid < OUTS * SK) {
         key.d = (convolved == nil ? 0 : 1) + (capture ? 2 : 0) + (convolved?.boundary == true ? 4 : 0)
             + (partialType == .float32 ? 8 : 0) + (normType == .float32 ? 16 : 0)
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
+            + ((convolved != nil && treeActive) ? 128 : 0)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
         key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0)
         let kernel = mixDownKernels[convolved == nil ? 0 : 1]
@@ -1398,7 +1403,7 @@ if (tid < OUTS * SK) {
                 ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt), ("DOT", downType),
                 ("MMA_DOWN", mmaDown),
             ]
-            if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
+            if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture), ("TREE", treeActive)] }
             else { t.append(("PT", partialType)) }
             let outShapes = [[nn, rows, hidden], [rows, nn * rank]] + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
             return kernel.prepare(
@@ -1771,19 +1776,22 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                     if (FULL) {
                         if constexpr (KS == 4) {
                             const int64_t pb = b * ps0 + c * ps2;
+                            const int s0 = TREE ? int(lp[1 + t * 4 + 0]) : (t - 3);
+                            const int s1 = TREE ? int(lp[1 + t * 4 + 1]) : (t - 2);
+                            const int s2 = TREE ? int(lp[1 + t * 4 + 2]) : (t - 1);
                             if (doCap) cn[cnBase + 2 * (2 * C) + c] = now_t;
                             acc = fma(now, cw[0 * C + c] + float(pr[doff + kh * 4 + 0]), 0.0f);
-                            const T h1 = (LC != 1 && t >= 1) ? p[size_t(b * L + t - 1) * NTOT + off + c] : prev[pb + 2 * ps1];
+                            const T h1 = (LC != 1 && s2 >= 0) ? p[size_t(b * L + s2) * NTOT + off + c] : prev[pb + (3 + s2) * ps1];
                             if (doCap) cn[cnBase + 1 * (2 * C) + c] = h1;
                             acc = fma(float(h1), cw[1 * C + c] + float(pr[doff + kh * 4 + 1]), acc);
-                            const T h2 = (LC != 1 && t >= 2) ? p[size_t(b * L + t - 2) * NTOT + off + c] : prev[pb + (1 + t) * ps1];
+                            const T h2 = (LC != 1 && s1 >= 0) ? p[size_t(b * L + s1) * NTOT + off + c] : prev[pb + (3 + s1) * ps1];
                             if (doCap) cn[cnBase + 0 * (2 * C) + c] = h2;
                             acc = fma(float(h2), cw[2 * C + c] + float(pr[doff + kh * 4 + 2]), acc);
-                            const T h3 = (LC != 1 && t >= 3) ? p[size_t(b * L + t - 3) * NTOT + off + c] : prev[pb + t * ps1];
+                            const T h3 = (LC != 1 && s0 >= 0) ? p[size_t(b * L + s0) * NTOT + off + c] : prev[pb + (3 + s0) * ps1];
                             acc = fma(float(h3), cw[3 * C + c] + float(pr[doff + kh * 4 + 3]), acc);
                         } else {
                             for (int lag = 0; lag < KS; lag++) {
-                                const int src = t - lag;
+                                const int src = TREE ? int(lp[1 + t * KS + (KS - 1 - lag)]) : (t - lag);
                                 const T hv = src >= 0
                                     ? p[size_t(b * L + src) * NTOT + off + c]
                                     : prev[b * ps0 + (KS - 1 + src) * ps1 + c * ps2];
@@ -1798,9 +1806,12 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                         if constexpr (KS == 4) {
                             const float4 c4 = ((const device float4*)cw)[c];
                             const int64_t pb = b * ps0 + c * ps2;
-                            const T h0 = (LC != 1 && t >= 3) ? p[size_t(b * L + t - 3) * NTOT + off + c] : prev[pb + t * ps1];
-                            const T h1 = (LC != 1 && t >= 2) ? p[size_t(b * L + t - 2) * NTOT + off + c] : prev[pb + (t + 1) * ps1];
-                            const T h2 = (LC != 1 && t >= 1) ? p[size_t(b * L + t - 1) * NTOT + off + c] : prev[pb + (t + 2) * ps1];
+                            const int s0 = TREE ? int(lp[1 + t * 4 + 0]) : (t - 3);
+                            const int s1 = TREE ? int(lp[1 + t * 4 + 1]) : (t - 2);
+                            const int s2 = TREE ? int(lp[1 + t * 4 + 2]) : (t - 1);
+                            const T h0 = (LC != 1 && s0 >= 0) ? p[size_t(b * L + s0) * NTOT + off + c] : prev[pb + (3 + s0) * ps1];
+                            const T h1 = (LC != 1 && s1 >= 0) ? p[size_t(b * L + s1) * NTOT + off + c] : prev[pb + (3 + s1) * ps1];
+                            const T h2 = (LC != 1 && s2 >= 0) ? p[size_t(b * L + s2) * NTOT + off + c] : prev[pb + (3 + s2) * ps1];
                             if (doCap) {
                                 cn[cnBase + 0 * (2 * C) + c] = h1;
                                 cn[cnBase + 1 * (2 * C) + c] = h2;
@@ -1812,7 +1823,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                             acc = fma(now, c4.w, acc);
                         } else {
                             for (int j = 0; j < KS; j++) {
-                                const int src = t - (KS - 1) + j;
+                                const int src = TREE ? int(lp[1 + t * KS + j]) : (t - (KS - 1) + j);
                                 const T hv = src >= 0
                                     ? p[size_t(b * L + src) * NTOT + off + c]
                                     : prev[b * ps0 + (KS - 1 + src) * ps1 + c * ps2];
@@ -1948,7 +1959,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             threadgroup float wl_ord[KS][TOPK];
             const int ltid = int(thread_index_in_threadgroup);
             for (int j = ltid; j < KS; j += int(threads_per_threadgroup.x)) {
-                const int src = t - (KS - 1) + j;
+                const int src = TREE ? int(lp[1 + t * KS + j]) : (t - (KS - 1) + j);
                 live[j] = src >= 0;
                 if (src >= 0) {
                     const int row = b * L + src;
@@ -1975,7 +1986,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             float acc = 0.0f;
             float now = 0.0f;
             for (int j = 0; j < KS; j++) {
-                const int src = t - (KS - 1) + j;
+                const int src = TREE ? int(lp[1 + t * KS + j]) : (t - (KS - 1) + j);
                 T hv;
                 if (live[j]) {
                     const int row = b * L + src;
@@ -2076,7 +2087,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
     /// branchless combines, sunk `c4` load, and optional `rt` elision (`56 GPR` at `ROWS=3`, `0 B` spill).
     private static let postMLPCapture2DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap2d",
-        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an"],
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "lp"],
         outputNames: ["out", "rt", "sn"],
         source: """
             const int e = int(thread_position_in_grid.x);
@@ -2108,7 +2119,13 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             T h0, h1, h2, h3;
             if (t == 0) { h0 = mp[mpe]; h1 = mp[mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
             else if (ROWS == 2 || t == 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
-            else if (ROWS == 3 || t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
+            else if (ROWS == 3 || t == 2) {
+                if (TREE && int(lp[1 + 2 * 4 + 2]) == 0) {
+                    h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(2);
+                } else {
+                    h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2);
+                }
+            }
             else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }
             const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
@@ -2173,7 +2190,8 @@ extension Inkling2Kernels {
         blocks: [MLXArray], queries: MLXArray?, norms: [MLXArray], gates: Bool,
         messages: MLXArray?, msg0: Int, eps: Float, dtype: DType, rows: Int, hidden: Int,
         capture: Bool = false, flatWeight: MLXArray? = nil, convKernel: Int? = nil,
-        epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil
+        epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, treeActive: Bool = false,
+        launchCache: LocalLaunchCache? = nil
     ) -> [MLXArray] {
         let s = blocks.count + 1, nq = queries.map { $0.ndim == 1 ? 1 : $0.dim(0) } ?? 0, nn = norms.count
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32, messageType = messages?.dtype ?? .float32
@@ -2184,6 +2202,7 @@ extension Inkling2Kernels {
         key.c = s * 1000 + nq * 100 + nn * 10 + msg0
         key.d = (convolved == nil ? 0 : 1) + (gates ? 2 : 0) + (convolved?.boundary == true ? 4 : 0)
             + (partialType == .float32 ? 8 : 0) + (capture ? 16 : 0)
+            + ((convolved != nil && treeActive) ? 32 : 0)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
         key.f = messageType == .float32 ? 0 : messageType == .bfloat16 ? 1 : 2
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
@@ -2194,7 +2213,7 @@ extension Inkling2Kernels {
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq),
                 ("NN", nn), ("MSG0", msg0), ("MT", messageType), ("PO", gateInputType),
             ]
-            if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
+            if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture), ("TREE", treeActive)] }
             else { t.append(("PT", partialType)) }
             return kernel.prepare(template: t, grid: (rowThreads * rows, 1, 1), threadGroup: (rowThreads, 1, 1), outputShapes: outs, outputDTypes: oTypes)
         }
@@ -2304,7 +2323,7 @@ extension Inkling2Kernels {
     struct StepContext {
         let launchCache: LocalLaunchCache
         let positionsInt32, tokensParams, dummyT: MLXArray
-        let needsRelativeLogits, capture: Bool
+        let needsRelativeLogits, capture, treeActive: Bool
         let engine: Inkling2EngineStepState?
         let b, l, h, rows: Int
         let dtype: DType
@@ -2316,7 +2335,15 @@ extension Inkling2Kernels {
             let pos = state.positions, eng = state as? Inkling2EngineStepState
             self.launchCache = LocalLaunchCache.current
             self.positionsInt32 = pos.dtype == .int32 ? pos : pos.asType(.int32)
-            self.tokensParams = Inkling2Kernels.layerConstants.tokenCount(l)
+            if let fork = CBv2MTPTreeVerifyScope.currentDeviceFork, b == 1, l == 3 {
+                self.treeActive = true
+                let lin = MLXArray([Int32(3), -3, -2, -1, 0, -2, -1, 0, 1, -1, 0, 1, 2])
+                let frk = MLXArray([Int32(3), -3, -2, -1, 0, -2, -1, 0, 1, -2, -1, 0, 2])
+                self.tokensParams = which(fork.reshaped(1) .!= Int32(0), frk, lin)
+            } else {
+                self.treeActive = false
+                self.tokensParams = Inkling2Kernels.layerConstants.tokenCount(l)
+            }
             self.dummyT = Inkling2Kernels.layerConstants.dummy(dtype)
             self.needsRelativeLogits = state.needsRelativeLogits; self.engine = eng; self.capture = eng?.capturesPositions ?? false
             self.b = b; self.l = l; self.h = h; self.rows = rows; self.dtype = dtype
@@ -2550,14 +2577,14 @@ extension Inkling2Kernels {
         let keyPrev = convSlot?.key ?? state.convState(slot: slot, .key) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
         let valPrev = convSlot?.value ?? state.convState(slot: slot, .value) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
         var prepKey = LaunchKey(kernel: 32, dtype: dtype, weightType: prep.queryClipScaleDType, a: ntot, b: rows, c: l)
-        prepKey.d = prep.prepKeyDBase + (capture ? 1 << 40 : 0); prepKey.e = prep.prepKeyE; prepKey.f = prep.prepKeyF
+        prepKey.d = prep.prepKeyDBase + (capture ? 1 << 40 : 0) + (step.treeActive ? 1 << 41 : 0); prepKey.e = prep.prepKeyE; prepKey.f = prep.prepKeyF
         let prepared = lc.launch(prepKey) {
             attentionPrepKernel.prepare(
                 template: [
                     ("T", dtype), ("HEADS", heads), ("KVH", kvHeads), ("D", headDim), ("DR", rel),
                     ("NTOT", ntot), ("QO", 0), ("RO", prep.ro), ("SO", prep.so), ("KO", prep.ko), ("VO", prep.vo),
                     ("KDO", isFull ? prep.kdo : 0), ("VDO", isFull ? prep.vdo : 0),
-                    ("LC", l == 1 ? 1 : 0), ("FULL", isFull), ("KS", convKernel), ("RR", referenceRounding), ("CAP", capture),
+                    ("LC", l == 1 ? 1 : 0), ("FULL", isFull), ("KS", convKernel), ("RR", referenceRounding), ("CAP", capture), ("TREE", step.treeActive),
                 ],
                 grid: (32, heads + 2 * kvHeads + (rel <= 16 ? (heads + 1) / 2 : heads), rows), threadGroup: (32, 1, 1),
                 outputShapes: [
@@ -2619,13 +2646,13 @@ extension Inkling2Kernels {
             rowMixDown(partial: nil, convolved: postConv, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                 gates: [gate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
                 capture: capture, flatWeight: prep.postAttnConvFlat, convKernel: convKernel,
-                preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams, launchCache: lc)
+                preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams, treeActive: step.treeActive, launchCache: lc)
         } }
         let post = postDown ?? rowMix(
             partial: nil, convolved: postConv, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
             gates: mlpGate != nil && msg != nil, messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
             capture: capture, flatWeight: prep.postAttnConvFlat, convKernel: convKernel,
-            epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams, launchCache: lc)
+            epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams, treeActive: step.treeActive, launchCache: lc)
         let residual = post[post.count - 2], postAttnState = post[post.count - 1]
         if engine == nil { state.setConvState(slot: slot, .postAttention, postAttnState, input: projected.reshaped(b, l, h)) }
         let mlpInput: MLXArray; var mlpTail: [MLXArray]?
@@ -2669,7 +2696,7 @@ extension Inkling2Kernels {
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil
         let finished: [MLXArray]
-        if b == 1, (!capture || l == 1), convKernel == 4, (1 ... 4).contains(l) {
+        if b == 1, (!capture || l == 1), !step.treeActive, convKernel == 4, (1 ... 4).contains(l) {
             let tg = l == 1 ? 128 : 32
             var postKey = LaunchKey(kernel: 63, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
             finished = lc.launch(postKey) {
@@ -2680,18 +2707,18 @@ extension Inkling2Kernels {
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
         } else if b == 1, capture, convKernel == 4, (2 ... 4).contains(l) {
             let tg = 128
-            var postKey = LaunchKey(kernel: 64, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
+            var postKey = LaunchKey(kernel: 64, dtype: dtype, a: h, b: l, c: topK); postKey.d = (writeRT ? 1 : 0) + (step.treeActive ? 2 : 0)
             finished = lc.launch(postKey) {
                 postMLPCapture2DKernel.prepare(
-                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding), ("WRITE_RT", writeRT)],
+                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding), ("WRITE_RT", writeRT), ("TREE", step.treeActive)],
                     grid: ((h + tg - 1) / tg * tg, l, 1), threadGroup: (tg, 1, 1),
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [rows, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
-            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
+            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])
         } else {
-            var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
+            var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = (capture ? 1 : 0) + (step.treeActive ? 2 : 0)
             finished = lc.launch(postKey) {
                 postMLPKernel.prepare(
-                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("KS", convKernel), ("LC", l == 1 ? 1 : 0), ("RR", referenceRounding), ("CAP", capture)],
+                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("KS", convKernel), ("LC", l == 1 ? 1 : 0), ("RR", referenceRounding), ("CAP", capture), ("TREE", step.treeActive)],
                     grid: ((h + 255) / 256 * 256 * rows, 1, 1), threadGroup: (postMLPThreadgroup, 1, 1),
                     outputShapes: [[rows, h], [rows, h], [capture ? rows : b, convKernel - 1, 2 * h]], outputDTypes: [dtype, dtype, dtype])
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])

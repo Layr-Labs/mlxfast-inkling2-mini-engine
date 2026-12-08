@@ -75,6 +75,122 @@ struct CBv2MTPCarry {
     let kvOffset: Int
 }
 
+/// Optional drafter capability exposing a zero-sync device-side `[1]` int32 fork flag
+/// (`0 = linear [root, T0, T1]`, `1 = fork [root, T0, A0]`) for fixed `d = 2` (`W = 3`).
+public protocol CBv2MTPDeviceForkDrafter: AnyObject {
+    var supportsDeviceForkD2: Bool { get }
+    func draftDeviceFork(for requestStates: [any CBv2MTPRequestState]) -> MLXArray?
+}
+
+/// Engine-thread-scoped active device-fork descriptor read by Inkling-2 layer & attention
+/// kernels with zero protocol/signature churn when linear (`currentDeviceFork == nil`).
+public enum CBv2MTPTreeVerifyScope {
+    public nonisolated(unsafe) static var currentDeviceFork: MLXArray? = nil
+    public nonisolated(unsafe) static var deviceForkRequested: Bool = false
+
+    public static func withDeviceFork<T>(_ flag: MLXArray?, _ body: () throws -> T) rethrows -> T {
+        let prev = currentDeviceFork
+        currentDeviceFork = flag
+        defer { currentDeviceFork = prev }
+        return try body()
+    }
+
+    public static func withDeviceForkRequested<T>(_ active: Bool, _ body: () throws -> T) rethrows
+        -> T
+    {
+        let prev = deviceForkRequested
+        deviceForkRequested = active
+        defer { deviceForkRequested = prev }
+        return try body()
+    }
+}
+
+/// Zero-sync device-side dual-shape `d = 2` (`W = 3`) tree verification: dynamically picks
+/// `[root, T0, T1]` (linear) vs `[root, T0, A0]` (depth-1 sibling fork) directly on GPU with
+/// zero host sync before target verification, 1-cycle Step-1 GPU skip on every forked round,
+/// and 100% `#81` post-verify pipelining across all outcomes (including `A0` wins).
+public enum CBv2MTPDeviceFork {
+    /// Default ON (`DARKBLOOM_CBV2_MTP_DEVICE_FORK=0` disables).
+    public static let enabled: Bool = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_DEVICE_FORK"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return true }
+        return !["0", "false", "off", "no"].contains(raw)
+    }()
+
+    /// Bayes-optimal fork ratio threshold (`p(A0) > forkScale * p(T0) * p_eff(T1|T0) + forkMinP2`).
+    public static let forkScale: Float = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FORK_SCALE"]
+        return raw.flatMap(Float.init).map { max(0.1, min($0, 3.0)) } ?? 0.45
+    }()
+
+    public static let forkMinP2: Float = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FORK_MIN_P2"]
+        return raw.flatMap(Float.init).map { max(0.0, min($0, 0.5)) } ?? 0.01
+    }()
+
+    /// Minimum `p(A0)` required for Fork to beat GPU Row-Skip (`rowCount = 2`, `-1.4 GB` MoE DRAM)
+    /// in the 3-way Bayes policy (`Linear / Fork / GPU-Row-Skip`).
+    public static let forkRowThreshold: Float = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FORK_ROW_THRESHOLD"]
+        return raw.flatMap(Float.init).map { max(0.0, min($0, 0.9)) } ?? 0.15
+    }()
+
+    /// Post-Step-1 comparison ratio (`p(A0) > forkVsLinScale * p(T0) * p(T1|T0)`) when both Fork
+    /// and Linear exceed their respective Row-Skip break-even thresholds.
+    public static let forkVsLinScale: Float = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FORK_VS_LIN"]
+        return raw.flatMap(Float.init).map { max(0.1, min($0, 3.0)) } ?? 1.0
+    }()
+
+    /// Step-1 acceptance floor (`1.0` = pure Step-0 Bayes rule with 1-cycle Step-1 GPU skip on
+    /// every forked round; `< 1.0` blends exact Step-1 top-K softmax `p(T1|T0)`).
+    public static let t1Floor: Float = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FORK_T1_FLOOR"]
+        return raw.flatMap(Float.init).map { max(0.0, min($0, 1.0)) } ?? 1.0
+    }()
+
+    public static let skipStep1Cap: Float = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FORK_SKIP_CAP"]
+        return raw.flatMap(Float.init).map { max(0.1, min($0, 1.0)) } ?? 1.0
+    }()
+
+    /// Inverse softmax temperature for exact top-K probability calibration (`1.0` = unscaled).
+    public static let invTemp: Float = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_FORK_INV_TEMP"]
+            ?? ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_TREE_ALT_BETA"]
+        return raw.flatMap(Float.init).map { max(0.1, min($0, 4.0)) } ?? 1.0
+    }()
+
+    /// GPU early-exit gate threshold (`0.0 < earlyStopProb <= 1.0` enables 1-cycle Step-1 skip).
+    public static let earlyStopProb: Float = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_EARLY_STOP_PROB"]
+        return raw.flatMap(Float.init).map { max(0.0, min($0, 0.9)) } ?? 0.22
+    }()
+
+    public static let logEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GATE_LOG"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+
+    /// Greedy walk of depth-1 sibling fork `[root, T0, A0]` (`parents = [-1, 0, 0]`).
+    public static func walkForkGreedy(
+        draft0: Int32, draft1: Int32, targets: [Int32]
+    ) -> (winningPath: [Int], committedTokens: [Int32], acceptedDrafts: Int) {
+        let t0 = targets[0]
+        if t0 == draft0 {
+            return ([0, 1], [t0, targets[1]], 1)
+        } else if t0 == draft1 {
+            return ([0, 2], [t0, targets[2]], 1)
+        } else {
+            return ([0], [t0], 0)
+        }
+    }
+}
+
 /// Next round's `draftBlock` launched at the top of `finalizeMTPRound`.
 struct CBv2MTPPrelaunchedDraft {
     static let enabled: Bool = {
@@ -90,6 +206,8 @@ struct CBv2MTPPrelaunchedDraft {
     let draftIDs: MLXArray
     let draftColumns: [MLXArray]
     let evalTargets: [MLXArray]
+    var draftDeviceFork: MLXArray? = nil
+    var draftRowLimit: MLXArray? = nil
 }
 
 /// Scalar-only observation of an actual stored carry. No arrays, state owners
@@ -173,6 +291,10 @@ final class CBv2MTPRoundInFlight {
         let hasAcceptMask: Bool
         var diagnostics: [CBv2LogitDiagnosticPacket] = []
         var includesAssistantPrefill = false
+        /// Non-nil when this verify round executes zero-sync device-side `d = 2` dual-shape fork
+        /// (`[root, T0, T1]` vs `[root, T0, A0]`); `acceptancePacket` carries 1 trailing int32 flag.
+        var deviceForkFlag: MLXArray? = nil
+        var hasDeviceForkFlag = false
         /// Lazy logprob gather over every `[B, 1+k]` window position, row
         /// major (`EngineLoopV2.mtpWindowLogprobs`); nil when no verify row
         /// requested logprobs. Finalize slices each row's committed prefix.
@@ -929,6 +1051,15 @@ final class CBv2MTPRoundDriver {
     var usesFastAdaptiveDepth: Bool {
         usesRequestStatefulDrafter && !usesMarginalPolicy
             && CBv2MTPFastAdaptiveConfig.effectiveEnabled(maxDraftTokens: config.maxDraftTokens)
+    }
+
+    /// Zero-sync device-side dual-shape `d = 2` (`W = 3`) fork mode (`[root, T0, T1]` vs
+    /// `[root, T0, A0]`): skips all host syncs before target verify while keeping `W = 3`
+    /// fixed and `#81` post-verify pipelining active across all outcomes.
+    var usesDeviceForkD2: Bool {
+        CBv2MTPDeviceFork.enabled
+            && config.fixedDraftTokens == 2
+            && (drafter as? any CBv2MTPDeviceForkDrafter)?.supportsDeviceForkD2 == true
     }
 
     func fastAdaptiveDepth(

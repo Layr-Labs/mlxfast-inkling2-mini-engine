@@ -274,6 +274,90 @@ enum Inkling2PagedAttentionMetal {
             bool same_qpos;
         };
 
+        inline int tree_depth(int packed, int idx) {
+            return (packed >> ((idx & 7) * 3)) & 7;
+        }
+        inline uint tree_mask(int m0, int m1, int idx) {
+            const int u = idx & 7;
+            return (uint((u < 4) ? m0 : m1) >> ((u & 3) * 8)) & 0xFFu;
+        }
+
+        // Tree-aware boundary-tile relative bias + ancestor mask + online softmax (dbase = 0).
+        // Invoked only when TREE && (kp0 + 16 > qstart), so every valid distance d lies in [0..22].
+        template <int REL, int DREL, int BIAS, typename Blk, typename PT>
+        inline void bias_softmax_tree(
+            thread Blk& blk, thread frag* s, int kp0, int qstart, int L,
+            int tdepths, uint qmask, const device PT* proj, uint lane,
+            thread frag* pf, thread float& corr)
+        {
+            const short2 fc = frag_coord(lane);
+            if (BIAS == 1) {
+                frag a[3];
+                _Pragma("clang loop unroll(full)")
+                for (int u = 0; u < 3; u++) a[u] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                _Pragma("clang loop unroll(full)")
+                for (int kc = 0; kc < 2; kc++) {
+                    const bool live = (DREL == 16) || (kc * 8 + fc.y < DREL);
+                    const device PT* pr = proj + (DREL == 16 ? (kc * 8 + fc.y) : min(kc * 8 + fc.y, DREL - 1)) * REL;
+                    frag rf; set_frag(rf, float(blk.r[kc][0]) * kLog2e, float(blk.r[kc][1]) * kLog2e);
+                    _Pragma("clang loop unroll(full)")
+                    for (int u = 0; u < 3; u++) {
+                        const int d = u * 8 + fc.x;
+                        frag pfr;
+                        set_frag(pfr, (live && uint(d) < uint(REL)) ? float(pr[d]) : 0.0f,
+                                      (live && uint(d + 1) < uint(REL)) ? float(pr[d + 1]) : 0.0f);
+                        simdgroup_multiply_accumulate(a[u], rf, pfr, a[u]);
+                    }
+                }
+                const ushort rb = ushort(lane & ~9u);
+                const float2 v0(a[0].thread_elements()[0], a[0].thread_elements()[1]);
+                const float2 v1(a[1].thread_elements()[0], a[1].thread_elements()[1]);
+                const float2 v2(a[2].thread_elements()[0], a[2].thread_elements()[1]);
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < 2; t++) _Pragma("clang loop unroll(full)") for (int e = 0; e < 2; e++) {
+                    const int k = kp0 + t * 8 + fc.x + e;
+                    const bool is_spec = k >= qstart;
+                    const int j = k - qstart;
+                    const int d = is_spec
+                        ? ((blk.qpos - qstart) - tree_depth(tdepths, min(max(j, 0), 7)))
+                        : (blk.qpos - k);
+                    const bool valid = blk.qpos >= 0
+                        && (is_spec ? (j < L && ((qmask >> j) & 1u) != 0u) : (k >= blk.lo));
+                    const int idx = clamp(d, 0, 23);
+                    const ushort sl = rb | ushort((idx & 2) >> 1) | ushort((idx & 4) << 1);
+                    const float2 p0 = simd_shuffle(v0, sl), p1 = simd_shuffle(v1, sl), p2 = simd_shuffle(v2, sl);
+                    const int bank = idx >> 3;
+                    const float2 pk = (bank == 0) ? p0 : (bank == 1 ? p1 : p2);
+                    if (valid && uint(d) < uint(REL)) {
+                        s[t].thread_elements()[e] += (idx & 1) ? pk.y : pk.x;
+                    }
+                    s[t].thread_elements()[e] = valid ? s[t].thread_elements()[e] : -INFINITY;
+                }
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < 2; t++) _Pragma("clang loop unroll(full)") for (int e = 0; e < 2; e++) {
+                    const int k = kp0 + t * 8 + fc.x + e;
+                    const bool is_spec = k >= qstart;
+                    const int j = k - qstart;
+                    const bool valid = blk.qpos >= 0
+                        && (is_spec ? (j < L && ((qmask >> j) & 1u) != 0u) : (k >= blk.lo));
+                    s[t].thread_elements()[e] = valid ? s[t].thread_elements()[e] : -INFINITY;
+                }
+            }
+            float tmax = max(max(s[0].thread_elements()[0], s[0].thread_elements()[1]), max(s[1].thread_elements()[0], s[1].thread_elements()[1]));
+            tmax = max(tmax, simd_shuffle_xor(tmax, ushort(1)));
+            tmax = max(tmax, simd_shuffle_xor(tmax, ushort(8)));
+            const float mn = max(blk.m, tmax);
+            corr = exp2(blk.m - mn);
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < 2; t++) set_frag(pf[t], exp2(s[t].thread_elements()[0] - mn), exp2(s[t].thread_elements()[1] - mn));
+            float ps = (pf[0].thread_elements()[0] + pf[0].thread_elements()[1]) + (pf[1].thread_elements()[0] + pf[1].thread_elements()[1]);
+            ps += simd_shuffle_xor(ps, ushort(1));
+            ps += simd_shuffle_xor(ps, ushort(8));
+            blk.l = fma(blk.l, corr, ps);
+            blk.m = mn;
+        }
+
         // Shared zero-scratch relative bias + causal/window mask + online softmax.
         template <int REL, int DREL, int BIAS, int QPT, typename Blk, typename PT>
         inline void bias_softmax(
@@ -399,13 +483,14 @@ enum Inkling2PagedAttentionMetal {
         }
 
         // Boundary tile update for pages straddling `base` or `[qstart, qstart + L)`.
-        template <int NF, int REL, int DREL, int BIAS, int QPT, int D, typename T, typename PT, typename RT>
+        template <int NF, int REL, int DREL, int BIAS, int QPT, int D, bool TREE = false, typename T, typename PT, typename RT>
         inline void direct_boundary_tile(
             thread SplitBlock<RT>& blk, thread frag* o,
             const device T* kpage, const device T* vpage,
             const device T* kn, const device T* vn, int dense_stride,
             const device T* qptr, float sc_l2e,
-            int kp0, int qstart, int base, int L, const device PT* proj, uint lane)
+            int kp0, int qstart, int base, int L, const device PT* proj, uint lane,
+            int tdepths = 0, uint qmask = 0xFFu)
         {
             const short2 fc = frag_coord(lane);
             frag s[2] = {make_filled_simdgroup_matrix<float, 8, 8>(0.0f), make_filled_simdgroup_matrix<float, 8, 8>(0.0f)};
@@ -427,7 +512,15 @@ enum Inkling2PagedAttentionMetal {
                 simdgroup_multiply_accumulate(s[1], qc, kt1, s[1]);
             }
             frag pf[2]; float corr;
-            bias_softmax<REL, DREL, BIAS, QPT>(blk, blk.same_qpos, s, kp0, proj, lane, pf, corr);
+            if constexpr (TREE) {
+                if (kp0 + 16 > qstart) {
+                    bias_softmax_tree<REL, DREL, BIAS>(blk, s, kp0, qstart, L, tdepths, qmask, proj, lane, pf, corr);
+                } else {
+                    bias_softmax<REL, DREL, BIAS, QPT>(blk, blk.same_qpos, s, kp0, proj, lane, pf, corr);
+                }
+            } else {
+                bias_softmax<REL, DREL, BIAS, QPT>(blk, blk.same_qpos, s, kp0, proj, lane, pf, corr);
+            }
             const int pv0 = kp0 + fc.y, pv1 = pv0 + 8;
             const bool vok0 = pv0 >= base && pv0 < qstart + L, vok1 = pv1 >= base && pv1 < qstart + L;
             const device T* vp0 = pv0 >= qstart ? (vn + (size_t)(pv0 - qstart) * dense_stride + fc.x) : (vpage + (size_t)fc.y * D + fc.x);
@@ -635,6 +728,9 @@ enum Inkling2PagedAttentionMetal {
             const int base = info[1];
             const int tlen = info[2];
             const int window = info[3];
+            const int tdepths = TREE ? info[8] : 0;
+            const int tmask0 = TREE ? info[9] : 0;
+            const int tmask1 = TREE ? info[10] : 0;
             const int i0 = qg * QPT;
             const int i1 = min(L, i0 + QPT) - 1;
             if (HAS_WRITE && z == 0) {
@@ -659,20 +755,25 @@ enum Inkling2PagedAttentionMetal {
             const short2 fc = ink2::frag_coord(lane);
             int klo = 1;
             int khi = 0;
+            uint qmask = 0xFFu;
             if (active) {
                 const int pair = pair0 + fc.y;
                 const bool present = pair < pairs && i0 + pair / GQA < L;
                 const int i = i0 + pair / GQA;
                 const int h = kvh * GQA + pair % GQA;
                 const uint row = present ? ink2::io_row<TM>(b, h, i, QH, L) : 0u;
-                blk.qpos = present ? qstart + i : -1;
-                blk.lo = present ? ink2::lowest_key(qstart + i, base, window) : 0;
+                const int qd = (TREE && present) ? ink2::tree_depth(tdepths, i) : i;
+                blk.qpos = present ? qstart + qd : -1;
+                blk.lo = present ? ink2::lowest_key(qstart + qd, base, window) : 0;
                 const int last_pair = min(pair0 + 7, pairs - 1);
                 const int i_first = i0 + pair0 / GQA;
                 const int i_last = min(L - 1, i0 + last_pair / GQA);
-                blk.qpos_first = qstart + i_first;
-                blk.same_qpos = (i_first == i_last);
-                const int lo_first = ink2::lowest_key(qstart + i_first, base, window);
+                blk.qpos_first = TREE ? qstart : (qstart + i_first);
+                blk.same_qpos = TREE ? false : (i_first == i_last);
+                if constexpr (TREE) {
+                    qmask = present ? ink2::tree_mask(tmask0, tmask1, i) : 0u;
+                }
+                const int lo_first = ink2::lowest_key(TREE ? qstart : (qstart + i_first), base, window);
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < 2; c++) {
                     const int t = c * 8 + fc.x;
@@ -725,9 +826,10 @@ enum Inkling2PagedAttentionMetal {
                         const int page = ink2::page_of(table, kp_beg, S, tlen, qstart, base);
                         const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
                         const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
-                        ink2::direct_boundary_tile<NF, REL, DREL, BIAS, QPT, D>(
+                        ink2::direct_boundary_tile<NF, REL, DREL, BIAS, QPT, D, TREE>(
                             blk, blk_o, pages.key_page(page) + head, pages.value_page(page) + head,
-                            kn, vn, TM ? KVH * D : D, qptr, sc_l2e, kp_beg, qstart, base, L, proj, lane);
+                            kn, vn, TM ? KVH * D : D, qptr, sc_l2e, kp_beg, qstart, base, L, proj, lane,
+                            tdepths, qmask);
                     }
                     // Interior fully-cached pages: unpredicated L1-cached K/V streams.
                     for (int kp0 = fast_beg; kp0 <= fast_end; kp0 += S) {
@@ -743,9 +845,10 @@ enum Inkling2PagedAttentionMetal {
                         const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
                         for (int kp0 = trail_beg; kp0 <= kp_end; kp0 += S) {
                             const int page = ink2::page_of(table, kp0, S, tlen, qstart, base);
-                            ink2::direct_boundary_tile<NF, REL, DREL, BIAS, QPT, D>(
+                            ink2::direct_boundary_tile<NF, REL, DREL, BIAS, QPT, D, TREE>(
                                 blk, blk_o, pages.key_page(page) + head, pages.value_page(page) + head,
-                                kn, vn, TM ? KVH * D : D, qptr, sc_l2e, kp0, qstart, base, L, proj, lane);
+                                kn, vn, TM ? KVH * D : D, qptr, sc_l2e, kp0, qstart, base, L, proj, lane,
+                                tdepths, qmask);
                         }
                     }
                 }
@@ -806,8 +909,9 @@ enum Inkling2PagedAttentionMetal {
             const int pfirst = ink2::lowest_key(e_qstart, e_base, e_window) / PTOK;
             const int ep = pfirst + z;
             // This lane's row meets the partition: it publishes the state.
+            const int ep_hi = TREE ? (e_qstart + i0 + (e_pair0 + fc.y) / GQA) : blk.qpos;
             const bool publish =
-                active && blk.qpos >= 0 && blk.lo <= (ep + 1) * PTOK - 1 && blk.qpos >= ep * PTOK;
+                active && blk.qpos >= 0 && blk.lo <= (ep + 1) * PTOK - 1 && ep_hi >= ep * PTOK;
         """#
 
     static let splitEpilogue = #"""
@@ -883,8 +987,9 @@ enum Inkling2PagedAttentionMetal {
             const int e_pairs = (min(e_L, e_i0 + QPT) - e_i0) * GQA;
             for (int pair = sub_id; pair < e_pairs; pair += SUBS) {
                 const int i = e_i0 + pair / GQA, h = e_kvh * GQA + pair % GQA;
-                const int qpos = e_qstart + i, lo = ink2::lowest_key(qpos, e_base, e_window);
-                const int pbeg = lo / PTOK - pfirst, np = qpos / PTOK - lo / PTOK + 1;
+                const int qpos = TREE ? (e_qstart + ink2::tree_depth(e_info[8], i)) : (e_qstart + i);
+                const int lo = ink2::lowest_key(qpos, e_base, e_window);
+                const int pbeg = lo / PTOK - pfirst, np = (TREE ? (e_qstart + i) : qpos) / PTOK - lo / PTOK + 1;
                 const size_t s0 = (size_t)pair * e_maxparts + pbeg;
                 const float sink_val = float(sinks[ink2::io_row<TM>(e_b, h, i, e_QH, e_L)]);
                 float pm[ML_PER_LANE], pl[ML_PER_LANE];
@@ -947,7 +1052,7 @@ enum Inkling2PagedAttentionMetal {
             const int qstart = info[0];
             const int base = info[1];
             const int window = info[3];
-            const int qpos = qstart + i;
+            const int qpos = TREE ? (qstart + ink2::tree_depth(info[8], i)) : (qstart + i);
             const int lo = ink2::lowest_key(qpos, base, window);
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             float m = -FLT_MAX;
@@ -960,7 +1065,7 @@ enum Inkling2PagedAttentionMetal {
             const size_t first = ((size_t)(b * QH + h) * L + i) * maxparts + (lo / PTOK - pfirst);
             const device float* src = partials + first * D;
             const device float* meta = partials + slots * D + first * 2;
-            const int np = qpos / PTOK - lo / PTOK + 1;
+            const int np = (TREE ? (qstart + i) : qpos) / PTOK - lo / PTOK + 1;
             for (int c0 = 0; c0 < np; c0 += 32) {
                 const int n = min(32, np - c0);
                 float pm = -FLT_MAX;
@@ -998,6 +1103,554 @@ enum Inkling2PagedAttentionMetal {
             for (int e = 0; e < EPT; e++) ov[e] = T(ink2::finish_value(o[e], f));
             *reinterpret_cast<device vec<T, EPT>*>(
                 out + ((size_t)(b * L + i) * QH + h) * D + lane * EPT) = ov;
+        """#
+
+    /// Rolled low-GPR merge pass (`42 GPR / 0 B spill` on `applegpu_g17s` vs `91 GPR` MCHUNK=8),
+    /// 0-ULP bit-identical to `mergeBody`.
+    static let mergeLowGprBody = #"""
+            constexpr int EPT = D / 32;
+            const uint lane = thread_index_in_simdgroup;
+            const int QH = partials_shape[1], L = partials_shape[2], maxparts = partials_shape[3];
+            const int h = threadgroup_position_in_grid.x, i = threadgroup_position_in_grid.y, b = threadgroup_position_in_grid.z;
+            const device int32_t* info = rowinfo + b * (TREE ? 12 : 8);
+            const int qstart = info[0], base = info[1], window = info[3];
+            const int qpos = TREE ? (qstart + ink2::tree_depth(info[8], i)) : (qstart + i);
+            const int lo = ink2::lowest_key(qpos, base, window);
+            const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
+            float m = -FLT_MAX, l = 0.0f;
+            vec<float, EPT> o = vec<float, EPT>(0.0f);
+            const size_t slots = (size_t)partials_shape[0] * QH * L * maxparts;
+            const size_t first = ((size_t)(b * QH + h) * L + i) * maxparts + (lo / PTOK - pfirst);
+            const device float* src = partials + first * D;
+            const device float* meta = partials + slots * D + first * 2;
+            const int np = (TREE ? (qstart + i) : qpos) / PTOK - lo / PTOK + 1;
+            for (int c0 = 0; c0 < np; c0 += 32) {
+                const int n = min(32, np - c0);
+                float pm = -FLT_MAX, pl = 0.0f;
+                if ((int)lane < n) {
+                    const float2 ml = *reinterpret_cast<const device float2*>(meta + (size_t)(c0 + lane) * 2);
+                    pm = ml.x; pl = ml.y;
+                }
+                #pragma clang loop unroll(disable)
+                for (int k = 0; k < n; k++) {
+                    const vec<float, EPT> pv = *reinterpret_cast<const device vec<float, EPT>*>(
+                        src + (size_t)(c0 + k) * D + lane * EPT);
+                    float a, w;
+                    ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k)), simd_shuffle(pl, ushort(k)), a, w);
+                    o = fma(pv, w, o * a);
+                }
+            }
+            const float2 f = ink2::sink_factors(m, l, float(sinks[ink2::io_row<TM>(b, h, i, QH, L)]));
+            vec<T, EPT> ov;
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < EPT; e++) ov[e] = T(ink2::finish_value(o[e], f));
+            *reinterpret_cast<device vec<T, EPT>*>(
+                out + ((size_t)(b * L + i) * QH + h) * D + lane * EPT) = ov;
+        """#
+
+    /// Half-partition pair merge (`38 GPR / 0 B spill` on `applegpu_g17s`): merges `(H_{2p}, H_{2p+1})`
+    /// into `P_p` then merges `P_p` in increasing `p` order — 0-ULP bit-identical to `split + merge`.
+    static let mergeHalfPairsBody = #"""
+            constexpr int EPT = D / 32;
+            const uint lane = thread_index_in_simdgroup;
+            const int QH = partials_shape[1], L = partials_shape[2], nhalf = partials_shape[3];
+            const int h = threadgroup_position_in_grid.x, i = threadgroup_position_in_grid.y, b = threadgroup_position_in_grid.z;
+            const device int32_t* info = rowinfo + b * (TREE ? 12 : 8);
+            const int qstart = info[0], base = info[1], window = info[3];
+            const int qpos = TREE ? (qstart + ink2::tree_depth(info[8], i)) : (qstart + i);
+            const int lo = ink2::lowest_key(qpos, base, window);
+            const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
+            const int pbeg = lo / PTOK - pfirst, np = (TREE ? (qstart + i) : qpos) / PTOK - lo / PTOK + 1;
+            const size_t slots = (size_t)partials_shape[0] * QH * L * nhalf;
+            const size_t base_slot = ((size_t)(b * QH + h) * L + i) * nhalf + (size_t)(pbeg * 2);
+            const device float2* ml = reinterpret_cast<const device float2*>(partials + slots * D);
+            float m = -FLT_MAX, l = 0.0f;
+            vec<float, EPT> acc = vec<float, EPT>(0.0f);
+            const int d0 = (int)lane * EPT;
+            #pragma clang loop unroll(disable)
+            for (int p = 0; p < np; p++) {
+                const size_t s0 = base_slot + (size_t)(p * 2);
+                const size_t s1 = s0 + 1;
+                const float2 ml0 = ml[s0], ml1 = ml[s1];
+                float pm = ml0.x, pl = ml0.y, a0, b0;
+                ink2::merge_partition_scalars(pm, pl, ml1.x, ml1.y, a0, b0);
+                const vec<float, EPT> o0 = *reinterpret_cast<const device vec<float, EPT>*>(partials + s0 * D + d0);
+                const vec<float, EPT> o1 = *reinterpret_cast<const device vec<float, EPT>*>(partials + s1 * D + d0);
+                const vec<float, EPT> pv = fma(o1, b0, o0 * a0);
+                float a, w;
+                ink2::merge_partition_scalars(m, l, pm, pl, a, w);
+                acc = fma(pv, w, acc * a);
+            }
+            const float2 f = ink2::sink_factors(m, l, float(sinks[ink2::io_row<TM>(b, h, i, QH, L)]));
+            vec<T, EPT> ov;
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < EPT; e++) ov[e] = T(ink2::finish_value(acc[e], f));
+            *reinterpret_cast<device vec<T, EPT>*>(
+                out + ((size_t)(b * L + i) * QH + h) * D + d0) = ov;
+        """#
+
+    /// Query-aligned staged shared-KV decode helpers (coalesced `vec4` K+V staging once per page
+    /// shared across all `QPT` queries in the threadgroup, 1 query/simdgroup -> `same_qpos = true`
+    /// 2-MMA relative bias; 0-ULP bit-identical to `splitCore`).
+    static let stagedDecodeHeader = #"""
+        namespace ink2 {
+
+        template <int REL, int DREL, int BIAS, typename Blk, typename PT>
+        inline void bias_softmax_sq(
+            thread Blk& blk, thread frag* s, int kp0,
+            const device PT* proj, uint lane, thread frag* pf, thread float& corr)
+        {
+            const short2 fc = frag_coord(lane);
+            const int dbase = blk.qpos_first - kp0 - 15;
+            if (BIAS == 1 && dbase < REL) {
+                frag a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                frag a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                #pragma clang loop unroll(disable)
+                for (int kc = 0; kc < 2; kc++) {
+                    const bool live = (DREL == 16) || (kc * 8 + fc.y < DREL);
+                    const device PT* pr = proj + (DREL == 16 ? (kc * 8 + fc.y) : min(kc * 8 + fc.y, DREL - 1)) * REL;
+                    frag rf; set_frag(rf, float(blk.r[kc][0]) * kLog2e, float(blk.r[kc][1]) * kLog2e);
+                    const int d00 = blk.qpos_first - (kp0 + fc.x);
+                    frag pfr0;
+                    set_frag(pfr0, (live && uint(d00) < uint(REL)) ? float(pr[d00]) : 0.0f,
+                                   (live && uint(d00 - 1) < uint(REL)) ? float(pr[d00 - 1]) : 0.0f);
+                    simdgroup_multiply_accumulate(a0, rf, pfr0, a0);
+                    const int d10 = d00 - 8;
+                    frag pfr1;
+                    set_frag(pfr1, (live && uint(d10) < uint(REL)) ? float(pr[d10]) : 0.0f,
+                                   (live && uint(d10 - 1) < uint(REL)) ? float(pr[d10 - 1]) : 0.0f);
+                    simdgroup_multiply_accumulate(a1, rf, pfr1, a1);
+                }
+                const int d0 = blk.qpos - (kp0 + fc.x);
+                if (uint(d0) < uint(REL)) s[0].thread_elements()[0] += a0.thread_elements()[0];
+                if (uint(d0 - 1) < uint(REL)) s[0].thread_elements()[1] += a0.thread_elements()[1];
+                if (uint(d0 - 8) < uint(REL)) s[1].thread_elements()[0] += a1.thread_elements()[0];
+                if (uint(d0 - 9) < uint(REL)) s[1].thread_elements()[1] += a1.thread_elements()[1];
+            }
+            const int k0 = kp0 + fc.x;
+            s[0].thread_elements()[0] = (blk.qpos >= 0 && k0 >= blk.lo && k0 <= blk.qpos) ? s[0].thread_elements()[0] : -INFINITY;
+            s[0].thread_elements()[1] = (blk.qpos >= 0 && k0 + 1 >= blk.lo && k0 + 1 <= blk.qpos) ? s[0].thread_elements()[1] : -INFINITY;
+            s[1].thread_elements()[0] = (blk.qpos >= 0 && k0 + 8 >= blk.lo && k0 + 8 <= blk.qpos) ? s[1].thread_elements()[0] : -INFINITY;
+            s[1].thread_elements()[1] = (blk.qpos >= 0 && k0 + 9 >= blk.lo && k0 + 9 <= blk.qpos) ? s[1].thread_elements()[1] : -INFINITY;
+            float tmax = max(max(s[0].thread_elements()[0], s[0].thread_elements()[1]), max(s[1].thread_elements()[0], s[1].thread_elements()[1]));
+            tmax = max(tmax, simd_shuffle_xor(tmax, ushort(1)));
+            tmax = max(tmax, simd_shuffle_xor(tmax, ushort(8)));
+            const float mn = max(blk.m, tmax);
+            corr = exp2(blk.m - mn);
+            set_frag(pf[0], exp2(s[0].thread_elements()[0] - mn), exp2(s[0].thread_elements()[1] - mn));
+            set_frag(pf[1], exp2(s[1].thread_elements()[0] - mn), exp2(s[1].thread_elements()[1] - mn));
+            float ps = (pf[0].thread_elements()[0] + pf[0].thread_elements()[1]) + (pf[1].thread_elements()[0] + pf[1].thread_elements()[1]);
+            ps += simd_shuffle_xor(ps, ushort(1));
+            ps += simd_shuffle_xor(ps, ushort(8));
+            blk.l = fma(blk.l, corr, ps);
+            blk.m = mn;
+        }
+
+        template <typename T, int S, int D, int KS, int RS, int STEP>
+        inline void stage_page_rolled(
+            int pg0, int qstart, int base, int L,
+            const device T* kpage, const device T* vpage,
+            const device T* kn, const device T* vn, int dense_stride,
+            threadgroup T* ks, threadgroup T* vs, int first)
+        {
+            constexpr int N = S * D / 4;
+            const bool all_cached = pg0 >= base && pg0 + S <= qstart;
+            #pragma clang loop unroll(disable)
+            for (int idx = first; idx < N; idx += STEP) {
+                vec<T, 4> kv = vec<T, 4>(0), vv = vec<T, 4>(0);
+                const int t = idx / (D / 4), col = (idx % (D / 4)) * 4;
+                if (all_cached) {
+                    kv = reinterpret_cast<const device vec<T, 4>*>(kpage)[idx];
+                    vv = reinterpret_cast<const device vec<T, 4>*>(vpage)[idx];
+                } else {
+                    const int pos = pg0 + t;
+                    if (pos >= base && pos < qstart + L) {
+                        if (pos >= qstart) {
+                            const size_t off = (size_t)(pos - qstart) * dense_stride + col;
+                            kv = *reinterpret_cast<const device vec<T, 4>*>(kn + off);
+                            vv = *reinterpret_cast<const device vec<T, 4>*>(vn + off);
+                        } else {
+                            kv = *reinterpret_cast<const device vec<T, 4>*>(kpage + t * D + col);
+                            vv = *reinterpret_cast<const device vec<T, 4>*>(vpage + t * D + col);
+                        }
+                    }
+                }
+                ks[(col + 0) * KS + t] = kv[0];
+                ks[(col + 1) * KS + t] = kv[1];
+                ks[(col + 2) * KS + t] = kv[2];
+                ks[(col + 3) * KS + t] = kv[3];
+                *reinterpret_cast<threadgroup vec<T, 4>*>(vs + t * RS + col) = vv;
+            }
+        }
+
+        template <int NF, int REL, int DREL, int BIAS, int D, int KS, int RS, bool TREE, typename T, typename PT, typename RT>
+        inline void staged_tile_reg(
+            thread SplitBlock<RT>& blk, thread frag* o,
+            threadgroup const T* ks, threadgroup const T* vs,
+            const device T* qptr, float sc_l2e, int kp0, int qstart, int L,
+            int tdepths, uint qmask, const device PT* proj, uint lane)
+        {
+            const short2 fc = frag_coord(lane);
+            frag s[2] = {make_filled_simdgroup_matrix<float, 8, 8>(0.0f), make_filled_simdgroup_matrix<float, 8, 8>(0.0f)};
+            #pragma clang loop unroll(disable)
+            for (int c = 0; c < NF; c++) {
+                const vec<T, 2> qv = *reinterpret_cast<const device vec<T, 2>*>(qptr + c * 8);
+                frag qc, kt0, kt1;
+                set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                const float2 k0 = float2(*reinterpret_cast<threadgroup const vec<T, 2>*>(ks + (c * 8 + fc.y) * KS + fc.x));
+                set_frag(kt0, k0.x, k0.y); simdgroup_multiply_accumulate(s[0], qc, kt0, s[0]);
+                const float2 k1 = float2(*reinterpret_cast<threadgroup const vec<T, 2>*>(ks + (c * 8 + fc.y) * KS + 8 + fc.x));
+                set_frag(kt1, k1.x, k1.y); simdgroup_multiply_accumulate(s[1], qc, kt1, s[1]);
+            }
+            frag pf[2]; float corr;
+            if (TREE && kp0 + 16 > qstart) {
+                bias_softmax_tree<REL, DREL, BIAS>(blk, s, kp0, qstart, L, tdepths, qmask, proj, lane, pf, corr);
+            } else {
+                bias_softmax_sq<REL, DREL, BIAS>(blk, s, kp0, proj, lane, pf, corr);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < NF; c++) {
+                o[c].thread_elements()[0] *= corr; o[c].thread_elements()[1] *= corr;
+                const float2 v0 = float2(*reinterpret_cast<threadgroup const vec<T, 2>*>(vs + fc.y * RS + c * 8 + fc.x));
+                frag vf0; set_frag(vf0, v0.x, v0.y); simdgroup_multiply_accumulate(o[c], pf[0], vf0, o[c]);
+                const float2 v1 = float2(*reinterpret_cast<threadgroup const vec<T, 2>*>(vs + (fc.y + 8) * RS + c * 8 + fc.x));
+                frag vf1; set_frag(vf1, v1.x, v1.y); simdgroup_multiply_accumulate(o[c], pf[1], vf1, o[c]);
+            }
+        }
+
+        } // namespace ink2
+
+        """#
+
+    /// 64-token half-partition Staged Shared-KV core (`NB = QPT`, `PSUB = 1`, `8,832 B` TG):
+    /// 2x more TGs than 128-tok partitions, zero half-merge barrier, shared coalesced `vec4` K+V staging.
+    static let stagedHalfCore = #"""
+            constexpr int NF = D / 8, HALF = PTOK / 2, KS = S + 2, RS = D + 4, PAGE_EL = D * KS + S * RS;
+            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
+            const int L = TM ? q_shape[1] : q_shape[2];
+            const int QH = TM ? q_shape[2] : q_shape[1];
+            const int KVH = TM ? knew_shape[2] : knew_shape[1];
+            PAGES_DECL
+            const int NQG = (L + QPT - 1) / QPT;
+            const int kvh = threadgroup_position_in_grid.x / NQG, qg = threadgroup_position_in_grid.x % NQG;
+            const int b = threadgroup_position_in_grid.y, hz = threadgroup_position_in_grid.z;
+            const int nhalf = threadgroups_per_grid.z, nrows = threadgroups_per_grid.y, maxp = tables_shape[1];
+            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0 && thread_position_in_grid.z == 0)
+                fence[0] = wfence[0] + 1;
+            const device int32_t* info = rowinfo + b * (TREE ? 12 : 8);
+            const int qstart = info[0], base = info[1], tlen = info[2], window = info[3];
+            const int tdepths = TREE ? info[8] : 0, tmask0 = TREE ? info[9] : 0, tmask1 = TREE ? info[10] : 0;
+            const int i0 = qg * QPT, i1 = min(L, i0 + QPT) - 1;
+            if (HAS_WRITE && hz == 0)
+                ink2::write_new_tokens<T, S, D, 32 * NB, TM>(b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, tlen, qstart, pages, tid);
+            const int bi = (int)sg, qi = i0 + bi;
+            const bool active = qi <= i1;
+            const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
+            const int p = pfirst + (hz >> 1), half_index = hz & 1;
+            ink2::SplitBlock<T> blk;
+            ink2::frag blk_o[NF];
+            ink2::reset_accum<NF>(blk.m, blk.l, blk_o);
+            const short2 fc = ink2::frag_coord(lane);
+            int klo_b = 1, khi_b = 0;
+            uint qmask = 0xFFu;
+            if (active) {
+                const bool present = fc.y < GQA;
+                const int h = kvh * GQA + fc.y;
+                const uint row = present ? ink2::io_row<TM>(b, h, qi, QH, L) : 0u;
+                const int qd = TREE ? ink2::tree_depth(tdepths, qi) : qi;
+                blk.qpos = present ? qstart + qd : -1;
+                blk.lo = present ? ink2::lowest_key(qstart + qd, base, window) : 0;
+                blk.qpos_first = qstart + qd; blk.same_qpos = true;
+                if constexpr (TREE) { qmask = present ? ink2::tree_mask(tmask0, tmask1, qi) : 0u; }
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 2; c++) {
+                    const int t = c * 8 + fc.x;
+                    blk.r[c] = (BIAS == 1 && present)
+                        ? vec<T, 2>(t < DREL ? rel[(size_t)row * DREL + t] : T(0),
+                                    t + 1 < DREL ? rel[(size_t)row * DREL + t + 1] : T(0))
+                        : vec<T, 2>(T(0));
+                }
+                klo_b = max(p * PTOK + half_index * HALF, ink2::lowest_key(qstart + qd, base, window));
+                khi_b = min(p * PTOK + (half_index + 1) * HALF - 1, qstart + qi);
+            }
+            const int klo_g = max(p * PTOK + half_index * HALF, ink2::lowest_key(TREE ? qstart : (qstart + i0), base, window));
+            const int khi_g = min(p * PTOK + (half_index + 1) * HALF - 1, qstart + i1);
+            const device T* qptr = (active && fc.y < GQA) ? q + (size_t)ink2::io_row<TM>(b, kvh * GQA + fc.y, qi, QH, L) * D + fc.x : q + fc.x;
+            const float sc_l2e = as_type<float>(info[4]);
+            threadgroup T kv_buf[PAGE_EL];
+            threadgroup T* ks = kv_buf;
+            threadgroup T* vs = ks + D * KS;
+            const device int32_t* table = tables + (size_t)b * maxp;
+            const size_t head = (size_t)kvh * S * D;
+            const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
+            const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
+            const int dense_stride = TM ? KVH * D : D;
+            if (klo_g <= khi_g) {
+                const int kp_beg = (klo_g / S) * S, kp_end = (khi_g / S) * S;
+                for (int kp0 = kp_beg; kp0 <= kp_end; kp0 += S) {
+                    if (kp0 != kp_beg) threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const int page = ink2::page_of(table, kp0, S, tlen, qstart, base);
+                    ink2::stage_page_rolled<T, S, D, KS, RS, 32 * NB>(
+                        kp0, qstart, base, L, pages.key_page(page) + head, pages.value_page(page) + head,
+                        kn, vn, dense_stride, ks, vs, (int)tid);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (active && klo_b <= khi_b && kp0 + S - 1 >= klo_b && kp0 <= khi_b) {
+                        ink2::staged_tile_reg<NF, REL, DREL, BIAS, D, KS, RS, TREE>(blk, blk_o, ks, vs, qptr, sc_l2e, kp0, qstart, L, tdepths, qmask, proj, lane);
+                    }
+                }
+            }
+        """#
+
+    /// 64-token half-partition Staged Shared-KV Split (`98 GPR / 0 B spill / 8,832 B TG` on `g17s`).
+    static let stagedHalfSplitBody = stagedHalfCore + "\n" + #"""
+            if (active && blk.qpos >= 0) {
+                const int h = kvh * GQA + fc.y;
+                const size_t slots = (size_t)nrows * QH * L * nhalf;
+                const size_t slot = (((size_t)b * QH + h) * L + qi) * nhalf + hz;
+                device float* dst = partials + slot * D;
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    *reinterpret_cast<device float2*>(dst + c * 8 + fc.x) =
+                        float2(blk_o[c].thread_elements()[0], blk_o[c].thread_elements()[1]);
+                }
+                if (fc.x == 0) *reinterpret_cast<device float2*>(partials + slots * D + slot * 2) = float2(blk.m, blk.l);
+            }
+        """#
+
+    /// 64-token half-partition Staged Shared-KV Fused (`113 GPR / 0 B spill / 8,832 B TG`, 1 dispatch).
+    static let stagedHalfFusedBody = stagedHalfCore + "\n" + #"""
+            const int total_groups = nrows * (int)threadgroups_per_grid.x;
+            const int gid = b * (int)threadgroups_per_grid.x + (int)threadgroup_position_in_grid.x;
+            const size_t grp_slots = (size_t)(QPT * GQA) * nhalf;
+            device coherent(device) float* wcoh = reinterpret_cast<device coherent(device) float*>(work);
+            device coherent(device) float* vbase = wcoh + (size_t)gid * grp_slots * D;
+            device coherent(device) float* mlbase = wcoh + (size_t)total_groups * grp_slots * D + (size_t)gid * grp_slots * 2;
+            if (active && blk.qpos >= 0) {
+                const size_t sidx = (size_t)(bi * GQA + fc.y) * nhalf + hz;
+                device coherent(device) float* dst = vbase + sidx * D;
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    *reinterpret_cast<device coherent(device) float2*>(dst + c * 8 + fc.x) =
+                        float2(blk_o[c].thread_elements()[0], blk_o[c].thread_elements()[1]);
+                }
+                if (fc.x == 0) *reinterpret_cast<device coherent(device) float2*>(mlbase + sidx * 2) = float2(blk.m, blk.l);
+            }
+            threadgroup uint* arrival = reinterpret_cast<threadgroup uint*>(kv_buf);
+            device atomic_uint* counter = reinterpret_cast<device atomic_uint*>(counters) + gid;
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                arrival[0] = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (arrival[0] != uint(nhalf - 1)) return;
+            threadgroup_barrier(mem_flags::mem_device);
+            if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
+            constexpr int EPT = D / 32;
+            const int e_pairs = (i1 - i0 + 1) * GQA;
+            for (int pair = (int)sg; pair < e_pairs; pair += NB) {
+                const int i = i0 + pair / GQA, h = kvh * GQA + pair % GQA;
+                const int qpos = TREE ? (qstart + ink2::tree_depth(tdepths, i)) : (qstart + i);
+                const int lo = ink2::lowest_key(qpos, base, window);
+                const int pbeg = lo / PTOK - pfirst, np = (TREE ? (qstart + i) : qpos) / PTOK - lo / PTOK + 1;
+                const size_t s0 = (size_t)pair * nhalf + (size_t)(pbeg * 2);
+                const float sink_val = float(sinks[ink2::io_row<TM>(b, h, i, QH, L)]);
+                float pm = -FLT_MAX, pl = 0.0f;
+                if ((int)lane < np * 2) {
+                    const float2 ml = *reinterpret_cast<const device coherent(device) float2*>(mlbase + (s0 + (size_t)lane) * 2);
+                    pm = ml.x; pl = ml.y;
+                }
+                float m = -FLT_MAX, l = 0.0f;
+                vec<float, EPT> o = vec<float, EPT>(0.0f);
+                const int limit = min(np, FUSED_PARTS);
+                #pragma clang loop unroll(disable)
+                for (int ki = 0; ki < limit; ki++) {
+                    const vec<float, EPT> pv0 = *(reinterpret_cast<const device coherent(device) vec<float, EPT>*>(
+                        vbase + (s0 + (size_t)(ki * 2)) * D) + lane);
+                    const vec<float, EPT> pv1 = *(reinterpret_cast<const device coherent(device) vec<float, EPT>*>(
+                        vbase + (s0 + (size_t)(ki * 2 + 1)) * D) + lane);
+                    float pm0 = simd_shuffle(pm, ushort(ki * 2)), pl0 = simd_shuffle(pl, ushort(ki * 2));
+                    float a0, b0;
+                    ink2::merge_partition_scalars(pm0, pl0, simd_shuffle(pm, ushort(ki * 2 + 1)), simd_shuffle(pl, ushort(ki * 2 + 1)), a0, b0);
+                    const vec<float, EPT> pv = fma(pv1, b0, pv0 * a0);
+                    float a, w;
+                    ink2::merge_partition_scalars(m, l, pm0, pl0, a, w);
+                    o = fma(pv, w, o * a);
+                }
+                const float2 f = ink2::sink_factors(m, l, sink_val);
+                vec<T, EPT> ov;
+                _Pragma("clang loop unroll(full)")
+                for (int e = 0; e < EPT; e++) ov[e] = T(ink2::finish_value(o[e], f));
+                *(reinterpret_cast<device vec<T, EPT>*>(out + ((size_t)(b * L + i) * QH + h) * D) + lane) = ov;
+            }
+        """#
+
+    /// 128-token Staged Shared-KV Fused (`PSUB = 2`, `NB = QPT`, `QPT <= 6`, `121 GPR / 0 B spill`, 1 dispatch).
+    static let stagedFusedBody = #"""
+            constexpr int NF = D / 8, HALF = PTOK / 2, KS = S + 2, RS = D + 4, PAGE_EL = D * KS + S * RS;
+            constexpr int HOLD = (NF * 2 + 2) * 32;
+            constexpr int KV_FLOATS = 2 * ((PAGE_EL * int(sizeof(T)) + 3) / 4);
+            constexpr int SH_FLOATS = KV_FLOATS > (NB * HOLD) ? KV_FLOATS : (NB * HOLD);
+            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, tid = thread_position_in_threadgroup.x;
+            const int L = TM ? q_shape[1] : q_shape[2];
+            const int QH = TM ? q_shape[2] : q_shape[1];
+            const int KVH = TM ? knew_shape[2] : knew_shape[1];
+            PAGES_DECL
+            const int NQG = (L + QPT - 1) / QPT;
+            const int kvh = threadgroup_position_in_grid.x / NQG, qg = threadgroup_position_in_grid.x % NQG;
+            const int b = threadgroup_position_in_grid.y, z = threadgroup_position_in_grid.z;
+            const int maxparts = threadgroups_per_grid.z, nrows = threadgroups_per_grid.y, maxp = tables_shape[1];
+            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0 && thread_position_in_grid.z == 0)
+                fence[0] = wfence[0] + 1;
+            const device int32_t* info = rowinfo + b * (TREE ? 12 : 8);
+            const int qstart = info[0], base = info[1], tlen = info[2], window = info[3];
+            const int tdepths = TREE ? info[8] : 0, tmask0 = TREE ? info[9] : 0, tmask1 = TREE ? info[10] : 0;
+            const int i0 = qg * QPT, i1 = min(L, i0 + QPT) - 1;
+            if (HAS_WRITE && z == 0)
+                ink2::write_new_tokens<T, S, D, 32 * NB * 2, TM>(b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, tlen, qstart, pages, tid);
+            const int bi = (int)sg % NB, half_index = (int)sg / NB, qi = i0 + bi;
+            const bool active = qi <= i1;
+            const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK, p = pfirst + z;
+            ink2::SplitBlock<T> blk;
+            ink2::frag blk_o[NF];
+            ink2::reset_accum<NF>(blk.m, blk.l, blk_o);
+            const short2 fc = ink2::frag_coord(lane);
+            int klo_b = 1, khi_b = 0;
+            uint qmask = 0xFFu;
+            if (active) {
+                const bool present = fc.y < GQA;
+                const int h = kvh * GQA + fc.y;
+                const uint row = present ? ink2::io_row<TM>(b, h, qi, QH, L) : 0u;
+                const int qd = TREE ? ink2::tree_depth(tdepths, qi) : qi;
+                blk.qpos = present ? qstart + qd : -1;
+                blk.lo = present ? ink2::lowest_key(qstart + qd, base, window) : 0;
+                blk.qpos_first = qstart + qd; blk.same_qpos = true;
+                if constexpr (TREE) { qmask = present ? ink2::tree_mask(tmask0, tmask1, qi) : 0u; }
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 2; c++) {
+                    const int t = c * 8 + fc.x;
+                    blk.r[c] = (BIAS == 1 && present)
+                        ? vec<T, 2>(t < DREL ? rel[(size_t)row * DREL + t] : T(0),
+                                    t + 1 < DREL ? rel[(size_t)row * DREL + t + 1] : T(0))
+                        : vec<T, 2>(T(0));
+                }
+                klo_b = max(p * PTOK + half_index * HALF, ink2::lowest_key(qstart + qd, base, window));
+                khi_b = min(p * PTOK + (half_index + 1) * HALF - 1, qstart + qi);
+            }
+            const int klo_g = max(p * PTOK + half_index * HALF, ink2::lowest_key(TREE ? qstart : (qstart + i0), base, window));
+            const int khi_g = min(p * PTOK + (half_index + 1) * HALF - 1, qstart + i1);
+            const device T* qptr = (active && fc.y < GQA) ? q + (size_t)ink2::io_row<TM>(b, kvh * GQA + fc.y, qi, QH, L) * D + fc.x : q + fc.x;
+            const float sc_l2e = as_type<float>(info[4]);
+            threadgroup float shared_raw[SH_FLOATS];
+            threadgroup T* ks = reinterpret_cast<threadgroup T*>(shared_raw) + half_index * PAGE_EL;
+            threadgroup T* vs = ks + D * KS;
+            const device int32_t* table = tables + (size_t)b * maxp;
+            const size_t head = (size_t)kvh * S * D;
+            const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
+            const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
+            const int dense_stride = TM ? KVH * D : D;
+            for (int step = 0; step < 4; step++) {
+                const int kp0 = p * PTOK + half_index * HALF + step * S;
+                const bool need = (klo_g <= khi_g && kp0 + S - 1 >= klo_g && kp0 <= khi_g);
+                if (step != 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (need) {
+                    const int page = ink2::page_of(table, kp0, S, tlen, qstart, base);
+                    ink2::stage_page_rolled<T, S, D, KS, RS, 32 * NB>(
+                        kp0, qstart, base, L, pages.key_page(page) + head, pages.value_page(page) + head,
+                        kn, vn, dense_stride, ks, vs, bi * 32 + (int)lane);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (need && active && klo_b <= khi_b && kp0 + S - 1 >= klo_b && kp0 <= khi_b) {
+                    ink2::staged_tile_reg<NF, REL, DREL, BIAS, D, KS, RS, TREE>(blk, blk_o, ks, vs, qptr, sc_l2e, kp0, qstart, L, tdepths, qmask, proj, lane);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup float* xfer = shared_raw + bi * HOLD;
+            if (half_index == 1 && active) {
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    xfer[(c * 2) * 32 + lane] = blk_o[c].thread_elements()[0];
+                    xfer[(c * 2 + 1) * 32 + lane] = blk_o[c].thread_elements()[1];
+                }
+                xfer[(NF * 2) * 32 + lane] = blk.m; xfer[(NF * 2 + 1) * 32 + lane] = blk.l;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (half_index == 0 && active) {
+                float ma, mw;
+                ink2::merge_partition_scalars(blk.m, blk.l, xfer[(NF * 2) * 32 + lane], xfer[(NF * 2 + 1) * 32 + lane], ma, mw);
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    blk_o[c].thread_elements()[0] = ink2::merge_value(blk_o[c].thread_elements()[0], xfer[(c * 2) * 32 + lane], ma, mw);
+                    blk_o[c].thread_elements()[1] = ink2::merge_value(blk_o[c].thread_elements()[1], xfer[(c * 2 + 1) * 32 + lane], ma, mw);
+                }
+            }
+            const int total_groups = nrows * (int)threadgroups_per_grid.x;
+            const int gid = b * (int)threadgroups_per_grid.x + (int)threadgroup_position_in_grid.x;
+            const size_t grp_slots = (size_t)(QPT * GQA) * maxparts;
+            device coherent(device) float* wcoh = reinterpret_cast<device coherent(device) float*>(work);
+            device coherent(device) float* vbase = wcoh + (size_t)gid * grp_slots * D;
+            device coherent(device) float* mlbase = wcoh + (size_t)total_groups * grp_slots * D + (size_t)gid * grp_slots * 2;
+            if (half_index == 0 && active && blk.qpos >= 0) {
+                const size_t sidx = (size_t)(bi * GQA + fc.y) * maxparts + z;
+                device coherent(device) float* dst = vbase + sidx * D;
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    *reinterpret_cast<device coherent(device) float2*>(dst + c * 8 + fc.x) =
+                        float2(blk_o[c].thread_elements()[0], blk_o[c].thread_elements()[1]);
+                }
+                if (fc.x == 0) *reinterpret_cast<device coherent(device) float2*>(mlbase + sidx * 2) = float2(blk.m, blk.l);
+            }
+            threadgroup uint* arrival = reinterpret_cast<threadgroup uint*>(shared_raw);
+            device atomic_uint* counter = reinterpret_cast<device atomic_uint*>(counters) + gid;
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                arrival[0] = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (arrival[0] != uint(maxparts - 1)) return;
+            threadgroup_barrier(mem_flags::mem_device);
+            if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
+            constexpr int TPP = 16, EPT = D / TPP, V4 = EPT / 4, SUBS = (32 * NB * 2) / TPP;
+            const int sub_id = (int)tid / TPP, sub_lane = (int)tid % TPP;
+            const ushort sg_base = ushort((int)lane & ~(TPP - 1));
+            const int e_pairs = (i1 - i0 + 1) * GQA;
+            for (int pair = sub_id; pair < e_pairs; pair += SUBS) {
+                const int i = i0 + pair / GQA, h = kvh * GQA + pair % GQA;
+                const int qpos = TREE ? (qstart + ink2::tree_depth(tdepths, i)) : (qstart + i);
+                const int lo = ink2::lowest_key(qpos, base, window);
+                const int pbeg = lo / PTOK - pfirst, np = (TREE ? (qstart + i) : qpos) / PTOK - lo / PTOK + 1;
+                const size_t s0 = (size_t)pair * maxparts + pbeg;
+                const float sink_val = float(sinks[ink2::io_row<TM>(b, h, i, QH, L)]);
+                float pm = -FLT_MAX, pl = 0.0f;
+                if (sub_lane < np) {
+                    const float2 ml = *reinterpret_cast<const device coherent(device) float2*>(mlbase + (s0 + (size_t)sub_lane) * 2);
+                    pm = ml.x; pl = ml.y;
+                }
+                float m = -FLT_MAX, l = 0.0f;
+                float4 o[V4]; _Pragma("clang loop unroll(full)") for (int v = 0; v < V4; v++) o[v] = float4(0.0f);
+                const int limit = min(np, FUSED_PARTS);
+                #pragma clang loop unroll(disable)
+                for (int ki = 0; ki < limit; ki++) {
+                    const device coherent(device) float4* psrc =
+                        reinterpret_cast<const device coherent(device) float4*>(vbase + (s0 + (size_t)ki) * D) + sub_lane;
+                    const ushort src_lane = sg_base + ushort(ki);
+                    float a, w;
+                    ink2::merge_partition_scalars(m, l, simd_shuffle(pm, src_lane), simd_shuffle(pl, src_lane), a, w);
+                    _Pragma("clang loop unroll(full)")
+                    for (int v = 0; v < V4; v++) o[v] = fma(psrc[v * TPP], w, o[v] * a);
+                }
+                const float2 f = ink2::sink_factors(m, l, sink_val);
+                device vec<T, 4>* orow = reinterpret_cast<device vec<T, 4>*>(out + ((size_t)(b * L + i) * QH + h) * D) + sub_lane;
+                _Pragma("clang loop unroll(full)")
+                for (int v = 0; v < V4; v++) {
+                    orow[v * TPP] = vec<T, 4>(
+                        T(ink2::finish_value(o[v].x, f)), T(ink2::finish_value(o[v].y, f)),
+                        T(ink2::finish_value(o[v].z, f)), T(ink2::finish_value(o[v].w, f)));
+                }
+            }
         """#
 
     /// Neural-accelerator helpers of the prefill kernel (MetalPerformancePrimitives

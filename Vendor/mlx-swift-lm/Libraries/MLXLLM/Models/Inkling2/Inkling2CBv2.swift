@@ -176,7 +176,13 @@ final class Inkling2EngineStepState: Inkling2StepState {
             positions = positionIds.dtype == .int32 ? positionIds : positionIds.asType(.int32)
         } else if rowOffsets.count == 1 {
             let b0 = rowOffsets[0]
-            positions = MLXArray((0 ..< length).map { Int32(b0 + $0) }, [1, length])
+            if let fork = CBv2MTPTreeVerifyScope.currentDeviceFork, length == 3 {
+                let lin = MLXArray([Int32(b0), Int32(b0 + 1), Int32(b0 + 2)], [1, 3])
+                let frk = MLXArray([Int32(b0), Int32(b0 + 1), Int32(b0 + 1)], [1, 3])
+                positions = which(fork.reshaped(1, 1) .!= Int32(0), frk, lin)
+            } else {
+                positions = MLXArray((0 ..< length).map { Int32(b0 + $0) }, [1, length])
+            }
         } else {
             positions = MLXArray(rowOffsets.flatMap { o in (0 ..< length).map { Int32(o + $0) } }, [rowOffsets.count, length])
         }
