@@ -363,6 +363,56 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         pool.drainDeferredFrees()
     }
 
+    /// True when a chained verify successor writing up to `adding` additional
+    /// optimistic slots can safely execute inside the open speculative window
+    /// without exceeding `maxLength`, `reservedPages`, or ring headroom.
+    func canChainSpeculativeWrite(adding n: Int) -> Bool {
+        guard !released, n > 0, !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            let base = speculativeBase, absoluteOffset >= frozenHighWater,
+            absoluteOffset + n <= maxLength,
+            absoluteOffset + n - base <= speculativeHeadroom
+        else { return false }
+        let pageSize = pool.config.pageSize
+        if let ring = ringPages {
+            let ringTokens = ring * pageSize
+            let oldestAttendable = absoluteOffset - retainedCount
+            guard absoluteOffset + n - ringTokens <= oldestAttendable else { return false }
+            if let w = windowSize, n + w - 1 > ringTokens { return false }
+            return ring <= reservedPages
+        }
+        let neededPages = (absoluteOffset + n + pageSize - 1) / pageSize
+        return neededPages <= reservedPages
+    }
+
+    /// Commit `committedCount` tokens from the finished predecessor round while
+    /// keeping the speculative transaction open for the already-launched chained
+    /// successor, rewinding `absoluteOffset` by `rejectedPrevious` so it matches
+    /// the successor's true end frontier `(base + committedCount + successorWidth)`.
+    func advanceSpeculativeChain(committedCount: Int, rejectedPrevious: Int) {
+        guard let base = speculativeBase else {
+            preconditionFailure("[PagedSequenceKV] advanceSpeculativeChain without active speculativeBase")
+        }
+        precondition(committedCount > 0 && rejectedPrevious >= 0)
+        let newBase = base + committedCount
+        let newOffset = absoluteOffset - rejectedPrevious
+        precondition(
+            newOffset >= newBase && newOffset >= frozenHighWater,
+            "[PagedSequenceKV] invalid chained advance (\(absoluteOffset) - \(rejectedPrevious) vs \(newBase))")
+        speculativeBase = newBase
+        absoluteOffset = newOffset
+        if ringPages == nil && rejectedPrevious > 0 {
+            // Neither the finished predecessor nor the in-flight chained
+            // successor touches any position >= newOffset, so trailing pages
+            // past keepPages are strictly untouched and safe to return.
+            let keepPages = (absoluteOffset + pool.config.pageSize - 1) / pool.config.pageSize
+            if keepPages < table.count {
+                pool.freePages(group: groupKey, pages: table[keepPages...].reversed())
+                table.removeSubrange(keepPages...)
+                tableVersion += 1
+            }
+        }
+    }
+
     /// Trap before a transaction writes further past its base than the ring
     /// can absorb.
     ///

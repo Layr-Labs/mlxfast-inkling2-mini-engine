@@ -24,6 +24,9 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
     /// within one engine (each call depends on the one before) and not across
     /// engines, so engines never share a plan. Guarded by `lock`.
     private var plans: [PlanKey: Inkling2PagedAttention.Plan] = [:]
+    /// Two alternating fused workspaces per engine for zero-bubble chained MTP
+    /// verify (so in-flight round `t` and chained `t+1` never alias buffers).
+    private var chainedWorkspaces: [ObjectIdentifier: [Inkling2PagedAttention.FusedWorkspace]] = [:]
     /// Live plans kept: two per engine per step, so a few engines fit.
     static let planCapacity = 16
 
@@ -72,17 +75,37 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let engine = paged.poolIdentity
         let output = paged.attendWithModelKernel(
             keys: inputs.keys, values: inputs.values,
-            // Fuse K/V page writes directly into the prefill kernel when the
-            // chunk does not wrap over attended ring history. Calls on the
-            // prefill kernel take no buckets: past the binding limit they read
-            // a gathered copy and scatter behind the fence.
-            fusedWriteTokens: inputs.isPrefill ? l : Inkling2PagedAttention.splitMaximumQueries,
+            // Prompt chunks fuse K/V page writes into the NAX prefill attention
+            // kernel (eliminating 48 scatter launches and 48 MB writes). Non-NAX
+            // paths keep the cache's write path above splitMaximumQueries so
+            // large prompts never fall into sequential HAS_WRITE.
+            fusedWriteTokens: prefillKernel ? l : Inkling2PagedAttention.splitMaximumQueries,
             bucketing: prefillKernel ? nil : bucketing
         ) { pages in
             precondition(pages.window == inputs.window, "Inkling2 slot \(slot): window mismatch")
-            let plan = self.plan(
-                engine: engine, pages.rows, queries: l, window: pages.window,
-                scale: inputs.scale)
+            let plan: Inkling2PagedAttention.Plan
+            if let ctx = CBv2ChainedVerifyContext.current {
+                let directStorage: Bool
+                switch pages.storage {
+                case .slab, .segments: directStorage = true
+                case .segmentBuckets: directStorage = false
+                }
+                if pages.writesTokens, directStorage, pages.rows.count == 1 {
+                    plan = self.chainedPlan(
+                        engine: engine, ctx: ctx, row: pages.rows[0], queries: l,
+                        window: pages.window, scale: inputs.scale)
+                    ctx.dynamicAttendCalls += 1
+                } else {
+                    ctx.unsupported = true
+                    plan = self.plan(
+                        engine: engine, pages.rows, queries: l, window: pages.window,
+                        scale: inputs.scale)
+                }
+            } else {
+                plan = self.plan(
+                    engine: engine, pages.rows, queries: l, window: pages.window,
+                    scale: inputs.scale)
+            }
             let cache: Inkling2PagedAttention.PagedKV
             switch pages.storage {
             case .slab(let k, let v):
@@ -111,6 +134,71 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             return (result.output, result.writeFence)
         }
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+    }
+
+    public func attendGated(
+        slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
+        _ inputs: Inkling2AttentionInputs, gate: MLXArray
+    ) -> MLXArray? {
+        guard Inkling2Fused.active, let paged = cache as? PagedLayerCache else { return nil }
+        let (b, l) = (inputs.queries.dim(0), inputs.queries.dim(2))
+        let width = inputs.queries.dim(1) * inputs.queries.dim(3)
+        guard gate.shape == [b, l, width], gate.dtype == inputs.queries.dtype else { return nil }
+        let keys = inputs.keys.transposed(0, 2, 1, 3)
+        let prefillKernel =
+            Self.kernel(
+                queries: l, prefill: inputs.isPrefill, writes: false, dtype: keys.dtype,
+                headDim: keys.dim(3), relativeWidth: inputs.relativeProjection.dim(0),
+                window: inputs.window) == .prefill
+        guard prefillKernel else { return nil }
+        let queries = inputs.queries.transposed(0, 2, 1, 3)
+        let values = inputs.values.transposed(0, 2, 1, 3)
+        let sinks = inputs.sinks.transposed(0, 2, 1)
+        let engine = paged.poolIdentity
+        var fusedApplied = false
+        let output = paged.attendWithModelKernel(
+            keys: inputs.keys, values: inputs.values,
+            fusedWriteTokens: (inputs.isPrefill || l > Inkling2PagedAttention.splitMaximumQueries)
+                ? l : Inkling2PagedAttention.splitMaximumQueries,
+            bucketing: nil
+        ) { pages in
+            precondition(pages.window == inputs.window, "Inkling2 slot \(slot): window mismatch")
+            let plan = self.plan(
+                engine: engine, pages.rows, queries: l, window: pages.window,
+                scale: inputs.scale)
+            let pagedKV: Inkling2PagedAttention.PagedKV
+            let canGate: Bool
+            switch pages.storage {
+            case .slab(let k, let v):
+                pagedKV = .init(
+                    keys: k, values: v, tables: pages.tables, writeFence: pages.writeFence)
+                canGate = true
+            case .segments(let segments):
+                pagedKV = .init(
+                    segments: segments, tables: pages.tables, writeFence: pages.writeFence)
+                canGate = segments.count <= Inkling2PagedAttention.fusedMaximumSegmentBindings
+            case .segmentBuckets(let buckets):
+                pagedKV = .init(
+                    buckets: buckets.map {
+                        .init(
+                            segments: $0.segments, ranges: $0.ranges, items: $0.items,
+                            itemCount: $0.itemCount)
+                    }, tables: pages.tables, writeFence: pages.writeFence)
+                canGate = false
+            }
+            fusedApplied = canGate
+            let result = Inkling2PagedAttention.attend(
+                queries: queries, newKeys: keys, newValues: values,
+                relativeStates: inputs.relativeStates, proj: inputs.relativeProjection,
+                sinks: sinks, cache: pagedKV, plan: plan, write: pages.writesTokens,
+                layout: .tokenMajor, kernel: .prefill, outputGate: canGate ? gate : nil)
+            return (result.output, result.writeFence)
+        }
+        guard let output else { return MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype) }
+        return fusedApplied
+            ? output
+            : (Inkling2StageFusion.outputGate(output, gate: gate)
+                ?? Inkling2Fused.outputGate(output, gate: gate))
     }
 
     /// Prefill chunks run on the neural accelerators when the GPU has them:
@@ -142,6 +230,42 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
     /// Sliding layers' prefill on the accelerators too (their 1,024-key window
     /// needs the relative bias on every tile).
     static let slidingPrefillOnAccelerators = true
+
+    private func chainedPlan(
+        engine: ObjectIdentifier, ctx: CBv2ChainedVerifyContext, row: CBv2ModelAttentionPages.Row,
+        queries: Int, window: Int?, scale: Float
+    ) -> Inkling2PagedAttention.Plan {
+        var hasher = Hasher()
+        hasher.combine(row.base)
+        hasher.combine(row.tableLength)
+        hasher.combine(window)
+        hasher.combine(scale.bitPattern)
+        let key = hasher.finalize()
+        if let cached = ctx.cachedPlans[key] as? Inkling2PagedAttention.Plan {
+            return cached
+        }
+        let ws: Inkling2PagedAttention.FusedWorkspace = lock.withLock {
+            let pair = chainedWorkspaces[engine] ?? {
+                let made = [
+                    Inkling2PagedAttention.FusedWorkspace(),
+                    Inkling2PagedAttention.FusedWorkspace(),
+                ]
+                if chainedWorkspaces.count >= Self.planCapacity {
+                    chainedWorkspaces.removeAll(keepingCapacity: true)
+                }
+                chainedWorkspaces[engine] = made
+                return made
+            }()
+            return pair[ctx.workspaceSlot & 1]
+        }
+        let made = Inkling2PagedAttention.Plan(
+            baseRow: .init(
+                queryStart: ctx.baseQueryStart, base: row.base, tableLength: row.tableLength),
+            queries: queries, window: window, scale: scale,
+            deltaRowInfo: ctx.deltaRowInfo, maxDelta: ctx.maxDelta, workspace: ws)
+        ctx.cachedPlans[key] = made
+        return made
+    }
 
     private func plan(
         engine: ObjectIdentifier, _ rows: [CBv2ModelAttentionPages.Row], queries: Int,

@@ -29,6 +29,10 @@ enum Inkling2MoEPrefill {
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
 
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_AUTOTUNE=0` disables the one-time M5 Max
+    /// tile micro-autotuner and keeps `adaptiveTile` unchanged.
+    static let autotuneEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_AUTOTUNE")
+
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
 
@@ -50,13 +54,24 @@ enum Inkling2MoEPrefill {
         var columnGroups = 2
         /// Padding of each weight-tile row in threadgroup memory (elements).
         var padding = 8
+        /// Double-buffer `ws` in threadgroup memory (false uses register-prefetched single buffer).
+        var doubleBuffer = true
+        /// Stage `x` rows cooperatively in threadgroup memory (`xs[BM][BK + PAD]`).
+        var stageX = false
 
         var threads: Int { 32 * rowGroups * columnGroups }
+
+        var tgBytes: Int {
+            let ldw = depth + padding
+            let wBytes = (doubleBuffer ? 2 : 1) * columns * ldw * 2
+            let xBytes = stageX ? (rows * ldw * 2 + rows * 4) : 0
+            return wBytes + xBytes
+        }
 
         var valid: Bool {
             rows % (16 * rowGroups) == 0 && columns % (32 * columnGroups) == 0
                 && depth % 32 == 0 && depth >= 32 && padding % 8 == 0
-                && threads <= 1024 && 2 * columns * (depth + padding) * 2 <= 32 * 1024
+                && threads <= 1024 && tgBytes <= 32 * 1024
         }
     }
 
@@ -68,10 +83,11 @@ enum Inkling2MoEPrefill {
     static func parseEnvTile(_ name: String) -> Tile? {
         let raw = ProcessInfo.processInfo.environment[name]
         let v = raw?.split(separator: ",").compactMap { Int($0) } ?? []
-        guard v.count == 6 else { return nil }
+        guard v.count == 6 || v.count == 8 else { return nil }
         let tile = Tile(
             rows: v[0], columns: v[1], depth: v[2], rowGroups: v[3], columnGroups: v[4],
-            padding: v[5])
+            padding: v[5], doubleBuffer: v.count == 8 ? (v[6] != 0) : true,
+            stageX: v.count == 8 ? (v[7] != 0) : false)
         return tile.valid ? tile : nil
     }
 
@@ -265,24 +281,183 @@ enum Inkling2MoEPrefill {
         return (out[0], out[1])
     }
 
+    /// Candidate tiles raced against `#234`'s `adaptiveTile` (cand 0) on the runtime M5 Max GPU:
+    /// low-GPR (`<= 60 GPR / 0 B spill`), high-occupancy (`2-3 TGs/core`) `BK = 32` tiles plus `smallTile`.
+    static let autotuneCandidates: [Tile] = [
+        adaptiveTile,
+        smallTile,
+        Tile(rows: 48, columns: 128, depth: 32, rowGroups: 3, columnGroups: 4, padding: 8, doubleBuffer: false, stageX: true),
+        Tile(rows: 48, columns: 128, depth: 32, rowGroups: 3, columnGroups: 4, padding: 8, doubleBuffer: false, stageX: false),
+        Tile(rows: 32, columns: 128, depth: 32, rowGroups: 2, columnGroups: 4, padding: 8, doubleBuffer: false, stageX: true),
+        Tile(rows: 32, columns: 128, depth: 32, rowGroups: 2, columnGroups: 4, padding: 8, doubleBuffer: false, stageX: false),
+        Tile(rows: 48, columns: 64, depth: 32, rowGroups: 3, columnGroups: 2, padding: 8, doubleBuffer: true, stageX: false),
+        Tile(rows: 32, columns: 64, depth: 32, rowGroups: 2, columnGroups: 2, padding: 8, doubleBuffer: true, stageX: false),
+    ]
+
+    /// One-time load/warmup cold-DRAM M5 Max GPU micro-autotuner: races
+    /// `autotuneCandidates` on a real-shape `L = 512` synthetic prefill batch
+    /// against `adaptiveTile`, verifies exact bit equality, and caches the
+    /// median-fastest tile per `(format, hidden, intermediate, experts, topK)`.
+    final class TileAutotuner: @unchecked Sendable {
+        struct CacheKey: Hashable {
+            let format: Int
+            let hidden: Int
+            let intermediate: Int
+            let experts: Int
+            let topK: Int
+        }
+
+        private let lock = NSLock()
+        private var cache: [CacheKey: Tile] = [:]
+
+        func resolve(
+            gateUp: Bank, down: Bank, topK: Int, dtype: DType, gateCap: Float, upCap: Float
+        ) -> Tile {
+            let key = CacheKey(
+                format: gateUp.formatCode, hidden: gateUp.inputs,
+                intermediate: gateUp.outputs / 2, experts: gateUp.experts, topK: topK)
+            if let hit = lock.withLock({ cache[key] }) { return hit }
+            let chosen = benchmark(
+                gateUp: gateUp, down: down, topK: topK, dtype: dtype,
+                gateCap: gateCap, upCap: upCap)
+            return lock.withLock {
+                if let existing = cache[key] { return existing }
+                cache[key] = chosen
+                return chosen
+            }
+        }
+
+        private func benchmark(
+            gateUp: Bank, down: Bank, topK: Int, dtype: DType, gateCap: Float, upCap: Float
+        ) -> Tile {
+            let synthRows = 512
+            let hidden = gateUp.inputs
+            let experts = gateUp.experts
+            let candidates = Inkling2MoEPrefill.autotuneCandidates.filter {
+                Inkling2MoEPrefill.covers(
+                    rows: synthRows, hidden: hidden, dtype: dtype, topK: topK,
+                    gateUp: gateUp, down: down, tile: $0)
+            }
+            guard candidates.count > 1 else { return Inkling2MoEPrefill.adaptiveTile }
+
+            var idxVals = [UInt32](repeating: 0, count: synthRows * topK)
+            var rng: UInt64 = 0x9E37_79B9_7F4A_7C15
+            for r in 0 ..< synthRows {
+                var used = [UInt32]()
+                used.reserveCapacity(topK)
+                while used.count < topK {
+                    rng = rng &* 6364136223846793005 &+ 1442695040888963407
+                    let e = UInt32((rng >> 33) % UInt64(experts))
+                    if !used.contains(e) { used.append(e) }
+                }
+                for s in 0 ..< topK { idxVals[r * topK + s] = used[s] }
+            }
+            let flatIndices = MLXArray(idxVals)
+            let xSynth = sin(
+                (MLXArray(0 ..< (synthRows * hidden)).asType(.float32) * Float(0.0011)) - Float(0.5)
+            ).asType(dtype).reshaped(synthRows, hidden)
+            eval(flatIndices, xSynth)
+
+            let ref = Inkling2MoEPrefill.runProjected(
+                xSynth, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+                gateCap: gateCap, upCap: upCap, tile: candidates[0], downTile: candidates[0],
+                emitDiagnostics: false)
+            let refOrdered = take(ref.projected, ref.invOrder, axis: 0)
+            eval(refOrdered)
+            let refBits = refOrdered.view(dtype: .uint16)
+
+            var validIndices = [0]
+            for ci in 1 ..< candidates.count {
+                let t = candidates[ci]
+                let res = Inkling2MoEPrefill.runProjected(
+                    xSynth, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+                    gateCap: gateCap, upCap: upCap, tile: t, downTile: t,
+                    emitDiagnostics: false)
+                let ordered = take(res.projected, res.invOrder, axis: 0)
+                eval(ordered)
+                if (ordered.view(dtype: .uint16) .== refBits).all().item(Bool.self) {
+                    validIndices.append(ci)
+                }
+            }
+            guard validIndices.count > 1 else { return candidates[0] }
+
+            let rounds = 3
+            var times = [[UInt64]](repeating: [], count: candidates.count)
+            for _ in 0 ..< rounds {
+                for ci in validIndices {
+                    let t = candidates[ci]
+                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    let out = Inkling2MoEPrefill.runProjected(
+                        xSynth, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+                        gateCap: gateCap, upCap: upCap, tile: t, downTile: t,
+                        emitDiagnostics: false).projected
+                    eval(out)
+                    times[ci].append(DispatchTime.now().uptimeNanoseconds - t0)
+                }
+            }
+            func median(_ xs: [UInt64]) -> UInt64 {
+                let s = xs.sorted()
+                return s[s.count / 2]
+            }
+            let baseMed = median(times[0])
+            var bestIdx = 0
+            var bestMed = baseMed
+            for ci in validIndices where ci != 0 {
+                let m = median(times[ci])
+                if m < bestMed {
+                    bestMed = m
+                    bestIdx = ci
+                }
+            }
+            if bestIdx != 0, Double(bestMed) < Double(baseMed) * 0.99 {
+                return candidates[bestIdx]
+            }
+            return candidates[0]
+        }
+    }
+
+    static let tileAutotuner = TileAutotuner()
+
     /// Runs plan + gate/up + down prefill GEMMs returning `projected` `[R * topK, H]` in sorted
     /// expert order plus `invOrder` mapping token-pair index `i` -> sorted row `slot`.
     static func expertsProjected(
         _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
         gateCap: Float, upCap: Float, tile: Tile
     ) -> (projected: MLXArray, invOrder: MLXArray) {
+        let useTile: Tile
+        if tile == adaptiveTile, autotuneEnabled, tileOverride == nil, envTile == nil,
+            envDownTile == nil, gateUp.experts >= 64, x.dtype == .bfloat16,
+            (gateUp.format == .nvfp4 || gateUp.format == .mxfp8)
+        {
+            useTile = tileAutotuner.resolve(
+                gateUp: gateUp, down: down, topK: topK, dtype: x.dtype,
+                gateCap: gateCap, upCap: upCap)
+        } else {
+            useTile = tile
+        }
         let rows = x.dim(0)
-        let pairs = rows * topK
-        let experts = gateUp.experts
-        let maximumTiles = pairs / tile.rows + min(experts, pairs)
         let downTile: Tile = {
-            if let dt = envDownTile, tileOverride == nil, dt.rows == tile.rows,
+            if let dt = envDownTile, tileOverride == nil, dt.rows == useTile.rows,
                 covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK, gateUp: gateUp, down: down, tile: dt)
             {
                 return dt
             }
-            return tile
+            return useTile
         }()
+        return runProjected(
+            x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+            gateCap: gateCap, upCap: upCap, tile: useTile, downTile: downTile,
+            emitDiagnostics: true)
+    }
+
+    static func runProjected(
+        _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
+        gateCap: Float, upCap: Float, tile: Tile, downTile: Tile, emitDiagnostics: Bool
+    ) -> (projected: MLXArray, invOrder: MLXArray) {
+        let rows = x.dim(0)
+        let pairs = rows * topK
+        let experts = gateUp.experts
+        let maximumTiles = pairs / tile.rows + min(experts, pairs)
 
         let plan = launches.launch(
             Key(
@@ -296,7 +471,7 @@ enum Inkling2MoEPrefill {
                 outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
                 outputDTypes: [.int32, .int32, .int32])
         }([flatIndices])
-        Inkling2Diagnostics.section?("moe-sort", plan)
+        if emitDiagnostics { Inkling2Diagnostics.section?("moe-sort", plan) }
 
         func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
             let (n, k) = (bank.outputs, bank.inputs)
@@ -312,6 +487,7 @@ enum Inkling2MoEPrefill {
                         ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
                         ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
                         ("PAD", useTile.padding), ("RELAX", true), ("UP", up), ("TABLE", table),
+                        ("DBUF", useTile.doubleBuffer), ("STAGE_X", useTile.stageX),
                     ],
                     grid: (n / useTile.columns * useTile.threads, maximumTiles, 1),
                     threadGroup: (useTile.threads, 1, 1),
@@ -325,9 +501,9 @@ enum Inkling2MoEPrefill {
         }
 
         let activated = product(x, gateUp, up: true, useTile: tile)
-        Inkling2Diagnostics.section?("moe-gate-up+act", [activated])
+        if emitDiagnostics { Inkling2Diagnostics.section?("moe-gate-up+act", [activated]) }
         let projected = product(activated, down, up: false, useTile: downTile)
-        Inkling2Diagnostics.section?("moe-down", [projected])
+        if emitDiagnostics { Inkling2Diagnostics.section?("moe-down", [projected]) }
         return (projected, plan[2])
     }
 
@@ -540,11 +716,17 @@ constexpr int SN = BN / WN;
 constexpr int TM = SM / 16;
 constexpr int TN = SN / 16;
 constexpr int LDW = BK + PAD;
+constexpr int LDX = BK + PAD;
 constexpr int UPR = BK / moe::unit_values<FMT>();
 constexpr int UPT = (BN * UPR + NT - 1) / NT;
 constexpr int KB = K / BK;
 constexpr bool EXACT1 = (UPT == 1 && BN * UPR == NT);
-threadgroup T ws[2 * BN * LDW];
+constexpr int XQ = BK / 8;
+constexpr int XTOTAL = BM * XQ;
+constexpr int XPT = (XTOTAL + NT - 1) / NT;
+threadgroup T ws[(DBUF ? 2 : 1) * BN * LDW];
+threadgroup T xs[STAGE_X ? (BM * LDX) : 1];
+threadgroup uint xrow_off[STAGE_X ? BM : 1];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint tid = thread_index_in_threadgroup;
@@ -564,18 +746,27 @@ const short2 fc = moe::coord(lane);
 // Empty row simdgroups (vf == 0) skip aoff/acc setup and all NAX MMAs while still
 // participating in cooperative weight dequantization & barriers.
 const device T* xbase = x + fc.x;
-uint aoff[TM * 2];
+uint aoff[STAGE_X ? 1 : TM * 2];
+if constexpr (STAGE_X) {
+    for (int r = int(tid); r < BM; r += NT) {
+        const int rr = r < count ? r : 0;
+        const int src = UP ? order[start + rr] / TOPK : start + rr;
+        xrow_off[r] = uint(src) * uint(K);
+    }
+}
 vec<float, 8> acc[TM][TN];
 if (vf > 0) {
     _Pragma("clang loop unroll(full)")
     for (int f = 0; f < TM; f++) {
         if (f < vf) {
-            _Pragma("clang loop unroll(full)")
-            for (int i = 0; i < 2; i++) {
-                const int r = r0 + f * ROW_STRIDE + fc.y + i * 8;
-                const int rr = r < count ? r : 0;
-                const int src = UP ? order[start + rr] / TOPK : start + rr;
-                aoff[f * 2 + i] = uint(src) * uint(K);
+            if constexpr (!STAGE_X) {
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 2; i++) {
+                    const int r = r0 + f * ROW_STRIDE + fc.y + i * 8;
+                    const int rr = r < count ? r : 0;
+                    const int src = UP ? order[start + rr] / TOPK : start + rr;
+                    aoff[f * 2 + i] = uint(src) * uint(K);
+                }
             }
             _Pragma("clang loop unroll(full)")
             for (int t = 0; t < TN; t++) acc[f][t] = 0.0f;
@@ -584,6 +775,7 @@ if (vf > 0) {
 }
 const device uchar* wb = (const device uchar*)w;
 moe::wunit_t<FMT> u[UPT];
+uint4 xreg[STAGE_X ? XPT : 1];
 const int wrow = EXACT1 ? (int(tid) / UPR) : 0;
 const int wc = EXACT1 ? (int(tid) % UPR) : 0;
 const size_t grow1 = size_t(expert) * N + size_t(n0 + wrow);
@@ -592,6 +784,8 @@ const device uchar* wp_base = FMT == 1 ? (wb + grow1 * (K / 2) + size_t(wc * 8))
 const device uchar* scp_base = FMT == 1 ? (sc + grow1 * (K / 16) + size_t(wc))
     : (FMT == 2 ? (sc + grow1 * (K / 32) + size_t((wc * 16) / 32)) : sc);
 const int ws_off = wrow * LDW + wc * moe::unit_values<FMT>();
+const int xtid = int(NT - 1u - tid);
+(void)xbase; (void)aoff; (void)xs; (void)xrow_off; (void)xreg; (void)xtid;
 if constexpr (EXACT1) {
     moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
     moe::store_one<T, FMT>(ws + ws_off, u[0]);
@@ -599,18 +793,44 @@ if constexpr (EXACT1) {
     moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
     moe::store<T, FMT, BN, BK, LDW, NT, UPT>(ws, u, tid);
 }
+if constexpr (STAGE_X) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < XPT; j++) {
+        const int idx = xtid + j * NT;
+        if (XTOTAL % NT == 0 || idx < XTOTAL) {
+            const int r = idx / XQ;
+            const int c = (idx % XQ) * 8;
+            *(threadgroup uint4*)(xs + r * LDX + c) = *(const device uint4*)(x + xrow_off[r] + uint(c));
+        }
+    }
+}
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int wp_sg = (sn * SN + fc.y) * LDW + fc.x;
+const int xp_sg = (r0 + fc.y) * LDX + fc.x;
+(void)xp_sg;
 for (int kb = 0; kb < KB; kb++) {
-    const threadgroup T* cur = ws + (kb & 1) * (BN * LDW);
-    threadgroup T* nxt = ws + ((kb + 1) & 1) * (BN * LDW);
+    const threadgroup T* cur = DBUF ? (ws + (kb & 1) * (BN * LDW)) : ws;
+    threadgroup T* nxt = DBUF ? (ws + ((kb + 1) & 1) * (BN * LDW)) : ws;
     const bool more = kb + 1 < KB;
     if (more) {
         if constexpr (EXACT1) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
         else moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
+        if constexpr (STAGE_X) {
+            const uint nextK = uint((kb + 1) * BK);
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < XPT; j++) {
+                const int idx = xtid + j * NT;
+                if (XTOTAL % NT == 0 || idx < XTOTAL) {
+                    const int r = idx / XQ;
+                    const int c = (idx % XQ) * 8;
+                    xreg[j] = *(const device uint4*)(x + xrow_off[r] + nextK + uint(c));
+                }
+            }
+        }
     }
     const uint k0 = uint(kb * BK);
-    if (vf == 1 && (BK % 32 == 0)) {
+    if (vf == 1 && (BK >= 64) && (BK % 32 == 0) && DBUF && !STAGE_X) {
         _Pragma("clang loop unroll(disable)")
         for (int kk = 0; kk < BK; kk += 32) {
             vec<T, 8> a[2];
@@ -670,7 +890,12 @@ for (int kb = 0; kb < KB; kb++) {
             for (int f = 0; f < TM; f++) {
                 _Pragma("clang loop unroll(full)")
                 for (int i = 0; i < 2; i++) {
-                    const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0 + uint(kk));
+                    vec<T, 4> v;
+                    if constexpr (STAGE_X) {
+                        v = *(const threadgroup vec<T, 4>*)(xs + xp_sg + (f * ROW_STRIDE + i * 8) * LDX + kk);
+                    } else {
+                        v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0 + uint(kk));
+                    }
                     _Pragma("clang loop unroll(full)")
                     for (int j = 0; j < 4; j++) a[f][i * 4 + j] = v[j];
                 }
@@ -694,7 +919,7 @@ for (int kb = 0; kb < KB; kb++) {
             }
         }
     } else if (vf > 0) {
-        if constexpr (TM > 2 || (BK % 32 != 0)) {
+        if constexpr (TM > 1 && (TM > 2 || (BK < 64) || (BK % 32 != 0) || !DBUF || STAGE_X)) {
             _Pragma("clang loop unroll(disable)")
             for (int kk = 0; kk < BK; kk += 16) {
                 vec<T, 8> a[TM];
@@ -703,7 +928,12 @@ for (int kb = 0; kb < KB; kb++) {
                     if (f < vf) {
                         _Pragma("clang loop unroll(full)")
                         for (int i = 0; i < 2; i++) {
-                            const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0 + uint(kk));
+                            vec<T, 4> v;
+                            if constexpr (STAGE_X) {
+                                v = *(const threadgroup vec<T, 4>*)(xs + xp_sg + (f * ROW_STRIDE + i * 8) * LDX + kk);
+                            } else {
+                                v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0 + uint(kk));
+                            }
                             _Pragma("clang loop unroll(full)")
                             for (int j = 0; j < 4; j++) a[f][i * 4 + j] = v[j];
                         }
@@ -730,8 +960,22 @@ for (int kb = 0; kb < KB; kb++) {
         }
     }
     if (more) {
+        if constexpr (!DBUF || STAGE_X) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if constexpr (EXACT1) moe::store_one<T, FMT>(nxt + ws_off, u[0]);
         else moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
+        if constexpr (STAGE_X) {
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < XPT; j++) {
+                const int idx = xtid + j * NT;
+                if (XTOTAL % NT == 0 || idx < XTOTAL) {
+                    const int r = idx / XQ;
+                    const int c = (idx % XQ) * 8;
+                    *(threadgroup uint4*)(xs + r * LDX + c) = xreg[j];
+                }
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

@@ -56,6 +56,35 @@ import MLX
 import MLXFast
 import os
 
+/// Task-local dynamic-offset context active only while building a zero-bubble
+/// chained MTP verify successor `t+1` directly behind in-flight verify `t`.
+/// `deviceDelta` (`[1]` int32, holding `accepted_t` in `0 ... maxDelta`) shifts
+/// every layer's `rowinfo[0]` (`queryStart`) on GPU without a host sync.
+package final class CBv2ChainedVerifyContext: @unchecked Sendable {
+    @TaskLocal package static var current: CBv2ChainedVerifyContext? = nil
+
+    package let baseQueryStart: Int
+    package let maxDelta: Int
+    package let deviceDelta: MLXArray
+    /// Precomputed `[1, 8]` int32 `[accepted_t, 0, 0, 0, 0, 0, 0, 0]`, reused
+    /// across all 48 attention layers.
+    package let deltaRowInfo: MLXArray
+    package let workspaceSlot: Int
+    package var dynamicAttendCalls = 0
+    package var unsupported = false
+    /// Per-step cache of dynamic attention plans (at most 2: sliding + full).
+    package var cachedPlans: [Int: Any] = [:]
+
+    package init(baseQueryStart: Int, maxDelta: Int, deviceDelta: MLXArray, workspaceSlot: Int) {
+        self.baseQueryStart = baseQueryStart
+        self.maxDelta = maxDelta
+        self.deviceDelta = deviceDelta
+        self.deltaRowInfo = concatenated(
+            [deviceDelta.reshaped([1, 1]), MLXArray.zeros([1, 7], type: Int32.self)], axis: 1)
+        self.workspaceSlot = workspaceSlot
+    }
+}
+
 public final class PagedLayerCache: CBv2AttendingLayerCache {
     var attentionMetadata: CBv2AttentionMetadataForward?
     var attentionPacket: CBv2AttentionPacketForward?
@@ -109,6 +138,37 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         for i in hostPositionOffsets.indices {
             hostPositionOffsets[i] += delta
         }
+    }
+
+    func adjustPositionOffsets(by delta: Int) {
+        guard delta != 0 else { return }
+        advancePositionOffsets(by: delta)
+    }
+
+    private(set) var usedModelAttentionKernel = false
+
+    func canChainModelKernel(adding n: Int) -> Bool {
+        guard usedModelAttentionKernel, pagedRows.count == 1,
+            kind.headDim == kind.valueHeadDim, kind.sharesKVWithLayer == nil,
+            boundSpanContext == nil
+        else { return false }
+        let groupKey = pool.groupKey(forLayer: layerIndex)
+        guard groupKey.quantization == nil, !groupKey.isAsymmetric else { return false }
+        let row = pagedRows[0]
+        guard row.canChainSpeculativeWrite(adding: n) else { return false }
+        let group = pool.group(row.groupKey)
+        if group.segmentLayout != nil {
+            guard let st = modelAttentionSegmentTables, st.tables != nil else { return false }
+            let pageSize = pool.config.pageSize
+            let needsNewPage =
+                row.ringPages == nil
+                && ((row.absoluteOffset + n + pageSize - 1) / pageSize > row.table.count)
+            let maxOrder = needsNewPage
+                ? (Self.modelAttentionMaximumBindings - 1)
+                : Self.modelAttentionMaximumBindings
+            guard st.order.count <= maxOrder else { return false }
+        }
+        return true
     }
 
     private func recordGroupWriteFence() {
@@ -553,6 +613,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         queries: MLXArray, keys: MLXArray, values: MLXArray,
         scale: Float, sinks: MLXArray?
     ) -> MLXArray {
+        if let ctx = CBv2ChainedVerifyContext.current {
+            ctx.unsupported = true
+        }
         guard
             pool.writeValidation.validate(
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
@@ -2279,6 +2342,7 @@ extension PagedLayerCache {
         bucketing: CBv2ModelAttentionBucketing? = nil,
         _ kernel: (CBv2ModelAttentionPages) -> (output: MLXArray, writeFence: MLXArray)
     ) -> MLXArray? {
+        usedModelAttentionKernel = true
         let dtype = ownedDType
         let groupKey = ownedGroupKey
         guard
@@ -2431,6 +2495,14 @@ extension PagedLayerCache {
         }
 
         let result = kernel(pages)
+        if let ctx = CBv2ChainedVerifyContext.current {
+            if !fused || gatheredWrite {
+                ctx.unsupported = true
+            }
+            if case .segmentBuckets = pages.storage {
+                ctx.unsupported = true
+            }
+        }
         group.writeFence = result.writeFence
         if gatheredWrite {
             // Slots were reserved but the kernel read a gathered copy: scatter the

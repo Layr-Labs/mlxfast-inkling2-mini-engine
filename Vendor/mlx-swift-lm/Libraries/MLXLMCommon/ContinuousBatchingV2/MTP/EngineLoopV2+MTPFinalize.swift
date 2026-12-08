@@ -345,6 +345,208 @@ extension EngineLoopV2 {
         let draftCount = verify.rows.count * k
         let targetWidth = 1 + k
 
+        // Zero-bubble chained successor reconciliation: `chainedStep` (verify
+        // round t+1) is ALREADY running on GPU directly behind `verify` +
+        // post-verify DSpark speculation. If round t commits cleanly without
+        // stop/non-finite/cancel, advance KV/recurrent/scheduler/DSpark in
+        // place and immediately queue DSpark t+2 behind `chainedStep`; else
+        // safely drain and roll back `chainedStep` before falling through.
+        if let chainedStep = round.chainedSuccessor {
+            round.chainedSuccessor = nil
+            let metadata = verify.rows[0]
+            let id = metadata.id
+            let nextVerify = chainedStep.mtpRound!.verify!
+            let nextK = nextVerify.k
+            let nextWidth = 1 + nextK
+            var chainedValid = false
+            var accepted = 0
+            var confirmed = 0
+            if !step.discard.contains(id), let rec = scheduler.record(for: id),
+                !rec.isPaused, !rec.cancelRequested
+            {
+                while accepted < k, host[k + accepted] == host[accepted] {
+                    accepted += 1
+                }
+                let remaining = rec.request.maxTokens - rec.generatedTokenCount
+                confirmed = min(accepted + 1, remaining)
+                var ok =
+                    confirmed == accepted + 1
+                    && rec.generatedTokenCount + confirmed < rec.request.maxTokens
+                if ok {
+                    let invalid = CBv2NonFiniteLogits.invalidTarget
+                    let hasStopTokens = !rec.request.stopTokens.isEmpty
+                    for i in 0 ..< confirmed {
+                        let rawToken = host[k + i]
+                        if rawToken == invalid
+                            || (hasStopTokens && rec.request.stopTokens.contains(Int(rawToken)))
+                        {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                chainedValid = ok
+            }
+            if chainedValid, let rec = scheduler.record(for: id),
+                let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
+                let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter,
+                let state = metadata.assistantState,
+                let prevEvals = verify.recurrentEvaluations[id],
+                prevEvals.count == 1, prevEvals[0].isCaptured,
+                let prevStart = step.computedRanges[id]?.lowerBound
+            {
+                let observedAccepted = min(accepted, confirmed)
+                let rejected = targetWidth - confirmed
+                let nextStart = prevStart + confirmed
+                chainedStep.computedRanges[id] = nextStart ..< (nextStart + nextWidth)
+
+                var kept: [Int] = []
+                kept.reserveCapacity(confirmed)
+                for i in 0 ..< confirmed {
+                    let token = Int(host[k + i])
+                    scheduler.recordSampled(id: id, token: token)
+                    kept.append(token)
+                }
+                do {
+                    try prevEvals[0].commit(keepPositions: confirmed)
+                } catch {
+                    preconditionFailure(
+                        "CBv2 chained captured MTP finalization failed for \(id): \(error)")
+                }
+                for sequence in metadata.storageRows {
+                    (sequence as! PagedSequenceKV).advanceSpeculativeChain(
+                        committedCount: confirmed, rejectedPrevious: rejected)
+                }
+                if rejected > 0 {
+                    if let rowState = kvStates[id] {
+                        for cache in eagerCaches(rowStates: [rowState]) {
+                            (cache as? PagedLayerCache)?.adjustPositionOffsets(by: -rejected)
+                        }
+                    }
+                    scheduler.discardPendingSamples(id: id, count: rejected)
+                    scheduler.rollbackComputed(id: id, tokens: rejected)
+                }
+                if residentPrefixBackend != nil {
+                    publishFinalizedResidentBlocks(
+                        requestID: id,
+                        safeComputedEnd: nextStart)
+                }
+
+                // Reconcile DSpark assistant state (zero GPU ops: consumes the
+                // already-evaluated post-verify speculation) and immediately
+                // queue DSpark t+2 behind the already-running Verify t+1!
+                let nextCarryHidden = verify.lastHidden[
+                    0 ..< 1, accepted ..< (accepted + 1), 0...]
+                speculator.confirmSpeculation(
+                    acceptedDrafts: accepted, carryTokenIsTarget: true, requestState: state)
+                blockDrafter.finalizeRound(
+                    requestState: state,
+                    confirmedInputTokens: 1 + accepted,
+                    committedDraftTokens: verify.draftIDs[0 ..< 1, 0 ..< accepted],
+                    committedTargetHidden: verify.lastHidden[0 ..< 1, 0 ..< accepted, 0...])
+                let seedCol = MLXArray([host[k + accepted]], [1, 1])
+                _ = blockDrafter.draftBlock(
+                    tokens: [seedCol], hidden: [nextCarryHidden], requestStates: [state],
+                    depth: nextK)
+                if let chainedRound = chainedStep.mtpRound {
+                    mtpSpeculateAfterVerify(chainedRound, driver: mtp)
+                }
+
+                // Bookkeeping runs completely hidden behind Verify t+1 on GPU.
+                rec.recordStepParticipation(step: step, batchRows: step.tokenProducingRows)
+                rec.recordMTPRound(drafted: k, accepted: observedAccepted)
+                rec.stampTokenConfirmation(readbackDoneNanos: step.readbackDoneNanos)
+                step.forwardShapes?.confirmTokens(
+                    row: ObjectIdentifier(rec), firstToken: false,
+                    count: confirmed, nanos: step.readbackDoneNanos)
+                rec.timing.decodeSteps &+= 1
+                decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
+                sampler.mtpRoundDidCommit(requestIDs: [id])
+
+                let completedAtNanos = DispatchTime.now().uptimeNanoseconds
+                let decodeRowBucket = mtp.planDecodeRowBucket
+                let observedDrafts =
+                    confirmed <= observedAccepted ? confirmed : min(k, observedAccepted + 1)
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+                let streamRef = stream(for: id)
+                let detokRef = detokenizers[id]
+                streamRef?.reserveEmission()
+                enqueueDetokenization(owner: detokRef) {
+                    let text = kept.isEmpty ? "" : (detokRef?.push(kept) ?? "")
+                    streamRef?.emit(
+                        .delta(text: text, tokens: kept, logprobs: nil),
+                        consumingReservation: true)
+                }
+                let claimedSeedCost = mtp.claimPendingSeedCost(
+                    decodeRowBucket: decodeRowBucket,
+                    finalizedVerifyIDs: [id],
+                    measurement: step.mtpMeasurement)
+                mtp.recordStepAcceptance(
+                    drafted: k, accepted: observedAccepted,
+                    observedDrafts: observedDrafts,
+                    decodeRowBucket: decodeRowBucket,
+                    measurement: step.mtpMeasurement)
+                if let stepMeasurement = step.mtpMeasurement {
+                    let elapsed = completedAtNanos &- step.wallStartedNanos
+                    mtp.recordStepCost(
+                        stepMeasurement,
+                        wallTimeNanos: elapsed,
+                        finalizedPlainWork: false,
+                        finalizedSeedIDs: [],
+                        finalizedVerification: true,
+                        claimedSeedCostNanos: claimedSeedCost,
+                        completedAtNanos: completedAtNanos,
+                        committedRows: [id],
+                        committedTokenCount: confirmed)
+                }
+                step.forwardShapes?.complete(
+                    wallNanos: step.readbackDoneNanos >= step.wallStartedNanos
+                        ? step.readbackDoneNanos - step.wallStartedNanos : nil)
+                releaseMTPHistoryEvents([verify.draftIDs, verify.lastHidden])
+                refreshProgressLease(
+                    id: id,
+                    promptTokens: rec.request.promptTokens.count,
+                    computedTokens: nextStart,
+                    generatedTokens: rec.generatedTokenCount,
+                    now: config.clock.now())
+                deferredPostFinalize = true
+                return true
+            } else {
+                // Rare terminal / stop / non-finite / cancel / pause discard:
+                // fence the speculative Verify t+1 before rolling back its
+                // recurrent, KV, and scheduler reservations so normal finalize
+                // for round t sees the exact pre-chain state.
+                if inFlight === chainedStep { inFlight = nil }
+                if let discardTargets = chainedStep.mtpRound?.chainedDiscardTargets,
+                    !discardTargets.isEmpty
+                {
+                    eval(discardTargets)
+                }
+                if let nextEvals = nextVerify.recurrentEvaluations[id] {
+                    for evaluation in nextEvals.reversed() {
+                        do { try evaluation.rollback() } catch {
+                            preconditionFailure(
+                                "CBv2 chained MTP discard recurrent rollback failed for \(id): \(error)")
+                        }
+                    }
+                }
+                for sequence in metadata.storageRows {
+                    sequence.rollback(nextWidth)
+                }
+                if let rowState = kvStates[id] {
+                    for cache in eagerCaches(rowStates: [rowState]) {
+                        (cache as? PagedLayerCache)?.adjustPositionOffsets(by: -nextWidth)
+                    }
+                }
+                scheduler.discardPendingSamples(id: id, count: nextWidth)
+                scheduler.rollbackComputed(id: id, tokens: nextWidth)
+            }
+        }
+
         // Fast path for an active single-stream continuing MTP verify round:
         // scan `host` in-place (zero temporary draft/target arrays), commit
         // only the essential KV/recurrent/drafter/carry state synchronously so
@@ -1229,10 +1431,11 @@ extension EngineLoopV2 {
     }
 
     func mtpSpeculateAfterVerify(
-        _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver
+        _ round: CBv2MTPRoundInFlight, driver mtp: CBv2MTPRoundDriver
     ) {
         guard Self.mtpPostVerifySpeculationEnabled,
             nativeShutdownState == nil,
+            let verify = round.verify,
             verify.rows.count == 1,
             verify.k > 0,
             !verify.hasAcceptMask,
@@ -1261,6 +1464,28 @@ extension EngineLoopV2 {
                     asyncEval(roots)
                     try fault.check()
                 }
+            }
+            if let draftIDs = roots.first,
+                draftIDs.ndim == 2, draftIDs.dim(0) == 1, draftIDs.dim(1) == nextDraftDepth,
+                draftIDs.dtype == .int32
+            {
+                let match = equal(draftTokens, targetTokens[0..., 0 ..< k]).asType(.int32)
+                let accepted = cumprod(match, axis: 1).sum().asType(.int32)
+                let seedToken = maximum(
+                    takeAlong(targetTokens, accepted.reshaped([1, 1]), axis: 1),
+                    MLXArray(Int32(0)))
+                let specRowLimit: MLXArray?
+                if nextDraftDepth == 2, mtp.config.acceptance == .exact,
+                    mtp.drafter is any CBv2MTPVerificationRowLimitProvider,
+                    let last = roots.last, last.shape == [1], last.dtype == .int32
+                {
+                    specRowLimit = last
+                } else {
+                    specRowLimit = nil
+                }
+                round.verify?.chainedSpeculation = CBv2MTPRoundInFlight.ChainedSpeculation(
+                    accepted: accepted, seedToken: seedToken, draftIDs: draftIDs,
+                    draftDepth: nextDraftDepth, rowLimit: specRowLimit, evalTargets: roots)
             }
         } catch {
             speculator.dropSpeculation(requestState: state)

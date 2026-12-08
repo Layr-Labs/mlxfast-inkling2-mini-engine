@@ -1,5 +1,8 @@
 // Certified-exact greedy token selection over the unembedding.
 import Foundation
+#if canImport(Metal)
+import Metal
+#endif
 import MLX
 import MLXLMCommon
 import MLXNN
@@ -36,6 +39,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private static let dsparkQ4Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_DSPARK_Q4"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// 64-bit `atomic_ulong` / `atomic_max_explicit` requires Apple GPU Family 9 (M3/M4/M5).
+    /// On M5 Max this is always `true` (identical to #213); on M1/M2 `exactTau` cleanly keeps `baseOrd`.
+    private static let supports64BitAtomics: Bool = {
+        #if canImport(Metal)
+            MTLCreateSystemDefaultDevice()?.supportsFamily(.apple9) ?? false
+        #else
+            false
+        #endif
     }()
     /// The engine's softcap of every bf16 logit, and its monotone envelopes.
     public let softcapEnvelope: Envelope
@@ -508,7 +520,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             for (int s = 1; s < BM; s++) { mx = max(mx, tgOrd[s * R_CONST + tid]); bp = max(bp, tgBest[s * R_CONST + tid]); }
             device atomic_uint* tauA = reinterpret_cast<device atomic_uint*>(tauBits);
             if (mx > atomic_load_explicit(&tauA[tid], memory_order_relaxed)) atomic_fetch_max_explicit(&tauA[tid], mx, memory_order_relaxed);
-            if (bp > reinterpret_cast<const device ulong*>(tauBits + 64)[tid]) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);
+            \(supports64BitAtomics ? "if (bp > reinterpret_cast<const device ulong*>(tauBits + 64)[tid]) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);" : "(void)bp;")
         }
         """, header: certifiedHeader, mutableInputs: ["tauBits"])
 
@@ -583,10 +595,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 if (mx > atomic_load_explicit(&tauA[0], memory_order_relaxed)) {
                     atomic_fetch_max_explicit(&tauA[0], mx, memory_order_relaxed);
                 }
+                \(supports64BitAtomics ? """
                 if (trackBest && bp > reinterpret_cast<const device ulong*>(tauBits + 64)[0]) {
                     device atomic_ulong* bestA = reinterpret_cast<device atomic_ulong*>(tauBits + 64);
                     atomic_max_explicit(&bestA[0], bp, memory_order_relaxed);
                 }
+                """ : "(void)bp;")
             }
         }
         """,
@@ -761,9 +775,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             if constexpr (TAU_MODE) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 device atomic_uint* tauA = reinterpret_cast<device atomic_uint*>(tauBits);
+                \(supports64BitAtomics ? """
                 const bool trackBest = tauBits_shape[0] >= 192;
                 device atomic_ulong* bestA = reinterpret_cast<device atomic_ulong*>(tauBits + 64);
                 const device ulong* bestCur = reinterpret_cast<const device ulong*>(tauBits + 64);
+                """ : "")
                 for (int lc = int(tid); lc < mRem; lc += int(threads_per_threadgroup.x)) {
                     const int c = mOff + lc;
                     const float mx = max(
@@ -773,6 +789,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     if (ord > atomic_load_explicit(&tauA[c], memory_order_relaxed)) {
                         atomic_fetch_max_explicit(&tauA[c], ord, memory_order_relaxed);
                     }
+                    \(supports64BitAtomics ? """
                     if (trackBest) {
                         const ulong bp = max(
                             max(tgBest[lc], tgBest[RB * 8 + lc]),
@@ -781,6 +798,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                             atomic_max_explicit(&bestA[c], bp, memory_order_relaxed);
                         }
                     }
+                    """ : "")
                 }
             }
             return;

@@ -536,7 +536,7 @@ final class CBv2InFlightStep {
     /// Exact token ranges whose KV work THIS step launched. Scheduler records
     /// may already include a chained successor when this step finalizes, so
     /// prefix publication must use these immutable bounds instead.
-    let computedRanges: [CBv2RequestID: Range<Int>]
+    var computedRanges: [CBv2RequestID: Range<Int>]
     /// Rows that sampled a token, in plan order (== row order of
     /// `sampledTokens`).
     let sampledRows: [CBv2RequestID]
@@ -1153,7 +1153,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// back to `.decode` and undo the rewind (PR#82 review). Engine-thread-
     /// confined; drained at the finalize site every step.
     var leasePreemptionsPendingFinalize: [CBv2RequestID] = []
-    private var inFlight: CBv2InFlightStep?
+    var inFlight: CBv2InFlightStep?
     private var running = false
     /// Nil in production. Configuration and records are engine-queue confined.
     var logitDiagnostic: CBv2LogitDiagnosticState?
@@ -3332,6 +3332,32 @@ public final class EngineLoopV2: @unchecked Sendable {
                     releaseRecurrentState(recurrentStates.removeValue(forKey: id))
                 }
             }
+        }
+
+        // Zero-bubble chained MTP verify: build and submit verify round t+1 on
+        // device-side acceptance/draft outputs while verify round t and post-
+        // verify DSpark speculation t+1 are still executing on GPU, then wait
+        // for round t's acceptance packet while t+1 runs uninterrupted.
+        if let previous = inFlight,
+            !draining,
+            previous.deferredReleases.isEmpty,
+            let mtp,
+            let next = tryChainedMTPVerify(after: previous, driver: mtp)
+        {
+            inFlight = next
+            stepCount += 1
+            releaseNativeCommit()
+            finalize(previous, now: stepNow)
+            guard acquireNativeCommit() else { return }
+            let skipIntermediateGauges =
+                nativeShutdownState == nil && !draining
+                && inFlight?.mtpRound?.verify != nil
+                && scheduler.runningCount == 1 && scheduler.waitingCount == 0
+            if !skipIntermediateGauges {
+                publishGauges()
+            }
+            scheduleNextStep()
+            return
         }
 
         // Chain broken (or nothing chained): finalize before re-planning so

@@ -177,11 +177,34 @@ final class CBv2MTPRoundInFlight {
         /// major (`EngineLoopV2.mtpWindowLogprobs`); nil when no verify row
         /// requested logprobs. Finalize slices each row's committed prefix.
         var logprobs: CBv2Logprobs.Gathered? = nil
+        /// Post-verify device-side speculation outputs (`mtpSpeculateAfterVerify`)
+        /// retained so a zero-bubble chained verify `t+1` can launch directly on
+        /// device before host reads `acceptancePacket`.
+        var chainedSpeculation: ChainedSpeculation? = nil
+    }
 
+    struct ChainedSpeculation {
+        /// Scalar int32 in `0 ... k` (accepted drafts of this verify round).
+        let accepted: MLXArray
+        /// `[1, 1]` int32 target carry token `targets[accepted]`.
+        let seedToken: MLXArray
+        /// `[1, draftDepth]` int32 speculative drafts for round `t+1`.
+        let draftIDs: MLXArray
+        let draftDepth: Int
+        /// Optional `[1]` int32 device verification row limit (`2` or `3`) for round `t+1`.
+        let rowLimit: MLXArray?
+        /// All evaluation roots submitted by `speculateNextRound`.
+        let evalTargets: [MLXArray]
     }
 
     /// nil when this round only seeded (no row had a valid carry yet).
-    let verify: Verify?
+    var verify: Verify?
+    /// Already-launched zero-bubble chained verify successor `t+1` running on
+    /// GPU directly behind this round's verify + post-verify DSpark speculation.
+    var chainedSuccessor: CBv2InFlightStep? = nil
+    /// Evaluation roots of a chained verify step, evaluated before rollback if
+    /// the predecessor terminates early (stop token / cancel / non-finite).
+    var chainedDiscardTargets: [MLXArray] = []
     /// Seed rows: (request, row index into seedHidden/seedPolicyTopTwoValues).
     /// The opt-in media fallback compacts these to REAL hidden-producing text
     /// rows; ordinary legacy cohorts retain their original decode indices. Their

@@ -17,6 +17,18 @@ public protocol Inkling2PagedAttentionCore: AnyObject {
         slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
         _ inputs: Inkling2AttentionInputs
     ) -> MLXArray
+    /// Optional fused attend + `attended * sigmoid(gate)` in prefill. Returns nil when unsupported.
+    func attendGated(
+        slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
+        _ inputs: Inkling2AttentionInputs, gate: MLXArray
+    ) -> MLXArray?
+}
+
+extension Inkling2PagedAttentionCore {
+    public func attendGated(
+        slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
+        _ inputs: Inkling2AttentionInputs, gate: MLXArray
+    ) -> MLXArray? { nil }
 }
 
 /// Gathered-view attention: `updateKVAndAdvanceOffsets` writes the K/V into
@@ -102,16 +114,27 @@ enum Inkling2EarlySubmit {
     private static func env(_ k: String) -> Int? {
         ProcessInfo.processInfo.environment[k].flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
-    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? 4)
+    static let verifyStrideEnv = env("DARKBLOOM_INKLING2_LAYER_SUBMIT")
+    static let verifyStride = max(0, verifyStrideEnv ?? 4)
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
+    static let firstFlushEnv = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST")
     static let firstFlush: Int? = {
-        guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 1 }
+        guard let v = firstFlushEnv else { return 1 }
         return v > 0 ? v : nil
     }()
+    /// Hardware-tuned asymmetric verify CB mode (`first = 3` visits / `~40-48` ops, then
+    /// `stride = 48` + `400`-op CBs vs Wave 11 flat `40`-op / `first=1, stride=4`). Default `false`.
+    nonisolated(unsafe) static var tunedAsymmetricCB = false
     @TaskLocal static var strideOverride: Int? = nil
 
     static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
+        if strideOverride == nil, !prefill, rowExact, length >= 2,
+            verifyStrideEnv == nil, firstFlushEnv == nil,
+            !Inkling2Model.mtpCommandBufferOperationsEnvSet, tunedAsymmetricCB
+        {
+            return (3, 48)
+        }
         let s: Int
         if let o = strideOverride { s = max(0, o) }
         else if prefill { guard length > 16 else { return nil }; s = prefillStride }
@@ -122,7 +145,7 @@ enum Inkling2EarlySubmit {
 }
 
 final class Inkling2EngineStepState: Inkling2StepState {
-    struct PackedConvSlot { let key, value, postAttention, postMLP: MLXArray }
+    struct PackedConvSlot { let convPrev, ssmPrev, key, value, postAttention, postMLP: MLXArray }
     let positions: MLXArray
     let caches: [any CBv2AttendingLayerCache]
     let recurrentState: [CBv2RecurrentStateEvaluation]
@@ -194,9 +217,12 @@ final class Inkling2EngineStepState: Inkling2StepState {
                     gatheredSlots[slot] = z
                     return z
                 }
-                let zk = MLXArray.zeros([1, k, kv], dtype: dtype)
-                let zh = MLXArray.zeros([1, k, h], dtype: dtype)
-                let z = PackedConvSlot(key: zk, value: zk, postAttention: zh, postMLP: zh)
+                let zc = MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
+                let zs = MLXArray.zeros([1, k, 2 * h], dtype: dtype)
+                let zk = zc[0..., 0..., 0 ..< kv]
+                let zh = zs[0..., 0..., 0 ..< h]
+                let z = PackedConvSlot(
+                    convPrev: zc, ssmPrev: zs, key: zk, value: zk, postAttention: zh, postMLP: zh)
                 zeroSingleRowSlot = z
                 gatheredSlots[slot] = z
                 return z
@@ -215,7 +241,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
             conv = p?[0] ?? concatenated(cr, axis: 0); ssm = p?[1] ?? concatenated(sr, axis: 0)
         }
         let (ks, vs) = split(conv, axis: -1), (pas, pms) = split(ssm, axis: -1)
-        let res = PackedConvSlot(key: ks, value: vs, postAttention: pas, postMLP: pms)
+        let res = PackedConvSlot(
+            convPrev: conv, ssmPrev: ssm, key: ks, value: vs, postAttention: pas, postMLP: pms)
         gatheredSlots[slot] = res
         return res
     }
@@ -265,13 +292,14 @@ final class Inkling2EngineStepState: Inkling2StepState {
 
     private func stageCaptured(slot: Int, _ all: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]) throws {
         let p = packedConvStates(slot: slot), keep = configuration.convKernelSize - 1
-        func ctx(_ k: Inkling2ConvKind, _ prev: MLXArray) -> MLXArray { concatenated([prev, all[k]!.input.asType(dtype)], axis: 1) }
-        let conv = concatenated([ctx(.key, p.key), ctx(.value, p.value)], axis: -1)
-        let ssm = concatenated([ctx(.postAttention, p.postAttention), ctx(.postMLP, p.postMLP)], axis: -1)
-        let pos = conv.dim(1) - keep
+        let convIn = concatenated([all[.key]!.input.asType(dtype), all[.value]!.input.asType(dtype)], axis: -1)
+        let ssmIn = concatenated([all[.postAttention]!.input.asType(dtype), all[.postMLP]!.input.asType(dtype)], axis: -1)
+        let conv = concatenated([p.convPrev, convIn], axis: 1)
+        let ssm = concatenated([p.ssmPrev, ssmIn], axis: 1)
+        let total = conv.dim(1), pos = total - keep, cW = conv.dim(2), sW = ssm.dim(2)
         for (row, ev) in recurrentState.enumerated() {
-            let c = concatenated((0 ..< pos).map { conv[row ..< row + 1, ($0 + 1) ..< ($0 + 1 + keep)] }, axis: 0)
-            let s = concatenated((0 ..< pos).map { ssm[row ..< row + 1, ($0 + 1) ..< ($0 + 1 + keep)] }, axis: 0)
+            let c = asStrided(conv, [pos, keep, cW], strides: [cW, cW, 1], offset: (row * total + 1) * cW)
+            let s = asStrided(ssm, [pos, keep, sW], strides: [sW, sW, 1], offset: (row * total + 1) * sW)
             stagedRoots.append(c); stagedRoots.append(s)
             try ev.stageCaptured(modelLayerIndex: slot, conv: c, ssm: s, positions: pos)
         }
@@ -280,6 +308,16 @@ final class Inkling2EngineStepState: Inkling2StepState {
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray {
         pendingFlushSlots.append(slot)
         return core.attend(slot: slot, cache: caches[slot], rowOffsets: rowOffsets, inputs)
+    }
+
+    func attendGated(
+        slot: Int, _ inputs: Inkling2AttentionInputs, gate: MLXArray
+    ) -> MLXArray? {
+        guard let out = core.attendGated(
+            slot: slot, cache: caches[slot], rowOffsets: rowOffsets, inputs, gate: gate)
+        else { return nil }
+        pendingFlushSlots.append(slot)
+        return out
     }
 
     private func hasPendingWriteFault() -> Bool {
@@ -589,7 +627,11 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     /// pass that, so a round committed after almost every one of a token's 48
     /// layer applications and waited on MLX's ten command buffers in flight.
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
-        Self.mtpCommandBufferOperations.map {
+        let ops: Int? =
+            Self.mtpCommandBufferOperationsEnvSet
+            ? Self.mtpCommandBufferOperationsEnv
+            : (Inkling2EarlySubmit.tunedAsymmetricCB ? 400 : 40)
+        return ops.map {
             GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
         }
     }
@@ -604,10 +646,17 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     }()
 
     static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
-    static let mtpCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 40 }
+    static let mtpCommandBufferOperationsEnvSet: Bool =
+        ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey].flatMap(Int.init) != nil
+    static let mtpCommandBufferOperationsEnv: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return nil }
         return v > 0 ? v : nil
     }()
+    static var mtpCommandBufferOperations: Int? {
+        mtpCommandBufferOperationsEnvSet
+            ? mtpCommandBufferOperationsEnv
+            : (Inkling2EarlySubmit.tunedAsymmetricCB ? 400 : 40)
+    }
 
     public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
         Self.prefillCommandBufferLimits
