@@ -320,6 +320,7 @@ public final class Inkling2DSparkModel: Module {
     private var rnnStateWeight: MLXArray?
     private var rnnContextWeight: MLXArray?
     private var rnnBias: MLXArray?
+    private var blockEngine: Inkling2DSparkBlockEngine?
 
     public init(_ configuration: Inkling2DSparkConfiguration) {
         self.configuration = configuration
@@ -350,7 +351,8 @@ public final class Inkling2DSparkModel: Module {
         return !["0", "off", "false", "no"].contains(raw)
     }()
 
-    /// Attention quantization bits for DSpark (`DARKBLOOM_INKLING2_DSPARK_ATTN_BITS`, default 8).
+    /// Attention quantization bits for DSpark `q/k/v/o` (`DARKBLOOM_INKLING2_DSPARK_ATTN_BITS`,
+    /// default 8 (4 is an opt-in); context `k_proj_ctx/v_proj_ctx` stay 8-bit).
     static let dsparkAttnBits: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_ATTN_BITS"],
             let v = Int(raw), (v == 4 || v == 8)
@@ -369,7 +371,8 @@ public final class Inkling2DSparkModel: Module {
     }()
 
     /// Quantize the drafter's own projections in place: MLP gate/up/down → 4-bit,
-    /// attention q/k/v/o and k_proj_ctx/v_proj_ctx → `dsparkAttnBits` (default 4-bit), group 64, affine.
+    /// attention q/k/v/o → `dsparkAttnBits` (default 8-bit; 4 is opt-in), context k/v → 8-bit,
+    /// group 64, affine.
     func applyDSparkQuantization() {
         let attnBits = Self.dsparkAttnBits
         quantize(model: self) { path, _ in
@@ -380,12 +383,28 @@ public final class Inkling2DSparkModel: Module {
             }
             if path.hasSuffix("q_proj") || path.hasSuffix("k_proj")
                 || path.hasSuffix("v_proj") || path.hasSuffix("o_proj")
-                || path.hasSuffix("k_proj_ctx") || path.hasSuffix("v_proj_ctx")
             {
                 return (groupSize: 64, bits: attnBits, mode: .affine)
             }
+            if path.hasSuffix("k_proj_ctx") || path.hasSuffix("v_proj_ctx") {
+                return (groupSize: 64, bits: 8, mode: .affine)
+            }
             return nil
         }
+    }
+
+    /// Builds and warms the custom M<=8 Q4 MMA block engine and Layer-0 static mask cache.
+    func prepareBlockEngine() {
+        guard
+            Inkling2DSparkBlockConfig.blockEngineEnabled
+                || Inkling2DSparkBlockConfig.layer0ConstEnabled
+        else {
+            blockEngine = nil
+            return
+        }
+        let engine = Inkling2DSparkBlockEngine(model: self)
+        engine.warm(model: self)
+        blockEngine = engine
     }
 
     /// Weights derived from loaded parameters. Call after every weight update.
@@ -465,6 +484,13 @@ public final class Inkling2DSparkModel: Module {
     /// features. `features` is [N, featureCount * hidden]; returns [N, hidden].
     func mixFeatures(_ features: MLXArray, row: Int, weight: MLXArray) -> MLXArray {
         let c = configuration
+        if let alpha = fuseAlpha,
+            let fused = Inkling2DSparkBlockEngine.mixFeaturesRMS(
+                features, alphaRow: alpha[row], weight: weight,
+                featureCount: c.featureCount, hiddenSize: c.hiddenSize, eps: eps)
+        {
+            return fused
+        }
         let n = features.dim(0)
         let taps = features.reshaped(n, c.featureCount, c.hiddenSize).asType(.float32)
         let alpha = fuseAlpha![row]
@@ -509,11 +535,20 @@ public final class Inkling2DSparkModel: Module {
 
     // MARK: Block
 
+    func addNormPair(_ x: MLXArray, _ residual: MLXArray, _ weight: MLXArray) -> (
+        MLXArray, MLXArray
+    ) {
+        if let fused = Inkling2DSparkBlockEngine.addNorm(x, residual, weight: weight, eps: eps) {
+            return fused
+        }
+        let sum = residual.asType(.float32) + x.asType(.float32)
+        return (inkling2DSparkRMS(sum, weight, eps: eps).asType(dtype), sum.asType(dtype))
+    }
+
     private func addNorm(_ x: MLXArray, _ residual: MLXArray, _ weight: MLXArray) -> (
         MLXArray, MLXArray
     ) {
-        let sum = residual.asType(.float32) + x.asType(.float32)
-        return (inkling2DSparkRMS(sum, weight, eps: eps).asType(dtype), sum.asType(dtype))
+        addNormPair(x, residual, weight)
     }
 
     /// Final draft hidden [B, N, hidden] for blocks whose anchors have the
@@ -531,11 +566,19 @@ public final class Inkling2DSparkModel: Module {
     func blockHidden(
         anchors: MLXArray, positions: [Int],
         contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)],
-        lastPositions: Range<Int>? = nil, devicePositions: MLXArray? = nil
+        lastPositions: Range<Int>? = nil, devicePositions: MLXArray? = nil,
+        activeBlock: Int? = nil
     ) -> MLXArray {
+        if let engine = blockEngine {
+            return engine.runBlockHidden(
+                model: self, anchors: anchors, positions: positions, contexts: contexts,
+                lastPositions: lastPositions, activeBlock: activeBlock, devicePositions: devicePositions)
+        }
         let c = configuration
         let batch = anchors.dim(0)
-        let block = c.blockSize
+        let block = min(
+            c.blockSize,
+            max(activeBlock ?? c.blockSize, lastPositions?.upperBound ?? c.blockSize))
         precondition(
             lastPositions.map { $0.lowerBound >= 0 && $0.upperBound <= block } ?? true,
             "blockHidden last rows \(String(describing: lastPositions)) exceed the block")
@@ -803,6 +846,7 @@ public final class Inkling2DSparkModel: Module {
             // Evaluate packed quantized parameters once so no request pays.
             eval(model.parameters())
         }
+        model.prepareBlockEngine()
         return model
     }
 }
