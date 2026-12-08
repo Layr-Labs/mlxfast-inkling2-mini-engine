@@ -9,11 +9,11 @@ import MLXNN
 // head proposes the block's tokens one by one. Numerics follow the vLLM and
 // sglang ports: fp32 math, one bf16 rounding where their kernels round.
 
-/// fp32 RMSNorm with one rounding by the caller (MLX's fused kernel rounds
-/// `x * rms` to the input type before the weight multiply).
+/// Native-dtype fused RMSNorm (MLXFast.rmsNorm accumulates in fp32 internally),
+/// avoiding redundant fp32 weight/activation casts on every drafter round.
 @inline(__always)
 func inkling2DSparkRMS(_ x: MLXArray, _ weight: MLXArray, eps: Float) -> MLXArray {
-    MLXFast.rmsNorm(x.asType(.float32), weight: weight.asType(.float32), eps: eps)
+    MLXFast.rmsNorm(x, weight: weight, eps: eps)
 }
 
 final class Inkling2DSparkAttention: Module {
@@ -26,6 +26,56 @@ final class Inkling2DSparkAttention: Module {
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
     @ModuleInfo(key: "k_norm_ctx") var kNormContext: RMSNorm
+    var fusedKVContext: QuantizedLinear? = nil
+    var fusedQKV: QuantizedLinear? = nil
+    var fusedKV: QuantizedLinear? = nil
+
+    func prepareFusedContextKV() {
+        if let kq = kProjContext as? QuantizedLinear,
+            let vq = vProjContext as? QuantizedLinear,
+            kq.groupSize == vq.groupSize, kq.bits == vq.bits, kq.mode == vq.mode
+        {
+            let w = concatenated([kq.weight, vq.weight], axis: 0)
+            let s = concatenated([kq.scales, vq.scales], axis: 0)
+            let b: MLXArray? =
+                if let kb = kq.biases, let vb = vq.biases {
+                    concatenated([kb, vb], axis: 0)
+                } else { nil }
+            eval(w, s)
+            if let b { eval(b) }
+            fusedKVContext = QuantizedLinear(
+                weight: w, bias: nil, scales: s, biases: b,
+                groupSize: kq.groupSize, bits: kq.bits, mode: kq.mode)
+        }
+        if let qq = qProj as? QuantizedLinear,
+            let kq = kProj as? QuantizedLinear,
+            let vq = vProj as? QuantizedLinear,
+            qq.groupSize == kq.groupSize, qq.bits == kq.bits, qq.mode == kq.mode,
+            kq.groupSize == vq.groupSize, kq.bits == vq.bits, kq.mode == vq.mode
+        {
+            let w3 = concatenated([qq.weight, kq.weight, vq.weight], axis: 0)
+            let s3 = concatenated([qq.scales, kq.scales, vq.scales], axis: 0)
+            let b3: MLXArray? =
+                if let qb = qq.biases, let kb = kq.biases, let vb = vq.biases {
+                    concatenated([qb, kb, vb], axis: 0)
+                } else { nil }
+            let w2 = concatenated([kq.weight, vq.weight], axis: 0)
+            let s2 = concatenated([kq.scales, vq.scales], axis: 0)
+            let b2: MLXArray? =
+                if let kb = kq.biases, let vb = vq.biases {
+                    concatenated([kb, vb], axis: 0)
+                } else { nil }
+            eval(w3, s3, w2, s2)
+            if let b3 { eval(b3) }
+            if let b2 { eval(b2) }
+            fusedQKV = QuantizedLinear(
+                weight: w3, bias: nil, scales: s3, biases: b3,
+                groupSize: qq.groupSize, bits: qq.bits, mode: qq.mode)
+            fusedKV = QuantizedLinear(
+                weight: w2, bias: nil, scales: s2, biases: b2,
+                groupSize: kq.groupSize, bits: kq.bits, mode: kq.mode)
+        }
+    }
 
     init(_ c: Inkling2DSparkConfiguration) {
         let q = c.numAttentionHeads * c.headDim
@@ -46,6 +96,27 @@ final class Inkling2DSparkMLP: Module {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
+    var fusedGateUp: QuantizedLinear? = nil
+    private var intermediateSize: Int = 0
+
+    func prepareFusedGateUp() {
+        guard let gq = gateProj as? QuantizedLinear,
+            let uq = upProj as? QuantizedLinear,
+            gq.groupSize == uq.groupSize, gq.bits == uq.bits, gq.mode == uq.mode
+        else { return }
+        intermediateSize = gq.weight.dim(0)
+        let w = concatenated([gq.weight, uq.weight], axis: 0)
+        let s = concatenated([gq.scales, uq.scales], axis: 0)
+        let b: MLXArray? =
+            if let gb = gq.biases, let ub = uq.biases {
+                concatenated([gb, ub], axis: 0)
+            } else { nil }
+        eval(w, s)
+        if let b { eval(b) }
+        fusedGateUp = QuantizedLinear(
+            weight: w, bias: nil, scales: s, biases: b,
+            groupSize: gq.groupSize, bits: gq.bits, mode: gq.mode)
+    }
 
     init(_ c: Inkling2DSparkConfiguration) {
         _gateProj.wrappedValue = Linear(c.hiddenSize, c.intermediateSize, bias: false)
@@ -54,8 +125,16 @@ final class Inkling2DSparkMLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let gate = gateProj(x).asType(.float32)
-        let up = upProj(x).asType(.float32)
+        let gate: MLXArray
+        let up: MLXArray
+        if let fusedGateUp {
+            let gu = fusedGateUp(x)
+            gate = gu[.ellipsis, 0 ..< intermediateSize].asType(.float32)
+            up = gu[.ellipsis, intermediateSize...].asType(.float32)
+        } else {
+            gate = gateProj(x).asType(.float32)
+            up = upProj(x).asType(.float32)
+        }
         // Fused silu(gate) * up in fp32, rounded once.
         return downProj((silu(gate) * up).asType(x.dtype))
     }
@@ -467,26 +546,23 @@ public final class Inkling2DSparkModel: Module {
         let c = configuration
         let n = features.dim(0)
         let taps = features.reshaped(n, c.featureCount, c.hiddenSize).asType(.float32)
-        let alpha = fuseAlpha![row]
-        var mixed = taps[0..., 0, 0...] * alpha[0]
-        for tap in 1 ..< c.featureCount {
-            mixed = mixed + taps[0..., tap, 0...] * alpha[tap]
-        }
+        let alpha = fuseAlpha![row].reshaped(1, c.featureCount, 1)
+        let mixed = (taps * alpha).sum(axis: 1)
         return inkling2DSparkRMS(mixed, weight, eps: eps).asType(dtype)
     }
 
     func rope(_ x: MLXArray, offset: Int) -> MLXArray {
         MLXFast.RoPE(
-            x.asType(.float32), dimensions: configuration.headDim, traditional: false,
+            x, dimensions: configuration.headDim, traditional: false,
             base: nil, scale: 1, offset: offset, freqs: ropeFrequencies!
-        ).asType(dtype)
+        )
     }
 
     func rope(_ x: MLXArray, offsets: MLXArray) -> MLXArray {
         MLXFast.RoPE(
-            x.asType(.float32), dimensions: configuration.headDim, traditional: false,
+            x, dimensions: configuration.headDim, traditional: false,
             base: nil, scale: 1, offset: offsets, freqs: ropeFrequencies!
-        ).asType(dtype)
+        )
     }
 
     /// Context K/V of draft layer `layer` for `features` [N, featureCount *
@@ -498,10 +574,20 @@ public final class Inkling2DSparkModel: Module {
         let layer = layers[index]
         let n = features.dim(0)
         let context = mixFeatures(features, row: index, weight: layer.featureNorm.weight)
-        var keys = layer.attention.kProjContext(context)
-            .reshaped(1, n, c.numKeyValueHeads, c.headDim)
-        let values = layer.attention.vProjContext(context)
-            .reshaped(1, n, c.numKeyValueHeads, c.headDim).transposed(0, 2, 1, 3)
+        var keys: MLXArray
+        let values: MLXArray
+        if let fusedKV = layer.attention.fusedKVContext {
+            let kvDim = c.numKeyValueHeads * c.headDim
+            let kv = fusedKV(context)
+            keys = kv[.ellipsis, 0 ..< kvDim].reshaped(1, n, c.numKeyValueHeads, c.headDim)
+            values = kv[.ellipsis, kvDim...].reshaped(1, n, c.numKeyValueHeads, c.headDim)
+                .transposed(0, 2, 1, 3)
+        } else {
+            keys = layer.attention.kProjContext(context)
+                .reshaped(1, n, c.numKeyValueHeads, c.headDim)
+            values = layer.attention.vProjContext(context)
+                .reshaped(1, n, c.numKeyValueHeads, c.headDim).transposed(0, 2, 1, 3)
+        }
         keys = inkling2DSparkRMS(keys, layer.attention.kNormContext.weight, eps: eps)
             .asType(dtype).transposed(0, 2, 1, 3)
         return (rope(keys, offset: start), values)
@@ -562,11 +648,35 @@ public final class Inkling2DSparkModel: Module {
             }
             let attention = layer.attention
             // Q follows the row subset; K/V stay [B, kvHeads, block, headDim].
-            var q = attention.qProj(partial ? h[0..., rows, 0...] : h)
-                .reshaped(batch, n, c.numAttentionHeads, c.headDim)
-            var k = attention.kProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
-            let v = attention.vProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
-                .transposed(0, 2, 1, 3)
+            let qDim = c.numAttentionHeads * c.headDim
+            let kvDim = c.numKeyValueHeads * c.headDim
+            var q: MLXArray
+            var k: MLXArray
+            let v: MLXArray
+            if !partial, let fusedQKV = attention.fusedQKV {
+                let qkv = fusedQKV(h)
+                q = qkv[.ellipsis, 0 ..< qDim].reshaped(batch, n, c.numAttentionHeads, c.headDim)
+                k = qkv[.ellipsis, qDim ..< (qDim + kvDim)]
+                    .reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                v = qkv[.ellipsis, (qDim + kvDim)...]
+                    .reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                    .transposed(0, 2, 1, 3)
+            } else if partial, let fusedKV = attention.fusedKV {
+                q = attention.qProj(h[0..., rows, 0...])
+                    .reshaped(batch, n, c.numAttentionHeads, c.headDim)
+                let kv = fusedKV(h)
+                k = kv[.ellipsis, 0 ..< kvDim]
+                    .reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                v = kv[.ellipsis, kvDim...]
+                    .reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                    .transposed(0, 2, 1, 3)
+            } else {
+                q = attention.qProj(partial ? h[0..., rows, 0...] : h)
+                    .reshaped(batch, n, c.numAttentionHeads, c.headDim)
+                k = attention.kProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                v = attention.vProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                    .transposed(0, 2, 1, 3)
+            }
             q = inkling2DSparkRMS(q, attention.qNorm.weight, eps: eps).asType(dtype)
                 .transposed(0, 2, 1, 3)
             k = inkling2DSparkRMS(k, attention.kNorm.weight, eps: eps).asType(dtype)
@@ -800,6 +910,10 @@ public final class Inkling2DSparkModel: Module {
         try model.load(weights: weights)
         if Self.dsparkQuantEnabled {
             model.applyDSparkQuantization()
+            for layer in model.layers {
+                layer.attention.prepareFusedContextKV()
+                layer.mlp.prepareFusedGateUp()
+            }
             // Evaluate packed quantized parameters once so no request pays.
             eval(model.parameters())
         }
