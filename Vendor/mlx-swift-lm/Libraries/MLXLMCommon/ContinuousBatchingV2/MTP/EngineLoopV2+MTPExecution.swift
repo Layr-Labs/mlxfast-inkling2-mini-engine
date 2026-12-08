@@ -190,11 +190,16 @@ extension EngineLoopV2 {
             retainNativeWork([], owners: [state])
             let observationDrafter = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
             func retainObservationFence() {
-                if let observationDrafter,
-                    observationDrafter.requiresCommittedObservationFence
-                {
-                    committedObservationEvalTargets.append(
-                        contentsOf: observationDrafter.evaluationTargets(for: state))
+                if let observationDrafter {
+                    if observationDrafter.requiresCommittedObservationFence {
+                        committedObservationEvalTargets.append(
+                            contentsOf: observationDrafter.evaluationTargets(for: state))
+                    } else {
+                        let targets = observationDrafter.evaluationTargets(for: state)
+                        if !targets.isEmpty {
+                            committedObservationEvalTargets.append(contentsOf: targets)
+                        }
+                    }
                 }
             }
             if let carry = row.historyCarry {

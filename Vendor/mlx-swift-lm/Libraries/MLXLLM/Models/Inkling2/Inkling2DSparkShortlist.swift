@@ -70,6 +70,12 @@ public struct Inkling2DSparkShortlist {
 
     /// Greedy draft ids [B] int32 from the listed base logits [B, M] and the step's latent [B, r].
     func draftTokens(base: MLXArray, latent: MLXArray) -> MLXArray {
+        if let fused = Inkling2DSparkModel.foldQ4ArgmaxListed(
+            base: base, foldBias: foldBias, wq: foldWeight, scales: foldScales,
+            biases: foldBiases, latent: latent, tokens: tokens, bits: bits, groupSize: groupSize)
+        {
+            return fused
+        }
         let product = quantizedMM(
             latent.asType(foldScales.dtype), foldWeight, scales: foldScales, biases: foldBiases,
             transpose: true, groupSize: groupSize, bits: bits, mode: .affine)

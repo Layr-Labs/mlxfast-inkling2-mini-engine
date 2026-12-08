@@ -161,6 +161,66 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
         }
         self.head = folded
+        // Warm fused Q4 folded-head argmax kernels at load, not in a timed round.
+        if folded.foldWeightQuantized != nil {
+            eval(
+                model.draftTokens(
+                    base: MLXArray.zeros([1, folded.unembedding.dim(0)], dtype: .bfloat16),
+                    latent: MLXArray.zeros([1, model.configuration.markovRank], dtype: .bfloat16),
+                    head: folded))
+        }
+        let blockDrafts = model.configuration.draftTokens
+        let resolvedDraftLimit = min(max(maximumDraftTokens ?? blockDrafts, 1), blockDrafts)
+        // Warm fused DSpark paged attention & elementwise Metal shaders at load.
+        if Inkling2DSparkKernels.active,
+            let warmPaged = try? PagedState(
+                configuration: model.configuration, maximumSequenceLength: 1024)
+        {
+            defer { warmPaged.release() }
+            let c = model.configuration
+            // Append 144 rows (10 pages -> numParts = 2 -> FUSED_PARTS = 2) so both
+            // multi-partition paged attention and contextKV kernels compile at load.
+            let warmFeats = MLXArray.zeros([144, c.featureWidth], dtype: model.dtype)
+            var warmRoots: [MLXArray] = []
+            for layer in 0 ..< c.numHiddenLayers {
+                let kv = model.contextKV(layer: layer, features: warmFeats, start: 0)
+                warmRoots += warmPaged.caches[layer].appendTrusted(keys: kv.keys, values: kv.values)
+            }
+            eval(warmRoots)
+            let warmPages = warmPaged.caches.compactMap { $0.readModelAttentionPages() }
+            if warmPages.count == c.numHiddenLayers {
+                let warmAnchor = MLXArray.zeros([1, c.hiddenSize], dtype: model.dtype)
+                let warmPos = MLXArray([Int32(1)], [1])
+                let warmAcc = MLXArray(Int32(0))
+                let warmSpecs = (0 ..< c.numHiddenLayers).map { _ in
+                    (
+                        keys: MLXArray.zeros([1, c.numKeyValueHeads, 3, c.headDim], dtype: model.dtype),
+                        values: MLXArray.zeros([1, c.numKeyValueHeads, 3, c.headDim], dtype: model.dtype),
+                        accepted: warmAcc
+                    )
+                }
+                let dWarm = min(max(1, resolvedDraftLimit), 2)
+                if let b1 = model.blockHiddenPaged(
+                    anchor: warmAnchor, position: 1, devicePosition: nil, pages: warmPages,
+                    specs: nil, workspace: warmPaged.attentionWorkspace,
+                    lastPositions: 1 ..< (dWarm + 1))
+                {
+                    eval(b1)
+                }
+                if let b2 = model.blockHiddenPaged(
+                    anchor: warmAnchor, position: 1, devicePosition: warmPos, pages: warmPages,
+                    specs: warmSpecs, workspace: warmPaged.attentionWorkspace,
+                    lastPositions: 1 ..< (dWarm + 1))
+                {
+                    eval(b2)
+                }
+                let st = model.initialMarkovState(batch: 1)
+                let stepOut = model.markovStep(
+                    state: st, previous: MLXArray([Int32(0)]),
+                    context: MLXArray.zeros([1, 3 * c.markovRank], dtype: .float32))
+                eval(stepOut.state, stepOut.latent)
+            }
+        }
         self.compiledChain = compile(inputs: [], outputs: [], shapeless: false) {
             [model, folded] args in
             [
@@ -169,8 +229,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             ]
         }
         self.identity = targetIdentity ?? ObjectIdentifier(target)
-        let blockDrafts = model.configuration.draftTokens
-        self.draftLimit = min(max(maximumDraftTokens ?? blockDrafts, 1), blockDrafts)
+        self.draftLimit = resolvedDraftLimit
         self.verificationMode = requiredVerificationMode
         self.perRowCommit = commitsAcceptedPrefixPerRow
         self.speculativeBatch = maximumSpeculativeBatch
@@ -208,6 +267,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let rows: [PagedSequenceKV]
         let caches: [PagedLayerCache]
         let maximumSequenceLength: Int
+        let attentionWorkspace = Inkling2DSparkKernels.AttentionWorkspace()
         private var released = false
 
         init(configuration c: Inkling2DSparkConfiguration, maximumSequenceLength: Int) throws {
@@ -259,6 +319,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
 
         func release() {
             guard !released else { return }
+            attentionWorkspace.release()
             for cache in caches { cache.setRows([]) }
             backend.release(rows.map { $0 as CBv2SequenceKV? })
             released = true
@@ -394,6 +455,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if let frontier = s.frontier { s.pending.append(frontier) }
         if count > 1 { s.pending.append(rows[0..., 0 ..< (count - 1), 0...]) }
         s.frontier = rows[0..., (count - 1) ..< count, 0...]
+        // Eagerly flush prompt context KV (> 8 rows) during prefill observation so Round 1
+        // only projects the 1-row seed and does not disable zero-bubble draft pre-launch.
+        if s.paged != nil, s.restored == nil, s.prefixContext == nil, s.pendingRows > 8 {
+            flushContext(s)
+        }
     }
 
     /// Writes every queued feature row into the context cache.
@@ -404,7 +470,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             s.restored = nil
         }
         guard !s.pending.isEmpty else { return }
-        let rows = concatenated(s.pending, axis: 1)
+        let rows = s.pending.count == 1 ? s.pending[0] : concatenated(s.pending, axis: 1)
         s.pending = []
         let total = rows.dim(1)
         for start in stride(from: 0, to: total, by: Self.contextChunk) {
@@ -419,12 +485,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         }
     }
 
-    /// Writes the queued context and the seed row (the position before the
-    /// anchor), and returns the anchor position and each layer's attendable
-    /// context K/V (sliding layers hold only their window).
-    private func beginRound(_ s: State, seed hidden: MLXArray) -> (
-        position: Int, contexts: [(keys: MLXArray, values: MLXArray)]
-    ) {
+    /// Flushes the queued context and the seed row without snapshotting pages.
+    private func beginRoundFlush(_ s: State, seed hidden: MLXArray) -> Int {
         guard let paged = s.paged else {
             preconditionFailure("Inkling2 DSpark state requires an admitted sequence bound")
         }
@@ -442,11 +504,22 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             s.pending.append(hidden)
         }
         flushContext(s)
+        return paged.written
+    }
+
+    /// Writes the queued context and the seed row (the position before the
+    /// anchor), and returns the anchor position and each layer's attendable
+    /// context K/V (sliding layers hold only their window).
+    private func beginRound(_ s: State, seed hidden: MLXArray) -> (
+        position: Int, contexts: [(keys: MLXArray, values: MLXArray)]
+    ) {
+        let written = beginRoundFlush(s, seed: hidden)
+        let paged = s.paged!
         let contexts = paged.rows.map { row -> (keys: MLXArray, values: MLXArray) in
             let snapshot = row.snapshot()
             return (snapshot.keys, snapshot.values)
         }
-        return (paged.written, contexts)
+        return (written, contexts)
     }
 
     public func draftStep(
@@ -565,28 +638,68 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
             return result
         }
-        var positions: [Int] = []
-        var rowContexts: [[(keys: MLXArray, values: MLXArray)]] = []
-        for (index, s) in states.enumerated() {
-            precondition(s.stagedInputCount == 0 && tokens[index].shape == [1, 1])
-            let round = beginRound(s, seed: hidden[index])
-            positions.append(round.position)
-            rowContexts.append(round.contexts)
-        }
         let seeds = concatenated(tokens, axis: 0).asType(.int32)
         let anchors = target.dsparkNormedEmbedding(seeds).reshaped(batch, c.hiddenSize)
         let block: MLXArray
-        if batch > 1, Self.rowBlocksEnabled {
-            block = concatenated(
-                (0 ..< batch).map { row in
-                    model.blockHidden(
-                        anchors: anchors[row ..< (row + 1)], positions: [positions[row]],
-                        contexts: rowContexts[row].map {
-                            (keys: $0.keys, values: $0.values, mask: nil)
-                        },
+        if batch == 1 {
+            let s = states[0]
+            precondition(s.stagedInputCount == 0 && tokens[0].shape == [1, 1])
+            let position = beginRoundFlush(s, seed: hidden[0])
+            let paged = s.paged!
+            let pages = paged.caches.compactMap { $0.readModelAttentionPages() }
+            if pages.count == c.numHiddenLayers,
+                let pagedBlock = model.blockHiddenPaged(
+                    anchor: anchors, position: position, devicePosition: nil,
+                    pages: pages, specs: nil, workspace: paged.attentionWorkspace,
+                    lastPositions: 1 ..< (depth + 1))
+            {
+                block = pagedBlock
+            } else {
+                let contexts = paged.rows.map { row -> (keys: MLXArray, values: MLXArray, mask: MLXArray?) in
+                    let snap = row.snapshot()
+                    return (keys: snap.keys, values: snap.values, mask: nil)
+                }
+                block = model.blockHidden(
+                    anchors: anchors, positions: [position], contexts: contexts,
+                    lastPositions: 1 ..< (depth + 1))
+            }
+        } else if Self.rowBlocksEnabled {
+            var rowBlocks: [MLXArray] = []
+            rowBlocks.reserveCapacity(batch)
+            for (index, s) in states.enumerated() {
+                precondition(s.stagedInputCount == 0 && tokens[index].shape == [1, 1])
+                let position = beginRoundFlush(s, seed: hidden[index])
+                let paged = s.paged!
+                let pages = paged.caches.compactMap { $0.readModelAttentionPages() }
+                if pages.count == c.numHiddenLayers,
+                    let pagedBlock = model.blockHiddenPaged(
+                        anchor: anchors[index ..< (index + 1)], position: position,
+                        devicePosition: nil, pages: pages, specs: nil,
+                        workspace: paged.attentionWorkspace,
                         lastPositions: 1 ..< (depth + 1))
-                }, axis: 0)
+                {
+                    rowBlocks.append(pagedBlock)
+                } else {
+                    let contexts = paged.rows.map { row -> (keys: MLXArray, values: MLXArray, mask: MLXArray?) in
+                        let snap = row.snapshot()
+                        return (keys: snap.keys, values: snap.values, mask: nil)
+                    }
+                    rowBlocks.append(
+                        model.blockHidden(
+                            anchors: anchors[index ..< (index + 1)], positions: [position],
+                            contexts: contexts, lastPositions: 1 ..< (depth + 1)))
+                }
+            }
+            block = concatenated(rowBlocks, axis: 0)
         } else {
+            var positions: [Int] = []
+            var rowContexts: [[(keys: MLXArray, values: MLXArray)]] = []
+            for (index, s) in states.enumerated() {
+                precondition(s.stagedInputCount == 0 && tokens[index].shape == [1, 1])
+                let round = beginRound(s, seed: hidden[index])
+                positions.append(round.position)
+                rowContexts.append(round.contexts)
+            }
             let contexts = (0 ..< c.numHiddenLayers).map { layer in
                 Self.padded(rowContexts.map { $0[layer] }, block: c.blockSize)
             }
@@ -810,34 +923,49 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         let features = targetHidden[0, 0 ..< n, 0...]
         var projectedKV: [(keys: MLXArray, values: MLXArray)] = []
         projectedKV.reserveCapacity(c.numHiddenLayers)
-        var contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = []
-        contexts.reserveCapacity(c.numHiddenLayers)
-        let slots = MLXArray(Array(Int32(0) ..< Int32(n)))
-        let visibleNew = lessEqual(slots, accepted)
-        let block = c.blockSize
         for layer in 0 ..< c.numHiddenLayers {
-            let projected = model.contextKV(layer: layer, features: features, start: start)
-            projectedKV.append(projected)
-            let snapshot = paged.rows[layer].snapshot()
-            let existing = snapshot.keys.dim(2)
-            let columns = concatenated(
-                [
-                    MLXArray.ones([existing], type: Bool.self), visibleNew,
-                    MLXArray.ones([block], type: Bool.self),
-                ], axis: 0)
-            contexts.append(
-                (
-                    keys: concatenated([snapshot.keys, projected.keys], axis: 2),
-                    values: concatenated([snapshot.values, projected.values], axis: 2),
-                    mask: columns.reshaped([1, 1, 1, existing + n + block])
-                ))
+            projectedKV.append(model.contextKV(layer: layer, features: features, start: start))
         }
 
         let depth = min(max(draftDepth, 1), draftLimit)
         let position = MLXArray([Int32(start + 1)], [1]) + accepted.reshaped([1])
-        let rows = model.blockHidden(
-            anchors: anchor, positions: [start + 1], contexts: contexts,
-            lastPositions: 1 ..< (depth + 1), devicePositions: position)
+        let pages = paged.caches.compactMap { $0.readModelAttentionPages() }
+        let rows: MLXArray
+        if pages.count == c.numHiddenLayers,
+            let pagedRows = model.blockHiddenPaged(
+                anchor: anchor, position: start + 1, devicePosition: position,
+                pages: pages,
+                specs: projectedKV.map { (keys: $0.keys, values: $0.values, accepted: accepted) },
+                workspace: paged.attentionWorkspace,
+                lastPositions: 1 ..< (depth + 1))
+        {
+            rows = pagedRows
+        } else {
+            var contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = []
+            contexts.reserveCapacity(c.numHiddenLayers)
+            let slots = MLXArray(Array(Int32(0) ..< Int32(n)))
+            let visibleNew = lessEqual(slots, accepted)
+            let block = c.blockSize
+            for layer in 0 ..< c.numHiddenLayers {
+                let projected = projectedKV[layer]
+                let snapshot = paged.rows[layer].snapshot()
+                let existing = snapshot.keys.dim(2)
+                let columns = concatenated(
+                    [
+                        MLXArray.ones([existing], type: Bool.self), visibleNew,
+                        MLXArray.ones([block], type: Bool.self),
+                    ], axis: 0)
+                contexts.append(
+                    (
+                        keys: concatenated([snapshot.keys, projected.keys], axis: 2),
+                        values: concatenated([snapshot.values, projected.values], axis: 2),
+                        mask: columns.reshaped([1, 1, 1, existing + n + block])
+                    ))
+            }
+            rows = model.blockHidden(
+                anchors: anchor, positions: [start + 1], contexts: contexts,
+                lastPositions: 1 ..< (depth + 1), devicePositions: position)
+        }
         let last = take(targetHidden[0], accepted, axis: 0).reshaped(1, c.featureWidth)
         let plan = model.markovPlan(
             rows: rows, markovFeatures: model.markovFeatures(last), head: head)

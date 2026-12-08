@@ -54,10 +54,13 @@ final class Inkling2DSparkMLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let gate = gateProj(x).asType(.float32)
-        let up = upProj(x).asType(.float32)
+        let g = gateProj(x)
+        let u = upProj(x)
+        if let fused = Inkling2DSparkKernels.swiglu(g, u) {
+            return downProj(fused)
+        }
         // Fused silu(gate) * up in fp32, rounded once.
-        return downProj((silu(gate) * up).asType(x.dtype))
+        return downProj((silu(g.asType(.float32)) * u.asType(.float32)).asType(x.dtype))
     }
 }
 
@@ -318,7 +321,9 @@ public final class Inkling2DSparkModel: Module {
     private(set) var fuseAlpha: MLXArray?
     private(set) var ropeFrequencies: MLXArray?
     private var rnnStateWeight: MLXArray?
+    private var rnnStateWeightNative: MLXArray?
     private var rnnContextWeight: MLXArray?
+    private var rnnContextWeightNative: MLXArray?
     private var rnnBias: MLXArray?
 
     public init(_ configuration: Inkling2DSparkConfiguration) {
@@ -397,11 +402,23 @@ public final class Inkling2DSparkModel: Module {
             MLXArray(stride(from: 0, to: c.headDim, by: 2).map { Float($0) })
             / Float(c.headDim)
         ropeFrequencies = pow(MLXArray(c.ropeTheta), exponents)
-        let weight = markovHead.rnnProjection.weight.asType(.float32)
+        let rawWeight = markovHead.rnnProjection.weight
+        let weight = rawWeight.asType(.float32)
         rnnStateWeight = weight[0..., 0 ..< (2 * r)].transposed()
         rnnContextWeight = weight[0..., (2 * r)...].transposed()
+        if rawWeight.dtype == .bfloat16 || rawWeight.dtype == .float16 {
+            rnnStateWeightNative = rawWeight[0..., 0 ..< (2 * r)]
+            rnnContextWeightNative = Self.dsparkQuantEnabled
+                ? rawWeight[0..., (2 * r)...].transposed()
+                : nil
+        } else {
+            rnnStateWeightNative = weight[0..., 0 ..< (2 * r)]
+            rnnContextWeightNative = nil
+        }
         rnnBias = markovHead.rnnProjection.bias!.asType(.float32)
-        eval(fuseAlpha!, ropeFrequencies!, rnnStateWeight!, rnnContextWeight!, rnnBias!)
+        eval(
+            [fuseAlpha!, ropeFrequencies!, rnnStateWeight!, rnnStateWeightNative!,
+             rnnContextWeight!, rnnBias!] + [rnnContextWeightNative].compactMap { $0 })
     }
 
     /// Folds `hidden_out` into the unembedding in fp32 chunks (the reference
@@ -465,6 +482,12 @@ public final class Inkling2DSparkModel: Module {
     /// features. `features` is [N, featureCount * hidden]; returns [N, hidden].
     func mixFeatures(_ features: MLXArray, row: Int, weight: MLXArray) -> MLXArray {
         let c = configuration
+        if let fused = Inkling2DSparkKernels.mixFeaturesRMS(
+            features, fuseAlpha: fuseAlpha!, row: row, weight: weight,
+            featureCount: c.featureCount, hiddenSize: c.hiddenSize, eps: eps, dtype: dtype)
+        {
+            return fused
+        }
         let n = features.dim(0)
         let taps = features.reshaped(n, c.featureCount, c.hiddenSize).asType(.float32)
         let alpha = fuseAlpha![row]
@@ -498,10 +521,17 @@ public final class Inkling2DSparkModel: Module {
         let layer = layers[index]
         let n = features.dim(0)
         let context = mixFeatures(features, row: index, weight: layer.featureNorm.weight)
-        var keys = layer.attention.kProjContext(context)
-            .reshaped(1, n, c.numKeyValueHeads, c.headDim)
+        let kRaw = layer.attention.kProjContext(context)
         let values = layer.attention.vProjContext(context)
             .reshaped(1, n, c.numKeyValueHeads, c.headDim).transposed(0, 2, 1, 3)
+        if let kFused = Inkling2DSparkKernels.kNormRopeTranspose(
+            kIn: kRaw, kW: layer.attention.kNormContext.weight, ropeFreqs: ropeFrequencies!,
+            start: start, n: n, kvh: c.numKeyValueHeads, headDim: c.headDim, eps: eps,
+            dtype: dtype)
+        {
+            return (kFused, values)
+        }
+        var keys = kRaw.reshaped(1, n, c.numKeyValueHeads, c.headDim)
         keys = inkling2DSparkRMS(keys, layer.attention.kNormContext.weight, eps: eps)
             .asType(dtype).transposed(0, 2, 1, 3)
         return (rope(keys, offset: start), values)
@@ -509,11 +539,76 @@ public final class Inkling2DSparkModel: Module {
 
     // MARK: Block
 
-    private func addNorm(_ x: MLXArray, _ residual: MLXArray, _ weight: MLXArray) -> (
-        MLXArray, MLXArray
-    ) {
+    private func addNorm(
+        _ x: MLXArray, _ residual: MLXArray, _ weight: MLXArray, writeSum: Bool = true
+    ) -> (MLXArray, MLXArray) {
+        if let fused = Inkling2DSparkKernels.addNorm(
+            x, residual, weight: weight, eps: eps, dtype: dtype, writeSum: writeSum)
+        {
+            return fused
+        }
         let sum = residual.asType(.float32) + x.asType(.float32)
         return (inkling2DSparkRMS(sum, weight, eps: eps).asType(dtype), sum.asType(dtype))
+    }
+
+    /// Zero-copy `B = 1` paged block forward using `Inkling2DSparkKernels`:
+    /// reads committed context K/V directly from `PagedLayerCache` pages (with
+    /// optional device-side speculated K/V + `accepted` mask), eliminating all
+    /// `row.snapshot()` gathers, KV concatenations, and Q/K/V/O transposes.
+    func blockHiddenPaged(
+        anchor: MLXArray, position: Int, devicePosition: MLXArray?,
+        pages: [CBv2ModelAttentionPages],
+        specs: [(keys: MLXArray, values: MLXArray, accepted: MLXArray)]?,
+        workspace: Inkling2DSparkKernels.AttentionWorkspace,
+        lastPositions: Range<Int>? = nil
+    ) -> MLXArray? {
+        guard Inkling2DSparkKernels.active, anchor.dim(0) == 1,
+            pages.count == layers.count
+        else { return nil }
+        let c = configuration
+        let block = c.blockSize
+        guard let initBlock = Inkling2DSparkKernels.initBlockNorm(
+            anchors: anchor, maskEmbedding: maskEmbedding, weight: layers[0].inputNorm.weight,
+            block: block, eps: eps, dtype: dtype)
+        else { return nil }
+        var h = initBlock.h
+        var residual = initBlock.residual
+        var x = residual
+        let scale = 1 / Float(c.headDim).squareRoot()
+        for (index, layer) in layers.enumerated() {
+            let fullRows = 0 ..< block
+            let rows = index == layers.count - 1 ? (lastPositions ?? fullRows) : fullRows
+            let partial = rows.count != block
+            let n = rows.count
+            if index > 0 {
+                (h, residual) = addNorm(x, residual, layer.inputNorm.weight)
+            }
+            let attention = layer.attention
+            let qIn = attention.qProj(partial ? h[0..., rows, 0...] : h)
+            let kIn = attention.kProj(h)
+            let vIn = attention.vProj(h).reshaped(block, c.numKeyValueHeads, c.headDim)
+            guard
+                let qk = Inkling2DSparkKernels.qkNormRope(
+                    qIn: qIn, kIn: kIn, qW: attention.qNorm.weight, kW: attention.kNorm.weight,
+                    ropeFreqs: ropeFrequencies!, qShift: rows.lowerBound,
+                    hostBasePos: position, devicePos: devicePosition,
+                    nq: n, block: block, qh: c.numAttentionHeads, kvh: c.numKeyValueHeads,
+                    headDim: c.headDim, eps: eps, dtype: dtype),
+                let output = Inkling2DSparkKernels.pagedAttention(
+                    q: qk.q, blockK: qk.k, blockV: vIn,
+                    pages: pages[index], spec: specs?[index],
+                    workspace: workspace, scale: scale)
+            else { return nil }
+            let attended = attention.oProj(output)
+            (h, residual) = addNorm(
+                attended, partial ? residual[0..., rows, 0...] : residual,
+                layer.postAttentionNorm.weight)
+            if index == layers.count - 1, partial {
+                return addNorm(layer.mlp(h), residual, norm.weight, writeSum: false).0
+            }
+            x = layer.mlp(h)
+        }
+        return addNorm(x, residual, norm.weight, writeSum: false).0
     }
 
     /// Final draft hidden [B, N, hidden] for blocks whose anchors have the
@@ -624,8 +719,16 @@ public final class Inkling2DSparkModel: Module {
         let flat = rows.reshaped(batch * steps, hidden)
         let f = broadcast(
             markovFeatures.reshaped(batch, 1, hidden), to: [batch, steps, hidden])
-        let inputs = concatenated([rows, f], axis: -1).asType(.float32)
-        let context = rnnBias! + matmul(inputs, rnnContextWeight!)
+        let context: MLXArray
+        if let nativeW = rnnContextWeightNative, rows.dtype == nativeW.dtype,
+            f.dtype == nativeW.dtype
+        {
+            let inputs = concatenated([rows, f], axis: -1)
+            context = rnnBias! + matmul(inputs, nativeW).asType(.float32)
+        } else {
+            let inputs = concatenated([rows, f], axis: -1).asType(.float32)
+            context = rnnBias! + matmul(inputs, rnnContextWeight!)
+        }
         if let certified = head.certified, flat.dtype == .bfloat16,
             batch * steps <= Inkling2DSparkCertifiedUnembed.rowLimit,
             certified.head.columns == hidden, certified.head.rows == head.unembedding.dim(0)
@@ -670,6 +773,13 @@ public final class Inkling2DSparkModel: Module {
         state: MLXArray, latent: MLXArray
     ) {
         let r = configuration.markovRank
+        if let rnnW = rnnStateWeightNative,
+            let fused = Inkling2DSparkKernels.markovStep(
+                state: state, previous: previous, context: context,
+                w1: markovHead.tokenEmbedding.weight, rnnW: rnnW, rank: r, dtype: dtype)
+        {
+            return fused
+        }
         let embedded = markovHead.tokenEmbedding(previous.reshaped(-1))
         let inputs = concatenated([state, embedded], axis: -1).asType(.float32)
         let raw = context + matmul(inputs, rnnStateWeight!)
@@ -706,6 +816,211 @@ public final class Inkling2DSparkModel: Module {
         return logits.asType(dtype)[0..., 0 ..< c.vocabularySize]
     }
 
+    /// Fused 1-pass Q4 affine folded head + base + foldBias + argmax over `0 ..< V` (rank = 256,
+    /// groupSize = 64, 4-bit affine, B = 1). Zero `[1, N]` intermediate logit buffer; every lane
+    /// reads one uint32 (8 nibbles) coalesced across 32 lanes with no K-loop.
+    private static let foldQ4ArgmaxKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_q4_argmax",
+        inputNames: ["base", "foldBias", "wq", "scales", "biases", "latent"],
+        outputNames: ["tgVal", "tgIdx"],
+        source: """
+            constexpr int TM = 4;
+            constexpr int BM = 8;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint rowBase = (tg * uint(BM) + sg) * uint(TM);
+            const int k0 = int(lane) * 8;
+            const uint4 lu = *((const device uint4*)(latent + k0));
+            const float x0 = as_type<float>(lu.x << 16);
+            const float x1 = as_type<float>(lu.x & 0xFFFF0000u);
+            const float x2 = as_type<float>(lu.y << 16);
+            const float x3 = as_type<float>(lu.y & 0xFFFF0000u);
+            const float x4 = as_type<float>(lu.z << 16);
+            const float x5 = as_type<float>(lu.z & 0xFFFF0000u);
+            const float x6 = as_type<float>(lu.w << 16);
+            const float x7 = as_type<float>(lu.w & 0xFFFF0000u);
+            const float xSum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+            const int g = int(lane) / 8;
+
+            float bestVal = -INFINITY;
+            uint bestIdx = 0u;
+            if (rowBase < uint(V)) {
+                for (int tm = 0; tm < TM; tm++) {
+                    const uint row = rowBase + uint(tm);
+                    const uint r = min(row, uint(V - 1));
+                    const uint word = wq[size_t(r) * 32u + lane];
+                    const float sc = float(scales[size_t(r) * 4u + uint(g)]);
+                    const float bi = float(biases[size_t(r) * 4u + uint(g)]);
+                    float d = float(word & 0xFu) * x0;
+                    d = fma(float((word >> 4) & 0xFu), x1, d);
+                    d = fma(float((word >> 8) & 0xFu), x2, d);
+                    d = fma(float((word >> 12) & 0xFu), x3, d);
+                    d = fma(float((word >> 16) & 0xFu), x4, d);
+                    d = fma(float((word >> 20) & 0xFu), x5, d);
+                    d = fma(float((word >> 24) & 0xFu), x6, d);
+                    d = fma(float(word >> 28), x7, d);
+                    const float tot = simd_sum(fma(d, sc, bi * xSum));
+                    if (lane == 0 && row < uint(V)) {
+                        const float b = float(static_cast<bfloat16_t>(
+                            float(foldBias[row]) + float(static_cast<bfloat16_t>(tot))));
+                        const float val = float(static_cast<bfloat16_t>(float(base[row]) + b));
+                        if (val > bestVal || (val == bestVal && row < bestIdx)) {
+                            bestVal = val;
+                            bestIdx = row;
+                        }
+                    }
+                }
+            }
+            threadgroup float sVal[BM];
+            threadgroup uint sIdx[BM];
+            if (lane == 0) {
+                sVal[sg] = bestVal;
+                sIdx[sg] = bestIdx;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0 && lane == 0) {
+                float bv = sVal[0];
+                uint bi = sIdx[0];
+                for (int s = 1; s < BM; s++) {
+                    const float ov = sVal[s];
+                    const uint oi = sIdx[s];
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                tgVal[tg] = bv;
+                tgIdx[tg] = bi;
+            }
+            """)
+
+    /// Final 1-TG reduction over per-TG `(tgVal, tgIdx)` maxima -> `[1]` int32.
+    private static let foldArgmaxFinalKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_argmax_final",
+        inputNames: ["tgVal", "tgIdx"],
+        outputNames: ["out"],
+        source: """
+            const uint tid = thread_index_in_threadgroup;
+            float bv = -INFINITY;
+            uint bi = 0xFFFFFFFFu;
+            for (uint i = tid; i < uint(G); i += 256u) {
+                const float ov = tgVal[i];
+                const uint oi = tgIdx[i];
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            threadgroup float sv[256];
+            threadgroup uint si[256];
+            sv[tid] = bv;
+            si[tid] = bi;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint h = 128u; h > 0u; h >>= 1) {
+                if (tid < h) {
+                    const float ov = sv[tid + h];
+                    const uint oi = si[tid + h];
+                    if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) {
+                        sv[tid] = ov;
+                        si[tid] = oi;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0) {
+                out[0] = int(si[0]);
+            }
+            """)
+
+    /// Final 1-TG reduction over per-TG `(tgVal, tgIdx)` maxima mapped directly through `tokens` -> `[1]` int32.
+    private static let foldArgmaxListedFinalKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_argmax_listed_final",
+        inputNames: ["tgVal", "tgIdx", "tokens"],
+        outputNames: ["out"],
+        source: """
+            const uint tid = thread_index_in_threadgroup;
+            float bv = -INFINITY;
+            uint bi = 0xFFFFFFFFu;
+            for (uint i = tid; i < uint(G); i += 256u) {
+                const float ov = tgVal[i];
+                const uint oi = tgIdx[i];
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            threadgroup float sv[256];
+            threadgroup uint si[256];
+            sv[tid] = bv;
+            si[tid] = bi;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint h = 128u; h > 0u; h >>= 1) {
+                if (tid < h) {
+                    const float ov = sv[tid + h];
+                    const uint oi = si[tid + h];
+                    if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) {
+                        sv[tid] = ov;
+                        si[tid] = oi;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0) {
+                out[0] = tokens[si[0]];
+            }
+            """)
+
+    /// Fused 1-pass Q4 affine folded-head + base + foldBias + argmax + shortlist token lookup (`B = 1`).
+    static func foldQ4ArgmaxListed(
+        base: MLXArray, foldBias: MLXArray, wq: MLXArray, scales: MLXArray, biases: MLXArray,
+        latent: MLXArray, tokens: MLXArray, bits: Int, groupSize: Int
+    ) -> MLXArray? {
+        let count = tokens.dim(0)
+        guard base.dim(0) == 1, base.dim(1) == count, latent.dim(0) == 1, latent.dim(1) == 256,
+            base.dtype == .bfloat16, foldBias.dtype == .bfloat16,
+            bits == 4, groupSize == 64,
+            scales.dtype == .bfloat16, biases.dtype == .bfloat16, count > 0
+        else { return nil }
+        let groups = (count + 31) / 32
+        let l1 = Self.cachedFoldLaunch(FoldArgmaxKey(kind: 1, v: count, g: groups)) {
+            Self.foldQ4ArgmaxKernel.prepare(
+                template: [("V", count)],
+                grid: (groups * 32, 8, 1), threadGroup: (32, 8, 1),
+                outputShapes: [[groups], [groups]], outputDTypes: [.float32, .uint32])
+        }
+        let l2 = Self.cachedFoldLaunch(FoldArgmaxKey(kind: 3, v: count, g: groups)) {
+            Self.foldArgmaxListedFinalKernel.prepare(
+                template: [("G", groups)],
+                grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[1]], outputDTypes: [.int32])
+        }
+        let partials = l1([
+            base, foldBias, wq, scales, biases, latent.asType(.bfloat16),
+        ])
+        return l2(partials + [tokens])[0]
+    }
+
+    private struct FoldArgmaxKey: Hashable {
+        var kind: Int
+        var v: Int
+        var g: Int
+    }
+    private static let foldArgmaxLock = NSLock()
+    nonisolated(unsafe) private static var foldArgmaxCache:
+        [FoldArgmaxKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedFoldLaunch(
+        _ key: FoldArgmaxKey, _ make: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        foldArgmaxLock.withLock {
+            if let existing = foldArgmaxCache[key] { return existing }
+            let built = make()
+            foldArgmaxCache[key] = built
+            return built
+        }
+    }
+
     /// Greedy draft ids [B] int32.
     /// Since `tanh(x / cap) * cap` is strictly monotonic for `cap > 0`, argMax
     /// over `base + bias` avoids 4 full-vocabulary (201k) elementwise passes per
@@ -713,8 +1028,32 @@ public final class Inkling2DSparkModel: Module {
     func draftTokens(base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead)
         -> MLXArray
     {
-        let logits = base + foldBiasProduct(latent, head: head)
         let vocab = configuration.vocabularySize
+        if base.dim(0) == 1, latent.dim(0) == 1, latent.dim(1) == 256,
+            base.dtype == .bfloat16, head.foldBias.dtype == .bfloat16,
+            let q = head.foldWeightQuantized,
+            head.foldQuantBits == 4, head.foldQuantGroupSize == 64,
+            q.scales.dtype == .bfloat16, q.biases.dtype == .bfloat16
+        {
+            let groups = (vocab + 31) / 32
+            let l1 = Self.cachedFoldLaunch(FoldArgmaxKey(kind: 1, v: vocab, g: groups)) {
+                Self.foldQ4ArgmaxKernel.prepare(
+                    template: [("V", vocab)],
+                    grid: (groups * 32, 8, 1), threadGroup: (32, 8, 1),
+                    outputShapes: [[groups], [groups]], outputDTypes: [.float32, .uint32])
+            }
+            let l2 = Self.cachedFoldLaunch(FoldArgmaxKey(kind: 2, v: vocab, g: groups)) {
+                Self.foldArgmaxFinalKernel.prepare(
+                    template: [("G", groups)],
+                    grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[1]], outputDTypes: [.int32])
+            }
+            let partials = l1([
+                base, head.foldBias, q.wq, q.scales, q.biases, latent.asType(.bfloat16),
+            ])
+            return l2(partials)[0]
+        }
+        let logits = base + foldBiasProduct(latent, head: head)
         let sliced = logits.dim(1) == vocab ? logits : logits[0..., 0 ..< vocab]
         return argMax(sliced, axis: -1).asType(.int32)
     }

@@ -2408,6 +2408,76 @@ extension PagedLayerCache {
         return result.output
     }
 
+    /// Read-only view of committed paged history for model-owned kernels that
+    /// attend context K/V alongside ephemeral tokens without writing or advancing
+    /// offsets (DSpark block attention). Returns nil on faulted/quantized/asymmetric/
+    /// span-bound caches or when segments exceed one dispatch's binding limit.
+    package func readModelAttentionPages() -> CBv2ModelAttentionPages? {
+        let groupKey = pool.groupKey(forLayer: layerIndex)
+        guard !pool.writeValidation.isFaulted,
+            kind.headDim == kind.valueHeadDim, kind.sharesKVWithLayer == nil,
+            pagedRows.count == 1, groupKey.quantization == nil, !groupKey.isAsymmetric,
+            boundSpanContext == nil
+        else { return nil }
+        let row = pagedRows[0]
+        let group = pool.group(row.groupKey)
+        let window = row.windowSize
+        let descriptor = CBv2ModelAttentionPages.Row(
+            queryStart: row.absoluteOffset,
+            base: row.baseOffset,
+            tableLength: max(1, row.decodeTableLength))
+        if let layout = group.segmentLayout {
+            let fingerprint = [(serial: row.serial, tableVersion: row.tableVersion)]
+            let segmentTables: CBv2ModelAttentionSegmentTables
+            if let cached = modelAttentionSegmentTables,
+                cached.fingerprint.count == 1,
+                cached.fingerprint[0].serial == fingerprint[0].serial,
+                cached.fingerprint[0].tableVersion == fingerprint[0].tableVersion
+            {
+                segmentTables = cached
+            } else {
+                let order = Array(Set(row.table.map { layout.segmentIndex(page: $0) })).sorted()
+                let binding = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+                let width = max(8, row.table.count)
+                var tables: MLXArray? = nil
+                if !order.isEmpty, order.count <= Self.modelAttentionMaximumBindings,
+                    order.allSatisfy({ group.segments[$0] != nil }),
+                    let flat = Self.modelAttentionSegmentEntries(
+                        tables: [row.table], width: width,
+                        binding: { binding[layout.segmentIndex(page: $0)]! },
+                        localPage: { layout.localPage($0) })
+                {
+                    tables = MLXArray(flat, [1, width])
+                }
+                segmentTables = CBv2ModelAttentionSegmentTables(
+                    fingerprint: fingerprint, order: order, binding: binding, tables: tables)
+                modelAttentionSegmentTables = segmentTables
+            }
+            if row.absoluteOffset == row.baseOffset {
+                // Empty context: return a valid empty descriptor (kernel reads 0 context pages).
+                let dummySegs = segmentTables.order.compactMap { group.segments[$0]?.storage }
+                if !dummySegs.isEmpty, let tables = segmentTables.tables {
+                    return CBv2ModelAttentionPages(
+                        storage: .segments(dummySegs), tables: tables, rows: [descriptor],
+                        window: window, writeFence: group.writeFence, writesTokens: false)
+                }
+                return nil
+            }
+            let storages = segmentTables.order.compactMap { group.segments[$0]?.storage }
+            if let tables = segmentTables.tables, storages.count == segmentTables.order.count {
+                return CBv2ModelAttentionPages(
+                    storage: .segments(storages), tables: tables, rows: [descriptor],
+                    window: window, writeFence: group.writeFence, writesTokens: false)
+            }
+            return nil
+        } else {
+            return CBv2ModelAttentionPages(
+                storage: .slab(keys: group.kSlab, values: group.vSlab),
+                tables: deviceTables(rows: [row]), rows: [descriptor],
+                window: window, writeFence: group.writeFence, writesTokens: false)
+        }
+    }
+
     /// The buckets of a call over more segments than one dispatch binds, nil
     /// when some item would need more than `maximumSegments` segments or a
     /// page lies outside the pool's live segments (the caller then gathers).
