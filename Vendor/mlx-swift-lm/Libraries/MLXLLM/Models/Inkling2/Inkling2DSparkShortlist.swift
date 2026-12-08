@@ -22,6 +22,9 @@ public struct Inkling2DSparkShortlist {
     let foldWeight: MLXArray
     let foldScales: MLXArray
     let foldBiases: MLXArray
+    /// Contiguous gathered copy of `proxyHead.codes6`/`scales6` for the listed rows.
+    let codes6: MLXArray?
+    let scales6: MLXArray?
     let groupSize: Int
     let bits: Int
 
@@ -57,15 +60,32 @@ public struct Inkling2DSparkShortlist {
         let ids = Self.listedTokens(below: vocabularySize)
         guard !ids.isEmpty else { return nil }
         let rows = MLXArray(ids, [ids.count])
+        let tokens = rows.asType(.int32)
+        let foldBias = take(head.foldBias, rows, axis: 0)
+        let foldWeight = take(fold.wq, rows, axis: 0)
+        let foldScales = take(fold.scales, rows, axis: 0)
+        let foldBiases = take(fold.biases, rows, axis: 0)
         self.rows = rows
-        self.tokens = rows.asType(.int32)
-        self.foldBias = take(head.foldBias, rows, axis: 0)
-        self.foldWeight = take(fold.wq, rows, axis: 0)
-        self.foldScales = take(fold.scales, rows, axis: 0)
-        self.foldBiases = take(fold.biases, rows, axis: 0)
+        self.tokens = tokens
+        self.foldBias = foldBias
+        self.foldWeight = foldWeight
+        self.foldScales = foldScales
+        self.foldBiases = foldBiases
         self.groupSize = head.foldQuantGroupSize
         self.bits = head.foldQuantBits
-        eval(self.rows, self.tokens, foldBias, foldWeight, foldScales, foldBiases)
+        if let proxy = head.proxyHead, proxy.codes6.dim(0) >= vocabularySize {
+            let gatheredCodes = take(proxy.codes6, rows, axis: 0)
+            let gatheredScales = take(proxy.scales6, rows, axis: 0)
+            self.codes6 = gatheredCodes
+            self.scales6 = gatheredScales
+            eval(
+                rows, tokens, foldBias, foldWeight, foldScales, foldBiases,
+                gatheredCodes, gatheredScales)
+        } else {
+            self.codes6 = nil
+            self.scales6 = nil
+            eval(rows, tokens, foldBias, foldWeight, foldScales, foldBiases)
+        }
     }
 
     /// Greedy draft ids [B] int32 from the listed base logits [B, M] and the step's latent [B, r].
@@ -74,6 +94,15 @@ public struct Inkling2DSparkShortlist {
             latent.asType(foldScales.dtype), foldWeight, scales: foldScales, biases: foldBiases,
             transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
         let best = argMax(base + (foldBias + product), axis: -1)
+        return take(tokens, best, axis: 0)
+    }
+
+    /// Same as `draftTokens(base:latent:)` when `foldBias` has already been added to `base`.
+    func draftTokensWithBiasedBase(biasedBase: MLXArray, latent: MLXArray) -> MLXArray {
+        let product = quantizedMM(
+            latent.asType(foldScales.dtype), foldWeight, scales: foldScales, biases: foldBiases,
+            transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
+        let best = argMax(biasedBase + product, axis: -1)
         return take(tokens, best, axis: 0)
     }
 

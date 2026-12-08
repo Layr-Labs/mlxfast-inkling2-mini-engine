@@ -107,7 +107,7 @@ extension Inkling2DSparkDrafter: CBv2HistoricalMTPPrefixCheckpointCoding {
             else { throw Inkling2DSparkError.target("restored prompt prefix changed") }
         } else {
             guard s.committedInputCount == 0, s.pending.isEmpty, s.frontier == nil,
-                s.observedTokens.isEmpty, (s.paged?.written ?? 0) == 0
+                s.observedTokens.isEmpty, s.writtenCount == 0
             else { throw Inkling2DSparkError.target("context did not precede observations") }
         }
         s.prefixContext = promptTokens.map { Int32($0) }
@@ -141,6 +141,12 @@ extension Inkling2DSparkDrafter: CBv2HistoricalMTPPrefixCheckpointCoding {
             for layer in 0 ..< c.numHiddenLayers {
                 keys[layer].append(restored.keys[layer])
                 values[layer].append(restored.values[layer])
+            }
+        } else if let contig = s.contiguousKV, s.contiguousWritten > 0 {
+            base = s.contiguousWritten
+            for layer in 0 ..< c.numHiddenLayers {
+                keys[layer].append(contig[layer].keys)
+                values[layer].append(contig[layer].values)
             }
         } else if let paged = s.paged, paged.written > 0 {
             base = paged.written

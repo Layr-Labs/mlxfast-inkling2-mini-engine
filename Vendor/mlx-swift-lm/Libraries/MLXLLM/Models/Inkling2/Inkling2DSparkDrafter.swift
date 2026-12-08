@@ -153,10 +153,19 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 // Compile the listed kernels at load, not in a timed round.
                 for count in [1, 2, 8] {
                     let hidden = MLXArray.zeros([count, certified.columns], dtype: .bfloat16)
-                    let listed = certified.proxyDot(hidden, rows: shortlist.rows)
+                    let listed: MLXArray
+                    if let c6 = shortlist.codes6, let s6 = shortlist.scales6 {
+                        listed = certified.proxyDot(hidden, codes6: c6, scales6: s6)
+                            + shortlist.foldBias
+                    } else {
+                        listed = certified.proxyDot(hidden, rows: shortlist.rows)
+                            + shortlist.foldBias
+                    }
                     let latent = MLXArray.zeros(
                         [1, model.configuration.markovRank], dtype: model.dtype)
-                    eval(shortlist.draftTokens(base: listed[0 ..< 1], latent: latent))
+                    eval(
+                        shortlist.draftTokensWithBiasedBase(
+                            biasedBase: listed[0 ..< 1], latent: latent))
                 }
             }
         }
@@ -279,9 +288,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let startWritten: Int
             let ids: MLXArray
             let projectedKV: [(keys: MLXArray, values: MLXArray)]
+            /// Full concatenated context K/V (`[1, kvHeads, start + k + 1, headDim]`)
+            /// when built over `contiguousKV`, allowing zero-copy slice commit.
+            let fullKV: [(keys: MLXArray, values: MLXArray)]?
             var confirmedAccepted: Int? = nil
         }
         var paged: PagedState?
+        /// Contiguous context K/V fast path while total length stays within
+        /// `slidingWindowSize`, eliminating per-round paged gather/scatter kernels.
+        var contiguousKV: [(keys: MLXArray, values: MLXArray)]?
+        var contiguousWritten = 0
+        var writtenCount: Int { contiguousKV != nil ? contiguousWritten : (paged?.written ?? 0) }
         var committedInputCount = 0
         var stagedInputCount = 0
         var released = false
@@ -312,7 +329,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             paged == nil || pendingRows > 8
         }
         var arrays: [MLXArray] {
-            (paged?.caches.flatMap { $0.innerState() } ?? []) + pending
+            (paged?.caches.flatMap { $0.innerState() } ?? [])
+                + (contiguousKV?.flatMap { [$0.keys, $0.values] } ?? [])
+                + pending
                 + [frontier, markovState, blockHidden].compactMap { $0 } + roots
                 + (restored?.evaluationTargets ?? [])
         }
@@ -394,19 +413,67 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if let frontier = s.frontier { s.pending.append(frontier) }
         if count > 1 { s.pending.append(rows[0..., 0 ..< (count - 1), 0...]) }
         s.frontier = rows[0..., (count - 1) ..< count, 0...]
+        // Eagerly project prompt-length context observations during the prefill
+        // step so Round 1 of timed decode does not pay 511-token DSpark prefill.
+        if s.paged != nil, s.pendingRows >= 16 {
+            flushContext(s)
+        }
+    }
+
+    /// Migrates `contiguousKV` into `paged.caches` once if a sequence grows
+    /// past `slidingWindowSize` or restores a checkpoint.
+    private func migrateContiguousToPaged(_ s: State) {
+        guard let contig = s.contiguousKV, let paged = s.paged else { return }
+        let total = s.contiguousWritten
+        s.contiguousKV = nil
+        s.contiguousWritten = 0
+        guard total > 0 else { return }
+        for start in stride(from: 0, to: total, by: Self.contextChunk) {
+            let end = min(start + Self.contextChunk, total)
+            for (index, cache) in paged.caches.enumerated() {
+                let k = contig[index].keys[0..., 0..., start ..< end, 0...]
+                let v = contig[index].values[0..., 0..., start ..< end, 0...]
+                s.roots += cache.appendTrusted(keys: k, values: v)
+            }
+        }
     }
 
     /// Writes every queued feature row into the context cache.
     private func flushContext(_ s: State) {
         guard let paged = s.paged else { return }
         if let restored = s.restored {
+            migrateContiguousToPaged(s)
             writeRestored(restored, into: s)
             s.restored = nil
         }
         guard !s.pending.isEmpty else { return }
-        let rows = concatenated(s.pending, axis: 1)
+        let rows = s.pending.count == 1 ? s.pending[0] : concatenated(s.pending, axis: 1)
         s.pending = []
         let total = rows.dim(1)
+        let c = configuration
+        if paged.written == 0, s.contiguousWritten + total <= c.slidingWindowSize {
+            let features = rows[0]
+            let position = s.contiguousWritten
+            var nextKV: [(keys: MLXArray, values: MLXArray)] = []
+            nextKV.reserveCapacity(c.numHiddenLayers)
+            for index in 0 ..< c.numHiddenLayers {
+                let (keys, values) = model.contextKV(
+                    layer: index, features: features, start: position)
+                if let existing = s.contiguousKV {
+                    nextKV.append(
+                        (
+                            keys: concatenated([existing[index].keys, keys], axis: 2),
+                            values: concatenated([existing[index].values, values], axis: 2)
+                        ))
+                } else {
+                    nextKV.append((keys: keys, values: values))
+                }
+            }
+            s.contiguousKV = nextKV
+            s.contiguousWritten = position + total
+            return
+        }
+        migrateContiguousToPaged(s)
         for start in stride(from: 0, to: total, by: Self.contextChunk) {
             let end = min(start + Self.contextChunk, total)
             let features = rows[0, start ..< end, 0...]
@@ -442,6 +509,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             s.pending.append(hidden)
         }
         flushContext(s)
+        if let contig = s.contiguousKV {
+            return (s.contiguousWritten, contig)
+        }
         let contexts = paged.rows.map { row -> (keys: MLXArray, values: MLXArray) in
             let snapshot = row.snapshot()
             return (snapshot.keys, snapshot.values)
@@ -531,11 +601,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             spec.blockDepth == depth, states[0].stagedInputCount == 0,
             !states[0].seedWritten, states[0].restored == nil,
             states[0].pendingRows == accepted, let paged = states[0].paged,
-            paged.written == spec.startWritten
+            states[0].writtenCount == spec.startWritten
         {
-            // The round was drafted behind the previous verify. Its context
-            // rows (the accepted positions and the seed row) were projected
-            // there; write them instead of projecting them again.
+            // The round was drafted behind the previous verify. Commit its
+            // context K/V directly (zero-copy slice on contiguous fast path, or
+            // paged append fallback).
             let s = states[0]
             s.speculation = nil
             s.promptOnly = false
@@ -543,11 +613,22 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             s.observedTokens = []
             s.frontier = nil
             s.pending = []
-            for (index, cache) in paged.caches.enumerated() {
-                let kv = spec.projectedKV[index]
-                s.roots += cache.appendTrusted(
-                    keys: kv.keys[0..., 0..., 0 ..< (accepted + 1), 0...],
-                    values: kv.values[0..., 0..., 0 ..< (accepted + 1), 0...])
+            if let fullKV = spec.fullKV, s.contiguousKV != nil {
+                let newWritten = spec.startWritten + accepted + 1
+                s.contiguousKV = fullKV.map {
+                    (
+                        keys: $0.keys[0..., 0..., 0 ..< newWritten, 0...],
+                        values: $0.values[0..., 0..., 0 ..< newWritten, 0...]
+                    )
+                }
+                s.contiguousWritten = newWritten
+            } else {
+                for (index, cache) in paged.caches.enumerated() {
+                    let kv = spec.projectedKV[index]
+                    s.roots += cache.appendTrusted(
+                        keys: kv.keys[0..., 0..., 0 ..< (accepted + 1), 0...],
+                        values: kv.values[0..., 0..., 0 ..< (accepted + 1), 0...])
+                }
             }
             CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
             s.stagedInputCount = depth
@@ -726,6 +807,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         else { return }
         clearRound(s)
         s.speculation = nil
+        s.contiguousKV = nil
+        s.contiguousWritten = 0
         s.paged?.release()
         s.paged = nil
         s.pending = []
@@ -792,7 +875,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         else { return [] }
         let c = configuration
         let n = k + 1
-        let start = paged.written
+        let start = s.writtenCount
         // Inside the sliding window, so local layers evict nothing.
         guard start + n <= c.slidingWindowSize,
             targetHidden.ndim == 3, targetHidden.dim(0) == 1, targetHidden.dim(1) >= n,
@@ -810,27 +893,51 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         let features = targetHidden[0, 0 ..< n, 0...]
         var projectedKV: [(keys: MLXArray, values: MLXArray)] = []
         projectedKV.reserveCapacity(c.numHiddenLayers)
+        var fullKV: [(keys: MLXArray, values: MLXArray)] = []
+        fullKV.reserveCapacity(c.numHiddenLayers)
         var contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = []
         contexts.reserveCapacity(c.numHiddenLayers)
         let slots = MLXArray(Array(Int32(0) ..< Int32(n)))
         let visibleNew = lessEqual(slots, accepted)
         let block = c.blockSize
+        // Build the mask once when all layers share `existing == start` (always
+        // true inside `slidingWindowSize`).
+        let sharedMask = concatenated(
+            [
+                MLXArray.ones([start], type: Bool.self), visibleNew,
+                MLXArray.ones([block], type: Bool.self),
+            ], axis: 0
+        ).reshaped([1, 1, 1, start + n + block])
+        let useContiguous = s.contiguousKV != nil
         for layer in 0 ..< c.numHiddenLayers {
             let projected = model.contextKV(layer: layer, features: features, start: start)
             projectedKV.append(projected)
-            let snapshot = paged.rows[layer].snapshot()
-            let existing = snapshot.keys.dim(2)
-            let columns = concatenated(
-                [
-                    MLXArray.ones([existing], type: Bool.self), visibleNew,
-                    MLXArray.ones([block], type: Bool.self),
-                ], axis: 0)
-            contexts.append(
-                (
-                    keys: concatenated([snapshot.keys, projected.keys], axis: 2),
-                    values: concatenated([snapshot.values, projected.values], axis: 2),
-                    mask: columns.reshaped([1, 1, 1, existing + n + block])
-                ))
+            let existingKeys: MLXArray
+            let existingValues: MLXArray
+            if let contig = s.contiguousKV {
+                existingKeys = contig[layer].keys
+                existingValues = contig[layer].values
+            } else {
+                let snapshot = paged.rows[layer].snapshot()
+                existingKeys = snapshot.keys
+                existingValues = snapshot.values
+            }
+            let existing = existingKeys.dim(2)
+            let mask: MLXArray
+            if existing == start {
+                mask = sharedMask
+            } else {
+                mask = concatenated(
+                    [
+                        MLXArray.ones([existing], type: Bool.self), visibleNew,
+                        MLXArray.ones([block], type: Bool.self),
+                    ], axis: 0
+                ).reshaped([1, 1, 1, existing + n + block])
+            }
+            let combinedKeys = concatenated([existingKeys, projected.keys], axis: 2)
+            let combinedValues = concatenated([existingValues, projected.values], axis: 2)
+            fullKV.append((keys: combinedKeys, values: combinedValues))
+            contexts.append((keys: combinedKeys, values: combinedValues, mask: mask))
         }
 
         let depth = min(max(draftDepth, 1), draftLimit)
@@ -855,7 +962,10 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         let ids = stacked(proposals, axis: 1)
         s.speculation = State.Speculation(
             verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
-            projectedKV: projectedKV)
+            projectedKV: projectedKV, fullKV: useContiguous ? fullKV : nil)
+        if useContiguous {
+            return [ids] + fullKV.flatMap { [$0.keys, $0.values] }
+        }
         return [ids] + projectedKV.flatMap { [$0.keys, $0.values] }
     }
 
