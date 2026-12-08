@@ -322,7 +322,8 @@ final class Inkling2MessageAttentionResidual: Module {
     /// prefill mix kernel computes each query independently), without the
     /// `[..., loop layers, 4, hidden]` tensor.
     func callAsFunction(layer: Int, blocks: [MLXArray], partial: MLXArray) -> MLXArray {
-        inkling2AttentionResidual(queries: query[layer], blocks: blocks, partial: partial)
+        inkling2AttentionResidual(
+            queries: query[layer ..< layer + 1].squeezed(axis: 0), blocks: blocks, partial: partial)
     }
 
     /// Messages of every loop layer at once: `[..., loop layers, 4, hidden]` FP32.

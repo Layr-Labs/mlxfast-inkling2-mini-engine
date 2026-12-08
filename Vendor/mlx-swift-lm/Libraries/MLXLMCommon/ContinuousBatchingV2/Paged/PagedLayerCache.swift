@@ -54,6 +54,7 @@
 import Foundation
 import MLX
 import MLXFast
+import os
 
 public final class PagedLayerCache: CBv2AttendingLayerCache {
     var attentionMetadata: CBv2AttentionMetadataForward?
@@ -62,6 +63,11 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     public let layerIndex: Int
     public let kind: CBv2LayerKind
     let pool: PagedKVPool
+    /// Pre-resolved pool group and dtype for this immutable layer index,
+    /// avoiding 144 dictionary hash lookups per decode round.
+    private let ownedGroupKey: PagedKVGroupKey
+    private let ownedGroup: PagedKVGroup?
+    private let ownedDType: DType
     /// The pool this cache's pages live in: one per engine, so attention cores
     /// shared by engines key per-engine state by it.
     package var poolIdentity: ObjectIdentifier { ObjectIdentifier(pool) }
@@ -106,8 +112,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     }
 
     private func recordGroupWriteFence() {
-        guard kind.sharesKVWithLayer == nil, !pool.writeValidation.isFaulted else { return }
-        let group = pool.group(pool.groupKey(forLayer: layerIndex))
+        guard let group = ownedGroup, !pool.writeValidation.isFaulted else { return }
         group.lastFenceArray = group.writeFence
         group.lastFenceWriter = self
     }
@@ -294,9 +299,13 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         self.layerIndex = layerIndex
         self.kind = kind
         self.pool = pool
+        let groupKey = pool.groupKey(forLayer: layerIndex)
+        self.ownedGroupKey = groupKey
+        self.ownedGroup = kind.sharesKVWithLayer == nil ? pool.group(groupKey) : nil
+        self.ownedDType = pool.layerDTypes[layerIndex]
         self.attentionSoftcap = attentionSoftcap
         if Self.engineTrace { segmentDispatchCache.statistics = .init() }
-        if pool.groupKey(forLayer: layerIndex).quantization != nil {
+        if groupKey.quantization != nil {
             pool.quantizedAttentionCaches[layerIndex] = .init(self)
         }
         if pool.usesStepOwnedAttention {
@@ -318,6 +327,11 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     // MARK: - Rows
 
     public var rows: [CBv2SequenceKV] { pagedRows }
+
+    /// Direct single-row offset accessor avoiding existential array copy.
+    package var singleRowAbsoluteOffset: Int? {
+        pagedRows.count == 1 ? pagedRows[0].absoluteOffset : nil
+    }
 
     /// Set the current batch rows (row order == batch row order). O(B);
     /// join = append a row object, leave = drop it — no storage moves.
@@ -1914,18 +1928,24 @@ extension PagedLayerCache: KVCache {
     /// The position chain also rides this set so it cannot grow with steps.
     public func innerState() -> [MLXArray] {
         guard !pool.writeValidation.isFaulted else { return [] }
-        guard kind.sharesKVWithLayer == nil, !pagedRows.isEmpty else {
+        guard let group = ownedGroup, !pagedRows.isEmpty else {
             return cachedPositionOffsets.map { [$0] } ?? []
         }
+        let fence = group.writeFence
+        let needsFence =
+            group.lastFenceArray !== fence || group.lastFenceWriter == nil
+            || group.lastFenceWriter === self
+        if cachedPositionOffsets == nil, prefillMirrors.isEmpty, pagedRows.count == 1,
+            pagedRows[0].nativeRecentEvaluationRoots.isEmpty
+        {
+            return needsFence ? [fence] : []
+        }
         var arrays: [MLXArray] = []
+        arrays.reserveCapacity(2)
         if let offsets = cachedPositionOffsets {
             arrays.append(offsets)
         }
-        let group = pool.group(pool.groupKey(forLayer: layerIndex))
-        let fence = group.writeFence
-        if group.lastFenceArray !== fence || group.lastFenceWriter == nil
-            || group.lastFenceWriter === self
-        {
+        if needsFence {
             arrays.append(fence)
         }
         // The mirror's in-place writes ride the step evaluation, as a
@@ -1935,9 +1955,15 @@ extension PagedLayerCache: KVCache {
             arrays.append(mirror.values)
         }
         if pagedRows.count > 1 {
-            arrays.append(contentsOf: pagedRows.flatMap(CBv2Qwen4IndexerFrontier.evaluationState))
+            for row in pagedRows {
+                let state = CBv2Qwen4IndexerFrontier.evaluationState(row)
+                if !state.isEmpty { arrays.append(contentsOf: state) }
+            }
         }
-        arrays.append(contentsOf: pagedRows.flatMap(\.nativeRecentEvaluationRoots))
+        for row in pagedRows {
+            let roots = row.nativeRecentEvaluationRoots
+            if !roots.isEmpty { arrays.append(contentsOf: roots) }
+        }
         return arrays
     }
 
@@ -2190,13 +2216,14 @@ package struct CBv2ModelAttentionBucketing: Sendable, Equatable {
 /// How often model-owned attention calls bound pages in place, bound them in
 /// several segment buckets, or fell back to the gathered copy (diagnostics).
 package final class CBv2ModelAttentionCounters: @unchecked Sendable {
-    private let lock = NSLock()
-    private var counts = (calls: 0, gathered: 0, buckets: 0)
+    private let state = OSAllocatedUnfairLock(initialState: (calls: 0, gathered: 0, buckets: 0))
 
-    package var snapshot: (calls: Int, gathered: Int, buckets: Int) { lock.withLock { counts } }
-    package func reset() { lock.withLock { counts = (0, 0, 0) } }
+    package var snapshot: (calls: Int, gathered: Int, buckets: Int) {
+        state.withLock { $0 }
+    }
+    package func reset() { state.withLock { $0 = (0, 0, 0) } }
     func record(gathered: Bool, buckets: Int = 1) {
-        lock.withLock {
+        state.withLock { counts in
             counts.calls += 1
             if gathered { counts.gathered += 1 }
             counts.buckets += buckets
@@ -2252,8 +2279,8 @@ extension PagedLayerCache {
         bucketing: CBv2ModelAttentionBucketing? = nil,
         _ kernel: (CBv2ModelAttentionPages) -> (output: MLXArray, writeFence: MLXArray)
     ) -> MLXArray? {
-        let dtype = pool.layerDTypes[layerIndex]
-        let groupKey = pool.groupKey(forLayer: layerIndex)
+        let dtype = ownedDType
+        let groupKey = ownedGroupKey
         guard
             pool.writeValidation.validate(
                 keys: keys, values: values, expected: dtype, layerIndex: layerIndex),
@@ -2261,7 +2288,7 @@ extension PagedLayerCache {
                 keys: keys, values: values, group: groupKey, rank: 4, batch: pagedRows.count,
                 layerIndex: layerIndex)
         else { return nil }
-        guard kind.headDim == kind.valueHeadDim, kind.sharesKVWithLayer == nil,
+        guard kind.headDim == kind.valueHeadDim, let group = ownedGroup,
             !pagedRows.isEmpty, groupKey.quantization == nil, !groupKey.isAsymmetric,
             boundSpanContext == nil
         else {
@@ -2273,33 +2300,32 @@ extension PagedLayerCache {
         let rows = pagedRows
         let l = keys.dim(2)
         let pageSize = pool.config.pageSize
-        let group = pool.group(rows[0].groupKey)
         let window = rows[0].windowSize
-        let starts = rows.map(\.absoluteOffset)
+        let singleRow = rows.count == 1
+        let starts = singleRow ? [rows[0].absoluteOffset] : rows.map(\.absoluteOffset)
         let fused =
             l <= fusedWriteTokens
             && rows.allSatisfy { row in
                 row.absoluteOffset >= row.frozenHighWater
-                    && (row.windowSize.map { l + $0 - 1 <= (row.ringPages ?? 0) * pageSize }
-                        ?? true)
+                    && (row.windowSize.map {
+                        let ringTokens = (row.ringPages ?? 0) * pageSize
+                        return l + $0 - 1 <= ringTokens || row.absoluteOffset + l <= ringTokens
+                    } ?? true)
             }
         var targets: [(page: Int32, slot: Int)] = []
         if fused {
-            targets.reserveCapacity(rows.count * l)
-            for row in rows {
-                for _ in 0 ..< l { targets.append(row.prepareDecodeWrite()) }
-            }
-            guard !pool.writeValidation.isFaulted else { return nil }
-            // The kernel derives each token's slot from the row's table; it
-            // must be exactly the reserved one.
+            if !singleRow { targets.reserveCapacity(rows.count * l) }
             for (index, row) in rows.enumerated() {
-                let length = max(1, row.decodeTableLength)
+                let start = starts[index]
                 for i in 0 ..< l {
-                    let target = targets[index * l + i]
-                    let position = starts[index] + i
-                    let logical = (position / pageSize) % length
+                    let target = row.prepareDecodeWrite()
+                    guard !pool.writeValidation.isFaulted else { return nil }
+                    if !singleRow { targets.append(target) }
+                    let length = max(1, row.decodeTableLength)
+                    let pos = start + i
+                    let logical = (pos / pageSize) % length
                     guard logical < row.table.count, row.table[logical] == target.page,
-                        position % pageSize == target.slot
+                        pos % pageSize == target.slot
                     else {
                         pool.writeValidation.refuse(
                             "reserved decode slot differs from the table's slot",
@@ -2309,10 +2335,10 @@ extension PagedLayerCache {
                 }
             }
         }
-        let descriptors = zip(rows, starts).map { row, start in
-            CBv2ModelAttentionPages.Row(
-                queryStart: start, base: row.baseOffset, tableLength: max(1, row.decodeTableLength))
-        }
+        let descriptors: [CBv2ModelAttentionPages.Row] =
+            singleRow
+            ? [.init(queryStart: starts[0], base: rows[0].baseOffset, tableLength: max(1, rows[0].decodeTableLength))]
+            : zip(rows, starts).map { .init(queryStart: $1, base: $0.baseOffset, tableLength: max(1, $0.decodeTableLength)) }
 
         var gatheredWrite = false
         let pages: CBv2ModelAttentionPages
@@ -2320,25 +2346,36 @@ extension PagedLayerCache {
             let segmentTables: CBv2ModelAttentionSegmentTables
             if let cached = modelAttentionSegmentTables,
                 cached.fingerprint.count == rows.count,
-                zip(cached.fingerprint, rows).allSatisfy({
-                    $0.serial == $1.serial && $0.tableVersion == $1.tableVersion
-                })
+                (singleRow
+                    ? (cached.fingerprint[0].serial == rows[0].serial
+                        && cached.fingerprint[0].tableVersion == rows[0].tableVersion)
+                    : zip(cached.fingerprint, rows).allSatisfy({
+                        $0.serial == $1.serial && $0.tableVersion == $1.tableVersion
+                    }))
             {
                 segmentTables = cached
+            } else if singleRow, let firstPage = rows[0].table.first,
+                case let seg0 = layout.segmentIndex(page: firstPage),
+                group.segments[seg0] != nil,
+                rows[0].table.allSatisfy({
+                    layout.segmentIndex(page: $0) == seg0
+                        && layout.localPage($0) < Self.modelAttentionMaximumLocalPages
+                })
+            {
+                let row = rows[0], width = max(8, row.table.count)
+                var flat = [Int32](repeating: 0, count: width)
+                for (slot, page) in row.table.enumerated() { flat[slot] = Int32(layout.localPage(page)) }
+                segmentTables = CBv2ModelAttentionSegmentTables(
+                    fingerprint: [(row.serial, row.tableVersion)],
+                    order: [seg0], binding: [seg0: 0], tables: MLXArray(flat, [1, width]))
+                modelAttentionSegmentTables = segmentTables
             } else {
                 let fingerprint = rows.map { (serial: $0.serial, tableVersion: $0.tableVersion) }
-                // The segments the rows' pages live in. A fused write's slot is
-                // in one of those pages (checked against the tables above); the
-                // union with the write targets makes their segments explicit.
                 var ids = Set(rows.flatMap { $0.table.map { layout.segmentIndex(page: $0) } })
                 if fused { ids.formUnion(targets.map { layout.segmentIndex(page: $0.page) }) }
                 let order = ids.sorted()
                 let binding = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
                 var tables: MLXArray?
-                // Bound in place only when there is something to bind (rows with
-                // no pages yet, a fresh prompt's first chunk, have nothing: the
-                // pool may not even hold a segment), one dispatch can bind it and
-                // every page fits the entry encoding.
                 let width = max(8, rows.map(\.table.count).max() ?? 0)
                 if !order.isEmpty && order.count <= Self.modelAttentionMaximumBindings
                     && order.allSatisfy({ group.segments[$0] != nil }),
@@ -2353,7 +2390,10 @@ extension PagedLayerCache {
                     fingerprint: fingerprint, order: order, binding: binding, tables: tables)
                 modelAttentionSegmentTables = segmentTables
             }
-            let storages = segmentTables.order.compactMap { group.segments[$0]?.storage }
+            let storages: [MLXArray] =
+                segmentTables.order.count == 1
+                ? (group.segments[segmentTables.order[0]].map { [$0.storage] } ?? [])
+                : segmentTables.order.compactMap { group.segments[$0]?.storage }
             if let tables = segmentTables.tables, storages.count == segmentTables.order.count {
                 pages = CBv2ModelAttentionPages(
                     storage: .segments(storages), tables: tables, rows: descriptors,
@@ -2396,8 +2436,19 @@ extension PagedLayerCache {
             // Slots were reserved but the kernel read a gathered copy: scatter the
             // tokens into their reserved pages behind the kernel's fence.
             for (index, row) in rows.enumerated() {
-                let slots = targets[(index * l) ..< ((index + 1) * l)].map {
-                    $0.page * Int32(pageSize) + Int32($0.slot)
+                let slots: [Int32]
+                if singleRow {
+                    let start = starts[0]
+                    let length = max(1, row.decodeTableLength)
+                    slots = (0 ..< l).map { i in
+                        let pos = start + i
+                        let page = row.table[(pos / pageSize) % length]
+                        return page * Int32(pageSize) + Int32(pos % pageSize)
+                    }
+                } else {
+                    slots = targets[(index * l) ..< ((index + 1) * l)].map {
+                        $0.page * Int32(pageSize) + Int32($0.slot)
+                    }
                 }
                 pool.writeTokens(
                     group: row.groupKey, slots: slots, keys: keys[index], values: values[index])

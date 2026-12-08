@@ -7,7 +7,7 @@ enum Inkling2RowSkip {
     static let enabled = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP"] != "0"
     static let threshold: Float = {
         let parsed = Float(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP_THRESHOLD"] ?? "")
-        return parsed.flatMap { $0.isFinite ? $0 : nil } ?? 0.30
+        return parsed.flatMap { $0.isFinite ? $0 : nil } ?? 0.40
     }()
     private final class Constants: @unchecked Sendable {
         let one = MLXArray([Float(1)])

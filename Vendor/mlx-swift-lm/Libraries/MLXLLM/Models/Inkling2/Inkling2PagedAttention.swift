@@ -374,8 +374,9 @@ public enum Inkling2PagedAttention {
                 && cache.tables.dtype == .int32, "tables must be int32 [B, >= 8]")
         if write, let window = plan.window {
             for row in plan.rows {
+                let ringTokens = row.tableLength * pageSize
                 precondition(
-                    l + window - 1 <= row.tableLength * pageSize,
+                    l + window - 1 <= ringTokens || row.queryStart + l <= ringTokens,
                     "a fused ring write of \(l) tokens would overwrite attended history")
             }
         }
@@ -442,7 +443,6 @@ public enum Inkling2PagedAttention {
         case .prefill:
             precondition(
                 neuralAcceleratorsAvailable, "the prefill kernel needs the M5 neural accelerators")
-            precondition(!write, "the prefill kernel does not write pages")
             precondition(
                 dtype == .bfloat16 || dtype == .float16,
                 "the prefill kernel takes bfloat16 or float16 K/V")
@@ -523,7 +523,15 @@ public enum Inkling2PagedAttention {
                     outputDTypes: [dtype, .int32])
             }
             let outputs = launch(
-                [queries, relativeStates, proj, sinks, newKeys, newValues] + storageInputs + [
+                [
+                    contiguous(queries, stream: stream),
+                    contiguous(relativeStates, stream: stream),
+                    contiguous(proj, stream: stream),
+                    // The record's prefill body indexes sinks densely (`io_row`).
+                    contiguous(sinks, stream: stream),
+                    contiguous(newKeys, stream: stream),
+                    contiguous(newValues, stream: stream),
+                ] + storageInputs + [
                     cache.tables, plan.rowInfo, cache.writeFence,
                 ], stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
@@ -867,7 +875,7 @@ public enum Inkling2PagedAttention {
                 return [
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
-                    ("BIAS", 1), ("TM", tokenMajor),
+                    ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -1000,6 +1008,7 @@ public enum Inkling2PagedAttention {
                             of: "ITEM_DECL", with: items ? bucketItems : gridItems),
                         header: Inkling2PagedAttentionMetal.header
                             + (pass == .prefill ? Inkling2PagedAttentionMetal.prefillHeader : ""),
+                        ensureRowContiguous: pass != .prefill,
                         mutableInputs: (variant.write ? pageInputs : []) + workspace)
                 case .merge, .mergeAfter:
                     // `wfence` only orders the merge behind a bucketed call's

@@ -1246,6 +1246,12 @@ public enum Inkling2BytesProjection {
                         candidates.append(downs)
                     }
                 }
+                let md = controllers.mlp.down
+                if md.dtype == .bfloat16 && md.ndim == 2 && md.dim(1) % 32 == 0
+                    && md.dim(0) * md.dim(1) >= minimumSegmentedElements
+                {
+                    candidates.append([md])
+                }
             }
         }
         var idx = 0
