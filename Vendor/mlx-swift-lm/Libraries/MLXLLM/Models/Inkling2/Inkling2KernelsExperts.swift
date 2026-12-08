@@ -423,7 +423,7 @@ extension Inkling2Kernels {
     /// chains, same bits). `DARKBLOOM_INKLING2_EXPERT_GROUP_PLAN=0` keeps the
     /// gathering in each threadgroup.
     nonisolated(unsafe) static var expertGroupPlanned =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_PLAN"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_PLAN"] == "1"
     /// Gate/up rows per lane of the grouped GEMVs: 1 (gate and up rows in
     /// adjacent lane groups) or 2 (both rows in one lane); same bits. The
     /// one-row GEMV keeps its own choice (`expertUpRowsPerLane`).
