@@ -1493,9 +1493,11 @@ extension Inkling2Kernels {
         constexpr bool STAGE_FULL =
             (FMT == 1 || FMT == 2) && IO >= 1 && sizeof(T) == 2 && MAXP <= 4
             && (MAXP * K * 2 <= 14336);
-        constexpr int STAGE_MODE = STAGE_FULL ? 1 : 0;
+        constexpr bool STAGE_CHUNK =
+            !STAGE_FULL && (FMT == 1 || FMT == 2) && IO >= 1 && sizeof(T) == 2 && MAXP <= 4;
+        constexpr int STAGE_MODE = STAGE_FULL ? 1 : (STAGE_CHUNK ? 2 : 0);
         threadgroup half2 ink2e_hlut[FMT == 1 ? 256 : 1];
-        threadgroup uint4 xtg4[STAGE_FULL ? (MAXP * K / 8) : 1];
+        threadgroup uint4 xtg4[STAGE_FULL ? (MAXP * K / 8) : (STAGE_CHUNK ? (MAXP * SK * 4) : 1)];
         if constexpr (FMT == 1) {
             ink2e_fill_e2m1_half_lut(ink2e_hlut, tid, nt);
         }
@@ -1714,9 +1716,11 @@ extension Inkling2Kernels {
         constexpr bool STAGE_FULL =
             (FMT == 1 || FMT == 2) && IO >= 1 && sizeof(T) == 2 && MAXP <= 4
             && (MAXP * K * 2 <= 14336);
-        constexpr int STAGE_MODE = STAGE_FULL ? 1 : 0;
+        constexpr bool STAGE_CHUNK =
+            !STAGE_FULL && (FMT == 1 || FMT == 2) && IO >= 1 && sizeof(T) == 2 && MAXP <= 4;
+        constexpr int STAGE_MODE = STAGE_FULL ? 1 : (STAGE_CHUNK ? 2 : 0);
         threadgroup half2 ink2e_hlut[FMT == 1 ? 256 : 1];
-        threadgroup uint4 xtg4[STAGE_FULL ? (MAXP * K / 8) : 1];
+        threadgroup uint4 xtg4[STAGE_FULL ? (MAXP * K / 8) : (STAGE_CHUNK ? (MAXP * SK * 4) : 1)];
         if constexpr (FMT == 1) {
             ink2e_fill_e2m1_half_lut(ink2e_hlut, tid, nt);
         }
@@ -2122,10 +2126,15 @@ extension Inkling2Kernels {
 
         // Steps of 2 to 8 rows: grouped GEMVs (same bits as the tiles). Blocks of pairs
         // (planned items only) lift their row limit: the mixed launches of 9 to 32 rows.
+        let useBlock3 =
+            expertGroupPlanned && rows == 5 && rows < expertGroupBlockFrom
+            && (1 ... (blockForm == 1 ? 8 : 4)).contains(3)
         let block =
-            expertGroupPlanned && (1 ... (blockForm == 1 ? 8 : 4)).contains(expertGroupBlock)
+            useBlock3
+            ? 3
+            : (expertGroupPlanned && (1 ... (blockForm == 1 ? 8 : 4)).contains(expertGroupBlock)
                 && rows >= expertGroupBlockFrom
-            ? expertGroupBlock : 0
+                ? expertGroupBlock : 0)
         let groupRows =
             block > 0 ? max(expertGroupMaxRows, expertGroupBlockRows) : expertGroupMaxRows
         if expertGroupGemv, rows >= 2, rows <= groupRows, block > 0 || pairs <= pairsPerChunk,
@@ -2138,7 +2147,7 @@ extension Inkling2Kernels {
             let groupPlanned = expertGroupPlanned
             // Items of `tileAt` pairs or more as MMA tiles (threadgroups of eight simdgroups).
             let tileAt =
-                block > 0 && expertGroupTileAt >= 2 && expertSK(hidden) == 8
+                !useBlock3 && block > 0 && expertGroupTileAt >= 2 && expertSK(hidden) == 8
                     && expertSK(intermediate) == 8 ? min(expertGroupTileAt, 99) : 0
             let maxPairs =
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows

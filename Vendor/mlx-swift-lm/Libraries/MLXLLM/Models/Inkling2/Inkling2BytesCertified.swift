@@ -1481,6 +1481,47 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             outputShapes: [[r, m]], outputDTypes: [.bfloat16])[0]
     }
 
+    /// `proxyDot(hidden)` over a pre-gathered contiguous int6 slice (`codes6`: `[M, K / 8 * 3]`
+    /// uint16, `scales6`: `[M, K / 64]` fp16): `[R, M]` bf16. Sequential DRAM reads with no
+    /// index-list indirection.
+    public func proxyDot(
+        _ hidden: MLXArray, codes6 sliceCodes: MLXArray, scales6 sliceScales: MLXArray
+    ) -> MLXArray {
+        precondition(
+            hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
+                && (1 ... 64).contains(hidden.dim(0)) && sliceCodes.ndim == 2
+                && sliceScales.ndim == 2 && sliceCodes.dim(0) == sliceScales.dim(0)
+                && sliceCodes.dim(1) == codes6.dim(1) && sliceScales.dim(1) == scales6.dim(1),
+            "contiguous proxy dot needs bf16 [1...64, K] and matching [M, ...] int6 slice")
+        let r = hidden.dim(0)
+        let m = sliceCodes.dim(0)
+        if r <= 8 && !Self.censusEnabled && columns % 256 == 0 {
+            let bm = 8
+            let tm = r <= 4 ? 4 : 2
+            let groups = (m + tm * bm - 1) / (tm * bm)
+            let launch = Self.cachedLaunch(
+                CachedLaunchKey(kind: 7, a: r, b: columns, c: m, d: bm * 16 + tm)
+            ) {
+                Self.proxyDotFastKernel.prepare(
+                    template: [("V", r), ("K", columns), ("N", m), ("BM", bm), ("TM", tm)],
+                    grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
+                    outputShapes: [[r, m]], outputDTypes: [.bfloat16])
+            }
+            return launch([sliceCodes, sliceScales, hidden])[0]
+        }
+        let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
+        let sk = Inkling2Kernels.splitK(columns)
+        let groups = (m + 7) / 8
+        return Self.launch(
+            Self.proxyDotKernel, "proxyDotKernel",
+            [sliceCodes, sliceScales, hidden],
+            template: [
+                ("T", DType.bfloat16), ("K", columns), ("N", m), ("RB", rb), ("SK", sk),
+            ],
+            grid: (groups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+            outputShapes: [[r, m]], outputDTypes: [.bfloat16])[0]
+    }
+
     /// The vocabulary rows j with `upper[r, j] >= threshold[r]` for some row r (`[R, N]` and `[R]`
     /// float32), as a device list: `indices` `[N]` uint32 (any order; the first `count[0]` are
     /// valid) and `count` `[1]` uint32. No host round trip.

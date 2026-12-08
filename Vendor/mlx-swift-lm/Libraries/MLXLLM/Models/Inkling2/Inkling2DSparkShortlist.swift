@@ -22,6 +22,9 @@ public struct Inkling2DSparkShortlist {
     let foldWeight: MLXArray
     let foldScales: MLXArray
     let foldBiases: MLXArray
+    /// Contiguous gathered copy of `proxyHead.codes6`/`scales6` for the listed rows.
+    let codes6: MLXArray?
+    let scales6: MLXArray?
     let groupSize: Int
     let bits: Int
 
@@ -57,15 +60,32 @@ public struct Inkling2DSparkShortlist {
         let ids = Self.listedTokens(below: vocabularySize)
         guard !ids.isEmpty else { return nil }
         let rows = MLXArray(ids, [ids.count])
+        let tokens = rows.asType(.int32)
+        let foldBias = take(head.foldBias, rows, axis: 0)
+        let foldWeight = take(fold.wq, rows, axis: 0)
+        let foldScales = take(fold.scales, rows, axis: 0)
+        let foldBiases = take(fold.biases, rows, axis: 0)
         self.rows = rows
-        self.tokens = rows.asType(.int32)
-        self.foldBias = take(head.foldBias, rows, axis: 0)
-        self.foldWeight = take(fold.wq, rows, axis: 0)
-        self.foldScales = take(fold.scales, rows, axis: 0)
-        self.foldBiases = take(fold.biases, rows, axis: 0)
+        self.tokens = tokens
+        self.foldBias = foldBias
+        self.foldWeight = foldWeight
+        self.foldScales = foldScales
+        self.foldBiases = foldBiases
         self.groupSize = head.foldQuantGroupSize
         self.bits = head.foldQuantBits
-        eval(self.rows, self.tokens, foldBias, foldWeight, foldScales, foldBiases)
+        if let proxy = head.proxyHead, proxy.codes6.dim(0) >= vocabularySize {
+            let gatheredCodes = take(proxy.codes6, rows, axis: 0)
+            let gatheredScales = take(proxy.scales6, rows, axis: 0)
+            self.codes6 = gatheredCodes
+            self.scales6 = gatheredScales
+            eval(
+                rows, tokens, foldBias, foldWeight, foldScales, foldBiases,
+                gatheredCodes, gatheredScales)
+        } else {
+            self.codes6 = nil
+            self.scales6 = nil
+            eval(rows, tokens, foldBias, foldWeight, foldScales, foldBiases)
+        }
     }
 
     /// Greedy draft ids [B] int32 from the listed base logits [B, M] and the step's latent [B, r].
@@ -81,6 +101,21 @@ public struct Inkling2DSparkShortlist {
             transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
         let best = argMax(base + (foldBias + product), axis: -1)
         return take(tokens, best, axis: 0)
+    }
+
+    /// Greedy draft id [1] int32 and post-softcap softmax probability [1] float32 over the
+    /// listed vocabulary, fused in one pass over the 4-bit folded head.
+    func draftTokenAndProb(base: MLXArray, latent: MLXArray, cap: Float) -> (
+        token: MLXArray, prob: MLXArray?
+    ) {
+        if let fused = Inkling2DSparkModel.foldQ4ArgmaxProbListed(
+            base: base, foldBias: foldBias, wq: foldWeight, scales: foldScales,
+            biases: foldBiases, latent: latent, tokens: tokens, bits: bits, groupSize: groupSize,
+            cap: cap)
+        {
+            return (fused.token, fused.prob)
+        }
+        return (draftTokens(base: base, latent: latent), nil)
     }
 
     static let vocabularySize = 200058

@@ -124,7 +124,7 @@ final class Inkling2DecoderLayer: Module {
     /// state in the model dtype.
     func callAsFunction(
         _ hidden: MLXArray, blocks: [MLXArray], messages: MLXArray?, slot: Int,
-        state: Inkling2StepState
+        state: Inkling2StepState, routedTailRows: Int? = nil
     ) -> MLXArray {
         if Inkling2RowExact.active,
             let y = Inkling2Kernels.decoderLayer(
@@ -194,17 +194,30 @@ final class Inkling2DecoderLayer: Module {
                 residual = hidden.asType(.float32) + residual
             }
         }
-        var mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
-        if let controllers, let mm = message(3) {
+        let mlpBlocksIn: [MLXArray]
+        let residualIn: MLXArray
+        let mlpMessage: MLXArray?
+        if let tail = routedTailRows, !Inkling2RowExact.active, residual.dim(1) > tail {
+            let start = residual.dim(1) - tail
+            mlpBlocksIn = mlpBlocks.map { $0[0..., start..., 0...] }
+            residualIn = residual[0..., start..., 0...]
+            mlpMessage = message(3).map { $0[0..., start..., 0...] }
+        } else {
+            mlpBlocksIn = mlpBlocks
+            residualIn = residual
+            mlpMessage = message(3)
+        }
+        var mlpIn = mlpInput(blocks: mlpBlocksIn, partial: residualIn)[.ellipsis, 0, 0...]
+        if let controllers, let mm = mlpMessage {
             mlpIn = controllers.mlp(mlpIn, message: mm)
         }
         let mlpNormed = mlpNorm(mlpIn).asType(dtype)
-        Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
+        Inkling2Diagnostics.section?("post-attention", [mlpNormed, residualIn])
         let output: MLXArray
         let mlpState: MLXArray
         if !Inkling2RowExact.active,
             let fused = Inkling2MoEPrefill.sparseMoEWithPostMLP(
-                mlp, mlpNormed, postMLPConvolution, residual: residual, dtype: dtype,
+                mlp, mlpNormed, postMLPConvolution, residual: residualIn, dtype: dtype,
                 slot: slot, state: state)
         {
             (output, mlpState) = (fused.output, fused.next)
@@ -212,7 +225,7 @@ final class Inkling2DecoderLayer: Module {
             let routed = Self.invariantPrefillExperts(mlp, mlpNormed)
             Inkling2Diagnostics.section?("experts", [routed])
             if let fused = Inkling2StageFusion.convolution(
-                postMLPConvolution, routed, tail: .residual(residual, dtype), slot: slot,
+                postMLPConvolution, routed, tail: .residual(residualIn, dtype), slot: slot,
                 kind: .postMLP, state: state)
             {
                 (output, mlpState) = (fused.output, fused.next)
@@ -221,7 +234,7 @@ final class Inkling2DecoderLayer: Module {
                 (mixed, mlpState) = postMLPConvolution(
                     routed, state: state.convState(slot: slot, .postMLP))
                 state.setConvState(slot: slot, .postMLP, mlpState, input: routed)
-                output = (residual + mixed.asType(.float32)).asType(dtype)
+                output = (residualIn + mixed.asType(.float32)).asType(dtype)
             }
         }
         Inkling2Diagnostics.section?("post-mlp", [output, mlpState])

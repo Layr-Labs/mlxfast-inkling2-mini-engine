@@ -322,7 +322,8 @@ extension Inkling2Model {
     func cbv2Hidden(
         _ tokens: MLXArray, inputEmbedding: MLXArray?, cache: [KVCache]?,
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
-        capture: Set<Int> = [], capturesPositions: Bool = false
+        capture: Set<Int> = [], capturesPositions: Bool = false,
+        lastVisitTailRows: Int? = nil
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
         let embeddings = inputEmbedding ?? model.embed(tokens)
         Inkling2Diagnostics.step(
@@ -333,7 +334,9 @@ extension Inkling2Model {
             core: pagedAttentionCore, dtype: activationDType,
             capturesPositions: capturesPositions)
         return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
-            model(embeddings: embeddings, state: state, capture: capture)
+            model(
+                embeddings: embeddings, state: state, capture: capture,
+                lastVisitTailRows: lastVisitTailRows)
         }
     }
 
@@ -395,11 +398,15 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
         _ tokens: MLXArray, caches: [KVCache], recurrentState: [CBv2RecurrentStateEvaluation]
     ) -> MLXArray {
         Inkling2RowExact.$active.withValue(Self.rowExact(tokens, nil)) {
+            let longPrompt = tokens.dim(1) > Self.promptHeadRows
+            let tailRows =
+                (longPrompt && invariantPrefillBlockRows == nil)
+                ? configuration.text.convKernelSize : nil
             let hidden = cbv2Hidden(
                 tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
-                positionIds: nil
+                positionIds: nil, lastVisitTailRows: tailRows
             ).hidden
-            return hidden.dim(1) > Self.promptHeadRows ? lastPromptLogits(hidden) : logits(hidden)
+            return longPrompt ? lastPromptLogits(hidden) : logits(hidden)
         }
     }
 

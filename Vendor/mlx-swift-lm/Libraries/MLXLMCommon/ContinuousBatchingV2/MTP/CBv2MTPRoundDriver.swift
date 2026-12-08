@@ -1147,6 +1147,12 @@ final class CBv2MTPRoundDriver {
         prelaunchedDraft = draft
     }
 
+    /// The pre-launched draft width if one is queued for this exact row cohort.
+    func prelaunchedDepth(for rowIDs: [CBv2RequestID]) -> Int? {
+        guard let draft = prelaunchedDraft, draft.rowIDs == rowIDs else { return nil }
+        return draft.k
+    }
+
     func takePrelaunchedDraft(
         rowIDs: [CBv2RequestID], seedTokens: [Int32], k: Int,
         detachedStates: [(id: CBv2RequestID, state: any CBv2MTPRequestState)] = []
@@ -1209,6 +1215,10 @@ final class CBv2MTPRoundDriver {
 
     func takeAssistantState(for id: CBv2RequestID) -> (any CBv2MTPRequestState)? {
         assistantStates.removeValue(forKey: id)
+    }
+
+    func peekAssistantState(for id: CBv2RequestID) -> (any CBv2MTPRequestState)? {
+        assistantStates[id]
     }
 
     func restoreAssistantState(
