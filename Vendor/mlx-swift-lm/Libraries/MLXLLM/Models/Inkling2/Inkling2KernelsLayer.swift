@@ -13,27 +13,27 @@ extension Inkling2Kernels {
     /// Threads per row of the row kernels (mixes, gate tails, post-MLP).
     static let rowThreads = 1024
     /// Threads per threadgroup of the split gate tail (1024 / TA groups per row;
-    /// `DARKBLOOM_INKLING2_TAIL_TA`: 32, 64, 128 or 256; default 128).
+    /// `DARKBLOOM_INKLING2_TAIL_TA`: 32, 64, 128 or 256; default 64).
     static let gateTailThreads: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_TA"] ?? "") ?? 128
-        return [32, 64, 128, 256].contains(v) ? v : 128
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_TA"] ?? "") ?? 64
+        return [32, 64, 128, 256].contains(v) ? v : 64
     }()
     /// Shared-weight multi-row gate tail for 2..8 rows: loads `forget`/`gain`
     /// once across all rows in the step (`DARKBLOOM_INKLING2_TAIL_SHARED=0`
     /// keeps one row per threadgroup). `DARKBLOOM_INKLING2_TAIL_MULTI_TA`
-    /// chooses its threadgroup size (32, 64, 128 or 256; default 32 -> 32 TGs
-    /// per gate, 96 for attention).
+    /// chooses its threadgroup size (32, 64, 128 or 256; default 64 -> 16 TGs
+    /// per gate, 48 for attention).
     static let gateTailSharedEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_SHARED"] != "0"
     static let gateTailMultiThreads: Int = {
         let v =
-            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_MULTI_TA"] ?? "") ?? 32
-        return [32, 64, 128, 256].contains(v) ? v : 32
+            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_MULTI_TA"] ?? "") ?? 64
+        return [32, 64, 128, 256].contains(v) ? v : 64
     }()
     /// `DARKBLOOM_INKLING2_GATE_TAIL_COALESCED=0` keeps the partial+scale path.
     static let gateTailCoalescedEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_COALESCED"] != "0"
-    static let gateTailFlatThreads = 256
+    static let gateTailFlatThreads = 128
 
     fileprivate final class LayerConstants: @unchecked Sendable {
         private let lock = NSLock()
@@ -1889,8 +1889,8 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
         ensureRowContiguous: false)
 
     /// 2D-parallel capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...4`,
-    /// `KS == 4`): `grid.y` parallelizes across rows `t = 0..<ROWS` with branchless per-`t` combines,
-    /// zero `live`/`hist` arrays, and optional `rt` elision when unused (`0 B` spill).
+    /// `KS == 4`): `grid.y` parallelizes across rows `t = 0..<ROWS` with `ROWS`-specialized
+    /// branchless combines, sunk `c4` load, and optional `rt` elision (`56 GPR` at `ROWS=3`, `0 B` spill).
     private static let postMLPCapture2DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap2d",
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an"],
@@ -1900,33 +1900,34 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int t = int(threadgroup_position_in_grid.y);
             const int ltid = int(thread_index_in_threadgroup);
             const int nLive = t + 1;
-            threadgroup int order[4][TOPK];
-            threadgroup float wl_ord[4][TOPK];
+            threadgroup int order[ROWS][TOPK];
+            threadgroup float wl_ord[ROWS][TOPK];
             if (ltid < nLive) {
                 uint ids[TOPK];
                 for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
                 for (int s = 0; s < TOPK; s++) {
                     int rank = 0;
                     for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
-                    order[ltid][rank] = s;
+                    order[ltid][rank] = ltid * TOPK + s;
                     wl_ord[ltid][rank] = wts[ltid * TOPK + s];
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (e >= H) return;
-            const float4 c4 = ((const device float4*)cw)[e];
-            const int64_t mps1 = mp_strides[1], mpe = e * mp_strides[2];
+            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const device T* ye = y + e;
             auto combineRow = [&](int row) -> T {
                 float sum = 0.0f;
                 #pragma unroll
-                for (int k = 0; k < TOPK; k++) sum += float(y[size_t(row * TOPK + order[row][k]) * H + e]) * wl_ord[row][k];
+                for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[row][k]) * H]) * wl_ord[row][k];
                 return static_cast<T>(sum);
             };
             T h0, h1, h2, h3;
-            if (t == 0) { h0 = mp[0 * mps1 + mpe]; h1 = mp[1 * mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
-            else if (t == 1) { h0 = mp[1 * mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
-            else if (t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
+            if (t == 0) { h0 = mp[mpe]; h1 = mp[mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
+            else if (ROWS == 2 || t == 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
+            else if (ROWS == 3 || t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
             else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }
+            const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
             float acc = fma(float(h0), c4.x, 0.0f);
             acc = fma(float(h1), c4.y, acc);
@@ -2499,7 +2500,7 @@ extension Inkling2Kernels {
             var postKey = LaunchKey(kernel: 64, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
             finished = lc.launch(postKey) {
                 postMLPCapture2DKernel.prepare(
-                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("RR", referenceRounding), ("WRITE_RT", writeRT)],
+                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding), ("WRITE_RT", writeRT)],
                     grid: ((h + tg - 1) / tg * tg, l, 1), threadGroup: (tg, 1, 1),
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [rows, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
