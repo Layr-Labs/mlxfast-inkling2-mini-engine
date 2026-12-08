@@ -30,6 +30,23 @@ template <typename T, typename U, int N = WorkPerThread<U>::n>
       dst[index + i] = cast_to<U>(src[index + i]);
     }
   } else {
+    if constexpr (
+        N > 1 && !is_complex_v<T> && !is_complex_v<U> &&
+        !metal::is_same_v<T, bool> && !metal::is_same_v<U, bool>) {
+      if ((reinterpret_cast<uintptr_t>(src + index) &
+           (sizeof(metal::vec<T, N>) - 1)) == 0 &&
+          (reinterpret_cast<uintptr_t>(dst + index) &
+           (sizeof(metal::vec<U, N>) - 1)) == 0) {
+        const auto sv =
+            *reinterpret_cast<const device metal::vec<T, N>*>(src + index);
+        metal::vec<U, N> dv;
+        for (int i = 0; i < N; ++i) {
+          dv[i] = cast_to<U>(sv[i]);
+        }
+        *reinterpret_cast<device metal::vec<U, N>*>(dst + index) = dv;
+        return;
+      }
+    }
     for (int i = 0; i < N; ++i) {
       dst[index + i] = cast_to<U>(src[index + i]);
     }
@@ -68,6 +85,23 @@ template <typename T, typename U, int N = WorkPerThread<U>::n>
       dst[offset + i] = cast_to<U>(src[offset + i]);
     }
   } else {
+    if constexpr (
+        N > 1 && !is_complex_v<T> && !is_complex_v<U> &&
+        !metal::is_same_v<T, bool> && !metal::is_same_v<U, bool>) {
+      if ((reinterpret_cast<uintptr_t>(src + offset) &
+           (sizeof(metal::vec<T, N>) - 1)) == 0 &&
+          (reinterpret_cast<uintptr_t>(dst + offset) &
+           (sizeof(metal::vec<U, N>) - 1)) == 0) {
+        const auto sv =
+            *reinterpret_cast<const device metal::vec<T, N>*>(src + offset);
+        metal::vec<U, N> dv;
+        for (int i = 0; i < N; ++i) {
+          dv[i] = cast_to<U>(sv[i]);
+        }
+        *reinterpret_cast<device metal::vec<U, N>*>(dst + offset) = dv;
+        return;
+      }
+    }
     for (int i = 0; i < N; ++i) {
       dst[offset + i] = cast_to<U>(src[offset + i]);
     }

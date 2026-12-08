@@ -67,7 +67,10 @@ enum Inkling2MoEPrefill {
     /// Bench and test hook: overrides `defaultTile` for the current task.
     @TaskLocal static var tileOverride: Tile? = nil
 
-    @TaskLocal static var useActivationFactors = true
+    /// Look up `gateSoftcap`/`upSoftcap` activation factors from the 524 KB table instead of direct
+    /// computation (`DARKBLOOM_INKLING2_MOE_PREFILL_TABLE=1` enables table lookup; direct compute is 0-ULP).
+    @TaskLocal static var useActivationFactors =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_TABLE"] == "1"
 
     static func parseEnvTile(_ name: String) -> Tile? {
         let raw = ProcessInfo.processInfo.environment[name]
@@ -281,6 +284,7 @@ enum Inkling2MoEPrefill {
         let key = Key(
             kind: 4, format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
             n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
+        let tgX = (hidden % 128 == 0) ? 32 : 64
         let launch = launches.launch(key) {
             combinePostMLPKernel.prepare(
                 template: [
@@ -288,7 +292,7 @@ enum Inkling2MoEPrefill {
                     ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
                     ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                 ],
-                grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
+                grid: ((hidden / 4 + tgX - 1) / tgX * tgX, chunks * b, 1), threadGroup: (tgX, 1, 1),
                 outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
         }
         let out = launch([

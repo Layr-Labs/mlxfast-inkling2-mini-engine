@@ -1649,6 +1649,7 @@ extension Inkling2Kernels {
                     acc[0] = a0;
                     return;
                 }
+                if constexpr (MAXP >= 2) {
                 const uint o1 = (uint(list[1]) / uint(DIV)) * uint(K / 8);
                 if (MAXP == 2 || np == 2) {
                     float a0 = 0.0f, a1 = 0.0f;
@@ -1744,6 +1745,7 @@ extension Inkling2Kernels {
                         }
                     }
                     acc[0] = a0; acc[accStride] = a1; acc[2 * accStride] = a2; acc[3 * accStride] = a3;
+                }
                 }
             }
 
@@ -3316,7 +3318,9 @@ extension Inkling2Kernels {
                         const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
                         score[j] = xv < 0.0f ? y : 1.0f - y;
                         const float sv = score[j] + bias[e];
-                        selection[size_t(row) * E + e] = sv;
+                        if constexpr (SEL_OUT) {
+                            selection[size_t(row) * E + e] = sv;
+                        }
                         sel[j] = metal::isnan(sv) ? -INFINITY : sv;
                     } else {
                         score[j] = 0.0f;
@@ -3650,16 +3654,19 @@ extension Inkling2Kernels {
             && niter >= 1 && niter <= 9 && topK <= 32 && exact
         {
             let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+            let selOut = Inkling2Diagnostics.routerSelection != nil
             var key = LaunchKey(
                 kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
             key.d = 1 + 16 + 100 * slot
             key.e = 1
+            key.f = selOut ? 1 : 0
             let launch = launches.launch(key) {
                 routerFusedMultiKernel.prepare(
                     template: [
                         ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
                         ("TOPK", topK), ("OPG", 8), ("NT", 256), ("SLOT", slot), ("ROWS", 1),
                         ("ITEMS", 1), ("PLAN_ON", false), ("MMA_BURST", true),
+                        ("SEL_OUT", selOut),
                     ],
                     grid: (experts / 8 * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[1, topK], [1, topK], [1, experts], [1, experts], [1], [1]],
@@ -3726,16 +3733,19 @@ extension Inkling2Kernels {
         let pairs = rows * topK
         let planOn = pairs <= pairsPerChunk
         let slots = expertSlots(experts: experts, pairs: pairs)
+        let selOut = Inkling2Diagnostics.routerSelection != nil
         var key = LaunchKey(
             kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
         key.d = (mmaBurst ? 1 : 0) + 2 * opg + 100 * slot
         key.e = rows
+        key.f = selOut ? 1 : 0
         let launch = launches.launch(key) {
             routerFusedMultiKernel.prepare(
                 template: [
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
                     ("TOPK", topK), ("OPG", opg), ("NT", threads), ("SLOT", slot), ("ROWS", rows),
                     ("ITEMS", slots), ("PLAN_ON", planOn), ("MMA_BURST", mmaBurst),
+                    ("SEL_OUT", selOut),
                 ],
                 grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [

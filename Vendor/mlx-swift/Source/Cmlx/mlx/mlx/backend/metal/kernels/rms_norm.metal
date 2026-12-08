@@ -30,10 +30,24 @@ template <typename T, int N_READS = RMS_N_READS>
   float thread_x[N_READS];
   x += gid * size_t(axis_size) + lid * N_READS;
   w += w_stride * lid * N_READS;
+  const bool vec_ok = (N_READS == 4) && (w_stride == 1) &&
+      ((size_t(x) & (sizeof(vec<T, 4>) - 1)) == 0) &&
+      ((size_t(w) & (sizeof(vec<T, 4>) - 1)) == 0) &&
+      ((size_t(out + gid * size_t(axis_size) + lid * N_READS) &
+        (sizeof(vec<T, 4>) - 1)) == 0);
   if (lid * N_READS + N_READS <= axis_size) {
-    for (int i = 0; i < N_READS; i++) {
-      thread_x[i] = x[i];
-      acc += thread_x[i] * thread_x[i];
+    if (vec_ok) {
+      const vec<T, 4> vx = *reinterpret_cast<const device vec<T, 4>*>(x);
+      #pragma unroll
+      for (int i = 0; i < N_READS; i++) {
+        thread_x[i] = static_cast<float>(vx[i]);
+        acc += thread_x[i] * thread_x[i];
+      }
+    } else {
+      for (int i = 0; i < N_READS; i++) {
+        thread_x[i] = x[i];
+        acc += thread_x[i] * thread_x[i];
+      }
     }
   } else {
     for (int i = 0; i < N_READS; i++) {
@@ -66,9 +80,19 @@ template <typename T, int N_READS = RMS_N_READS>
   // Write the outputs using cached x values
   out += gid * size_t(axis_size) + lid * N_READS;
   if (lid * N_READS + N_READS <= axis_size) {
-    for (int i = 0; i < N_READS; i++) {
-      out[i] =
-          w[w_stride * i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+    if (vec_ok) {
+      const vec<T, 4> vw = *reinterpret_cast<const device vec<T, 4>*>(w);
+      vec<T, 4> vo;
+      #pragma unroll
+      for (int i = 0; i < N_READS; i++) {
+        vo[i] = vw[i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+      }
+      *reinterpret_cast<device vec<T, 4>*>(out) = vo;
+    } else {
+      for (int i = 0; i < N_READS; i++) {
+        out[i] =
+            w[w_stride * i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+      }
     }
   } else {
     for (int i = 0; i < N_READS; i++) {
@@ -100,11 +124,27 @@ template <typename T, int N_READS = RMS_N_READS>
   float acc = 0;
   x += gid * size_t(axis_size) + lid * N_READS;
   w += w_stride * lid * N_READS;
+  out += gid * size_t(axis_size) + lid * N_READS;
+  const bool vec_ok = (N_READS == 4) && (w_stride == 1) &&
+      (axis_size % N_READS == 0) &&
+      ((size_t(x) & (sizeof(vec<T, 4>) - 1)) == 0) &&
+      ((size_t(w) & (sizeof(vec<T, 4>) - 1)) == 0) &&
+      ((size_t(out) & (sizeof(vec<T, 4>) - 1)) == 0);
   for (uint r = 0; r < axis_size; r += lsize * N_READS) {
     if (r + lid * N_READS + N_READS <= axis_size) {
-      for (int i = 0; i < N_READS; i++) {
-        float xi = x[i + r];
-        acc += xi * xi;
+      if (vec_ok) {
+        const vec<T, 4> vx =
+            *reinterpret_cast<const device vec<T, 4>*>(x + r);
+        #pragma unroll
+        for (int i = 0; i < N_READS; i++) {
+          float xi = static_cast<float>(vx[i]);
+          acc += xi * xi;
+        }
+      } else {
+        for (int i = 0; i < N_READS; i++) {
+          float xi = x[i + r];
+          acc += xi * xi;
+        }
       }
     } else {
       for (int i = 0; i < N_READS; i++) {
@@ -138,12 +178,25 @@ template <typename T, int N_READS = RMS_N_READS>
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Write the outputs
-  out += gid * size_t(axis_size) + lid * N_READS;
   for (uint r = 0; r < axis_size; r += lsize * N_READS) {
     if (r + lid * N_READS + N_READS <= axis_size) {
-      for (int i = 0; i < N_READS; i++) {
-        out[r + i] = w[w_stride * (i + r)] *
-            static_cast<T>(x[r + i] * local_inv_mean[0]);
+      if (vec_ok) {
+        const vec<T, 4> vx =
+            *reinterpret_cast<const device vec<T, 4>*>(x + r);
+        const vec<T, 4> vw =
+            *reinterpret_cast<const device vec<T, 4>*>(w + r);
+        vec<T, 4> vo;
+        #pragma unroll
+        for (int i = 0; i < N_READS; i++) {
+          vo[i] =
+              vw[i] * static_cast<T>(vx[i] * local_inv_mean[0]);
+        }
+        *reinterpret_cast<device vec<T, 4>*>(out + r) = vo;
+      } else {
+        for (int i = 0; i < N_READS; i++) {
+          out[r + i] = w[w_stride * (i + r)] *
+              static_cast<T>(x[r + i] * local_inv_mean[0]);
+        }
       }
     } else {
       for (int i = 0; i < N_READS; i++) {

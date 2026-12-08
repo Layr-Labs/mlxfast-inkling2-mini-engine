@@ -541,6 +541,8 @@ public final class Inkling2DSparkModel: Module {
         }
         return Inkling2PagedAttention.neuralAcceleratorsAvailable
     }()
+    /// Row-major L2 `downQ` (`symQ5GemvKernel`) when `lastLayerTrimEnabled` is active (`DARKBLOOM_INKLING2_DSPARK_L2_DOWN_GEMV`, default ON).
+    static let l2DownGemvEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_L2_DOWN_GEMV")
 
     // MARK: Custom Metal kernels
 
@@ -1838,7 +1840,9 @@ public final class Inkling2DSparkModel: Module {
             SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
             #undef SACC
             #undef LOAD_PAIR
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t0 + BK < tEnd) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
         device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * uint(Q_ROWS) * uint(D) + dh * 64u;
         if constexpr (Q_ROWS == 8) {
@@ -3213,7 +3217,9 @@ public final class Inkling2DSparkModel: Module {
                 let guW = stacked([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 1)
                     .reshaped(2 * c.intermediateSize, c.hiddenSize)
                 let guQ = Self.quantizeWeight(guW, bits: guBits, tiled: !isLast)
-                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: true)
+                let downQ = Self.quantizeWeight(
+                    layer.mlp.downProj.weight, bits: mlpBits,
+                    tiled: !(Self.l2DownGemvEnabled && isLast && Self.lastLayerTrimEnabled))
                 for q in [qkvQ, qOnlyQ, kvOnlyQ, oQ, guQ, downQ, kvCtxQ].compactMap({ $0 }) {
                     toEval += [q.weight, q.scales, q.biases]
                 }

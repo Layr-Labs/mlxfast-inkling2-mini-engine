@@ -102,7 +102,7 @@ enum Inkling2EarlySubmit {
     private static func env(_ k: String) -> Int? {
         ProcessInfo.processInfo.environment[k].flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
-    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? 4)
+    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? 12)
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
     static let firstFlush: Int? = {
@@ -121,20 +121,65 @@ enum Inkling2EarlySubmit {
     }
 }
 
+fileprivate final class Inkling2CBv2StepScratch: @unchecked Sendable {
+    var attending: [any CBv2AttendingLayerCache] = []
+    var paged: [PagedLayerCache] = []
+    var gatheredCaches: [(any CBv2Qwen4GatheredCache)?] = []
+    var gatheredSlots: [Inkling2EngineStepState.PackedConvSlot?] = []
+    var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
+    var stagedRoots: [MLXArray] = []
+    var pendingFlushSlots: [Int] = []
+    var seenFlushIDs = Set<ObjectIdentifier>()
+    var rowOffsets: [Int] = []
+
+    private final class Pool: @unchecked Sendable {
+        let lock = NSLock()
+        var cached: Inkling2CBv2StepScratch?
+    }
+    private static let pool = Pool()
+
+    static func take() -> Inkling2CBv2StepScratch {
+        pool.lock.lock()
+        let s = pool.cached
+        pool.cached = nil
+        pool.lock.unlock()
+        return s ?? Inkling2CBv2StepScratch()
+    }
+
+    static func give(_ s: Inkling2CBv2StepScratch) {
+        s.reset()
+        pool.lock.lock()
+        pool.cached = s
+        pool.lock.unlock()
+    }
+
+    func reset() {
+        attending.removeAll(keepingCapacity: true)
+        paged.removeAll(keepingCapacity: true)
+        gatheredCaches.removeAll(keepingCapacity: true)
+        gatheredSlots.removeAll(keepingCapacity: true)
+        outputs.removeAll(keepingCapacity: true)
+        stagedRoots.removeAll(keepingCapacity: true)
+        pendingFlushSlots.removeAll(keepingCapacity: true)
+        seenFlushIDs.removeAll(keepingCapacity: true)
+        rowOffsets.removeAll(keepingCapacity: true)
+    }
+}
+
 final class Inkling2EngineStepState: Inkling2StepState {
     struct PackedConvSlot { let conv, key, value, postAttention, postMLP: MLXArray }
     let positions: MLXArray
     let hasCustomPositionIds: Bool
-    let caches: [any CBv2AttendingLayerCache]
+    private(set) var caches: [any CBv2AttendingLayerCache]
     let recurrentState: [CBv2RecurrentStateEvaluation]
-    let rowOffsets: [Int]
+    private(set) var rowOffsets: [Int]
     let core: Inkling2PagedAttentionCore
     let configuration: Inkling2TextConfiguration
     let dtype: DType
     let capturesPositions: Bool
     let isLongPrefill: Bool
     private let kvCaches: [any KVCache]
-    private let pagedCaches: [PagedLayerCache]?
+    private var pagedCaches: [PagedLayerCache]?
     private var gatheredCaches: [(any CBv2Qwen4GatheredCache)?]?
     private var gatheredSlots: [PackedConvSlot?]
     private var zeroSingleRowSlot: PackedConvSlot?
@@ -147,11 +192,25 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private var seenFlushIDs = Set<ObjectIdentifier>()
     var hasPendingFlushSlots: Bool { !pendingFlushSlots.isEmpty }
 
-    init(
+    convenience init(
         configuration: Inkling2TextConfiguration, caches: [any CBv2AttendingLayerCache],
         kvCaches: [any KVCache], pagedCaches: [PagedLayerCache]?,
         recurrentState: [CBv2RecurrentStateEvaluation], length: Int, positionIds: MLXArray?,
         core: Inkling2PagedAttentionCore, dtype: DType, capturesPositions: Bool = false
+    ) {
+        self.init(
+            configuration: configuration, caches: caches, kvCaches: kvCaches,
+            pagedCaches: pagedCaches, recurrentState: recurrentState, length: length,
+            positionIds: positionIds, core: core, dtype: dtype,
+            capturesPositions: capturesPositions, scratch: nil)
+    }
+
+    fileprivate init(
+        configuration: Inkling2TextConfiguration, caches: [any CBv2AttendingLayerCache],
+        kvCaches: [any KVCache], pagedCaches: [PagedLayerCache]?,
+        recurrentState: [CBv2RecurrentStateEvaluation], length: Int, positionIds: MLXArray?,
+        core: Inkling2PagedAttentionCore, dtype: DType, capturesPositions: Bool = false,
+        scratch: Inkling2CBv2StepScratch?
     ) {
         precondition(
             caches.count == configuration.slotLayers.count,
@@ -162,15 +221,57 @@ final class Inkling2EngineStepState: Inkling2StepState {
         self.isLongPrefill = !Inkling2RowExact.active && length > 16
         self.kvCaches = kvCaches
         self.pagedCaches = pagedCaches
-        self.gatheredCaches = pagedCaches != nil ? nil : caches.map { $0 as? any CBv2Qwen4GatheredCache }
-        self.gatheredSlots = Array(repeating: nil, count: caches.count)
-        stagedRoots.reserveCapacity(caches.count * 2 * recurrentState.count)
-        pendingFlushSlots.reserveCapacity(16)
-        seenFlushIDs.reserveCapacity(16)
-        if let firstPaged = pagedCaches?.first, let off = firstPaged.singleRowAbsoluteOffset {
-            rowOffsets = [off]
+        if let scratch {
+            if pagedCaches == nil {
+                var gc = scratch.gatheredCaches; scratch.gatheredCaches = []
+                gc.removeAll(keepingCapacity: true)
+                if gc.capacity < caches.count { gc.reserveCapacity(caches.count) }
+                for c in caches { gc.append(c as? any CBv2Qwen4GatheredCache) }
+                self.gatheredCaches = gc
+            } else {
+                self.gatheredCaches = nil
+            }
+            var gs = scratch.gatheredSlots; scratch.gatheredSlots = []
+            gs.removeAll(keepingCapacity: true)
+            if gs.capacity < caches.count { gs.reserveCapacity(caches.count) }
+            for _ in 0 ..< caches.count { gs.append(nil) }
+            self.gatheredSlots = gs
+            var out = scratch.outputs; scratch.outputs = [:]
+            out.removeAll(keepingCapacity: true)
+            self.outputs = out
+            var sr = scratch.stagedRoots; scratch.stagedRoots = []
+            sr.removeAll(keepingCapacity: true)
+            if sr.capacity < caches.count * 2 * recurrentState.count {
+                sr.reserveCapacity(caches.count * 2 * recurrentState.count)
+            }
+            self.stagedRoots = sr
+            var pf = scratch.pendingFlushSlots; scratch.pendingFlushSlots = []
+            pf.removeAll(keepingCapacity: true)
+            if pf.capacity < 16 { pf.reserveCapacity(16) }
+            self.pendingFlushSlots = pf
+            var sf = scratch.seenFlushIDs; scratch.seenFlushIDs = []
+            sf.removeAll(keepingCapacity: true)
+            if sf.capacity < 16 { sf.reserveCapacity(16) }
+            self.seenFlushIDs = sf
+            var ro = scratch.rowOffsets; scratch.rowOffsets = []
+            ro.removeAll(keepingCapacity: true)
+            if let firstPaged = pagedCaches?.first, let off = firstPaged.singleRowAbsoluteOffset {
+                ro.append(off)
+            } else {
+                for r in caches[0].rows { ro.append(r.absoluteOffset) }
+            }
+            self.rowOffsets = ro
         } else {
-            rowOffsets = caches[0].rows.map(\.absoluteOffset)
+            self.gatheredCaches = pagedCaches != nil ? nil : caches.map { $0 as? any CBv2Qwen4GatheredCache }
+            self.gatheredSlots = Array(repeating: nil, count: caches.count)
+            stagedRoots.reserveCapacity(caches.count * 2 * recurrentState.count)
+            pendingFlushSlots.reserveCapacity(16)
+            seenFlushIDs.reserveCapacity(16)
+            if let firstPaged = pagedCaches?.first, let off = firstPaged.singleRowAbsoluteOffset {
+                rowOffsets = [off]
+            } else {
+                rowOffsets = caches[0].rows.map(\.absoluteOffset)
+            }
         }
         precondition(
             recurrentState.count == rowOffsets.count,
@@ -398,6 +499,42 @@ final class Inkling2EngineStepState: Inkling2StepState {
             submit()
         }
     }
+
+    fileprivate func recycle(into scratch: Inkling2CBv2StepScratch) {
+        caches.removeAll(keepingCapacity: true)
+        scratch.attending = caches
+        caches = []
+        if var p = pagedCaches {
+            p.removeAll(keepingCapacity: true)
+            scratch.paged = p
+        }
+        pagedCaches = nil
+        if var g = gatheredCaches {
+            g.removeAll(keepingCapacity: true)
+            scratch.gatheredCaches = g
+        }
+        gatheredCaches = nil
+        gatheredSlots.removeAll(keepingCapacity: true)
+        scratch.gatheredSlots = gatheredSlots
+        gatheredSlots = []
+        outputs.removeAll(keepingCapacity: true)
+        scratch.outputs = outputs
+        outputs = [:]
+        stagedRoots.removeAll(keepingCapacity: true)
+        scratch.stagedRoots = stagedRoots
+        stagedRoots = []
+        pendingFlushSlots.removeAll(keepingCapacity: true)
+        scratch.pendingFlushSlots = pendingFlushSlots
+        pendingFlushSlots = []
+        seenFlushIDs.removeAll(keepingCapacity: true)
+        scratch.seenFlushIDs = seenFlushIDs
+        seenFlushIDs = []
+        rowOffsets.removeAll(keepingCapacity: true)
+        scratch.rowOffsets = rowOffsets
+        rowOffsets = []
+        zeroSingleRowSlot = nil
+        packedPrefillKV = nil
+    }
 }
 
 extension Inkling2TextConfiguration {
@@ -438,15 +575,31 @@ extension Inkling2Model {
     var activationDType: DType { model.embedding.weight.dtype }
 
     func resolveCaches(_ cache: [KVCache]?) -> ([any CBv2AttendingLayerCache], [any KVCache], [PagedLayerCache]?) {
+        let scratch = Inkling2CBv2StepScratch()
+        return resolveCaches(cache, scratch: scratch)
+    }
+
+    private func resolveCaches(
+        _ cache: [KVCache]?, scratch: Inkling2CBv2StepScratch
+    ) -> ([any CBv2AttendingLayerCache], [any KVCache], [PagedLayerCache]?) {
         let kvs = cache ?? []
-        var att: [any CBv2AttendingLayerCache] = []; att.reserveCapacity(kvs.count)
-        var paged: [PagedLayerCache]? = kvs.isEmpty ? nil : []; paged?.reserveCapacity(kvs.count)
+        var att = scratch.attending; scratch.attending = []
+        att.removeAll(keepingCapacity: true)
+        if att.capacity < kvs.count { att.reserveCapacity(kvs.count) }
+        var pagedBuf = scratch.paged; scratch.paged = []
+        pagedBuf.removeAll(keepingCapacity: true)
+        var isPaged = !kvs.isEmpty
+        if isPaged && pagedBuf.capacity < kvs.count { pagedBuf.reserveCapacity(kvs.count) }
         for item in kvs {
-            if let p = item as? PagedLayerCache { att.append(p); paged?.append(p) }
-            else if let a = item as? any CBv2AttendingLayerCache { att.append(a); paged = nil }
+            if let p = item as? PagedLayerCache { att.append(p); if isPaged { pagedBuf.append(p) } }
+            else if let a = item as? any CBv2AttendingLayerCache { att.append(a); isPaged = false }
             else { preconditionFailure("Inkling2 CBv2 target received a legacy KV cache") }
         }
-        return (att, kvs, paged)
+        if !isPaged {
+            pagedBuf.removeAll(keepingCapacity: true)
+            scratch.paged = pagedBuf
+        }
+        return (att, kvs, isPaged ? pagedBuf : nil)
     }
 
     /// Decode steps and verify windows (at most 16 positions per row) run
@@ -464,13 +617,18 @@ extension Inkling2Model {
         let embeddings = inputEmbedding ?? model.embed(tokens)
         Inkling2Diagnostics.step(
             self, Inkling2PrefillStep.active ? "prefill" : "forward", embeddings.dim(1))
-        let (attending, kvs, paged) = resolveCaches(cache)
+        let scratch = Inkling2CBv2StepScratch.take()
+        let (attending, kvs, paged) = resolveCaches(cache, scratch: scratch)
         let state = Inkling2EngineStepState(
             configuration: configuration.text, caches: attending,
             kvCaches: kvs, pagedCaches: paged,
             recurrentState: recurrentState, length: embeddings.dim(1), positionIds: positionIds,
             core: pagedAttentionCore, dtype: activationDType,
-            capturesPositions: capturesPositions)
+            capturesPositions: capturesPositions, scratch: scratch)
+        defer {
+            state.recycle(into: scratch)
+            Inkling2CBv2StepScratch.give(scratch)
+        }
         let usePrefillLimits =
             Inkling2PrefillStep.active && embeddings.dim(1) > 16 && Inkling2Diagnostics.section == nil
         let runModel = {
@@ -694,7 +852,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
     static let mtpCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 80 }
+        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 240 }
         return v > 0 ? v : nil
     }()
 
