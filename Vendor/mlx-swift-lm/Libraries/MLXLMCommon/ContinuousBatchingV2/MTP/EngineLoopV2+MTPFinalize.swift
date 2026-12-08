@@ -131,6 +131,9 @@ extension EngineLoopV2 {
         else { return false }
         let limit = mtp.maximumAutomaticDepth(plannedDecodeRows: batch)
         var nextDepth = min(fixedBaseDepth, limit)
+        if Self.mtpPromptLookupEnabled, batch == 1, nextDepth > Self.mtpDsparkDefaultDepth {
+            nextDepth = Self.mtpDsparkDefaultDepth
+        }
         if mtp.usesFastAdaptiveDepth {
             nextDepth =
                 batch == 1
@@ -1245,7 +1248,10 @@ extension EngineLoopV2 {
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
-        let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let baseDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let nextDraftDepth =
+            (Self.mtpPromptLookupEnabled && baseDraftDepth > Self.mtpDsparkDefaultDepth)
+            ? Self.mtpDsparkDefaultDepth : baseDraftDepth
         guard nextDraftDepth > 0 else { return }
         let roots = speculator.speculateNextRound(
             targetTokens: targetTokens,

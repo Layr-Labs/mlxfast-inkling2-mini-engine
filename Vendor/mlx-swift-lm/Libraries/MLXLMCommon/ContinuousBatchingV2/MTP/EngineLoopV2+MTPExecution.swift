@@ -751,31 +751,101 @@ extension EngineLoopV2 {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// Suffix length for prompt-lookup proposals; `0` turns lookup off.
+    /// Minimum suffix length for prompt-lookup proposals; `0` turns lookup off.
     static let mtpLookupMatch: Int =
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"] ?? "") ?? 3
+    /// Prefer longest matching suffix (`min(16, end-2)` down to `mtpLookupMatch`), breaking ties by most recent.
+    static let mtpLookupLongest: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_LONGEST"] != "0"
+    /// Default DSpark draft depth when prompt lookup does not hit (keeps verify window fast on misses).
+    static let mtpDsparkDefaultDepth: Int =
+        max(1, min(7, Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_DEFAULT_K"] ?? "") ?? 2))
+    /// Proposal depth on a 3-gram prompt-lookup hit (`DARKBLOOM_INKLING2_LOOKUP_K3`, default 3).
+    static let mtpLookupK3: Int =
+        max(1, min(7, Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_K3"] ?? "") ?? 3))
+    /// Proposal depth on a >=4-gram prompt-lookup hit (`DARKBLOOM_INKLING2_LOOKUP_K4`, default 3).
+    static let mtpLookupK4: Int =
+        max(1, min(7, Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_K4"] ?? "") ?? 3))
+    /// Global ceiling on dynamic prompt-lookup depth (`DARKBLOOM_INKLING2_LOOKUP_MAX_K`, default 3).
+    static let mtpLookupMaxK: Int =
+        max(1, min(7, Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_MAX_K"] ?? "") ?? 3))
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
-    /// The `k` tokens that followed the most recent earlier occurrence of the
-    /// history's last `mtpLookupMatch` tokens (history = confirmed tokens + carry).
-    static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
-        guard mtpPromptLookupEnabled else { return nil }
-        let n = mtpLookupMatch
-        guard n > 0 else { return nil }
-        var history = confirmed
-        if history.last != carry { history.append(carry) }
-        let end = history.count
-        guard end > n + k else { return nil }
-        var start = end - n - 1
-        while start >= 0 {
-            if start + n + k <= end,
-                history[start ..< start + n].elementsEqual(history[(end - n) ..< end])
-            {
-                return Array(history[(start + n) ..< (start + n + k)])
-            }
-            start -= 1
+    /// Longest-suffix-first (or fixed-`n`) n-gram lookup over `confirmed + carry`.
+    /// Returns up to `min(maxK, targetK)` continuation tokens and the matched suffix length.
+    static func mtpPromptLookupMatch(
+        _ confirmed: [Int], carry: Int, maxK: Int
+    ) -> (tokens: [Int], matchLen: Int)? {
+        guard mtpPromptLookupEnabled, maxK >= 1 else { return nil }
+        let minN = mtpLookupMatch
+        guard minN > 0 else { return nil }
+        let hasCarry = confirmed.last == carry
+        let end = confirmed.count + (hasCarry ? 0 : 1)
+        let minAvail = min(2, maxK)
+        guard end >= minN + minAvail else { return nil }
+        @inline(__always) func tok(_ i: Int) -> Int {
+            i < confirmed.count ? confirmed[i] : carry
         }
-        return nil
+        let lastTok = carry
+        if !mtpLookupLongest {
+            var pos = end - 1 - minAvail
+            while pos >= minN - 1 {
+                if tok(pos) == lastTok {
+                    var ok = true
+                    var m = 1
+                    while m < minN {
+                        if tok(pos - m) != tok(end - 1 - m) { ok = false; break }
+                        m += 1
+                    }
+                    if ok {
+                        let avail = end - (pos + 1)
+                        let kUse = min(maxK, min(mtpLookupK3, avail))
+                        if kUse >= minAvail {
+                            var out: [Int] = []
+                            out.reserveCapacity(kUse)
+                            for j in 0 ..< kUse { out.append(tok(pos + 1 + j)) }
+                            return (out, minN)
+                        }
+                    }
+                }
+                pos -= 1
+            }
+            return nil
+        }
+        let maxN = min(16, end - minAvail)
+        var bestLen = 0
+        var bestPos = -1
+        var pos = end - 1 - minAvail
+        while pos >= minN - 1 {
+            if tok(pos) == lastTok {
+                var m = 1
+                let limit = min(maxN, pos + 1)
+                while m < limit && tok(pos - m) == tok(end - 1 - m) { m += 1 }
+                if m >= minN && m > bestLen {
+                    bestLen = m
+                    bestPos = pos
+                    if bestLen >= maxN { break }
+                }
+            }
+            pos -= 1
+        }
+        guard bestPos >= 0 else { return nil }
+        let avail = end - (bestPos + 1)
+        let desired = bestLen >= 4 ? mtpLookupK4 : mtpLookupK3
+        let kUse = min(maxK, min(desired, avail))
+        guard kUse >= minAvail else { return nil }
+        var out: [Int] = []
+        out.reserveCapacity(kUse)
+        for j in 0 ..< kUse { out.append(tok(bestPos + 1 + j)) }
+        return (out, bestLen)
+    }
+
+    /// Backwards-compatible fixed-`k` wrapper.
+    static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
+        guard let hit = mtpPromptLookupMatch(confirmed, carry: carry, maxK: k),
+            hit.tokens.count == k
+        else { return nil }
+        return hit.tokens
     }
 
     /// Whether a row's block proposals may be coupled: a sampled row outside
@@ -962,6 +1032,16 @@ extension EngineLoopV2 {
         var blockDraftIDs: MLXArray?
         var blockDraftColumns: [MLXArray]?
         var assistantEvalTargets: [MLXArray] = []
+        var lookupHit = false
+        var lookupProposal: [Int]?
+        if batch == 1, mtp.config.acceptance == .exact,
+            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            let carry = verifyRows[0].carry,
+            let proposal = Self.mtpPromptLookup(
+                verifyRows[0].rec.tokens, carry: carry.token, k: k)
+        {
+            lookupProposal = proposal
+        }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
                 batch == 1
@@ -977,7 +1057,32 @@ extension EngineLoopV2 {
                 batch == 1
                 ? [(rowMetadata[0].id, states[0])]
                 : zip(rowMetadata, states).map { ($0.id, $1) }
-            if let prelaunched = mtp.takePrelaunchedDraft(
+            if let proposal = lookupProposal,
+                let stager = blockDrafter as? any CBv2MTPExternalDraftStaging
+            {
+                if let prelaunched = mtp.takePrelaunchedDraftMatchingSeed(
+                    rowIDs: rowIDs, seedTokens: seedTokens, detachedStates: detached)
+                {
+                    consumedPrelaunched = prelaunched
+                    stager.setStagedInputCount(requestState: states[0], depth: k)
+                    assistantEvalTargets.append(contentsOf: prelaunched.evalTargets)
+                    mtp.recordEarlyDraftSubmission()
+                } else {
+                    stager.stageExternalDraft(
+                        hidden: carryHiddens[0], requestState: states[0], depth: k)
+                    let evalTargets = blockDrafter.evaluationTargets(for: states[0])
+                    if !evalTargets.isEmpty {
+                        retainNativeWork(evalTargets, owners: [states[0] as AnyObject])
+                        try requireNativeWork()
+                        asyncEval(evalTargets)
+                        try nativeWorkSubmitted()
+                        assistantEvalTargets.append(contentsOf: evalTargets)
+                    }
+                    mtp.recordEarlyDraftSubmission()
+                }
+                blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
+                lookupHit = true
+            } else if let prelaunched = mtp.takePrelaunchedDraft(
                 rowIDs: rowIDs, seedTokens: seedTokens, k: k, detachedStates: detached)
             {
                 consumedPrelaunched = prelaunched
@@ -1111,16 +1216,8 @@ extension EngineLoopV2 {
                 draftHidden = nextHidden
             }
         }
-        // Prompt lookup: when the request's own history repeats its last few
-        // tokens, propose what followed them instead of the drafter's block.
-        // The target still verifies every proposed token, so commits are unchanged.
-        var lookupHit = false
-        if batch == 1, blockDraftIDs != nil, mtp.config.acceptance == .exact,
-            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
-            let carry = verifyRows[0].carry,
-            let proposal = Self.mtpPromptLookup(
-                verifyRows[0].rec.tokens, carry: carry.token, k: k)
-        {
+        // Prompt lookup fallback for non-external-staging drafters:
+        if !lookupHit, blockDraftIDs != nil, let proposal = lookupProposal {
             blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
             lookupHit = true
         }
@@ -1143,7 +1240,7 @@ extension EngineLoopV2 {
             : ([seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) }))
 
         let rowLimit: MLXArray?
-        if batch == 1, (k == 2 || k == 3 || k == 4), mtp.config.acceptance == .exact,
+        if batch == 1, (k == 2 || k == 3 || k == 4 || lookupHit), mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             let state = rowMetadata[0].assistantState,
             let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider

@@ -272,7 +272,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             let wk = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             let wv = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             eval(wk + wv)
-                            for kWarm in [2, 3, 4] where kWarm <= c.draftTokens {
+                            for kWarm in [2, 3, 4, 5, 6, 7] where kWarm <= c.draftTokens {
                                 let fs = model.fusedSpecPreambleAndContextKV(
                                     targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
                                     drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
@@ -1455,5 +1455,63 @@ extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
         guard Inkling2RowSkip.enabled else { return nil }
         return state(requestState).rowCount
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPExternalDraftStaging {
+    public func stageExternalDraft(
+        hidden: MLXArray, requestState: any CBv2MTPRequestState, depth: Int
+    ) {
+        let s = state(requestState)
+        precondition((1 ... draftLimit).contains(depth) && s.stagedInputCount == 0)
+        if !benchmarkNullDrafts,
+            let spec = s.speculation, let accepted = spec.confirmedAccepted,
+            !s.seedWritten, s.restored == nil, s.pendingRows == accepted
+        {
+            var matched = false
+            if let contiguous = s.contiguous, contiguous.written == spec.startWritten,
+                let nextKeys = spec.nextContiguousKeys, let nextValues = spec.nextContiguousValues
+            {
+                contiguous.installSpeculated(
+                    keys: nextKeys, values: nextValues, advanceBy: accepted + 1)
+                matched = true
+            } else if let paged = s.paged, paged.written == spec.startWritten,
+                let projectedKV = spec.projectedKV
+            {
+                for (index, cache) in paged.caches.enumerated() {
+                    let kv = projectedKV[index]
+                    s.roots += cache.appendTrusted(
+                        keys: kv.keys[0..., 0..., 0 ..< (accepted + 1), 0...],
+                        values: kv.values[0..., 0..., 0 ..< (accepted + 1), 0...])
+                }
+                matched = true
+            }
+            if matched {
+                s.speculation = nil
+                s.rowCount = nil
+                s.promptOnly = false
+                s.prefixMayInstall = false
+                if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
+                s.frontier = nil
+                s.pending.removeAll(keepingCapacity: true)
+                s.stagedInputCount = depth
+                return
+            }
+        }
+        s.speculation = nil
+        s.rowCount = nil
+        if !benchmarkNullDrafts {
+            _ = prepareRoundContext(s, seed: hidden)
+        }
+        s.stagedInputCount = depth
+    }
+
+    public func setStagedInputCount(
+        requestState: any CBv2MTPRequestState, depth: Int
+    ) {
+        let s = state(requestState)
+        precondition((1 ... draftLimit).contains(depth) && s.stagedInputCount > 0)
+        s.stagedInputCount = depth
+        s.rowCount = nil
     }
 }

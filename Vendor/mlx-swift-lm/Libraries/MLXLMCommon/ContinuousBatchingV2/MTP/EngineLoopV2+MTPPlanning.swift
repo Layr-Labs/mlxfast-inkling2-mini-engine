@@ -526,6 +526,27 @@ extension EngineLoopV2 {
                 guard mtpBasicEligible(rec), let state = kvStates[rec.id] else { return false }
                 return mtpCachedStorageEligible(for: rec.id, state: state)
             }
+        if Self.mtpPromptLookupEnabled, mtp.planDepth > Self.mtpDsparkDefaultDepth,
+            mtp.config.acceptance == .exact
+        {
+            if eligibleRows.count == 1,
+                eligibleRows[0].request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+                case .valid(let carry) = mtp.validatedCarry(for: eligibleRows[0])
+            {
+                let rec = eligibleRows[0]
+                let rem = rec.request.maxTokens - rec.generatedTokenCount
+                let maxK = min(Self.mtpLookupMaxK, min(mtp.planDepth, max(0, rem - 1)))
+                if maxK >= 1,
+                    let hit = Self.mtpPromptLookupMatch(rec.tokens, carry: carry.token, maxK: maxK)
+                {
+                    mtp.clampPlanDepth(to: hit.tokens.count, reason: "prompt_lookup")
+                } else {
+                    mtp.clampPlanDepth(to: Self.mtpDsparkDefaultDepth, reason: "dspark_default")
+                }
+            } else {
+                mtp.clampPlanDepth(to: Self.mtpDsparkDefaultDepth, reason: "dspark_default")
+            }
+        }
         _ = mtpClampedPlanDecision(
             mtp.planDecision, rows: rows, eligibleRows: eligibleRows, driver: mtp
         ) { depth, reason in

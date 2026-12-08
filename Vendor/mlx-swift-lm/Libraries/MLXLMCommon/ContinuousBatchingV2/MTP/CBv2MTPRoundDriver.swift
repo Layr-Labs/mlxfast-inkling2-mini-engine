@@ -1182,6 +1182,22 @@ final class CBv2MTPRoundDriver {
         return nil
     }
 
+    /// Consumes a prelaunched draft whose seed/rows match regardless of its drafted depth,
+    /// so an external proposal (e.g. deeper prompt lookup) can reuse its already-synced
+    /// drafter KV context without running another drafter forward pass.
+    func takePrelaunchedDraftMatchingSeed(
+        rowIDs: [CBv2RequestID], seedTokens: [Int32],
+        detachedStates: [(CBv2RequestID, any CBv2MTPRequestState)] = []
+    ) -> CBv2MTPPrelaunchedDraft? {
+        guard let draft = prelaunchedDraft else { return nil }
+        if draft.rowIDs == rowIDs && draft.seedTokens == seedTokens {
+            prelaunchedDraft = nil
+            return draft
+        }
+        discardPrelaunchedDraft(detachedStates: detachedStates)
+        return nil
+    }
+
     func discardPrelaunchedDraft(
         detachedStates: [(CBv2RequestID, any CBv2MTPRequestState)] = []
     ) {

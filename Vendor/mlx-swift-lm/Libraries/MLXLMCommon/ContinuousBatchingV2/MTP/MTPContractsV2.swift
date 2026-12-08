@@ -508,6 +508,16 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     func dropSpeculation(requestState: any CBv2MTPRequestState)
 }
 
+/// Optional fast-path context sync for external (e.g. prompt-lookup) draft proposals:
+/// keeps the stateful drafter's KV context synchronized without running neural draft
+/// forward/Markov steps, and updates `stagedInputCount` to match the verified depth.
+public protocol CBv2MTPExternalDraftStaging: CBv2MTPRequestStatefulDrafter {
+    func stageExternalDraft(
+        hidden: MLXArray, requestState: any CBv2MTPRequestState, depth: Int)
+    func setStagedInputCount(
+        requestState: any CBv2MTPRequestState, depth: Int)
+}
+
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
 /// given draft index `step`'s draft logits `[rows, vocab]` for the round's
 /// rows in order, each sampled row's proposal is the keyed race the target's
