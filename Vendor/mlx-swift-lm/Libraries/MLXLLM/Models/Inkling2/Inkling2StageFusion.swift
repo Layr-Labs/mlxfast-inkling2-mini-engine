@@ -134,7 +134,7 @@ enum Inkling2StageFusion {
             let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
             if b * l > 0, c > 1024, c <= 4096, c % 128 == 0, w.dim(0) == c {
                 let ng = c / 128
-                let simds = (ng % 9 == 0 && ng <= 36) ? 9 : (ng <= 8 ? ng : 8)
+                let simds = (ng <= 18) ? ng : ((ng % 9 == 0 && ng <= 36) ? 9 : 8)
                 let tg = simds * 32
                 let (epsB, invB) = (bits(norm.eps), bits(Float(1.0 / Double(c))))
                 let key = Key(kind: 4, types: [x.dtype, w.dtype, dtype], values: [b, l, c, epsB, simds])
@@ -297,7 +297,7 @@ enum Inkling2StageFusion {
         let rows = messages.dim(1), hidden = messages.dim(3)
         guard rows >= 32, hidden > 1024, hidden <= 4096, hidden % 128 == 0 else { return nil }
         let ng = hidden / 128
-        let simds = (ng % 9 == 0 && ng <= 36) ? 9 : (ng <= 8 ? ng : 8)
+        let simds = (ng <= 18) ? ng : ((ng % 9 == 0 && ng <= 36) ? 9 : 8)
         guard ng % simds == 0 else { return nil }
         let hView: MLXArray
         if sharedH {
@@ -446,7 +446,7 @@ enum Inkling2StageFusion {
         }
         let tmp = s1Launch([gv0, gv1, gv2, wf0, wg0, wf1, wg1, wf2, wg2, hView, f.s0, f.s1, f.inv0, f.inv1, f.weights])
         let (epsB, invB) = (bits(eps), bits(Float(1.0 / Double(hidden))))
-        let simds = 9
+        let simds = 18
         let s2Key = Key(kind: 8, types: [w0.dtype, dtype], values: [rows, hidden, epsB, simds])
         let s2Launch = launches.launch(s2Key) {
             rmsNormCast3Kernel.prepare(

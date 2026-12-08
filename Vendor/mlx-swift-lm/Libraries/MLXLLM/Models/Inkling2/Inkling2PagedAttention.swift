@@ -587,7 +587,7 @@ public enum Inkling2PagedAttention {
             ) {
                 $0.prepare(
                     template: variant.template(pass: .prefill),
-                    grid: (kvHeads * groups * threads, b, 1), threadGroup: (threads, 1, 1),
+                    grid: (kvHeads * groups * blocks * 32, b, 1), threadGroup: (32, 1, 1),
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
@@ -954,8 +954,8 @@ public enum Inkling2PagedAttention {
         }
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
-        /// Simdgroups of a prefill threadgroup (16 rows each).
-        var prefillSimdgroups: Int { (qpt * gqa + 15) / 16 }
+        /// Simdgroups of a prefill threadgroup: 1 SG/TG (32 threads) maximizes M5 Max TG-SRAM occupancy.
+        var prefillSimdgroups: Int { 1 }
 
         func template(pass: Pass) -> [(String, any KernelTemplateArg)] {
             if pass == .merge || pass == .mergeAfter {

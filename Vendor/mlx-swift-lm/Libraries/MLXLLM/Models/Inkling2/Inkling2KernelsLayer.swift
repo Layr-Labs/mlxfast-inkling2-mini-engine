@@ -1147,11 +1147,11 @@ extension Inkling2Kernels {
             mixPartial, "threadgroup float red[RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1)];",
             """
             constexpr int KD = 2 * H, XPAD = MMA_DOWN ? 0 : 8, KP = (KD / 32) * (32 + XPAD);
-                constexpr int RSTR = NSGP + 1;
-                constexpr int MRED = (S > 2 ? S : 2) * RSTR + (S > 2 ? S : 2);
+                constexpr int MRED = (S > 2 ? S : 2) * NSGP;
+                constexpr int TILES_M = (OUTS + 7) / 8;
                 threadgroup uint4 xs4[(KP * sizeof(PO) + 15) / 16];
-                threadgroup float red[MMA_DOWN ? MRED : (RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1))];
-                threadgroup float mma_out[MMA_DOWN ? OUTS * 64 : 1];
+                threadgroup float red[MMA_DOWN ? (2 * MRED) : (RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1))];
+                threadgroup float mma_out[MMA_DOWN ? TILES_M * SK * 64 : 1];
                 threadgroup atomic_uint done_cnt[MMA_DOWN ? 4 : 1];
                 threadgroup PO* xs = (threadgroup PO*)xs4;
             """)
@@ -1169,18 +1169,21 @@ extension Inkling2Kernels {
             conv, "if (CAP || t == L - 1) {", "if (writer && (CAP || t == L - 1)) {")
         let mmaFastPath = """
 if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>) {
-    constexpr int TILES = OUTS / 8, NITER = MMA_DOWN ? ((KD / 32) / SK) : 1;
-    constexpr int PF = (OUTS == 8 && NITER >= 6) ? 6 : (NITER < 3 ? NITER : 3);
+    constexpr int TILES = (OUTS + 7) / 8, TILE_OUTS = OUTS < 8 ? OUTS : 8, NITER = MMA_DOWN ? ((KD / 32) / SK) : 1;
+    constexpr int PF = (TILES == 1 && NITER >= 6) ? 6 : (NITER < 3 ? NITER : 3);
+    threadgroup float* redA = red;
+    threadgroup float* redB = red + MRED;
     const int tgi = int(threadgroup_position_in_grid.x), nb0 = tgi * OUTS;
     const int gsel = nb0 / RANK, nbLocal = nb0 % RANK, qsel = NQ == 3 ? gsel : 0;
     if (tid < TILES) atomic_store_explicit(&done_cnt[tid], 0u, memory_order_relaxed);
-    const bool isMMA = sgi < OUTS;
+    const bool isMMA = sgi < TILES * SK;
     const int tileI = sgi / SK, ks = sgi % SK;
     const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
     const uint sh = (fm & 1) ? 16u : 0u;
     const int sub = fn / 2, xoff = (fm / 2) * 8;
+    const bool activeLane = isMMA && ((OUTS % 8 == 0) || (fm < TILE_OUTS));
     const device DWT* dw = gsel == 0 ? dw0 : gsel == 1 ? dw1 : dw2;
-    const device uint4* wp = isMMA ? (const device uint4*)(dw + size_t(nbLocal + tileI * 8 + fm) * KD + sub * 8) : nullptr;
+    const device uint4* wp = activeLane ? (const device uint4*)(dw + size_t(nbLocal + tileI * 8 + fm) * KD + sub * 8) : nullptr;
     #pragma unroll
     for (int s = 0; s < S - 1; s++) {
         const device T* bs = s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3 : s == 4 ? b4 : b5;
@@ -1201,33 +1204,34 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
             #pragma unroll
             for (int i = 0; i < EPT; i++) a = fma(st[s][i], st[s][i], a);
             a = ink2_simd_total(a);
-            if (lane == 0) red[s * RSTR + sgi] = a;
+            if (lane == 0) redA[s * NSGP + sgi] = a;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < S) {
-            float t = 0.0f;
-            #pragma unroll
-            for (int s = 0; s < NSGP; s++) t += red[tid * RSTR + s];
-            red[S * RSTR + tid] = metal::precise::rsqrt(t * rinv + 1e-6f);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         float qv[EPT];
         #pragma unroll
         for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; qv[i] = e < H ? qy[qsel * H + e] : 0.0f; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mySc = 0.0f;
+        if (lane < S) {
+            float t = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < NSGP; s++) t += redA[lane * NSGP + s];
+            mySc = metal::precise::rsqrt(t * rinv + 1e-6f);
+        }
         #pragma unroll
         for (int s = 0; s < S; s++) {
-            const float scale = red[S * RSTR + s];
+            const float scale = simd_shuffle(mySc, ushort(s));
             float d = 0.0f;
             #pragma unroll
             for (int i = 0; i < EPT; i++) { st[s][i] *= scale; d = fma(st[s][i], qv[i], d); }
             d = ink2_simd_total(d);
-            if (lane == 0) red[s * RSTR + sgi] = d;
+            if (lane == 0) redB[s * NSGP + sgi] = d;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sgi == 0 && lane < S) {
+        float myW = 0.0f;
+        if (lane < S) {
             float t = 0.0f;
             #pragma unroll
-            for (int s = 0; s < NSGP; s++) t += red[lane * RSTR + s];
+            for (int s = 0; s < NSGP; s++) t += redB[lane * NSGP + s];
             t *= metal::precise::rsqrt(float(H));
             float mx = t;
             #pragma unroll
@@ -1236,12 +1240,11 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
             float tot = 0.0f;
             #pragma unroll
             for (int k = 0; k < S; k++) tot += simd_shuffle(ex, ushort(k));
-            red[S * RSTR + lane] = ex / tot;
+            myW = ex / tot;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         float ws[S];
         #pragma unroll
-        for (int s = 0; s < S; s++) ws[s] = red[S * RSTR + s];
+        for (int s = 0; s < S; s++) ws[s] = simd_shuffle(myW, ushort(s));
         #pragma unroll
         for (int i = 0; i < EPT; i++) {
             float v = 0.0f;
@@ -1263,25 +1266,28 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
         g0 = fma(mix_q[i], mix_q[i], g0); g1 = fma(mv[i], mv[i], g1);
     }
     const float t0 = ink2_simd_total(g0), t1 = ink2_simd_total(g1);
-    if (lane == 0) { red[0 * RSTR + sgi] = t0; red[1 * RSTR + sgi] = t1; }
+    if (lane == 0) { redA[0 * NSGP + sgi] = t0; redA[1 * NSGP + sgi] = t1; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 2) {
+    float gsc = 0.0f;
+    if (lane < 2) {
         float t = 0.0f;
         #pragma unroll
-        for (int s = 0; s < NSGP; s++) t += red[tid * RSTR + s];
-        red[2 * RSTR + tid] = metal::precise::rsqrt(t * rinv + 1e-6f);
+        for (int s = 0; s < NSGP; s++) t += redA[lane * NSGP + s];
+        gsc = metal::precise::rsqrt(t * rinv + 1e-6f);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float hs = red[2 * RSTR], ms = red[2 * RSTR + 1];
+    const float hs = simd_shuffle(gsc, 0), ms = simd_shuffle(gsc, 1);
     #pragma unroll
     for (int i = 0; i < EPT; i++) {
         const int e = tid + NT * i;
         if (e < H) { xs[e] = static_cast<PO>(mix_q[i] * hs); xs[H + e] = static_cast<PO>(mv[i] * ms); }
     }
     uint4 wb[PF];
-    if (isMMA) {
+    if (activeLane) {
         #pragma unroll
         for (int p = 0; p < PF; p++) wb[p] = wp[(ks + p * SK) * 4];
+    } else if (OUTS % 8 != 0 && isMMA) {
+        #pragma unroll
+        for (int p = 0; p < PF; p++) wb[p] = uint4(0);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!isMMA) return;
@@ -1292,7 +1298,7 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
             const int i = i0 + p;
             if (i < NITER) {
                 const uint4 cur = wb[p];
-                if (i + PF < NITER) wb[p] = wp[(ks + (i + PF) * SK) * 4];
+                if (activeLane && i + PF < NITER) wb[p] = wp[(ks + (i + PF) * SK) * 4];
                 const int s = ks + i * SK;
                 const uint4 xw = *((const threadgroup uint4*)(xs + s * 32 + xoff));
                 ink2_md_mma_4pairs<PO>(acc, cur, ushort4(xw >> sh));
@@ -1307,7 +1313,7 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
     arrived = simd_broadcast(arrived, 0);
     if (arrived == uint(SK - 1)) {
         atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
-        if (lane < 8) {
+        if (lane < TILE_OUTS) {
             threadgroup float* tb = mma_out + tileI * SK * 64;
             float v = tb[lane * 8];
             #pragma unroll
@@ -1444,9 +1450,9 @@ if (tid < OUTS * SK) {
         let mmaCapable = gateInputType == dwType && opt == gateInputType
             && (gateInputType == .bfloat16 || gateInputType == .float16)
             && sk == 8 && k % 256 == 0 && (nq == 0 || nq == 1 || nq == 3)
-        let preferredOuts = mixDownOutputsOverride ?? (mmaCapable && rank % 8 == 0 ? 8 : 8)
+        let preferredOuts = mixDownOutputsOverride ?? (mmaCapable && nn == 1 && rank % 4 == 0 ? 4 : 8)
         let outs = rank % preferredOuts == 0 ? preferredOuts : rank
-        let mmaDown = mmaCapable && (outs == 8 || outs == 16)
+        let mmaDown = mmaCapable && (outs == 4 || outs == 8 || outs == 16)
         guard rank % outs == 0, (outs * sk) % 32 == 0, outs * sk <= rowThreads,
             gemvSplitCovers(rows: 1, outputs: nn * rank, inputs: k, operand: opt)
         else { return nil }
@@ -1864,27 +1870,29 @@ for (int r = 0; r < ROWS; r++) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         device atomic_float* scOut = reinterpret_cast<device atomic_float*>(logits);
         device atomic_float* selOut = reinterpret_cast<device atomic_float*>(selection);
-        if (tid < 8) {
-            float xv = mma_buf[tid * 8];
-            #pragma unroll
-            for (int s = 1; s < SK; s++) xv += mma_buf[s * 64 + tid * 8];
-            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
-            const float sc = xv < 0.0f ? y : 1.0f - y;
-            const int e = nb0 + tid;
-            atomic_store_explicit(&scOut[size_t(r) * E + e], sc, memory_order_relaxed);
-            atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
         const uint totalTGs = uint(G * lr);
-        if (tid == 0) {
-            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-            const uint arr = atomic_fetch_add_explicit(&both[SLOT], 1u, memory_order_relaxed);
-            dev_arr[0] = arr;
-            if (arr == totalTGs - 1u) {
+        if (sgi == 0) {
+            if (lane < 8) {
+                float xv = mma_buf[lane * 8];
+                #pragma unroll
+                for (int s = 1; s < SK; s++) xv += mma_buf[s * 64 + lane * 8];
+                const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
+                const float sc = xv < 0.0f ? y : 1.0f - y;
+                const int e = nb0 + lane;
+                atomic_store_explicit(&scOut[size_t(r) * E + e], sc, memory_order_relaxed);
+                atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);
+            }
+            simdgroup_barrier(mem_flags::mem_device);
+            if (lane == 0) {
                 atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
-                atomic_store_explicit(&both[1], 0u, memory_order_relaxed);
+                const uint arr = atomic_fetch_add_explicit(&both[SLOT], 1u, memory_order_relaxed);
+                dev_arr[0] = arr;
+                if (arr == totalTGs - 1u) {
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
+                    atomic_store_explicit(&both[1], 0u, memory_order_relaxed);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1971,10 +1979,11 @@ for (int r = 0; r < ROWS; r++) {
         }
         let head = """
             constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
-            constexpr int RSTR = NSGP + 1, G = E / 8, PAIRS = ROWS * TOPK;
+            constexpr int G = E / 8, PAIRS = ROWS * TOPK;
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
-            threadgroup float red[S * RSTR + S + 4];
+            threadgroup float redA[S * NSGP];
+            threadgroup float redB[S * NSGP];
             threadgroup float mma_buf[SK * 64];
             threadgroup uint dev_arr[1];
             threadgroup atomic_uint mlo[E];
@@ -2015,33 +2024,34 @@ for (int r = 0; r < ROWS; r++) {
                     #pragma unroll
                     for (int i = 0; i < EPT; i++) a = fma(st[s][i], st[s][i], a);
                     a = ink2_simd_total(a);
-                    if (lane == 0) red[s * RSTR + sgi] = a;
+                    if (lane == 0) redA[s * NSGP + sgi] = a;
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (tid < S) {
-                    float t = 0.0f;
-                    #pragma unroll
-                    for (int s = 0; s < NSGP; s++) t += red[tid * RSTR + s];
-                    red[S * RSTR + tid] = metal::precise::rsqrt(t * rinv + 1e-6f);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
                 float qv[EPT];
                 #pragma unroll
                 for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; qv[i] = e < H ? qy[e] : 0.0f; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float mySc = 0.0f;
+                if (lane < S) {
+                    float t = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < NSGP; s++) t += redA[lane * NSGP + s];
+                    mySc = metal::precise::rsqrt(t * rinv + 1e-6f);
+                }
                 #pragma unroll
                 for (int s = 0; s < S; s++) {
-                    const float scale = red[S * RSTR + s];
+                    const float scale = simd_shuffle(mySc, ushort(s));
                     float d = 0.0f;
                     #pragma unroll
                     for (int i = 0; i < EPT; i++) { st[s][i] *= scale; d = fma(st[s][i], qv[i], d); }
                     d = ink2_simd_total(d);
-                    if (lane == 0) red[s * RSTR + sgi] = d;
+                    if (lane == 0) redB[s * NSGP + sgi] = d;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sgi == 0 && lane < S) {
+                float myW = 0.0f;
+                if (lane < S) {
                     float t = 0.0f;
                     #pragma unroll
-                    for (int s = 0; s < NSGP; s++) t += red[lane * RSTR + s];
+                    for (int s = 0; s < NSGP; s++) t += redB[lane * NSGP + s];
                     t *= metal::precise::rsqrt(float(H));
                     float mx = t;
                     #pragma unroll
@@ -2050,12 +2060,11 @@ for (int r = 0; r < ROWS; r++) {
                     float tot = 0.0f;
                     #pragma unroll
                     for (int k = 0; k < S; k++) tot += simd_shuffle(ex, ushort(k));
-                    red[S * RSTR + lane] = ex / tot;
+                    myW = ex / tot;
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
                 float ws[S];
                 #pragma unroll
-                for (int s = 0; s < S; s++) ws[s] = red[S * RSTR + s];
+                for (int s = 0; s < S; s++) ws[s] = simd_shuffle(myW, ushort(s));
                 #pragma unroll
                 for (int i = 0; i < EPT; i++) {
                     float v = 0.0f;
@@ -2068,16 +2077,16 @@ for (int r = 0; r < ROWS; r++) {
             #pragma unroll
             for (int i = 0; i < EPT; i++) ns = fma(mv[i], mv[i], ns);
             ns = ink2_simd_total(ns);
-            if (lane == 0) red[sgi] = ns;
+            if (lane == 0) redA[sgi] = ns;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0) {
+            float nsc = 0.0f;
+            if (lane == 0) {
                 float t = 0.0f;
                 #pragma unroll
-                for (int s = 0; s < NSGP; s++) t += red[s];
-                red[NSGP] = metal::precise::rsqrt(t * rinv + eps);
+                for (int s = 0; s < NSGP; s++) t += redA[s];
+                nsc = metal::precise::rsqrt(t * rinv + eps);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float nscale = red[NSGP];
+            const float nscale = simd_broadcast(nsc, 0);
             #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
@@ -2119,7 +2128,7 @@ for (int r = 0; r < ROWS; r++) {
             constexpr int G = E / 8, PAIRS = ROWS * TOPK;
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
-            threadgroup float red[NSGP + 1];
+            threadgroup float red[NSGP];
             threadgroup float mma_buf[SK * 64];
             threadgroup uint dev_arr[1];
             threadgroup atomic_uint mlo[E];
@@ -2144,14 +2153,14 @@ for (int r = 0; r < ROWS; r++) {
             ss = ink2_simd_total(ss);
             if (lane == 0) red[sgi] = ss;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0) {
+            float sc = 0.0f;
+            if (lane == 0) {
                 float t = 0.0f;
                 #pragma unroll
                 for (int s = 0; s < NSGP; s++) t += red[s];
-                red[NSGP] = metal::precise::rsqrt(t / float(H) + prm[0]);
+                sc = metal::precise::rsqrt(t / float(H) + prm[0]);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float scale = red[NSGP];
+            const float scale = simd_broadcast(sc, 0);
             #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
