@@ -499,6 +499,22 @@ public final class Inkling2DSparkModel: Module {
         }
         return explicitDsparkBits == nil ? 4 : nil
     }()
+    /// Mixed-precision `down` (`DARKBLOOM_INKLING2_DSPARK_DOWN4`, default ON -> 4-bit 2-step LS aff-Q4; 0 -> layer `mlpBits`).
+    static let dsparkDownBits: Int? = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_DOWN4"] {
+            let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return ["0", "false", "off", "no"].contains(low) ? nil : 4
+        }
+        return explicitDsparkBits == nil ? 4 : nil
+    }()
+    /// Mixed-precision attention `oProj` (`DARKBLOOM_INKLING2_DSPARK_O4`, default ON -> 4-bit 2-step LS aff-Q4; 0 -> `attnBits`).
+    static let dsparkOBits: Int? = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_O4"] {
+            let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return ["0", "false", "off", "no"].contains(low) ? nil : 4
+        }
+        return ProcessInfo.processInfo.environment["INKLING2_DSPARK_ATTN_BITS"] == nil ? 4 : nil
+    }()
     /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
     static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
     /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
@@ -3197,12 +3213,14 @@ public final class Inkling2DSparkModel: Module {
                 let isLast = (index == layers.count - 1)
                 let mlpBits = (index == 0) ? Self.dsparkBits : Self.dsparkDeepMlpBits
                 let guBits = Self.dsparkGateUpBits ?? mlpBits
+                let downBits = Self.dsparkDownBits ?? mlpBits
+                let oBits = Self.dsparkOBits ?? attnBits
                 let qkvW = concatenated(
                     [attn.qProj.weight, attn.kProj.weight, attn.vProj.weight], axis: 0)
                 let qkvQ = Self.quantizeWeight(qkvW, bits: attnBits, tiled: true)
                 let qOnlyQ: QuantizedLinearWeights? = nil
                 let kvOnlyQ: QuantizedLinearWeights? = nil
-                let oQ = Self.quantizeWeight(attn.oProj.weight, bits: attnBits, tiled: !isLast)
+                let oQ = Self.quantizeWeight(attn.oProj.weight, bits: oBits, tiled: !isLast)
                 let kvCtxW = concatenated(
                     [attn.kProjContext.weight, attn.vProjContext.weight], axis: 0)
                 kvCtxBF16List.append(kvCtxW)
@@ -3213,7 +3231,7 @@ public final class Inkling2DSparkModel: Module {
                 let guW = stacked([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 1)
                     .reshaped(2 * c.intermediateSize, c.hiddenSize)
                 let guQ = Self.quantizeWeight(guW, bits: guBits, tiled: !isLast)
-                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: true)
+                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: downBits, tiled: true)
                 for q in [qkvQ, qOnlyQ, kvOnlyQ, oQ, guQ, downQ, kvCtxQ].compactMap({ $0 }) {
                     toEval += [q.weight, q.scales, q.biases]
                 }

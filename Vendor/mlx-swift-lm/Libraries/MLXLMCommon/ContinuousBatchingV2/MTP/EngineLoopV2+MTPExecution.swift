@@ -763,26 +763,41 @@ extension EngineLoopV2 {
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"] ?? "") ?? 3
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
-    /// The `k` tokens that followed the most recent earlier occurrence of the
-    /// history's last `mtpLookupMatch` tokens (history = confirmed tokens + carry).
+    /// The `k` tokens that followed the longest matching suffix (length in
+    /// `[mtpLookupMatch, 8]`, breaking ties by most recent occurrence) of the
+    /// history (confirmed tokens + carry).
     static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
         guard mtpPromptLookupEnabled else { return nil }
-        let n = mtpLookupMatch
-        guard n > 0 else { return nil }
+        let minN = mtpLookupMatch
+        guard minN > 0 else { return nil }
         var history = confirmed
         if history.last != carry { history.append(carry) }
         let end = history.count
-        guard end > n + k else { return nil }
-        var start = end - n - 1
-        while start >= 0 {
-            if start + n + k <= end,
-                history[start ..< start + n].elementsEqual(history[(end - n) ..< end])
-            {
-                return Array(history[(start + n) ..< (start + n + k)])
+        guard end > minN + k else { return nil }
+        let maxN = min(8, end - k - 1)
+        let lastTok = history[end - 1]
+        var bestLen = 0
+        var bestAfter = -1
+        var pos = end - 1 - k
+        while pos >= minN {
+            if history[pos - 1] == lastTok {
+                var matched = 1
+                let limit = min(maxN, pos)
+                while matched < limit
+                    && history[pos - 1 - matched] == history[end - 1 - matched]
+                {
+                    matched += 1
+                }
+                if matched >= minN && matched > bestLen {
+                    bestLen = matched
+                    bestAfter = pos
+                    if bestLen == maxN { break }
+                }
             }
-            start -= 1
+            pos -= 1
         }
-        return nil
+        guard bestAfter >= 0 else { return nil }
+        return Array(history[bestAfter ..< (bestAfter + k)])
     }
 
     /// Whether a row's block proposals may be coupled: a sampled row outside
