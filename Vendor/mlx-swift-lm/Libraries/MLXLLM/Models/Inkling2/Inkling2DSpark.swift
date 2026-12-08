@@ -589,12 +589,8 @@ public final class Inkling2DSparkModel: Module {
             ss = simd_sum(ss);
             if (lane == 0u) smem[sg] = ss;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u) {
-                float tot = simd_sum((lane < 8u) ? smem[lane] : 0.0f);
-                if (lane == 0u) smem[0] = rsqrt(tot / float(D) + eps);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            return smem[0];
+            const float tot = simd_sum((lane < 8u) ? smem[lane] : 0.0f);
+            return rsqrt(tot / float(D) + eps);
         }
         static inline __attribute__((always_inline)) void dspark_write_norm(
             uint idx, const device uint4* w4, device uint4* out4, float4 a0, float4 a1, float inv) {
