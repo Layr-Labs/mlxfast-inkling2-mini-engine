@@ -1519,7 +1519,17 @@ enum Inkling2PagedAttentionMetal {
                 for (int c = 0; c < NF; c++) {
                     vec<T, 4> ov;
                     _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    for (int e = 0; e < 4; e++) {
+                        const T av = T(ink2::finish_value(o[c][r * 4 + e], f));
+                        if constexpr (HAS_GATE) {
+                            const size_t gi = (size_t(b) * L + ir) * GS + hr * D + c * 16 + fc.x + e;
+                            const float g = float(GATE_INPUT[gi]);
+                            const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+                            ov[e] = T(float(av) * (g < 0.0f ? s : 1.0f - s));
+                        } else {
+                            ov[e] = av;
+                        }
+                    }
                     *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
             }

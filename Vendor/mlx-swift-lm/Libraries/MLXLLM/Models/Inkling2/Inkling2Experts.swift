@@ -61,6 +61,11 @@ final class Inkling2QuantizedExpertBank: Inkling2ExpertBank {
     let mode: QuantizationMode
     let groupSize: Int
     let bits: Int
+    /// psc5 scales of an NVFP4 bank, built at load (`Inkling2HardwareAutotuner`).
+    nonisolated(unsafe) var packedScales: Inkling2PackedScales?
+    /// This bank's prefill GEMM variant, set at load (`Inkling2HardwareAutotuner`);
+    /// nil runs `Inkling2MoEPrefill.baseline`.
+    nonisolated(unsafe) var prefillVariant: Inkling2MoEPrefill.Variant?
 
     init(format: Inkling2ExpertFormat, experts: Int, inputDimensions: Int, outputDimensions: Int) {
         precondition(format != .dense, "dense banks use Inkling2DenseExpertBank")

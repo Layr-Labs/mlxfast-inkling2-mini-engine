@@ -53,15 +53,69 @@ enum Inkling2MoEPrefill {
 
         var threads: Int { 32 * rowGroups * columnGroups }
 
+        /// Every field is checked positive (and bounded) before any `%`, so an env tile
+        /// such as `0,0,0,0,0,0` is rejected instead of trapping.
         var valid: Bool {
-            rows % (16 * rowGroups) == 0 && columns % (32 * columnGroups) == 0
-                && depth % 32 == 0 && depth >= 32 && padding % 8 == 0
+            rows > 0 && columns > 0 && depth > 0 && rowGroups > 0 && columnGroups > 0 && padding >= 0
+                && max(rows, columns, depth, padding) <= 4096 && max(rowGroups, columnGroups) <= 32
+                && rows % (16 * rowGroups) == 0 && columns % (32 * columnGroups) == 0
+                && depth % 32 == 0 && padding % 8 == 0
                 && threads <= 1024 && 2 * columns * (depth + padding) * 2 <= 32 * 1024
         }
     }
 
-    /// Bench and test hook: overrides `defaultTile` for the current task.
-    @TaskLocal static var tileOverride: Tile? = nil
+    /// `staged` dequantizes weight tiles into threadgroup memory; `direct` dequantizes
+    /// each lane's MMA fragments straight from device memory (no threadgroup weights).
+    enum Kernel: Hashable, Sendable { case staged, direct }
+
+    enum Gemm: Hashable, Sendable { case gateUp, down }
+
+    /// One grouped GEMM's kernel form. Every variant gives the baseline's output bits;
+    /// `packedScales` reads psc5 NVFP4 scales (staged `EXACT1` fetch only).
+    struct Variant: Hashable, Sendable, CustomStringConvertible {
+        var kernel = Kernel.staged
+        var tile: Tile
+        var packedScales = false
+
+        var valid: Bool {
+            guard tile.valid else { return false }
+            if kernel == .staged { return true }
+            return !packedScales && (tile.rows == 32 || tile.rows == 64) && tile.columns == 128
+                && tile.depth == 64 && tile.rowGroups == 1 && tile.columnGroups == 4
+        }
+
+        var description: String {
+            let t = tile
+            let form = kernel == .direct ? "direct" : "pad\(t.padding) \(packedScales ? "psc5" : "raw")"
+            return "\(t.rows)x\(t.columns)x\(t.depth) \(t.rowGroups)x\(t.columnGroups) \(form)"
+        }
+    }
+
+    /// The variants of a layer's gate/up and down GEMMs.
+    struct Choice: Hashable, Sendable {
+        var gateUp: Variant
+        var down: Variant
+        init(gateUp: Variant, down: Variant) {
+            self.gateUp = gateUp
+            self.down = down
+        }
+        init(_ both: Variant) { self.init(gateUp: both, down: both) }
+    }
+
+    /// The register-direct form: `BN = 128` (four simdgroups of 32 columns), `BK = 64`,
+    /// `rows` 32 or 64.
+    static func direct(rows: Int) -> Variant {
+        Variant(
+            kernel: .direct,
+            tile: Tile(rows: rows, columns: 128, depth: 64, rowGroups: 1, columnGroups: 4, padding: 0))
+    }
+
+    /// Autotuner and test hook: the variants for the current task (nil when not covered).
+    @TaskLocal static var choiceOverride: Choice? = nil
+
+    /// Autotuner hook: every GEMM launch reports its GEMM and the variant it runs
+    /// (`packedScales` as actually read) while bound.
+    @TaskLocal static var launchProbe: (@Sendable (Gemm, Variant) -> Void)? = nil
 
     @TaskLocal static var useActivationFactors = true
 
@@ -81,7 +135,7 @@ enum Inkling2MoEPrefill {
     /// Optional separate override for the down projection (`DARKBLOOM_INKLING2_MOE_PREFILL_DOWN_TILE`).
     static let envDownTile: Tile? = parseEnvTile("DARKBLOOM_INKLING2_MOE_PREFILL_DOWN_TILE")
 
-    /// The tuned tile for large batches (> 48 avg pairs/expert), or `envTile`.
+    /// `envTile` or the default staged tile (tests).
     static let defaultTile: Tile = envTile ?? Tile()
 
     /// Low-GPR, conflict-free adaptive `BM = 128` tile (`4x2` simdgroups, `TM = 2`,
@@ -92,15 +146,28 @@ enum Inkling2MoEPrefill {
     static let adaptiveTile = Tile(
         rows: 128, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
 
-    /// Legacy `BM = 64` tile kept selectable via `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`.
-    static let smallTile = Tile(
-        rows: 64, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
+    /// S0: the reference every other variant must match bit for bit.
+    static let baseline = Variant(tile: adaptiveTile)
 
-    /// Selects the tile for a prefill call: honors `tileOverride` and
-    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `adaptiveTile`.
-    static func tileFor(rows: Int, topK: Int, experts: Int) -> Tile {
-        if let explicit = tileOverride ?? envTile { return explicit }
-        return adaptiveTile
+    /// The variants of a prefill call: `choiceOverride`, else the env tiles, else each
+    /// bank's tuned `prefillVariant`, else `baseline`; the first one the kernels cover.
+    static func selectChoice(
+        rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank
+    ) -> Choice? {
+        let env = envTile.map { Choice(gateUp: Variant(tile: $0), down: Variant(tile: envDownTile ?? $0)) }
+            ?? envDownTile.map { Choice(gateUp: baseline, down: Variant(tile: $0)) }
+        let tuned = Choice(gateUp: gateUp.prefillVariant ?? baseline, down: down.prefillVariant ?? baseline)
+        let order = choiceOverride.map { [$0] } ?? [env, tuned, Choice(baseline)].compactMap { $0 }
+        return order.first {
+            covers(rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down, choice: $0)
+        }
+    }
+
+    static func selectTile(
+        rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank
+    ) -> Tile? {
+        selectChoice(rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down)?
+            .gateUp.tile
     }
 
     /// One expert bank as the kernels read it.
@@ -109,6 +176,8 @@ enum Inkling2MoEPrefill {
         let weight: MLXArray
         let scales: MLXArray?
         let globalScale: MLXArray?
+        let packedScales: Inkling2PackedScales?
+        let prefillVariant: Variant?
         let experts: Int
         let outputs: Int
         let inputs: Int
@@ -119,11 +188,15 @@ enum Inkling2MoEPrefill {
                 weight = q.weight
                 scales = q.scales
                 globalScale = q.globalScale
+                packedScales = q.packedScales
+                prefillVariant = q.prefillVariant
             } else if let d = bank as? Inkling2DenseExpertBank {
                 format = .dense
                 weight = d.weight
                 scales = nil
                 globalScale = nil
+                packedScales = nil
+                prefillVariant = nil
             } else {
                 return nil
             }
@@ -158,35 +231,32 @@ enum Inkling2MoEPrefill {
         }
     }
 
-    /// Whether the kernels take `rows` tokens of width `hidden` in `dtype`.
+    /// Whether the kernels take `rows` tokens of width `hidden` in `dtype` with `choice`.
     static func covers(
-        rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank, tile: Tile
+        rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank, choice: Choice
     ) -> Bool {
         let intermediate = gateUp.outputs / 2
-        return active && tile.valid && dtype == .bfloat16 && rows > 0 && topK > 0
+        func fits(_ v: Variant, _ bank: Bank, n: Int, k: Int) -> Bool {
+            v.valid && n % v.tile.columns == 0 && k % v.tile.depth == 0
+                && (v.kernel == .staged || bank.formatCode != 0)
+        }
+        return active && dtype == .bfloat16 && rows > 0 && topK > 0
             && topK <= gateUp.experts && gateUp.experts <= 1024
-            && rows * topK <= Int(Int32.max) / max(gateUp.outputs, hidden)
+            && rows * topK <= Int(Int32.max) / max(1, gateUp.outputs, hidden)
             && gateUp.format == down.format && gateUp.experts == down.experts
             && gateUp.inputs == hidden && down.outputs == hidden && down.inputs == intermediate
-            && gateUp.outputs % 2 == 0 && gateUp.outputs % tile.columns == 0
-            && hidden % tile.columns == 0 && hidden % tile.depth == 0
-            && intermediate % tile.depth == 0 && hidden % 8 == 0
+            && gateUp.outputs % 2 == 0 && hidden % 8 == 0
+            && fits(choice.gateUp, gateUp, n: gateUp.outputs, k: hidden)
+            && fits(choice.down, down, n: hidden, k: intermediate)
             && gateUp.stored(dtype: dtype) && down.stored(dtype: dtype)
     }
 
-    static func selectTile(
-        rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank
-    ) -> Tile? {
-        let preferred = tileFor(rows: rows, topK: topK, experts: gateUp.experts)
-        if covers(rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down, tile: preferred) {
-            return preferred
-        }
-        if tileOverride == nil, envTile == nil, preferred != defaultTile,
-            covers(rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down, tile: defaultTile)
-        {
-            return defaultTile
-        }
-        return nil
+    static func covers(
+        rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank, tile: Tile
+    ) -> Bool {
+        covers(
+            rows: rows, hidden: hidden, dtype: dtype, topK: topK, gateUp: gateUp, down: down,
+            choice: Choice(Variant(tile: tile)))
     }
 
     /// `Inkling2SparseMoE` for a prefill call: the module's router, then the
@@ -195,8 +265,9 @@ enum Inkling2MoEPrefill {
         guard active, let gateUp = Bank(moe.experts.gateUp), let down = Bank(moe.experts.down)
         else { return nil }
         let shape = x.shape
-        let flat = x.reshaped(-1, shape.last!)
-        guard let tile = selectTile(
+        guard let width = shape.last else { return nil }
+        let flat = x.reshaped(-1, width)
+        guard let choice = selectChoice(
             rows: flat.dim(0), hidden: flat.dim(1), dtype: x.dtype, topK: moe.router.topK,
             gateUp: gateUp, down: down)
         else { return nil }
@@ -215,7 +286,7 @@ enum Inkling2MoEPrefill {
         Inkling2Diagnostics.section?("router", [indices, weights])
         return experts(
             flat, indices: indices, weights: weights, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, presorted: presorted
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, choice: choice, presorted: presorted
         ).reshaped(shape)
     }
 
@@ -235,7 +306,7 @@ enum Inkling2MoEPrefill {
             !((state as? Inkling2EngineStepState)?.capturesPositions ?? false)
         else { return nil }
         let flat = x.reshaped(b * l, hidden)
-        guard let tile = selectTile(
+        guard let choice = selectChoice(
             rows: b * l, hidden: hidden, dtype: x.dtype, topK: topK, gateUp: gateUp, down: down)
         else { return nil }
         let stored = state.convState(slot: slot, .postMLP)
@@ -262,7 +333,7 @@ enum Inkling2MoEPrefill {
         let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32)).reshaped(pairs)
         let (projected, invOrder) = expertsProjected(
             flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile)
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, choice: choice)
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
@@ -283,6 +354,7 @@ enum Inkling2MoEPrefill {
             projected, flatIndices, invOrder, w, prev, conv.weight,
             residual.reshaped(b, l, hidden),
         ])
+        guard out.count >= 2 else { return nil }
         state.setConvState(slot: slot, .postMLP, out[1], input: out[0])
         return (out[0], out[1])
     }
@@ -291,66 +363,140 @@ enum Inkling2MoEPrefill {
     /// expert order plus `invOrder` mapping token-pair index `i` -> sorted row `slot`.
     static func expertsProjected(
         _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
-        gateCap: Float, upCap: Float, tile: Tile
+        gateCap: Float, upCap: Float, choice: Choice
     ) -> (projected: MLXArray, invOrder: MLXArray) {
         let rows = x.dim(0)
-        let pairs = rows * topK
-        let experts = gateUp.experts
-        let maximumTiles = pairs / tile.rows + min(experts, pairs)
-        let downTile: Tile = {
-            if let dt = envDownTile, tileOverride == nil, dt.rows == tile.rows,
-                covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK, gateUp: gateUp, down: down, tile: dt)
-            {
-                return dt
-            }
-            return tile
-        }()
-
-        let plan = launches.launch(
-            Key(
-                kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
-                tile: Tile(rows: tile.rows, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
-            )
-        ) {
-            planKernel.prepare(
-                template: [("E", experts), ("BM", tile.rows), ("MAXT", maximumTiles)],
-                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-                outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
-                outputDTypes: [.int32, .int32, .int32])
-        }([flatIndices])
-        Inkling2Diagnostics.section?("moe-sort", plan)
-
-        func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
-            let (n, k) = (bank.outputs, bank.inputs)
-            let table = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
-                && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
-            let key = Key(
-                kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode, n: n, k: k, experts: experts,
-                topK: topK, rows: rows, tile: useTile)
-            let launch = launches.launch(key) {
-                gemmKernel.prepare(
-                    template: [
-                        ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
-                        ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
-                        ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
-                        ("PAD", useTile.padding), ("RELAX", true), ("UP", up), ("TABLE", table),
-                    ],
-                    grid: (n / useTile.columns * useTile.threads, maximumTiles, 1),
-                    threadGroup: (useTile.threads, 1, 1),
-                    outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
-            }
-            return launch([
-                input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
-                bank.globalScale ?? constants.ones,
-                table ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap),
-            ])[0]
-        }
-
-        let activated = product(x, gateUp, up: true, useTile: tile)
+        let grouped = plan(
+            flatIndices, experts: gateUp.experts, topK: topK, rows: rows,
+            bm: choice.gateUp.tile.rows, bm2: choice.down.tile.rows)
+        let activated = gemm(
+            x, gateUp, .gateUp, choice.gateUp, plan: grouped, rows: rows, topK: topK,
+            gateCap: gateCap, upCap: upCap)
         Inkling2Diagnostics.section?("moe-gate-up+act", [activated])
-        let projected = product(activated, down, up: false, useTile: downTile)
+        let projected = gemm(
+            activated, down, .down, choice.down, plan: grouped, rows: rows, topK: topK,
+            gateCap: gateCap, upCap: upCap)
         Inkling2Diagnostics.section?("moe-down", [projected])
-        return (projected, plan[2])
+        return (projected, grouped.inv)
+    }
+
+    /// The pairs grouped by expert: `order` lists them by ascending expert (`inv` is its
+    /// inverse), `tiles` cuts each expert's run into tiles of at most `bm` pairs and
+    /// `tiles2` the same run into tiles of at most `bm2` (the same array when equal).
+    struct Plan {
+        let bm: Int
+        let bm2: Int
+        let tiles: MLXArray
+        let tiles2: MLXArray
+        let order: MLXArray
+        let inv: MLXArray
+
+        var arrays: [MLXArray] { [tiles, tiles2, order, inv] }
+
+        /// Nil when the plan has no `rows`-row tiles.
+        func table(rows: Int) -> MLXArray? {
+            rows == bm ? tiles : (rows == bm2 ? tiles2 : nil)
+        }
+    }
+
+    static func maximumTiles(pairs: Int, experts: Int, bm: Int) -> Int {
+        pairs / bm + min(experts, pairs)
+    }
+
+    static func plan(
+        _ flatIndices: MLXArray, experts: Int, topK: Int, rows: Int, bm: Int, bm2: Int
+    ) -> Plan {
+        let pairs = rows * topK
+        let dual = bm != bm2
+        let maxT = maximumTiles(pairs: pairs, experts: experts, bm: bm)
+        let maxT2 = maximumTiles(pairs: pairs, experts: experts, bm: bm2)
+        let out = launches.launch(
+            Key(
+                kind: 0, format: 0, n: 0, k: dual ? bm2 : 0, experts: experts, topK: topK,
+                rows: rows, tile: Tile(rows: bm))
+        ) {
+            var template: [(String, any KernelTemplateArg)] = [("E", experts), ("BM", bm), ("MAXT", maxT)]
+            var shapes = [[maxT * 4], [pairs], [pairs]]
+            if dual {
+                template += [("BM2", bm2), ("MAXT2", maxT2)]
+                shapes.append([maxT2 * 4])
+            }
+            return (dual ? planDualKernel : planKernel).prepare(
+                template: template, grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: shapes, outputDTypes: Array(repeating: .int32, count: shapes.count))
+        }([flatIndices])
+        Inkling2Diagnostics.section?("moe-sort", out)
+        guard out.count >= (dual ? 4 : 3) else {
+            let empty = MLXArray.zeros([1], dtype: .int32)
+            return Plan(bm: bm, bm2: bm2, tiles: empty, tiles2: empty, order: empty, inv: empty)
+        }
+        return Plan(
+            bm: bm, bm2: bm2, tiles: out[0], tiles2: dual ? out[3] : out[0], order: out[1],
+            inv: out[2])
+    }
+
+    /// One grouped GEMM of `variant` over `plan`. Gate/up reads token rows by index and
+    /// writes `[P, N/2]` activations in plan order; down writes `[P, N]` in plan order.
+    static func gemm(
+        _ input: MLXArray, _ bank: Bank, _ which: Gemm, _ variant: Variant, plan: Plan,
+        rows: Int, topK: Int, gateCap: Float, upCap: Float
+    ) -> MLXArray {
+        let up = which == .gateUp
+        let (n, k, tile, pairs) = (bank.outputs, bank.inputs, variant.tile, rows * topK)
+        func empty() -> MLXArray { MLXArray.zeros([pairs, up ? n / 2 : n], dtype: input.dtype) }
+        guard variant.valid, variant.kernel == .staged || bank.formatCode != 0,
+            let tiles = plan.table(rows: tile.rows)
+        else { return empty() }
+        let wantTable = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
+            && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
+        let tableFactors = wantTable ? constants.activationFactors(gateCap, upCap) : nil
+        let table = tableFactors != nil
+        let psc = packedScales(bank, variant)
+        let direct = variant.kernel == .direct
+        launchProbe?(which, Variant(kernel: variant.kernel, tile: tile, packedScales: psc != nil))
+        let maxT = maximumTiles(pairs: pairs, experts: bank.experts, bm: tile.rows)
+        let key = Key(
+            kind: (table ? 5 : (up ? 1 : 2)) + (psc != nil ? 10 : 0) + (direct ? 20 : 0),
+            format: bank.formatCode, n: n, k: k, experts: bank.experts, topK: topK, rows: rows,
+            tile: tile)
+        let launch = launches.launch(key) {
+            var template: [(String, any KernelTemplateArg)] = [
+                ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
+                ("E", bank.experts), ("TOPK", topK), ("BM", tile.rows),
+            ]
+            if !direct {
+                template += [
+                    ("BN", tile.columns), ("BK", tile.depth), ("WM", tile.rowGroups),
+                    ("WN", tile.columnGroups), ("PAD", tile.padding),
+                ]
+            }
+            template += [("RELAX", true), ("UP", up), ("TABLE", table)]
+            let kernel = direct ? gemmDirectKernel : (psc.flatMap { _ in gemmPackedKernel } ?? gemmKernel)
+            return kernel.prepare(
+                template: template, grid: (n / tile.columns * tile.threads, maxT, 1),
+                threadGroup: (tile.threads, 1, 1),
+                outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
+        }
+        var args = [
+            input, tiles, plan.order, bank.weight,
+            bank.scales ?? constants.bytes, bank.globalScale ?? constants.ones,
+            tableFactors ?? constants.caps(gateCap, upCap),
+        ]
+        if let psc { args += [psc.packed, psc.rowBase] }
+        let out = launch(args)
+        return out.first ?? empty()
+    }
+
+    /// The psc5 scales a staged NVFP4 GEMM of `variant` reads: only the
+    /// one-unit-per-thread (`EXACT1`) weight fetch takes them.
+    static func packedScales(_ bank: Bank, _ variant: Variant) -> Inkling2PackedScales? {
+        let tile = variant.tile
+        guard variant.packedScales, variant.kernel == .staged, bank.formatCode == 1, gemmPackedKernel != nil,
+            let psc = bank.packedScales, tile.depth % 32 == 0,
+            tile.columns * (tile.depth / 16) == tile.threads,
+            psc.matches(experts: bank.experts, outputs: bank.outputs, inputs: bank.inputs)
+        else { return nil }
+        return psc
     }
 
     /// The routed experts of `x` `[R, H]` for `indices` `[R, topK]` (distinct
@@ -360,19 +506,28 @@ enum Inkling2MoEPrefill {
         _ x: MLXArray, indices: MLXArray, weights: MLXArray, gateUp: Bank, down: Bank,
         gateCap: Float, upCap: Float, tile: Tile, presorted: Bool = false
     ) -> MLXArray {
+        experts(
+            x, indices: indices, weights: weights, gateUp: gateUp, down: down, gateCap: gateCap,
+            upCap: upCap, choice: Choice(Variant(tile: tile)), presorted: presorted)
+    }
+
+    static func experts(
+        _ x: MLXArray, indices: MLXArray, weights: MLXArray, gateUp: Bank, down: Bank,
+        gateCap: Float, upCap: Float, choice: Choice, presorted: Bool = false
+    ) -> MLXArray {
         let (rows, hidden, topK) = (x.dim(0), x.dim(1), indices.dim(1))
         let pairs = rows * topK
         let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32))
             .reshaped(pairs)
         let (projected, invOrder) = expertsProjected(
             x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-            gateCap: gateCap, upCap: upCap, tile: tile)
+            gateCap: gateCap, upCap: upCap, choice: choice)
 
         let tg = min(512, max(32, ((hidden / 8 + 31) / 32) * 32))
         let combine = launches.launch(
             Key(
                 kind: 3, format: presorted ? 1 : 0, n: hidden, k: 0, experts: 0, topK: topK,
-                rows: rows, tile: tile)
+                rows: rows, tile: Tile())
         ) {
             combineKernel.prepare(
                 template: [
@@ -382,7 +537,8 @@ enum Inkling2MoEPrefill {
                 outputShapes: [[rows, hidden]], outputDTypes: [x.dtype])
         }
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
-        return combine([projected, flatIndices, invOrder, w])[0]
+        return combine([projected, flatIndices, invOrder, w]).first
+            ?? MLXArray.zeros([rows, hidden], dtype: x.dtype)
     }
 
     // MARK: - Launches
@@ -449,15 +605,22 @@ enum Inkling2MoEPrefill {
             }
         }
 
-        func activationFactors(_ gate: Float, _ up: Float) -> MLXArray {
+        func activationFactors(_ gate: Float, _ up: Float) -> MLXArray? {
             let params = caps(gate, up)
             let key = UInt64(gate.bitPattern) << 32 | UInt64(up.bitPattern)
             return lock.withLock {
                 if let values = activationTables[key] { return values }
-                let values = activationTableKernel(
-                    [params], grid: (131_072, 1, 1), threadGroup: (256, 1, 1),
-                    outputShapes: [[131_072]], outputDTypes: [.float32])[0]
-                eval(values)
+                let built: MLXArray? = try? MLX.withError { box in
+                    let outs = activationTableKernel(
+                        [params], grid: (131_072, 1, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [[131_072]], outputDTypes: [.float32])
+                    try box.check()
+                    guard let values = outs.first else { return nil }
+                    eval(values)
+                    try box.check()
+                    return values
+                }
+                guard let values = built else { return nil }
                 if activationTables.count >= 16 { activationTables.removeAll() }
                 activationTables[key] = values
                 return values
@@ -497,10 +660,21 @@ out[i] = i < 65536u ? inkling_prefill_act::gate(z, caps[0]) : inkling_prefill_ac
     /// heavy-first LPT order (>64, 33..64, 17..32, 1..16), expert -1 past the last.
     static let planKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan", inputNames: ["idx"],
-        outputNames: ["tiles", "order", "inv"],
-        source: #"""
+        outputNames: ["tiles", "order", "inv"], source: planSource)
+
+    /// `planKernel` plus `tiles2`: the same expert runs (same `order`) cut at BM2 pairs,
+    /// in the same 4-bucket heavy-first LPT order.
+    static let planDualKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_plan_dual", inputNames: ["idx"],
+        outputNames: ["tiles", "order", "inv", "tiles2"], source: planSource,
+        header: "#define INKLING2_PLAN_DUAL 1\n")
+
+    static let planSource = #"""
 threadgroup atomic_int counts[E];
 threadgroup int ntiles;
+#ifdef INKLING2_PLAN_DUAL
+threadgroup int ntiles2;
+#endif
 constexpr int EPL = (E + 31) / 32;
 const int tid = int(thread_index_in_threadgroup);
 const int nt = int(threads_per_threadgroup.x);
@@ -540,6 +714,30 @@ if (simdgroup_index_in_threadgroup == 0) {
     int i1 = t0 + p1;
     int i2 = t0 + t1 + p2;
     int i3 = t0 + t1 + t2 + p3;
+#ifdef INKLING2_PLAN_DUAL
+    int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    for (int j = 0; j < EPL; j++) {
+        for (int q = 0; q * BM2 < tot[j]; q++) {
+            const int cnt = min(BM2, tot[j] - q * BM2);
+            if (cnt > 64) c0++;
+            else if (cnt > 32) c1++;
+            else if (cnt > 16) c2++;
+            else c3++;
+        }
+    }
+    const int q0 = simd_prefix_exclusive_sum(c0);
+    const int q1 = simd_prefix_exclusive_sum(c1);
+    const int q2 = simd_prefix_exclusive_sum(c2);
+    const int q3 = simd_prefix_exclusive_sum(c3);
+    const int u0 = simd_broadcast(q0 + c0, 31);
+    const int u1 = simd_broadcast(q1 + c1, 31);
+    const int u2 = simd_broadcast(q2 + c2, 31);
+    const int u3 = simd_broadcast(q3 + c3, 31);
+    int k0 = q0;
+    int k1 = u0 + q1;
+    int k2 = u0 + u1 + q2;
+    int k3 = u0 + u1 + u2 + q3;
+#endif
     for (int j = 0; j < EPL; j++) {
         const int x = lane * EPL + j;
         if (x < E) {
@@ -554,10 +752,25 @@ if (simdgroup_index_in_threadgroup == 0) {
                 *reinterpret_cast<device int4*>(tiles + dst * 4) =
                     int4(x, at + q * BM, cnt, 0);
             }
+#ifdef INKLING2_PLAN_DUAL
+            for (int q = 0; q * BM2 < tot[j]; q++) {
+                const int cnt = min(BM2, tot[j] - q * BM2);
+                int dst;
+                if (cnt > 64) dst = k0++;
+                else if (cnt > 32) dst = k1++;
+                else if (cnt > 16) dst = k2++;
+                else dst = k3++;
+                *reinterpret_cast<device int4*>(tiles2 + dst * 4) =
+                    int4(x, at + q * BM2, cnt, 0);
+            }
+#endif
             at += tot[j];
         }
     }
     if (lane == 31) ntiles = t0 + t1 + t2 + t3;
+#ifdef INKLING2_PLAN_DUAL
+    if (lane == 31) ntiles2 = u0 + u1 + u2 + u3;
+#endif
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 // Order inside an expert is not fixed: every pair's result depends only on its own row.
@@ -570,7 +783,12 @@ for (int i = tid; i < P; i += nt) {
 for (int row = ntiles + tid; row < MAXT; row += nt) {
     *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
 }
-"""#)
+#ifdef INKLING2_PLAN_DUAL
+for (int row = ntiles2 + tid; row < MAXT2; row += nt) {
+    *reinterpret_cast<device int4*>(tiles2 + row * 4) = int4(-1, 0, 0, 0);
+}
+#endif
+"""#
 
     /// Grouped expert product on the neural accelerators, one threadgroup per
     /// (column tile, row tile), weight tiles dequantized into double-buffered
@@ -581,7 +799,12 @@ for (int row = ntiles + tid; row < MAXT; row += nt) {
     static let gemmKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_gemm",
         inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps"], outputNames: ["out"],
-        source: #"""
+        source: gemmSource,
+        header: header + "\n" + activationHeader)
+
+    static let gemmSource = gemmMain + "\n" + gemmEpilogue
+
+    static let gemmMain = #"""
 constexpr int NSG = WM * WN;
 constexpr int NT = NSG * 32;
 constexpr int SM = BM / WM;
@@ -785,6 +1008,10 @@ for (int kb = 0; kb < KB; kb++) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+"""#
+
+    /// Shared by the staged and direct GEMMs: global scale, activation, BF16 stores.
+    static let gemmEpilogue = #"""
 if (vf == 0) return;
 const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
 const float gc = UP && !TABLE ? caps[0] : 1.0f;
@@ -828,8 +1055,149 @@ for (int f = 0; f < TM; f++) {
         }
     }
 }
-"""#,
+"""#
+
+    /// Grouped GEMM with no threadgroup weights: each lane loads the raw NVFP4/MXFP8
+    /// bytes of its own MMA fragments (two K blocks ahead in registers), decodes them
+    /// with the staged kernel's helpers, and runs the same MMAs in the same K order,
+    /// so every output bit matches `gemmKernel`. 4 simdgroups x 32 columns, BK = 64.
+    static let gemmDirectKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_gemm_direct",
+        inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps"], outputNames: ["out"],
+        source: gemmDirectMain + "\n" + gemmEpilogue,
         header: header + "\n" + activationHeader)
+
+    static let gemmDirectMain = #"""
+constexpr int BK = 64;
+constexpr int SN = 32;
+constexpr int TN = 2;
+constexpr int TM = BM / 16;
+constexpr int ROW_STRIDE = 16;
+constexpr int KB = K / BK;
+static_assert((FMT == 1 || FMT == 2) && (BM == 32 || BM == 64) && K % BK == 0 && N % 128 == 0,
+              "direct GEMM: NVFP4 or MXFP8, BM 32 or 64");
+const uint lane = thread_index_in_simdgroup;
+const int sn = int(simdgroup_index_in_threadgroup);
+const int item = int(threadgroup_position_in_grid.y);
+const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
+const int expert = tmeta.x;
+if (expert < 0) return;
+const int start = tmeta.y;
+const int count = tmeta.z;
+const int n0 = int(threadgroup_position_in_grid.x) * 128;
+const int r0 = 0;
+const int vf = min(TM, (count + ROW_STRIDE - 1) / ROW_STRIDE);
+const short2 fc = moe::coord(lane);
+// Rows past `count` read the tile's first row; their results are never stored.
+const device T* xbase = x + fc.x;
+uint aoff[TM * 2];
+vec<float, 8> acc[TM][TN];
+_Pragma("clang loop unroll(full)")
+for (int f = 0; f < TM; f++) {
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 2; i++) {
+        const int r = f * ROW_STRIDE + fc.y + i * 8;
+        const int rr = r < count ? r : 0;
+        const int src = UP ? order[start + rr] / TOPK : start + rr;
+        aoff[f * 2 + i] = uint(src) * uint(K);
+    }
+    acc[f][0] = 0.0f;
+    acc[f][1] = 0.0f;
+}
+// The lane's weight rows n0 + 32 sn + fm + {0, 8, 16, 24}.
+const size_t grow = size_t(expert) * N + size_t(n0 + sn * SN + fc.y);
+const device uchar* wr = (const device uchar*)w + grow * size_t(FMT == 1 ? K / 2 : K)
+    + size_t(FMT == 1 ? 8u * (lane & 1u) + 4u * ((lane >> 3) & 1u) : uint(fc.x));
+const device uchar* sr = sc + grow * size_t(FMT == 1 ? K / 16 : K / 32);
+moe::draw_t<FMT> ra, rb;
+moe::dfetch<FMT, K>(ra, wr, sr, 0);
+if (KB > 1) moe::dfetch<FMT, K>(rb, wr, sr, 1);
+// Decode block kb, refill its registers with block kb + 2, then multiply in ascending K.
+auto step = [&](thread moe::draw_t<FMT>& raw, int kb) {
+    vec<T, 8> b[8];
+    moe::ddequant<T, FMT>(raw, b, lane);
+    if (kb + 2 < KB) moe::dfetch<FMT, K>(raw, wr, sr, kb + 2);
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < 4; q++) {
+        const uint k0 = uint(kb * BK + q * 16);
+        _Pragma("clang loop unroll(full)")
+        for (int f = 0; f < TM; f++) {
+            if (f < vf) {
+                vec<T, 8> a;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 2; i++) {
+                    const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0);
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 4; j++) a[i * 4 + j] = v[j];
+                }
+                moe::mma<T, RELAX>(acc[f][0], acc[f][1], a, b[q * 2], b[q * 2 + 1]);
+            }
+        }
+    }
+};
+for (int kb = 0; kb < KB; kb += 2) {
+    step(ra, kb);
+    if (kb + 1 < KB) step(rb, kb + 1);
+}
+"""#
+
+    /// `gemmKernel` for NVFP4 banks with psc5 scales: the `EXACT1` fetch decodes each
+    /// unit's scale byte from its row's 5-bit words (raw bytes for a `0xFF` row base),
+    /// so the weight tiles and every output bit match `gemmKernel`. Nil (psc5 prefill
+    /// off) if the staged source no longer has the patched lines.
+    static let gemmPackedKernel: MLXFast.MLXFastKernel? = {
+        var source = gemmSource
+        for (old, new) in [
+            (
+                """
+                const device uchar* scp_base = FMT == 1 ? (sc + grow1 * (K / 16) + size_t(wc))
+                    : (FMT == 2 ? (sc + grow1 * (K / 32) + size_t((wc * 16) / 32)) : sc);
+                """,
+                """
+                static_assert(FMT == 1, "psc5 prefill reads NVFP4 banks only");
+                const device uint* ps_row = psc + grow1 * size_t((K / 32 + 2) / 3);
+                const uint rBase = uint(pscBase[grow1]);
+                """
+            ),
+            (
+                "    moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);",
+                "    ink2_psc::fetch_at<BK, N, K>(u[0], wp_base, ps_row, rBase, sc, expert, n0 + wrow, wc, 0);"
+            ),
+            (
+                "if constexpr (EXACT1) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);",
+                "if constexpr (EXACT1) ink2_psc::fetch_at<BK, N, K>(u[0], wp_base, ps_row, rBase, sc, expert, n0 + wrow, wc, kb + 1);"
+            ),
+        ] {
+            guard source.components(separatedBy: old).count == 2 else { return nil }
+            source = source.replacingOccurrences(of: old, with: new)
+        }
+        return MLXFast.metalKernel(
+            name: "inkling2_moe_prefill_gemm_psc5",
+            inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps", "psc", "pscBase"],
+            outputNames: ["out"], source: source,
+            header: header + "\n" + activationHeader + Inkling2PackedScales.decodeSingleHelper + packedHeader)
+    }()
+
+    static let packedHeader = #"""
+
+namespace ink2_psc {
+using namespace metal;
+
+// NVFP4 unit `wc` of K block `kb`: scale byte `unit & 1` of superblock `unit >> 1`.
+template <int BK, int N, int K>
+inline void fetch_at(thread moe::wunit_t<1>& u, const device uchar* wp, const device uint* psrow, uint base,
+                     const device uchar* sc, int expert, int row, int wc, int kb) {
+    u.d = *(const device uint2*)(wp + size_t(kb * (BK / 2)));
+    const uint unit = uint(kb * (BK / 16) + wc);
+    if (__builtin_expect(base != 255u, 1)) {
+        u.s = ink2e_decode_packed5_single(psrow, base, unit >> 1, unit & 1u);
+    } else {
+        u.s = sc[(size_t(expert) * N + size_t(row)) * (K / 16) + size_t(unit)];
+    }
+}
+}  // namespace ink2_psc
+
+"""#
 
     /// Each token's rows times their route weights, summed in FP32 in ascending
     /// expert order from zero, rounded to T. One threadgroup per token sorts
@@ -1074,6 +1442,36 @@ inline uint pack2(float lo, float hi) {
     return (as_type<uint>(hi) & 0xFFFF0000u) | (as_type<uint>(lo) >> 16);
 }
 
+// Exact dequant shared by the staged and direct GEMMs (bit-identical weights).
+// NVFP4 E4M3 block scale times 2^22 (undoes e2m1_pair's 2^-14 and the half bias).
+inline float dq_nvfp4_scale(uint sb) {
+    return float(as_type<half>(ushort(((sb & 0x7Fu) << 7) | ((sb & 0x80u) << 8)))) * 4194304.0f;
+}
+
+// Four E2M1 nibbles per 16-bit half of t (k ascending); half h times s[h], as BF16 bits.
+inline void dq_nvfp4_x2(uint t, float2 s, thread uint2& lo, thread uint2& hi) {
+    const float2 a0 = e2m1_pair(t) * s;
+    const float2 a1 = e2m1_pair(t >> 4) * s;
+    const float2 a2 = e2m1_pair(t >> 8) * s;
+    const float2 a3 = e2m1_pair(t >> 12) * s;
+    lo = uint2(pack2(a0.x, a1.x), pack2(a2.x, a3.x));
+    hi = uint2(pack2(a0.y, a1.y), pack2(a2.y, a3.y));
+}
+
+// MXFP8 E8M0 scale as (pre, s). Keep `(v * pre) * s`: pre * s overflows for sb >= 247.
+inline float2 dq_mxfp8_scale(uint sb) {
+    return sb < 247u ? float2(1.0f, as_type<float>((sb + 8u) << 23)) : float2(256.0f, as_type<float>(sb << 23));
+}
+
+// Four E4M3 bytes of w (k ascending) as two T pairs.
+template <typename T>
+inline uint2 dq_mxfp8_x4(uint w, float2 ps) {
+    const float2 a0 = (e4m3_pair(w) * ps.x) * ps.y;
+    const float2 a1 = (e4m3_pair(w >> 8) * ps.x) * ps.y;
+    return uint2(as_type<uint>(vec<T, 2>(static_cast<T>(a0.x), static_cast<T>(a1.x))),
+                 as_type<uint>(vec<T, 2>(static_cast<T>(a0.y), static_cast<T>(a1.y))));
+}
+
 // One unit of a weight tile: NVFP4 16 values (8 bytes + E4M3 scale), MXFP8 16 values
 // (16 bytes + E8M0 scale of their 32-value group), dense 8 values (16 bytes).
 template <int FMT> struct wunit_t { uint4 d; uint s; };
@@ -1125,42 +1523,16 @@ template <typename T, int FMT>
 inline void store_one(threadgroup T* dst_t, thread const wunit_t<FMT>& u) {
     threadgroup uint4* dst = (threadgroup uint4*)dst_t;
     if constexpr (FMT == 1) {
-        const uint sb = u.s;
-        const float s14 = float(as_type<half>(ushort(((sb & 0x7Fu) << 7) | ((sb & 0x80u) << 8)))) * 4194304.0f;
-        const uint w0 = u.d.x;
-        {
-            const float2 a0 = e2m1_pair(w0) * s14;
-            const float2 a1 = e2m1_pair(w0 >> 4) * s14;
-            const float2 a2 = e2m1_pair(w0 >> 8) * s14;
-            const float2 a3 = e2m1_pair(w0 >> 12) * s14;
-            dst[0] = uint4(pack2(a0.x, a1.x), pack2(a2.x, a3.x), pack2(a0.y, a1.y), pack2(a2.y, a3.y));
-        }
-        const uint w1 = u.d.y;
-        {
-            const float2 b0 = e2m1_pair(w1) * s14;
-            const float2 b1 = e2m1_pair(w1 >> 4) * s14;
-            const float2 b2 = e2m1_pair(w1 >> 8) * s14;
-            const float2 b3 = e2m1_pair(w1 >> 12) * s14;
-            dst[1] = uint4(pack2(b0.x, b1.x), pack2(b2.x, b3.x), pack2(b0.y, b1.y), pack2(b2.y, b3.y));
-        }
+        const float s14 = dq_nvfp4_scale(u.s);
+        uint2 lo, hi;
+        dq_nvfp4_x2(u.d.x, float2(s14), lo, hi);
+        dst[0] = uint4(lo, hi);
+        dq_nvfp4_x2(u.d.y, float2(s14), lo, hi);
+        dst[1] = uint4(lo, hi);
     } else if constexpr (FMT == 2) {
-        const uint sb = u.s;
-        const float pre = sb < 247u ? 1.0f : 256.0f;
-        const float s = sb < 247u ? as_type<float>((sb + 8u) << 23) : as_type<float>(sb << 23);
-        _Pragma("clang loop unroll(full)")
-        for (int hi = 0; hi < 2; hi++) {
-            uint p[4];
-            _Pragma("clang loop unroll(full)")
-            for (int q2 = 0; q2 < 2; q2++) {
-                const int q4 = hi * 2 + q2;
-                const uint word = q4 == 0 ? u.d.x : (q4 == 1 ? u.d.y : (q4 == 2 ? u.d.z : u.d.w));
-                const float2 a0 = (e4m3_pair(word) * pre) * s;
-                const float2 a1 = (e4m3_pair(word >> 8) * pre) * s;
-                p[q2 * 2 + 0] = as_type<uint>(vec<T, 2>(static_cast<T>(a0.x), static_cast<T>(a1.x)));
-                p[q2 * 2 + 1] = as_type<uint>(vec<T, 2>(static_cast<T>(a0.y), static_cast<T>(a1.y)));
-            }
-            dst[hi] = uint4(p[0], p[1], p[2], p[3]);
-        }
+        const float2 ps = dq_mxfp8_scale(u.s);
+        dst[0] = uint4(dq_mxfp8_x4<T>(u.d.x, ps), dq_mxfp8_x4<T>(u.d.y, ps));
+        dst[1] = uint4(dq_mxfp8_x4<T>(u.d.z, ps), dq_mxfp8_x4<T>(u.d.w, ps));
     } else {
         dst[0] = u.d;
     }
@@ -1176,6 +1548,74 @@ inline void store(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
         const int row = q / UPR;
         const int c = q % UPR;
         store_one<T, FMT>(ws + row * LDW + c * unit_values<FMT>(), u[j]);
+    }
+}
+
+// Direct GEMM: raw bytes of one K block (64) for the lane's rows (t, i) = n0 + 32 sn + fm
+// + 16 t + 8 i. NVFP4: [t][i][sub-block pair] uint (see ddequant) + 4 E4M3 scales;
+// MXFP8: [t][i][sub-block] 4 bytes at k = 16 q + fn + 2 E8M0 scales.
+template <int FMT> struct draw_t { uint w[2][2][4]; uint s[2][2]; };
+template <> struct draw_t<1> { uint w[2][2][2]; uint s[2][2]; };
+
+template <int FMT, int K>
+inline void dfetch(thread draw_t<FMT>& r, const device uchar* wr, const device uchar* sr, int kb) {
+    _Pragma("clang loop unroll(full)")
+    for (int t = 0; t < 2; t++) {
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 2; i++) {
+            const int ro = 16 * t + 8 * i;
+            if constexpr (FMT == 1) {
+                _Pragma("clang loop unroll(full)")
+                for (int p = 0; p < 2; p++) r.w[t][i][p] = *(const device uint*)(wr + ro * (K / 2) + kb * 32 + p * 16);
+                r.s[t][i] = *(const device uint*)(sr + ro * (K / 16) + kb * 4);
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < 4; q++) r.w[t][i][q] = *(const device uint*)(wr + ro * K + kb * 64 + q * 16);
+                r.s[t][i] = *(const device ushort*)(sr + ro * (K / 32) + kb * 2);
+            }
+        }
+    }
+}
+
+// One K block to B fragments: b[2 q + t] = rows (t, i = 0, 1) x k = 16 q + fn .. fn + 3.
+// NVFP4: lane (b3, b0) loaded k 8 b3 .. 8 b3 + 7 of sub-block 2 p + b0; one xor-1 shuffle
+// gives each lane its fn nibbles of sub-block 2 p (low half) and 2 p + 1 (high half).
+template <typename T, int FMT>
+inline void ddequant(thread const draw_t<FMT>& r, thread vec<T, 8>* b, uint lane) {
+    uint2 h[4][2][2];
+    if constexpr (FMT == 1) {
+        const bool odd = (lane & 1u) != 0u;
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < 2; t++) {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 2; i++) {
+                _Pragma("clang loop unroll(full)")
+                for (int p = 0; p < 2; p++) {
+                    const uint u = r.w[t][i][p];
+                    const uint got = simd_shuffle_xor(odd ? (u & 0xFFFFu) : (u >> 16), ushort(1));
+                    const uint piece = odd ? ((u & 0xFFFF0000u) | got) : ((u & 0xFFFFu) | (got << 16));
+                    const uint sw = r.s[t][i] >> (16 * p);
+                    dq_nvfp4_x2(piece, float2(dq_nvfp4_scale(sw & 0xFFu), dq_nvfp4_scale((sw >> 8) & 0xFFu)),
+                                h[2 * p][t][i], h[2 * p + 1][t][i]);
+                }
+            }
+        }
+    } else {
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < 2; t++) {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 2; i++) {
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < 4; q++) {
+                    h[q][t][i] = dq_mxfp8_x4<T>(r.w[t][i][q], dq_mxfp8_scale((r.s[t][i] >> (8 * (q >> 1))) & 0xFFu));
+                }
+            }
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < 4; q++) {
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < 2; t++) b[q * 2 + t] = as_type<vec<T, 8>>(uint4(h[q][t][0], h[q][t][1]));
     }
 }
 }  // namespace moe

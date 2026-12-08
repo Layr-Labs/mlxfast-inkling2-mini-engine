@@ -122,15 +122,18 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             let result = Inkling2PagedAttention.attend(
                 queries: queries, newKeys: keys, newValues: values,
                 relativeStates: inputs.relativeStates, proj: inputs.relativeProjection,
-                sinks: sinks, cache: cache, plan: plan, write: pages.writesTokens,
-                layout: .tokenMajor,
+                sinks: sinks, outputGate: inputs.outputGate, cache: cache, plan: plan,
+                write: pages.writesTokens, layout: .tokenMajor,
                 kernel: Self.kernel(
                     queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
                     dtype: keys.dtype, headDim: keys.dim(3),
-                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window))
+                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window),
+                prefillLayout: inputs.prefillLayout)
             return (result.output, result.writeFence)
         }
-        return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+        if let output { return output }
+        let zeros = MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+        return inputs.outputGate.map { Inkling2StageFusion.applyOutputGate(zeros, gate: $0) } ?? zeros
     }
 
     /// Prefill chunks run on the neural accelerators when the GPU has them:
