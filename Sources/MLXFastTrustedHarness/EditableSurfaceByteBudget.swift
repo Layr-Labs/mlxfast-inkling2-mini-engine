@@ -25,11 +25,11 @@ import Foundation
 public enum EditableSurfaceByteBudget {
     /// Aggregate budget for `inkling2-mini-mlx-v1` across the 4 `editablePaths`
     /// entries (`Models/Inkling2`, `ContinuousBatchingV2`, vendored Metal
-    /// kernels, `mtp-head.manifest.json`): `8,500,000` bytes (8.5 MB decimal),
-    /// raised from the launch cap (`6,380,287` bytes) to leave ~2.35 MB of
-    /// headroom above the live frontier surface while keeping `maxGrowthBytes`
-    /// (`262,144` bytes per submission) unchanged.
-    public static let defaultMaxTotalBytes = 8_500_000
+    /// kernels, `mtp-head.manifest.json`): `15,000,000` bytes (15.0 MB decimal),
+    /// raised from `8,500,000` bytes to leave >8 MB of headroom above the live
+    /// frontier surface while keeping `maxGrowthBytes` (`262,144` bytes per
+    /// submission) and `maxFileBytes` (`524,288` bytes) unchanged.
+    public static let defaultMaxTotalBytes = 15_000_000
     public static let defaultMaxFileBytes = 524_288
     /// Bound on the bytes a submission may ADD to the editable surface versus
     /// its review base. Not consumed by the launch-time walk (there is no base

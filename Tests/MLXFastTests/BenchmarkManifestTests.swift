@@ -119,7 +119,7 @@ struct BenchmarkManifestTests {
         let manifest = try loadJSONObject(atRepoPath: "benchmark.json")
         let budget = try #require(manifest["editableSurfaceByteBudget"] as? [String: Any])
 
-        #expect(budget["maxTotalBytes"] as? Int == 8_500_000)
+        #expect(budget["maxTotalBytes"] as? Int == 15_000_000)
         #expect(budget["maxFileBytes"] as? Int == 524_288)
         #expect(budget["maxGrowthBytes"] as? Int == 262_144)
         #expect(budget["exemptPathMaxBytes"] as? Int == 512_000_000)

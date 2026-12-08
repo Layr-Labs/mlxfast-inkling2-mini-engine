@@ -17,7 +17,7 @@
   "editableSurfaceByteBudget": {
     "exemptPathMaxBytes": 512000000,
     "exemptPathMaxFileBytes": 100000000,
-    "maxTotalBytes": 8500000,
+    "maxTotalBytes": 15000000,
     "maxFileBytes": 524288,
     "maxGrowthBytes": 262144
   },
