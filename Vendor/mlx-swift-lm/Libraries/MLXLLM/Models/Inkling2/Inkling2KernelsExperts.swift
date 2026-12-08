@@ -1948,8 +1948,11 @@ extension Inkling2Kernels {
 
         // Steps of 2 to 8 rows: grouped GEMVs (same bits as the tiles). Blocks of pairs
         // (planned items only) lift their row limit: the mixed launches of 9 to 32 rows.
+        // For rows <= 3 (mtp2 verify), unplanned gathering avoids plan launch overhead;
+        // for rows >= 4 (mtp3+), planned blocks win by +20-30%.
+        let groupPlanned = expertGroupPlanned && rows >= 4
         let block =
-            expertGroupPlanned && (1 ... (blockForm == 1 ? 8 : 4)).contains(expertGroupBlock)
+            groupPlanned && (1 ... (blockForm == 1 ? 8 : 4)).contains(expertGroupBlock)
                 && rows >= expertGroupBlockFrom
             ? expertGroupBlock : 0
         let groupRows =
@@ -1960,8 +1963,7 @@ extension Inkling2Kernels {
             let gru = expertGroupUpRowsPerLane == 1 && 2 * expertSK(hidden) <= 32 ? 1 : 2
             let upPerTile = 256 / expertSK(hidden) / (3 - gru)
             let downPerTile = 256 / expertSK(intermediate)
-            // Work items: gathered in every threadgroup, or once by the `plan` launch.
-            let groupPlanned = expertGroupPlanned
+            // Work items: gathered in every threadgroup (rows <= 3), or once by `plan` (rows >= 4).
             // Items of `tileAt` pairs or more as MMA tiles (threadgroups of eight simdgroups).
             // Skip the mixed MMA branch when `rows < expertGroupTileAt` (distinct experts per row
             // guarantees every expert has at most `rows` pairs, avoiding dead TG memory & regs).
