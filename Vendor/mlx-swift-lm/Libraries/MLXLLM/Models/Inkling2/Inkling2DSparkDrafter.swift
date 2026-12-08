@@ -151,7 +151,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             {
                 folded.shortlist = shortlist
                 // Compile the listed kernels at load, not in a timed round.
-                for count in [1, 2, 8] {
+                for count in [1, 2, 3, 8] {
                     let hidden = MLXArray.zeros([count, certified.columns], dtype: .bfloat16)
                     let listed = certified.proxyDot(hidden, rows: shortlist.rows)
                     let latent = MLXArray.zeros(
@@ -192,14 +192,16 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 let warmAnchor = MLXArray.zeros([1, c.hiddenSize], dtype: model.dtype)
                 let warmPos = MLXArray([Int32(1)], [1])
                 let warmAcc = MLXArray(Int32(0))
+                let dWarm = min(max(1, resolvedDraftLimit), 4)
                 let warmSpecs = (0 ..< c.numHiddenLayers).map { _ in
                     (
-                        keys: MLXArray.zeros([1, c.numKeyValueHeads, 3, c.headDim], dtype: model.dtype),
-                        values: MLXArray.zeros([1, c.numKeyValueHeads, 3, c.headDim], dtype: model.dtype),
+                        keys: MLXArray.zeros(
+                            [1, c.numKeyValueHeads, dWarm + 1, c.headDim], dtype: model.dtype),
+                        values: MLXArray.zeros(
+                            [1, c.numKeyValueHeads, dWarm + 1, c.headDim], dtype: model.dtype),
                         accepted: warmAcc
                     )
                 }
-                let dWarm = min(max(1, resolvedDraftLimit), 2)
                 if let b1 = model.blockHiddenPaged(
                     anchor: warmAnchor, position: 1, devicePosition: nil, pages: warmPages,
                     specs: nil, workspace: warmPaged.attentionWorkspace,

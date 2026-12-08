@@ -139,36 +139,89 @@ final class Inkling2DecoderLayer: Module {
         let keyInput: MLXArray
         let valueInput: MLXArray
         if isFull {
-            var q = hidden
-            var k = hidden
-            var v = hidden
-            if let attentionInput {
-                let mixed = attentionInput(blocks: blocks, partial: hidden)
-                (q, k, v) = (
-                    mixed[.ellipsis, 0, 0...], mixed[.ellipsis, 1, 0...], mixed[.ellipsis, 2, 0...]
-                )
-            }
-            if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
-                q = controllers.query(q, message: mq)
-                k = controllers.key(k, message: mk)
-                v = controllers.value(v, message: mv)
-            }
-            queryInput = queryNorm!(q).asType(dtype)
-            keyInput = keyNorm!(k).asType(dtype)
-            valueInput = valueNorm!(v).asType(dtype)
-        } else {
-            let x =
-                attentionInput.map { $0(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...] }
-                ?? hidden
-            let norm = inputNorm!
-            if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
-                queryInput = norm(controllers.query(x, message: mq)).asType(dtype)
-                keyInput = norm(controllers.key(x, message: mk)).asType(dtype)
-                valueInput = norm(controllers.value(x, message: mv)).asType(dtype)
+            if controllers == nil, let attentionInput, !Inkling2RowExact.active,
+                let fused = Inkling2ResidualMix.mixNormed(
+                    queries: attentionInput.query.asType(.float32), states: blocks + [hidden],
+                    norms: [queryNorm!, keyNorm!, valueNorm!], outDType: dtype)
+            {
+                queryInput = fused[.ellipsis, 0, 0...]
+                keyInput = fused[.ellipsis, 1, 0...]
+                valueInput = fused[.ellipsis, 2, 0...]
+            } else if let controllers, let attentionInput, let messages, !Inkling2RowExact.active,
+                let fused = Inkling2ResidualMix.mixGateInput(
+                    queries: attentionInput.query.asType(.float32), states: blocks + [hidden],
+                    messages: messages, msg0: 0, gateCount: 3, outDType: controllers.query.down.dtype)
+            {
+                queryInput = controllers.query.normalized(
+                    fused.h[.ellipsis, 0, 0...], message: messages[.ellipsis, 0, 0...],
+                    norm: queryNorm!, outDType: dtype,
+                    precomputedInput: fused.gateInputs[.ellipsis, 0, 0...])
+                keyInput = controllers.key.normalized(
+                    fused.h[.ellipsis, 1, 0...], message: messages[.ellipsis, 1, 0...],
+                    norm: keyNorm!, outDType: dtype,
+                    precomputedInput: fused.gateInputs[.ellipsis, 1, 0...])
+                valueInput = controllers.value.normalized(
+                    fused.h[.ellipsis, 2, 0...], message: messages[.ellipsis, 2, 0...],
+                    norm: valueNorm!, outDType: dtype,
+                    precomputedInput: fused.gateInputs[.ellipsis, 2, 0...])
             } else {
-                queryInput = norm(x).asType(dtype)
+                var q = hidden
+                var k = hidden
+                var v = hidden
+                if let attentionInput {
+                    let mixed = attentionInput(blocks: blocks, partial: hidden)
+                    (q, k, v) = (
+                        mixed[.ellipsis, 0, 0...], mixed[.ellipsis, 1, 0...], mixed[.ellipsis, 2, 0...]
+                    )
+                }
+                if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
+                    queryInput = controllers.query.normalized(q, message: mq, norm: queryNorm!, outDType: dtype)
+                    keyInput = controllers.key.normalized(k, message: mk, norm: keyNorm!, outDType: dtype)
+                    valueInput = controllers.value.normalized(v, message: mv, norm: valueNorm!, outDType: dtype)
+                } else {
+                    queryInput = queryNorm!(q).asType(dtype)
+                    keyInput = keyNorm!(k).asType(dtype)
+                    valueInput = valueNorm!(v).asType(dtype)
+                }
+            }
+        } else {
+            let norm = inputNorm!
+            if controllers == nil, let attentionInput, !Inkling2RowExact.active,
+                let fused = Inkling2ResidualMix.mixNormed(
+                    queries: attentionInput.query.asType(.float32), states: blocks + [hidden],
+                    norms: [norm], outDType: dtype)
+            {
+                queryInput = fused[.ellipsis, 0, 0...]
                 keyInput = queryInput
                 valueInput = queryInput
+            } else if let controllers, let attentionInput, let messages, !Inkling2RowExact.active,
+                let fused = Inkling2ResidualMix.mixGateInput(
+                    queries: attentionInput.query.asType(.float32), states: blocks + [hidden],
+                    messages: messages, msg0: 0, gateCount: 3, outDType: controllers.query.down.dtype)
+            {
+                let x = fused.h[.ellipsis, 0, 0...]
+                queryInput = controllers.query.normalized(
+                    x, message: messages[.ellipsis, 0, 0...], norm: norm, outDType: dtype,
+                    precomputedInput: fused.gateInputs[.ellipsis, 0, 0...])
+                keyInput = controllers.key.normalized(
+                    x, message: messages[.ellipsis, 1, 0...], norm: norm, outDType: dtype,
+                    precomputedInput: fused.gateInputs[.ellipsis, 1, 0...])
+                valueInput = controllers.value.normalized(
+                    x, message: messages[.ellipsis, 2, 0...], norm: norm, outDType: dtype,
+                    precomputedInput: fused.gateInputs[.ellipsis, 2, 0...])
+            } else {
+                let x =
+                    attentionInput.map { $0(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...] }
+                    ?? hidden
+                if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
+                    queryInput = controllers.query.normalized(x, message: mq, norm: norm, outDType: dtype)
+                    keyInput = controllers.key.normalized(x, message: mk, norm: norm, outDType: dtype)
+                    valueInput = controllers.value.normalized(x, message: mv, norm: norm, outDType: dtype)
+                } else {
+                    queryInput = norm(x).asType(dtype)
+                    keyInput = queryInput
+                    valueInput = queryInput
+                }
             }
         }
 
@@ -199,11 +252,30 @@ final class Inkling2DecoderLayer: Module {
         func routedStage(
             _ residual: MLXArray, _ mlpBlocks: [MLXArray], _ state: Inkling2StepState
         ) -> (output: MLXArray, mlpState: MLXArray) {
-            var mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
-            if let controllers, let mm = message(3) {
-                mlpIn = controllers.mlp(mlpIn, message: mm)
+            let mlpNormed: MLXArray
+            if let controllers, let messages, !Inkling2RowExact.active,
+                let fused = Inkling2ResidualMix.mixGateInput(
+                    queries: mlpInput.query.asType(.float32), states: mlpBlocks + [residual],
+                    messages: messages, msg0: 3, gateCount: 1, outDType: controllers.mlp.down.dtype)
+            {
+                mlpNormed = controllers.mlp.normalized(
+                    fused.h[.ellipsis, 0, 0...], message: messages[.ellipsis, 3, 0...],
+                    norm: mlpNorm, outDType: dtype,
+                    precomputedInput: fused.gateInputs[.ellipsis, 0, 0...])
+            } else if let controllers, let mm = message(3) {
+                let mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
+                mlpNormed = controllers.mlp.normalized(
+                    mlpIn, message: mm, norm: mlpNorm, outDType: dtype)
+            } else if !Inkling2RowExact.active,
+                let fused = Inkling2ResidualMix.mixNormed(
+                    queries: mlpInput.query.asType(.float32), states: mlpBlocks + [residual],
+                    norms: [mlpNorm], outDType: dtype)
+            {
+                mlpNormed = fused[.ellipsis, 0, 0...]
+            } else {
+                let mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
+                mlpNormed = mlpNorm(mlpIn).asType(dtype)
             }
-            let mlpNormed = mlpNorm(mlpIn).asType(dtype)
             Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
             let output: MLXArray
             let mlpState: MLXArray

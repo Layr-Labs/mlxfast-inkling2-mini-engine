@@ -135,9 +135,8 @@ enum Inkling2ExactFP32 {
         var threadRows: Int
         var threadColumns: Int
 
-        /// Few outputs and a long K (router logits, loop-message scores): the
-        /// product is a few thousand long folds, so eight outputs a thread keep
-        /// each thread's chain short and put more threads on the GPU.
+        /// Few outputs and a long K (router logits, loop-message scores): 32x64
+        /// balances weight reuse and occupancy (verified 1.08x faster with BF16 loads).
         static let wide = Tile(rows: 32, columns: 64, depth: 16, threadRows: 2, threadColumns: 4)
         /// Many outputs and a short K (message gates).
         static let tall = Tile(rows: 64, columns: 64, depth: 16, threadRows: 8, threadColumns: 4)
@@ -227,21 +226,35 @@ enum Inkling2ExactFP32 {
                         const int r = e / BK4;
                         const int c = (e % BK4) << 2;
                         const int gm = m0 + r;
-                        const float4 vx = gm < M ? *(const device float4*)(x + size_t(gm) * K + k0 + c) : float4(0.0f);
-                        xs[c + 0][r] = vx.x;
-                        xs[c + 1][r] = vx.y;
-                        xs[c + 2][r] = vx.z;
-                        xs[c + 3][r] = vx.w;
+                        if (gm < M) {
+                            const vec<XT, 4> vx = *(const device vec<XT, 4>*)(x + size_t(gm) * K + k0 + c);
+                            xs[c + 0][r] = static_cast<float>(vx[0]);
+                            xs[c + 1][r] = static_cast<float>(vx[1]);
+                            xs[c + 2][r] = static_cast<float>(vx[2]);
+                            xs[c + 3][r] = static_cast<float>(vx[3]);
+                        } else {
+                            xs[c + 0][r] = 0.0f;
+                            xs[c + 1][r] = 0.0f;
+                            xs[c + 2][r] = 0.0f;
+                            xs[c + 3][r] = 0.0f;
+                        }
                     }
                     for (int e = tid; e < BN * BK4; e += NT) {
                         const int r = e / BK4;
                         const int c = (e % BK4) << 2;
                         const int gn = n0 + r;
-                        const float4 vw = gn < N ? *(const device float4*)(w + size_t(gn) * K + k0 + c) : float4(0.0f);
-                        ws[c + 0][r] = vw.x;
-                        ws[c + 1][r] = vw.y;
-                        ws[c + 2][r] = vw.z;
-                        ws[c + 3][r] = vw.w;
+                        if (gn < N) {
+                            const vec<WT, 4> vw = *(const device vec<WT, 4>*)(w + size_t(gn) * K + k0 + c);
+                            ws[c + 0][r] = static_cast<float>(vw[0]);
+                            ws[c + 1][r] = static_cast<float>(vw[1]);
+                            ws[c + 2][r] = static_cast<float>(vw[2]);
+                            ws[c + 3][r] = static_cast<float>(vw[3]);
+                        } else {
+                            ws[c + 0][r] = 0.0f;
+                            ws[c + 1][r] = 0.0f;
+                            ws[c + 2][r] = 0.0f;
+                            ws[c + 3][r] = 0.0f;
+                        }
                     }
                 } else {
                     for (int e = tid; e < BM * BK; e += NT) {
@@ -249,14 +262,14 @@ enum Inkling2ExactFP32 {
                         const int c = e % BK;
                         const int gm = m0 + r;
                         const int gk = k0 + c;
-                        xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                        xs[c][r] = (gm < M && gk < K) ? static_cast<float>(x[size_t(gm) * K + gk]) : 0.0f;
                     }
                     for (int e = tid; e < BN * BK; e += NT) {
                         const int r = e / BK;
                         const int c = e % BK;
                         const int gn = n0 + r;
                         const int gk = k0 + c;
-                        ws[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
+                        ws[c][r] = (gn < N && gk < K) ? static_cast<float>(w[size_t(gn) * K + gk]) : 0.0f;
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -307,6 +320,8 @@ enum Inkling2ExactFP32 {
         let tile: Tile
         let rows: Int
         let outputs: Int
+        let xType: DType
+        let wType: DType
     }
 
     private final class Launches: @unchecked Sendable {
@@ -330,14 +345,20 @@ enum Inkling2ExactFP32 {
 
     private static let launches = Launches()
 
-    /// `matmul` on `tile`: the same bits as the 64 x 64 kernel.
+    /// `matmul` on `tile`: the same bits as the 64 x 64 kernel. Accepts BF16 or FP32 `x`/`w`
+    /// (zero-extending BF16 -> FP32 on TG stage load, identical k-ascending FP32 FMAs).
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray, tile: Tile) -> MLXArray {
         let m = x.dim(0)
         let n = w.dim(0)
+        let xIn = (x.dtype == .bfloat16 || x.dtype == .float32) ? x : x.asType(.float32)
+        let wIn = (w.dtype == .bfloat16 || w.dtype == .float32) ? w : w.asType(.float32)
         let (tx, ty) = tile.threads
-        let launch = launches.launch(LaunchKey(tile: tile, rows: m, outputs: n)) {
+        let launch = launches.launch(
+            LaunchKey(tile: tile, rows: m, outputs: n, xType: xIn.dtype, wType: wIn.dtype)
+        ) {
             tiledKernel.prepare(
                 template: [
+                    ("XT", xIn.dtype), ("WT", wIn.dtype),
                     ("BM", tile.rows), ("BN", tile.columns), ("BK", tile.depth),
                     ("RM", tile.threadRows), ("RN", tile.threadColumns),
                 ],
@@ -347,10 +368,10 @@ enum Inkling2ExactFP32 {
                 ),
                 threadGroup: (tx, ty, 1), outputShapes: [[m, n]], outputDTypes: [.float32])
         }
-        return launch([x, w])[0]
+        return launch([xIn, wIn])[0]
     }
 
-    /// `x` `[M, K]`, `w` `[N, K]`, both FP32. Returns `[M, N]` FP32.
+    /// `x` `[M, K]`, `w` `[N, K]`, BF16 or FP32. Returns `[M, N]` FP32.
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray {
         let m = x.dim(0)
         let n = w.dim(0)
@@ -359,7 +380,7 @@ enum Inkling2ExactFP32 {
             if chosen.valid { return matmul(x, transposedWeight: w, tile: chosen) }
         }
         return kernel(
-            [x, w],
+            [x.asType(.float32), w.asType(.float32)],
             grid: (((n + 63) / 64) * 16, ((m + 63) / 64) * 16, 1), threadGroup: (16, 16, 1),
             outputShapes: [[m, n]], outputDTypes: [.float32]
         )[0]

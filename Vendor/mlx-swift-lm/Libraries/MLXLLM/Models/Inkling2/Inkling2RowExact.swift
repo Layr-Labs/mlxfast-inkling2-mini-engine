@@ -54,8 +54,12 @@ enum Inkling2RowExact {
         // Narrow products (the residual-mix scores, N <= 3) stay on the gemv,
         // which streams their rows faster than a 64-column tile.
         if !active, Inkling2ExactFP32.active, w.dim(0) >= 16 {
+            let xIn = (x.dtype == .bfloat16 || x.dtype == .float32) ? x : x.asType(.float32)
+            let wIn = w.dtype == .float32
+                ? Inkling2Kernels.halfCopiesForRouter(w)
+                : (w.dtype == .bfloat16 ? w : w.asType(.float32))
             return Inkling2ExactFP32.matmul(
-                x.asType(.float32).reshaped(rows, k), transposedWeight: w.asType(.float32)
+                xIn.reshaped(rows, k), transposedWeight: wIn
             ).reshaped(Array(shape.dropLast()) + [w.dim(0)])
         }
         let y = MLX.matmul(

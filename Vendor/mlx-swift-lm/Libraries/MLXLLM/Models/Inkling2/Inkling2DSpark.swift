@@ -26,6 +26,10 @@ final class Inkling2DSparkAttention: Module {
     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
     @ModuleInfo(key: "k_norm_ctx") var kNormContext: RMSNorm
+    /// Lossless in-memory concatenated quantized projections built in `applyDSparkQuantization()`.
+    var fusedQKV: QuantizedLinear? = nil
+    var fusedKV: QuantizedLinear? = nil
+    var fusedKVContext: QuantizedLinear? = nil
 
     init(_ c: Inkling2DSparkConfiguration) {
         let q = c.numAttentionHeads * c.headDim
@@ -46,6 +50,8 @@ final class Inkling2DSparkMLP: Module {
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
+    /// Lossless in-memory concatenated `[gate_proj; up_proj]` built in `applyDSparkQuantization()`.
+    var fusedGateUp: QuantizedLinear? = nil
 
     init(_ c: Inkling2DSparkConfiguration) {
         _gateProj.wrappedValue = Linear(c.hiddenSize, c.intermediateSize, bias: false)
@@ -54,6 +60,11 @@ final class Inkling2DSparkMLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fusedGateUp, Inkling2DSparkKernels.active,
+            let fused = Inkling2DSparkKernels.swigluPacked(fusedGateUp(x))
+        {
+            return downProj(fused)
+        }
         let g = gateProj(x)
         let u = upProj(x)
         if let fused = Inkling2DSparkKernels.swiglu(g, u) {
@@ -374,9 +385,49 @@ public final class Inkling2DSparkModel: Module {
     }()
 
     /// Quantize the drafter's own projections in place: MLP gate/up/down → 4-bit,
-    /// attention q/k/v/o and k_proj_ctx/v_proj_ctx → `dsparkAttnBits` (default 4-bit), group 64, affine.
+    /// attention q/k/v/o and k_proj_ctx/v_proj_ctx → `dsparkAttnBits`, group 64, affine.
+    /// Also builds lossless concatenated quantized projections (`[q;k;v]`, `[k;v]`, `[k_ctx;v_ctx]`,
+    /// `[gate;up]`) before quantizing so every output row keeps identical 64-element groups (-11 QMM
+    /// launches and -3 transposes per round).
     func applyDSparkQuantization() {
         let attnBits = Self.dsparkAttnBits
+        var fusedArrays: [MLXArray] = []
+        if configuration.hiddenSize % 64 == 0 {
+            for (index, layer) in layers.enumerated() {
+                let attn = layer.attention
+                let isLast = index == layers.count - 1
+                if !isLast {
+                    let wQKV = concatenated(
+                        [attn.qProj.weight, attn.kProj.weight, attn.vProj.weight], axis: 0)
+                    let qkvLin = QuantizedLinear(
+                        Linear(weight: wQKV), groupSize: 64, bits: attnBits, mode: .affine)
+                    attn.fusedQKV = qkvLin
+                    fusedArrays.append(contentsOf: [qkvLin.weight, qkvLin.scales])
+                    if let b = qkvLin.biases { fusedArrays.append(b) }
+                } else {
+                    let wKV = concatenated([attn.kProj.weight, attn.vProj.weight], axis: 0)
+                    let kvLin = QuantizedLinear(
+                        Linear(weight: wKV), groupSize: 64, bits: attnBits, mode: .affine)
+                    attn.fusedKV = kvLin
+                    fusedArrays.append(contentsOf: [kvLin.weight, kvLin.scales])
+                    if let b = kvLin.biases { fusedArrays.append(b) }
+                }
+                let wKVCtx = concatenated(
+                    [attn.kProjContext.weight, attn.vProjContext.weight], axis: 0)
+                let kvCtxLin = QuantizedLinear(
+                    Linear(weight: wKVCtx), groupSize: 64, bits: attnBits, mode: .affine)
+                attn.fusedKVContext = kvCtxLin
+                fusedArrays.append(contentsOf: [kvCtxLin.weight, kvCtxLin.scales])
+                if let b = kvCtxLin.biases { fusedArrays.append(b) }
+
+                let wGU = concatenated([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 0)
+                let guLin = QuantizedLinear(
+                    Linear(weight: wGU), groupSize: 64, bits: 4, mode: .affine)
+                layer.mlp.fusedGateUp = guLin
+                fusedArrays.append(contentsOf: [guLin.weight, guLin.scales])
+                if let b = guLin.biases { fusedArrays.append(b) }
+            }
+        }
         quantize(model: self) { path, _ in
             if path.hasSuffix("gate_proj") || path.hasSuffix("up_proj")
                 || path.hasSuffix("down_proj")
@@ -390,6 +441,9 @@ public final class Inkling2DSparkModel: Module {
                 return (groupSize: 64, bits: attnBits, mode: .affine)
             }
             return nil
+        }
+        if !fusedArrays.isEmpty {
+            eval(fusedArrays)
         }
     }
 
@@ -521,6 +575,14 @@ public final class Inkling2DSparkModel: Module {
         let layer = layers[index]
         let n = features.dim(0)
         let context = mixFeatures(features, row: index, weight: layer.featureNorm.weight)
+        if let kvCtx = layer.attention.fusedKVContext,
+            let packed = Inkling2DSparkKernels.kvContextPackedNormRopeTranspose(
+                kvIn: kvCtx(context), kW: layer.attention.kNormContext.weight,
+                ropeFreqs: ropeFrequencies!, start: start, n: n,
+                kvh: c.numKeyValueHeads, headDim: c.headDim, eps: eps, dtype: dtype)
+        {
+            return packed
+        }
         let kRaw = layer.attention.kProjContext(context)
         let values = layer.attention.vProjContext(context)
             .reshaped(1, n, c.numKeyValueHeads, c.headDim).transposed(0, 2, 1, 3)
@@ -584,18 +646,44 @@ public final class Inkling2DSparkModel: Module {
                 (h, residual) = addNorm(x, residual, layer.inputNorm.weight)
             }
             let attention = layer.attention
-            let qIn = attention.qProj(partial ? h[0..., rows, 0...] : h)
-            let kIn = attention.kProj(h)
-            let vIn = attention.vProj(h).reshaped(block, c.numKeyValueHeads, c.headDim)
-            guard
-                let qk = Inkling2DSparkKernels.qkNormRope(
-                    qIn: qIn, kIn: kIn, qW: attention.qNorm.weight, kW: attention.kNorm.weight,
+            let qkQ: MLXArray
+            let qkK: MLXArray
+            let vIn: MLXArray
+            if !partial, let fusedQKV = attention.fusedQKV,
+                let packed = Inkling2DSparkKernels.qkvPackedNormRope(
+                    qkv: fusedQKV(h), qW: attention.qNorm.weight, kW: attention.kNorm.weight,
+                    ropeFreqs: ropeFrequencies!, hostBasePos: position, devicePos: devicePosition,
+                    block: block, qh: c.numAttentionHeads, kvh: c.numKeyValueHeads,
+                    headDim: c.headDim, eps: eps, dtype: dtype)
+            {
+                (qkQ, qkK, vIn) = (packed.q, packed.k, packed.v)
+            } else if partial, let fusedKV = attention.fusedKV,
+                let packed = Inkling2DSparkKernels.qAndKvPackedNormRope(
+                    qIn: attention.qProj(h[0..., rows, 0...]), kvIn: fusedKV(h),
+                    qW: attention.qNorm.weight, kW: attention.kNorm.weight,
                     ropeFreqs: ropeFrequencies!, qShift: rows.lowerBound,
                     hostBasePos: position, devicePos: devicePosition,
                     nq: n, block: block, qh: c.numAttentionHeads, kvh: c.numKeyValueHeads,
-                    headDim: c.headDim, eps: eps, dtype: dtype),
+                    headDim: c.headDim, eps: eps, dtype: dtype)
+            {
+                (qkQ, qkK, vIn) = (packed.q, packed.k, packed.v)
+            } else {
+                let qIn = attention.qProj(partial ? h[0..., rows, 0...] : h)
+                let kIn = attention.kProj(h)
+                vIn = attention.vProj(h).reshaped(block, c.numKeyValueHeads, c.headDim)
+                guard
+                    let qk = Inkling2DSparkKernels.qkNormRope(
+                        qIn: qIn, kIn: kIn, qW: attention.qNorm.weight, kW: attention.kNorm.weight,
+                        ropeFreqs: ropeFrequencies!, qShift: rows.lowerBound,
+                        hostBasePos: position, devicePos: devicePosition,
+                        nq: n, block: block, qh: c.numAttentionHeads, kvh: c.numKeyValueHeads,
+                        headDim: c.headDim, eps: eps, dtype: dtype)
+                else { return nil }
+                (qkQ, qkK) = (qk.q, qk.k)
+            }
+            guard
                 let output = Inkling2DSparkKernels.pagedAttention(
-                    q: qk.q, blockK: qk.k, blockV: vIn,
+                    q: qkQ, blockK: qkK, blockV: vIn,
                     pages: pages[index], spec: specs?[index],
                     workspace: workspace, scale: scale)
             else { return nil }

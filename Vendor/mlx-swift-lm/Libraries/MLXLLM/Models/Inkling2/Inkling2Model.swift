@@ -101,7 +101,14 @@ public final class Inkling2TextModel: Module {
 
     /// `norm(final_input(blocks, hidden))` in the model dtype of `hidden`.
     public func finalNorm(blocks: [MLXArray], hidden: MLXArray, dtype: DType) -> MLXArray {
-        norm(finalInput(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...]).asType(dtype)
+        if !Inkling2RowExact.active,
+            let fused = Inkling2ResidualMix.mixNormed(
+                queries: finalInput.query.asType(.float32), states: blocks + [hidden],
+                norms: [norm], outDType: dtype)
+        {
+            return fused[.ellipsis, 0, 0...]
+        }
+        return norm(finalInput(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...]).asType(dtype)
     }
 
     /// Visits between early GPU submissions of the partial trunk during decode
@@ -336,6 +343,7 @@ public final class Inkling2Model: Module, LLMModel {
     public func prepare() throws {
         for layer in model.layers { layer.prepareForInference() }
         Inkling2BytesProjection.warm(self)
+        Inkling2MoEPrefill.autotune(model: self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections

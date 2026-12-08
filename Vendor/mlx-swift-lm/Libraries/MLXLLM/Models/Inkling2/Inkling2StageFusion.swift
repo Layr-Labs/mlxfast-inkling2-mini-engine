@@ -113,6 +113,78 @@ enum Inkling2StageFusion {
         return (out[0], out[1])
     }
 
+    /// Test hook: overrides `messageGateNorm` fusion for the current task.
+    @TaskLocal static var messageGateNormOverride: Bool? = nil
+    @TaskLocal static var messageGateNormBMOverride: Int? = nil
+    static var messageGateNormActive: Bool { messageGateNormOverride ?? true }
+
+    /// Caches lossless BF16 (or FP32) transposed gate weights `[K, 2, H]` for 100% coalesced
+    /// 32-lane `vec<WT, 4>` loads in `messageGateNormKernel`.
+    private final class TransposedGateCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [ObjectIdentifier: (source: MLXArray, transposed: MLXArray)] = [:]
+
+        func transposed(_ fused: MLXArray, hidden: Int, rank: Int) -> MLXArray {
+            let id = ObjectIdentifier(fused)
+            if let hit = lock.withLock({ entries[id] }), hit.source === fused {
+                return hit.transposed
+            }
+            let half = Inkling2Kernels.halfCopiesForRouter(fused)
+            let t = half.reshaped(2, hidden, rank).transposed(2, 0, 1)
+            eval(t)
+            lock.withLock { entries[id] = (fused, t) }
+            return t
+        }
+    }
+    private static let transposedGates = TransposedGateCache()
+
+    /// Single-pass fused message gate + weighted RMSNorm + model-dtype cast
+    /// (`norm(messageGate(g, fused, h, m)).asType(outDType)`), 0-ULP bit-identical
+    /// to `messageGateKernel` -> `Inkling2RMSNorm` (`row_reduce_simple` with 576
+    /// threads x 4 consecutive elements) -> `.asType(outDType)`. Eliminates the
+    /// `[rows, 2304]` FP32 gate output write/read, the FP32 norm write/read, and
+    /// reads lossless transposed BF16 gate weights `[K, 2, H]` 100% coalesced.
+    static func messageGateNorm(
+        _ g: MLXArray, fused: MLXArray, h: MLXArray, m: MLXArray,
+        normWeight: MLXArray, eps: Float, outDType: DType
+    ) -> MLXArray? {
+        guard active, messageGateNormActive, !Inkling2RowExact.active, Inkling2ExactFP32.active,
+            fused.ndim == 2, (g.dtype == .bfloat16 || g.dtype == .float32),
+            fused.dtype == .float32, h.dtype == .float32, m.dtype == .float32,
+            h.shape == m.shape, floatTypes.contains(outDType),
+            floatTypes.contains(normWeight.dtype)
+        else { return nil }
+        let (rank, hidden) = (fused.dim(1), fused.dim(0) / 2)
+        let rows = h.size / max(h.dim(-1), 1)
+        // 576 threads x 4 consecutive elements = 2304 exact (matches MLX row_reduce_simple
+        // for H = 2304, blocks = 1, extra = 0).
+        guard hidden == 2304, rank == 64, fused.dim(0) == 2 * hidden,
+            h.dim(-1) == hidden, g.dim(-1) == rank, rows >= 32, g.size == rows * rank,
+            normWeight.ndim == 1, normWeight.dim(0) == hidden
+        else { return nil }
+        let wT = transposedGates.transposed(fused, hidden: hidden, rank: rank)
+        let bm = messageGateNormBMOverride ?? 4
+        let key = Key(
+            kind: 3, types: [g.dtype, wT.dtype, normWeight.dtype, outDType],
+            values: [rows, hidden, rank, bits(eps), bm])
+        let launch = launches.launch(key) {
+            messageGateNormKernel.prepare(
+                template: [
+                    ("GT", g.dtype), ("WT", wT.dtype), ("NW", normWeight.dtype),
+                    ("OT", outDType), ("BM", bm), ("H", hidden), ("K", rank),
+                    ("EPS", bits(eps)),
+                ],
+                grid: (((rows + bm - 1) / bm) * 576, 1, 1),
+                threadGroup: (576, 1, 1),
+                outputShapes: [[rows, hidden]], outputDTypes: [outDType])
+        }
+        let y = launch([
+            g.reshaped(rows, rank), wT, h.reshaped(rows, hidden), m.reshaped(rows, hidden),
+            normWeight,
+        ])[0]
+        return y.reshaped(h.shape)
+    }
+
     /// A message gate after its rank-`r` input `g`: the FP32 products with
     /// `fused` = `[forget; gain]` (`[2 * hidden, r]`), then
     /// `(1 - tanh(f)) * h + tanh(g) * m`. `g` `[..., r]`, `h` and `m`
@@ -335,6 +407,113 @@ enum Inkling2StageFusion {
                     st[2] = static_cast<T>(win[r].z);
                     st[3] = static_cast<T>(win[r].w);
                     *(device vec<T, 4>*)(next + size_t(b * HM + r) * C + c0) = st;
+                }
+            }
+            """#,
+        ensureRowContiguous: true)
+
+    /// Single-pass fused message gate + weighted RMSNorm + cast (576 threads = 18 SGs x 32 lanes,
+    /// 4 consecutive columns/thread = 2304 exact, BM rows/TG sharing w reads).
+    /// Preserves exact k = 0..K-1 FP32 FMA order, exact `#pragma clang fp contract(off)` gate tail,
+    /// and exact MLX `row_reduce_simple` 18-simdgroup reduction order (0-ULP bit-identical).
+    static let messageGateNormKernel = MLXFast.metalKernel(
+        name: "inkling2_stage_message_gate_norm",
+        inputNames: ["g", "w", "h", "m", "nw"],
+        outputNames: ["out"],
+        source: #"""
+            #pragma clang fp contract(off)
+            const uint tid = thread_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const int M = g_shape[0];
+            const int m0 = int(threadgroup_position_in_grid.x) * BM;
+            const int c0 = int(tid) * 4;
+
+            threadgroup float xs[BM][K];
+            for (int idx = int(tid); idx < BM * K; idx += 576) {
+                const int bm = idx / K;
+                const int k = idx % K;
+                const int gm = m0 + bm;
+                xs[bm][k] = gm < M ? static_cast<float>(g[size_t(gm) * K + k]) : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float4 af[BM];
+            float4 ag[BM];
+            #pragma unroll
+            for (int bm = 0; bm < BM; ++bm) {
+                af[bm] = float4(0.0f);
+                ag[bm] = float4(0.0f);
+            }
+            // w is transposed [K, 2, H]: every thread loads 4 consecutive columns coalesced!
+            for (int k = 0; k < K; ++k) {
+                const vec<WT, 4> vf = *(const device vec<WT, 4>*)(w + size_t(k * 2) * H + c0);
+                const vec<WT, 4> vg = *(const device vec<WT, 4>*)(w + size_t(k * 2 + 1) * H + c0);
+                const float4 ff = float4(
+                    static_cast<float>(vf[0]), static_cast<float>(vf[1]),
+                    static_cast<float>(vf[2]), static_cast<float>(vf[3]));
+                const float4 fg = float4(
+                    static_cast<float>(vg[0]), static_cast<float>(vg[1]),
+                    static_cast<float>(vg[2]), static_cast<float>(vg[3]));
+                #pragma unroll
+                for (int bm = 0; bm < BM; ++bm) {
+                    const float xk = xs[bm][k];
+                    af[bm] = fma(float4(xk), ff, af[bm]);
+                    ag[bm] = fma(float4(xk), fg, ag[bm]);
+                }
+            }
+
+            const vec<NW, 4> wv = *(const device vec<NW, 4>*)(nw + c0);
+            const float nw0 = static_cast<float>(wv[0]);
+            const float nw1 = static_cast<float>(wv[1]);
+            const float nw2 = static_cast<float>(wv[2]);
+            const float nw3 = static_cast<float>(wv[3]);
+            const float invH = 1.0f / float(H);
+            const float eps = as_type<float>(EPS);
+
+            threadgroup float sgVals[32];
+            threadgroup float rowScale;
+
+            #pragma unroll
+            for (int bm = 0; bm < BM; ++bm) {
+                const int gm = m0 + bm;
+                float4 yv = float4(0.0f);
+                float tot = 0.0f;
+                if (gm < M) {
+                    const size_t off = size_t(gm) * H + c0;
+                    const float4 hv = *(const device float4*)(h + off);
+                    const float4 mv = *(const device float4*)(m + off);
+                    yv.x = (1.0f - metal::precise::tanh(af[bm].x)) * hv.x + metal::precise::tanh(ag[bm].x) * mv.x;
+                    yv.y = (1.0f - metal::precise::tanh(af[bm].y)) * hv.y + metal::precise::tanh(ag[bm].y) * mv.y;
+                    yv.z = (1.0f - metal::precise::tanh(af[bm].z)) * hv.z + metal::precise::tanh(ag[bm].z) * mv.z;
+                    yv.w = (1.0f - metal::precise::tanh(af[bm].w)) * hv.w + metal::precise::tanh(ag[bm].w) * mv.w;
+                    // Exact MLX per_thread_row_reduce order: op(in[i], total) for i = 0..3.
+                    tot = (yv.x * yv.x) + tot;
+                    tot = (yv.y * yv.y) + tot;
+                    tot = (yv.z * yv.z) + tot;
+                    tot = (yv.w * yv.w) + tot;
+                }
+                tot = simd_sum(tot);
+                if (lane == 0) {
+                    sgVals[sg] = tot;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0) {
+                    float v = lane < 18u ? sgVals[lane] : 0.0f;
+                    v = simd_sum(v);
+                    if (lane == 0) {
+                        rowScale = metal::precise::rsqrt(v * invH + eps);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (gm < M) {
+                    const float sc = rowScale;
+                    vec<OT, 4> ov;
+                    ov[0] = static_cast<OT>(nw0 * (yv.x * sc));
+                    ov[1] = static_cast<OT>(nw1 * (yv.y * sc));
+                    ov[2] = static_cast<OT>(nw2 * (yv.z * sc));
+                    ov[3] = static_cast<OT>(nw3 * (yv.w * sc));
+                    *(device vec<OT, 4>*)(out + size_t(gm) * H + c0) = ov;
                 }
             }
             """#,
