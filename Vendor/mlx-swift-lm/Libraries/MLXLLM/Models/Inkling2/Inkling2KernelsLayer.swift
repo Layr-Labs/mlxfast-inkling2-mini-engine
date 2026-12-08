@@ -1,4 +1,3 @@
-// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's Inkling2KernelsLayer.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Fused decode/verify layer application for Inkling 2: the block-residual
 // mixes, message gates, norms, clips, short convolutions, output gate and
 // expert combine of one layer application in a handful of row-exact kernels.

@@ -1,4 +1,3 @@
-// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's RecurrentStateV2.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // RecurrentStateV2.swift
 //
 // Request-owned recurrent state for hybrid CBv2 target models. Recurrent

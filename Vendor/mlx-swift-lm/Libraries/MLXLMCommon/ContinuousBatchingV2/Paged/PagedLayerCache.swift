@@ -1,4 +1,3 @@
-// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's PagedLayerCache.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // PagedLayerCache.swift
 //
 // Batch-facing per-layer cache for the paged backend (WS-C): the
@@ -2308,8 +2307,10 @@ extension PagedLayerCache {
             l <= fusedWriteTokens
             && rows.allSatisfy { row in
                 row.absoluteOffset >= row.frozenHighWater
-                    && (row.windowSize.map { l + $0 - 1 <= (row.ringPages ?? 0) * pageSize }
-                        ?? true)
+                    && (row.windowSize.map {
+                        let ringTokens = (row.ringPages ?? 0) * pageSize
+                        return l + $0 - 1 <= ringTokens || row.absoluteOffset + l <= ringTokens
+                    } ?? true)
             }
         var targets: [(page: Int32, slot: Int)] = []
         if fused {

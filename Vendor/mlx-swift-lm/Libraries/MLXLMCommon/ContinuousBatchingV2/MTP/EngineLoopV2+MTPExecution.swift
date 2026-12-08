@@ -1,4 +1,3 @@
-// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's EngineLoopV2+MTPExecution.swift (Apache 2.0). Changed for: merged with spariev's row skip (c1d975a8, in the base record): the verification row limit wraps Wave 11's mtpBuildTargetVerification(columns:draftBlock:rows:driver:) call.
 // EngineLoopV2+MTPExecution.swift
 //
 // MTP row classification and lazy MLX graph construction.

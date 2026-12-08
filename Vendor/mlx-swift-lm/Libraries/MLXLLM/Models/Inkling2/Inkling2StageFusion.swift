@@ -1,4 +1,3 @@
-// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's Inkling2StageFusion.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 layer stages between the matmuls as single kernels.
 // Reference: transformers PR 51050 `modeling_inkling2_loop.py` (Apache-2.0).
 import Foundation

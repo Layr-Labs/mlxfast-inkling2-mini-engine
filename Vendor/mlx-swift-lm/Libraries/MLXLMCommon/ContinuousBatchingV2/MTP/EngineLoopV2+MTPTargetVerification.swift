@@ -1,4 +1,3 @@
-// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's EngineLoopV2+MTPTargetVerification.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // EngineLoopV2+MTPTargetVerification.swift
 //
 // Target-authoritative scoring strategies for one known MTP draft chain.

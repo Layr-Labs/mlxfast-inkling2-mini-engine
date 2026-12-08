@@ -1,4 +1,3 @@
-// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's Inkling2CBv2.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 on the CBv2 paged engine. Each sequence owns 48 slots (pass 1 of
 // every stored layer, then passes 2 and 3 of the loop layers): 8 full and 40
 // sliding-window paged K/V layers, and per slot four short-convolution states

@@ -1,4 +1,3 @@
-// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's Inkling2DSparkDrafter.swift (Apache 2.0). Changed for: merged with spariev's row skip (c1d975a8, in the base record): finishDraft keeps the record's nextRowCount, and the fused spec3 path passes rowCount into its Speculation and eval roots.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -1243,9 +1242,8 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount,
                     projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
-                var fusedRoots: [MLXArray] = [ids] + fused.metas
-                if let nextRowCount { fusedRoots.append(nextRowCount) }
-                return fusedRoots
+                if let nextRowCount { return [ids] + fused.metas + [nextRowCount] }
+                return [ids] + fused.metas
             }
             let (accepted, seedToken, anchor) = fallbackPreamble()
             var nextKeys: [MLXArray] = [], nextValues: [MLXArray] = [], metas: [MLXArray] = []
