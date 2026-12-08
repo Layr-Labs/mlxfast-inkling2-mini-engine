@@ -25,6 +25,13 @@ enum Inkling2RowSkip {
     static let marginal4: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M4") ?? 0.00
     static var threshold: Float { threshold2 }
 
+    /// GPU early exit of Markov step `s >= 1` when earlier step already decided final `liveRows`
+    /// (`DARKBLOOM_INKLING2_ROW_SKIP_EARLY_EXIT=0` disables).
+    static let earlyExitEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP_EARLY_EXIT"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     private final class Constants: @unchecked Sendable {
         let one = MLXArray([Float(1)])
         let oneRow = MLXArray([Int32(1)])
@@ -32,6 +39,7 @@ enum Inkling2RowSkip {
         let four = MLXArray([Int32(4)])
         let five = MLXArray([Int32(5)])
         let unlimited = MLXArray([Int32(1 << 20)])
+        let aliveTrue = MLXArray([Int32(1)])
     }
     private static let constants = Constants()
     static var one: MLXArray { constants.one }
@@ -40,6 +48,7 @@ enum Inkling2RowSkip {
     static var four: MLXArray { constants.four }
     static var five: MLXArray { constants.five }
     static var unlimited: MLXArray { constants.unlimited }
+    static var aliveTrue: MLXArray { constants.aliveTrue }
     static var current: MLXArray? { enabled ? CBv2MTPVerificationRowLimit.current?.array : nil }
     static var rows: MLXArray { CBv2MTPVerificationRowLimit.current?.array ?? unlimited }
 
@@ -55,4 +64,15 @@ struct Inkling2DSparkRowSelection {
     let ids: MLXArray
     let probability: MLXArray
     let rowCount: MLXArray
+    let alive: MLXArray
+
+    init(
+        ids: MLXArray, probability: MLXArray, rowCount: MLXArray,
+        alive: MLXArray = Inkling2RowSkip.aliveTrue
+    ) {
+        self.ids = ids
+        self.probability = probability
+        self.rowCount = rowCount
+        self.alive = alive
+    }
 }
