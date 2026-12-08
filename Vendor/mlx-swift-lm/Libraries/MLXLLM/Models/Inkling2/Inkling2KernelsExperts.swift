@@ -2508,11 +2508,14 @@ extension Inkling2Kernels {
                 block > 0 && expertGroupTileAt >= 2 && expertGroupTileAt <= rows
                     && expertSK(hidden) == 8 && expertSK(intermediate) == 8
                 ? min(expertGroupTileAt, 99) : 0
-            // 64-thread (2-simdgroup) TGs for zero-TG-memory planned grouped GEMVs pack evenly
-            // at every GPR occupancy tier and eliminate tail-wave quantization across active experts.
-            let groupThreads = (tileAt > 0 || !groupPlanned) ? 256 : 64
-            let upPerTile = groupThreads / expertSK(hidden) / (3 - gru)
-            let downPerTile = groupThreads / expertSK(intermediate)
+            // 64-thread (2-simdgroup) TGs for NVFP4 zero-TG-memory planned grouped GEMVs pack evenly
+            // at every GPR occupancy tier; MXFP8 experts benefit from larger TGs (512 gate/up, 256 down).
+            let upGroupThreads =
+                (tileAt > 0 || !groupPlanned) ? 256 : (gateUp.format == .mxfp8 ? 512 : 64)
+            let downGroupThreads =
+                (tileAt > 0 || !groupPlanned) ? 256 : (down.format == .mxfp8 ? 256 : 64)
+            let upPerTile = upGroupThreads / expertSK(hidden) / (3 - gru)
+            let downPerTile = downGroupThreads / expertSK(intermediate)
             let maxPairs =
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]
@@ -2556,8 +2559,8 @@ extension Inkling2Kernels {
                                 ("MAXP", maxPairs), ("SINGLE", singleBlock),
                                 ("MODE", s5.mode), ("PF1", upPF),
                             ],
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((intermediate + upPerTile - 1) / upPerTile * upGroupThreads, slots, 1),
+                        threadGroup: (upGroupThreads, 1, 1),
                         outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let sc5In = expertRoutingInputs([
@@ -2583,8 +2586,8 @@ extension Inkling2Kernels {
                                 + [("RU", gru), ("MAXP", maxPairs)]
                                 + (block > 0 ? [("SINGLE", singleBlock)] : [])
                                 + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", upPerTile / 4)] : []),
-                            grid: ((intermediate + upPerTile - 1) / upPerTile * groupThreads, slots, 1),
-                            threadGroup: (groupThreads, 1, 1),
+                            grid: ((intermediate + upPerTile - 1) / upPerTile * upGroupThreads, slots, 1),
+                            threadGroup: (upGroupThreads, 1, 1),
                             outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 activated = upLaunch(
@@ -2611,8 +2614,8 @@ extension Inkling2Kernels {
                                 ("MAXP", maxPairs), ("SINGLE", singleBlock),
                                 ("MODE", s5.mode), ("PF1", dnPF),
                             ],
-                        grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((hidden + downPerTile - 1) / downPerTile * downGroupThreads, slots, 1),
+                        threadGroup: (downGroupThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
                 }
                 let sc5In = expertRoutingInputs([
@@ -2637,8 +2640,8 @@ extension Inkling2Kernels {
                             + [("MAXP", maxPairs)]
                             + (block > 0 ? [("SINGLE", singleBlock)] : [])
                             + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", downPerTile / 8)] : []),
-                        grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((hidden + downPerTile - 1) / downPerTile * downGroupThreads, slots, 1),
+                        threadGroup: (downGroupThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
             }
             return downLaunch([activated] + groupRouting + inputs(down))[0]
