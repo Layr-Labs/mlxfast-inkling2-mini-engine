@@ -130,17 +130,169 @@ enum Inkling2StageFusion {
         guard fused.dim(0) == 2 * hidden, fused.dim(0) >= 16, h.dim(-1) == hidden,
             g.dim(-1) == rank, rank > 0, rows > 0, g.size == rows * rank
         else { return nil }
-        let key = Key(kind: 1, types: [.float32], values: [rows, hidden, rank])
+        let bf16 = Inkling2ExactFP32.bf16Cache.bf16Weight(for: fused)
+        let weight = bf16 ?? fused
+        let useBF16 = bf16 != nil
+        let key = Key(
+            kind: 1, types: [weight.dtype],
+            values: [rows, hidden, rank, useBF16 ? 1 : 0])
         let launch = launches.launch(key) {
             messageGateKernel.prepare(
+                template: [("WT", weight.dtype), ("WBF16", useBF16)],
                 grid: (((hidden + 63) / 64) * 16, ((rows + 63) / 64) * 16, 1),
                 threadGroup: (16, 16, 1), outputShapes: [[rows, hidden]],
                 outputDTypes: [.float32])
         }
         let y = launch([
-            g.reshaped(rows, rank), fused, h.reshaped(rows, hidden), m.reshaped(rows, hidden),
+            g.reshaped(rows, rank), weight, h.reshaped(rows, hidden), m.reshaped(rows, hidden),
         ])[0]
         return y.reshaped(h.shape)
+    }
+
+    /// Fused prefill attention preparation: replaces 4 separate `Inkling2ProjectionFusion`
+    /// launches (`clip(Q)`, `clip(R)`, `conv+clip(K)`, `conv+norm(V)`) with 1 single dispatch
+    /// (bit-identical to `Inkling2ProjectionFusion`, cutting 144 launches across 48 visits).
+    static func attentionPrep(
+        qProducts: MLXArray, rProducts: MLXArray, kProducts: MLXArray, vProducts: MLXArray,
+        queryClip: Inkling2ScaledL2Clip, relativeClip: Inkling2ScaledL2Clip, tau: MLXArray?,
+        keyConvolution: Module, valueConvolution: Module,
+        keyInput: MLXArray, valueInput: MLXArray,
+        keyDynamic: MLXArray?, valueDynamic: MLXArray?,
+        kvHeads: Int, qkThreshold: Float, eps: Float,
+        slot: Int, state: Inkling2StepState
+    ) -> (queries: MLXArray, relativeStates: MLXArray, keys: MLXArray, values: MLXArray)? {
+        guard active, Inkling2ProjectionFusion.active,
+            qProducts.ndim == 3, rProducts.ndim == 3, kProducts.ndim == 3, vProducts.ndim == 3
+        else { return nil }
+        let dtype = qProducts.dtype
+        guard floatTypes.contains(dtype), rProducts.dtype == dtype,
+            kProducts.dtype == dtype, vProducts.dtype == dtype
+        else { return nil }
+        let (b, l) = (qProducts.dim(0), qProducts.dim(1))
+        let qScale = contiguous(queryClip.scale)
+        let rScale = contiguous(relativeClip.scale)
+        guard qScale.ndim == 2, rScale.ndim == 2,
+            qScale.dtype == dtype, rScale.dtype == dtype
+        else { return nil }
+        let heads = qScale.dim(0)
+        let dRel = rScale.dim(1)
+        let cKV = kvHeads * 128
+        guard qScale.dim(1) == 128, dRel <= Inkling2ProjectionFusion.smallRow,
+            rScale.dim(0) == heads,
+            qProducts.shape == [b, l, heads * 128],
+            rProducts.shape == [b, l, heads * dRel],
+            kProducts.shape == [b, l, cKV],
+            vProducts.shape == [b, l, cKV],
+            b * l * kvHeads >= Inkling2ProjectionFusion.simpleReductionRows
+        else { return nil }
+
+        let kernel: Int
+        let isDyn: Bool
+        let kTaps: MLXArray
+        let vTaps: MLXArray
+        let kDynArr: MLXArray
+        let vDynArr: MLXArray
+        if let kd = keyConvolution as? Inkling2DynamicShortConvolution,
+            let vd = valueConvolution as? Inkling2DynamicShortConvolution
+        {
+            guard kd.kernel == vd.kernel, kd.kernel >= 2, kd.kernel <= 8,
+                kd.heads == kvHeads, vd.heads == kvHeads,
+                kd.staticWeight.shape == [kd.kernel, cKV],
+                vd.staticWeight.shape == [vd.kernel, cKV]
+            else { return nil }
+            let kp =
+                keyDynamic ?? Inkling2RowExact.matmul(keyInput, transposedWeight: kd.weightProjection)
+            let vp =
+                valueDynamic
+                ?? Inkling2RowExact.matmul(valueInput, transposedWeight: vd.weightProjection)
+            guard kp.ndim == 3, vp.ndim == 3, kp.shape == [b, l, kvHeads * kd.kernel],
+                vp.shape == [b, l, kvHeads * vd.kernel], kp.dtype == dtype, vp.dtype == dtype
+            else { return nil }
+            kernel = kd.kernel
+            isDyn = true
+            kTaps = contiguous(kd.staticWeight.asType(.float32))
+            vTaps = contiguous(vd.staticWeight.asType(.float32))
+            kDynArr = kp
+            vDynArr = vp
+        } else if let ks = keyConvolution as? Inkling2ShortConvolution,
+            let vs = valueConvolution as? Inkling2ShortConvolution
+        {
+            guard ks.kernel == vs.kernel, ks.kernel >= 2, ks.kernel <= 8,
+                ks.weight.size == cKV * ks.kernel, vs.weight.size == cKV * vs.kernel
+            else { return nil }
+            kernel = ks.kernel
+            isDyn = false
+            kTaps = contiguous(ks.weight.reshaped(cKV, kernel).asType(.float32))
+            vTaps = contiguous(vs.weight.reshaped(cKV, kernel).asType(.float32))
+            kDynArr = constants.dummy(dtype)
+            vDynArr = constants.dummy(dtype)
+        } else {
+            return nil
+        }
+
+        let kStored = state.convState(slot: slot, .key)
+        let vStored = state.convState(slot: slot, .value)
+        let hasPrev = kStored != nil && vStored != nil
+        if (kStored != nil) != (vStored != nil) { return nil }
+        let kPrev: MLXArray
+        let vPrev: MLXArray
+        if let ks = kStored, let vs = vStored {
+            guard ks.shape == [b, kernel - 1, cKV], vs.shape == [b, kernel - 1, cKV],
+                ks.dtype == dtype, vs.dtype == dtype
+            else { return nil }
+            kPrev = contiguous(ks)
+            vPrev = contiguous(vs)
+        } else {
+            kPrev = constants.dummy(dtype)
+            vPrev = constants.dummy(dtype)
+        }
+
+        var tauMode = 0
+        var tauValues = constants.floats
+        if let tau {
+            guard tau.dtype == .float32, tau.size == l || tau.size == b * l else { return nil }
+            tauMode = tau.size == l ? 1 : 2
+            tauValues = contiguous(tau.reshaped(-1))
+        }
+
+        let divisor = sqrt(Float(isDyn ? 2 * kernel + 1 : kernel + 1))
+        let nQ = b * l * heads
+        let nK = b * l * kvHeads
+        let nRSG = (nQ + 31) / 32
+        let totalSG = nQ + 2 * nK + nRSG
+        let gridThreads = ((totalSG + 7) / 8) * 256
+        let template: [(String, any KernelTemplateArg)] = [
+            ("T", dtype), ("B", b), ("L", l), ("H", heads), ("KVH", kvHeads),
+            ("DREL", dRel), ("K", kernel), ("DYN", isDyn), ("HAS_PREV", hasPrev),
+            ("TAU", tauMode), ("QTHR", bits(queryClip.threshold)),
+            ("RTHR", bits(relativeClip.threshold)), ("KTHR", bits(qkThreshold)),
+            ("VEPS", bits(eps)), ("CEPS", bits(Inkling2ProjectionFusion.clipEpsilon)),
+            ("DIV", bits(divisor)), ("INV", bits(1.0 / 128.0)),
+        ]
+        let key = Key(
+            kind: 4, types: [dtype],
+            values: [
+                b, l, heads, kvHeads, dRel, kernel, isDyn ? 1 : 0, hasPrev ? 1 : 0, tauMode,
+                bits(queryClip.threshold), bits(relativeClip.threshold), bits(qkThreshold),
+                bits(eps),
+            ])
+        let launch = launches.launch(key) {
+            attentionPrepKernel.prepare(
+                template: template, grid: (gridThreads, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [
+                    [b, l, heads, 128], [b, l, heads, dRel],
+                    [b, l, kvHeads, 128], [b, l, kvHeads, 128],
+                    [b, kernel - 1, cKV], [b, kernel - 1, cKV],
+                ],
+                outputDTypes: [dtype, dtype, dtype, dtype, dtype, dtype])
+        }
+        let out = launch([
+            qProducts, rProducts, kProducts, vProducts, qScale, rScale,
+            kPrev, vPrev, kTaps, vTaps, kDynArr, vDynArr, tauValues, constants.zeros,
+        ])
+        state.setConvState(slot: slot, .key, out[4], input: kProducts)
+        state.setConvState(slot: slot, .value, out[5], input: vProducts)
+        return (out[0], out[1], out[2], out[3])
     }
 
     static func bits(_ value: Float) -> Int { Int(Int32(bitPattern: value.bitPattern)) }
@@ -175,12 +327,29 @@ enum Inkling2StageFusion {
     static let launches = Launches()
 
     final class Constants: @unchecked Sendable {
+        private let lock = NSLock()
+        private var dummies: [DType: MLXArray] = [:]
         // Eight elements: smaller inputs bind in the constant address space.
         let floats: MLXArray = {
             let a = MLXArray([Float](repeating: 0, count: 8))
             eval(a)
             return a
         }()
+        let zeros: MLXArray = {
+            let a = MLXArray([UInt32](repeating: 0, count: 8))
+            eval(a)
+            return a
+        }()
+
+        func dummy(_ dtype: DType) -> MLXArray {
+            lock.withLock {
+                if let a = dummies[dtype] { return a }
+                let a = MLXArray.zeros([8], dtype: dtype)
+                eval(a)
+                dummies[dtype] = a
+                return a
+            }
+        }
     }
 
     static let constants = Constants()
@@ -384,16 +553,40 @@ enum Inkling2StageFusion {
                     xs[c + 2][r] = vx.z;
                     xs[c + 3][r] = vx.w;
                     const int gn = n0 + r;
-                    const float4 vwf = gn < N ? *(const device float4*)(w + size_t(gn) * K + k0 + c) : float4(0.0f);
-                    wf[c + 0][r] = vwf.x;
-                    wf[c + 1][r] = vwf.y;
-                    wf[c + 2][r] = vwf.z;
-                    wf[c + 3][r] = vwf.w;
-                    const float4 vwg = gn < N ? *(const device float4*)(w + size_t(N + gn) * K + k0 + c) : float4(0.0f);
-                    wg[c + 0][r] = vwg.x;
-                    wg[c + 1][r] = vwg.y;
-                    wg[c + 2][r] = vwg.z;
-                    wg[c + 3][r] = vwg.w;
+                    if (gn < N) {
+                        if (WBF16) {
+                            const ushort4 rf = *(const device ushort4*)(w + size_t(gn) * K + k0 + c);
+                            const ushort4 rg = *(const device ushort4*)(w + size_t(N + gn) * K + k0 + c);
+                            wf[c + 0][r] = as_type<float>(uint(rf.x) << 16);
+                            wf[c + 1][r] = as_type<float>(uint(rf.y) << 16);
+                            wf[c + 2][r] = as_type<float>(uint(rf.z) << 16);
+                            wf[c + 3][r] = as_type<float>(uint(rf.w) << 16);
+                            wg[c + 0][r] = as_type<float>(uint(rg.x) << 16);
+                            wg[c + 1][r] = as_type<float>(uint(rg.y) << 16);
+                            wg[c + 2][r] = as_type<float>(uint(rg.z) << 16);
+                            wg[c + 3][r] = as_type<float>(uint(rg.w) << 16);
+                        } else {
+                            const float4 vwf = *(const device float4*)(w + size_t(gn) * K + k0 + c);
+                            const float4 vwg = *(const device float4*)(w + size_t(N + gn) * K + k0 + c);
+                            wf[c + 0][r] = vwf.x;
+                            wf[c + 1][r] = vwf.y;
+                            wf[c + 2][r] = vwf.z;
+                            wf[c + 3][r] = vwf.w;
+                            wg[c + 0][r] = vwg.x;
+                            wg[c + 1][r] = vwg.y;
+                            wg[c + 2][r] = vwg.z;
+                            wg[c + 3][r] = vwg.w;
+                        }
+                    } else {
+                        wf[c + 0][r] = 0.0f;
+                        wf[c + 1][r] = 0.0f;
+                        wf[c + 2][r] = 0.0f;
+                        wf[c + 3][r] = 0.0f;
+                        wg[c + 0][r] = 0.0f;
+                        wg[c + 1][r] = 0.0f;
+                        wg[c + 2][r] = 0.0f;
+                        wg[c + 3][r] = 0.0f;
+                    }
                 } else {
                     for (int e = tid; e < BM * BK; e += 256) {
                         const int r = e / BK;
@@ -407,8 +600,18 @@ enum Inkling2StageFusion {
                         const int c = e % BK;
                         const int gn = n0 + r;
                         const int gk = k0 + c;
-                        wf[c][r] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : 0.0f;
-                        wg[c][r] = (gn < N && gk < K) ? w[size_t(N + gn) * K + gk] : 0.0f;
+                        if (gn < N && gk < K) {
+                            if (WBF16) {
+                                wf[c][r] = as_type<float>(uint(*((const device ushort*)(w + size_t(gn) * K + gk))) << 16);
+                                wg[c][r] = as_type<float>(uint(*((const device ushort*)(w + size_t(N + gn) * K + gk))) << 16);
+                            } else {
+                                wf[c][r] = w[size_t(gn) * K + gk];
+                                wg[c][r] = w[size_t(N + gn) * K + gk];
+                            }
+                        } else {
+                            wf[c][r] = 0.0f;
+                            wg[c][r] = 0.0f;
+                        }
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -466,4 +669,177 @@ enum Inkling2StageFusion {
             }
             """#,
         ensureRowContiguous: true)
+
+    /// Fused prefill attention preparation kernel (26 buffer slots <= 31):
+    /// Q scaled-L2 clip, K conv + L2 clip + next state, V conv + RMS norm + next state,
+    /// and R scaled-L2 clip in one dispatch. Bit-identical to `Inkling2ProjectionFusion`.
+    static let attentionPrepKernel = MLXFast.metalKernel(
+        name: "inkling2_stage_attention_prep",
+        inputNames: [
+            "qp", "rp", "kp", "vp", "qs", "rs",
+            "kprev", "vprev", "ktaps", "vtaps", "kdyn", "vdyn", "tau", "zeros",
+        ],
+        outputNames: ["qy", "ry", "ky", "vy", "knext", "vnext"],
+        source: #"""
+            const int lane = int(thread_index_in_simdgroup);
+            const int sg = int(threadgroup_position_in_grid.x) * 8
+                + int(simdgroup_index_in_threadgroup);
+            constexpr int nQ = B * L * H;
+            constexpr int nK = B * L * KVH;
+            const uint zero = zeros[0];
+            if (sg < nQ) {
+                const int token = sg / H;
+                const int head = sg - token * H;
+                const int b = token / L;
+                const int t = token - b * L;
+                const int first = lane * 4;
+                const int64_t base = b * qp_strides[0] + t * qp_strides[1] + (head * 128 + first) * qp_strides[2];
+                float v[4];
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) {
+                    const float xv = static_cast<float>(qp[base + i * qp_strides[2]]);
+                    const float sv = static_cast<float>(qs[head * 128 + first + i]);
+                    v[i] = xv * sv;
+                }
+                float total = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) {
+                    const float square = inkling2_pf_materialized(v[i] * v[i], zero);
+                    total = square + total;
+                }
+                total = simd_sum(total);
+                const float factor =
+                    inkling2_pf_clip_factor(total, as_type<float>(QTHR), as_type<float>(CEPS));
+                const int64_t out = int64_t(token) * (H * 128) + head * 128 + first;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) {
+                    T r = static_cast<T>(v[i] * factor);
+                    if (TAU != 0) {
+                        const float scaled = static_cast<float>(r) * tau[TAU == 1 ? t : token];
+                        r = static_cast<T>(scaled);
+                    }
+                    qy[out + i] = r;
+                }
+                return;
+            }
+            if (sg < nQ + 2 * nK) {
+                const bool isV = sg >= nQ + nK;
+                const int row = isV ? (sg - nQ - nK) : (sg - nQ);
+                const int token = row / KVH;
+                const int head = row - token * KVH;
+                const int b = token / L;
+                const int t = token - b * L;
+                constexpr int CKV = KVH * 128;
+                const int first = head * 128 + lane * 4;
+                const device T* x = isV ? vp : kp;
+                const int64_t xs0 = isV ? vp_strides[0] : kp_strides[0];
+                const int64_t xs1 = isV ? vp_strides[1] : kp_strides[1];
+                const int64_t xs2 = isV ? vp_strides[2] : kp_strides[2];
+                const device T* prev = isV ? vprev : kprev;
+                const device float* taps = isV ? vtaps : ktaps;
+                float v[4];
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) {
+                    const int c = first + i;
+                    float acc = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < K; ++j) {
+                        const int r = DYN ? t + K - 1 - j : t + j;
+                        const float window = r < K - 1
+                            ? (HAS_PREV ? static_cast<float>(prev[(int64_t(b) * (K - 1) + r) * CKV + c]) : 0.0f)
+                            : static_cast<float>(x[int64_t(b) * xs0 + int64_t(r - (K - 1)) * xs1 + int64_t(c) * xs2]);
+                        float tap;
+                        if (DYN) {
+                            const device T* dyn = isV ? vdyn : kdyn;
+                            const int64_t ds0 = isV ? vdyn_strides[0] : kdyn_strides[0];
+                            const int64_t ds1 = isV ? vdyn_strides[1] : kdyn_strides[1];
+                            const int64_t ds2 = isV ? vdyn_strides[2] : kdyn_strides[2];
+                            const float s = taps[j * CKV + c];
+                            const float d = static_cast<float>(
+                                dyn[int64_t(b) * ds0 + int64_t(t) * ds1 + int64_t(head * K + j) * ds2]);
+                            tap = s + d;
+                        } else {
+                            tap = taps[c * K + j];
+                        }
+                        const float term = window * tap;
+                        acc = (j == 0) ? term : (acc + term);
+                    }
+                    const float xv = static_cast<float>(x[int64_t(b) * xs0 + int64_t(t) * xs1 + int64_t(c) * xs2]);
+                    const float conv = (acc + xv) / as_type<float>(DIV);
+                    v[i] = static_cast<float>(static_cast<T>(conv));
+                }
+                float total = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) {
+                    const float square = inkling2_pf_materialized(v[i] * v[i], zero);
+                    total = square + total;
+                }
+                total = simd_sum(total);
+                float factor;
+                if (!isV) {
+                    factor = inkling2_pf_clip_factor(total, as_type<float>(KTHR), as_type<float>(CEPS));
+                } else {
+                    const float mean = total * as_type<float>(INV);
+                    const float shifted = mean + as_type<float>(VEPS);
+                    factor = metal::precise::rsqrt(shifted);
+                }
+                const int64_t out = int64_t(token) * CKV + first;
+                device T* dst = isV ? vy : ky;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 4; ++i) {
+                    dst[out + i] = static_cast<T>(v[i] * factor);
+                }
+                if (t == L - 1) {
+                    device T* nxt = isV ? vnext : knext;
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 4; ++i) {
+                        const int c = first + i;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < K - 1; ++r) {
+                            const int q = L + r;
+                            const T carried = q < K - 1
+                                ? (HAS_PREV ? prev[(int64_t(b) * (K - 1) + q) * CKV + c] : T(0))
+                                : x[int64_t(b) * xs0 + int64_t(q - (K - 1)) * xs1 + int64_t(c) * xs2];
+                            nxt[(int64_t(b) * (K - 1) + r) * CKV + c] = carried;
+                        }
+                    }
+                }
+                return;
+            }
+            const int rRow = (sg - (nQ + 2 * nK)) * 32 + lane;
+            if (rRow >= nQ) {
+                return;
+            }
+            const int token = rRow / H;
+            const int head = rRow - token * H;
+            const int b = token / L;
+            const int t = token - b * L;
+            const int64_t base = b * rp_strides[0] + t * rp_strides[1] + head * DREL * rp_strides[2];
+            float rv[DREL];
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < DREL; ++i) {
+                const float xv = static_cast<float>(rp[base + i * rp_strides[2]]);
+                const float sv = static_cast<float>(rs[head * DREL + i]);
+                rv[i] = xv * sv;
+            }
+            float rtotal = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < DREL; ++i) {
+                const float square = inkling2_pf_materialized(rv[i] * rv[i], zero);
+                rtotal = square + rtotal;
+            }
+            const float rfactor =
+                inkling2_pf_clip_factor(rtotal, as_type<float>(RTHR), as_type<float>(CEPS));
+            const int64_t rout = int64_t(token) * (H * DREL) + head * DREL;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < DREL; ++i) {
+                T r = static_cast<T>(rv[i] * rfactor);
+                if (TAU != 0) {
+                    const float scaled = static_cast<float>(r) * tau[TAU == 1 ? t : token];
+                    r = static_cast<T>(scaled);
+                }
+                ry[rout + i] = r;
+            }
+            """#,
+        header: Inkling2ProjectionFusion.header, ensureRowContiguous: false)
 }

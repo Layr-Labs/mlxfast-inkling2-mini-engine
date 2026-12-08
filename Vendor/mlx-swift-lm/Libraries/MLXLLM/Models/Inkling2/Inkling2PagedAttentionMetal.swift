@@ -497,17 +497,20 @@ enum Inkling2PagedAttentionMetal {
             const device T* knew, const device T* vnew, const device int32_t* table, int tlen,
             int qstart, thread const Pages& pages, uint tid)
         {
-            for (int idx = (int)tid; idx < (i1 - i0 + 1) * D; idx += TGT) {
-                const int i = i0 + idx / D;
-                const int e = idx % D;
+            constexpr int D4 = D / 4;
+            for (int idx = (int)tid; idx < (i1 - i0 + 1) * D4; idx += TGT) {
+                const int i = i0 + idx / D4;
+                const int e = (idx % D4) * 4;
                 const int pos = qstart + i;
                 const int entry = table[(pos / S) % tlen];
                 if (!pages.holds(entry)) continue;
                 const int slot = pos % S;
                 const size_t dst = ((size_t)kvh * S + slot) * D + e;
                 const size_t src = (size_t)io_row<TM>(b, kvh, i, KVH, L) * D + e;
-                const_cast<device T*>(pages.key_page(entry))[dst] = knew[src];
-                const_cast<device T*>(pages.value_page(entry))[dst] = vnew[src];
+                *reinterpret_cast<device vec<T, 4>*>(const_cast<device T*>(pages.key_page(entry)) + dst) =
+                    *reinterpret_cast<const device vec<T, 4>*>(knew + src);
+                *reinterpret_cast<device vec<T, 4>*>(const_cast<device T*>(pages.value_page(entry)) + dst) =
+                    *reinterpret_cast<const device vec<T, 4>*>(vnew + src);
             }
         }
 
@@ -955,6 +958,7 @@ enum Inkling2PagedAttentionMetal {
             constexpr int BK = 32;              // keys per tile
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = thread_position_in_threadgroup.x;
             const int L = TM ? q_shape[1] : q_shape[2];
             const int QH = TM ? q_shape[2] : q_shape[1];
             const int KVH = TM ? knew_shape[2] : knew_shape[1];
@@ -976,6 +980,11 @@ enum Inkling2PagedAttentionMetal {
             if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0
                 && thread_position_in_grid.z == 0) {
                 fence[0] = wfence[0] + 1;
+            }
+            if (HAS_WRITE) {
+                ink2::write_new_tokens<T, S, D, 32 * NS, TM>(
+                    b, kvh, KVH, L, i0, i1, knew, vnew, tables + (size_t)b * maxp, tlen, qstart,
+                    pages, tid);
             }
             const int pair0 = (int)sg * 16;
             if (pair0 >= pairs) return;
