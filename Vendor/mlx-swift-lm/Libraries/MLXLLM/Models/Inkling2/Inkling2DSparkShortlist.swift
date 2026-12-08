@@ -18,6 +18,7 @@ public struct Inkling2DSparkShortlist {
     let rows: MLXArray
     /// The same ids as int32, for mapping a position back to its token.
     let tokens: MLXArray
+    let count: Int
     let foldBias: MLXArray
     let foldWeight: MLXArray
     let foldScales: MLXArray
@@ -26,8 +27,11 @@ public struct Inkling2DSparkShortlist {
     let bits: Int
 
     /// `DARKBLOOM_INKLING2_DSPARK_SHORTLIST=0` drafts from the full vocabulary.
-    static let enabled: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SHORTLIST"] != "0"
+    static let enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SHORTLIST"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     /// Listed ids below `limit`, ascending; empty when the bitmap does not decode.
     static func listedTokens(below limit: Int) -> [UInt32] {
@@ -49,36 +53,45 @@ public struct Inkling2DSparkShortlist {
         return ids
     }
 
-    /// Nil unless the folded head is quantized over the vocabulary the list was made for.
+    /// Nil unless the folded head matches the vocabulary the list was made for.
     init?(head: Inkling2DSparkFoldedHead, vocabularySize: Int) {
-        guard vocabularySize == Self.vocabularySize, let fold = head.foldWeightQuantized,
-            fold.wq.dim(0) >= vocabularySize
+        guard vocabularySize == Self.vocabularySize, head.foldBias.dim(0) >= vocabularySize
         else { return nil }
         let ids = Self.listedTokens(below: vocabularySize)
         guard !ids.isEmpty else { return nil }
         let rows = MLXArray(ids, [ids.count])
+        let gatheredBias = take(head.foldBias, rows, axis: 0)
+        if let wq = head.foldWeightQ, let scales = head.foldScalesQ, let biases = head.foldBiasesQ,
+            wq.dim(0) >= vocabularySize
+        {
+            self.foldWeight = take(wq, rows, axis: 0)
+            self.foldScales = take(scales, rows, axis: 0)
+            self.foldBiases = take(biases, rows, axis: 0)
+            self.bits = head.foldBits
+        } else if head.foldWeight.dtype == .bfloat16, head.foldWeight.dim(0) >= vocabularySize {
+            self.foldWeight = take(head.foldWeight, rows, axis: 0)
+            self.foldScales = gatheredBias
+            self.foldBiases = gatheredBias
+            self.bits = 16
+        } else {
+            return nil
+        }
         self.rows = rows
         self.tokens = rows.asType(.int32)
-        self.foldBias = take(head.foldBias, rows, axis: 0)
-        self.foldWeight = take(fold.wq, rows, axis: 0)
-        self.foldScales = take(fold.scales, rows, axis: 0)
-        self.foldBiases = take(fold.biases, rows, axis: 0)
-        self.groupSize = head.foldQuantGroupSize
-        self.bits = head.foldQuantBits
+        self.count = ids.count
+        self.foldBias = gatheredBias
+        self.groupSize = 64
         eval(self.rows, self.tokens, foldBias, foldWeight, foldScales, foldBiases)
     }
 
-    /// Greedy draft ids [B] int32 from the listed base logits [B, M] and the step's latent [B, r].
+    /// Fallback greedy draft ids [B] int32 when custom fused kernels are disabled.
     func draftTokens(base: MLXArray, latent: MLXArray) -> MLXArray {
-        if let fused = Inkling2DSparkModel.foldQ4ArgmaxListed(
-            base: base, foldBias: foldBias, wq: foldWeight, scales: foldScales,
-            biases: foldBiases, latent: latent, tokens: tokens, bits: bits, groupSize: groupSize)
-        {
-            return fused
-        }
-        let product = quantizedMM(
-            latent.asType(foldScales.dtype), foldWeight, scales: foldScales, biases: foldBiases,
-            transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
+        let product =
+            bits == 16
+            ? matmul(latent, foldWeight.transposed())
+            : quantizedMM(
+                latent.asType(foldScales.dtype), foldWeight, scales: foldScales, biases: foldBiases,
+                transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
         let best = argMax(base + (foldBias + product), axis: -1)
         return take(tokens, best, axis: 0)
     }
