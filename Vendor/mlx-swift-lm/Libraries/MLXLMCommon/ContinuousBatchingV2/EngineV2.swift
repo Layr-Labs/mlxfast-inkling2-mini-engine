@@ -304,8 +304,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     nonisolated(unsafe) private static var wiredLimitApplied = false
 
     /// Raises Metal's wired residency budget once per process so model weights
-    /// and active KV pages stay resident across steps without page-in stalls.
-    /// Clamped to min(48 GiB, 80% of maxRecommendedWorkingSetSize) and never
+    /// stay resident across steps without page-in stalls. Clamped to the memory
+    /// active at the first engine build, at most min(48 GiB, 80% of
+    /// maxRecommendedWorkingSetSize), and never
     /// lowers a higher limit already installed; `Memory.clearCache()` still
     /// drains cached buffers to 0.
     private static func ensureMetalWiredResidency() {
@@ -318,7 +319,11 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         guard maxRec > 0 else { return }
         let ceiling = UInt64(48) * 1024 * 1024 * 1024
         let fraction = UInt64(Double(maxRec) * 0.80)
-        let desired = min(ceiling, fraction)
+        // Wire only what is allocated when the first engine is built (the weights).
+        // Past the limit MLX tracks a new buffer but leaves it out of the residency
+        // sets, so the buffers of each timed phase skip the per-buffer set commit.
+        let active = UInt64(max(0, Memory.activeMemory))
+        let desired = min(min(ceiling, fraction), active)
         guard desired > 0, desired <= maxRec else { return }
         var previous: size_t = 0
         let status = mlx_set_wired_limit(&previous, size_t(desired))
