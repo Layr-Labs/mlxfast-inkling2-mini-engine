@@ -1152,9 +1152,14 @@ final class CBv2MTPRoundDriver {
         detachedStates: [(id: CBv2RequestID, state: any CBv2MTPRequestState)] = []
     ) -> CBv2MTPPrelaunchedDraft? {
         guard let draft = prelaunchedDraft else { return nil }
-        if draft.k == k && draft.rowIDs == rowIDs && draft.seedTokens == seedTokens {
+        if draft.k >= k && k > 0 && draft.rowIDs == rowIDs && draft.seedTokens == seedTokens {
             prelaunchedDraft = nil
-            return draft
+            if draft.k == k { return draft }
+            // The plan verifies a prefix of the drafts.
+            return CBv2MTPPrelaunchedDraft(
+                rowIDs: draft.rowIDs, seedTokens: draft.seedTokens, k: k,
+                draftIDs: draft.draftIDs[0..., 0 ..< k],
+                draftSteps: Array(draft.draftSteps.prefix(k)), evalTargets: draft.evalTargets)
         }
         discardPrelaunchedDraft(detachedStates: detachedStates)
         return nil
@@ -1179,6 +1184,15 @@ final class CBv2MTPRoundDriver {
                 }
             }
         }
+    }
+
+    /// The drafter's own verify width for a one-row fixed-depth plan; nil keeps the plan's depth.
+    func plannedVerifyWidth(for id: CBv2RequestID) -> Int? {
+        guard config.fixedDraftTokens != nil,
+            let speculator = drafter as? any CBv2MTPPostVerifySpeculating,
+            let state = assistantStates[id]
+        else { return nil }
+        return speculator.plannedVerifyWidth(requestState: state)
     }
 
     var usesAdaptiveFixedDepth: Bool {

@@ -506,6 +506,14 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
 
     /// Drops any pending speculation so the next round drafts normally.
     func dropSpeculation(requestState: any CBv2MTPRequestState)
+
+    /// How many of the staged round's drafts are worth verifying; nil keeps the planned depth.
+    /// May wait for the staged draft. The answer does not change within a round.
+    func plannedVerifyWidth(requestState: any CBv2MTPRequestState) -> Int?
+}
+
+extension CBv2MTPPostVerifySpeculating {
+    public func plannedVerifyWidth(requestState: any CBv2MTPRequestState) -> Int? { nil }
 }
 
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
