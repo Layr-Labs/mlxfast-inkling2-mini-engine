@@ -1,3 +1,4 @@
+// Derived from submission 4d3a5694-52f3-405d-b91b-61e83a4ccdb6's Inkling2RowExact.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Row-exact projections for Inkling 2 decode and verify steps.
 import Foundation
 import MLX
@@ -120,7 +121,10 @@ enum Inkling2RowExact {
         _ x: MLXArray, transposedWeight w: MLXArray, blockRows: Int? = nil
     ) -> MLXArray {
         let blockRows = blockRows ?? prefillBlockRows
-        guard invariantPrefill else { return MLX.matmul(x, w.T) }
+        if !invariantPrefill {
+            if let y = Inkling2PrefillGEMM.matmulDirect(x, transposedWeight: w) { return y }
+            return MLX.matmul(x, w.T)
+        }
         if let y = Inkling2PrefillGEMM.matmul(x, transposedWeight: w) { return y }
         let shape = x.shape
         let k = shape.last!
