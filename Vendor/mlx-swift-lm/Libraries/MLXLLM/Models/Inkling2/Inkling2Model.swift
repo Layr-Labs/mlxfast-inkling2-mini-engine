@@ -180,9 +180,9 @@ public final class Inkling2TextModel: Module {
         return v > 0 ? GPU.CommandBufferLimits(operations: v, megabytes: 1 << 20) : nil
     }()
 
-    /// Periodic prefill flush cadence: stride (default 6; 0 = single flush at visit 8)
+    /// Periodic prefill flush cadence: stride (default 12; 0 = single flush at visit 8)
     /// and first visit (default 2 when periodic, 8 when single; 0 disables early flushes).
-    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 6)
+    static let prefillEarlyStride: Int = max(0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 12)
     static let prefillEarlyFirst: Int = {
         if let v = envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST") { return max(0, v) }
         return prefillEarlyStride == 0 ? 8 : 2

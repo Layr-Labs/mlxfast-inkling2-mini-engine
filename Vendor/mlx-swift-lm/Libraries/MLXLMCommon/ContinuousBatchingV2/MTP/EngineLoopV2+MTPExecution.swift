@@ -745,6 +745,39 @@ extension EngineLoopV2 {
                 ? rec.request.promptTokens : nil)
     }
 
+    /// `DARKBLOOM_INKLING2_PROMPT_LOOKUP=0` disables n-gram prompt-lookup drafting (default on).
+    static let mtpPromptLookupEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_LOOKUP"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// Suffix length for prompt-lookup proposals; `0` turns lookup off.
+    static let mtpLookupMatch: Int =
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"] ?? "") ?? 3
+    nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
+
+    /// The `k` tokens that followed the most recent earlier occurrence of the
+    /// history's last `mtpLookupMatch` tokens (history = confirmed tokens + carry).
+    static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
+        guard mtpPromptLookupEnabled else { return nil }
+        let n = mtpLookupMatch
+        guard n > 0 else { return nil }
+        var history = confirmed
+        if history.last != carry { history.append(carry) }
+        let end = history.count
+        guard end > n + k else { return nil }
+        var start = end - n - 1
+        while start >= 0 {
+            if start + n + k <= end,
+                history[start ..< start + n].elementsEqual(history[(end - n) ..< end])
+            {
+                return Array(history[(start + n) ..< (start + n + k)])
+            }
+            start -= 1
+        }
+        return nil
+    }
+
     /// Whether a row's block proposals may be coupled: a sampled row outside
     /// any grammar. The round must also use exact target-prefix acceptance
     /// (`mtpCoupledBlockSelection`), where the emitted token is the target's
@@ -1078,6 +1111,19 @@ extension EngineLoopV2 {
                 draftHidden = nextHidden
             }
         }
+        // Prompt lookup: when the request's own history repeats its last few
+        // tokens, propose what followed them instead of the drafter's block.
+        // The target still verifies every proposed token, so commits are unchanged.
+        var lookupHit = false
+        if batch == 1, blockDraftIDs != nil, mtp.config.acceptance == .exact,
+            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            let carry = verifyRows[0].carry,
+            let proposal = Self.mtpPromptLookup(
+                verifyRows[0].rec.tokens, carry: carry.token, k: k)
+        {
+            blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
+            lookupHit = true
+        }
         let draftIDs = blockDraftIDs ?? stacked(draftSteps, axis: 1)
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
@@ -1102,7 +1148,9 @@ extension EngineLoopV2 {
             let state = rowMetadata[0].assistantState,
             let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider
         {
-            rowLimit = provider.verificationRowLimit(for: state)
+            let drafterLimit = provider.verificationRowLimit(for: state)
+            // The drafter's confidence says nothing about a lookup proposal.
+            rowLimit = lookupHit ? Self.mtpLookupRowLimit : drafterLimit
         } else {
             rowLimit = nil
         }
