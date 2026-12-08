@@ -1561,20 +1561,21 @@ if (tid < OUTS * SK) {
     /// and `ss[r]` for all `ROWS` rows in the exact same FMA order.
     private static let gateTailPartialMultiKernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_partial_multi",
-        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2"],
+        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
         outputNames: ["vals", "parts"],
         source: """
             constexpr int NT = 1024;
             constexpr int EPT = (H + NT - 1) / NT;
-            threadgroup float dv[ROWS * RANK];
+            alignas(16) threadgroup float dv[ROWS * RANK];
             const int local = int(thread_index_in_threadgroup);
             const int lane = int(thread_index_in_simdgroup);
             const int part = int(threadgroup_position_in_grid.x);
             const int g = int(threadgroup_position_in_grid.y);
             const int tid = part * TA + local;
+            const int lr = min(ROWS, max(1, liveRows[0]));
             const device GWT* fw = g == 0 ? f0 : g == 1 ? f1 : f2;
             const device GWT* gw = g == 0 ? g0 : g == 1 ? g1 : g2;
-            for (int idx = local; idx < ROWS * RANK; idx += TA) {
+            for (int idx = local; idx < lr * RANK; idx += TA) {
                 const int r = idx / RANK;
                 const int j = idx % RANK;
                 dv[idx] = float(d[size_t(r) * NDT + g * RANK + j]);
@@ -1597,7 +1598,36 @@ if (tid < OUTS * SK) {
                     fl[r] = 0.0f;
                     gl[r] = 0.0f;
                 }
-                if (RANK % 8 == 0) {
+                if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
+                    const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+                    const device uint4* fp = (const device uint4*)(fw + size_t(e) * RANK);
+                    const device uint4* gp = (const device uint4*)(gw + size_t(e) * RANK);
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 fu = fp[c];
+                        const uint4 gu = gp[c];
+                        const float2 f0p = ink2_unpack_pair16<GWT>(fu.x), f1p = ink2_unpack_pair16<GWT>(fu.y);
+                        const float2 f2p = ink2_unpack_pair16<GWT>(fu.z), f3p = ink2_unpack_pair16<GWT>(fu.w);
+                        const float2 g0p = ink2_unpack_pair16<GWT>(gu.x), g1p = ink2_unpack_pair16<GWT>(gu.y);
+                        const float2 g2p = ink2_unpack_pair16<GWT>(gu.z), g3p = ink2_unpack_pair16<GWT>(gu.w);
+                        #pragma unroll
+                        for (int r = 0; r < ROWS; r++) {
+                            if (r < lr) {
+                                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0];
+                                const float4 d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                                float af = fl[r], ag = gl[r];
+                                af = fma(d0.x, f0p.x, af); af = fma(d0.y, f0p.y, af);
+                                af = fma(d0.z, f1p.x, af); af = fma(d0.w, f1p.y, af);
+                                af = fma(d1.x, f2p.x, af); af = fma(d1.y, f2p.y, af);
+                                af = fma(d1.z, f3p.x, af); af = fma(d1.w, f3p.y, af);
+                                ag = fma(d0.x, g0p.x, ag); ag = fma(d0.y, g0p.y, ag);
+                                ag = fma(d0.z, g1p.x, ag); ag = fma(d0.w, g1p.y, ag);
+                                ag = fma(d1.x, g2p.x, ag); ag = fma(d1.y, g2p.y, ag);
+                                ag = fma(d1.z, g3p.x, ag); ag = fma(d1.w, g3p.y, ag);
+                                fl[r] = af; gl[r] = ag;
+                            }
+                        }
+                    }
+                } else if (RANK % 8 == 0) {
                     for (int j0 = 0; j0 < RANK; j0 += 8) {
                         const ink2_v8 fv = ink2_load8<GWT>(fw + size_t(e) * RANK + j0);
                         const ink2_v8 gv = ink2_load8<GWT>(gw + size_t(e) * RANK + j0);
@@ -1607,11 +1637,13 @@ if (tid < OUTS * SK) {
                             gv.lo.x, gv.lo.y, gv.lo.z, gv.lo.w, gv.hi.x, gv.hi.y, gv.hi.z, gv.hi.w};
                         #pragma unroll
                         for (int r = 0; r < ROWS; r++) {
-                            #pragma unroll
-                            for (int j = 0; j < 8; j++) {
-                                const float dval = dv[r * RANK + j0 + j];
-                                fl[r] = fma(dval, fa[j], fl[r]);
-                                gl[r] = fma(dval, ga[j], gl[r]);
+                            if (r < lr) {
+                                #pragma unroll
+                                for (int j = 0; j < 8; j++) {
+                                    const float dval = dv[r * RANK + j0 + j];
+                                    fl[r] = fma(dval, fa[j], fl[r]);
+                                    gl[r] = fma(dval, ga[j], gl[r]);
+                                }
                             }
                         }
                     }
@@ -1621,28 +1653,34 @@ if (tid < OUTS * SK) {
                         const float gval = float(gw[size_t(e) * RANK + j]);
                         #pragma unroll
                         for (int r = 0; r < ROWS; r++) {
-                            const float dval = dv[r * RANK + j];
-                            fl[r] = fma(dval, fval, fl[r]);
-                            gl[r] = fma(dval, gval, gl[r]);
+                            if (r < lr) {
+                                const float dval = dv[r * RANK + j];
+                                fl[r] = fma(dval, fval, fl[r]);
+                                gl[r] = fma(dval, gval, gl[r]);
+                            }
                         }
                     }
                 }
                 #pragma unroll
                 for (int r = 0; r < ROWS; r++) {
-                    const size_t base = (size_t(g) * ROWS + r) * H;
-                    const float h = hg[base + e];
-                    const float mm = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
-                    const float v =
-                        (1.0f - metal::precise::tanh(fl[r])) * h + metal::precise::tanh(gl[r]) * mm;
-                    vals[base + e] = v;
-                    ss[r] = fma(v, v, ss[r]);
+                    if (r < lr) {
+                        const size_t base = (size_t(g) * ROWS + r) * H;
+                        const float h = hg[base + e];
+                        const float mm = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                        const float v =
+                            (1.0f - metal::precise::tanh(fl[r])) * h + metal::precise::tanh(gl[r]) * mm;
+                        vals[base + e] = v;
+                        ss[r] = fma(v, v, ss[r]);
+                    }
                 }
             }
             #pragma unroll
             for (int r = 0; r < ROWS; r++) {
-                const float total = ink2_simd_total(ss[r]);
-                if (lane == 0) {
-                    parts[(size_t(g) * ROWS + r) * 32 + tid / 32] = total;
+                if (r < lr) {
+                    const float total = ink2_simd_total(ss[r]);
+                    if (lane == 0) {
+                        parts[(size_t(g) * ROWS + r) * 32 + tid / 32] = total;
+                    }
                 }
             }
             """,
@@ -2830,7 +2868,7 @@ extension Inkling2Kernels {
                 gateTailPartialMultiKernel.prepare(
                     template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows)],
                     grid: (1024, nn, 1), threadGroup: (ta, 1, 1), outputShapes: [[nn, rows, hidden], [nn, rows, 32]], outputDTypes: [.float32, .float32])
-            }(args)
+            }(args + [liveRowsScalar(allowSkip: rows > 1)])
         }
         let ta = gateTailThreads
         var key = LaunchKey(kernel: 31, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows)
@@ -3222,7 +3260,11 @@ extension Inkling2Kernels {
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: true, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
                 epsParams: prep.epsParams, launchCache: lc)
-            if rows > 1, let flatNormed = messageGatesFlatAndScale(
+            let useTailTransformed = (rows == 1)
+                || (rows <= Inkling2BytesProjection.maxRows && Inkling2BytesProjection.active
+                    && Inkling2Kernels.narrowOperands && dtype == .bfloat16
+                    && Inkling2Diagnostics.section == nil && prep.projDistinct != nil)
+            if !useTailTransformed, rows > 1, let flatNormed = messageGatesFlatAndScale(
                 gateModules, pre: fusedDown == nil ? prepOut[0] : nil, down: fusedDown?[1],
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
@@ -3235,7 +3277,7 @@ extension Inkling2Kernels {
                     hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG, launchCache: lc)
                 else { return nil }
-                if rows == 1 { tailInputs = (partial, prep.tailNorms); normed = partial[0] }
+                if useTailTransformed { tailInputs = (partial, prep.tailNorms); normed = partial[0] }
                 else { normed = gateTailScale(partial, norms: prep.tailNorms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) }
             }
         } else {

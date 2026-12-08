@@ -30,10 +30,21 @@ template <typename T, int N_READS = RMS_N_READS>
   float thread_x[N_READS];
   x += gid * size_t(axis_size) + lid * N_READS;
   w += w_stride * lid * N_READS;
+  const bool vec_x = (axis_size % N_READS == 0) &&
+      ((reinterpret_cast<uintptr_t>(x) & (alignof(vec<T, N_READS>) - 1)) == 0);
   if (lid * N_READS + N_READS <= axis_size) {
-    for (int i = 0; i < N_READS; i++) {
-      thread_x[i] = x[i];
-      acc += thread_x[i] * thread_x[i];
+    if (vec_x) {
+      const vec<T, N_READS> xv =
+          *reinterpret_cast<const device vec<T, N_READS>*>(x);
+      for (int i = 0; i < N_READS; i++) {
+        thread_x[i] = xv[i];
+        acc += thread_x[i] * thread_x[i];
+      }
+    } else {
+      for (int i = 0; i < N_READS; i++) {
+        thread_x[i] = x[i];
+        acc += thread_x[i] * thread_x[i];
+      }
     }
   } else {
     for (int i = 0; i < N_READS; i++) {
@@ -65,16 +76,28 @@ template <typename T, int N_READS = RMS_N_READS>
 
   // Write the outputs using cached x values
   out += gid * size_t(axis_size) + lid * N_READS;
+  const float inv_mean = local_inv_mean[0];
+  const bool vec_out = (w_stride == 1) && (axis_size % N_READS == 0) &&
+      ((reinterpret_cast<uintptr_t>(out) & (alignof(vec<T, N_READS>) - 1)) == 0) &&
+      ((reinterpret_cast<uintptr_t>(w) & (alignof(vec<T, N_READS>) - 1)) == 0);
   if (lid * N_READS + N_READS <= axis_size) {
-    for (int i = 0; i < N_READS; i++) {
-      out[i] =
-          w[w_stride * i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+    if (vec_out) {
+      const vec<T, N_READS> wv =
+          *reinterpret_cast<const device vec<T, N_READS>*>(w);
+      vec<T, N_READS> ov;
+      for (int i = 0; i < N_READS; i++) {
+        ov[i] = wv[i] * static_cast<T>(thread_x[i] * inv_mean);
+      }
+      *reinterpret_cast<device vec<T, N_READS>*>(out) = ov;
+    } else {
+      for (int i = 0; i < N_READS; i++) {
+        out[i] = w[w_stride * i] * static_cast<T>(thread_x[i] * inv_mean);
+      }
     }
   } else {
     for (int i = 0; i < N_READS; i++) {
       if ((lid * N_READS + i) < axis_size) {
-        out[i] =
-            w[w_stride * i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+        out[i] = w[w_stride * i] * static_cast<T>(thread_x[i] * inv_mean);
       }
     }
   }
@@ -100,11 +123,22 @@ template <typename T, int N_READS = RMS_N_READS>
   float acc = 0;
   x += gid * size_t(axis_size) + lid * N_READS;
   w += w_stride * lid * N_READS;
+  const bool vec_x = (axis_size % N_READS == 0) &&
+      ((reinterpret_cast<uintptr_t>(x) & (alignof(vec<T, N_READS>) - 1)) == 0);
   for (uint r = 0; r < axis_size; r += lsize * N_READS) {
     if (r + lid * N_READS + N_READS <= axis_size) {
-      for (int i = 0; i < N_READS; i++) {
-        float xi = x[i + r];
-        acc += xi * xi;
+      if (vec_x) {
+        const vec<T, N_READS> xv =
+            *reinterpret_cast<const device vec<T, N_READS>*>(x + r);
+        for (int i = 0; i < N_READS; i++) {
+          float xi = xv[i];
+          acc += xi * xi;
+        }
+      } else {
+        for (int i = 0; i < N_READS; i++) {
+          float xi = x[i + r];
+          acc += xi * xi;
+        }
       }
     } else {
       for (int i = 0; i < N_READS; i++) {
@@ -139,17 +173,34 @@ template <typename T, int N_READS = RMS_N_READS>
 
   // Write the outputs
   out += gid * size_t(axis_size) + lid * N_READS;
+  const float inv_mean = local_inv_mean[0];
+  const bool vec_out = (w_stride == 1) && (axis_size % N_READS == 0) &&
+      ((reinterpret_cast<uintptr_t>(x) & (alignof(vec<T, N_READS>) - 1)) == 0) &&
+      ((reinterpret_cast<uintptr_t>(out) & (alignof(vec<T, N_READS>) - 1)) == 0) &&
+      ((reinterpret_cast<uintptr_t>(w) & (alignof(vec<T, N_READS>) - 1)) == 0);
   for (uint r = 0; r < axis_size; r += lsize * N_READS) {
     if (r + lid * N_READS + N_READS <= axis_size) {
-      for (int i = 0; i < N_READS; i++) {
-        out[r + i] = w[w_stride * (i + r)] *
-            static_cast<T>(x[r + i] * local_inv_mean[0]);
+      if (vec_out) {
+        const vec<T, N_READS> xv =
+            *reinterpret_cast<const device vec<T, N_READS>*>(x + r);
+        const vec<T, N_READS> wv =
+            *reinterpret_cast<const device vec<T, N_READS>*>(w + r);
+        vec<T, N_READS> ov;
+        for (int i = 0; i < N_READS; i++) {
+          ov[i] = wv[i] * static_cast<T>(xv[i] * inv_mean);
+        }
+        *reinterpret_cast<device vec<T, N_READS>*>(out + r) = ov;
+      } else {
+        for (int i = 0; i < N_READS; i++) {
+          out[r + i] = w[w_stride * (i + r)] *
+              static_cast<T>(x[r + i] * inv_mean);
+        }
       }
     } else {
       for (int i = 0; i < N_READS; i++) {
         if ((r + lid * N_READS + i) < axis_size) {
           out[r + i] = w[w_stride * (i + r)] *
-              static_cast<T>(x[r + i] * local_inv_mean[0]);
+              static_cast<T>(x[r + i] * inv_mean);
         }
       }
     }

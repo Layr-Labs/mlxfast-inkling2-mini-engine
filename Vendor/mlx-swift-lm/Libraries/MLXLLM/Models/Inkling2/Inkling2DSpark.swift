@@ -1485,6 +1485,7 @@ public final class Inkling2DSparkModel: Module {
         const int fn = (((int(lane) / 4) & 2) * 2) + ((int(lane) % 2) * 2);
         const device bfloat16_t* qRowPtr = q + (size_t(qh) * uint(Q_ROWS) + uint(min(fm, Q_ROWS - 1))) * uint(D) + dh * 64u + uint(fn);
         threadgroup bfloat16_t tgKV[BK * D];
+        threadgroup bfloat16_t tgP[GQA * BLOCK * BK];
         threadgroup float tgS[2 * GQA * BLOCK * BK], tgM[GQA * BLOCK], tgL[GQA * BLOCK], tgAlpha[GQA * BLOCK];
         if (dh == 0u && lane < uint(BLOCK)) { tgM[qIdx * BLOCK + lane] = -INFINITY; tgL[qIdx * BLOCK + lane] = 0.0f; }
         const size_t ctxOffH = size_t(kvh) * cap * D, blkOffH = size_t(kvh) * BLOCK * D;
@@ -1535,32 +1536,26 @@ public final class Inkling2DSparkModel: Module {
                 }
                 *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
             }
-            threadgroup bfloat16_t* myP = reinterpret_cast<threadgroup bfloat16_t*>(tgS + qIdx * BLOCK * BK);
-            if (dh == 0u) {
+            threadgroup bfloat16_t* myP = tgP + qIdx * BLOCK * BK;
+            {
                 threadgroup float* sLo = tgS + qIdx * BLOCK * BK;
                 threadgroup float* sHi = tgS + (GQA + qIdx) * BLOCK * BK;
-                const uint row = lane >> 2;
-                const int c0 = int((lane & 3u) << 2);
+                const uint row = dh * 4u + (lane >> 3);
+                const int c0 = int((lane & 7u) << 1);
                 const bool liveR = (Q_ROWS == 8) || (row < uint(Q_ROWS));
                 const float sv0 = (liveR && c0 + 0 < tileLen) ? ((sLo[row * BK + c0 + 0] + sHi[row * BK + c0 + 0]) * scale) : -INFINITY;
                 const float sv1 = (liveR && c0 + 1 < tileLen) ? ((sLo[row * BK + c0 + 1] + sHi[row * BK + c0 + 1]) * scale) : -INFINITY;
-                const float sv2 = (liveR && c0 + 2 < tileLen) ? ((sLo[row * BK + c0 + 2] + sHi[row * BK + c0 + 2]) * scale) : -INFINITY;
-                const float sv3 = (liveR && c0 + 3 < tileLen) ? ((sLo[row * BK + c0 + 3] + sHi[row * BK + c0 + 3]) * scale) : -INFINITY;
-                float rmax = max(max(sv0, sv1), max(sv2, sv3));
-                rmax = max(rmax, simd_shuffle_xor(rmax, 1)); rmax = max(rmax, simd_shuffle_xor(rmax, 2));
+                float rmax = max(sv0, sv1);
+                rmax = max(rmax, simd_shuffle_xor(rmax, 1)); rmax = max(rmax, simd_shuffle_xor(rmax, 2)); rmax = max(rmax, simd_shuffle_xor(rmax, 4));
                 const float mOld = tgM[qIdx * BLOCK + row], mNew = max(mOld, rmax);
                 const float alpha = (mOld == -INFINITY || !isfinite(mNew)) ? 0.0f : exp(mOld - mNew);
                 const bool okM = liveR && isfinite(mNew);
                 const float pv0 = (c0 + 0 < tileLen && okM) ? exp(sv0 - mNew) : 0.0f;
                 const float pv1 = (c0 + 1 < tileLen && okM) ? exp(sv1 - mNew) : 0.0f;
-                const float pv2 = (c0 + 2 < tileLen && okM) ? exp(sv2 - mNew) : 0.0f;
-                const float pv3 = (c0 + 3 < tileLen && okM) ? exp(sv3 - mNew) : 0.0f;
-                simdgroup_barrier(mem_flags::mem_threadgroup);
                 myP[row * BK + c0 + 0] = static_cast<bfloat16_t>(pv0); myP[row * BK + c0 + 1] = static_cast<bfloat16_t>(pv1);
-                myP[row * BK + c0 + 2] = static_cast<bfloat16_t>(pv2); myP[row * BK + c0 + 3] = static_cast<bfloat16_t>(pv3);
-                float rsum = (pv0 + pv1) + (pv2 + pv3);
-                rsum += simd_shuffle_xor(rsum, 1); rsum += simd_shuffle_xor(rsum, 2);
-                if ((lane & 3u) == 0u) {
+                float rsum = pv0 + pv1;
+                rsum += simd_shuffle_xor(rsum, 1); rsum += simd_shuffle_xor(rsum, 2); rsum += simd_shuffle_xor(rsum, 4);
+                if ((lane & 7u) == 0u) {
                     tgM[qIdx * BLOCK + row] = mNew; tgL[qIdx * BLOCK + row] = tgL[qIdx * BLOCK + row] * alpha + rsum;
                     tgAlpha[qIdx * BLOCK + row] = alpha;
                 }
@@ -1575,7 +1570,9 @@ public final class Inkling2DSparkModel: Module {
                 simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi);
             SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
             #undef SACC
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t0 + BK < tEnd) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
         device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * uint(Q_ROWS) * uint(D) + dh * 64u;
         if constexpr (Q_ROWS == 8) {

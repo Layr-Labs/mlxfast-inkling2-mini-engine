@@ -103,11 +103,17 @@ enum Inkling2MoEPrefill {
     static let smallDownTile = Tile(
         rows: 64, columns: 32, depth: 64, rowGroups: 4, columnGroups: 1, padding: 16)
 
+    /// `M <= 768` NAX tile (`BM = 64, BN = 128, BK = 32`, `2x4` simdgroups, `EXACT1 = true`):
+    /// keeps all NAX simdgroups active on `~32`-pair experts with 2x activation reuse.
+    static let mediumTile = Tile(
+        rows: 64, columns: 128, depth: 32, rowGroups: 2, columnGroups: 4, padding: 16)
+
     /// Selects the tile for a prefill call: honors `tileOverride` and
-    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `adaptiveTile`.
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `mediumTile` for `M <= 768`
+    /// and `adaptiveTile` for larger batches.
     static func tileFor(rows: Int, topK: Int, experts: Int) -> Tile {
         if let explicit = tileOverride ?? envTile { return explicit }
-        return adaptiveTile
+        return rows <= 768 ? mediumTile : adaptiveTile
     }
 
     /// One expert bank as the kernels read it.

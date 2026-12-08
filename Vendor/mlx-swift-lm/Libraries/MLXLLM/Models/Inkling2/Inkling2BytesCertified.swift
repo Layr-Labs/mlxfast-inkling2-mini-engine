@@ -433,6 +433,25 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             simdgroup_multiply_accumulate(part, A2, B2, part);
             simdgroup_multiply_accumulate(part, A3, B3, part);
         }
+        static inline __attribute__((always_inline)) ushort ink2_cert_shuf_lane(uint baseLane, int row) {
+            return ushort(baseLane | uint((row & 2) << 2) | uint(row & 1));
+        }
+        template <typename T>
+        static inline __attribute__((always_inline)) void ink2_mma_b4_vecs(
+            thread simdgroup_float8x8& part,
+            simdgroup_matrix<T, 8, 8> A0, simdgroup_matrix<T, 8, 8> A1,
+            simdgroup_matrix<T, 8, 8> A2, simdgroup_matrix<T, 8, 8> A3,
+            vec<T, 4> ub, vec<T, 4> vb) {
+            simdgroup_matrix<T, 8, 8> B0, B1, B2, B3;
+            B0.thread_elements()[0] = ub.x; B0.thread_elements()[1] = vb.x;
+            B1.thread_elements()[0] = ub.y; B1.thread_elements()[1] = vb.y;
+            B2.thread_elements()[0] = ub.z; B2.thread_elements()[1] = vb.z;
+            B3.thread_elements()[0] = ub.w; B3.thread_elements()[1] = vb.w;
+            simdgroup_multiply_accumulate(part, A0, B0, part);
+            simdgroup_multiply_accumulate(part, A1, B1, part);
+            simdgroup_multiply_accumulate(part, A2, B2, part);
+            simdgroup_multiply_accumulate(part, A3, B3, part);
+        }
         static inline __attribute__((always_inline)) float ink2_dot_u32_f16(uint u, float4 xv0, float4 xv1) {
             const half4 w0 = half4(INK2_LM16_F16[u & 15u], INK2_LM16_F16[(u >> 4) & 15u],
                                    INK2_LM16_F16[(u >> 8) & 15u], INK2_LM16_F16[(u >> 12) & 15u]);
@@ -1676,6 +1695,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         const int fm = (qid & 4) + ((int(lane) / 2) % 4);
         const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
         const uint sh = uint(fm & 1) * 16u;
+        const int sub = fn >> 1, xoff = (fm >> 1) * 8;
+        const uint xShufBase = uint(min(sub, R - 1)) * uint(K) + uint(xoff);
+        const uint baseLane = lane & ~9u;
+        const ushort s0L = ink2_cert_shuf_lane(baseLane, min(fn, R - 1));
+        const ushort s1L = ink2_cert_shuf_lane(baseLane, min(fn + 1, R - 1));
         uint xo[2 * RB];
         #pragma unroll
         for (int t = 0; t < RB; t++) {
@@ -1717,11 +1741,19 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                         A2.thread_elements()[0] = as_type<T>(ushort(aw.z)); A2.thread_elements()[1] = as_type<T>(ushort(aw.z >> 16));
                         A3.thread_elements()[0] = as_type<T>(ushort(aw.w)); A3.thread_elements()[1] = as_type<T>(ushort(aw.w >> 16));
                         const int kx = (s + u * SK) * 32 + (fm / 2) * 8;
-                        #pragma unroll
-                        for (int t = 0; t < RB; t++) {
-                            const uint4 ux = *((const device uint4*)(x + xo[2 * t] + kx));
-                            const uint4 vx = *((const device uint4*)(x + xo[2 * t + 1] + kx));
-                            ink2_mma_b4(acc[t], A0, A1, A2, A3, ux, vx, sh);
+                        if constexpr (SHUF && RB == 1) {
+                            const uint4 xw = *((const device uint4*)(x + xShufBase + uint((s + u * SK) * 32)));
+                            const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                            const vec<T, 4> ub = as_type<vec<T, 4>>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
+                            const vec<T, 4> vb = as_type<vec<T, 4>>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
+                            ink2_mma_b4_vecs<T>(acc[0], A0, A1, A2, A3, ub, vb);
+                        } else {
+                            #pragma unroll
+                            for (int t = 0; t < RB; t++) {
+                                const uint4 ux = *((const device uint4*)(x + xo[2 * t] + kx));
+                                const uint4 vx = *((const device uint4*)(x + xo[2 * t + 1] + kx));
+                                ink2_mma_b4(acc[t], A0, A1, A2, A3, ux, vx, sh);
+                            }
                         }
                     }
                 }
@@ -1734,17 +1766,26 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 A2.thread_elements()[0] = as_type<T>(ushort(aw.z)); A2.thread_elements()[1] = as_type<T>(ushort(aw.z >> 16));
                 A3.thread_elements()[0] = as_type<T>(ushort(aw.w)); A3.thread_elements()[1] = as_type<T>(ushort(aw.w >> 16));
                 const int kx = s * 32 + (fm / 2) * 8;
-                #pragma unroll
-                for (int t = 0; t < RB; t++) {
-                    const uint4 ux = *((const device uint4*)(x + xo[2 * t] + kx));
-                    const uint4 vx = *((const device uint4*)(x + xo[2 * t + 1] + kx));
-                    ink2_mma_b4(acc[t], A0, A1, A2, A3, ux, vx, sh);
+                if constexpr (SHUF && RB == 1) {
+                    const uint4 xw = *((const device uint4*)(x + xShufBase + uint(s * 32)));
+                    const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                    const vec<T, 4> ub = as_type<vec<T, 4>>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
+                    const vec<T, 4> vb = as_type<vec<T, 4>>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
+                    ink2_mma_b4_vecs<T>(acc[0], A0, A1, A2, A3, ub, vb);
+                } else {
+                    #pragma unroll
+                    for (int t = 0; t < RB; t++) {
+                        const uint4 ux = *((const device uint4*)(x + xo[2 * t] + kx));
+                        const uint4 vx = *((const device uint4*)(x + xo[2 * t + 1] + kx));
+                        ink2_mma_b4(acc[t], A0, A1, A2, A3, ux, vx, sh);
+                    }
                 }
             }
             #pragma unroll
             for (int t = 0; t < RB; t++) simdgroup_store(acc[t], mine + t * 64, 8);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int e = int(tid); e < cols * 8; e += NT) {
+            const int endE = SHUF ? (R * 8) : (cols * 8);
+            for (int e = int(tid); e < endE; e += NT) {
                 const int nl = e & 7, c = e >> 3;
                 float f = -INFINITY; uint j = 0xFFFFFFFFu, nn = 0xFFFFFFFFu;
                 if (c < R && nl < valid) {
@@ -2022,6 +2063,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 template: [
                     ("T", DType.bfloat16), ("K", columns), ("N", rows), ("RB", rb),
                     ("SK", sk), ("TILEGROUPS", Self.exactThreadgroups), ("HAS_LIVE_ROWS", hasLR),
+                    ("SHUF", r <= 4),
                 ],
                 grid: (Self.exactThreadgroups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[r], [r], [2]], outputDTypes: [.int32, .int32, .uint32])

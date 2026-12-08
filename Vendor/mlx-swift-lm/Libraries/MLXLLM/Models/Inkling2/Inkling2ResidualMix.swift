@@ -297,52 +297,104 @@ if (q+1<NQ) threadgroup_barrier(mem_flags::mem_threadgroup);
         )
     }
 
-    /// Single-launch factored loop messages for an entire pass (`1` launch vs `12` `residual_mix_s2`,
-    /// 0-ULP bit-identical to `make(states: 2)` `T=256, SIMDS=8, PER=9`).
+    /// Tiled factored loop messages (`BM = 16/32`, `T = 288` = 9 simdgroups, 128-bit `uint4`/`float4`
+    /// loads, `QB = 4` query blocking): 16x-32x less `queries` DRAM traffic vs `BM = 1`.
     private static let prepareLoopMsgsKernel = MLXFast.metalKernel(
         name: "inkling2_prepare_loop_msgs",
         inputNames: ["s0", "s1", "queries"], outputNames: ["inv0", "inv1", "out_w"],
         source: #"""
-constexpr int T=256, PER=(H+T-1)/T, SIMDS=T/32;
-constexpr float EPS=1e-6f; const float SCALE=1.0f/sqrt(float(H));
-threadgroup float stat[2*SIMDS], partial[NQ*2*SIMDS];
-const int row=int(threadgroup_position_in_grid.y), M=int(threadgroups_per_grid.y);
-const uint tid=thread_position_in_threadgroup.x;
-const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
-const size_t base=size_t(row)*H;
-float v0[PER], v1[PER]; float ss0=0.0f, ss1=0.0f;
-for (int j=0; j<PER; ++j) {
-    const int h=int(tid)+j*T;
-    const float a=h<H?float(s0[base+h]):0.0f, b=h<H?float(s1[base+h]):0.0f;
-    v0[j]=a; ss0=fma(a,a,ss0); v1[j]=b; ss1=fma(b,b,ss1);
-}
-ss0=simd_sum(ss0); ss1=simd_sum(ss1);
-if (lane==0) { stat[simd]=ss0; stat[SIMDS+simd]=ss1; }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float tot0=0.0f, tot1=0.0f;
-for (int g=0; g<SIMDS; ++g) { tot0+=stat[g]; tot1+=stat[SIMDS+g]; }
-const float is0=rsqrt(tot0/float(H)+EPS), is1=rsqrt(tot1/float(H)+EPS);
-if (tid==0) { inv0[row]=is0; inv1[row]=is1; }
-for (int j=0; j<PER; ++j) { v0[j]*=is0; v1[j]*=is1; }
-_Pragma("clang loop unroll(disable)")
-for (int q=0; q<NQ; ++q) {
-    float a0=0.0f, a1=0.0f;
-    for (int j=0; j<PER; ++j) {
-        const int h=int(tid)+j*T; const float qv=h<H?queries[size_t(q)*H+h]:0.0f;
-        a0=fma(v0[j],qv,a0); a1=fma(v1[j],qv,a1);
+constexpr int T = 288, SIMDS = 9, H8 = H / 8, H4 = H / 4;
+constexpr float EPS = 1e-6f;
+const float SCALE = 1.0f / sqrt(float(H));
+threadgroup float tgStat[BM * 2 * SIMDS], tgInv0[BM], tgInv1[BM];
+threadgroup float tgRed[BM * 8 * SIMDS];
+const int r0 = int(threadgroup_position_in_grid.y) * BM, M = int(s0_shape[0]);
+const int count = min(BM, M - r0);
+const uint tid = thread_position_in_threadgroup.x;
+const uint lane = thread_index_in_simdgroup, simd = simdgroup_index_in_threadgroup;
+const device uint4* s0_4 = (const device uint4*)s0;
+const device uint4* s1_4 = (const device uint4*)s1;
+const device float4* q4 = (const device float4*)queries;
+for (int m = 0; m < count; ++m) {
+    const size_t row8 = size_t(r0 + m) * H8 + tid;
+    const uint4 u0 = s0_4[row8], u1 = s1_4[row8];
+    const bfloat2 a0 = as_type<bfloat2>(u0.x), a1 = as_type<bfloat2>(u0.y);
+    const bfloat2 a2 = as_type<bfloat2>(u0.z), a3 = as_type<bfloat2>(u0.w);
+    const bfloat2 b0 = as_type<bfloat2>(u1.x), b1 = as_type<bfloat2>(u1.y);
+    const bfloat2 b2 = as_type<bfloat2>(u1.z), b3 = as_type<bfloat2>(u1.w);
+    const float4 v0a = float4(float(a0.x), float(a0.y), float(a1.x), float(a1.y));
+    const float4 v0b = float4(float(a2.x), float(a2.y), float(a3.x), float(a3.y));
+    const float4 v1a = float4(float(b0.x), float(b0.y), float(b1.x), float(b1.y));
+    const float4 v1b = float4(float(b2.x), float(b2.y), float(b3.x), float(b3.y));
+    const float ss0 = simd_sum(dot(v0a, v0a) + dot(v0b, v0b));
+    const float ss1 = simd_sum(dot(v1a, v1a) + dot(v1b, v1b));
+    if (lane == 0u) {
+        tgStat[(m * 2 + 0) * SIMDS + simd] = ss0;
+        tgStat[(m * 2 + 1) * SIMDS + simd] = ss1;
     }
-    a0=simd_sum(a0); a1=simd_sum(a1);
-    if (lane==0) { partial[(q*2+0)*SIMDS+simd]=a0; partial[(q*2+1)*SIMDS+simd]=a1; }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-if (int(tid)<NQ) {
-    float sc0=0.0f, sc1=0.0f;
-    for (int g=0; g<SIMDS; ++g) { sc0+=partial[(tid*2+0)*SIMDS+g]; sc1+=partial[(tid*2+1)*SIMDS+g]; }
-    sc0*=SCALE; sc1*=SCALE; const float top=max(sc0,sc1);
-    sc0=exp(sc0-top); sc1=exp(sc1-top); const float sm=sc0+sc1;
-    const int lay=int(tid)>>2, qq=int(tid)&3;
-    const size_t o=((size_t(lay)*M+row)*4+qq)*2;
-    out_w[o+0]=sc0/sm; out_w[o+1]=sc1/sm;
+if (int(tid) < count) {
+    const int m = int(tid);
+    float t0 = 0.0f, t1 = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < SIMDS; ++g) {
+        t0 += tgStat[(m * 2 + 0) * SIMDS + g];
+        t1 += tgStat[(m * 2 + 1) * SIMDS + g];
+    }
+    const float is0 = rsqrt(t0 / float(H) + EPS), is1 = rsqrt(t1 / float(H) + EPS);
+    tgInv0[m] = is0; tgInv1[m] = is1;
+    inv0[r0 + m] = is0; inv1[r0 + m] = is1;
+}
+for (int q0 = 0; q0 < NQ; q0 += 4) {
+    float4 qA[4], qB[4];
+    #pragma unroll
+    for (int qq = 0; qq < 4; ++qq) {
+        const size_t qoff = size_t(q0 + qq) * H4 + tid * 2u;
+        qA[qq] = q4[qoff];
+        qB[qq] = q4[qoff + 1u];
+    }
+    for (int m = 0; m < count; ++m) {
+        const size_t row8 = size_t(r0 + m) * H8 + tid;
+        const uint4 u0 = s0_4[row8], u1 = s1_4[row8];
+        const bfloat2 a0 = as_type<bfloat2>(u0.x), a1 = as_type<bfloat2>(u0.y);
+        const bfloat2 a2 = as_type<bfloat2>(u0.z), a3 = as_type<bfloat2>(u0.w);
+        const bfloat2 b0 = as_type<bfloat2>(u1.x), b1 = as_type<bfloat2>(u1.y);
+        const bfloat2 b2 = as_type<bfloat2>(u1.z), b3 = as_type<bfloat2>(u1.w);
+        const float4 v0a = float4(float(a0.x), float(a0.y), float(a1.x), float(a1.y));
+        const float4 v0b = float4(float(a2.x), float(a2.y), float(a3.x), float(a3.y));
+        const float4 v1a = float4(float(b0.x), float(b0.y), float(b1.x), float(b1.y));
+        const float4 v1b = float4(float(b2.x), float(b2.y), float(b3.x), float(b3.y));
+        #pragma unroll
+        for (int qq = 0; qq < 4; ++qq) {
+            const float d0 = simd_sum(dot(v0a, qA[qq]) + dot(v0b, qB[qq]));
+            const float d1 = simd_sum(dot(v1a, qA[qq]) + dot(v1b, qB[qq]));
+            if (lane == 0u) {
+                tgRed[(m * 8 + qq * 2 + 0) * SIMDS + simd] = d0;
+                tgRed[(m * 8 + qq * 2 + 1) * SIMDS + simd] = d1;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int lay = q0 >> 2;
+    if (int(tid) < count * 4) {
+        const int m = int(tid) >> 2, qq = int(tid) & 3;
+        float sc0 = 0.0f, sc1 = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < SIMDS; ++g) {
+            sc0 += tgRed[(m * 8 + qq * 2 + 0) * SIMDS + g];
+            sc1 += tgRed[(m * 8 + qq * 2 + 1) * SIMDS + g];
+        }
+        sc0 *= tgInv0[m] * SCALE;
+        sc1 *= tgInv1[m] * SCALE;
+        const float top = max(sc0, sc1);
+        sc0 = exp(sc0 - top); sc1 = exp(sc1 - top);
+        const float sm = sc0 + sc1;
+        const size_t o = ((size_t(lay) * M + (r0 + m)) * 4 + qq) * 2;
+        out_w[o + 0] = sc0 / sm;
+        out_w[o + 1] = sc1 / sm;
+    }
+    if (q0 + 4 < NQ) threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 """#,
         ensureRowContiguous: true
@@ -357,13 +409,14 @@ if (int(tid)<NQ) {
         else { return nil }
         let loopLayers = queries.dim(0), rows = s0.dim(1), hidden = s0.dim(2)
         let nq = loopLayers * 4
-        guard hidden == 2304, rows >= 32, nq <= maximumQueries, queries.dim(2) == hidden else { return nil }
+        guard hidden == 2304, rows >= 32, nq <= maximumQueries, nq % 4 == 0, queries.dim(2) == hidden else { return nil }
+        let bm = rows >= 512 ? 32 : 16
         let s0Flat = s0.squeezed(axis: 0), s1Flat = s1.squeezed(axis: 0)
-        let key = LaunchKey(kind: 20, states: 2, rows: rows, hidden: hidden, count: nq, outType: .float32, weightType: .bfloat16, epsBits: 0)
+        let key = LaunchKey(kind: 20, states: bm, rows: rows, hidden: hidden, count: nq, outType: .float32, weightType: .bfloat16, epsBits: 0)
         let launch = kernels.launch(key) {
             prepareLoopMsgsKernel.prepare(
-                template: [("H", hidden), ("NQ", nq)],
-                grid: (threads, rows, 1), threadGroup: (threads, 1, 1),
+                template: [("H", hidden), ("NQ", nq), ("BM", bm)],
+                grid: (288, (rows + bm - 1) / bm, 1), threadGroup: (288, 1, 1),
                 outputShapes: [[rows], [rows], [loopLayers, rows, 4, 2]],
                 outputDTypes: [.float32, .float32, .float32])
         }
@@ -627,39 +680,45 @@ if (i<H) { op[i]=static_cast<OutT>(xh[j]*ih); op[H+i]=static_cast<OutT>(xm[j]*im
         return (o[0].reshaped(1, l, 2 * hidden), o[1].reshaped(1, l, 2 * hidden), o[2].reshaped(1, l, 2 * hidden))
     }
 
-    /// 0-ULP bit-identical `T=256, SIMDS=8, PER=9` gate input reading factored `(s0, s1, inv0, inv1, mw)` directly
-    /// (4x less message DRAM traffic than reading `[M, 4, H]` FP32, 0 B spill on `g17s` & `g15d`).
+    /// Vectorized (`T = 288`, `9` simdgroups, 128-bit `uint4`/`float4` loads & stores) gate input
+    /// reading factored `(s0, s1, inv0, inv1, mw)` directly.
     private static let kernelFactored1 = MLXFast.metalKernel(
         name: "inkling2_gate_input_fact1",
         inputNames: ["h", "s0", "s1", "inv0", "inv1", "mw"], outputNames: ["out"],
         source: #"""
-constexpr int T=256, PER=(H+T-1)/T, SIMDS=T/32;
-threadgroup float stat[2*SIMDS];
-const uint row=threadgroup_position_in_grid.y, tid=thread_position_in_threadgroup.x;
-const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
-const size_t base=size_t(row)*H, ob=size_t(row)*2*H;
-const float i0=inv0[row], i1=inv1[row], w0=mw[(row*4+QIDX)*2+0], w1=mw[(row*4+QIDX)*2+1];
-float xh[PER], xm[PER]; float sh=0.0f, sm=0.0f;
-for (int j=0; j<PER; ++j) {
-    const int i=int(tid)+j*T;
-    const float hv=i<H?h[base+i]:0.0f;
-    float mv=0.0f;
-    if (i<H) {
-        const float v0=float(s0[base+i])*i0, v1=float(s1[base+i])*i1;
-        mv=fma(w0,v0,mv); mv=fma(w1,v1,mv);
-    }
-    xh[j]=hv; xm[j]=mv;
-    sh=fma(hv,hv,sh); sm=fma(mv,mv,sm);
-}
-sh=simd_sum(sh); sm=simd_sum(sm);
-if (lane==0) { stat[simd]=sh; stat[SIMDS+simd]=sm; }
+constexpr int SIMDS = 9, H8 = H / 8, H4 = H / 4;
+threadgroup float stat[2 * SIMDS];
+const uint row = threadgroup_position_in_grid.y, tid = thread_position_in_threadgroup.x;
+const uint lane = thread_index_in_simdgroup, simd = simdgroup_index_in_threadgroup;
+const float i0 = inv0[row], i1 = inv1[row], w0 = mw[(row * 4 + QIDX) * 2 + 0], w1 = mw[(row * 4 + QIDX) * 2 + 1];
+const device float4* h4 = (const device float4*)h + size_t(row) * H4 + tid * 2u;
+const uint4 u0 = ((const device uint4*)s0)[size_t(row) * H8 + tid];
+const uint4 u1 = ((const device uint4*)s1)[size_t(row) * H8 + tid];
+const bfloat2 a0 = as_type<bfloat2>(u0.x), a1 = as_type<bfloat2>(u0.y);
+const bfloat2 a2 = as_type<bfloat2>(u0.z), a3 = as_type<bfloat2>(u0.w);
+const bfloat2 b0 = as_type<bfloat2>(u1.x), b1 = as_type<bfloat2>(u1.y);
+const bfloat2 b2 = as_type<bfloat2>(u1.z), b3 = as_type<bfloat2>(u1.w);
+const float4 v0a = float4(float(a0.x), float(a0.y), float(a1.x), float(a1.y)) * i0;
+const float4 v0b = float4(float(a2.x), float(a2.y), float(a3.x), float(a3.y)) * i0;
+const float4 v1a = float4(float(b0.x), float(b0.y), float(b1.x), float(b1.y)) * i1;
+const float4 v1b = float4(float(b2.x), float(b2.y), float(b3.x), float(b3.y)) * i1;
+const float4 xha = h4[0], xhb = h4[1];
+const float4 xma = fma(w1, v1a, w0 * v0a), xmb = fma(w1, v1b, w0 * v0b);
+const float sh = simd_sum(dot(xha, xha) + dot(xhb, xhb));
+const float sm = simd_sum(dot(xma, xma) + dot(xmb, xmb));
+if (lane == 0u) { stat[simd] = sh; stat[SIMDS + simd] = sm; }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-float th=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { th+=stat[g]; tm+=stat[SIMDS+g]; }
-const float ih=rsqrt(th/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
-for (int j=0; j<PER; ++j) {
-    const int i=int(tid)+j*T;
-    if (i<H) { out[ob+i]=bfloat(xh[j]*ih); out[ob+H+i]=bfloat(xm[j]*im); }
-}
+float th = 0.0f, tm = 0.0f;
+#pragma unroll
+for (int g = 0; g < SIMDS; ++g) { th += stat[g]; tm += stat[SIMDS + g]; }
+const float ih = rsqrt(th / float(H) + 1e-6f), im = rsqrt(tm / float(H) + 1e-6f);
+const bfloat4 rha = bfloat4(xha * ih), rhb = bfloat4(xhb * ih);
+const bfloat4 rma = bfloat4(xma * im), rmb = bfloat4(xmb * im);
+device uint4* out4 = (device uint4*)out + size_t(row) * (2 * H8);
+out4[tid] = uint4(as_type<uint>(bfloat2(rha.x, rha.y)), as_type<uint>(bfloat2(rha.z, rha.w)),
+                  as_type<uint>(bfloat2(rhb.x, rhb.y)), as_type<uint>(bfloat2(rhb.z, rhb.w)));
+out4[H8 + tid] = uint4(as_type<uint>(bfloat2(rma.x, rma.y)), as_type<uint>(bfloat2(rma.z, rma.w)),
+                       as_type<uint>(bfloat2(rmb.x, rmb.y)), as_type<uint>(bfloat2(rmb.z, rmb.w)));
 """#,
         ensureRowContiguous: true
     )
@@ -668,59 +727,74 @@ for (int j=0; j<PER; ++j) {
         name: "inkling2_gate_input_fact3",
         inputNames: ["h", "s0", "s1", "inv0", "inv1", "mw"], outputNames: ["o0", "o1", "o2"],
         source: #"""
-constexpr int T=256, PER=(H+T-1)/T, SIMDS=T/32;
-threadgroup float stat[4*SIMDS];
-const uint row=threadgroup_position_in_grid.y, tid=thread_position_in_threadgroup.x;
-const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
-const size_t base=size_t(row)*H, ob=size_t(row)*2*H;
-const float i0=inv0[row], i1=inv1[row];
-float v0[PER], v1[PER];
-for (int j=0; j<PER; ++j) {
-    const int i=int(tid)+j*T;
-    v0[j]=i<H?(float(s0[base+i])*i0):0.0f;
-    v1[j]=i<H?(float(s1[base+i])*i1):0.0f;
-}
-device bfloat* outs[3]={o0,o1,o2};
+constexpr int SIMDS = 9, H8 = H / 8, H4 = H / 4;
+threadgroup float stat[4 * SIMDS];
+const uint row = threadgroup_position_in_grid.y, tid = thread_position_in_threadgroup.x;
+const uint lane = thread_index_in_simdgroup, simd = simdgroup_index_in_threadgroup;
+const float i0 = inv0[row], i1 = inv1[row];
+const uint4 u0 = ((const device uint4*)s0)[size_t(row) * H8 + tid];
+const uint4 u1 = ((const device uint4*)s1)[size_t(row) * H8 + tid];
+const bfloat2 a0 = as_type<bfloat2>(u0.x), a1 = as_type<bfloat2>(u0.y);
+const bfloat2 a2 = as_type<bfloat2>(u0.z), a3 = as_type<bfloat2>(u0.w);
+const bfloat2 b0 = as_type<bfloat2>(u1.x), b1 = as_type<bfloat2>(u1.y);
+const bfloat2 b2 = as_type<bfloat2>(u1.z), b3 = as_type<bfloat2>(u1.w);
+const float4 v0a = float4(float(a0.x), float(a0.y), float(a1.x), float(a1.y)) * i0;
+const float4 v0b = float4(float(a2.x), float(a2.y), float(a3.x), float(a3.y)) * i0;
+const float4 v1a = float4(float(b0.x), float(b0.y), float(b1.x), float(b1.y)) * i1;
+const float4 v1b = float4(float(b2.x), float(b2.y), float(b3.x), float(b3.y)) * i1;
+device uint4* outs[3] = {(device uint4*)o0, (device uint4*)o1, (device uint4*)o2};
+const size_t ob8 = size_t(row) * (2 * H8);
 if constexpr (SHARED_H) {
-    float xh[PER]; float sh=0.0f;
-    for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; xh[j]=i<H?h[base+i]:0.0f; sh=fma(xh[j],xh[j],sh); }
-    sh=simd_sum(sh); if (lane==0) stat[simd]=sh; threadgroup_barrier(mem_flags::mem_threadgroup);
-    float th=0.0f; for (int g=0; g<SIMDS; ++g) th+=stat[g];
-    const float ih=rsqrt(th/float(H)+1e-6f);
-    bfloat rh[PER]; for (int j=0; j<PER; ++j) rh[j]=bfloat(xh[j]*ih);
-    for (int q=0; q<3; ++q) {
-        const float w0=mw[(row*4+q)*2+0], w1=mw[(row*4+q)*2+1];
-        float xm[PER]; float sm=0.0f;
-        for (int j=0; j<PER; ++j) {
-            float mv=0.0f; mv=fma(w0,v0[j],mv); mv=fma(w1,v1[j],mv);
-            xm[j]=mv; sm=fma(mv,mv,sm);
-        }
-        sm=simd_sum(sm); if (lane==0) stat[(q+1)*SIMDS+simd]=sm; threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tm=0.0f; for (int g=0; g<SIMDS; ++g) tm+=stat[(q+1)*SIMDS+g];
-        const float im=rsqrt(tm/float(H)+1e-6f);
-        device bfloat* op=outs[q]+ob;
-        for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { op[i]=rh[j]; op[H+i]=bfloat(xm[j]*im); } }
+    const device float4* h4 = (const device float4*)h + size_t(row) * H4 + tid * 2u;
+    const float4 xha = h4[0], xhb = h4[1];
+    const float sh = simd_sum(dot(xha, xha) + dot(xhb, xhb));
+    if (lane == 0u) stat[simd] = sh;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float th = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < SIMDS; ++g) th += stat[g];
+    const float ih = rsqrt(th / float(H) + 1e-6f);
+    const bfloat4 rha = bfloat4(xha * ih), rhb = bfloat4(xhb * ih);
+    const uint4 rhU(as_type<uint>(bfloat2(rha.x, rha.y)), as_type<uint>(bfloat2(rha.z, rha.w)),
+                    as_type<uint>(bfloat2(rhb.x, rhb.y)), as_type<uint>(bfloat2(rhb.z, rhb.w)));
+    for (int q = 0; q < 3; ++q) {
+        const float w0 = mw[(row * 4 + q) * 2 + 0], w1 = mw[(row * 4 + q) * 2 + 1];
+        const float4 xma = fma(w1, v1a, w0 * v0a), xmb = fma(w1, v1b, w0 * v0b);
+        const float sm = simd_sum(dot(xma, xma) + dot(xmb, xmb));
+        if (lane == 0u) stat[(q + 1) * SIMDS + simd] = sm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tm = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < SIMDS; ++g) tm += stat[(q + 1) * SIMDS + g];
+        const float im = rsqrt(tm / float(H) + 1e-6f);
+        const bfloat4 rma = bfloat4(xma * im), rmb = bfloat4(xmb * im);
+        device uint4* op = outs[q] + ob8;
+        op[tid] = rhU;
+        op[H8 + tid] = uint4(as_type<uint>(bfloat2(rma.x, rma.y)), as_type<uint>(bfloat2(rma.z, rma.w)),
+                             as_type<uint>(bfloat2(rmb.x, rmb.y)), as_type<uint>(bfloat2(rmb.z, rmb.w)));
     }
 } else {
-    for (int q=0; q<3; ++q) {
-        const size_t hb=(size_t(row)*3+q)*H;
-        const float w0=mw[(row*4+q)*2+0], w1=mw[(row*4+q)*2+1];
-        float xh[PER], xm[PER]; float sh=0.0f, sm=0.0f;
-        for (int j=0; j<PER; ++j) {
-            const int i=int(tid)+j*T;
-            const float hv=i<H?h[hb+i]:0.0f;
-            float mv=0.0f; mv=fma(w0,v0[j],mv); mv=fma(w1,v1[j],mv);
-            xh[j]=hv; xm[j]=mv;
-            sh=fma(hv,hv,sh); sm=fma(mv,mv,sm);
-        }
-        sh=simd_sum(sh); sm=simd_sum(sm);
-        const int sb=(q&1)*2*SIMDS;
-        if (lane==0) { stat[sb+simd]=sh; stat[sb+SIMDS+simd]=sm; }
+    for (int q = 0; q < 3; ++q) {
+        const device float4* h4 = (const device float4*)h + (size_t(row) * 3 + q) * H4 + tid * 2u;
+        const float w0 = mw[(row * 4 + q) * 2 + 0], w1 = mw[(row * 4 + q) * 2 + 1];
+        const float4 xha = h4[0], xhb = h4[1];
+        const float4 xma = fma(w1, v1a, w0 * v0a), xmb = fma(w1, v1b, w0 * v0b);
+        const float sh = simd_sum(dot(xha, xha) + dot(xhb, xhb));
+        const float sm = simd_sum(dot(xma, xma) + dot(xmb, xmb));
+        const int sb = (q & 1) * 2 * SIMDS;
+        if (lane == 0u) { stat[sb + simd] = sh; stat[sb + SIMDS + simd] = sm; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float th=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { th+=stat[sb+g]; tm+=stat[sb+SIMDS+g]; }
-        const float ih=rsqrt(th/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
-        device bfloat* op=outs[q]+ob;
-        for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { op[i]=bfloat(xh[j]*ih); op[H+i]=bfloat(xm[j]*im); } }
+        float th = 0.0f, tm = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < SIMDS; ++g) { th += stat[sb + g]; tm += stat[sb + SIMDS + g]; }
+        const float ih = rsqrt(th / float(H) + 1e-6f), im = rsqrt(tm / float(H) + 1e-6f);
+        const bfloat4 rha = bfloat4(xha * ih), rhb = bfloat4(xhb * ih);
+        const bfloat4 rma = bfloat4(xma * im), rmb = bfloat4(xmb * im);
+        device uint4* op = outs[q] + ob8;
+        op[tid] = uint4(as_type<uint>(bfloat2(rha.x, rha.y)), as_type<uint>(bfloat2(rha.z, rha.w)),
+                        as_type<uint>(bfloat2(rhb.x, rhb.y)), as_type<uint>(bfloat2(rhb.z, rhb.w)));
+        op[H8 + tid] = uint4(as_type<uint>(bfloat2(rma.x, rma.y)), as_type<uint>(bfloat2(rma.z, rma.w)),
+                             as_type<uint>(bfloat2(rmb.x, rmb.y)), as_type<uint>(bfloat2(rmb.z, rmb.w)));
     }
 }
 """#,
@@ -737,7 +811,7 @@ if constexpr (SHARED_H) {
         let launch = launches.launch(LaunchKey(kind: 10 + qIndex, rows: l, hidden: hidden, dtype: dtype)) {
             kernelFactored1.prepare(
                 template: [("H", hidden), ("QIDX", qIndex)],
-                grid: (256, l, 1), threadGroup: (256, 1, 1),
+                grid: (288, l, 1), threadGroup: (288, 1, 1),
                 outputShapes: [[l, 2 * hidden]], outputDTypes: [.bfloat16])
         }
         return launch([h.squeezed(axis: 0), f.s0, f.s1, f.inv0, f.inv1, f.weights])[0].reshaped(1, l, 2 * hidden)
@@ -760,7 +834,7 @@ if constexpr (SHARED_H) {
         let launch = launches.launch(LaunchKey(kind: sharedH ? 21 : 22, rows: l, hidden: hidden, dtype: dtype)) {
             kernelFactored3.prepare(
                 template: [("H", hidden), ("SHARED_H", sharedH)],
-                grid: (256, l, 1), threadGroup: (256, 1, 1),
+                grid: (288, l, 1), threadGroup: (288, 1, 1),
                 outputShapes: [[l, 2 * hidden], [l, 2 * hidden], [l, 2 * hidden]],
                 outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
         }

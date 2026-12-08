@@ -126,16 +126,35 @@ template <typename T, typename Op, int N_READS = 4>
   threadgroup IndexValPair<T> local_data[32];
 
   // Loop over the reduction axis in lsize*N_READS buckets
+  const bool vec_aligned = (axis_stride == 1) &&
+      ((reinterpret_cast<uintptr_t>(in + in_idx) &
+        (alignof(vec<T, N_READS>) - 1)) == 0);
   for (uint r = 0; r < ceildiv(axis_size, N_READS * lsize.x); r++) {
     // Read the current value
     uint32_t current_index = r * lsize.x * N_READS + lid.x * N_READS;
     uint32_t offset = current_index;
     const device T* current_in = in + in_idx + current_index * axis_stride;
     T vals[N_READS];
-    for (int i = 0; i < N_READS; i++) {
-      vals[i] = (current_index < axis_size) ? *current_in : T(Op::init);
-      current_index++;
-      current_in += axis_stride;
+    if constexpr (!metal::is_same_v<T, bool>) {
+      if (vec_aligned && current_index + N_READS <= axis_size) {
+        const vec<T, N_READS> v =
+            *reinterpret_cast<const device vec<T, N_READS>*>(current_in);
+        for (int i = 0; i < N_READS; i++) {
+          vals[i] = v[i];
+        }
+      } else {
+        for (int i = 0; i < N_READS; i++) {
+          vals[i] = (current_index < axis_size) ? *current_in : T(Op::init);
+          current_index++;
+          current_in += axis_stride;
+        }
+      }
+    } else {
+      for (int i = 0; i < N_READS; i++) {
+        vals[i] = (current_index < axis_size) ? *current_in : T(Op::init);
+        current_index++;
+        current_in += axis_stride;
+      }
     }
     best = op.template reduce_many<N_READS>(best, vals, offset);
   }
