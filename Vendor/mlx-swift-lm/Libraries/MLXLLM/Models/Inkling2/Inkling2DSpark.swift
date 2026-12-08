@@ -1950,24 +1950,54 @@ public final class Inkling2DSparkModel: Module {
 
     /// Fused post-verify speculation preamble + 4-way feature mix & RMSNorm (eliminates the
     /// standalone `specPreambleKernel` dispatch and `accepted` intermediate buffer).
+    /// When `TREE && treeMode[0] != 0` (`K == 3`, 4-node tree `[0=root, 1=A1, 2=A2, 3=B1]`):
+    /// caps linear A-branch acceptance at `2` (`drafts[2]` is `B1`, not `A3`) and handles `B1`
+    /// Handles all 4 outcomes of `[0=root, 1=A1, 2=B1, 3=A2]` (`drafts = [A1, B1, A2]`) with zero host bubbles:
+    /// - `a2Hit` (`t0 == A1 && t1 == A2`): `acc = 2`, `ctxSlot2 = features[3]`, `markovFeat = features[3]`, `seed = targets[3]`.
+    /// - `a1Hit` (`t0 == A1`): `acc = 1`, `ctxSlot1 = features[1]`, `markovFeat = features[1]`, `seed = targets[1]`.
+    /// - `b1Win` (`t0 != A1 && t0 == B1`): `acc = 1`, `ctxSlot1 = features[2]`, `markovFeat = features[2]`, `seed = targets[2]`.
+    /// - miss: `acc = 0`, `markovFeat = features[0]`, `seed = targets[0]`.
     private static let specPreambleMixAll4Kernel = MLXFast.metalKernel(
         name: "inkling2_dspark_spec_preamble_mix_all4",
-        inputNames: ["targets", "drafts", "params", "features", "fuseAlpha", "weightsAll"],
+        inputNames: ["targets", "drafts", "params", "features", "fuseAlpha", "weightsAll", "treeMode"],
         outputNames: ["ctxAll", "markovFeat", "seedToken", "position", "meta0", "meta1", "meta2"],
         source: """
         constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+        const bool isTree = TREE && (treeMode[0] != 0);
+        const bool a1Hit = isTree && (targets[0] >= 0) && (targets[0] == drafts[0]);
+        const bool a2Hit = a1Hit && (targets[1] >= 0) && (targets[1] == drafts[2]);
+        const bool b1Win = isTree && !a1Hit && (targets[0] >= 0) && (targets[0] == drafts[1]);
         const bool isM = (tg >= 3u * uint(N));
         uint row;
         if (isM) {
-            int acc = 0; for (int i = 0; i < K; i++) { if (drafts[i] == targets[i]) acc++; else break; }
-            row = uint(acc);
+            int acc = 0;
+            if (a2Hit) {
+                acc = 2;
+                row = 3u;
+            } else if (a1Hit) {
+                acc = 1;
+                row = 1u;
+            } else if (b1Win) {
+                acc = 1;
+                row = 2u;
+            } else if (isTree) {
+                acc = 0;
+                row = 0u;
+            } else {
+                for (int i = 0; i < K; i++) { if (drafts[i] == targets[i]) acc++; else break; }
+                row = uint(acc);
+            }
             if (tid == 0u) {
-                const int tok = targets[acc]; seedToken[0] = tok > 0 ? tok : 0; position[0] = params[0] + 1 + acc;
+                const int tok = targets[row]; seedToken[0] = tok > 0 ? tok : 0; position[0] = params[0] + 1 + acc;
                 const int e0 = params[1] + 1 + acc, c0 = LOC0 ? min(e0, WIN) : e0; meta0[0] = e0 - c0; meta0[1] = c0;
                 const int e1 = params[2] + 1 + acc, c1 = LOC1 ? min(e1, WIN) : e1; meta1[0] = e1 - c1; meta1[1] = c1;
                 const int e2 = params[3] + 1 + acc, c2 = LOC2 ? min(e2, WIN) : e2; meta2[0] = e2 - c2; meta2[1] = c2;
             }
-        } else { row = tg % uint(N); }
+        } else {
+            row = tg % uint(N);
+            if (b1Win && row == 1u) row = 2u;
+            else if (a2Hit && row == 2u) row = 3u;
+        }
         const uint ai = isM ? 3u : (tg / uint(N));
         const device uint4 *f4 = (const device uint4*)features + size_t(row) * uint(F) * D8, *w4 = (const device uint4*)weightsAll + size_t(ai) * D8;
         const device float* al = fuseAlpha + size_t(ai) * uint(F);
@@ -2335,16 +2365,19 @@ public final class Inkling2DSparkModel: Module {
         header: metalHeader)
 
     /// Fused sym-Q8 Markov GRU step (`ZERO_STATE` skips state read; `GATE_STEP > 0` early-returns
-    /// when `prevRowCount[b] <= GATE_STEP || prevProb[b] < rowSkipParams[GATE_STEP + 1]`, skipping
-    /// mathematically dead speculative steps on GPU with zero accuracy loss).
+    /// when `prevRowCount[b] <= GATE_STEP || prevProb[b] < rowSkipParams[GATE_STEP + 1]`;
+    /// `TREE_GATE == 2` early-returns when `treeMode[b] != 0`, skipping step 2 on GPU).
     private static let markovGruSymQ8Kernel = MLXFast.metalKernel(
         name: "inkling2_dspark_markov_gru_sym_q8",
-        inputNames: ["state", "previous", "context", "tokenEmb", "wq", "scales", "prevRowCount", "prevProb", "rowSkipParams"],
+        inputNames: ["state", "previous", "context", "tokenEmb", "wq", "scales", "prevRowCount", "prevProb", "rowSkipParams", "treeMode"],
         outputNames: ["nextState", "latent"],
         source: """
     constexpr uint R8 = uint(R / 8), K8 = uint(2 * R / 8), RG = uint(R / 64), KG = uint(2 * R / 64), TGS = uint(R / 4);
     const uint tg = threadgroup_position_in_grid.x, b = tg / TGS;
-    if constexpr (GATE_STEP > 0) { if (prevRowCount[b] <= GATE_STEP || prevProb[b] < rowSkipParams[GATE_STEP + 1]) return; }
+    if constexpr (TREE_GATE == 2) { if (treeMode[b] != 0) return; }
+    if constexpr (GATE_STEP > 0) {
+        if (prevRowCount[b] <= GATE_STEP || prevProb[b] < rowSkipParams[GATE_STEP + 1]) return;
+    }
     const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup, c = (tg % TGS) * 4u + sg;
     const int tok = previous[b]; float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
     if constexpr (ZERO_STATE) {
@@ -2469,14 +2502,18 @@ public final class Inkling2DSparkModel: Module {
 
     /// Ultra-fast 1-thread-per-row `half4`-FMA SWAR Stage-1 shortlist `foldWeight` screening
     /// (`BITS = 2` -> `16.7 us` M3U / `4.9 MB`; `BITS = 4` -> `17.6 us` M3U / `9.0 MB`; `52-59 GPR`, 0 B spill;
-    /// `GATE_STEP > 0` early-returns in `2.2 us` when `prevRowCount[b] <= GATE_STEP || prevProb[b] < rowSkipParams[GATE_STEP + 1]`).
+    /// `GATE_STEP > 0` early-returns in `2.2 us` when `prevRowCount[b] <= GATE_STEP || prevProb[b] < rowSkipParams[GATE_STEP + 1]`;
+    /// `TREE_GATE == 1` keeps step 1 alive when `treeMode[b] != 0`, `TREE_GATE == 2` skips step 2 on GPU).
     private static let foldArgmax1TPRKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_fold_argmax_1tpr",
-        inputNames: ["base", "latent", "foldBias", "foldW", "foldScales", "prevRowCount", "prevProb", "rowSkipParams"],
+        inputNames: ["base", "latent", "foldBias", "foldW", "foldScales", "prevRowCount", "prevProb", "rowSkipParams", "treeMode"],
         outputNames: ["partVal", "partIdx"],
         source: """
         const uint tgAll = threadgroup_position_in_grid.x, b = tgAll / uint(GROUPS), gIdx = tgAll % uint(GROUPS);
-        if constexpr (GATE_STEP > 0) { if (prevRowCount[b] <= GATE_STEP || prevProb[b] < rowSkipParams[GATE_STEP + 1]) return; }
+        if constexpr (TREE_GATE == 2) { if (treeMode[b] != 0) return; }
+        if constexpr (GATE_STEP > 0) {
+            if (prevRowCount[b] <= GATE_STEP || prevProb[b] < rowSkipParams[GATE_STEP + 1]) return;
+        }
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup;
         threadgroup half4 tgX[64];
         if (tid < 64u) {
@@ -2701,11 +2738,63 @@ public final class Inkling2DSparkModel: Module {
         """,
         header: metalHeader)
 
+    /// Role in dual-mode 4-node speculative tree drafting (`depth == 3`).
+    enum ExactTopKTreeRole {
+        /// Standard linear chain (0-ULP identical to stock).
+        case none
+        /// Step 0: extracts `(A1, p1, rowCount0)` plus runner-up `(B1, p_B1)`.
+        case step0
+        /// Step 1: Bayes-optimal tree selector (`p_B1` vs `alpha * cumP_2`) outputting `(A2, cumP_2, rowCount, treeMode)`;
+        /// early-exits on `prevRows <= 1 || p1 < T2` and promotes bimodal rounds (`canB1`) to `treeMode = 1, rowCount = 3`.
+        case step1
+        /// Step 2: when `treeMode == 1`, skips refinement on GPU and emits `[prev0=A1, secondToken=B1, prev1=A2]`
+        /// preserving `rowCount` (`3` or `4`); when `treeMode == 0`, runs standard Step 2 (`A3`) with `T3`.
+        case step2
+    }
+
     /// Fused Stage-2 exact BF16 top-K refinement (`512` threads = `16` SGs for `SMALL_M` (`M <= 512`) or
     /// `1024` threads = `32` SGs; `ulong`-packed order-preserving bitonic top-K; supports `APPEND_PREV ∈ 0...3`,
-    /// `GATE_STEP` dead-step early-return, and optional `STEP ∈ 0...3` cumulative + marginal + tail-calibrated row-skip gate).
-    private static func makeExactTopKSource(rowSkip: Bool) -> String {
-        let gatePrefix = rowSkip ? """
+    /// `GATE_STEP` dead-step early-return, optional `STEP ∈ 0...3` cumulative + marginal + tail-calibrated row-skip gate,
+    /// and dual-mode 4-node speculative tree step-0 `(B1, p_B1)` / step-1 Bayes-optimal selector / step-2 `[A1, B1, A2]` emitter).
+    private static func makeExactTopKSource(rowSkip: Bool, treeRole: ExactTopKTreeRole = .none) -> String {
+        let gatePrefix: String
+        if !rowSkip || treeRole == .step0 {
+            gatePrefix = ""
+        } else if treeRole == .step1 {
+            gatePrefix = """
+        if constexpr (GATE_STEP > 0) {
+            if (previousRowCount[b] <= GATE_STEP || previousProbability[b] < rowSkipParams[GATE_STEP + 1]) {
+                if (tid == 0u) {
+                    if constexpr (APPEND_PREV == 0) { token[b] = 0; }
+                    else if constexpr (APPEND_PREV == 1) { token[2u * b] = prev0[b]; token[2u * b + 1u] = 0; }
+                    else if constexpr (APPEND_PREV == 2) { token[3u * b] = prev0[b]; token[3u * b + 1u] = prev1[b]; token[3u * b + 2u] = 0; }
+                    else { token[4u * b] = prev0[b]; token[4u * b + 1u] = prev1[b]; token[4u * b + 2u] = prev2[b]; token[4u * b + 3u] = 0; }
+                    const float p1 = previousProbability[b];
+                    const float p2 = secondProb[b];
+                    const float minP2 = rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : 0.15f;
+                    const float minP12 = rowSkipParams_shape[0] > 12 ? rowSkipParams[12] : 0.35f;
+                    const bool canB1 = (p2 >= 0.0f && p2 >= minP2 && (p1 + p2) >= minP12);
+                    probability[b] = p1;
+                    treeMode[b] = canB1 ? 1 : 0;
+                    rowCount[b] = canB1 ? 3 : previousRowCount[b];
+                }
+                return;
+            }
+        }
+        """
+        } else if treeRole == .step2 {
+            gatePrefix = """
+        if (treeMode[b] != 0) {
+            if (tid == 0u) {
+                if constexpr (APPEND_PREV == 0) { token[b] = secondToken[b]; }
+                else if constexpr (APPEND_PREV == 1) { token[2u * b] = prev0[b]; token[2u * b + 1u] = secondToken[b]; }
+                else if constexpr (APPEND_PREV == 2) { token[3u * b] = prev0[b]; token[3u * b + 1u] = secondToken[b]; token[3u * b + 2u] = prev1[b]; }
+                else { token[4u * b] = prev0[b]; token[4u * b + 1u] = secondToken[b]; token[4u * b + 2u] = prev1[b]; token[4u * b + 3u] = prev2[b]; }
+                probability[b] = previousProbability[b];
+                rowCount[b] = previousRowCount[b];
+            }
+            return;
+        }
         if constexpr (GATE_STEP > 0) {
             if (previousRowCount[b] <= GATE_STEP || previousProbability[b] < rowSkipParams[GATE_STEP + 1]) {
                 if (tid == 0u) {
@@ -2719,8 +2808,93 @@ public final class Inkling2DSparkModel: Module {
                 return;
             }
         }
-        """ : ""
+        """
+        } else {
+            gatePrefix = """
+        if constexpr (GATE_STEP > 0) {
+            if (previousRowCount[b] <= GATE_STEP || previousProbability[b] < rowSkipParams[GATE_STEP + 1]) {
+                if (tid == 0u) {
+                    if constexpr (APPEND_PREV == 0) { token[b] = 0; }
+                    else if constexpr (APPEND_PREV == 1) { token[2u * b] = prev0[b]; token[2u * b + 1u] = 0; }
+                    else if constexpr (APPEND_PREV == 2) { token[3u * b] = prev0[b]; token[3u * b + 1u] = prev1[b]; token[3u * b + 2u] = 0; }
+                    else { token[4u * b] = prev0[b]; token[4u * b + 1u] = prev1[b]; token[4u * b + 2u] = prev2[b]; token[4u * b + 3u] = 0; }
+                    probability[b] = previousProbability[b];
+                    rowCount[b] = previousRowCount[b];
+                }
+                return;
+            }
+        }
+        """
+        }
+        let rowSkipLane0Tail: String
+        switch treeRole {
+        case .step0:
+            rowSkipLane0Tail = """
+                    const float p1 = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
+                    const float cappedTop2 = isfinite(top2) ? (cap > 0.0f ? metal::precise::tanh(top2 / cap) * cap : top2) : -INFINITY;
+                    const bool hasValid2 = (gi2 != 0xFFFFFFFFu && gi2 != gi && isfinite(top2) && isfinite(top) && mass >= 1.0f);
+                    const float p2 = hasValid2
+                        ? min(max(0.0f, 1.0f - p1), metal::precise::exp(cappedTop2 - cappedTop) * p1) : -1.0f;
+                    const int tok2 = int(gi2 == 0xFFFFFFFFu ? (HAS_MAP ? tokenMap[0] : 0u) : gi2);
+                    secondToken[b] = tok2;
+                    secondProb[b] = p2;
+                    probability[b] = p1;
+                    rowCount[b] = (p1 >= rowSkipParams[1] && p1 >= rowSkipParams[5]) ? 2 : 1;
+            """
+        case .step1:
+            rowSkipLane0Tail = """
+                    const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
+                    const float p1 = previousProbability[b];
+                    const float cumP = p1 * p;
+                    const float p2 = secondProb[b];
+                    const float alphaT = rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 0.60f;
+                    const float minP2 = rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : 0.15f;
+                    const float minP12 = rowSkipParams_shape[0] > 12 ? rowSkipParams[12] : 0.35f;
+                    const bool canB1 = (p2 >= 0.0f && p2 >= minP2 && (p1 + p2) >= minP12);
+                    const int prevRows = previousRowCount[b];
+                    const bool a2Live = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
+                    const int useTree = (canB1 && (!a2Live || p2 >= alphaT * cumP)) ? 1 : 0;
+                    probability[b] = cumP;
+                    treeMode[b] = useTree;
+                    rowCount[b] = useTree != 0 ? (a2Live ? 4 : 3) : (a2Live ? 3 : prevRows);
+            """
+        case .step2:
+            rowSkipLane0Tail = """
+                    const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
+                    const float cumP = previousProbability[b] * p;
+                    const int prevRows = previousRowCount[b];
+                    probability[b] = cumP;
+                    rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
+            """
+        case .none:
+            rowSkipLane0Tail = """
+                    const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
+                    const float cumP = (STEP == 0 ? 1.0f : previousProbability[b]) * p;
+                    const int prevRows = (STEP == 0) ? 1 : previousRowCount[b];
+                    probability[b] = cumP;
+                    rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
+            """
+        }
+        let top2Block16 = (rowSkip && treeRole == .step0) ? """
+                ulong gk2 = (tk != gi) ? myK : 0ul;
+                #pragma unroll
+                for (ushort d = 8; d > 0; d >>= 1) gk2 = max(gk2, dspark_shuf_u64(gk2, d));
+                const uint gi2 = dspark_unpack_idx(gk2);
+                const float top2 = dspark_unpack_val(gk2);
+            """ : ""
+        let top2BlockGen = (rowSkip && treeRole == .step0) ? """
+                ulong gk2 = 0ul;
+                for (int k = int(lane); k < K_LIM; k += 32) {
+                    const uint ctk = candTok[k];
+                    if (ctk != gi) gk2 = max(gk2, dspark_pack_cand(smScore[k], ctk));
+                }
+                #pragma unroll
+                for (ushort d = 16; d > 0; d >>= 1) gk2 = max(gk2, dspark_shuf_u64(gk2, d));
+                const uint gi2 = dspark_unpack_idx(gk2);
+                const float top2 = dspark_unpack_val(gk2);
+            """ : ""
         let rowSkipBlock16 = rowSkip ? """
+                \(top2Block16)
                 const float top = dspark_unpack_val(gk);
                 const float cap = rowSkipParams[0];
                 const float cappedTop = cap > 0.0f ? metal::precise::tanh(top / cap) * cap : top;
@@ -2731,14 +2905,11 @@ public final class Inkling2DSparkModel: Module {
                 if (lane == 0u) {
                     const float alpha = rowSkipParams_shape[0] > 9 ? rowSkipParams[9] : 0.0f;
                     if (alpha > 0.0f && isfinite(minSc)) mass += alpha * metal::precise::exp(minSc - cappedTop);
-                    const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
-                    const float cumP = (STEP == 0 ? 1.0f : previousProbability[b]) * p;
-                    const int prevRows = (STEP == 0) ? 1 : previousRowCount[b];
-                    probability[b] = cumP;
-                    rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
+                    \(rowSkipLane0Tail)
                 }
             """ : ""
         let rowSkipBlockGen = rowSkip ? """
+                \(top2BlockGen)
                 const float top = dspark_unpack_val(gk);
                 const float cap = rowSkipParams[0];
                 const float cappedTop = cap > 0.0f ? metal::precise::tanh(top / cap) * cap : top;
@@ -2756,11 +2927,7 @@ public final class Inkling2DSparkModel: Module {
                 if (lane == 0u) {
                     const float alpha = rowSkipParams_shape[0] > 9 ? rowSkipParams[9] : 0.0f;
                     if (alpha > 0.0f && isfinite(minSc)) mass += alpha * metal::precise::exp(minSc - cappedTop);
-                    const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
-                    const float cumP = (STEP == 0 ? 1.0f : previousProbability[b]) * p;
-                    const int prevRows = (STEP == 0) ? 1 : previousRowCount[b];
-                    probability[b] = cumP;
-                    rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
+                    \(rowSkipLane0Tail)
                 }
             """ : ""
         return """
@@ -2951,7 +3118,8 @@ public final class Inkling2DSparkModel: Module {
                 const float sc = (lane < uint(K_LIM) && tk != 0xFFFFFFFFu)
                     ? (SMALL_M ? smScore[lane] : ((smScore[lane * 2u] + smScore[lane * 2u + 1u]) + float(foldBias[tk])))
                     : -INFINITY;
-                ulong gk = dspark_pack_cand(sc, tk);
+                const ulong myK = dspark_pack_cand(sc, tk);
+                ulong gk = myK;
                 #pragma unroll
                 for (ushort d = 8; d > 0; d >>= 1) gk = max(gk, dspark_shuf_u64(gk, d));
                 const uint gi = dspark_unpack_idx(gk);
@@ -3024,7 +3192,37 @@ public final class Inkling2DSparkModel: Module {
         let outputs: [String] = ["token", "probability", "rowCount"]
         return MLXFast.metalKernel(
             name: "inkling2_dspark_exact_topk_row_limit", inputNames: inputs,
-            outputNames: outputs, source: makeExactTopKSource(rowSkip: true), header: metalHeader)
+            outputNames: outputs, source: makeExactTopKSource(rowSkip: true, treeRole: .none), header: metalHeader)
+    }()
+
+    private static let rowSkipTreeStep0Kernel: MLXFast.MLXFastKernel = {
+        var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
+        inputs.append(contentsOf: ["foldWeight", "latent", "foldBias", "tokenMap", "prev0", "prev1", "prev2"])
+        inputs.append(contentsOf: ["previousProbability", "previousRowCount", "rowSkipParams"])
+        let outputs: [String] = ["token", "probability", "rowCount", "secondToken", "secondProb"]
+        return MLXFast.metalKernel(
+            name: "inkling2_dspark_exact_topk_tree_step0", inputNames: inputs,
+            outputNames: outputs, source: makeExactTopKSource(rowSkip: true, treeRole: .step0), header: metalHeader)
+    }()
+
+    private static let rowSkipTreeStep1Kernel: MLXFast.MLXFastKernel = {
+        var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
+        inputs.append(contentsOf: ["foldWeight", "latent", "foldBias", "tokenMap", "prev0", "prev1", "prev2"])
+        inputs.append(contentsOf: ["previousProbability", "previousRowCount", "rowSkipParams", "secondProb"])
+        let outputs: [String] = ["token", "probability", "rowCount", "treeMode"]
+        return MLXFast.metalKernel(
+            name: "inkling2_dspark_exact_topk_tree_step1", inputNames: inputs,
+            outputNames: outputs, source: makeExactTopKSource(rowSkip: true, treeRole: .step1), header: metalHeader)
+    }()
+
+    private static let rowSkipTreeStep2Kernel: MLXFast.MLXFastKernel = {
+        var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
+        inputs.append(contentsOf: ["foldWeight", "latent", "foldBias", "tokenMap", "prev0", "prev1", "prev2"])
+        inputs.append(contentsOf: ["previousProbability", "previousRowCount", "rowSkipParams", "secondToken", "treeMode"])
+        let outputs: [String] = ["token", "probability", "rowCount"]
+        return MLXFast.metalKernel(
+            name: "inkling2_dspark_exact_topk_tree_step2", inputNames: inputs,
+            outputNames: outputs, source: makeExactTopKSource(rowSkip: true, treeRole: .step2), header: metalHeader)
     }()
 
     /// Fused Stage-2 argmax reduction over `GROUPS` partial `(val, idx)` pairs -> `[B]` int32,
@@ -4053,20 +4251,23 @@ public final class Inkling2DSparkModel: Module {
     /// (3 dispatches total for any speculative depth `k`, vs 4 at `d=3` / 8 at `d=4` / 36 unfused).
     func fusedSpecPreambleAndContextKV(
         targets: MLXArray, drafts: MLXArray, features: MLXArray,
-        start: Int, slots: (Int, Int, Int), kBufs: [MLXArray], vBufs: [MLXArray], depth k: Int
+        start: Int, slots: (Int, Int, Int), kBufs: [MLXArray], vBufs: [MLXArray], depth k: Int,
+        treeMode: MLXArray? = nil
     ) -> (seedToken: MLXArray, position: MLXArray, metas: [MLXArray], markovFeat: MLXArray) {
         let c = configuration, n = k + 1, eb = Int(eps.bitPattern)
         let params = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
         let locMask = (c.isLocal(layer: 0) ? 1 : 0) | (c.isLocal(layer: 1) ? 2 : 0) | (c.isLocal(layer: 2) ? 4 : 0)
+        let useTree = (k == 3 && treeMode != nil)
         let pre = Self.runCached(
-            20, (k << 16) | c.slidingWindowSize, (c.featureCount << 4) | locMask, c.hiddenSize, eb,
-            [targets, drafts, params, features, fuseAlpha!, featureNormAll!]
+            20, (k << 16) | c.slidingWindowSize, (c.featureCount << 4) | locMask | (useTree ? 8 : 0), c.hiddenSize, eb,
+            [targets, drafts, params, features, fuseAlpha!, featureNormAll!, useTree ? treeMode! : Self.dummyI32]
         ) {
             Self.specPreambleMixAll4Kernel.prepare(
                 template: [
                     ("K", k), ("WIN", c.slidingWindowSize),
                     ("LOC0", c.isLocal(layer: 0)), ("LOC1", c.isLocal(layer: 1)), ("LOC2", c.isLocal(layer: 2)),
                     ("F", c.featureCount), ("D", c.hiddenSize), ("N", n), ("EPS_BITS", eb),
+                    ("TREE", useTree),
                 ],
                 grid: ((3 * n + 1) * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[3, n, c.hiddenSize], [1, c.hiddenSize], [1, 1], [1], [2], [2], [2]],
@@ -4117,10 +4318,12 @@ public final class Inkling2DSparkModel: Module {
     /// One recurrence step for every row: returns the new state [B, r] and
     /// the latent [B, r]. Set `zeroState = true` on step 0 to skip state reads.
     /// Set `gateStep > 0` with `previousRowCount` to early-return on GPU when `previousRowCount <= gateStep`.
+    /// Set `treeGate == 1` (step 1) or `2` (step 2) with `treeMode` for dual-mode 4-node tree gating.
     func markovStep(
         state: MLXArray, previous: MLXArray, context: MLXArray, zeroState: Bool = false,
         gateStep: Int = 0, previousRowCount: MLXArray? = nil,
-        previousProbability: MLXArray? = nil, rowSkipParameters: MLXArray? = nil
+        previousProbability: MLXArray? = nil, rowSkipParameters: MLXArray? = nil,
+        treeGate: Int = 0, treeMode: MLXArray? = nil
     ) -> (state: MLXArray, latent: MLXArray) {
         let r = configuration.markovRank
         let batch = zeroState ? previous.dim(0) : state.dim(0)
@@ -4132,14 +4335,16 @@ public final class Inkling2DSparkModel: Module {
             if let q = rnnStateQ8, q.fastKind == 8 {
                 let stateIn = zeroState ? markovHead.tokenEmbedding.weight : state
                 let activeGate = (gateStep > 0 && previousRowCount != nil && previousProbability != nil && rowSkipParameters != nil) ? gateStep : 0
+                let activeTreeGate = (treeGate > 0 && treeMode != nil) ? treeGate : 0
                 let rcIn = activeGate > 0 ? previousRowCount! : Self.dummyI32
                 let ppIn = activeGate > 0 ? previousProbability! : Self.dummyF32
                 let rpIn = activeGate > 0 ? rowSkipParameters! : Self.dummyF32
-                let out = Self.runCached(31, batch, r, (zeroState ? 1 : 0) | (activeGate << 1), 0, [
-                    stateIn, prev, context, markovHead.tokenEmbedding.weight, q.weight, q.scales, rcIn, ppIn, rpIn,
+                let tmIn = activeTreeGate > 0 ? treeMode! : Self.dummyI32
+                let out = Self.runCached(31, batch, r, (zeroState ? 1 : 0) | (activeGate << 1) | (activeTreeGate << 4), 0, [
+                    stateIn, prev, context, markovHead.tokenEmbedding.weight, q.weight, q.scales, rcIn, ppIn, rpIn, tmIn,
                 ]) {
                     Self.markovGruSymQ8Kernel.prepare(
-                        template: [("R", r), ("ZERO_STATE", zeroState), ("GATE_STEP", activeGate)],
+                        template: [("R", r), ("ZERO_STATE", zeroState), ("GATE_STEP", activeGate), ("TREE_GATE", activeTreeGate)],
                         grid: (batch * tgsPerB * 128, 1, 1), threadGroup: (128, 1, 1),
                         outputShapes: [[batch, r], [batch, r]], outputDTypes: [.bfloat16, .bfloat16])
                 }
@@ -4262,13 +4467,13 @@ public final class Inkling2DSparkModel: Module {
                 if useFast1TPR {
                     let fBits = head.shortlistFoldBits
                     part = Self.runCached(
-                        32, batch, vocabCount, nPad, (groupsTopK << 8) | (fBits << 4),
-                        [base, latent, biasInput, head.shortlistFoldW!, head.shortlistFoldScales!, Self.dummyI32, Self.dummyF32, Self.dummyF32]
+                        32, batch, vocabCount, nPad, (groupsTopK << 10) | (fBits << 6),
+                        [base, latent, biasInput, head.shortlistFoldW!, head.shortlistFoldScales!, Self.dummyI32, Self.dummyF32, Self.dummyF32, Self.dummyI32]
                     ) {
                         Self.foldArgmax1TPRKernel.prepare(
                             template: [
                                 ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groupsTopK),
-                                ("BITS", fBits), ("GATE_STEP", 0),
+                                ("BITS", fBits), ("GATE_STEP", 0), ("TREE_GATE", 0),
                             ],
                             grid: (batch * groupsTopK * 128, 1, 1), threadGroup: (128, 1, 1),
                             outputShapes: [[batch * totalCands], [batch * totalCands]],
@@ -4351,14 +4556,20 @@ public final class Inkling2DSparkModel: Module {
         base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead,
         hiddenRow: MLXArray?, shortlist: Inkling2DSparkShortlist?, step: Int,
         previousProbability: MLXArray, previousRowCount: MLXArray, parameters: MLXArray,
-        appendPrev: [MLXArray] = [], gateStep: Int = 0
+        appendPrev: [MLXArray] = [], gateStep: Int = 0,
+        treeRole: ExactTopKTreeRole = .none, secondToken: MLXArray? = nil,
+        secondProbability: MLXArray? = nil, treeMode: MLXArray? = nil
     ) -> Inkling2DSparkRowSelection {
         let c = configuration
         func fallback() -> Inkling2DSparkRowSelection {
             let ids = draftTokens(
                 base: base, latent: latent, head: head, hiddenRow: hiddenRow, shortlist: shortlist,
                 appendPrev: appendPrev)
-            return .init(ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.unlimited)
+            return .init(
+                ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.unlimited,
+                secondToken: treeRole == .none ? nil : (secondToken ?? ids),
+                secondProbability: treeRole == .none ? nil : (secondProbability ?? Inkling2SpecTree.negOne),
+                treeMode: treeRole == .none ? nil : (treeMode ?? Inkling2SpecTree.zero))
         }
         guard Self.fusedKernelsEnabled, (0 ... 3).contains(step), c.markovRank == 256, base.dim(0) == 1,
             base.dtype == .bfloat16, latent.dtype == .bfloat16, Self.topKRefine > 0,
@@ -4391,6 +4602,15 @@ public final class Inkling2DSparkModel: Module {
         }
         let topK = Self.topKRefine
         let activeGate = (gateStep > 0 && step > 0) ? gateStep : 0
+        let effectiveRole: ExactTopKTreeRole = {
+            switch treeRole {
+            case .step0 where step == 0: return .step0
+            case .step1 where step == 1 && secondProbability != nil: return .step1
+            case .step2 where step == 2 && secondToken != nil && treeMode != nil: return .step2
+            default: return .none
+            }
+        }()
+        let activeTreeGate = (effectiveRole == .step2) ? 2 : 0
         let useFast1TPR = shortlist != nil && head.shortlistFoldCount == vocabCount
             && head.shortlistFoldW != nil && head.shortlistFoldScales != nil
             && (head.shortlistFoldBits == 2 || head.shortlistFoldBits == 4)
@@ -4402,14 +4622,15 @@ public final class Inkling2DSparkModel: Module {
         let part: [MLXArray]
         if useFast1TPR {
             let fBits = head.shortlistFoldBits
+            let tmIn = activeTreeGate > 0 ? treeMode! : Self.dummyI32
             part = Self.runCached(
-                32, 1, vocabCount, nPad, (groupsUsed << 8) | (fBits << 4) | activeGate,
-                [base, latent, foldBias, head.shortlistFoldW!, head.shortlistFoldScales!, previousRowCount, previousProbability, parameters]
+                32, 1, vocabCount, nPad, (groupsUsed << 10) | (fBits << 6) | (activeTreeGate << 3) | activeGate,
+                [base, latent, foldBias, head.shortlistFoldW!, head.shortlistFoldScales!, previousRowCount, previousProbability, parameters, tmIn]
             ) {
                 Self.foldArgmax1TPRKernel.prepare(
                     template: [
                         ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groupsUsed),
-                        ("BITS", fBits), ("GATE_STEP", activeGate),
+                        ("BITS", fBits), ("GATE_STEP", activeGate), ("TREE_GATE", activeTreeGate),
                     ],
                     grid: (groupsUsed * 128, 1, 1), threadGroup: (128, 1, 1),
                     outputShapes: [[totalCands], [totalCands]], outputDTypes: [.float32, .uint32])
@@ -4436,26 +4657,78 @@ public final class Inkling2DSparkModel: Module {
         inputs.append(contentsOf: [head.foldWeight, latent, head.foldBias, shortlist?.rows ?? part[1], prev0, prev1, prev2])
         inputs.append(contentsOf: [previousProbability, previousRowCount, parameters])
         let topKThreads = totalCands <= 512 ? 512 : 1024
-        let out = Self.runCached(115, (step << 4) | activeGate, totalCands, topK, (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0), inputs) {
-            let template: [(String, any KernelTemplateArg)] = [
-                ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
-                ("APPEND_PREV", nPrev), ("STEP", step), ("GATE_STEP", activeGate),
-            ]
-            let tokShape = nPrev > 0 ? [1, nPrev + 1] : [1]
-            let shapes: [[Int]] = [tokShape, [1], [1]]
-            let dtypes: [DType] = [.int32, .float32, .int32]
-            return Self.rowSkipTopKKernel.prepare(
-                template: template, grid: (topKThreads, 1, 1), threadGroup: (topKThreads, 1, 1),
-                outputShapes: shapes, outputDTypes: dtypes)
+        let tokShape = nPrev > 0 ? [1, nPrev + 1] : [1]
+        let keyD = (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0)
+        switch effectiveRole {
+        case .step0:
+            let out = Self.runCached(116, 0, totalCands, topK, keyD, inputs) {
+                let template: [(String, any KernelTemplateArg)] = [
+                    ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
+                    ("APPEND_PREV", nPrev), ("STEP", 0), ("GATE_STEP", 0),
+                ]
+                return Self.rowSkipTreeStep0Kernel.prepare(
+                    template: template, grid: (topKThreads, 1, 1), threadGroup: (topKThreads, 1, 1),
+                    outputShapes: [tokShape, [1], [1], [1], [1]],
+                    outputDTypes: [.int32, .float32, .int32, .int32, .float32])
+            }
+            let ids = (appendPrev.count > 3) ? stacked(appendPrev + [out[0]], axis: 1) : out[0]
+            return .init(
+                ids: ids, probability: out[1], rowCount: out[2],
+                secondToken: out[3], secondProbability: out[4])
+        case .step1:
+            inputs.append(secondProbability!)
+            let out = Self.runCached(117, (step << 4) | activeGate, totalCands, topK, keyD, inputs) {
+                let template: [(String, any KernelTemplateArg)] = [
+                    ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
+                    ("APPEND_PREV", nPrev), ("STEP", step), ("GATE_STEP", activeGate),
+                ]
+                return Self.rowSkipTreeStep1Kernel.prepare(
+                    template: template, grid: (topKThreads, 1, 1), threadGroup: (topKThreads, 1, 1),
+                    outputShapes: [tokShape, [1], [1], [1]],
+                    outputDTypes: [.int32, .float32, .int32, .int32])
+            }
+            let ids = (appendPrev.count > 3) ? stacked(appendPrev + [out[0]], axis: 1) : out[0]
+            return .init(
+                ids: ids, probability: out[1], rowCount: out[2],
+                secondToken: secondToken, secondProbability: secondProbability, treeMode: out[3])
+        case .step2:
+            inputs.append(contentsOf: [secondToken!, treeMode!])
+            let out = Self.runCached(118, (step << 4) | activeGate, totalCands, topK, keyD, inputs) {
+                let template: [(String, any KernelTemplateArg)] = [
+                    ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
+                    ("APPEND_PREV", nPrev), ("STEP", step), ("GATE_STEP", activeGate),
+                ]
+                return Self.rowSkipTreeStep2Kernel.prepare(
+                    template: template, grid: (topKThreads, 1, 1), threadGroup: (topKThreads, 1, 1),
+                    outputShapes: [tokShape, [1], [1]], outputDTypes: [.int32, .float32, .int32])
+            }
+            let ids = (appendPrev.count > 3) ? stacked(appendPrev + [out[0]], axis: 1) : out[0]
+            return .init(
+                ids: ids, probability: out[1], rowCount: out[2],
+                secondToken: secondToken, secondProbability: secondProbability, treeMode: treeMode)
+        case .none:
+            let out = Self.runCached(115, (step << 4) | activeGate, totalCands, topK, keyD, inputs) {
+                let template: [(String, any KernelTemplateArg)] = [
+                    ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
+                    ("APPEND_PREV", nPrev), ("STEP", step), ("GATE_STEP", activeGate),
+                ]
+                let shapes: [[Int]] = [tokShape, [1], [1]]
+                let dtypes: [DType] = [.int32, .float32, .int32]
+                return Self.rowSkipTopKKernel.prepare(
+                    template: template, grid: (topKThreads, 1, 1), threadGroup: (topKThreads, 1, 1),
+                    outputShapes: shapes, outputDTypes: dtypes)
+            }
+            let ids = (appendPrev.count > 3) ? stacked(appendPrev + [out[0]], axis: 1) : out[0]
+            return .init(ids: ids, probability: out[1], rowCount: out[2])
         }
-        let ids = (appendPrev.count > 3) ? stacked(appendPrev + [out[0]], axis: 1) : out[0]
-        return .init(ids: ids, probability: out[1], rowCount: out[2])
     }
 
     func draftWithRowSkip(
         plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
         head: Inkling2DSparkFoldedHead, previousProbability: MLXArray, previousRowCount: MLXArray,
-        parameters: MLXArray, appendPrev: [MLXArray] = [], gateStep: Int = 0
+        parameters: MLXArray, appendPrev: [MLXArray] = [], gateStep: Int = 0,
+        treeRole: ExactTopKTreeRole = .none, secondToken: MLXArray? = nil,
+        secondProbability: MLXArray? = nil, treeMode: MLXArray? = nil
     ) -> Inkling2DSparkRowSelection {
         let stepRange = step ..< (step + 1)
         if let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
@@ -4469,7 +4742,11 @@ public final class Inkling2DSparkModel: Module {
                 previousProbability: previousProbability, previousRowCount: previousRowCount,
                 parameters: parameters)
             let ids = appendPrev.isEmpty ? sel.ids : stacked(appendPrev + [sel.ids], axis: 1)
-            return .init(ids: ids, probability: sel.probability, rowCount: sel.rowCount)
+            return .init(
+                ids: ids, probability: sel.probability, rowCount: sel.rowCount,
+                secondToken: treeRole == .none ? nil : (secondToken ?? sel.ids),
+                secondProbability: treeRole == .none ? nil : (secondProbability ?? Inkling2SpecTree.negOne),
+                treeMode: treeRole == .none ? nil : (treeMode ?? Inkling2SpecTree.zero))
         }
         if let base = plan.listedLogits ?? plan.baseLogits {
             let shortlist = plan.listedLogits != nil ? head.shortlist : nil
@@ -4478,11 +4755,15 @@ public final class Inkling2DSparkModel: Module {
                 hiddenRow: plan.rows.map { $0[0..., stepRange, 0...].squeezed(axis: 1) },
                 shortlist: shortlist, step: step, previousProbability: previousProbability,
                 previousRowCount: previousRowCount, parameters: parameters, appendPrev: appendPrev,
-                gateStep: gateStep)
+                gateStep: gateStep, treeRole: treeRole, secondToken: secondToken,
+                secondProbability: secondProbability, treeMode: treeMode)
         }
+        let ids = draftTokens(plan: plan, step: step, latent: latent, head: head, appendPrev: appendPrev)
         return .init(
-            ids: draftTokens(plan: plan, step: step, latent: latent, head: head, appendPrev: appendPrev),
-            probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.unlimited)
+            ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.unlimited,
+            secondToken: treeRole == .none ? nil : (secondToken ?? ids),
+            secondProbability: treeRole == .none ? nil : (secondProbability ?? Inkling2SpecTree.negOne),
+            treeMode: treeRole == .none ? nil : (treeMode ?? Inkling2SpecTree.zero))
     }
 
     /// Greedy draft ids `[B]` int32 (or `[B, appendPrev.count + 1]`) of Markov step `step`: zero-copy

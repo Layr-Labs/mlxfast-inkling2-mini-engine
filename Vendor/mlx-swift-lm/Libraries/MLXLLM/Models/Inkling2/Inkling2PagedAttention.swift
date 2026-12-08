@@ -402,6 +402,7 @@ public enum Inkling2PagedAttention {
         kernel: Kernel = .automatic,
         subPartitions: Int? = nil,
         liveRows: MLXArray? = nil,
+        treeMode: MLXArray? = nil,
         stream: StreamOrDevice = .default
     ) -> Output {
         // Read dimensions directly without copying MLX shape vectors to Swift `[Int]`.
@@ -596,11 +597,15 @@ public enum Inkling2PagedAttention {
             && l % 32 == 0 && l % qpt == 0 && (qpt * gqa) % 16 == 0
             && (plan.window ?? l) >= l
             && plan.rows.allSatisfy { $0.queryStart == 0 && $0.base == 0 }
+        let useTree =
+            treeMode != nil && b == 1 && l == 4
+            && ((pass == .fused && useFused8) || useSplit8)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
             write: write, psub: passPSUB, densePrefill: densePrefill,
-            rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1)
+            rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1,
+            treeMode: useTree)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -624,6 +629,7 @@ public enum Inkling2PagedAttention {
             args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
             args.append(counters); args.append(states)
             if variant.rowLimited, let liveRows { args.append(liveRows) }
+            if variant.treeMode, let treeMode { args.append(treeMode) }
             let outputs = launch(args, stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
@@ -676,10 +682,12 @@ public enum Inkling2PagedAttention {
                 outputShapes: [[b, queryHeads, l, maxParts, headDim + 2], [1]],
                 outputDTypes: [.float32, .int32])
         }
-        let parts = split(
+        var splitArgs =
             [queries, relativeStates, proj, newKeys, newValues] + storageInputs + [
                 cache.tables, plan.rowInfo, cache.writeFence,
-            ], stream: stream)
+            ]
+        if variant.treeMode, let treeMode { splitArgs.append(treeMode) }
+        let parts = split(splitArgs, stream: stream)
         let merge = launches.launch(
             .init(
                 pass: .merge, variant: variant.mergeVariant, b: b, l: l, heads: queryHeads, parts: 0
@@ -690,7 +698,9 @@ public enum Inkling2PagedAttention {
                 grid: (queryHeads * 32, l, b), threadGroup: (32, 1, 1),
                 outputShapes: [[b, l, queryHeads * headDim]], outputDTypes: [dtype])
         }
-        let output = merge([parts[0], plan.rowInfo, sinks], stream: stream)
+        var mergeArgs = [parts[0], plan.rowInfo, sinks]
+        if variant.treeMode, let treeMode { mergeArgs.append(treeMode) }
+        let output = merge(mergeArgs, stream: stream)
         return Output(output: output[0], writeFence: parts[1])
     }
 
@@ -826,6 +836,7 @@ public enum Inkling2PagedAttention {
         plan: Plan,
         write: Bool = true,
         liveRows: MLXArray? = nil,
+        treeMode: MLXArray? = nil,
         stream: StreamOrDevice = .default
     ) -> FusedPrepOutput? {
         guard fusedAttnPrepActive else { return nil }
@@ -866,6 +877,7 @@ public enum Inkling2PagedAttention {
             return nil
         }
         let rowLimited = liveRows != nil && b == 1 && l > 1
+        let useTree = treeMode != nil && b == 1 && l == 4
         let prepVar = PrepVariant(
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
@@ -874,7 +886,7 @@ public enum Inkling2PagedAttention {
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
-            write: write, psub: 8, rowLimited: rowLimited, prep: prepVar)
+            write: write, psub: 8, rowLimited: rowLimited, prep: prepVar, treeMode: useTree)
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
@@ -900,6 +912,7 @@ public enum Inkling2PagedAttention {
         args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
         args.append(counters); args.append(states)
         if rowLimited, let liveRows { args.append(liveRows) }
+        if useTree, let treeMode { args.append(treeMode) }
         let outputs = launch(args, stream: stream)
         return FusedPrepOutput(output: outputs[0], convState: outputs[2], writeFence: outputs[1])
     }
@@ -921,6 +934,7 @@ public enum Inkling2PagedAttention {
         kernel: Kernel = .automatic,
         subPartitions: Int? = nil,
         liveRows: MLXArray? = nil,
+        treeMode: MLXArray? = nil,
         stream: StreamOrDevice = .default
     ) -> Output {
         attend(
@@ -931,7 +945,7 @@ public enum Inkling2PagedAttention {
                 rows: rows, queries: queries.dim(layout == .tokenMajor ? 1 : 2), window: window,
                 scale: scale),
             write: write, layout: layout, kernel: kernel, subPartitions: subPartitions,
-            liveRows: liveRows, stream: stream)
+            liveRows: liveRows, treeMode: treeMode, stream: stream)
     }
 
     /// Metal's threadgroup memory limit, which every variant must fit.
@@ -1100,12 +1114,15 @@ public enum Inkling2PagedAttention {
         /// The fused kernel takes a batch-1 verify window's row limit (`deadTile`).
         var rowLimited: Bool = false
         var prep: PrepVariant? = nil
+        /// 4-node dual-mode speculative tree support (`treeMode` int32[1] scalar bound).
+        var treeMode: Bool = false
 
-        /// The merge pass depends on the dtype, head dim and layout only.
+        /// The merge pass depends on the dtype, head dim, layout, and tree mode.
         var mergeVariant: Variant {
             Variant(
                 dtype: dtype, headDim: headDim, gqa: 1, qpt: 1, storageBindings: 0,
-                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false)
+                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false,
+                treeMode: treeMode)
         }
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
@@ -1152,19 +1169,20 @@ public enum Inkling2PagedAttention {
             switch pass {
             case .merge, .mergeAfter:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_"
-                    + (tokenMajor ? "tm" : "hm")
+                    + (tokenMajor ? "tm" : "hm") + (treeMode ? "_tree" : "")
             case .fusedPrep:
                 let p = prep!
                 return "inkling2_paged_fusedprep_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_k\(p.kvHeads)_q\(qpt)_"
                     + "\(storage)_\(p.isFull ? "full" : "swa")_n\(p.ntot)"
                     + (write ? "_w" : "") + (p.capture ? "_cap" : "") + (p.referenceRounding ? "_rr" : "")
-                    + (rowLimited ? "_lr" : "")
+                    + (rowLimited ? "_lr" : "") + (treeMode ? "_tree" : "")
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
+                    + (treeMode ? "_tree" : "")
             }
         }
     }
@@ -1228,7 +1246,10 @@ public enum Inkling2PagedAttention {
                 case .fusedPrep:
                     let binding = storageBinding(variant.storageBindings, mapped: false)
                     let pageInputs = binding.names.filter { $0 != "segoff" }
-                    let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
+                    let extra =
+                        ["counters", "work"]
+                        + (variant.rowLimited ? ["liveRows"] : [])
+                        + (variant.treeMode ? ["treeMode"] : [])
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
@@ -1238,7 +1259,12 @@ public enum Inkling2PagedAttention {
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
-                                with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)"),
+                                with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)")
+                            .replacingOccurrences(
+                                of: "TREE_ENABLED", with: variant.treeMode ? "true" : "false")
+                            .replacingOccurrences(
+                                of: "TREE_MODE_EXPR",
+                                with: variant.treeMode ? "(L == 4 && treeMode[0] == 1)" : "false"),
                         header: Inkling2PagedAttentionMetal.header + Inkling2PagedAttentionMetal.fusedPrepHeader,
                         mutableInputs: (variant.write ? pageInputs : []) + ["counters", "work"])
                 case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
@@ -1291,10 +1317,11 @@ public enum Inkling2PagedAttention {
                         pass == .split || items
                         ? ["q", "rel", "proj", "knew", "vnew"]
                         : ["q", "rel", "proj", "sinks", "knew", "vnew"]
+                    let extraAll = extra + (variant.treeMode ? ["treeMode"] : [])
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: perQuery + binding.names
-                            + ["tables", "rowinfo", "wfence"] + extra,
+                            + ["tables", "rowinfo", "wfence"] + extraAll,
                         outputNames: outputs,
                         source: body.replacingOccurrences(
                             of: "PAGES_DECL", with: binding.declaration
@@ -1302,7 +1329,13 @@ public enum Inkling2PagedAttention {
                             of: "ITEM_DECL", with: items ? bucketItems : gridItems
                         ).replacingOccurrences(
                             of: "DEAD_TILE",
-                            with: variant.rowLimited ? Inkling2PagedAttentionMetal.deadTile : ""),
+                            with: variant.rowLimited ? Inkling2PagedAttentionMetal.deadTile : ""
+                        ).replacingOccurrences(
+                            of: "TREE_ENABLED", with: variant.treeMode ? "true" : "false"
+                        ).replacingOccurrences(
+                            of: "TREE_MODE_EXPR",
+                            with: variant.treeMode ? "(L == 4 && treeMode[0] == 1)" : "false"
+                        ),
                         header: Inkling2PagedAttentionMetal.header
                             + (pass == .prefill ? Inkling2PagedAttentionMetal.prefillHeader : ""),
                         mutableInputs: (variant.write ? pageInputs : []) + workspace)
@@ -1312,8 +1345,12 @@ public enum Inkling2PagedAttention {
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["partials", "rowinfo", "sinks"]
-                            + (pass == .mergeAfter ? ["wfence"] : []),
-                        outputNames: ["out"], source: Inkling2PagedAttentionMetal.mergeBody,
+                            + (pass == .mergeAfter ? ["wfence"] : [])
+                            + (variant.treeMode ? ["treeMode"] : []),
+                        outputNames: ["out"],
+                        source: Inkling2PagedAttentionMetal.mergeBody.replacingOccurrences(
+                            of: "TREE_MODE_EXPR",
+                            with: variant.treeMode ? "(L == 4 && treeMode[0] == 1)" : "false"),
                         header: Inkling2PagedAttentionMetal.header)
                 }
                 kernels[name] = made

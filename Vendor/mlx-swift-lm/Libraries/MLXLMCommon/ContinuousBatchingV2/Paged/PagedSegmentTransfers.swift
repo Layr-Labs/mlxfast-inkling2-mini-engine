@@ -282,4 +282,229 @@ enum PagedSegmentTransfers {
         // storage/fence dependencies cross streams through MLX events.
         return depends(input: output, dependencies: [fence])
     }
+
+    // MARK: - In-place 1-token slot compaction (Speculative Tree B1 finalize)
+
+    private static let slabSlotCopyBody = """
+        const int d0 = int(thread_position_in_grid.x) * V, h = int(thread_position_in_grid.y), r = int(thread_position_in_grid.z);
+        const int sp = records[r * 4 + 0], ss = records[r * 4 + 1];
+        const int dp = records[r * 4 + 2], ds = records[r * 4 + 3];
+        if (sp > 0 && dp > 0) {
+          const size_t src = (((size_t)sp * H + h) * S + ss) * D + d0;
+          const size_t dst = (((size_t)dp * H + h) * S + ds) * D + d0;
+          if constexpr (V == 8) {
+            xfer_st4(kSlab + dst,     xfer_ld4(kSlab + src));
+            xfer_st4(kSlab + dst + 4, xfer_ld4(kSlab + src + 4));
+            xfer_st4(vSlab + dst,     xfer_ld4(vSlab + src));
+            xfer_st4(vSlab + dst + 4, xfer_ld4(vSlab + src + 4));
+          } else if constexpr (V == 4) {
+            xfer_st4(kSlab + dst, xfer_ld4(kSlab + src));
+            xfer_st4(vSlab + dst, xfer_ld4(vSlab + src));
+          } else {
+            for (int i = 0; i < V; ++i) { kSlab[dst + i] = kSlab[src + i]; vSlab[dst + i] = vSlab[src + i]; }
+          }
+        }
+        if (h == 0 && d0 == 0 && r == 0) fence[0] = previous[0] + 1;
+        """
+
+    private static let segmentSameSlotCopyBody = """
+        const int d0 = int(thread_position_in_grid.x) * V, h = int(thread_position_in_grid.y), r = int(thread_position_in_grid.z);
+        const int sp = records[r * 4 + 0], ss = records[r * 4 + 1];
+        const int dp = records[r * 4 + 2], ds = records[r * 4 + 3];
+        if (sp > 0 && dp > 0) {
+          const size_t src = (((size_t)sp * H + h) * S + ss) * D + d0;
+          const size_t dst = (((size_t)dp * H + h) * S + ds) * D + d0;
+          if constexpr (V == 8) {
+            xfer_st4(storage + dst,             xfer_ld4(storage + src));
+            xfer_st4(storage + dst + 4,         xfer_ld4(storage + src + 4));
+            xfer_st4(storage + VBASE + dst,     xfer_ld4(storage + VBASE + src));
+            xfer_st4(storage + VBASE + dst + 4, xfer_ld4(storage + VBASE + src + 4));
+          } else if constexpr (V == 4) {
+            xfer_st4(storage + dst,         xfer_ld4(storage + src));
+            xfer_st4(storage + VBASE + dst, xfer_ld4(storage + VBASE + src));
+          } else {
+            for (int i = 0; i < V; ++i) {
+              storage[dst + i] = storage[src + i];
+              storage[VBASE + dst + i] = storage[VBASE + src + i];
+            }
+          }
+        }
+        if (h == 0 && d0 == 0 && r == 0) fence[0] = previous[0] + 1;
+        """
+
+    private static let segmentCrossSlotCopyBody = """
+        const int d0 = int(thread_position_in_grid.x) * V, h = int(thread_position_in_grid.y), r = int(thread_position_in_grid.z);
+        const int sp = records[r * 4 + 0], ss = records[r * 4 + 1];
+        const int dp = records[r * 4 + 2], ds = records[r * 4 + 3];
+        if (sp > 0 && dp > 0) {
+          const size_t src = (((size_t)sp * H + h) * S + ss) * D + d0;
+          const size_t dst = (((size_t)dp * H + h) * S + ds) * D + d0;
+          if constexpr (V == 8) {
+            xfer_st4(dstStorage + dst,                 xfer_ld4(srcStorage + src));
+            xfer_st4(dstStorage + dst + 4,             xfer_ld4(srcStorage + src + 4));
+            xfer_st4(dstStorage + DST_VBASE + dst,     xfer_ld4(srcStorage + SRC_VBASE + src));
+            xfer_st4(dstStorage + DST_VBASE + dst + 4, xfer_ld4(srcStorage + SRC_VBASE + src + 4));
+          } else if constexpr (V == 4) {
+            xfer_st4(dstStorage + dst,             xfer_ld4(srcStorage + src));
+            xfer_st4(dstStorage + DST_VBASE + dst, xfer_ld4(srcStorage + SRC_VBASE + src));
+          } else {
+            for (int i = 0; i < V; ++i) {
+              dstStorage[dst + i] = srcStorage[src + i];
+              dstStorage[DST_VBASE + dst + i] = srcStorage[SRC_VBASE + src + i];
+            }
+          }
+        }
+        if (h == 0 && d0 == 0 && r == 0) fence[0] = previous[0] + 1;
+        """
+
+    private enum SlotCopyMode: String {
+        case slab = "slab_slot_copy"
+        case segmentSame = "segment_slot_copy_same"
+        case segmentCross = "segment_slot_copy_cross"
+    }
+
+    private static func slotCopyKernel(mode: SlotCopyMode, dtype: DType) -> MLXFast.MLXFastKernel {
+        let key = "cbv2_\(mode.rawValue)_\(dtype)"
+        return lock.withLock {
+            if let existing = kernels[key] { return existing }
+            let made: MLXFast.MLXFastKernel
+            switch mode {
+            case .slab:
+                made = MLXFast.metalKernel(
+                    name: key,
+                    inputNames: ["kSlab", "vSlab", "records", "previous"],
+                    outputNames: ["fence"],
+                    source: slabSlotCopyBody,
+                    header: transferHeader,
+                    mutableInputs: ["kSlab", "vSlab"])
+            case .segmentSame:
+                made = MLXFast.metalKernel(
+                    name: key,
+                    inputNames: ["storage", "records", "previous"],
+                    outputNames: ["fence"],
+                    source: segmentSameSlotCopyBody,
+                    header: transferHeader,
+                    mutableInputs: ["storage"])
+            case .segmentCross:
+                made = MLXFast.metalKernel(
+                    name: key,
+                    inputNames: ["srcStorage", "dstStorage", "records", "previous"],
+                    outputNames: ["fence"],
+                    source: segmentCrossSlotCopyBody,
+                    header: transferHeader,
+                    mutableInputs: ["dstStorage"])
+            }
+            kernels[key] = made
+            return made
+        }
+    }
+
+    private static func copyRecords(_ quads: [Int32]) -> MLXArray {
+        precondition(quads.count % 4 == 0)
+        if quads.count >= 8 { return MLXArray(quads) }
+        return MLXArray(quads + Array(repeating: 0, count: 8 - quads.count))
+    }
+
+    /// Batched 0-ULP raw-bit KV slot copy across multiple layers sharing fixed slabs.
+    static func copySlabSlots(
+        group: PagedKVGroup,
+        pairs: [(srcPage: Int32, srcSlot: Int, dstPage: Int32, dstSlot: Int)]
+    ) -> MLXArray {
+        guard !pairs.isEmpty else { return group.writeFence }
+        precondition(group.segmentLayout == nil && group.key.quantization == nil && !group.key.isAsymmetric)
+        let h = group.key.kvHeads, d = group.key.headDim, s = group.pageSize
+        let vec = (d % 8 == 0) ? 8 : (d % 4 == 0) ? 4 : 1
+        let dx = d / vec
+        let tx = min(256, dx), ty = min(h, max(1, 256 / tx))
+        var quads: [Int32] = []
+        quads.reserveCapacity(pairs.count * 4)
+        for p in pairs {
+            precondition(group.isAllocatable(p.srcPage) && group.isAllocatable(p.dstPage))
+            precondition(p.srcPage != p.dstPage || p.srcSlot != p.dstSlot)
+            quads.append(p.srcPage); quads.append(Int32(p.srcSlot))
+            quads.append(p.dstPage); quads.append(Int32(p.dstSlot))
+        }
+        let nextFence = slotCopyKernel(mode: .slab, dtype: group.dtype)(
+            [group.kSlab, group.vSlab, copyRecords(quads), group.writeFence],
+            template: [("T", group.dtype), ("H", h), ("D", d), ("S", s), ("V", vec)],
+            grid: (dx, h, pairs.count),
+            threadGroup: (tx, ty, 1),
+            outputShapes: [[1]], outputDTypes: [.int32])[0]
+        group.writeFence = nextFence
+        group.lastFenceArray = nil
+        group.lastFenceWriter = nil
+        return nextFence
+    }
+
+    /// Batched 0-ULP raw-bit KV slot copy across multiple layers sharing segmented storage
+    /// (1 launch per `(srcSeg, dstSeg)` pair — typically 1 launch for all sliding layers and
+    /// 1 launch for all full layers).
+    static func copySegmentSlots(
+        group: PagedKVGroup,
+        pairs: [(srcPage: Int32, srcSlot: Int, dstPage: Int32, dstSlot: Int)]
+    ) -> MLXArray {
+        guard !pairs.isEmpty else { return group.writeFence }
+        precondition(group.key.quantization == nil && !group.key.isAsymmetric)
+        let layout = group.segmentLayout!
+        let h = group.key.kvHeads, d = group.key.headDim, s = group.pageSize
+        let vec = (d % 8 == 0) ? 8 : (d % 4 == 0) ? 4 : 1
+        let dx = d / vec
+        let tx = min(256, dx), ty = min(h, max(1, 256 / tx))
+        struct SegPair: Hashable, Comparable {
+            let src: Int
+            let dst: Int
+            static func < (lhs: SegPair, rhs: SegPair) -> Bool {
+                lhs.src != rhs.src ? lhs.src < rhs.src : lhs.dst < rhs.dst
+            }
+        }
+        var grouped: [SegPair: [Int32]] = [:]
+        for p in pairs {
+            precondition(group.isAllocatable(p.srcPage) && group.isAllocatable(p.dstPage))
+            precondition(p.srcPage != p.dstPage || p.srcSlot != p.dstSlot)
+            let sp = SegPair(
+                src: layout.segmentIndex(page: p.srcPage),
+                dst: layout.segmentIndex(page: p.dstPage))
+            var list = grouped[sp] ?? []
+            list.append(Int32(layout.localPage(p.srcPage)))
+            list.append(Int32(p.srcSlot))
+            list.append(Int32(layout.localPage(p.dstPage)))
+            list.append(Int32(p.dstSlot))
+            grouped[sp] = list
+        }
+        for sp in grouped.keys.sorted() {
+            let quads = grouped[sp]!
+            let count = quads.count / 4
+            if sp.src == sp.dst {
+                guard let seg = group.segments[sp.src] else {
+                    preconditionFailure("slot copy names an uncommitted segment")
+                }
+                group.writeFence = slotCopyKernel(mode: .segmentSame, dtype: group.dtype)(
+                    [seg.storage, copyRecords(quads), group.writeFence],
+                    template: [
+                        ("T", group.dtype), ("H", h), ("D", d), ("S", s),
+                        ("VBASE", seg.valueOffset), ("V", vec),
+                    ],
+                    grid: (dx, h, count),
+                    threadGroup: (tx, ty, 1),
+                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+            } else {
+                guard let srcSeg = group.segments[sp.src], let dstSeg = group.segments[sp.dst] else {
+                    preconditionFailure("slot copy names an uncommitted segment")
+                }
+                group.writeFence = slotCopyKernel(mode: .segmentCross, dtype: group.dtype)(
+                    [srcSeg.storage, dstSeg.storage, copyRecords(quads), group.writeFence],
+                    template: [
+                        ("T", group.dtype), ("H", h), ("D", d), ("S", s),
+                        ("SRC_VBASE", srcSeg.valueOffset), ("DST_VBASE", dstSeg.valueOffset),
+                        ("V", vec),
+                    ],
+                    grid: (dx, h, count),
+                    threadGroup: (tx, ty, 1),
+                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+            }
+        }
+        group.lastFenceArray = nil
+        group.lastFenceWriter = nil
+        return group.writeFence
+    }
 }

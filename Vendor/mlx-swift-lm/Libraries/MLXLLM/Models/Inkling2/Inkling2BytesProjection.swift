@@ -1134,7 +1134,7 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
     /// on `applegpu_g17s`, zero-copy strided `ap`, zero `coherent`/atomics/`seq_cst`).
     fileprivate static let oProjPostAttnConvKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_oproj_post_attn_conv",
-        inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows"],
+        inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows", "treeMode"],
         outputNames: ["res", "an"],
         source: """
 constexpr int NSB = K / 32;
@@ -1222,7 +1222,9 @@ if (tid < 8 * NR) {
     const int L = LC > 0 ? LC : int(lp[0]);
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
+    const bool isTree = TREE && (L == 4) && (treeMode[0] == 1);
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
+    bfloat r0_h1 = bfloat(0), r0_h2 = bfloat(0), r0_h3 = bfloat(0), r1_h3 = bfloat(0);
     for (int r = 0; r < lr; r++) {
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
@@ -1234,9 +1236,17 @@ if (tid < 8 * NR) {
         float v = buf[at];
         for (int s = 1; s < SK; s++) v += buf[s * stride + at];
         const bfloat h3 = static_cast<bfloat>(v);
-        float acc = fma(float(h0), c4.x, 0.0f);
-        acc = fma(float(h1), c4.y, acc);
-        acc = fma(float(h2), c4.z, acc);
+        if (isTree && t == 0) {
+            r0_h1 = h1; r0_h2 = h2; r0_h3 = h3;
+        } else if (isTree && t == 1) {
+            r1_h3 = h3;
+        }
+        const bfloat c0 = (isTree && t >= 2) ? ((t == 2) ? r0_h1 : r0_h2) : h0;
+        const bfloat c1 = (isTree && t >= 2) ? ((t == 2) ? r0_h2 : r0_h3) : h1;
+        const bfloat c2 = (isTree && t >= 2) ? ((t == 2) ? r0_h3 : r1_h3) : h2;
+        float acc = fma(float(c0), c4.x, 0.0f);
+        acc = fma(float(c1), c4.y, acc);
+        acc = fma(float(c2), c4.z, acc);
         const float now = float(h3);
         acc = fma(now, c4.w, acc);
         float y = (acc + now) * norm;
@@ -1244,8 +1254,8 @@ if (tid < 8 * NR) {
         res[size_t(r) * N + n] = BOUNDARY ? y : float(hid[size_t(r) * N + n]) + y;
         if (CAP || t == L - 1) {
             const size_t base = size_t(CAP ? r : b) * 3;
-            an[(base + 0) * N + n] = h1;
-            an[(base + 1) * N + n] = h2;
+            an[(base + 0) * N + n] = c1;
+            an[(base + 1) * N + n] = c2;
             an[(base + 2) * N + n] = h3;
         }
         h0 = h1; h1 = h2; h2 = h3;
@@ -1782,6 +1792,7 @@ public enum Inkling2BytesProjection {
         capture: Bool,
         referenceRounding: Bool,
         allowLiveRowsSkip: Bool = true,
+        treeMode: MLXArray? = nil,
         forceNR: Int? = nil
     ) -> (residual: MLXArray, convState: MLXArray)? {
         guard oProjPostAttnActive, active, Inkling2Kernels.narrowOperands,
@@ -1812,6 +1823,7 @@ public enum Inkling2BytesProjection {
         let shuf = rows <= 4
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
+        let useTree = treeMode != nil && rows == 4 && tokens == 4
         let flags =
             nr
             | (shuf ? 4 : 0)
@@ -1820,6 +1832,7 @@ public enum Inkling2BytesProjection {
             | (boundary ? 64 : 0)
             | (capture ? 128 : 0)
             | (tokens << 8)
+            | (useTree ? (1 << 16) : 0)
         let key = LaunchKey(
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -1830,7 +1843,7 @@ public enum Inkling2BytesProjection {
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
                     ("LC", lc), ("RR", referenceRounding),
-                    ("BOUNDARY", boundary), ("CAP", capture),
+                    ("BOUNDARY", boundary), ("CAP", capture), ("TREE", useTree),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n], [outStateRows, 3, n]],
@@ -1840,6 +1853,7 @@ public enum Inkling2BytesProjection {
             attended, products, bank.packed, bank.escapes, bank.rowOffsets,
             convState, convWeight, hidden, tokensParams,
             Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
+            useTree ? treeMode! : Inkling2SpecTree.zero,
         ])
         return (res[0], res[1])
     }

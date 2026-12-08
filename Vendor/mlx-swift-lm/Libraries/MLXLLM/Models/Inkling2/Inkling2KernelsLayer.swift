@@ -2224,7 +2224,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
     /// heads, then relative-state heads (the first also copies the sinks).
     private static let attentionPrepKernel = MLXFast.metalKernel(
         name: "inkling2_attention_prep",
-        inputNames: ["p", "qs", "rsc", "kw", "vw", "kp", "vp", "pos", "prm", "lp", "liveRows"],
+        inputNames: ["p", "qs", "rsc", "kw", "vw", "kp", "vp", "pos", "prm", "lp", "liveRows", "treeMode"],
         outputNames: ["q", "k", "v", "rs", "sk", "cn"],
         source: """
             constexpr int DPL = (D + 31) / 32;
@@ -2269,14 +2269,16 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = LC == 1 ? r : r / L;
             const int t = LC == 1 ? 0 : r % L;
+            const bool isTree = TREE && (L == 4) && (treeMode[0] == 1);
             const device T* pr = p + size_t(r) * NTOT;
             if (u < HEADS) {
                 const int h = u;
                 float tau = 1.0f;
                 if constexpr (FULL) {
                     const int pr0 = pos_shape[0] == 1 ? 0 : b;
+                    const int tPos = (isTree && t >= 2) ? (t - 1) : t;
                     const float ratio =
-                        (float(pos[pr0 * pos_strides[0] + t * pos_strides[1]]) + 1.0f) / prm[3];
+                        (float(pos[pr0 * pos_strides[0] + tPos * pos_strides[1]]) + 1.0f) / prm[3];
                     tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
                 }
                 const device T* pq = pr + QO + h * D;
@@ -2320,10 +2322,11 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 if constexpr (KS == 4) {
                     const device T* pNow = pr + off + c0;
                     const int64_t pb0 = b * ps0 + c0 * ps2;
-                    const bool u1 = (LC != 1 && t >= 1), u2 = (LC != 1 && t >= 2), u3 = (LC != 1 && t >= 3);
-                    const device T* s1 = u1 ? (p + size_t(b * L + t - 1) * NTOT + off + c0) : (prev + pb0 + (t + 2) * ps1);
-                    const device T* s2 = u2 ? (p + size_t(b * L + t - 2) * NTOT + off + c0) : (prev + pb0 + (t + 1) * ps1);
-                    const device T* s3 = u3 ? (p + size_t(b * L + t - 3) * NTOT + off + c0) : (prev + pb0 + t * ps1);
+                    const int tp = (isTree && t >= 2) ? (t - 1) : t;
+                    const bool u1 = (LC != 1 && tp >= 1), u2 = (LC != 1 && tp >= 2), u3 = (LC != 1 && tp >= 3);
+                    const device T* s1 = u1 ? (p + size_t(b * L + tp - 1) * NTOT + off + c0) : (prev + pb0 + (tp + 2) * ps1);
+                    const device T* s2 = u2 ? (p + size_t(b * L + tp - 2) * NTOT + off + c0) : (prev + pb0 + (tp + 1) * ps1);
+                    const device T* s3 = u3 ? (p + size_t(b * L + tp - 3) * NTOT + off + c0) : (prev + pb0 + tp * ps1);
                     const int64_t st1 = u1 ? 1 : ps2, st2 = u2 ? 1 : ps2, st3 = u3 ? 1 : ps2;
                     const size_t cnOff = cnBase + c0;
                     if constexpr (FULL) {
@@ -2395,8 +2398,9 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                         const float now = float(now_t);
                         float acc = 0.0f;
                         if (FULL) {
+                            const int tp = (isTree && t >= 2) ? (t - 1) : t;
                             for (int lag = 0; lag < KS; lag++) {
-                                const int src = t - lag;
+                                const int src = (lag == 0) ? t : (tp - lag);
                                 const T hv = src >= 0
                                     ? p[size_t(b * L + src) * NTOT + off + c]
                                     : prev[b * ps0 + (KS - 1 + src) * ps1 + c * ps2];
@@ -2407,8 +2411,9 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                                 acc = fma(float(hv), tap, acc);
                             }
                         } else {
+                            const int tp = (isTree && t >= 2) ? (t - 1) : t;
                             for (int j = 0; j < KS; j++) {
-                                const int src = t - (KS - 1) + j;
+                                const int src = (j == KS - 1) ? t : (tp - (KS - 1) + j);
                                 const T hv = src >= 0
                                     ? p[size_t(b * L + src) * NTOT + off + c]
                                     : prev[b * ps0 + (KS - 1 + src) * ps1 + c * ps2];
@@ -2440,8 +2445,9 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 float tau = 1.0f;
                 if constexpr (FULL) {
                     const int pr0 = pos_shape[0] == 1 ? 0 : b;
+                    const int tPos = (isTree && t >= 2) ? (t - 1) : t;
                     const float ratio =
-                        (float(pos[pr0 * pos_strides[0] + t * pos_strides[1]]) + 1.0f) / prm[3];
+                        (float(pos[pr0 * pos_strides[0] + tPos * pos_strides[1]]) + 1.0f) / prm[3];
                     tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
                 }
                 // Relative-state heads: pack 2 heads per simdgroup when DR <= 16 (identical
@@ -2674,7 +2680,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
     /// branchless combines, sunk `c4` load, and optional `rt` elision (`0 B` spill).
     private static let postMLPCapture2DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap2d",
-        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows"],
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "treeMode"],
         outputNames: ["out", "rt", "sn"],
         source: """
             const int e = int(thread_position_in_grid.x);
@@ -2707,10 +2713,13 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[slot][k]) * H]) * wl_ord[slot][k];
                 return static_cast<T>(sum);
             };
+            const bool isTree = TREE && (ROWS == 4) && (treeMode[0] == 1);
             T h0, h1, h2, h3;
             if (t == 0) { h0 = mp[mpe]; h1 = mp[mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
             else if (ROWS == 2 || t == 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
+            else if (isTree && t == 2) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(2); }
             else if (ROWS == 3 || t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
+            else if (isTree) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(3); }
             else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }
             const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
@@ -2737,7 +2746,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
     /// redundant expert reads (`45 GPR, 0 B spill` on `applegpu_g17s`, 0-ULP exact with 2D).
     private static let postMLPCapture1DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap1d",
-        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows"],
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "treeMode"],
         outputNames: ["out", "rt", "sn"],
         source: """
             const int e = int(thread_position_in_grid.x);
@@ -2761,15 +2770,23 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const device T* ye = y + e;
             const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
+            const bool isTree = TREE && (ROWS == 4) && (treeMode[0] == 1);
             T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+            const T r0_h1 = h1, r0_h2 = h2;
+            T r0_h3 = T(0), r1_h3 = T(0);
             for (int t = 0; t < live; t++) {
                 float sum = 0.0f;
                 #pragma unroll
                 for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
                 const T h3 = static_cast<T>(sum);
-                float acc = fma(float(h0), c4.x, 0.0f);
-                acc = fma(float(h1), c4.y, acc);
-                acc = fma(float(h2), c4.z, acc);
+                if (isTree && t == 0) { r0_h3 = h3; }
+                else if (isTree && t == 1) { r1_h3 = h3; }
+                const T c0 = (isTree && t >= 2) ? ((t == 2) ? r0_h1 : r0_h2) : h0;
+                const T c1 = (isTree && t >= 2) ? ((t == 2) ? r0_h2 : r0_h3) : h1;
+                const T c2 = (isTree && t >= 2) ? ((t == 2) ? r0_h3 : r1_h3) : h2;
+                float acc = fma(float(c0), c4.x, 0.0f);
+                acc = fma(float(c1), c4.y, acc);
+                acc = fma(float(c2), c4.z, acc);
                 const float now = float(h3);
                 acc = fma(now, c4.w, acc);
                 float yv = (acc + now) * norm;
@@ -2777,8 +2794,8 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
                 if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
                 const size_t base = size_t(t) * 3;
-                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
-                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = c1;
+                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = c2;
                 sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
                 h0 = h1; h1 = h2; h2 = h3;
             }
@@ -2824,17 +2841,18 @@ extension Inkling2Kernels {
         postMLPPrev: MLXArray, convFlat: MLXArray, residual: MLXArray, postAttnState: MLXArray,
         liveRows: MLXArray, dtype: DType, hidden h: Int, rows l: Int, topK: Int,
         writeRT: Bool, referenceRounding rr: Bool = referenceRounding,
-        launchCache: LocalLaunchCache? = nil
+        treeMode: MLXArray? = nil, launchCache: LocalLaunchCache? = nil
     ) -> [MLXArray] {
         let use1D = postMLPCapture1DActive
+        let useTree = treeMode != nil && l == 4
         let tg = use1D ? 64 : 128
         var postKey = LaunchKey(kernel: use1D ? 69 : 64, dtype: dtype, a: h, b: l, c: topK)
-        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0)
+        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0) | (useTree ? 4 : 0)
         let makeLaunch: () -> MLXFast.MLXFastKernel.Launch = {
             (use1D ? postMLPCapture1DKernel : postMLPCapture2DKernel).prepare(
                 template: [
                     ("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l),
-                    ("RR", rr), ("WRITE_RT", writeRT),
+                    ("RR", rr), ("WRITE_RT", writeRT), ("TREE", useTree),
                 ],
                 grid: ((h + tg - 1) / tg * tg, use1D ? 1 : l, 1),
                 threadGroup: (tg, 1, 1),
@@ -2842,7 +2860,10 @@ extension Inkling2Kernels {
                 outputDTypes: [dtype, dtype, dtype])
         }
         let launch = launchCache?.launch(postKey, makeLaunch) ?? Self.launches.launch(postKey, makeLaunch)
-        return launch([expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState, liveRows])
+        return launch([
+            expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState,
+            liveRows, useTree ? treeMode! : Inkling2SpecTree.zero,
+        ])
     }
 
     /// Overrides `fusedLayerEnabled` for the current task (tests and benchmarks).
@@ -3416,11 +3437,13 @@ extension Inkling2Kernels {
         let (heads, kvHeads, headDim, rel) = (attention.heads, attention.kvHeads, attention.headDim, prep.rel)
         let kvWidth = kvHeads * headDim
         let relProj = attention.relativeProjection.proj
+        let treeModeScalar: MLXArray? = b == 1 && l == 4 ? Inkling2SpecTree.current : nil
         func runUnfusedPrep() -> [MLXArray] {
             let keyPrev = convSlot?.key ?? state.convState(slot: slot, .key) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
             let valPrev = convSlot?.value ?? state.convState(slot: slot, .value) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
+            let useTree = treeModeScalar != nil
             var prepKey = LaunchKey(kernel: 32, dtype: dtype, weightType: prep.queryClipScaleDType, a: ntot, b: rows, c: l)
-            prepKey.d = prep.prepKeyDBase + (capture ? 1 << 40 : 0); prepKey.e = prep.prepKeyE; prepKey.f = prep.prepKeyF
+            prepKey.d = prep.prepKeyDBase + (capture ? 1 << 40 : 0) + (useTree ? 1 << 41 : 0); prepKey.e = prep.prepKeyE; prepKey.f = prep.prepKeyF
             return lc.launch(prepKey) {
                 attentionPrepKernel.prepare(
                     template: [
@@ -3428,6 +3451,7 @@ extension Inkling2Kernels {
                         ("NTOT", ntot), ("QO", 0), ("RO", prep.ro), ("SO", prep.so), ("KO", prep.ko), ("VO", prep.vo),
                         ("KDO", isFull ? prep.kdo : 0), ("VDO", isFull ? prep.vdo : 0),
                         ("LC", l == 1 ? 1 : 0), ("FULL", isFull), ("KS", convKernel), ("RR", referenceRounding), ("CAP", capture),
+                        ("TREE", useTree),
                     ],
                     grid: (32, heads + 2 * kvHeads + (rel <= 16 ? (heads + 1) / 2 : heads), rows), threadGroup: (32, 1, 1),
                     outputShapes: [
@@ -3435,7 +3459,12 @@ extension Inkling2Kernels {
                         [rows, heads, rel], [rows, heads], [capture ? rows : b, convKernel - 1, 2 * kvWidth],
                     ],
                     outputDTypes: [dtype, dtype, dtype, dtype, dtype, dtype])
-            }([products, attention.queryClip.scale, attention.relativeClip.scale, prep.keyStatic, prep.valueStatic, keyPrev, valPrev, step.positionsInt32, prep.attnPrepParams, step.tokensParams, liveRowsScalar(allowSkip: b == 1 && l > 1)])
+            }([
+                products, attention.queryClip.scale, attention.relativeClip.scale, prep.keyStatic,
+                prep.valueStatic, keyPrev, valPrev, step.positionsInt32, prep.attnPrepParams,
+                step.tokensParams, liveRowsScalar(allowSkip: b == 1 && l > 1),
+                treeModeScalar ?? Inkling2SpecTree.zero,
+            ])
         }
         let attended: MLXArray
         let convOut: MLXArray
@@ -3512,7 +3541,8 @@ extension Inkling2Kernels {
                 boundary: layer.isBlockBoundary,
                 capture: capture,
                 referenceRounding: referenceRounding,
-                allowLiveRowsSkip: b == 1 && l > 1)
+                allowLiveRowsSkip: b == 1 && l > 1,
+                treeMode: treeModeScalar)
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
@@ -3691,7 +3721,8 @@ extension Inkling2Kernels {
                 expertOutputs: expertOutputs, indices: indices, routeWeights: routeWeights,
                 postMLPPrev: postMLPPrev, convFlat: prep.postMLPConvFlat, residual: residual,
                 postAttnState: postAttnState, liveRows: liveRowsScalar(allowSkip: true),
-                dtype: dtype, hidden: h, rows: l, topK: topK, writeRT: writeRT, launchCache: lc)
+                dtype: dtype, hidden: h, rows: l, topK: topK, writeRT: writeRT,
+                treeMode: treeModeScalar, launchCache: lc)
         } else {
             var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
             finished = lc.launch(postKey) {

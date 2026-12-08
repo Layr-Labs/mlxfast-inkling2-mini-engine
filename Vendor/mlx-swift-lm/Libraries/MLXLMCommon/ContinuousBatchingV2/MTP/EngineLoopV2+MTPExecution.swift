@@ -51,6 +51,27 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
         out[i] = int(i) + 1 >= limit ? -2 : drafts[i];
         """)
 
+/// Fuses row-limited draft masking, non-finite target invalidation, and a trailing
+/// scalar `treeMode[0]` into one acceptance packet (`2*k + 2` int32s, zero extra sync).
+private let cbv2MTPTreePacketKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_tree_packet",
+    inputNames: ["drafts", "targets", "flags", "rowLimit", "treeMode"],
+    outputNames: ["packet"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]);
+        if (i < d) {
+            const int limit = max(rowLimit[0], 1);
+            packet[i] = int(i) + 1 >= limit ? -2 : drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            packet[i] = flags[j] != 0 ? -1 : targets[j];
+        } else if (i == d + t) {
+            packet[i] = treeMode[0];
+        }
+        """)
+
 private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
     guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_SKIP_DOUBLE_SUBMIT"]
     else { return true }
@@ -1282,9 +1303,24 @@ extension EngineLoopV2 {
         } else {
             rowLimit = nil
         }
+        let treeMode: MLXArray?
+        if batch == 1, k == 3, !lookupHit, mtp.config.acceptance == .exact,
+            logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
+            verifyRows[0].rec.request.tokenConstraint == nil,
+            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            rowMetadata[0].freeSpan == nil,
+            let state = rowMetadata[0].assistantState,
+            let provider = mtp.drafter as? any CBv2MTPVerificationTreeModeProvider
+        {
+            treeMode = provider.verificationTreeMode(for: state)
+        } else {
+            treeMode = nil
+        }
         let target = try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-            try mtpBuildTargetVerification(
-                columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+            try CBv2MTPVerificationTreeMode.$current.withValue(treeMode.map { .init($0) }) {
+                try mtpBuildTargetVerification(
+                    columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+            }
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
@@ -1293,13 +1329,21 @@ extension EngineLoopV2 {
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
         let acceptancePacket: MLXArray
+        var hasTreeMode = false
         if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
             draftIDs.ndim == 2, draftIDs.dtype == .int32,
             target.scores.ndim == 1, target.scores.dtype == .int32,
             flags.ndim == 1, flags.dtype == .int32
         {
             let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
-            if let rowLimit {
+            if let rowLimit, let treeMode {
+                let packetLen = total + 1
+                acceptancePacket = cbv2MTPTreePacketKernel(
+                    [draftIDs, target.scores, flags, rowLimit, treeMode],
+                    grid: (packetLen, 1, 1), threadGroup: (min(packetLen, 256), 1, 1),
+                    outputShapes: [[packetLen]], outputDTypes: [.int32])[0]
+                hasTreeMode = true
+            } else if let rowLimit {
                 acceptancePacket = cbv2MTPRowLimitedPacketKernel(
                     [draftIDs, target.scores, flags, rowLimit],
                     grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
@@ -1330,6 +1374,10 @@ extension EngineLoopV2 {
             if let accept = target.accept {
                 packetParts.append(accept.asType(.int32).reshaped([-1]))
             }
+            if let treeMode {
+                packetParts.append(treeMode.asType(.int32).reshaped([-1]))
+                hasTreeMode = true
+            }
             acceptancePacket = concatenated(packetParts, axis: 0)
         }
         assistantOwnersTransferred = true
@@ -1348,6 +1396,7 @@ extension EngineLoopV2 {
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
         result.skippedDrafter = skippedDrafter
+        result.hasTreeMode = hasTreeMode
         return result
     }
 

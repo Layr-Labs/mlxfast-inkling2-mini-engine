@@ -131,7 +131,8 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 // Bound (unlimited outside row-limited rounds) for every batch-1 window, so
                 // one pipeline serves both.
                 liveRows: Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
-                    && !inputs.isPrefill ? Inkling2RowSkip.rows : nil)
+                    && !inputs.isPrefill ? Inkling2RowSkip.rows : nil,
+                treeMode: b == 1 && l == 4 && !inputs.isPrefill ? Inkling2SpecTree.current : nil)
             return (result.output, result.writeFence)
         }
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
@@ -185,10 +186,12 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             }
             let lr: MLXArray? = Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
                 ? Inkling2RowSkip.rows : nil
+            let tm: MLXArray? = b == 1 && l == 4 ? Inkling2SpecTree.current : nil
             if pages.writesTokens, !gatheredWrite,
                 let fused = Inkling2PagedAttention.attendFusedPrep(
                     prep: prep, proj: relativeProjection, queryHeads: queryHeads, kvHeads: kvHeads,
-                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr)
+                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr,
+                    treeMode: tm)
             {
                 convResult = fused.convState
                 return (fused.output, fused.writeFence)
@@ -208,7 +211,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                     queries: l, prefill: false, writes: pages.writesTokens,
                     dtype: dtype, headDim: headDim,
                     relativeWidth: relativeProjection.dim(0), window: pages.window),
-                liveRows: lr)
+                liveRows: lr, treeMode: tm)
             return (result.output, result.writeFence)
         }
         let finalOut = output ?? MLXArray.zeros([b, l, width], dtype: dtype)
