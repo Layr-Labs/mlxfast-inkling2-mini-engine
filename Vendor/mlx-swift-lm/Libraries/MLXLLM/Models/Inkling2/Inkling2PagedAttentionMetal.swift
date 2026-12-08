@@ -185,6 +185,12 @@ enum Inkling2PagedAttentionMetal {
             return (o * f.x) * f.y;
         }
 
+        // Exact same sigmoid as `ink2_sigmoid` in Inkling2KernelsLayer (0 u16_diff).
+        inline float sigmoid(float x) {
+            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+            return x < 0.0f ? y : 1.0f - y;
+        }
+
         // One block of 8 attention rows in one simdgroup. Rows are
         // (query, head) pairs of one kv head, query-major; this lane owns
         // row `fm` and columns `fn`, `fn + 1` of every fragment.
@@ -832,8 +838,7 @@ enum Inkling2PagedAttentionMetal {
                 const float2 f =
                     ink2::sink_factors(m, l, float(sinks[ink2::io_row<TM>(b, h, i, QH, L)]));
                 device T* orow = out + ((size_t)(b * L + i) * QH + h) * D + lane * EPT;
-                _Pragma("clang loop unroll(full)")
-                for (int e = 0; e < EPT; e++) orow[e] = T(ink2::finish_value(o[e], f));
+                FUSED_GATE_EPILOGUE
             }
         """#
 
@@ -900,8 +905,7 @@ enum Inkling2PagedAttentionMetal {
             }
             const float2 f = ink2::sink_factors(m, l, float(sinks[ink2::io_row<TM>(b, h, i, QH, L)]));
             device T* orow = out + ((size_t)(b * L + i) * QH + h) * D + lane * EPT;
-            _Pragma("clang loop unroll(full)")
-            for (int e = 0; e < EPT; e++) orow[e] = T(ink2::finish_value(o[e], f));
+            MERGE_GATE_EPILOGUE
         """#
 
     /// Neural-accelerator helpers of the prefill kernel (MetalPerformancePrimitives
@@ -1413,11 +1417,7 @@ enum Inkling2PagedAttentionMetal {
                 const float2 f =
                     ink2::sink_factors(rm, rl, float(sinks[ink2::io_row<TM>(b, h, i, QH, L)]));
                 device T* orow = out + ((size_t)(b * L + i) * QH + h) * D;
-                _Pragma("clang loop unroll(full)")
-                for (int c = 0; c < NF; c++) {
-                    orow[c * 8 + fc.x] = T(ink2::finish_value(ro[c * 2], f));
-                    orow[c * 8 + fc.x + 1] = T(ink2::finish_value(ro[c * 2 + 1], f));
-                }
+                SEQ_GATE_EPILOGUE
             }
         """#
 }

@@ -1109,6 +1109,11 @@ extension Inkling2Kernels {
     }()
     static let mixDownEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN"] != "0"
+    /// Fused `PagedAttention` output-gate epilogue (`DARKBLOOM_INKLING2_PAGED_GATE=0` off):
+    /// eliminates 31.8M redundant `exp()` + 1,152 barriers in `wo` (0 u16_diff) and routes all
+    /// 48 `WO` visits directly into 12-bit lossless `Inkling2BytesProjection.segmentedProduct`.
+    nonisolated(unsafe) static var pagedOutputGateEnabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PAGED_GATE"] != "0"
 
     /// One row: the gated row mix and its message-gate down projections in one
     /// launch. Returns `[hg, down]` (+ residual and conv states when
@@ -1974,6 +1979,11 @@ extension Inkling2Kernels {
                 relativeStates, transposedWeight: attention.relativeProjection.proj.T
             ).transposed(0, 2, 1, 3)
             : relativeStates
+        let width = heads * headDim
+        let fusePagedGate =
+            pagedOutputGateEnabled && (engine?.core is Inkling2KernelAttentionCore)
+            && !Inkling2PrefillStep.active && l <= Inkling2PagedAttention.splitMaximumQueries
+            && go % 8 == 0 && go + width <= ntot
         let attended = state.attend(
             slot: slot,
             Inkling2AttentionInputs(
@@ -1984,39 +1994,52 @@ extension Inkling2Kernels {
                 relativeStates: relativeStates,
                 relativeProjection: attention.relativeProjection.proj,
                 sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
-                positions: state.positions, window: attention.window, scale: attention.scale))
+                positions: state.positions, window: attention.window, scale: attention.scale,
+                outputGate: fusePagedGate ? (products: products, offset: go) : nil))
 
         // 4. Output gate and projection.
-        let width = heads * headDim
-        var gateKey = LaunchKey(kernel: 33, dtype: dtype, a: width, b: rows, c: ntot)
-        gateKey.d = go
-        let gateLaunch = launches.launch(gateKey) {
-            outputGateKernel.prepare(
-                template: [("T", dtype), ("W", width), ("NTOT", ntot), ("GO", go)],
-                grid: ((rows * width + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[rows, width]], outputDTypes: [dtype])
-        }
-        // One row: the output projection computes the gate on load.
-        let oneRowProjected =
-            rows == 1
-            ? transformedProduct(
-                .outputGate(
-                    attended: attended.reshaped(rows, width), products: products, offset: go),
-                [Segment(input: 0, weight: wo)], k: width, dtype: dtype, outType: dtype)
-            : nil
         let projected: MLXArray
-        if let oneRowProjected {
-            projected = oneRowProjected
-        } else {
-            let gated = gateLaunch([attended.reshaped(rows, width), products])[0]
-            // The output projection as a one-segment product (split K eight ways).
+        if fusePagedGate {
+            // Gate already fused into PagedAttention epilogue (0 u16_diff): run plain wo projection
+            // directly into 12-bit lossless Inkling2BytesProjection.segmentedProduct (288 TGs).
             guard
                 let segmented = segmentedProduct(
-                    [gated], [Segment(input: 0, weight: wo)], outType: dtype)
+                    [attended.reshaped(rows, width)], [Segment(input: 0, weight: wo)],
+                    outType: dtype)
             else {
                 preconditionFailure("Inkling2 fused layer: output projection not covered")
             }
             projected = segmented
+        } else {
+            var gateKey = LaunchKey(kernel: 33, dtype: dtype, a: width, b: rows, c: ntot)
+            gateKey.d = go
+            let gateLaunch = launches.launch(gateKey) {
+                outputGateKernel.prepare(
+                    template: [("T", dtype), ("W", width), ("NTOT", ntot), ("GO", go)],
+                    grid: ((rows * width + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[rows, width]], outputDTypes: [dtype])
+            }
+            // One row: the output projection computes the gate on load.
+            let oneRowProjected =
+                rows == 1
+                ? transformedProduct(
+                    .outputGate(
+                        attended: attended.reshaped(rows, width), products: products, offset: go),
+                    [Segment(input: 0, weight: wo)], k: width, dtype: dtype, outType: dtype)
+                : nil
+            if let oneRowProjected {
+                projected = oneRowProjected
+            } else {
+                let gated = gateLaunch([attended.reshaped(rows, width), products])[0]
+                // The output projection as a one-segment product (split K eight ways).
+                guard
+                    let segmented = segmentedProduct(
+                        [gated], [Segment(input: 0, weight: wo)], outType: dtype)
+                else {
+                    preconditionFailure("Inkling2 fused layer: output projection not covered")
+                }
+                projected = segmented
+            }
         }
         Inkling2Diagnostics.section?("attention", [projected])
 

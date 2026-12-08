@@ -946,6 +946,8 @@ public enum Inkling2BytesProjection {
         [ObjectIdentifier: (MLXArray, Inkling2BytesRows?)] = [:]
     nonisolated(unsafe) private static var banks:
         [[ObjectIdentifier]: ([MLXArray], Inkling2BytesRows?)] = [:]
+    nonisolated(unsafe) private static var singleBanks:
+        [ObjectIdentifier: (MLXArray, Inkling2BytesRows?)] = [:]
 
     private struct LaunchKey: Hashable {
         let kind: Int
@@ -1030,9 +1032,20 @@ public enum Inkling2BytesProjection {
     /// keyed by the sequence of weight object identities. Built once and retained alongside the
     /// source weights.
     static func codedBank(_ weights: [MLXArray]) -> Inkling2BytesRows? {
+        if weights.count == 1 {
+            let w0 = weights[0]
+            let id = ObjectIdentifier(w0)
+            if let hit = lock.withLock({ singleBanks[id] }) { return hit.1 }
+            let built = try? Inkling2BytesRows(w0)
+            return lock.withLock {
+                if let hit = singleBanks[id] { return hit.1 }
+                singleBanks[id] = (w0, built)
+                return built
+            }
+        }
         let key = weights.map { ObjectIdentifier($0) }
         if let hit = lock.withLock({ banks[key] }) { return hit.1 }
-        let combined = weights.count == 1 ? weights[0] : concatenated(weights, axis: 0)
+        let combined = concatenated(weights, axis: 0)
         let built = try? Inkling2BytesRows(combined)
         return lock.withLock {
             if let hit = banks[key] { return hit.1 }
@@ -1094,6 +1107,12 @@ public enum Inkling2BytesProjection {
                         candidates.append(downs)
                     }
                 }
+                let mlpDown = controllers.mlp.down
+                if mlpDown.dtype == .bfloat16 && mlpDown.ndim == 2 && mlpDown.dim(1) % 32 == 0
+                    && mlpDown.dim(0) * mlpDown.dim(1) >= minimumSegmentedElements
+                {
+                    candidates.append([mlpDown])
+                }
             }
         }
         var idx = 0
@@ -1111,8 +1130,16 @@ public enum Inkling2BytesProjection {
                 if !pending.isEmpty {
                     let built = Inkling2BytesRows.encodeBatch(pending.map(\.combined))
                     lock.withLock {
-                        for (entry, bank) in zip(pending, built) where banks[entry.key] == nil {
-                            banks[entry.key] = (entry.weights, bank)
+                        for (entry, bank) in zip(pending, built) {
+                            if entry.weights.count == 1 {
+                                let id = entry.key[0]
+                                if singleBanks[id] == nil {
+                                    singleBanks[id] = (entry.weights[0], bank)
+                                }
+                            }
+                            if banks[entry.key] == nil {
+                                banks[entry.key] = (entry.weights, bank)
+                            }
                         }
                     }
                 }
