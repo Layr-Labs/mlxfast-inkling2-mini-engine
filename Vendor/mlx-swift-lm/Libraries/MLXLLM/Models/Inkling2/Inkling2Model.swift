@@ -450,6 +450,7 @@ public final class Inkling2Model: Module, LLMModel {
                 _ = Inkling2ExactFP32.exactWeight(gate.forget)
                 _ = Inkling2ExactFP32.exactWeight(gate.gain)
             }
+            Inkling2PrefillRouter.prepare(layer.mlp.router.weight)
         }
         model.prepareFusedLayers(dtype: activationDType)
         Inkling2BytesProjection.warm(self)
