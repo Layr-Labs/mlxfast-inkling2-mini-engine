@@ -1169,8 +1169,10 @@ if (tid < OUTS * SK) {
     }()
     static let mixDownEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN"] != "0"
+    // Derived from cea21cff (`9e76699`, Apache 2.0): off by default for W=3 so decode routes
+    // through rowMix + 12-bit coded segmentedProduct (-127.5 MB/round).
     static let mixDownMultiRowEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_MULTI"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_MULTI"] == "1"
 
     static func rowMixDown(
         partial: MLXArray?,

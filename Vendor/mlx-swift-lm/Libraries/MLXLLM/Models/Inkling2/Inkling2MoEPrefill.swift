@@ -295,8 +295,11 @@ enum Inkling2MoEPrefill {
 
         func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
             let (n, k) = (bank.outputs, bank.inputs)
+            // Derived from 3e6911e6 / fdc8d42c (Apache 2.0): exact 65,536-entry BF16 SwiGLU LUT.
+            let table = up && input.dtype == .bfloat16 && pairs >= 1024
+                && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
             let key = Key(
-                kind: up ? 1 : 2, format: bank.formatCode, n: n, k: k, experts: experts,
+                kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode, n: n, k: k, experts: experts,
                 topK: topK, rows: rows, tile: useTile)
             let launch = launches.launch(key) {
                 gemmKernel.prepare(
@@ -304,7 +307,7 @@ enum Inkling2MoEPrefill {
                         ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
                         ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
                         ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
-                        ("PAD", useTile.padding), ("RELAX", true), ("UP", up),
+                        ("PAD", useTile.padding), ("RELAX", true), ("UP", up), ("TABLE", table),
                     ],
                     grid: (n / useTile.columns * useTile.threads, maximumTiles, 1),
                     threadGroup: (useTile.threads, 1, 1),
@@ -312,7 +315,8 @@ enum Inkling2MoEPrefill {
             }
             return launch([
                 input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
-                bank.globalScale ?? constants.ones, constants.caps(gateCap, upCap),
+                bank.globalScale ?? constants.ones,
+                table ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap),
             ])[0]
         }
 
@@ -388,6 +392,7 @@ enum Inkling2MoEPrefill {
     final class Constants: @unchecked Sendable {
         private let lock = NSLock()
         private var caps: [UInt64: MLXArray] = [:]
+        private var activationTables: [UInt64: MLXArray] = [:]
         // Eight elements: smaller inputs bind in the constant address space.
         let bytes = MLXArray([UInt8](repeating: 0, count: 8))
         let ones = MLXArray([Float](repeating: 1, count: 8))
@@ -413,11 +418,47 @@ enum Inkling2MoEPrefill {
                 return a
             }
         }
+
+        func activationFactors(_ gate: Float, _ up: Float) -> MLXArray {
+            let params = caps(gate, up)
+            let key = UInt64(gate.bitPattern) << 32 | UInt64(up.bitPattern)
+            return lock.withLock {
+                if let values = activationTables[key] { return values }
+                let values = activationTableKernel(
+                    [params], grid: (131_072, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[131_072]], outputDTypes: [.float32])[0]
+                eval(values)
+                if activationTables.count >= 16 { activationTables.removeAll() }
+                activationTables[key] = values
+                return values
+            }
+        }
     }
 
     static let constants = Constants()
 
     // MARK: - Kernels
+
+    static let activationHeader = #"""
+namespace inkling_prefill_act {
+inline float gate(float z, float cap) {
+    return (metal::precise::tanh(z / cap) * cap) * (1.0f / (1.0f + metal::precise::exp(-z)));
+}
+inline float up(float z, float cap) {
+    return metal::precise::tanh(z / cap) * cap;
+}
+}
+"""#
+
+    /// Exact 65,536-entry BF16 SwiGLU factor table (derived from 3e6911e6 / fdc8d42c, Apache 2.0).
+    static let activationTableKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_act_factors", inputNames: ["caps"], outputNames: ["out"],
+        source: #"""
+const uint i = thread_position_in_grid.x;
+const float z = as_type<float>((i & 65535u) << 16);
+out[i] = i < 65536u ? inkling_prefill_act::gate(z, caps[0]) : inkling_prefill_act::up(z, caps[1]);
+"""#,
+        header: activationHeader)
 
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
     /// lists the pairs by ascending expert and `tiles` has one
@@ -677,8 +718,8 @@ for (int kb = 0; kb < KB; kb++) {
     }
 }
 const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
-const float gc = UP ? caps[0] : 1.0f;
-const float uc = UP ? caps[1] : 1.0f;
+const float gc = UP && !TABLE ? caps[0] : 1.0f;
+const float uc = UP && !TABLE ? caps[1] : 1.0f;
 _Pragma("clang loop unroll(full)")
 for (int f = 0; f < TM; f++) {
     if (f >= vf) continue;
@@ -691,13 +732,18 @@ for (int f = 0; f < TM; f++) {
             _Pragma("clang loop unroll(full)")
             for (int t = 0; t < TN; t++) {
                 const int n = n0 + sn * SN + t * 16 + fc.x;
-                const float g0 = float(static_cast<T>(acc[f][t][i * 4 + 0] * inv));
-                const float u0 = float(static_cast<T>(acc[f][t][i * 4 + 1] * inv));
-                const float g1 = float(static_cast<T>(acc[f][t][i * 4 + 2] * inv));
-                const float u1 = float(static_cast<T>(acc[f][t][i * 4 + 3] * inv));
+                const T g0 = static_cast<T>(acc[f][t][i * 4 + 0] * inv);
+                const T u0 = static_cast<T>(acc[f][t][i * 4 + 1] * inv);
+                const T g1 = static_cast<T>(acc[f][t][i * 4 + 2] * inv);
+                const T u1 = static_cast<T>(acc[f][t][i * 4 + 3] * inv);
                 vec<T, 2> o;
-                o[0] = static_cast<T>(moe::act(g0, u0, gc, uc));
-                o[1] = static_cast<T>(moe::act(g1, u1, gc, uc));
+                if constexpr (TABLE) {
+                    o[0] = static_cast<T>(caps[as_type<ushort>(g0)] * caps[65536u + as_type<ushort>(u0)]);
+                    o[1] = static_cast<T>(caps[as_type<ushort>(g1)] * caps[65536u + as_type<ushort>(u1)]);
+                } else {
+                    o[0] = static_cast<T>(moe::act(float(g0), float(u0), gc, uc));
+                    o[1] = static_cast<T>(moe::act(float(g1), float(u1), gc, uc));
+                }
                 *(device vec<T, 2>*)(orow + n / 2) = o;
             }
         } else {

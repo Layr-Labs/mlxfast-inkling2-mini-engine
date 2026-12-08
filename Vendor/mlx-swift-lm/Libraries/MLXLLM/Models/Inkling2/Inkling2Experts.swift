@@ -61,6 +61,7 @@ final class Inkling2QuantizedExpertBank: Inkling2ExpertBank {
     let mode: QuantizationMode
     let groupSize: Int
     let bits: Int
+    nonisolated(unsafe) var packedScales: Inkling2PackedScales?
 
     init(format: Inkling2ExpertFormat, experts: Int, inputDimensions: Int, outputDimensions: Int) {
         precondition(format != .dense, "dense banks use Inkling2DenseExpertBank")

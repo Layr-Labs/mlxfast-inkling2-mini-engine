@@ -453,6 +453,13 @@ public final class Inkling2Model: Module, LLMModel {
         }
         model.prepareFusedLayers(dtype: activationDType)
         Inkling2BytesProjection.warm(self)
+        Inkling2PackedScales.warm(self)
+        if configuration.text.gateSoftcap.isFinite && configuration.text.gateSoftcap > 0
+            && configuration.text.upSoftcap.isFinite && configuration.text.upSoftcap > 0
+        {
+            _ = Inkling2MoEPrefill.constants.activationFactors(
+                configuration.text.gateSoftcap, configuration.text.upSoftcap)
+        }
     }
 
     /// A parameter update anywhere below drops the concatenated projections

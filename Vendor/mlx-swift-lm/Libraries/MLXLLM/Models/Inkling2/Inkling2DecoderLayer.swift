@@ -62,6 +62,8 @@ final class Inkling2DecoderLayer: Module {
     func invalidatePreparedState() {
         attention.invalidateDecodeProjections()
         for gate in controllers?.gates ?? [] { gate.invalidateFusedGates() }
+        if let q = mlp.experts.gateUp as? Inkling2QuantizedExpertBank { q.packedScales = nil }
+        if let q = mlp.experts.down as? Inkling2QuantizedExpertBank { q.packedScales = nil }
     }
 
     /// Prefill chunks of fewer than 64 tokens take MLX's per-row expert
