@@ -369,6 +369,7 @@ public final class Inkling2DSparkModel: Module {
     /// In-memory affine quantized linear projection (group_size = 64).
     struct QuantizedLinearWeights {
         let weight: MLXArray
+        let tileWeight: MLXArray?
         let scales: MLXArray
         let biases: MLXArray
         let outFeatures: Int
@@ -516,7 +517,7 @@ public final class Inkling2DSparkModel: Module {
         const int qid = int(lane) / 4;
         const int fm = (qid & 4) + ((int(lane) / 2) % 4);
         const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
-        const uint q = uint(fn >> 1), lane0 = lane & ~9u, sh = uint(fm & 1) * 16u;
+        const uint q = uint(fn >> 1), sh = uint(fm & 1) * 16u;
         const uint xo0 = uint(min(fn, M - 1)) * uint(K), xo1 = uint(min(fn + 1, M - 1)) * uint(K);
         if (valid > 0) {
             const int row = nb + min(fm, valid - 1);
@@ -526,15 +527,16 @@ public final class Inkling2DSparkModel: Module {
                 const float bi = float(biases[size_t(row) * (K / 64) + g]);
                 uint2 w64 = uint2(0u);
                 uint4 w128 = uint4(0u);
-                if constexpr (BITS == 4) w64 = ((const device uint2*)wq)[size_t(row) * (K / 16) + g * 4 + int(q)];
-                else w128 = ((const device uint4*)wq)[size_t(row) * (K / 16) + g * 4 + int(q)];
+                // One contiguous tile holds both half-group fragments for all 32 lanes.
+                const size_t tileGroup = size_t(nb / 8) * (K / 64) + g;
+                const size_t fragIdx = tileGroup * 32u + uint(fm) * 4u + q;
+                if constexpr (BITS == 4) w64 = ((const device uint2*)wq)[fragIdx];
+                else w128 = ((const device uint4*)wq)[fragIdx];
                 #pragma unroll
                 for (int half_ = 0; half_ < 2; half_++) {
-                    const uint src = lane0 | (half_ ? ((q >= 2u) ? 9u : 8u) : ((q >= 2u) ? 1u : 0u));
                     simdgroup_matrix<T, 8, 8> A0, A1, A2, A3, B0, B1, B2, B3;
                     if constexpr (BITS == 4) {
-                        const uint wLo = simd_shuffle(w64.x, src), wHi = simd_shuffle(w64.y, src);
-                        const uint w = (q & 1u) ? wHi : wLo;
+                        const uint w = half_ ? w64.y : w64.x;
                         A0.thread_elements()[0] = static_cast<T>(fma(sc, float(w & 0xFu), bi));
                         A0.thread_elements()[1] = static_cast<T>(fma(sc, float((w >> 4) & 0xFu), bi));
                         A1.thread_elements()[0] = static_cast<T>(fma(sc, float((w >> 8) & 0xFu), bi));
@@ -544,10 +546,8 @@ public final class Inkling2DSparkModel: Module {
                         A3.thread_elements()[0] = static_cast<T>(fma(sc, float((w >> 24) & 0xFu), bi));
                         A3.thread_elements()[1] = static_cast<T>(fma(sc, float((w >> 28) & 0xFu), bi));
                     } else {
-                        const uint wx0 = simd_shuffle(w128.x, src), wx1 = simd_shuffle(w128.y, src);
-                        const uint wx2 = simd_shuffle(w128.z, src), wx3 = simd_shuffle(w128.w, src);
-                        const uchar4 c0 = as_type<uchar4>((q & 1u) ? wx2 : wx0);
-                        const uchar4 c1 = as_type<uchar4>((q & 1u) ? wx3 : wx1);
+                        const uchar4 c0 = as_type<uchar4>(half_ ? w128.z : w128.x);
+                        const uchar4 c1 = as_type<uchar4>(half_ ? w128.w : w128.y);
                         A0.thread_elements()[0] = static_cast<T>(fma(sc, float(c0.x), bi));
                         A0.thread_elements()[1] = static_cast<T>(fma(sc, float(c0.y), bi));
                         A1.thread_elements()[0] = static_cast<T>(fma(sc, float(c0.z), bi));
@@ -1442,8 +1442,17 @@ public final class Inkling2DSparkModel: Module {
         else { return nil }
         let (wq, scales, biases) = MLX.quantized(w, groupSize: 64, bits: bits, mode: .affine)
         guard let biases else { return nil }
+        let n = w.dim(0), k = w.dim(1)
+        let tileWeight: MLXArray?
+        if Self.fusedKernelsEnabled, k % 256 == 0, n % 8 == 0 {
+            // [tile, row, group, half, quartet, word] -> [tile, group, row, quartet, half, word].
+            let words = wq.reshaped([n / 8, 8, k / 64, 2, 4, bits / 4])
+            tileWeight = contiguous(words.transposed(0, 2, 1, 4, 3, 5))
+        } else {
+            tileWeight = nil
+        }
         return QuantizedLinearWeights(
-            weight: wq, scales: scales, biases: biases,
+            weight: wq, tileWeight: tileWeight, scales: scales, biases: biases,
             outFeatures: w.dim(0), inFeatures: w.dim(1), bits: bits)
     }
 
@@ -1517,6 +1526,7 @@ public final class Inkling2DSparkModel: Module {
                 let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits)
                 for q in [qkvQ, qOnlyQ, kvOnlyQ, oQ, guQ, downQ, kvCtxQ].compactMap({ $0 }) {
                     toEval += [q.weight, q.scales, q.biases]
+                    if let tileWeight = q.tileWeight { toEval.append(tileWeight) }
                 }
                 built.append(
                     DerivedLayerWeights(
@@ -1578,9 +1588,7 @@ public final class Inkling2DSparkModel: Module {
         let flat = x.reshaped(m, k)
         let outCols = siluMul ? q.outFeatures / 2 : q.outFeatures
         let outFlat: MLXArray
-        if Self.fusedKernelsEnabled, m >= 1, m <= 8, flat.dtype == .bfloat16,
-            k % 256 == 0, q.outFeatures % 8 == 0
-        {
+        if let tileWeight = q.tileWeight, (1 ... 8).contains(m), flat.dtype == .bfloat16 {
             let sk: Int
             let nsg: Int
             if q.outFeatures >= 8192 {
@@ -1595,7 +1603,7 @@ public final class Inkling2DSparkModel: Module {
             }
             let groups = (q.outFeatures + 8 * nsg - 1) / (8 * nsg), threads = 32 * sk * nsg
             let flags = (q.bits << 8) | (nsg << 4) | (sk << 1) | (siluMul ? 1 : 0)
-            outFlat = Self.runCached(1, m, k, q.outFeatures, flags, [flat, q.weight, q.scales, q.biases]) {
+            outFlat = Self.runCached(1, m, k, q.outFeatures, flags, [flat, tileWeight, q.scales, q.biases]) {
                 Self.q4GemmKernel.prepare(
                     template: [
                         ("T", DType.bfloat16), ("BITS", q.bits), ("K", k), ("N", q.outFeatures),
