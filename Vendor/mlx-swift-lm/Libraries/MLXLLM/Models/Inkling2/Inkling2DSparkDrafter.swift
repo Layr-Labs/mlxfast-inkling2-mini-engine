@@ -159,9 +159,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let values: [Float] = [
                 model.configuration.finalLogitSoftcapping,
                 Inkling2RowSkip.threshold1, Inkling2RowSkip.threshold2,
-                Inkling2RowSkip.threshold3, Inkling2RowSkip.threshold4,
+                Inkling2RowSkip.threshold3, Inkling2RowSkip.threshold4, Inkling2RowSkip.threshold5,
                 Inkling2RowSkip.marginal1, Inkling2RowSkip.marginal2,
-                Inkling2RowSkip.marginal3, Inkling2RowSkip.marginal4,
+                Inkling2RowSkip.marginal3, Inkling2RowSkip.marginal4, Inkling2RowSkip.marginal5,
                 Inkling2RowSkip.tailAlpha,
             ]
             rowSkipParameters = MLXArray(values)
@@ -215,7 +215,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         if let rowSkipParameters {
                             for (step, prev) in [
                                 (0, [] as [MLXArray]), (1, []), (1, [tok]),
-                                (2, []), (2, [tok, tok]), (3, [tok, tok, tok]),
+                                (2, []), (2, [tok, tok]), (3, []), (3, [tok, tok, tok]), (4, []),
                             ] {
                                 let gStep = (Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                                 let selected = model.draftWithRowSkip(
@@ -294,7 +294,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             inputs.append(contentsOf: [tau, list, count, Inkling2RowSkip.one, Inkling2RowSkip.oneRow, rowSkipParameters])
             let shapes: [[Int]] = [[1], [1], [1]]
             let dtypes: [DType] = [.int32, .float32, .int32]
-            for step in [0, 1, 2, 3] {
+            for step in 0 ..< Inkling2RowSkip.supportedDepths.upperBound {
                 let warmed = Inkling2DSparkCertifiedUnembed.rowSkipSelectKernel(
                     inputs, template: [("N", n), ("V", certified.vocabularySize), ("THREADS", 256), ("STEP", step)],
                     grid: (256, 1, 1), threadGroup: (256, 1, 1), outputShapes: shapes, outputDTypes: dtypes)
@@ -953,7 +953,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
                 let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
                 s.stagedInputCount = depth
-                s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
+                s.rowCount = spec.blockDepth == depth && Inkling2RowSkip.supportedDepths.contains(depth)
+                    ? spec.rowCount : nil
                 s.roots.append(drafted)
                 return drafted
             }
@@ -1053,6 +1054,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     + [plan.baseLogits, plan.listedLogits, plan.lower, plan.upper].compactMap { $0 })
         }
         var rowCount: MLXArray?
+        let useRowSkip = batch == 1 && Inkling2RowSkip.supportedDepths.contains(depth)
+            && rowSkipParameters != nil
         let result: MLXArray
         if let selection {
             // Full draft logits per step: the certified/shortlist plan keeps no
@@ -1081,7 +1084,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
             result = stacked(drafts, axis: 1)
             coupledRoundCountForTesting += 1
-        } else if Self.compiledChainEnabled, !(batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil),
+        } else if Self.compiledChainEnabled, !useRowSkip,
             let base = plan.listedLogits ?? plan.baseLogits
         {
             let chainArgs =
@@ -1095,7 +1098,6 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             drafts.reserveCapacity(depth)
             var fusedResult: MLXArray? = nil
             var probability: MLXArray?
-            let useRowSkip = (batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
@@ -1297,7 +1299,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             var proposals: [MLXArray] = []
             proposals.reserveCapacity(depth)
             var probability: MLXArray?
-            let useRowSkip = ((depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            let useRowSkip = Inkling2RowSkip.supportedDepths.contains(depth) && rowSkipParameters != nil
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(

@@ -330,7 +330,8 @@ public struct Inkling2DSparkCertifiedUnembed {
                 const float cumP = (STEP == 0 ? 1.0f : previousProbability[r]) * p;
                 const int prevRows = (STEP == 0) ? 1 : previousRowCount[r];
                 probability[r] = cumP;
-                rowCount[r] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
+                rowCount[r] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1]
+                    && p >= rowSkipParams[STEP + \(Inkling2RowSkip.marginalOffset)]) ? (STEP + 2) : prevRows;
             }
             """
         var inputs: [String] = ["exact", "bias", "table", "reachHigh"]
@@ -2439,7 +2440,7 @@ public final class Inkling2DSparkModel: Module {
 
     /// Fused Stage-2 exact BF16 top-K refinement (`512` threads = `16` SGs for `SMALL_M` (`M <= 512`) or
     /// `1024` threads = `32` SGs; `ulong`-packed order-preserving bitonic top-K; supports `APPEND_PREV ∈ 0...3`,
-    /// `GATE_STEP` dead-step early-return, and optional `STEP ∈ 0...3` cumulative + marginal + tail-calibrated row-skip gate).
+    /// `GATE_STEP` dead-step early-return, and optional `STEP ∈ 0...4` cumulative + marginal + tail-calibrated row-skip gate).
     private static func makeExactTopKSource(rowSkip: Bool) -> String {
         let gatePrefix = rowSkip ? """
         if constexpr (GATE_STEP > 0) {
@@ -2465,13 +2466,14 @@ public final class Inkling2DSparkModel: Module {
                 mass = simd_sum(mass);
                 const float minSc = simd_min(cappedSc);
                 if (lane == 0u) {
-                    const float alpha = rowSkipParams_shape[0] > 9 ? rowSkipParams[9] : 0.0f;
+                    const float alpha = rowSkipParams[\(Inkling2RowSkip.tailAlphaIndex)];
                     if (alpha > 0.0f && isfinite(minSc)) mass += alpha * metal::precise::exp(minSc - cappedTop);
                     const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
                     const float cumP = (STEP == 0 ? 1.0f : previousProbability[b]) * p;
                     const int prevRows = (STEP == 0) ? 1 : previousRowCount[b];
                     probability[b] = cumP;
-                    rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
+                    rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1]
+                        && p >= rowSkipParams[STEP + \(Inkling2RowSkip.marginalOffset)]) ? (STEP + 2) : prevRows;
                 }
             """ : ""
         let rowSkipBlockGen = rowSkip ? """
@@ -2490,13 +2492,14 @@ public final class Inkling2DSparkModel: Module {
                 mass = simd_sum(mass);
                 minSc = simd_min(minSc);
                 if (lane == 0u) {
-                    const float alpha = rowSkipParams_shape[0] > 9 ? rowSkipParams[9] : 0.0f;
+                    const float alpha = rowSkipParams[\(Inkling2RowSkip.tailAlphaIndex)];
                     if (alpha > 0.0f && isfinite(minSc)) mass += alpha * metal::precise::exp(minSc - cappedTop);
                     const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
                     const float cumP = (STEP == 0 ? 1.0f : previousProbability[b]) * p;
                     const int prevRows = (STEP == 0) ? 1 : previousRowCount[b];
                     probability[b] = cumP;
-                    rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
+                    rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1]
+                        && p >= rowSkipParams[STEP + \(Inkling2RowSkip.marginalOffset)]) ? (STEP + 2) : prevRows;
                 }
             """ : ""
         return """
@@ -4047,7 +4050,8 @@ public final class Inkling2DSparkModel: Module {
                 appendPrev: appendPrev)
             return .init(ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.unlimited)
         }
-        guard Self.fusedKernelsEnabled, (0 ... 3).contains(step), c.markovRank == 256, base.dim(0) == 1,
+        guard Self.fusedKernelsEnabled, (0 ..< Inkling2RowSkip.supportedDepths.upperBound).contains(step),
+            c.markovRank == 256, base.dim(0) == 1,
             base.dtype == .bfloat16, latent.dtype == .bfloat16, Self.topKRefine > 0,
             Self.dsparkBaseBits < 16, let hiddenRow,
             hiddenRow.dtype == .bfloat16, head.unembedding.dtype == .bfloat16,
@@ -4146,7 +4150,7 @@ public final class Inkling2DSparkModel: Module {
     ) -> Inkling2DSparkRowSelection {
         let stepRange = step ..< (step + 1)
         if let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
-            let rows = plan.rows, (0 ... 3).contains(step)
+            let rows = plan.rows, (0 ..< Inkling2RowSkip.supportedDepths.upperBound).contains(step)
         {
             let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())
             let sel = certified.selectWithRowSkip(

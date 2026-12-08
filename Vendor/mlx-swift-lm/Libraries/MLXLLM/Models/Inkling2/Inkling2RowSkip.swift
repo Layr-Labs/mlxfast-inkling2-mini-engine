@@ -5,6 +5,9 @@ import MLXLMCommon
 /// A row limit affects expert work and acceptance, never target values in live rows.
 enum Inkling2RowSkip {
     static let enabled = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP"] != "0"
+    static let supportedDepths = 2 ... 5
+    static let marginalOffset = supportedDepths.upperBound + 1
+    static let tailAlphaIndex = marginalOffset + supportedDepths.upperBound
 
     private static func parseThreshold(_ name: String) -> Float? {
         guard let raw = ProcessInfo.processInfo.environment[name],
@@ -19,10 +22,12 @@ enum Inkling2RowSkip {
         ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_THRESHOLD") ?? 0.30
     static let threshold3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T3") ?? 0.30
     static let threshold4: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T4") ?? 0.30
+    static let threshold5: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T5") ?? 0.30
     static let marginal1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M1") ?? 0.00
     static let marginal2: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M2") ?? 0.00
     static let marginal3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M3") ?? 0.00
     static let marginal4: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M4") ?? 0.00
+    static let marginal5: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M5") ?? 0.00
     /// Optional unvisited-tail mass calibration (`mass += alpha * exp(minTopK - top)`). Default `0.0` preserves proven thresholds.
     static let tailAlpha: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_TAIL_ALPHA") ?? 0.0
     /// Gate dead Markov steps (`step >= 1` when `previousRowCount <= step`) on GPU with zero accuracy change.
