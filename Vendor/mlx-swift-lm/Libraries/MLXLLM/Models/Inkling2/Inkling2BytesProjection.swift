@@ -1157,8 +1157,36 @@ const uint src01 = uint(bytes_shuf_lane(baseLane, int(r0)))
     | (uint(bytes_shuf_lane(baseLane, int(r1))) << 16);
 const uint wrow0 = uint(first0 + fm);
 const uint sbDelta = uint(8 * NSB * 12), sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2), cOff = 8u - uint(sub);
+// NR-generic MMA-group sequence. `OPRJ_ALL` applies a macro to indices 0..N-1 so
+// each NR variant is written once and unrolled with constant indices (simdgroup
+// matrices live in registers and cannot be dynamically indexed).
+#define OPRJ_ALL6(m) m(0) m(1) m(2) m(3) m(4) m(5)
+#define OPRJ_ALL8(m) m(0) m(1) m(2) m(3) m(4) m(5) m(6) m(7)
+#define OPRJ_ALL12(m) m(0) m(1) m(2) m(3) m(4) m(5) m(6) m(7) m(8) m(9) m(10) m(11)
+#define OPRJ_ALL16(m) OPRJ_ALL12(m) m(12) m(13) m(14) m(15)
+#define OPRJ_SEL(n, m) if constexpr (NR == 16) { OPRJ_ALL16(m) } else if constexpr (NR == 12) { OPRJ_ALL12(m) } else if constexpr (NR == 8) { OPRJ_ALL8(m) } else { OPRJ_ALL6(m) }
+#define OPRJ_DECL(i) simdgroup_float8x8 acc##i = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#define OPRJ_DECL_REC(i) uint2 s##i = uint2(0u); uint c##i = 0u;
+#define OPRJ_LOAD(i) s##i = *((const device uint2*)(packed + sb0 + uint(i) * sbDelta)); c##i = packed[sb0 + uint(i) * sbDelta + cOff];
+#define OPRJ_MMA(i) bytes_decode_mma_4x_bf16(acc##i, s##i, c##i, esc, offs, wrow0 + uint(i) * 8u, k0, uint(BASE), ub, vb);
+#define OPRJ_STORE(i) simdgroup_store(acc##i, mine + (i) * 64, 8);
+
 threadgroup float buf[SK * 64 * NR];
-if constexpr (NR == 3) {
+if constexpr (NR >= 6) {
+    OPRJ_ALL16(OPRJ_DECL)  // declare all; unused ones are dead-code eliminated
+    #pragma clang loop unroll(disable)
+    for (int s = ks; s < NSB; s += SK) {
+        const uint sb0 = sbBase + uint(s) * 12u;
+        OPRJ_ALL16(OPRJ_DECL_REC)
+        OPRJ_SEL(_, OPRJ_LOAD)
+        bfloat4 ub, vb;
+        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+        const int k0 = s * 32 + sub * 8;
+        OPRJ_SEL(_, OPRJ_MMA)
+    }
+    threadgroup float* mine = buf + ks * uint(64 * NR);
+    OPRJ_SEL(_, OPRJ_STORE)
+} else if constexpr (NR == 3) {
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -1436,11 +1464,11 @@ public enum Inkling2BytesProjection {
     static var oProjPostAttnActive: Bool { oProjPostAttnOverride ?? oProjPostAttnEnabled }
 
     /// Tile output-group multiplier for `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR`:
-    /// `1`, `2`, or `3` (default)).
+    /// `1`, `2`, `3`, `6`, `8`, `12` (default), or `16`).
     static let oProjPostAttnNR: Int = {
         guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR"] ?? ""),
-            (1 ... 3).contains(v)
-        else { return 3 }
+            [1, 2, 3, 6, 8, 12, 16].contains(v)
+        else { return 12 }
         return v
     }()
 
@@ -1808,18 +1836,33 @@ public enum Inkling2BytesProjection {
         guard opt == .bfloat16, let bank = codedBank([weight]) else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
         let reqNR = forceNR ?? oProjPostAttnNR
-        let nr = reqNR == 3 && n % 24 == 0 ? 3 : (reqNR >= 2 && n % 16 == 0 ? 2 : 1)
+        let nr: Int =
+            if reqNR == 12 && n % (8 * 12) == 0 && 32 * sk >= 8 * 12 {
+                12
+            } else if reqNR == 16 && n % (8 * 16) == 0 && 32 * sk >= 8 * 16 {
+                16
+            } else if reqNR == 8 && n % (8 * 8) == 0 && 32 * sk >= 8 * 8 {
+                8
+            } else if reqNR == 6 && n % (8 * 6) == 0 && 32 * sk >= 8 * 6 {
+                6
+            } else if reqNR >= 3 && n % 24 == 0 {
+                3
+            } else if reqNR >= 2 && n % 16 == 0 {
+                2
+            } else {
+                1
+            }
         let shuf = rows <= 4
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
         let flags =
             nr
-            | (shuf ? 4 : 0)
-            | (lc == 1 ? 16 : 0)
-            | (referenceRounding ? 32 : 0)
-            | (boundary ? 64 : 0)
-            | (capture ? 128 : 0)
-            | (tokens << 8)
+            | (shuf ? 32 : 0)
+            | (lc == 1 ? 64 : 0)
+            | (referenceRounding ? 128 : 0)
+            | (boundary ? 256 : 0)
+            | (capture ? 512 : 0)
+            | (tokens << 10)
         let key = LaunchKey(
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)

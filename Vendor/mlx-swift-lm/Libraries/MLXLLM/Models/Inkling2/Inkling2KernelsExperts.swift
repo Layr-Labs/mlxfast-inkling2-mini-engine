@@ -595,14 +595,14 @@ extension Inkling2Kernels {
     nonisolated(unsafe) static var expertGroupBlockRows = expertGroupKnob(
         "DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS", default: 32)
     /// Superblock shift-register prefetch depth for 1-pair NVFP4 Sc5 chains
-    /// (default 1 for both up and down via `DARKBLOOM_INKLING2_EXPERT_NP1_PF`;
+    /// (default 0 for both up and down via `DARKBLOOM_INKLING2_EXPERT_NP1_PF`;
     /// per-projection overrides `DARKBLOOM_INKLING2_NVFP4_SC5_UP_PF` / `_DN_PF`).
     nonisolated(unsafe) static var expertSc5UpPrefetch: Int = {
-        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 1)
+        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 0)
         return expertGroupKnob("DARKBLOOM_INKLING2_NVFP4_SC5_UP_PF", default: fallback)
     }()
     nonisolated(unsafe) static var expertSc5DownPrefetch: Int = {
-        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 1)
+        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 0)
         return expertGroupKnob("DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF", default: fallback)
     }()
 
@@ -1347,7 +1347,7 @@ extension Inkling2Kernels {
                         for (int s = ks; s < K / 32; s += SK) {
                             const ink2e_sb<WT, 2> cur = ink2e_load<WT, 2>(row, srow, s);
                             const float sc = as_type<float>((cur.s + 8u) << 23);
-                            #pragma clang loop unroll(disable)
+                            #pragma clang loop unroll(enable)
                             for (int j = 0; j < 4; j++) {
                                 const device uint* p0 = x1_0 + s * 16 + j;
                                 const device uint* p1 = x1_1 + s * 16 + j;
@@ -1697,7 +1697,7 @@ extension Inkling2Kernels {
                             const float sa = ink2_e4m3_shifted(s16 & 0xFFu) * 4194304.0f;
                             const float sb_ = ink2_e4m3_shifted(s16 >> 8) * 4194304.0f;
                             const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
-                            #pragma clang loop unroll(disable)
+                            #pragma clang loop unroll(enable)
                             for (int j = 0; j < 4; j++) {
                                 const uint sh = j * 8;
                                 const device uint* p0 = x1_0 + s * 16 + j;
@@ -2508,11 +2508,14 @@ extension Inkling2Kernels {
                 block > 0 && expertGroupTileAt >= 2 && expertGroupTileAt <= rows
                     && expertSK(hidden) == 8 && expertSK(intermediate) == 8
                 ? min(expertGroupTileAt, 99) : 0
-            // 64-thread (2-simdgroup) TGs for zero-TG-memory planned grouped GEMVs pack evenly
-            // at every GPR occupancy tier and eliminate tail-wave quantization across active experts.
-            let groupThreads = (tileAt > 0 || !groupPlanned) ? 256 : 64
-            let upPerTile = groupThreads / expertSK(hidden) / (3 - gru)
-            let downPerTile = groupThreads / expertSK(intermediate)
+            // 64-thread (2-simdgroup) TGs for NVFP4 zero-TG-memory planned grouped GEMVs pack evenly
+            // at every GPR occupancy tier; MXFP8 experts benefit from larger TGs (512 gate/up, 256 down).
+            let upGroupThreads =
+                (tileAt > 0 || !groupPlanned) ? 256 : (gateUp.format == .mxfp8 ? 512 : 64)
+            let downGroupThreads =
+                (tileAt > 0 || !groupPlanned) ? 256 : (down.format == .mxfp8 ? 256 : 64)
+            let upPerTile = upGroupThreads / expertSK(hidden) / (3 - gru)
+            let downPerTile = downGroupThreads / expertSK(intermediate)
             let maxPairs =
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]
@@ -2556,8 +2559,8 @@ extension Inkling2Kernels {
                                 ("MAXP", maxPairs), ("SINGLE", singleBlock),
                                 ("MODE", s5.mode), ("PF1", upPF),
                             ],
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((intermediate + upPerTile - 1) / upPerTile * upGroupThreads, slots, 1),
+                        threadGroup: (upGroupThreads, 1, 1),
                         outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let sc5In = expertRoutingInputs([
@@ -2583,8 +2586,8 @@ extension Inkling2Kernels {
                                 + [("RU", gru), ("MAXP", maxPairs)]
                                 + (block > 0 ? [("SINGLE", singleBlock)] : [])
                                 + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", upPerTile / 4)] : []),
-                            grid: ((intermediate + upPerTile - 1) / upPerTile * groupThreads, slots, 1),
-                            threadGroup: (groupThreads, 1, 1),
+                            grid: ((intermediate + upPerTile - 1) / upPerTile * upGroupThreads, slots, 1),
+                            threadGroup: (upGroupThreads, 1, 1),
                             outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 activated = upLaunch(
@@ -2611,8 +2614,8 @@ extension Inkling2Kernels {
                                 ("MAXP", maxPairs), ("SINGLE", singleBlock),
                                 ("MODE", s5.mode), ("PF1", dnPF),
                             ],
-                        grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((hidden + downPerTile - 1) / downPerTile * downGroupThreads, slots, 1),
+                        threadGroup: (downGroupThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
                 }
                 let sc5In = expertRoutingInputs([
@@ -2637,8 +2640,8 @@ extension Inkling2Kernels {
                             + [("MAXP", maxPairs)]
                             + (block > 0 ? [("SINGLE", singleBlock)] : [])
                             + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", downPerTile / 8)] : []),
-                        grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((hidden + downPerTile - 1) / downPerTile * downGroupThreads, slots, 1),
+                        threadGroup: (downGroupThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
             }
             return downLaunch([activated] + groupRouting + inputs(down))[0]
