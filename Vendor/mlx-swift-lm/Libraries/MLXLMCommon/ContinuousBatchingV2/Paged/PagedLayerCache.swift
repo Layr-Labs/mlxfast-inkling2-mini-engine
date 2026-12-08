@@ -2292,6 +2292,39 @@ extension PagedLayerCache {
                 keys: keys, values: values, group: groupKey, rank: 4, batch: pagedRows.count,
                 layerIndex: layerIndex)
         else { return nil }
+        return attendWithModelKernelCore(
+            l: keys.dim(2), fusedWriteTokens: fusedWriteTokens, bucketing: bucketing,
+            materializeKV: { (keys, values) },
+            kernel: { pages, _ in kernel(pages) })
+    }
+
+    /// Variant of `attendWithModelKernel` whose caller computes K/V inside a fused
+    /// kernel when `!gatheredWrite && pages.writesTokens`, and lazily materializes
+    /// `(keys, values)` only on fallback paths (`gatheredWrite || !fused`).
+    package func attendWithLazyKV(
+        batch: Int, queries l: Int, kvHeads: Int, headDim: Int, dtype: DType,
+        fusedWriteTokens: Int,
+        bucketing: CBv2ModelAttentionBucketing? = nil,
+        materializeKV: () -> (keys: MLXArray, values: MLXArray),
+        _ kernel: (CBv2ModelAttentionPages, _ gatheredWrite: Bool) -> (output: MLXArray, writeFence: MLXArray)
+    ) -> MLXArray? {
+        let groupKey = ownedGroupKey
+        guard dtype == ownedDType, batch == pagedRows.count, groupKey.kvHeads == kvHeads,
+            kind.headDim == headDim, kind.valueHeadDim == headDim, !pool.writeValidation.isFaulted
+        else { return nil }
+        return attendWithModelKernelCore(
+            l: l, fusedWriteTokens: fusedWriteTokens, bucketing: bucketing,
+            materializeKV: materializeKV, kernel: kernel)
+    }
+
+    private func attendWithModelKernelCore(
+        l: Int, fusedWriteTokens: Int,
+        bucketing: CBv2ModelAttentionBucketing? = nil,
+        materializeKV: () -> (keys: MLXArray, values: MLXArray),
+        kernel: (CBv2ModelAttentionPages, _ gatheredWrite: Bool) -> (output: MLXArray, writeFence: MLXArray)
+    ) -> MLXArray? {
+        let dtype = ownedDType
+        let groupKey = ownedGroupKey
         guard kind.headDim == kind.valueHeadDim, let group = ownedGroup,
             !pagedRows.isEmpty, groupKey.quantization == nil, !groupKey.isAsymmetric,
             boundSpanContext == nil
@@ -2302,7 +2335,6 @@ extension PagedLayerCache {
             return nil
         }
         let rows = pagedRows
-        let l = keys.dim(2)
         let pageSize = pool.config.pageSize
         let window = rows[0].windowSize
         let singleRow = rows.count == 1
@@ -2499,36 +2531,39 @@ extension PagedLayerCache {
                 writeFence: group.writeFence, writesTokens: fused)
         }
 
-        let result = kernel(pages)
+        let result = kernel(pages, gatheredWrite)
         group.writeFence = result.writeFence
-        if gatheredWrite {
-            // Slots were reserved but the kernel read a gathered copy: scatter the
-            // tokens into their reserved pages behind the kernel's fence.
-            for (index, row) in rows.enumerated() {
-                let slots: [Int32]
-                if singleRow {
-                    let start = starts[0]
-                    let length = max(1, row.decodeTableLength)
-                    slots = (0 ..< l).map { i in
-                        let pos = start + i
-                        let page = row.table[(pos / pageSize) % length]
-                        return page * Int32(pageSize) + Int32(pos % pageSize)
+        if gatheredWrite || !fused {
+            let (keys, values) = materializeKV()
+            if gatheredWrite {
+                // Slots were reserved but the kernel read a gathered copy: scatter the
+                // tokens into their reserved pages behind the kernel's fence.
+                for (index, row) in rows.enumerated() {
+                    let slots: [Int32]
+                    if singleRow {
+                        let start = starts[0]
+                        let length = max(1, row.decodeTableLength)
+                        slots = (0 ..< l).map { i in
+                            let pos = start + i
+                            let page = row.table[(pos / pageSize) % length]
+                            return page * Int32(pageSize) + Int32(pos % pageSize)
+                        }
+                    } else {
+                        slots = targets[(index * l) ..< ((index + 1) * l)].map {
+                            $0.page * Int32(pageSize) + Int32($0.slot)
+                        }
                     }
-                } else {
-                    slots = targets[(index * l) ..< ((index + 1) * l)].map {
-                        $0.page * Int32(pageSize) + Int32($0.slot)
-                    }
+                    let kRow = singleRow ? keys.squeezed(axis: 0) : keys[index ..< index + 1].squeezed(axis: 0)
+                    let vRow = singleRow ? values.squeezed(axis: 0) : values[index ..< index + 1].squeezed(axis: 0)
+                    pool.writeTokens(
+                        group: row.groupKey, slots: slots, keys: kRow, values: vRow)
                 }
-                let kRow = singleRow ? keys.squeezed(axis: 0) : keys[index ..< index + 1].squeezed(axis: 0)
-                let vRow = singleRow ? values.squeezed(axis: 0) : values[index ..< index + 1].squeezed(axis: 0)
-                pool.writeTokens(
-                    group: row.groupKey, slots: slots, keys: kRow, values: vRow)
-            }
-        } else if !fused {
-            for (index, row) in rows.enumerated() {
-                let kRow = singleRow ? keys.squeezed(axis: 0) : keys[index ..< index + 1].squeezed(axis: 0)
-                let vRow = singleRow ? values.squeezed(axis: 0) : values[index ..< index + 1].squeezed(axis: 0)
-                row.write(keys: kRow, values: vRow)
+            } else {
+                for (index, row) in rows.enumerated() {
+                    let kRow = singleRow ? keys.squeezed(axis: 0) : keys[index ..< index + 1].squeezed(axis: 0)
+                    let vRow = singleRow ? values.squeezed(axis: 0) : values[index ..< index + 1].squeezed(axis: 0)
+                    row.write(keys: kRow, values: vRow)
+                }
             }
         }
         retainedPrefillKV = []

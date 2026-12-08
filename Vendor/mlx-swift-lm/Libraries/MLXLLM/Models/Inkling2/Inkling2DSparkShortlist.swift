@@ -35,6 +35,94 @@ public struct Inkling2DSparkShortlist {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    /// Compact shortlist cap (`DARKBLOOM_INKLING2_DSPARK_SHORTLIST_TOP`: any value in
+    /// `4096 ... 64370`, e.g. 40-core exact multiples `5120, 10240, 15360, 20480, 25600` or
+    /// powers/multiples of 1024 `4096, 8192, 12288, 16384, 24576, 32768, 49152, 64370`;
+    /// default `20480`).
+    static let topCap: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SHORTLIST_TOP"],
+            let v = Int(raw), v > 0
+        else { return 20480 }
+        return max(4096, min(v, vocabularySize))
+    }()
+
+    private static func isCoreToken(_ t: UInt32) -> Bool {
+        t < 256 || (t >= 68014 && t <= 69067) || (t >= 145026 && t <= 145062)
+            || (t >= 149859 && t <= 149875) || (t >= 196973 && t <= 197045) || t >= 199998
+    }
+
+    private static func descRankPercentiles(_ vals: [Float]) -> [Float] {
+        let n = vals.count
+        var order = Array(0 ..< n)
+        order.sort {
+            let a = vals[$0], b = vals[$1]
+            if a.isNaN != b.isNaN { return !a.isNaN }
+            return a > b || (a == b && $0 < $1)
+        }
+        var pct = [Float](repeating: 1.0, count: n)
+        let inv = 1.0 / Float(max(n, 1))
+        for (rank, idx) in order.enumerated() { pct[idx] = Float(rank) * inv }
+        return pct
+    }
+
+    /// Selects the top `limit` tokens from `allIds` using a 0-byte blend of tokenizer sub-block
+    /// frequency (`30%`), `head.foldBias` (`35%`), and `||head.foldWeight||_2` (`35%`), always
+    /// retaining core bytes, punctuation, indentation, operators, and special tokens.
+    static func selectCompact(
+        _ allIds: [UInt32], limit: Int, head: Inkling2DSparkFoldedHead
+    ) -> [UInt32] {
+        let n = allIds.count
+        guard limit > 0, limit < n else { return allIds }
+        var coreIdx: [Int] = [], shortIdx: [Int] = [], midIdx: [Int] = []
+        var fullIdx: [Int] = [], capsIdx: [Int] = [], gMainIdx: [Int] = [], gCapsIdx: [Int] = []
+        for (i, t) in allIds.enumerated() {
+            if isCoreToken(t) { coreIdx.append(i) }
+            else if t < 31000 { shortIdx.append(i) }
+            else if t < 65000 { midIdx.append(i) }
+            else if t < 145026 { fullIdx.append(i) }
+            else if t < 149859 { capsIdx.append(i) }
+            else if t < 196973 { gMainIdx.append(i) }
+            else { gCapsIdx.append(i) }
+        }
+        var smartItems: [(Float, Int)] = []
+        smartItems.reserveCapacity(n)
+        for i in coreIdx { smartItems.append((-2.0, i)) }
+        for (r, i) in shortIdx.enumerated() { smartItems.append((-1.0 + Float(r) * 1e-5, i)) }
+        for (bucket, w) in [
+            (gMainIdx, Float(0.50)), (fullIdx, 0.25), (capsIdx, 0.08),
+            (gCapsIdx, 0.07), (midIdx, 0.10),
+        ] {
+            for (r, i) in bucket.enumerated() { smartItems.append((Float(r) / w, i)) }
+        }
+        smartItems.sort { $0.0 < $1.0 || ($0.0 == $1.0 && $0.1 < $1.1) }
+        var smartPct = [Float](repeating: 1.0, count: n)
+        let invN = 1.0 / Float(n)
+        for (rank, item) in smartItems.enumerated() { smartPct[item.1] = Float(rank) * invN }
+
+        var score = smartPct
+        if head.foldWeight.dim(0) >= vocabularySize, head.foldBias.dim(0) >= vocabularySize {
+            let (fbVals, fwVals): ([Float], [Float]) = {
+                let rowIdx = MLXArray(allIds, [n])
+                let fb = take(head.foldBias, rowIdx, axis: 0).asType(.float32)
+                let fw = take(head.foldWeight, rowIdx, axis: 0).asType(.float32)
+                let fwn = sqrt(sum(fw * fw, axis: -1))
+                eval(fb, fwn)
+                return (fb.asArray(Float.self), fwn.asArray(Float.self))
+            }()
+            let fbPct = descRankPercentiles(fbVals)
+            let fwPct = descRankPercentiles(fwVals)
+            for i in 0 ..< n {
+                score[i] = 0.30 * smartPct[i] + 0.35 * fbPct[i] + 0.35 * fwPct[i]
+            }
+        }
+        for i in coreIdx { score[i] = -1.0 }
+        var ranked = Array(0 ..< n)
+        ranked.sort { score[$0] < score[$1] || (score[$0] == score[$1] && $0 < $1) }
+        var chosen = ranked.prefix(limit).map { allIds[$0] }
+        chosen.sort()
+        return chosen
+    }
+
     /// Listed ids below `limit`, ascending; empty when the bitmap does not decode.
     static func listedTokens(below limit: Int) -> [UInt32] {
         guard let bitmap = Data(base64Encoded: bitmapBase64) else { return [] }
@@ -56,11 +144,12 @@ public struct Inkling2DSparkShortlist {
     }
 
     /// Nil unless the folded head matches the vocabulary the list was made for.
-    init?(head: Inkling2DSparkFoldedHead, vocabularySize: Int) {
+    init?(head: Inkling2DSparkFoldedHead, vocabularySize: Int, limit: Int = Self.topCap) {
         guard vocabularySize == Self.vocabularySize, head.foldBias.dim(0) >= vocabularySize
         else { return nil }
-        let ids = Self.listedTokens(below: vocabularySize)
-        guard !ids.isEmpty else { return nil }
+        let allIds = Self.listedTokens(below: vocabularySize)
+        guard !allIds.isEmpty else { return nil }
+        let ids = Self.selectCompact(allIds, limit: limit, head: head)
         let rows = MLXArray(ids, [ids.count])
         let gatheredBias = take(head.foldBias, rows, axis: 0)
         if let wq = head.foldWeightQ, let scales = head.foldScalesQ, let biases = head.foldBiasesQ,
@@ -84,6 +173,7 @@ public struct Inkling2DSparkShortlist {
         self.foldBias = gatheredBias
         self.groupSize = 64
         eval(self.rows, self.tokens, foldBias, foldWeight, foldScales, foldBiases)
+        Memory.clearCache()
     }
 
     /// Fallback greedy draft ids [B] int32 when custom fused kernels are disabled.

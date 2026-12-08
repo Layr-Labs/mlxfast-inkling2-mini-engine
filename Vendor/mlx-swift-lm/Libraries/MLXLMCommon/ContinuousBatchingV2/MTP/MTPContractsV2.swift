@@ -508,6 +508,16 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     func dropSpeculation(requestState: any CBv2MTPRequestState)
 }
 
+/// Optional bypass for request-stateful drafters when an external proposal
+/// (e.g. prompt lookup) supplies the round's draft tokens: records the seed
+/// feature row and staged depth without launching drafter GPU work, keeping
+/// persistent target-feature history exact for subsequent drafter rounds.
+public protocol CBv2MTPExternalDraftBypassing: CBv2MTPRequestStatefulDrafter {
+    func stageExternalDraftRound(
+        seedHidden: MLXArray, depth: Int, requestState: any CBv2MTPRequestState
+    ) -> Bool
+}
+
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
 /// given draft index `step`'s draft logits `[rows, vocab]` for the round's
 /// rows in order, each sampled row's proposal is the keyed race the target's

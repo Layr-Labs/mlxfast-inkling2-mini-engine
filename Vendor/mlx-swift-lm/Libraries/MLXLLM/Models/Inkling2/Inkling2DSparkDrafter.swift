@@ -20,6 +20,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     private let identity: ObjectIdentifier
     private let draftLimit: Int
     private let rowSkipParameters: MLXArray?
+    private let shortlistBitmap: [UInt8]
     private let verificationMode: CBv2MTPVerificationMode?
     private let perRowCommit: Bool
     private let speculativeBatch: Int?
@@ -60,6 +61,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     static let prefillFlushEnabled = environmentSwitchDefaultOn("INKLING2_DSPARK_PREFILL_FLUSH")
     /// Maximum sequence bound eligible for `ContiguousState`; longer sequences use `PagedState`.
     static let contiguousKVMaxTokens = 32_768
+
+    /// Dynamic prompt-token union into Stage-2 exact BF16 top-K refinement (up to 64 unique
+    /// non-shortlist prompt tokens, bucketed to `16 / 32 / 64`; controlled by
+    /// `DARKBLOOM_INKLING2_DSPARK_SHORTLIST_PROMPT` or legacy alias
+    /// `DARKBLOOM_INKLING2_DSPARK_PROMPT_UNION`, default OFF).
+    static let promptUnionEnabled: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        let raw = (env["DARKBLOOM_INKLING2_DSPARK_SHORTLIST_PROMPT"]
+            ?? env["DARKBLOOM_INKLING2_DSPARK_PROMPT_UNION"])?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
 
     /// Submit `batch == 1` contiguous context KV updates + anchor embedding immediately
     /// after `prepareRoundContext` (`DARKBLOOM_INKLING2_DSPARK_EARLY_CTX`, default ON) so
@@ -213,6 +225,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             base: listed[0 ..< 1], latent: latent, head: folded,
                             hiddenRow: hidden[0 ..< 1], shortlist: shortlist, appendPrev: [tok, tok, tok]))
                         if let rowSkipParameters {
+                            let warmExtras: [MLXArray] = Self.promptUnionEnabled
+                                ? [16, 32, 64].map { MLXArray([UInt32](repeating: 0xFFFF_FFFF, count: $0), [$0]) }
+                                : []
                             for (step, prev) in [
                                 (0, [] as [MLXArray]), (1, []), (1, [tok]),
                                 (2, []), (2, [tok, tok]), (3, [tok, tok, tok]),
@@ -225,6 +240,16 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                     previousRowCount: Inkling2RowSkip.five,
                                     parameters: rowSkipParameters, appendPrev: prev, gateStep: gStep)
                                 warm.append(contentsOf: [selected.ids, selected.probability, selected.rowCount])
+                                for warmExtra in warmExtras {
+                                    let selEx = model.draftWithRowSkip(
+                                        base: listed[0 ..< 1], latent: latent, head: folded,
+                                        hiddenRow: hidden[0 ..< 1], shortlist: shortlist, step: step,
+                                        previousProbability: Inkling2RowSkip.one,
+                                        previousRowCount: Inkling2RowSkip.five,
+                                        parameters: rowSkipParameters, appendPrev: prev,
+                                        gateStep: gStep, extraTokens: warmExtra)
+                                    warm.append(contentsOf: [selEx.ids, selEx.probability, selEx.rowCount])
+                                }
                             }
                         }
                     }
@@ -304,6 +329,18 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
         }
         self.head = folded
+        if let sl = folded.shortlist {
+            let vocab = model.configuration.vocabularySize
+            var bits = [UInt8](repeating: 0, count: (vocab + 7) >> 3)
+            for raw in sl.tokens.asArray(Int32.self) where raw >= 0 && Int(raw) < vocab {
+                let i = Int(raw)
+                bits[i >> 3] |= UInt8(1 << (i & 7))
+            }
+            self.shortlistBitmap = bits
+        } else {
+            self.shortlistBitmap = []
+        }
+        Memory.clearCache()
         self.compiledChain = compile(inputs: [], outputs: [], shapeless: false) {
             [model, folded] args in
             let sl =
@@ -572,6 +609,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var roots: [MLXArray] = []
         /// Set by `discardRound`: the cache already holds the seed's position.
         var seedWritten = false
+        /// Set by `stageExternalDraftRound` when it queued the seed row in `pending`
+        /// instead of writing it to K/V storage, so `discardRound` can pop it cleanly.
+        var stagedSeedPending = false
         /// A prefix checkpoint's context, written at the first flush.
         var restored: Inkling2DSparkPrefixCheckpoint?
         /// Prefix-capture context: the request's prompt, installed once before
@@ -581,6 +621,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         /// True until the first round: only prompt history has been observed.
         var promptOnly = true
         var observedTokens: [MLXArray] = []
+        var extraTokenSet: Set<UInt32> = []
+        var extraTokenList: [UInt32] = []
+        var extraTokens: MLXArray? = nil
+        var extraTokensDirty = false
 
         init(owner: ObjectIdentifier) { self.owner = owner }
 
@@ -693,6 +737,21 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             } else {
                 s.observedTokens = []
             }
+            if Self.promptUnionEnabled, n > 1, !shortlistBitmap.isEmpty, s.extraTokenList.count < 64 {
+                let vocab = configuration.vocabularySize
+                for raw in observation.tokens.asArray(Int32.self) {
+                    let i = Int(raw)
+                    guard i >= 0, i < vocab else { continue }
+                    if (shortlistBitmap[i >> 3] & UInt8(1 << (i & 7))) == 0 {
+                        let tok = UInt32(i)
+                        if s.extraTokenSet.insert(tok).inserted {
+                            s.extraTokenList.append(tok)
+                            s.extraTokensDirty = true
+                            if s.extraTokenList.count == 64 { break }
+                        }
+                    }
+                }
+            }
         }
         var rows = observation.hidden
         if s.seedWritten && s.frontier == nil {
@@ -798,6 +857,25 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         return flushContext(s)
     }
 
+    private static func extraTokenBucket(_ count: Int) -> Int {
+        if count <= 0 { return 0 }
+        if count <= 16 { return 16 }
+        if count <= 32 { return 32 }
+        return 64
+    }
+
+    private func resolvedExtraTokens(_ s: State) -> MLXArray? {
+        guard Self.promptUnionEnabled, !s.extraTokenList.isEmpty else { return nil }
+        let cap = Self.extraTokenBucket(s.extraTokenList.count)
+        if s.extraTokensDirty || s.extraTokens == nil || s.extraTokens!.dim(0) != cap {
+            var buf = [UInt32](repeating: 0xFFFF_FFFF, count: cap)
+            for (i, tok) in s.extraTokenList.enumerated() { buf[i] = tok }
+            s.extraTokens = MLXArray(buf, [cap])
+            s.extraTokensDirty = false
+        }
+        return s.extraTokens
+    }
+
     /// Writes the queued context and the seed row (the position before the
     /// anchor), and returns the anchor position and each layer's attendable
     /// context K/V (sliding layers hold only their window).
@@ -858,7 +936,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             state: s.markovState!, previous: tokens.reshaped(1).asType(.int32),
             context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1))
         s.markovState = next.state
-        let ids = model.draftTokens(plan: plan, step: step, latent: next.latent, head: head)
+        let ids = model.draftTokens(
+            plan: plan, step: step, latent: next.latent, head: head,
+            extraTokens: resolvedExtraTokens(s))
         s.stagedInputCount += 1
         s.roots += [ids, next.state]
         return (ids, s.blockHidden![0..., step ..< (step + 1), 0...])
@@ -1068,6 +1148,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             result = stacked(drafts, axis: 1)
             coupledRoundCountForTesting += 1
         } else if Self.compiledChainEnabled, !(batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil),
+            singleState.flatMap({ resolvedExtraTokens($0) }) == nil,
             let base = plan.listedLogits ?? plan.baseLogits
         {
             let chainArgs =
@@ -1081,6 +1162,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             drafts.reserveCapacity(depth)
             var fusedResult: MLXArray? = nil
             var probability: MLXArray?
+            let extra = singleState.flatMap { resolvedExtraTokens($0) }
             let useRowSkip = (batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
@@ -1097,7 +1179,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: rowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
-                        appendPrev: isFinalAppend ? drafts : [], gateStep: gStep)
+                        appendPrev: isFinalAppend ? drafts : [], gateStep: gStep, extraTokens: extra)
                     previous = selected.ids
                     probability = selected.probability
                     rowCount = selected.rowCount
@@ -1105,7 +1187,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 } else {
                     previous = model.draftTokens(
                         plan: plan, step: step, latent: next.latent, head: head,
-                        appendPrev: isFinalAppend ? drafts : [])
+                        appendPrev: isFinalAppend ? drafts : [], extraTokens: extra)
                     if isFinalAppend { fusedResult = previous } else { drafts.append(previous) }
                 }
             }
@@ -1182,12 +1264,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.speculation = nil
         s.rowCount = nil
         guard s.stagedInputCount > 0 else { return }
-        s.seedWritten = true
+        if s.stagedSeedPending {
+            _ = s.pending.popLast()
+        } else {
+            s.seedWritten = true
+        }
         clearRound(s)
     }
 
     private func clearRound(_ s: State) {
         s.stagedInputCount = 0
+        s.stagedSeedPending = false
         s.plan = nil
         s.markovState = nil
         s.blockHidden = nil
@@ -1209,6 +1296,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.frontier = nil
         s.restored = nil
         s.observedTokens = []
+        s.extraTokenSet = []
+        s.extraTokenList = []
+        s.extraTokens = nil
+        s.extraTokensDirty = false
         s.prefixContext = nil
         s.committedInputCount = 0
         s.released = true
@@ -1277,6 +1368,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         let depth = min(max(draftDepth, 1), draftLimit)
 
         var nextRowCount: MLXArray?
+        let extra = resolvedExtraTokens(s)
         func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
             let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head)
             var markov: MLXArray? = nil
@@ -1300,7 +1392,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: nextRowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
-                        appendPrev: isFinalAppend ? proposals : [], gateStep: gStep)
+                        appendPrev: isFinalAppend ? proposals : [], gateStep: gStep, extraTokens: extra)
                     previous = selected.ids
                     probability = selected.probability
                     nextRowCount = selected.rowCount
@@ -1308,7 +1400,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 } else {
                     previous = model.draftTokens(
                         plan: plan, step: step, latent: next.latent, head: head,
-                        appendPrev: isFinalAppend ? proposals : [])
+                        appendPrev: isFinalAppend ? proposals : [], extraTokens: extra)
                     if isFinalAppend { return previous }
                 }
                 proposals.append(previous)
@@ -1455,5 +1547,54 @@ extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
         guard Inkling2RowSkip.enabled else { return nil }
         return state(requestState).rowCount
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
+    public func stageExternalDraftRound(
+        seedHidden: MLXArray, depth: Int, requestState: any CBv2MTPRequestState
+    ) -> Bool {
+        guard !benchmarkNullDrafts,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            s.stagedInputCount == 0, depth > 0,
+            seedHidden.ndim == 3, seedHidden.dim(0) == 1, seedHidden.dim(1) == 1,
+            seedHidden.dim(2) == configuration.featureWidth
+        else { return false }
+        // If post-verify speculation already projected pending + seed rows into contiguous K/V
+        // on the GPU, adopt those buffers at zero extra GPU cost; otherwise defer projection
+        // by appending `seedHidden` to `pending` (flushed in one batch on the next drafter miss).
+        if let spec = s.speculation, let accepted = spec.confirmedAccepted,
+            !s.seedWritten, s.restored == nil, s.pendingRows == accepted,
+            let contiguous = s.contiguous, contiguous.written == spec.startWritten,
+            let nextKeys = spec.nextContiguousKeys, let nextValues = spec.nextContiguousValues
+        {
+            contiguous.installSpeculated(
+                keys: nextKeys, values: nextValues, advanceBy: accepted + 1)
+            s.speculation = nil
+            s.rowCount = nil
+            s.promptOnly = false
+            s.prefixMayInstall = false
+            if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
+            s.frontier = nil
+            s.pending.removeAll(keepingCapacity: true)
+            s.stagedInputCount = depth
+            s.stagedSeedPending = false
+            return true
+        }
+        s.speculation = nil
+        s.rowCount = nil
+        s.promptOnly = false
+        s.prefixMayInstall = false
+        if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
+        s.frontier = nil
+        if s.seedWritten {
+            s.seedWritten = false
+            s.stagedSeedPending = false
+        } else {
+            s.pending.append(seedHidden)
+            s.stagedSeedPending = true
+        }
+        s.stagedInputCount = depth
+        return true
     }
 }

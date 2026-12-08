@@ -2730,6 +2730,61 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             """,
         header: rowHeader,
         ensureRowContiguous: false)
+
+    /// 1D single-pass capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...8`,
+    /// `KS == 4`): `tg = 64` (45 TGs at `H = 2880`), each channel thread computes `combineRow(t)` once
+    /// per live row in registers and slides `(h0, h1, h2, h3)` across `t = 0..<live`, eliminating
+    /// redundant expert reads (`45 GPR, 0 B spill` on `applegpu_g17s`, 0-ULP exact with 2D).
+    private static let postMLPCapture1DKernel = MLXFast.metalKernel(
+        name: "inkling2_post_mlp_cap1d",
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows"],
+        outputNames: ["out", "rt", "sn"],
+        source: """
+            const int e = int(thread_position_in_grid.x);
+            const int ltid = int(thread_index_in_threadgroup);
+            const int live = min(ROWS, max(1, liveRows[0]));
+            threadgroup int order[ROWS][TOPK];
+            threadgroup float wl_ord[ROWS][TOPK];
+            if (ltid < live) {
+                uint ids[TOPK];
+                for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
+                for (int s = 0; s < TOPK; s++) {
+                    int rank = 0;
+                    for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
+                    order[ltid][rank] = ltid * TOPK + s;
+                    wl_ord[ltid][rank] = wts[ltid * TOPK + s];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (e >= H) return;
+            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const device T* ye = y + e;
+            const float4 c4 = ((const device float4*)cw)[e];
+            const float norm = 1.0f / metal::precise::sqrt(float(5));
+            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+            for (int t = 0; t < live; t++) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
+                const T h3 = static_cast<T>(sum);
+                float acc = fma(float(h0), c4.x, 0.0f);
+                acc = fma(float(h1), c4.y, acc);
+                acc = fma(float(h2), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) yv = float(static_cast<T>(yv));
+                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                const size_t base = size_t(t) * 3;
+                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                h0 = h1; h1 = h2; h2 = h3;
+            }
+            """,
+        header: rowHeader,
+        ensureRowContiguous: false)
 }
 
 // MARK: Layer application
@@ -2751,6 +2806,44 @@ extension Inkling2Kernels {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+
+    /// `DARKBLOOM_INKLING2_POSTMLP_1D=0` keeps 2D-parallel `postMLPCapture2DKernel`
+    /// (default on: 1D single-pass `tg=64`, zero redundant expert combine reads).
+    static let postMLPCapture1DEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POSTMLP_1D"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    @TaskLocal static var postMLPCapture1DOverride: Bool? = nil
+    static var postMLPCapture1DActive: Bool { postMLPCapture1DOverride ?? postMLPCapture1DEnabled }
+
+    /// Single-batch verify capture `postMLP` (`KS = 4`, `ROWS in 2...8`): dispatches either
+    /// 1D single-pass (`tg = 64`, default) or 2D-parallel (`tg = 128`).
+    static func postMLPCapture(
+        expertOutputs: MLXArray, indices: MLXArray, routeWeights: MLXArray,
+        postMLPPrev: MLXArray, convFlat: MLXArray, residual: MLXArray, postAttnState: MLXArray,
+        liveRows: MLXArray, dtype: DType, hidden h: Int, rows l: Int, topK: Int,
+        writeRT: Bool, referenceRounding rr: Bool = referenceRounding,
+        launchCache: LocalLaunchCache? = nil
+    ) -> [MLXArray] {
+        let use1D = postMLPCapture1DActive
+        let tg = use1D ? 64 : 128
+        var postKey = LaunchKey(kernel: use1D ? 69 : 64, dtype: dtype, a: h, b: l, c: topK)
+        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0)
+        let makeLaunch: () -> MLXFast.MLXFastKernel.Launch = {
+            (use1D ? postMLPCapture1DKernel : postMLPCapture2DKernel).prepare(
+                template: [
+                    ("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l),
+                    ("RR", rr), ("WRITE_RT", writeRT),
+                ],
+                grid: ((h + tg - 1) / tg * tg, use1D ? 1 : l, 1),
+                threadGroup: (tg, 1, 1),
+                outputShapes: [[l, h], writeRT ? [l, h] : [1], [l, 3, 2 * h]],
+                outputDTypes: [dtype, dtype, dtype])
+        }
+        let launch = launchCache?.launch(postKey, makeLaunch) ?? Self.launches.launch(postKey, makeLaunch)
+        return launch([expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState, liveRows])
+    }
 
     /// Overrides `fusedLayerEnabled` for the current task (tests and benchmarks).
     @TaskLocal public static var fusedLayerOverride: Bool? = nil
@@ -3322,40 +3415,81 @@ extension Inkling2Kernels {
         let ntot = prep.ntot, engine = step.engine, capture = step.capture, convKernel = prep.convKernel
         let (heads, kvHeads, headDim, rel) = (attention.heads, attention.kvHeads, attention.headDim, prep.rel)
         let kvWidth = kvHeads * headDim
-        let keyPrev = convSlot?.key ?? state.convState(slot: slot, .key) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
-        let valPrev = convSlot?.value ?? state.convState(slot: slot, .value) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
-        var prepKey = LaunchKey(kernel: 32, dtype: dtype, weightType: prep.queryClipScaleDType, a: ntot, b: rows, c: l)
-        prepKey.d = prep.prepKeyDBase + (capture ? 1 << 40 : 0); prepKey.e = prep.prepKeyE; prepKey.f = prep.prepKeyF
-        let prepared = lc.launch(prepKey) {
-            attentionPrepKernel.prepare(
-                template: [
-                    ("T", dtype), ("HEADS", heads), ("KVH", kvHeads), ("D", headDim), ("DR", rel),
-                    ("NTOT", ntot), ("QO", 0), ("RO", prep.ro), ("SO", prep.so), ("KO", prep.ko), ("VO", prep.vo),
-                    ("KDO", isFull ? prep.kdo : 0), ("VDO", isFull ? prep.vdo : 0),
-                    ("LC", l == 1 ? 1 : 0), ("FULL", isFull), ("KS", convKernel), ("RR", referenceRounding), ("CAP", capture),
-                ],
-                grid: (32, heads + 2 * kvHeads + (rel <= 16 ? (heads + 1) / 2 : heads), rows), threadGroup: (32, 1, 1),
-                outputShapes: [
-                    [rows, heads, headDim], [rows, kvHeads, headDim], [rows, kvHeads, headDim],
-                    [rows, heads, rel], [rows, heads], [capture ? rows : b, convKernel - 1, 2 * kvWidth],
-                ],
-                outputDTypes: [dtype, dtype, dtype, dtype, dtype, dtype])
-        }([products, attention.queryClip.scale, attention.relativeClip.scale, prep.keyStatic, prep.valueStatic, keyPrev, valPrev, step.positionsInt32, prep.attnPrepParams, step.tokensParams, liveRowsScalar(allowSkip: b == 1 && l > 1)])
-        if engine == nil {
-            state.setConvState(slot: slot, .key, prepared[5][.ellipsis, ..<kvWidth], input: products[0..., prep.ko ..< prep.ko + kvWidth].reshaped(b, l, kvWidth))
-            state.setConvState(slot: slot, .value, prepared[5][.ellipsis, kvWidth...], input: products[0..., prep.vo ..< prep.vo + kvWidth].reshaped(b, l, kvWidth))
+        let relProj = attention.relativeProjection.proj
+        func runUnfusedPrep() -> [MLXArray] {
+            let keyPrev = convSlot?.key ?? state.convState(slot: slot, .key) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
+            let valPrev = convSlot?.value ?? state.convState(slot: slot, .value) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
+            var prepKey = LaunchKey(kernel: 32, dtype: dtype, weightType: prep.queryClipScaleDType, a: ntot, b: rows, c: l)
+            prepKey.d = prep.prepKeyDBase + (capture ? 1 << 40 : 0); prepKey.e = prep.prepKeyE; prepKey.f = prep.prepKeyF
+            return lc.launch(prepKey) {
+                attentionPrepKernel.prepare(
+                    template: [
+                        ("T", dtype), ("HEADS", heads), ("KVH", kvHeads), ("D", headDim), ("DR", rel),
+                        ("NTOT", ntot), ("QO", 0), ("RO", prep.ro), ("SO", prep.so), ("KO", prep.ko), ("VO", prep.vo),
+                        ("KDO", isFull ? prep.kdo : 0), ("VDO", isFull ? prep.vdo : 0),
+                        ("LC", l == 1 ? 1 : 0), ("FULL", isFull), ("KS", convKernel), ("RR", referenceRounding), ("CAP", capture),
+                    ],
+                    grid: (32, heads + 2 * kvHeads + (rel <= 16 ? (heads + 1) / 2 : heads), rows), threadGroup: (32, 1, 1),
+                    outputShapes: [
+                        [rows, heads, headDim], [rows, kvHeads, headDim], [rows, kvHeads, headDim],
+                        [rows, heads, rel], [rows, heads], [capture ? rows : b, convKernel - 1, 2 * kvWidth],
+                    ],
+                    outputDTypes: [dtype, dtype, dtype, dtype, dtype, dtype])
+            }([products, attention.queryClip.scale, attention.relativeClip.scale, prep.keyStatic, prep.valueStatic, keyPrev, valPrev, step.positionsInt32, prep.attnPrepParams, step.tokensParams, liveRowsScalar(allowSkip: b == 1 && l > 1)])
         }
-        let relProj = attention.relativeProjection.proj, relativeStates = prepared[3].reshaped(b, l, heads, rel)
-        let relativeLogits = step.needsRelativeLogits ? Inkling2RowExact.matmul(relativeStates, transposedWeight: relProj.T).transposed(0, 2, 1, 3) : step.dummyT
-        let attended = state.attend(
-            slot: slot,
-            Inkling2AttentionInputs(
-                queries: prepared[0].reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
-                keys: prepared[1].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
-                values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
-                relativeLogits: relativeLogits, relativeStates: relativeStates, relativeProjection: relProj,
-                sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
-                positions: state.positions, window: attention.window, scale: attention.scale))
+        let attended: MLXArray
+        let convOut: MLXArray
+        if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
+            convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
+            Inkling2PagedAttention.supportedHeadDims.contains(headDim),
+            b <= Inkling2PagedAttention.fusedMaximumBatch,
+            let fusedRes = engine.attendFusedPrep(
+                slot: slot, batch: b, queries: l, queryHeads: heads, kvHeads: kvHeads, headDim: headDim,
+                window: attention.window, scale: attention.scale, relativeProjection: relProj,
+                prep: Inkling2PagedAttention.FusedPrepInputs(
+                    products: products, queryScale: attention.queryClip.scale,
+                    relativeScale: attention.relativeClip.scale, keyStatic: prep.keyStatic,
+                    valueStatic: prep.valueStatic, convPrev: convSlot.conv, params: prep.attnPrepParams,
+                    ntot: ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
+                    kdo: prep.kdo, vdo: prep.vdo, isFull: isFull,
+                    referenceRounding: referenceRounding, capture: capture),
+                fallback: {
+                    let prepared = runUnfusedPrep()
+                    let relativeStates = prepared[3].reshaped(b, l, heads, rel)
+                    let relativeLogits = step.needsRelativeLogits
+                        ? Inkling2RowExact.matmul(relativeStates, transposedWeight: relProj.T).transposed(0, 2, 1, 3)
+                        : step.dummyT
+                    let inputs = Inkling2AttentionInputs(
+                        queries: prepared[0].reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
+                        keys: prepared[1].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
+                        values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
+                        relativeLogits: relativeLogits, relativeStates: relativeStates, relativeProjection: relProj,
+                        sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
+                        positions: state.positions, window: attention.window, scale: attention.scale)
+                    return (inputs, prepared[5])
+                })
+        {
+            attended = fusedRes.output
+            convOut = fusedRes.convState
+        } else {
+            let prepared = runUnfusedPrep()
+            if engine == nil {
+                state.setConvState(slot: slot, .key, prepared[5][.ellipsis, ..<kvWidth], input: products[0..., prep.ko ..< prep.ko + kvWidth].reshaped(b, l, kvWidth))
+                state.setConvState(slot: slot, .value, prepared[5][.ellipsis, kvWidth...], input: products[0..., prep.vo ..< prep.vo + kvWidth].reshaped(b, l, kvWidth))
+            }
+            let relativeStates = prepared[3].reshaped(b, l, heads, rel)
+            let relativeLogits = step.needsRelativeLogits ? Inkling2RowExact.matmul(relativeStates, transposedWeight: relProj.T).transposed(0, 2, 1, 3) : step.dummyT
+            attended = state.attend(
+                slot: slot,
+                Inkling2AttentionInputs(
+                    queries: prepared[0].reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
+                    keys: prepared[1].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
+                    values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
+                    relativeLogits: relativeLogits, relativeStates: relativeStates, relativeProjection: relProj,
+                    sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
+                    positions: state.positions, window: attention.window, scale: attention.scale))
+            convOut = prepared[5]
+        }
 
         let width = heads * headDim, go = prep.go
         let flatAtt = attended.reshaped(rows, width)
@@ -3553,14 +3687,11 @@ extension Inkling2Kernels {
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
         } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
-            let tg = 128
-            var postKey = LaunchKey(kernel: 64, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
-            finished = lc.launch(postKey) {
-                postMLPCapture2DKernel.prepare(
-                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding), ("WRITE_RT", writeRT)],
-                    grid: ((h + tg - 1) / tg * tg, l, 1), threadGroup: (tg, 1, 1),
-                    outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [rows, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
-            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, liveRowsScalar(allowSkip: true)])
+            finished = postMLPCapture(
+                expertOutputs: expertOutputs, indices: indices, routeWeights: routeWeights,
+                postMLPPrev: postMLPPrev, convFlat: prep.postMLPConvFlat, residual: residual,
+                postAttnState: postAttnState, liveRows: liveRowsScalar(allowSkip: true),
+                dtype: dtype, hidden: h, rows: l, topK: topK, writeRT: writeRT, launchCache: lc)
         } else {
             var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
             finished = lc.launch(postKey) {
@@ -3571,7 +3702,7 @@ extension Inkling2Kernels {
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])
         }
         Inkling2Diagnostics.section?("experts", [finished[1]])
-        if let engine { engine.stagePackedConvStates(slot: slot, conv: prepared[5], ssm: finished[2], length: l) }
+        if let engine { engine.stagePackedConvStates(slot: slot, conv: convOut, ssm: finished[2], length: l) }
         else { state.setConvState(slot: slot, .postMLP, finished[2][.ellipsis, h...], input: finished[1].reshaped(b, l, h)) }
         let output = finished[0].reshaped(b, l, h)
         Inkling2Diagnostics.section?("post-mlp", [output, finished[2]])
