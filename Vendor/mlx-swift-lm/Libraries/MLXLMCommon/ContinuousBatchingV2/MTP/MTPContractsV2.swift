@@ -506,16 +506,6 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
 
     /// Drops any pending speculation so the next round drafts normally.
     func dropSpeculation(requestState: any CBv2MTPRequestState)
-
-    /// True when a confirmed zero-copy speculation already covers `depth` and was
-    /// already submitted via `asyncEval`, so `draftBlock` introduces no new lazy ops.
-    func hasConfirmedSpeculation(requestState: any CBv2MTPRequestState, depth: Int) -> Bool
-}
-
-extension CBv2MTPPostVerifySpeculating {
-    public func hasConfirmedSpeculation(
-        requestState: any CBv2MTPRequestState, depth: Int
-    ) -> Bool { false }
 }
 
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):

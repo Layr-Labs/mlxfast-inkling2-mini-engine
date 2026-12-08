@@ -51,13 +51,6 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
         out[i] = int(i) + 1 >= limit ? -2 : drafts[i];
         """)
 
-private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
-    guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_SKIP_DOUBLE_SUBMIT"]
-    else { return true }
-    return !["0", "false", "no", "off"].contains(
-        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-}()
-
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -763,26 +756,41 @@ extension EngineLoopV2 {
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"] ?? "") ?? 3
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
-    /// The `k` tokens that followed the most recent earlier occurrence of the
-    /// history's last `mtpLookupMatch` tokens (history = confirmed tokens + carry).
+    /// The `k` tokens that followed the longest matching suffix (length in
+    /// `[mtpLookupMatch, 8]`, breaking ties by most recent occurrence) of the
+    /// history (confirmed tokens + carry).
     static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
         guard mtpPromptLookupEnabled else { return nil }
-        let n = mtpLookupMatch
-        guard n > 0 else { return nil }
+        let minN = mtpLookupMatch
+        guard minN > 0 else { return nil }
         var history = confirmed
         if history.last != carry { history.append(carry) }
         let end = history.count
-        guard end > n + k else { return nil }
-        var start = end - n - 1
-        while start >= 0 {
-            if start + n + k <= end,
-                history[start ..< start + n].elementsEqual(history[(end - n) ..< end])
-            {
-                return Array(history[(start + n) ..< (start + n + k)])
+        guard end > minN + k else { return nil }
+        let maxN = min(8, end - k - 1)
+        let lastTok = history[end - 1]
+        var bestLen = 0
+        var bestAfter = -1
+        var pos = end - 1 - k
+        while pos >= minN {
+            if history[pos - 1] == lastTok {
+                var matched = 1
+                let limit = min(maxN, pos)
+                while matched < limit
+                    && history[pos - 1 - matched] == history[end - 1 - matched]
+                {
+                    matched += 1
+                }
+                if matched >= minN && matched > bestLen {
+                    bestLen = matched
+                    bestAfter = pos
+                    if bestLen == maxN { break }
+                }
             }
-            start -= 1
+            pos -= 1
         }
-        return nil
+        guard bestAfter >= 0 else { return nil }
+        return Array(history[bestAfter ..< (bestAfter + k)])
     }
 
     /// Whether a row's block proposals may be coupled: a sampled row outside
@@ -996,17 +1004,9 @@ extension EngineLoopV2 {
                 let seeds =
                     batch == 1 ? [seedColumn] : (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
                 let ids: MLXArray
-                let coupledSelection: CBv2MTPBlockProposalSelection? =
-                    (blockDrafter as? any CBv2MTPCoupledBlockDrafter) != nil
-                    ? mtpCoupledBlockSelection(verifyRows, rowMetadata: rowMetadata, driver: mtp)
-                    : nil
-                let confirmedSpec =
-                    cbv2MTPSkipDoubleSubmitEnabled && nativeShutdownState == nil
-                    && batch == 1 && coupledSelection == nil
-                    && (blockDrafter as? any CBv2MTPPostVerifySpeculating)?
-                        .hasConfirmedSpeculation(requestState: states[0], depth: k) == true
                 if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
-                    let selection = coupledSelection
+                    let selection = mtpCoupledBlockSelection(
+                        verifyRows, rowMetadata: rowMetadata, driver: mtp)
                 {
                     ids = coupled.draftBlock(
                         tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k,
@@ -1015,26 +1015,22 @@ extension EngineLoopV2 {
                     ids = blockDrafter.draftBlock(
                         tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
                 }
-                if confirmedSpec {
-                    mtp.recordEarlyDraftSubmission()
-                } else {
-                    var evalTargets: [MLXArray] = [ids]
-                    for st in states { evalTargets.append(contentsOf: blockDrafter.evaluationTargets(for: st)) }
-                    retainNativeWork(
-                        evalTargets,
-                        owners: batch == 1 ? [states[0] as AnyObject] : states.map { $0 as AnyObject })
-                    try requireNativeWork()
-                    asyncEval(evalTargets)
-                    try nativeWorkSubmitted()
-                    mtp.recordEarlyDraftSubmission()
-                    // Post-verify speculating drafters already started on GPU at
-                    // acceptancePacket completion; keep post-finalize deferred
-                    // until after target verify submits (`EngineLoopV2.step`).
-                    if !(blockDrafter is any CBv2MTPPostVerifySpeculating) {
-                        flushPendingMTPPostFinalize()
-                    }
-                    assistantEvalTargets.append(contentsOf: evalTargets)
+                var evalTargets: [MLXArray] = [ids]
+                for st in states { evalTargets.append(contentsOf: blockDrafter.evaluationTargets(for: st)) }
+                retainNativeWork(
+                    evalTargets,
+                    owners: batch == 1 ? [states[0] as AnyObject] : states.map { $0 as AnyObject })
+                try requireNativeWork()
+                asyncEval(evalTargets)
+                try nativeWorkSubmitted()
+                mtp.recordEarlyDraftSubmission()
+                // Post-verify speculating drafters already started on GPU at
+                // acceptancePacket completion; keep post-finalize deferred
+                // until after target verify submits (`EngineLoopV2.step`).
+                if !(blockDrafter is any CBv2MTPPostVerifySpeculating) {
+                    flushPendingMTPPostFinalize()
                 }
+                assistantEvalTargets.append(contentsOf: evalTargets)
                 if ids.ndim == 2 && ids.dim(0) == batch && ids.dim(1) == k {
                     blockDraftIDs = ids
                 } else {

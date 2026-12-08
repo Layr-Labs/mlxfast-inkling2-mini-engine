@@ -27,9 +27,6 @@ enum Inkling2RowSkip {
     static let tailAlpha: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_TAIL_ALPHA") ?? 0.0
     /// Gate dead Markov steps (`step >= 1` when `previousRowCount <= step`) on GPU with zero accuracy change.
     static let gateDeadSteps: Bool = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP_GATE_STEPS"] != "0"
-    /// Also gate Markov step >= 1 whenever `previousProbability < threshold[step + 1]` (exact because `cumP <= prevP`).
-    static let markovProbGateEnabled: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP_EARLY_EXIT"] != "0"
     static var threshold: Float { threshold2 }
 
     private final class Constants: @unchecked Sendable {
@@ -39,7 +36,6 @@ enum Inkling2RowSkip {
         let four = MLXArray([Int32(4)])
         let five = MLXArray([Int32(5)])
         let unlimited = MLXArray([Int32(1 << 20)])
-        init() { eval(one, oneRow, three, four, five, unlimited) }
     }
     private static let constants = Constants()
     static var one: MLXArray { constants.one }
