@@ -418,8 +418,18 @@ public final class Inkling2Model: Module, LLMModel {
             }
         }
         let last = hidden[0..., (hidden.dim(1) - 1)..., 0...]
-        let product = Inkling2RowExact.$active.withValue(true) {
-            Inkling2RowExact.linear(lmHead, last)
+        let product: MLXArray
+        if lmHead.bias == nil, last.dtype == .bfloat16,
+            let coded = Inkling2BytesProjection.segmentedProduct(
+                [last.reshaped([last.dim(0), last.dim(2)])],
+                [Inkling2Kernels.Segment(input: 0, weight: lmHead.weight)],
+                outType: .bfloat16)
+        {
+            product = coded.reshaped([last.dim(0), 1, lmHead.weight.dim(0)])
+        } else {
+            product = Inkling2RowExact.$active.withValue(true) {
+                Inkling2RowExact.linear(lmHead, last)
+            }
         }
         let result = Inkling2Math.softcap(
             product.asType(.float32),
@@ -492,6 +502,7 @@ public final class Inkling2Model: Module, LLMModel {
         }
         Inkling2BytesProjection.warm(self)
         Inkling2NVFP4Scales5.warm(self)
+        Inkling2ExpertTilePack.warm(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections

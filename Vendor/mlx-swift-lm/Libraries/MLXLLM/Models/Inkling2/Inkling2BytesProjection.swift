@@ -1605,6 +1605,12 @@ public enum Inkling2BytesProjection {
                 }
             }
         }
+        let lmW = model.lmHead.weight
+        if lmW.dtype == .bfloat16 && lmW.ndim == 2 && lmW.dim(1) % 32 == 0
+            && lmW.dim(0) * lmW.dim(1) >= minimumSegmentedElements
+        {
+            candidates.append([lmW])
+        }
         var idx = 0
         while idx < candidates.count {
             let end = min(idx + 12, candidates.count)
