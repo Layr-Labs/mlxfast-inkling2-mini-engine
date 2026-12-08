@@ -136,6 +136,11 @@ public final class Inkling2TextModel: Module {
 
     /// `norm(final_input(blocks, hidden))` in the model dtype of `hidden`.
     public func finalNorm(blocks: [MLXArray], hidden: MLXArray, dtype: DType) -> MLXArray {
+        finalNorm(blocks: blocks, hidden: hidden, dtype: dtype, premixed: nil)
+    }
+
+    /// `premixed`: this mix from the last visit's fused `postMLP` (`[1, rows, hidden]`).
+    func finalNorm(blocks: [MLXArray], hidden: MLXArray, dtype: DType, premixed: MLXArray?) -> MLXArray {
         if Inkling2RowExact.active, Inkling2Kernels.fusedLayerActive,
             hidden.ndim >= 2, Inkling2Kernels.supportsActivation(dtype),
             Inkling2Kernels.supportsActivation(norm.weight.dtype),
@@ -146,7 +151,7 @@ public final class Inkling2TextModel: Module {
             let rows = hidden.size / h
             if h % 32 == 0, rows > 0 {
                 let fq = finalInput.query
-                let out = Inkling2Kernels.rowMix(
+                let out = premixed ?? Inkling2Kernels.rowMix(
                     partial: hidden.reshaped(rows, h), convolved: nil,
                     blocks: blocks.map { $0.reshaped(rows, h) },
                     queries: fq.dtype == .float32 ? fq : fq.asType(.float32),
@@ -223,6 +228,21 @@ public final class Inkling2TextModel: Module {
         var nextFlush = early?.first ?? 0
         let flushStride = early?.stride ?? 0
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
+        let visitPlan = c.visits
+        // The row mix of visit `v` (a pass-0 attention input, or the final norm) for
+        // the previous visit's fused `postMLP`.
+        func mixSpec(_ v: Int) -> Inkling2Kernels.NextMixSpec? {
+            guard let step = stepCtx, Inkling2Kernels.postMLPMixActive else { return nil }
+            if v == totalVisits {
+                return Inkling2Kernels.finalMixSpec(queries: finalInput.query, norm: norm.weight, eps: norm.eps)
+            }
+            guard v < totalVisits, visitPlan[v].pass == 0, let snap,
+                let prep = snap.layers[visitPlan[v].layer],
+                prep.matches(layers[visitPlan[v].layer], dtype: step.dtype, hidden: step.h)
+            else { return nil }
+            return Inkling2Kernels.NextMixSpec(
+                queries: prep.attnQueryFP32, norms: prep.inputNorms, epsParams: prep.epsParams)
+        }
 
         func run(
             _ layer: Int, pass: Int, messages: MLXArray?, flatMessages: MLXArray? = nil,
@@ -232,6 +252,10 @@ public final class Inkling2TextModel: Module {
             let decoder = layers[layer]
             let slot = c.slot(layer: layer, pass: pass)
             let next: MLXArray
+            if let step = stepCtx {
+                step.handoff.visit = visit
+                step.handoff.next = mixSpec(visit + 1)
+            }
             if let step = stepCtx, let snap, let prep = snap.layers[layer],
                 prep.matches(decoder, dtype: step.dtype, hidden: step.h),
                 let y = Inkling2Kernels.decoderLayer(
@@ -330,7 +354,9 @@ public final class Inkling2TextModel: Module {
                 hidden: hidden.dim(1) > 1 ? hidden[0..., (hidden.dim(1) - 1)..., 0...] : hidden,
                 dtype: inputs.dtype)
         } else {
-            output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
+            output = finalNorm(
+                blocks: blocks, hidden: hidden, dtype: inputs.dtype,
+                premixed: stepCtx?.handoff.take(for: totalVisits))
         }
         if !capture.isEmpty, capture.contains(c.visitCount) { captured[c.visitCount] = output }
         if isLongPrefill, let engine {
@@ -393,6 +419,12 @@ public final class Inkling2Model: Module, LLMModel {
                 placeholder = nil
             }
             if let placeholder { return placeholder }
+        }
+        if Inkling2PrefillStep.active, !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
+            let coded = Inkling2BytesProjection.prefillGemv(hidden, lmHead.weight)
+        {
+            return Inkling2Math.softcap(
+                coded.asType(.float32), configuration.text.finalLogitSoftcap)
         }
         return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
             Inkling2Math.softcap(

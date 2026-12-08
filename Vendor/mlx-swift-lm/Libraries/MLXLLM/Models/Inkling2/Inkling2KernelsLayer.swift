@@ -2845,6 +2845,190 @@ extension Inkling2Kernels {
         return launch([expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState, liveRows])
     }
 
+    /// `DARKBLOOM_INKLING2_POSTMLP_MIX=0` keeps the standalone attention-input row mix
+    /// (and final-norm mix) after the verify capture `postMLP` (default on: one launch).
+    static let postMLPMixEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POSTMLP_MIX"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static var postMLPMixActive: Bool { postMLPMixEnabled && Inkling2Diagnostics.section == nil }
+
+    /// The given-partial, no-gate row mix of the visit after the current one
+    /// (`rowMix(partial:, queries:, norms:, gates: false, epsParams:)`): the next
+    /// layer's attention input, or the final norm after the last visit.
+    struct NextMixSpec {
+        let queries: MLXArray?
+        let norms: [MLXArray]
+        let epsParams: MLXArray
+    }
+
+    /// Hands the next visit's row mix from one fused layer application to the next
+    /// within one forward (tagged with the visit it belongs to).
+    final class MixHandoff {
+        var visit = 0
+        var next: NextMixSpec?
+        var premixed: (visit: Int, value: MLXArray)?
+        func take(for visit: Int) -> MLXArray? {
+            defer { premixed = nil }
+            guard let p = premixed, p.visit == visit else { return nil }
+            return p.value
+        }
+    }
+
+    /// The final norm's mix as a `NextMixSpec` (`finalNorm`'s `rowMix` arguments).
+    static func finalMixSpec(queries: MLXArray, norm: MLXArray, eps: Float) -> NextMixSpec {
+        NextMixSpec(
+            queries: queries.dtype == .float32 ? queries : queries.asType(.float32),
+            norms: [norm], epsParams: layerConstants.param(eps))
+    }
+
+    /// Verify capture `postMLP` fused with the next visit's given-partial row mix
+    /// (`b == 1`, `capture`, `KS = 4`, `ROWS in 2...8`). Threadgroup `(r, y)` of
+    /// `rowThreads` threads recomputes row `r`'s post-MLP channels with the 2D
+    /// capture kernel's per-channel arithmetic (combines of rows `r-3...r` in rank
+    /// order, the same conv FMA chain and roundings; `y == 0` writes `pout`/`sn`),
+    /// keeps the rounded output as the mix partial (`float(T)`, as `mixPartialGiven`
+    /// reads it) and runs `mixBody` + `mixNorms` unchanged: the same 1024-thread
+    /// reductions in the same order. Outputs `[pout, sn, out]`.
+    private static let postMLPMixPhase = """
+        constexpr int PMW = ROWS < 4 ? ROWS : 4;
+        threadgroup int pm_order[PMW][TOPK];
+        threadgroup float pm_wl[PMW][TOPK];
+        const int pmStart = max(0, r - 3);
+        const int pmLive = r - pmStart + 1;
+        if (tid < pmLive) {
+            const int row = pmStart + tid;
+            uint ids[TOPK];
+            for (int u = 0; u < TOPK; u++) ids[u] = idx[row * TOPK + u];
+            for (int s = 0; s < TOPK; s++) {
+                int rank = 0;
+                for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
+                pm_order[tid][rank] = row * TOPK + s;
+                pm_wl[tid][rank] = wts[row * TOPK + s];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const bool pmWriter = int(threadgroup_position_in_grid.y) == 0;
+            const int mps1 = int(mp_strides[1]), mps2 = int(mp_strides[2]);
+            const float pmNorm = 1.0f / metal::precise::sqrt(float(5));
+            const size_t pmBase = size_t(r) * 3;
+            #pragma unroll
+            for (int i = 0; i < EPT; i++) {
+                const int e = tid + NT * i;
+                if (e >= H) {
+                    st[S - 1][i] = 0.0f;
+                    continue;
+                }
+                const device T* ye = y + e;
+                T hw[4];
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int src = r - 3 + j;
+                    if (src >= 0) {
+                        const int sl = src - pmStart;
+                        float sum = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(pm_order[sl][k]) * H]) * pm_wl[sl][k];
+                        hw[j] = static_cast<T>(sum);
+                    } else {
+                        hw[j] = mp[(3 + src) * mps1 + e * mps2];
+                    }
+                }
+                const float4 c4 = ((const device float4*)cw)[e];
+                float acc = fma(float(hw[0]), c4.x, 0.0f);
+                acc = fma(float(hw[1]), c4.y, acc);
+                acc = fma(float(hw[2]), c4.z, acc);
+                const float now = float(hw[3]);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * pmNorm;
+                if (RR) yv = float(static_cast<T>(yv));
+                const T ov = static_cast<T>(res[size_t(r) * H + e] + yv);
+                st[S - 1][i] = float(ov);
+                if (pmWriter) {
+                    pout[size_t(r) * H + e] = ov;
+                    sn[(pmBase + 0) * (2 * H) + e] = an[(pmBase + 0) * H + e]; sn[(pmBase + 0) * (2 * H) + H + e] = hw[1];
+                    sn[(pmBase + 1) * (2 * H) + e] = an[(pmBase + 1) * H + e]; sn[(pmBase + 1) * (2 * H) + H + e] = hw[2];
+                    sn[(pmBase + 2) * (2 * H) + e] = an[(pmBase + 2) * H + e]; sn[(pmBase + 2) * (2 * H) + H + e] = hw[3];
+                }
+            }
+        }
+        """
+
+    private static let postMLPMixKernel: MLXFast.MLXFastKernel = {
+        let body = replacingOnce(
+            mixBody, "qy[q * H + e]",
+            "qy[((SPLIT_Q ? int(threadgroup_position_in_grid.y) : 0) + q) * H + e]")
+        var tail = replacingOnce(
+            mixNorms, "const device NWT* nw = n == 0 ? nw0 : n == 1 ? nw1 : nw2;",
+            "const int ng = SPLIT_Q ? int(threadgroup_position_in_grid.y) : n;\n            const device NWT* nw = ng == 0 ? nw0 : ng == 1 ? nw1 : nw2;")
+        tail = replacingOnce(
+            tail, "out[(size_t(n) * rowsTotal + r) * H + e] =",
+            "out[(size_t(ng) * rowsTotal + r) * H + e] =")
+        return MLXFast.metalKernel(
+            name: "inkling2_post_mlp_cap_mix",
+            inputNames: [
+                "y", "idx", "wts", "mp", "cw", "res", "an",
+                "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "prm", "liveRows",
+            ],
+            outputNames: ["pout", "sn", "out"],
+            source: mixPartial + postMLPMixPhase + body + tail,
+            header: rowHeader,
+            // `mp` is a column view of the packed state (read through strides);
+            // the blocks are earlier visit inputs (row-contiguous, as `hid` of
+            // `oProjPostAttnConv`), the rest kernel outputs or stored parameters.
+            ensureRowContiguous: false)
+    }()
+
+    /// `postMLPCapture` plus the next visit's row mix in one launch, or nil when
+    /// not covered. Returns `[output, postMLP state, mix out [NN, ROWS, H]]`.
+    static func postMLPCaptureMix(
+        expertOutputs: MLXArray, indices: MLXArray, routeWeights: MLXArray,
+        postMLPPrev: MLXArray, convFlat: MLXArray, residual: MLXArray, postAttnState: MLXArray,
+        liveRows: MLXArray, blocks: [MLXArray], spec: NextMixSpec,
+        dtype: DType, hidden h: Int, rows l: Int, topK: Int, launchCache: LocalLaunchCache
+    ) -> [MLXArray]? {
+        let nn = spec.norms.count
+        let nq = spec.queries.map { $0.ndim == 1 ? 1 : $0.dim(0) } ?? 0
+        guard postMLPMixActive, (2 ... 8).contains(l), (1 ... 3).contains(nn), nq <= 3,
+            blocks.count <= 6, topK >= 1, topK <= 32, h % 32 == 0,
+            postMLPPrev.ndim == 3, postMLPPrev.dim(1) == 3, postMLPPrev.dim(2) == h,
+            residual.size == l * h, postAttnState.size == l * 3 * h,
+            blocks.allSatisfy({ $0.size == l * h && $0.dtype == dtype }),
+            spec.norms.allSatisfy({ $0.dtype == spec.norms[0].dtype && $0.size == h }),
+            spec.queries.map({ $0.dtype == .float32 && $0.size == max(nq, 1) * h }) ?? true
+        else { return nil }
+        let s = blocks.count + 1
+        let splitQ = nq == 3 && nn == 3
+        let normType = spec.norms[0].dtype
+        var key = LaunchKey(kernel: 91, dtype: dtype, weightType: normType, a: h, b: l)
+        key.c = s * 1000 + nq * 100 + nn * 10
+        key.d = topK; key.e = (referenceRounding ? 1 : 0) + (splitQ ? 2 : 0)
+        let launch = launchCache.launch(key) {
+            postMLPMixKernel.prepare(
+                template: [
+                    ("T", dtype), ("NWT", normType), ("H", h), ("S", s),
+                    ("NQ", splitQ ? 1 : nq), ("NN", splitQ ? 1 : nn), ("SPLIT_Q", splitQ),
+                    ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding),
+                ],
+                grid: (rowThreads * l, splitQ ? nn : 1, 1), threadGroup: (rowThreads, 1, 1),
+                outputShapes: [[l, h], [l, 3, 2 * h], [nn, l, h]],
+                outputDTypes: [dtype, dtype, dtype])
+        }
+        let dT = layerConstants.dummy(dtype), dF = layerConstants.dummy(.float32), ln = nn - 1
+        var inp: [MLXArray] = [
+            expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState,
+        ]
+        inp.reserveCapacity(19)
+        for i in 0 ..< 6 { inp.append(i < blocks.count ? blocks[i] : dT) }
+        inp += [
+            spec.queries ?? dF, spec.norms[0], spec.norms[min(1, ln)], spec.norms[min(2, ln)],
+            spec.epsParams, liveRows,
+        ]
+        return launch(inp)
+    }
+
     /// Overrides `fusedLayerEnabled` for the current task (tests and benchmarks).
     @TaskLocal public static var fusedLayerOverride: Bool? = nil
     static var fusedLayerActive: Bool { active && (fusedLayerOverride ?? fusedLayerEnabled) }
@@ -3176,6 +3360,7 @@ extension Inkling2Kernels {
         let engine: Inkling2EngineStepState?
         let b, l, h, rows: Int
         let dtype: DType
+        let handoff = MixHandoff()
 
         init?(inputs: MLXArray, state: Inkling2StepState) {
             guard inputs.ndim == 3 else { return nil }
@@ -3360,6 +3545,8 @@ extension Inkling2Kernels {
         else { msg = nil }
         let lc = step.launchCache, eps = attention.eps, flat = hidden.reshaped(rows, h)
         let convSlot = step.engine?.packedConvStates(slot: slot)
+        let visit = step.handoff.visit, nextMix = step.handoff.next
+        let premixed = step.handoff.take(for: visit)
 
         let normed: MLXArray
         var tailInputs: (partial: [MLXArray], norms: [MLXArray])?
@@ -3389,7 +3576,7 @@ extension Inkling2Kernels {
                 else { normed = gateTailScale(partial, norms: prep.tailNorms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) }
             }
         } else {
-            normed = rowMix(
+            normed = premixed ?? rowMix(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.inputNorms,
                 gates: false, messages: nil, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
                 epsParams: prep.epsParams, launchCache: lc)[0]
@@ -3686,6 +3873,16 @@ extension Inkling2Kernels {
                     grid: ((h + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
+        } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l), !writeRT, engine != nil,
+            let nextMix, let fused = postMLPCaptureMix(
+                expertOutputs: expertOutputs, indices: indices, routeWeights: routeWeights,
+                postMLPPrev: postMLPPrev, convFlat: prep.postMLPConvFlat, residual: residual,
+                postAttnState: postAttnState, liveRows: liveRowsScalar(allowSkip: true),
+                blocks: mlpBlocks, spec: nextMix, dtype: dtype, hidden: h, rows: l, topK: topK,
+                launchCache: lc)
+        {
+            finished = [fused[0], fused[0], fused[1]]
+            step.handoff.premixed = (visit + 1, fused[2])
         } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
             finished = postMLPCapture(
                 expertOutputs: expertOutputs, indices: indices, routeWeights: routeWeights,
