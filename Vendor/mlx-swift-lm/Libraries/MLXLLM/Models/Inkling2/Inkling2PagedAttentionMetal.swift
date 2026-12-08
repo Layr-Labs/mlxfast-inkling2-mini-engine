@@ -1706,9 +1706,9 @@ enum Inkling2PagedAttentionMetal {
             const int kvh = (int)threadgroup_position_in_grid.x / groups;
             const int g = (int)threadgroup_position_in_grid.x % groups;
             const int i0 = g * QPT;
-            const int i1 = min(i0 + QPT - 1, L - 1);
-            const int pairs = (i1 - i0 + 1) * GQA;
-            const bool has_second = (QPT > 1) && (i1 > i0);
+            int i1 = min(i0 + QPT - 1, L - 1);
+            int pairs = (i1 - i0 + 1) * GQA;
+            bool has_second = (QPT > 1) && (i1 > i0);
             ITEM_DECL
             const int maxp = tables_shape[1];
             if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0
@@ -1913,11 +1913,13 @@ enum Inkling2PagedAttentionMetal {
             }
         """#
 
-    /// A tile of `fused8Body` whose rows are all at or past a batch-1 verify window's row
-    /// limit: nothing reads them, so no partition of the tile reads keys or values or
-    /// counts in, and the first one stores zeros. Other tiles are untouched.
+    /// Dead-tile skip and post-write partial-tile clamp for `fused8Body` in a batch-1
+    /// verify window: fully dead tiles zero output on `z == 0` and return without reading
+    /// KV or touching `counters`; partially dead tiles (e.g. `liveRows == 1` with `QPT == 2`)
+    /// zero dead rows on `z == 0` and clamp `i1`/`pairs`/`has_second` (0-ULP exact on live rows).
     static let deadTile = #"""
-            if (i0 >= max(1, int(liveRows[0]))) {
+            const int lr_lim = max(1, int(liveRows[0]));
+            if (i0 >= lr_lim) {
                 if (z == 0) {
                     for (int k = (int)tid; k < pairs * (D / 4); k += 256) {
                         const int pair = k / (D / 4);
@@ -1926,6 +1928,19 @@ enum Inkling2PagedAttentionMetal {
                     }
                 }
                 return;
+            }
+            if (i1 >= lr_lim) {
+                if (z == 0) {
+                    const int dead_p0 = (lr_lim - i0) * GQA;
+                    for (int k = (int)tid; k < (pairs - dead_p0) * (D / 4); k += 256) {
+                        const int pair = dead_p0 + k / (D / 4);
+                        const size_t row = (size_t)(b * L + i0 + pair / GQA) * QH + kvh * GQA + pair % GQA;
+                        *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
+                    }
+                }
+                i1 = lr_lim - 1;
+                pairs = (i1 - i0 + 1) * GQA;
+                has_second = (QPT > 1) && (i1 > i0);
             }
         """#
 
