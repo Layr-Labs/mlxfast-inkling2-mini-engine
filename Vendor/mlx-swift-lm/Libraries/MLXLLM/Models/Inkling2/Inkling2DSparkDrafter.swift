@@ -117,11 +117,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var previous = seeds
         var drafts: [MLXArray] = []
         for step in 0 ..< context.dim(1) {
-            let next = model.markovStep(
-                state: markov, previous: previous, context: context[0..., step, 0...])
-            markov = next.state
+            let latent = model.blockMarkovLatent(
+                state: &markov, previous: previous, context: context[0..., step, 0...],
+                isLast: step + 1 == context.dim(1))
             previous = model.draftTokens(
-                base: base[0..., step, 0...], latent: next.latent, head: head,
+                base: base[0..., step, 0...], latent: latent, head: head,
                 hiddenRow: rows?[0..., step, 0...], shortlist: shortlist)
             drafts.append(previous)
         }
@@ -187,7 +187,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     let wi = model.initBlockNorm(anchors: wf)
                     let wc = model.markovContext(rows: MLXArray.zeros([1, 2, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
                     let ws = model.markovStep(state: model.initialMarkovState(batch: 1), previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
-                    eval(wi.h, wi.residual, wc, ws.state, ws.latent)
+                    let terminalContext = model.markovContext(
+                        rows: MLXArray.zeros([1, 2, c.hiddenSize], dtype: .bfloat16),
+                        markovFeatures: wf, terminal: true)
+                    var warmState = ws.state
+                    let last = model.blockMarkovLatent(
+                        state: &warmState, previous: MLXArray([Int32(0)]),
+                        context: terminalContext[0..., 1, 0...], isLast: true)
+                    eval(wi.h, wi.residual, wc, ws.state, ws.latent, last)
                     if model.canUseFusedContiguousSDPA {
                         let kDummy = MLXArray.zeros([1, c.numKeyValueHeads, 256, c.headDim], dtype: .bfloat16)
                         let ctxs = (0 ..< c.numHiddenLayers).map { _ in
@@ -906,7 +913,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let plan = model.markovPlan(
             rows: maskRows,
             markovFeatures: model.markovFeatures(hiddenFlat),
-            head: head)
+            head: head, terminal: true)
         if Self.pipelinedSubmission {
             // The engine's round submission joins these; nothing waits here.
             asyncEval(
@@ -927,11 +934,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             var previous = seeds.reshaped(batch)
             var drafts: [MLXArray] = []
             for step in 0 ..< depth {
-                let next = model.markovStep(
-                    state: markov, previous: previous, context: plan.context[0..., step, 0...])
-                markov = next.state
+                let latent = model.blockMarkovLatent(
+                    state: &markov, previous: previous, context: plan.context[0..., step, 0...],
+                    isLast: step + 1 == depth)
                 let logits = model.draftLogits(
-                    base: base[0..., step, 0...], latent: next.latent, head: head)
+                    base: base[0..., step, 0...], latent: latent, head: head)
                 previous =
                     selection.propose(logits, step: step)?.asType(.int32)
                     ?? argMax(logits, axis: -1).asType(.int32)
@@ -950,11 +957,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             var drafts: [MLXArray] = []
             drafts.reserveCapacity(depth)
             for step in 0 ..< depth {
-                let next = model.markovStep(
-                    state: markov, previous: previous, context: plan.context[0..., step, 0...])
-                markov = next.state
+                let latent = model.blockMarkovLatent(
+                    state: &markov, previous: previous, context: plan.context[0..., step, 0...],
+                    isLast: step + 1 == depth)
                 previous = model.draftTokens(
-                    plan: plan, step: step, latent: next.latent, head: head)
+                    plan: plan, step: step, latent: latent, head: head)
                 drafts.append(previous)
             }
             result = depth == 1 ? drafts[0].reshaped(batch, 1) : stacked(drafts, axis: 1)
@@ -1126,16 +1133,16 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         func finishDraft(rows: MLXArray) -> MLXArray {
             let last = take(targetHidden[0], accepted, axis: 0).reshaped(1, c.featureWidth)
             let plan = model.markovPlan(
-                rows: rows, markovFeatures: model.markovFeatures(last), head: head)
+                rows: rows, markovFeatures: model.markovFeatures(last), head: head, terminal: true)
             var markov = model.initialMarkovState(batch: 1)
             var previous = seedToken.reshaped(1)
             var proposals: [MLXArray] = []
             proposals.reserveCapacity(depth)
             for step in 0 ..< depth {
-                let next = model.markovStep(
-                    state: markov, previous: previous, context: plan.context[0..., step, 0...])
-                markov = next.state
-                previous = model.draftTokens(plan: plan, step: step, latent: next.latent, head: head)
+                let latent = model.blockMarkovLatent(
+                    state: &markov, previous: previous, context: plan.context[0..., step, 0...],
+                    isLast: step + 1 == depth)
+                previous = model.draftTokens(plan: plan, step: step, latent: latent, head: head)
                 proposals.append(previous)
             }
             return depth == 1 ? proposals[0].reshaped(1, 1) : stacked(proposals, axis: 1)
