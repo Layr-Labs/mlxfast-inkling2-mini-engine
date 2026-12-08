@@ -644,6 +644,84 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         header: certifiedHeader,
         mutableInputs: ["tauBits"])
 
+    /// Stage-1 vocab compaction without zero-filling the `N`-entry output `list`:
+    /// uses a 4-byte mutable `countBuf` instead of `initValue: 0` across `[N]`.
+    private static let compactStage1Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_compact_s1",
+        inputNames: ["hi", "tau", "liveRows", "countBuf"],
+        outputNames: ["list"],
+        source: """
+        const uint idx = thread_position_in_grid.x;
+        const int R = int(hi_shape[0]), lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
+        bool keep = false;
+        if (idx < uint(N)) {
+            for (int r = 0; r < lr; r++) {
+                if constexpr (HI16) {
+                    if (uint(hi[size_t(r) * N + idx]) >= tau[r]) { keep = true; break; }
+                } else {
+                    if (hi[size_t(r) * N + idx] >= ink2_read_tau(tau[r])) { keep = true; break; }
+                }
+            }
+        }
+        const uint vote = keep ? 1u : 0u, total = simd_sum(vote);
+        if (total > 0u) {
+            const uint off = simd_prefix_exclusive_sum(vote);
+            uint base = 0u;
+            if (thread_index_in_simdgroup == 0u) {
+                device atomic_uint* cnt = reinterpret_cast<device atomic_uint*>(countBuf);
+                base = atomic_fetch_add_explicit(cnt, total, memory_order_relaxed);
+            }
+            base = simd_broadcast_first(base);
+            if (keep) {
+                list[base + off] = idx;
+            }
+        }
+        """,
+        header: certifiedHeader,
+        mutableInputs: ["countBuf"])
+
+    /// Single-threadgroup Stage-2 list compaction: scans `inList[0 ..< inCount[0]]`
+    /// without zero-filling `list` (`N` entries) and emits `[list, count, counts]`.
+    private static let compactListKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_compact_list",
+        inputNames: ["hi", "tau", "inList", "inCount", "liveRows"],
+        outputNames: ["list", "count", "counts"],
+        source: """
+        const uint totalIn = inCount[0];
+        const uint tid = thread_index_in_threadgroup;
+        const int R = int(hi_shape[0]), lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
+        threadgroup atomic_uint tgCount;
+        if (tid == 0u) atomic_store_explicit(&tgCount, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint baseIdx = 0u; baseIdx < totalIn; baseIdx += 256u) {
+            const uint idx = baseIdx + tid;
+            bool keep = false;
+            if (idx < totalIn) {
+                for (int r = 0; r < lr; r++) {
+                    if (hi[size_t(r) * N + idx] >= ink2_read_tau(tau[r])) { keep = true; break; }
+                }
+            }
+            const uint vote = keep ? 1u : 0u, total = simd_sum(vote);
+            if (total > 0u) {
+                const uint off = simd_prefix_exclusive_sum(vote);
+                uint outBase = 0u;
+                if (thread_index_in_simdgroup == 0u) {
+                    outBase = atomic_fetch_add_explicit(&tgCount, total, memory_order_relaxed);
+                }
+                outBase = simd_broadcast_first(outBase);
+                if (keep) list[outBase + off] = inList[idx];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            const uint c2 = atomic_load_explicit(&tgCount, memory_order_relaxed);
+            count[0] = c2;
+            counts[0] = totalIn;
+            counts[1] = c2;
+        }
+        """,
+        header: certifiedHeader)
+
     /// Appends every row with `hi[r, idx] >= tau[r]` (or `uint(hi16) >= minHb[r]` when `HI16`) for
     /// some live row `r < lr` to `list` (any order). Supports float32/uint32 `tau`, `HI16`, and `HAS_LIVE_ROWS`.
     private static let compactKernel = MLXFast.metalKernel(
@@ -1330,8 +1408,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             let noise = SamplerV2.exponentialNoise(fromUniform: u)
             let greedyRows = (0 ..< r).map { $0 % 2 == 1 }
             let g = greedy(hidden)
-            if r == 3, Inkling2RowSkip.enabled {
-                let gLR = greedy(hidden, liveRows: Inkling2RowSkip.three)
+            if (r == 3 || r == 4), Inkling2RowSkip.enabled {
+                let gLR = greedy(
+                    hidden, liveRows: r == 3 ? Inkling2RowSkip.three : Inkling2RowSkip.four)
                 eval(gLR.tokens, gLR.nonFinite)
             }
             let race = select(
@@ -1371,21 +1450,20 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             codes4, scales4, rowScale4, bound4, bits: 4, hidden, norm, list: empty, count: empty,
             listed: false, tauBits: tauBits, liveRows: lr)
         let (tau1, minHb1) = exactTau(hidden, norm: norm, tauBits: tauBits, dep: hi4, liveRows: lr)
-        let (list1, count1) = compact(
-            hi4, hi4.dtype == .uint16 ? minHb1 : tau1, inList: empty, inCount: empty,
-            fromList: false, liveRows: lr)
+        let (list1, count1) = compactStage1(
+            hi4, hi4.dtype == .uint16 ? minHb1 : tau1, liveRows: lr)
         // Stage 2: int8 bounds over stage-1 survivors (dense hi8, in-place tau1).
         let hi8 = boundsTau(
             codes8, scales8, rowScale4, bound8, bits: 8, hidden, norm, list: list1, count: count1,
             listed: true, tauBits: tau1, liveRows: lr)
-        let (list2, count2) = compact(
-            hi8, tau1, inList: list1, inCount: count1, fromList: true, liveRows: lr)
+        let (list2, count2, candidateCounts) = compactStage2(
+            hi8, tau1, inList: list1, inCount: count1, liveRows: lr)
         // Stage 3: exact logits of remaining rows; first maximum.
         let exact = exactLogits(hidden, list: list2, count: count2, liveRows: lr)
         let picked = firstMaximum(exact, list: list2, count: count2, liveRows: lr)
         let selection = Selection(
             tokens: picked.tokens, nonFinite: picked.flags,
-            candidateCounts: concatenated([count1, count2], axis: 0))
+            candidateCounts: candidateCounts)
         return (selection, exact, list2, count2)
     }
 
@@ -1567,6 +1645,34 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             outputDTypes: [.float32, .float32],
             initValue: (listed && !tauMode) ? -Float.infinity : nil)
         return (out[0], out[1])
+    }
+
+    private func compactStage1(
+        _ hi: MLXArray, _ tau: MLXArray, liveRows: MLXArray? = nil
+    ) -> (MLXArray, MLXArray) {
+        let isHi16 = hi.dtype == .uint16, hasLR = liveRows != nil
+        let countBuf = MLXArray([UInt32(0)], [1])
+        let out = Self.launch(
+            Self.compactStage1Kernel, "compactStage1Kernel",
+            [hi, tau, liveRows ?? Self.emptyI32, countBuf],
+            template: [("N", rows), ("HI16", isHi16), ("HAS_LIVE_ROWS", hasLR)],
+            grid: ((rows + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[rows]], outputDTypes: [.uint32])
+        return (out[0], countBuf)
+    }
+
+    private func compactStage2(
+        _ hi: MLXArray, _ tau: MLXArray, inList: MLXArray, inCount: MLXArray,
+        liveRows: MLXArray? = nil
+    ) -> (MLXArray, MLXArray, MLXArray) {
+        let hasLR = liveRows != nil
+        let out = Self.launch(
+            Self.compactListKernel, "compactListKernel",
+            [hi, tau, inList, inCount, liveRows ?? Self.emptyI32],
+            template: [("N", rows), ("HAS_LIVE_ROWS", hasLR)],
+            grid: (256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[rows], [1], [2]], outputDTypes: [.uint32, .uint32, .uint32])
+        return (out[0], out[1], out[2])
     }
 
     private func compact(
