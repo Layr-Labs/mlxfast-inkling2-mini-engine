@@ -175,8 +175,14 @@ final class Inkling2EngineStepState: Inkling2StepState {
         if let positionIds, positionIds.ndim == 2 {
             positions = positionIds.dtype == .int32 ? positionIds : positionIds.asType(.int32)
         } else if rowOffsets.count == 1 {
-            let b0 = rowOffsets[0]
-            positions = MLXArray((0 ..< length).map { Int32(b0 + $0) }, [1, length])
+            let b0 = Int32(rowOffsets[0])
+            switch length {
+            case 1: positions = MLXArray([b0], [1, 1])
+            case 2: positions = MLXArray([b0, b0 + 1], [1, 2])
+            case 3: positions = MLXArray([b0, b0 + 1, b0 + 2], [1, 3])
+            case 4: positions = MLXArray([b0, b0 + 1, b0 + 2, b0 + 3], [1, 4])
+            default: positions = MLXArray((0 ..< length).map { b0 + Int32($0) }, [1, length])
+            }
         } else {
             positions = MLXArray(rowOffsets.flatMap { o in (0 ..< length).map { Int32(o + $0) } }, [rowOffsets.count, length])
         }

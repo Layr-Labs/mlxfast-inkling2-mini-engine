@@ -133,6 +133,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// Segment bindings and tables of model-owned attention kernels
     /// (`attendWithModelKernel`), fingerprinted like `cachedTables`.
     var modelAttentionSegmentTables: CBv2ModelAttentionSegmentTables?
+    /// Reusable host buffer for single-row single-segment page tables, avoiding
+    /// heap reallocation on 16-token KV page boundaries across all 48 layers.
+    private var modelAttentionFlatBuffer: [Int32] = []
     /// Work items and buckets of model-owned attention calls over more
     /// segments than one dispatch binds.
     let modelAttentionBuckets = CBv2ModelAttentionBucketCache()
@@ -2315,23 +2318,44 @@ extension PagedLayerCache {
             }
         var targets: [(page: Int32, slot: Int)] = []
         if fused {
-            if !singleRow { targets.reserveCapacity(rows.count * l) }
-            for (index, row) in rows.enumerated() {
-                let start = starts[index]
-                for i in 0 ..< l {
-                    let target = row.prepareDecodeWrite()
-                    guard !pool.writeValidation.isFaulted else { return nil }
-                    if !singleRow { targets.append(target) }
+            if singleRow {
+                let row = rows[0]
+                let start = starts[0]
+                guard row.prepareFusedDecodeWrites(count: l), !pool.writeValidation.isFaulted else {
+                    return nil
+                }
+                if l > 0 {
                     let length = max(1, row.decodeTableLength)
-                    let pos = start + i
-                    let logical = (pos / pageSize) % length
-                    guard logical < row.table.count, row.table[logical] == target.page,
-                        pos % pageSize == target.slot
-                    else {
-                        pool.writeValidation.refuse(
-                            "reserved decode slot differs from the table's slot",
-                            expected: dtype, layerIndex: layerIndex)
-                        return nil
+                    let firstLP = start / pageSize
+                    let lastLP = (start + l - 1) / pageSize
+                    for lp in firstLP ... lastLP {
+                        guard (lp % length) < row.table.count else {
+                            pool.writeValidation.refuse(
+                                "reserved decode slot differs from the table's slot",
+                                expected: dtype, layerIndex: layerIndex)
+                            return nil
+                        }
+                    }
+                }
+            } else {
+                targets.reserveCapacity(rows.count * l)
+                for (index, row) in rows.enumerated() {
+                    let start = starts[index]
+                    for i in 0 ..< l {
+                        let target = row.prepareDecodeWrite()
+                        guard !pool.writeValidation.isFaulted else { return nil }
+                        targets.append(target)
+                        let length = max(1, row.decodeTableLength)
+                        let pos = start + i
+                        let logical = (pos / pageSize) % length
+                        guard logical < row.table.count, row.table[logical] == target.page,
+                            pos % pageSize == target.slot
+                        else {
+                            pool.writeValidation.refuse(
+                                "reserved decode slot differs from the table's slot",
+                                expected: dtype, layerIndex: layerIndex)
+                            return nil
+                        }
                     }
                 }
             }
@@ -2355,6 +2379,39 @@ extension PagedLayerCache {
                     }))
             {
                 segmentTables = cached
+            } else if singleRow, let cached = modelAttentionSegmentTables,
+                cached.fingerprint.count == 1,
+                cached.fingerprint[0].serial == rows[0].serial,
+                cached.order.count == 1,
+                cached.tables != nil,
+                case let row = rows[0],
+                case let prevCount = cached.tableCount,
+                row.table.count > prevCount,
+                row.tableVersion == cached.fingerprint[0].tableVersion + (row.table.count - prevCount),
+                case let seg0 = cached.order[0],
+                group.segments[seg0] != nil,
+                modelAttentionFlatBuffer.count >= prevCount,
+                row.table[prevCount...].allSatisfy({
+                    layout.segmentIndex(page: $0) == seg0
+                        && layout.localPage($0) < Self.modelAttentionMaximumLocalPages
+                })
+            {
+                let width = max(8, row.table.count)
+                if modelAttentionFlatBuffer.count < width {
+                    modelAttentionFlatBuffer.append(
+                        contentsOf: repeatElement(Int32(0), count: width - modelAttentionFlatBuffer.count))
+                }
+                for slot in prevCount ..< row.table.count {
+                    modelAttentionFlatBuffer[slot] = Int32(layout.localPage(row.table[slot]))
+                }
+                let tables = modelAttentionFlatBuffer.withUnsafeBufferPointer {
+                    MLXArray(UnsafeBufferPointer(rebasing: $0[0 ..< width]), [1, width])
+                }
+                segmentTables = CBv2ModelAttentionSegmentTables(
+                    fingerprint: [(row.serial, row.tableVersion)],
+                    order: cached.order, binding: cached.binding,
+                    tables: tables, tableCount: row.table.count)
+                modelAttentionSegmentTables = segmentTables
             } else if singleRow, let firstPage = rows[0].table.first,
                 case let seg0 = layout.segmentIndex(page: firstPage),
                 group.segments[seg0] != nil,
@@ -2364,11 +2421,21 @@ extension PagedLayerCache {
                 })
             {
                 let row = rows[0], width = max(8, row.table.count)
-                var flat = [Int32](repeating: 0, count: width)
-                for (slot, page) in row.table.enumerated() { flat[slot] = Int32(layout.localPage(page)) }
+                if modelAttentionFlatBuffer.count < width {
+                    modelAttentionFlatBuffer.append(
+                        contentsOf: repeatElement(Int32(0), count: width - modelAttentionFlatBuffer.count))
+                }
+                for (slot, page) in row.table.enumerated() {
+                    modelAttentionFlatBuffer[slot] = Int32(layout.localPage(page))
+                }
+                for slot in row.table.count ..< width { modelAttentionFlatBuffer[slot] = 0 }
+                let tables = modelAttentionFlatBuffer.withUnsafeBufferPointer {
+                    MLXArray(UnsafeBufferPointer(rebasing: $0[0 ..< width]), [1, width])
+                }
                 segmentTables = CBv2ModelAttentionSegmentTables(
                     fingerprint: [(row.serial, row.tableVersion)],
-                    order: [seg0], binding: [seg0: 0], tables: MLXArray(flat, [1, width]))
+                    order: [seg0], binding: [seg0: 0],
+                    tables: tables, tableCount: row.table.count)
                 modelAttentionSegmentTables = segmentTables
             } else {
                 let fingerprint = rows.map { (serial: $0.serial, tableVersion: $0.tableVersion) }
@@ -2388,7 +2455,8 @@ extension PagedLayerCache {
                     tables = MLXArray(flat, [rows.count, width])
                 }
                 segmentTables = CBv2ModelAttentionSegmentTables(
-                    fingerprint: fingerprint, order: order, binding: binding, tables: tables)
+                    fingerprint: fingerprint, order: order, binding: binding, tables: tables,
+                    tableCount: singleRow ? rows[0].table.count : 0)
                 modelAttentionSegmentTables = segmentTables
             }
             let storages: [MLXArray] =
@@ -2632,6 +2700,7 @@ package struct CBv2ModelAttentionSegmentTables {
     let order: [Int]
     let binding: [Int: Int]
     let tables: MLXArray?
+    let tableCount: Int
 }
 
 /// Work items of bucketed model-attention calls on one layer: each row's

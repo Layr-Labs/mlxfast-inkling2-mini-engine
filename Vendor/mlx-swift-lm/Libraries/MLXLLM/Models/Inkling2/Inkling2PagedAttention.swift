@@ -4,6 +4,7 @@
 import Foundation
 import MLX
 import MLXFast
+import os
 
 /// Paged attention for Inkling 2 layers: `eager_attention_forward` of the
 /// sliding and full attention layers, read straight from the engine's pages.
@@ -189,18 +190,39 @@ public enum Inkling2PagedAttention {
             self.workspace = workspace ?? FusedWorkspace()
             // Column 4 carries `scale * log2(e)` as float bits.
             let scaleBits = Int32(bitPattern: (scale * Float(M_LOG2E)).bitPattern)
-            let maxPartitions = rows.map {
-                Inkling2PagedAttention.partitionCount(
-                    row: $0, queries: queries, window: windowTokens)
-            }.max()!
-            self.maxPartitions = maxPartitions
-            rowInfo = MLXArray(
-                rows.flatMap {
+            if rows.count == 1 {
+                let r0 = rows[0]
+                let mp = Inkling2PagedAttention.partitionCount(
+                    row: r0, queries: queries, window: windowTokens)
+                self.maxPartitions = mp
+                rowInfo = MLXArray(
                     [
-                        Int32($0.queryStart), Int32($0.base), Int32($0.tableLength),
-                        Int32(windowTokens), scaleBits, Int32(maxPartitions), Int32(rows.count), 0,
-                    ]
-                }, [rows.count, 8])
+                        Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
+                        Int32(windowTokens), scaleBits, Int32(mp), 1, 0,
+                    ], [1, 8])
+            } else {
+                var mp = 0
+                for row in rows {
+                    let p = Inkling2PagedAttention.partitionCount(
+                        row: row, queries: queries, window: windowTokens)
+                    if p > mp { mp = p }
+                }
+                self.maxPartitions = mp
+                var flat = [Int32]()
+                flat.reserveCapacity(rows.count * 8)
+                let rc = Int32(rows.count), wt = Int32(windowTokens), mpi = Int32(mp)
+                for row in rows {
+                    flat.append(Int32(row.queryStart))
+                    flat.append(Int32(row.base))
+                    flat.append(Int32(row.tableLength))
+                    flat.append(wt)
+                    flat.append(scaleBits)
+                    flat.append(mpi)
+                    flat.append(rc)
+                    flat.append(0)
+                }
+                rowInfo = MLXArray(flat, [rows.count, 8])
+            }
         }
 
         public init(rows: [Row], queries: Int, window: Int?, scale: Float) {
@@ -270,12 +292,12 @@ public enum Inkling2PagedAttention {
     /// launch's last threadgroups clear theirs) and partition states, sized
     /// for the largest launch so far.
     final class FusedWorkspace: @unchecked Sendable {
-        private let lock = NSLock()
+        private let lock = OSAllocatedUnfairLock()
         private var counters: MLXArray?
         private var states: MLXArray?
 
         func buffers(counters needCounters: Int, states needStates: Int) -> (MLXArray, MLXArray) {
-            lock.withLock {
+            lock.withLockUnchecked {
                 if let c = counters, c.size >= needCounters, let w = states, w.size >= needStates {
                     return (c, w)
                 }
@@ -335,20 +357,26 @@ public enum Inkling2PagedAttention {
         subPartitions: Int? = nil,
         stream: StreamOrDevice = .default
     ) -> Output {
-        // One shape read per array: each read copies the shape out of MLX.
-        let qShape = queries.shape
-        let kShape = newKeys.shape
-        precondition(qShape.count == 4, "queries must be rank 4")
+        // Read dimensions directly without copying MLX shape vectors to Swift `[Int]`.
+        precondition(queries.ndim == 4, "queries must be rank 4")
         let tokenMajor = layout == .tokenMajor
-        let b = qShape[0]
-        let queryHeads = qShape[tokenMajor ? 2 : 1]
-        let l = qShape[tokenMajor ? 1 : 2]
-        let headDim = qShape[3]
-        let kvHeads = kShape.count == 4 ? kShape[tokenMajor ? 2 : 1] : 0
-        // `[B, H, L, X]` head-major or `[B, L, H, X]` token-major.
-        func shape(_ heads: Int, _ inner: Int?) -> [Int] {
-            let order = tokenMajor ? [l, heads] : [heads, l]
-            return [b] + order + (inner.map { [$0] } ?? [])
+        let b = queries.dim(0)
+        let queryHeads = queries.dim(tokenMajor ? 2 : 1)
+        let l = queries.dim(tokenMajor ? 1 : 2)
+        let headDim = queries.dim(3)
+        let kvHeads = newKeys.ndim == 4 ? newKeys.dim(tokenMajor ? 2 : 1) : 0
+        @inline(__always)
+        func matches4(_ a: MLXArray, _ heads: Int, _ inner: Int) -> Bool {
+            a.ndim == 4 && a.dim(0) == b
+                && a.dim(1) == (tokenMajor ? l : heads)
+                && a.dim(2) == (tokenMajor ? heads : l)
+                && a.dim(3) == inner
+        }
+        @inline(__always)
+        func matches3(_ a: MLXArray, _ heads: Int) -> Bool {
+            a.ndim == 3 && a.dim(0) == b
+                && a.dim(1) == (tokenMajor ? l : heads)
+                && a.dim(2) == (tokenMajor ? heads : l)
         }
         let dtype = cache.dtype
         precondition(b == plan.rows.count && l == plan.queries, "queries do not match the plan")
@@ -359,11 +387,12 @@ public enum Inkling2PagedAttention {
         var segmentList: [MLXArray] = []
         switch cache.storage {
         case .slab(let keys, let values):
-            let slabShape = keys.shape
-            precondition(slabShape == values.shape && values.dtype == dtype)
             precondition(
-                slabShape.count == 4 && slabShape[1] == kvHeads && slabShape[2] == pageSize
-                    && slabShape[3] == headDim, "slabs must be [pages, KVH, 16, D]")
+                keys.ndim == 4 && values.ndim == 4 && values.dtype == dtype
+                    && keys.dim(0) == values.dim(0) && keys.dim(1) == kvHeads
+                    && values.dim(1) == kvHeads && keys.dim(2) == pageSize
+                    && values.dim(2) == pageSize && keys.dim(3) == headDim
+                    && values.dim(3) == headDim, "slabs must be [pages, KVH, 16, D]")
             slabInputs = [keys, values]
         case .segments(let segments):
             segmentList = segments
@@ -371,14 +400,13 @@ public enum Inkling2PagedAttention {
             break
         }
         precondition(
-            kShape == shape(kvHeads, headDim) && newValues.shape == kShape,
+            matches4(newKeys, kvHeads, headDim) && matches4(newValues, kvHeads, headDim),
             "new K/V must be [B, KVH, L, D] (head-major) or [B, L, KVH, D] (token-major)")
         precondition(
             newKeys.dtype == dtype && newValues.dtype == dtype, "new K/V must match the slabs")
-        precondition(sinks.shape == shape(queryHeads, nil), "sinks must match the layout")
-        let tableShape = cache.tables.shape
+        precondition(matches3(sinks, queryHeads), "sinks must match the layout")
         precondition(
-            tableShape.count == 2 && tableShape[0] == b && tableShape[1] >= 8
+            cache.tables.ndim == 2 && cache.tables.dim(0) == b && cache.tables.dim(1) >= 8
                 && cache.tables.dtype == .int32, "tables must be int32 [B, >= 8]")
         if write, let window = plan.window {
             for row in plan.rows {
@@ -390,13 +418,12 @@ public enum Inkling2PagedAttention {
         }
 
         let gqa = queryHeads / kvHeads
-        let projShape = proj.shape
         precondition(
-            projShape.count == 2 && (1 ... maximumRelativeDim).contains(projShape[0])
-                && projShape[1] > 0, "proj must be [dRel <= \(maximumRelativeDim), extent]")
-        let relativeWidth = projShape[0]
-        let extent = projShape[1]
-        precondition(relativeStates.shape == shape(queryHeads, relativeWidth))
+            proj.ndim == 2 && (1 ... maximumRelativeDim).contains(proj.dim(0)) && proj.dim(1) > 0,
+            "proj must be [dRel <= \(maximumRelativeDim), extent]")
+        let relativeWidth = proj.dim(0)
+        let extent = proj.dim(1)
+        precondition(matches4(relativeStates, queryHeads, relativeWidth))
 
         // Simdgroups per partition of the split family (same bits either way),
         // then queries per threadgroup; each simdgroup holds 8 (query, head) pairs.
@@ -514,10 +541,14 @@ public enum Inkling2PagedAttention {
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
-            let outputs = launch(
-                [queries, relativeStates, proj, sinks, newKeys, newValues] + storageInputs + [
-                    cache.tables, plan.rowInfo, cache.writeFence, counters, states,
-                ], stream: stream)
+            var args = [MLXArray]()
+            args.reserveCapacity(11 + storageInputs.count)
+            args.append(queries); args.append(relativeStates); args.append(proj)
+            args.append(sinks); args.append(newKeys); args.append(newValues)
+            args.append(contentsOf: storageInputs)
+            args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
+            args.append(counters); args.append(states)
+            let outputs = launch(args, stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
         if pass == .prefill {
@@ -530,17 +561,13 @@ public enum Inkling2PagedAttention {
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
-            let outputs = launch(
-                [
-                    contiguous(queries, stream: stream),
-                    contiguous(relativeStates, stream: stream),
-                    contiguous(proj, stream: stream),
-                    contiguous(sinks, stream: stream),
-                    contiguous(newKeys, stream: stream),
-                    contiguous(newValues, stream: stream),
-                ] + storageInputs + [
-                    cache.tables, plan.rowInfo, cache.writeFence,
-                ], stream: stream)
+            var args = [MLXArray]()
+            args.reserveCapacity(9 + storageInputs.count)
+            args.append(queries); args.append(relativeStates); args.append(proj)
+            args.append(sinks); args.append(newKeys); args.append(newValues)
+            args.append(contentsOf: storageInputs)
+            args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
+            let outputs = launch(args, stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
         if pass == .sequential {
@@ -553,17 +580,13 @@ public enum Inkling2PagedAttention {
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
-            let outputs = launch(
-                [
-                    contiguous(queries, stream: stream),
-                    contiguous(relativeStates, stream: stream),
-                    contiguous(proj, stream: stream),
-                    contiguous(sinks, stream: stream),
-                    contiguous(newKeys, stream: stream),
-                    contiguous(newValues, stream: stream),
-                ] + storageInputs + [
-                    cache.tables, plan.rowInfo, cache.writeFence,
-                ], stream: stream)
+            var args = [MLXArray]()
+            args.reserveCapacity(9 + storageInputs.count)
+            args.append(queries); args.append(relativeStates); args.append(proj)
+            args.append(sinks); args.append(newKeys); args.append(newValues)
+            args.append(contentsOf: storageInputs)
+            args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
+            let outputs = launch(args, stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
 
@@ -607,14 +630,30 @@ public enum Inkling2PagedAttention {
     static func segmentInputs(
         _ segments: [MLXArray], classes: [Int], dtype: DType, kvHeads: Int, headDim: Int
     ) -> ([MLXArray], Int) {
-        var offsets: [Int64] = []
-        for segment in segments {
-            let segmentShape = segment.shape
+        if segments.count == 1 {
+            let seg = segments[0]
             precondition(
-                segment.dtype == dtype && segmentShape.count == 5 && segmentShape[0] == 2
-                    && segmentShape[2] == kvHeads && segmentShape[3] == pageSize
-                    && segmentShape[4] == headDim, "segments must be [2, pages, KVH, 16, D]")
-            offsets.append(Int64(segmentShape[1] * kvHeads * pageSize * headDim))
+                seg.dtype == dtype && seg.ndim == 5 && seg.dim(0) == 2
+                    && seg.dim(2) == kvHeads && seg.dim(3) == pageSize
+                    && seg.dim(4) == headDim, "segments must be [2, pages, KVH, 16, D]")
+            guard let bindings = classes.first(where: { $0 >= 1 }) else {
+                preconditionFailure("1 segments exceed one dispatch")
+            }
+            let off = Int64(seg.dim(1) * kvHeads * pageSize * headDim)
+            let offArr = segmentOffsets.singleArray(off, bindings: bindings)
+            if bindings == 2 { return ([seg, seg, offArr], 2) }
+            var padded = [MLXArray](repeating: seg, count: bindings + 1)
+            padded[bindings] = offArr
+            return (padded, bindings)
+        }
+        var offsets: [Int64] = []
+        offsets.reserveCapacity(max(8, segments.count))
+        for segment in segments {
+            precondition(
+                segment.dtype == dtype && segment.ndim == 5 && segment.dim(0) == 2
+                    && segment.dim(2) == kvHeads && segment.dim(3) == pageSize
+                    && segment.dim(4) == headDim, "segments must be [2, pages, KVH, 16, D]")
+            offsets.append(Int64(segment.dim(1) * kvHeads * pageSize * headDim))
         }
         guard let bindings = classes.first(where: { $0 >= segments.count }) else {
             preconditionFailure("\(segments.count) segments exceed one dispatch")
@@ -960,7 +999,7 @@ public enum Inkling2PagedAttention {
 
     /// Compiled kernels by name.
     final class KernelCache: @unchecked Sendable {
-        private let lock = NSLock()
+        private let lock = OSAllocatedUnfairLock()
         private var kernels: [String: MLXFast.MLXFastKernel] = [:]
 
         /// Kernels built so far (one Metal library each): tests check that a
@@ -1022,7 +1061,6 @@ public enum Inkling2PagedAttention {
                             of: "ITEM_DECL", with: items ? bucketItems : gridItems),
                         header: Inkling2PagedAttentionMetal.header
                             + (pass == .prefill ? Inkling2PagedAttentionMetal.prefillHeader : ""),
-                        ensureRowContiguous: pass != .prefill,
                         mutableInputs: (variant.write ? pageInputs : []) + workspace)
                 case .merge, .mergeAfter:
                     // `wfence` only orders the merge behind a bucketed call's
@@ -1055,7 +1093,7 @@ public enum Inkling2PagedAttention {
     /// Prepared launches: the template, grid and outputs of a call shape are
     /// bound once, so a call only passes its inputs.
     final class LaunchCache: @unchecked Sendable {
-        private let lock = NSLock()
+        private let lock = OSAllocatedUnfairLock()
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
         /// Shapes grow with batch composition and context; start over rather
         /// than keep every one.
@@ -1065,12 +1103,9 @@ public enum Inkling2PagedAttention {
             _ key: LaunchKey,
             _ prepare: (MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch
         ) -> MLXFast.MLXFastKernel.Launch {
-            lock.lock()
-            if let made = launches[key] {
-                lock.unlock()
+            if let made = lock.withLock({ launches[key] }) {
                 return made
             }
-            lock.unlock()
             let made = prepare(kernels.kernel(key.pass, key.variant))
             lock.withLock {
                 if launches.count >= Self.capacity { launches.removeAll(keepingCapacity: true) }
@@ -1085,11 +1120,29 @@ public enum Inkling2PagedAttention {
     /// Device copies of segment value offsets: a pool's segments keep their
     /// sizes, so calls reuse a handful of these.
     final class SegmentOffsets: @unchecked Sendable {
-        private let lock = NSLock()
+        private struct SingleKey: Hashable {
+            let offset: Int64
+            let bindings: Int
+        }
+        private let lock = OSAllocatedUnfairLock()
         private var arrays: [[Int64]: MLXArray] = [:]
+        private var singles: [SingleKey: MLXArray] = [:]
+
+        func singleArray(_ offset: Int64, bindings: Int) -> MLXArray {
+            let key = SingleKey(offset: offset, bindings: bindings)
+            return lock.withLockUnchecked {
+                if let made = singles[key] { return made }
+                if singles.count >= 64 { singles.removeAll(keepingCapacity: true) }
+                var flat = [Int64](repeating: 0, count: max(8, bindings))
+                for i in 0 ..< bindings { flat[i] = offset }
+                let made = MLXArray(flat)
+                singles[key] = made
+                return made
+            }
+        }
 
         func array(_ offsets: [Int64]) -> MLXArray {
-            lock.withLock {
+            lock.withLockUnchecked {
                 if let made = arrays[offsets] { return made }
                 if arrays.count >= 64 { arrays.removeAll(keepingCapacity: true) }
                 let made = MLXArray(offsets)

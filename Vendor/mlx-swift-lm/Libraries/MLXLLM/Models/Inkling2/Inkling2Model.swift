@@ -224,7 +224,10 @@ public final class Inkling2TextModel: Module {
         let flushStride = early?.stride ?? 0
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
 
-        func run(_ layer: Int, pass: Int, messages: MLXArray?, flatMessages: MLXArray? = nil) {
+        func run(
+            _ layer: Int, pass: Int, messages: MLXArray?, flatMessages: MLXArray? = nil,
+            factoredMessages: Inkling2FactoredMessages? = nil
+        ) {
             if !capture.isEmpty, capture.contains(visit) { captured[visit] = hidden }
             let decoder = layers[layer]
             let slot = c.slot(layer: layer, pass: pass)
@@ -240,10 +243,14 @@ public final class Inkling2TextModel: Module {
                 let full = messages ?? flatMessages?.reshaped(inputs.dim(0), inputs.dim(1), 4, inputs.dim(2))
                 if dropPrefix && visit == totalVisits - 1 {
                     next = Inkling2PromptTail.$dropPrefix.withValue(true) {
-                        decoder(hidden, blocks: blocks, messages: full, slot: slot, state: state)
+                        decoder(
+                            hidden, blocks: blocks, messages: full,
+                            factoredMessages: factoredMessages, slot: slot, state: state)
                     }
                 } else {
-                    next = decoder(hidden, blocks: blocks, messages: full, slot: slot, state: state)
+                    next = decoder(
+                        hidden, blocks: blocks, messages: full,
+                        factoredMessages: factoredMessages, slot: slot, state: state)
                 }
             }
             if decoder.isBlockBoundary { blocks.append(hidden) }
@@ -280,9 +287,23 @@ public final class Inkling2TextModel: Module {
             }
             let precomputed: MLXArray? = (precomputedFlat == nil && rowExact)
                 ? Inkling2Kernels.loopMessages(queries: messageInput.query, blocks: previousBlocks, partial: previousHidden) : nil
+            let precomputedFactored =
+                (!rowExact && precomputedFlat == nil && precomputed == nil
+                    && Inkling2StageFusion.active && Inkling2StageFusion.messageGateNormFuseEnabled
+                    && Inkling2StageFusion.rmsNormCastFuseEnabled && Inkling2GateInput.enabled
+                    && Inkling2ExactFP32.active && Inkling2Diagnostics.section == nil
+                    && previousBlocks.count == 1)
+                ? Inkling2ResidualMix.prepareLoopMessages(
+                    queries: messageInput.query, s0: previousBlocks[0], s1: previousHidden)
+                : nil
             for (i, layer) in (c.loop.coreStart ..< c.loop.coreEnd).enumerated() {
                 if let precomputedFlat {
                     run(layer, pass: pass, messages: nil, flatMessages: Inkling2Kernels.plane(precomputedFlat, i))
+                } else if let pf = precomputedFactored {
+                    let f = Inkling2FactoredMessages(
+                        s0: pf.s0, s1: pf.s1, inv0: pf.inv0, inv1: pf.inv1,
+                        weights: pf.weights[i ..< i + 1].squeezed(axis: 0))
+                    run(layer, pass: pass, messages: nil, factoredMessages: f)
                 } else {
                     let messages: MLXArray
                     if let precomputed {
@@ -462,6 +483,13 @@ public final class Inkling2Model: Module, LLMModel {
             }
         }
         model.prepareFusedLayers(dtype: activationDType)
+        if Inkling2MoEPrefill.active, let first = model.layers.first,
+            first.mlp.gateSoftcap.isFinite, first.mlp.gateSoftcap > 0,
+            first.mlp.upSoftcap.isFinite, first.mlp.upSoftcap > 0
+        {
+            _ = Inkling2MoEPrefill.constants.activationFactors(
+                first.mlp.gateSoftcap, first.mlp.upSoftcap)
+        }
         Inkling2BytesProjection.warm(self)
     }
 

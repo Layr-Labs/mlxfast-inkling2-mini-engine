@@ -71,11 +71,26 @@ final class CBv2PagedKVWriteValidation {
                 "invalid projected K/V rank", expected: group.dtype, layerIndex: layerIndex)
         }
         let count = tokens ?? keys.dim(rank - 2)
-        let prefix =
-            rank == 4 ? [batch ?? keys.dim(0), group.kvHeads, count] : [group.kvHeads, count]
-        guard count >= 0, keys.shape == prefix + [group.headDim],
-            values.shape == prefix + [group.valueHeadDim]
-        else {
+        guard count >= 0 else {
+            return refuse(
+                "projected K/V shape differs from native role geometry", expected: group.dtype,
+                layerIndex: layerIndex)
+        }
+        let valid: Bool
+        if rank == 4 {
+            let b = batch ?? keys.dim(0)
+            valid =
+                keys.dim(0) == b && values.dim(0) == b
+                && keys.dim(1) == group.kvHeads && values.dim(1) == group.kvHeads
+                && keys.dim(2) == count && values.dim(2) == count
+                && keys.dim(3) == group.headDim && values.dim(3) == group.valueHeadDim
+        } else {
+            valid =
+                keys.dim(0) == group.kvHeads && values.dim(0) == group.kvHeads
+                && keys.dim(1) == count && values.dim(1) == count
+                && keys.dim(2) == group.headDim && values.dim(2) == group.valueHeadDim
+        }
+        guard valid else {
             return refuse(
                 "projected K/V shape differs from native role geometry", expected: group.dtype,
                 layerIndex: layerIndex)

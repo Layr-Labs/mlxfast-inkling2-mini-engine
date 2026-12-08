@@ -359,6 +359,109 @@ enum Inkling2StageFusion {
         )
     }
 
+    /// Factored 1-gate (MLP) `messageGate` + `rmsNormCast` reading `(s0, s1, inv0, inv1, mw)` directly
+    /// (0-ULP bit-identical `BM=64, BN=32` staged kernel on all GPUs).
+    static func messageGateNormCastFactored(
+        _ g: MLXArray, wf: MLXArray, wg: MLXArray, h: MLXArray,
+        messages f: Inkling2FactoredMessages, qIndex: Int,
+        norm: Inkling2RMSNorm, dtype: DType
+    ) -> MLXArray? {
+        guard active, messageGateNormFuseEnabled, rmsNormCastFuseEnabled,
+            !Inkling2RowExact.active, Inkling2ExactFP32.active,
+            h.dtype == .float32, floatTypes.contains(dtype),
+            g.dtype == .bfloat16, g.dim(-1) == 64,
+            norm.weight.ndim == 1, norm.weight.strides == [1], floatTypes.contains(norm.weight.dtype)
+        else { return nil }
+        let rows = f.s0.dim(0), hidden = f.s0.dim(1)
+        guard rows >= 32, hidden == 2304, h.size == rows * hidden, g.size == rows * 64,
+            norm.weight.dim(0) == hidden
+        else { return nil }
+        let wfe = Inkling2ExactFP32.exactWeight(wf), wge = Inkling2ExactFP32.exactWeight(wg)
+        guard wfe.dtype == .bfloat16, wge.dtype == .bfloat16,
+            wfe.shape == [hidden, 64], wge.shape == [hidden, 64],
+            wfe.strides == [64, 1], wge.strides == [64, 1]
+        else { return nil }
+        let g2 = (g.ndim == 2) ? g : ((g.ndim == 3 && g.dim(0) == 1) ? g.squeezed(axis: 0) : g.reshaped(rows, 64))
+        let h2 = (h.ndim == 2) ? h : ((h.ndim == 3 && h.dim(0) == 1) ? h.squeezed(axis: 0) : h.reshaped(rows, hidden))
+        let s1Key = Key(kind: 9, types: [.bfloat16], values: [rows, hidden, qIndex])
+        let s1Launch = launches.launch(s1Key) {
+            messageGateFactored1Kernel.prepare(
+                template: [("C", hidden), ("QIDX", qIndex)],
+                grid: (((hidden + 31) / 32) * 32, ((rows + 63) / 64) * 8, 1),
+                threadGroup: (32, 8, 1),
+                outputShapes: [[rows, hidden]], outputDTypes: [.float32])
+        }
+        let tmp = s1Launch([g2, wfe, wge, h2, f.s0, f.s1, f.inv0, f.inv1, f.weights])[0]
+        return rmsNormCast(norm, tmp.reshaped(1, rows, hidden), dtype: dtype).reshaped(h.shape)
+    }
+
+    /// Factored 3-gate (Q/K/V) `messageGate` + `rmsNormCast` reading `(s0, s1, inv0, inv1, mw)` directly
+    /// with `grid.z = 3` parallelism (0-ULP bit-identical `BM=64, BN=32` staged kernel on all GPUs).
+    static func messageGateNormCast3Factored(
+        _ g0: MLXArray, _ g1: MLXArray, _ g2: MLXArray,
+        gates: (Inkling2MessageGate, Inkling2MessageGate, Inkling2MessageGate),
+        h: MLXArray, sharedH: Bool, messages f: Inkling2FactoredMessages,
+        norms: (Inkling2RMSNorm, Inkling2RMSNorm, Inkling2RMSNorm),
+        dtype: DType
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard active, messageGateNormFuseEnabled, rmsNormCastFuseEnabled,
+            !Inkling2RowExact.active, Inkling2ExactFP32.active,
+            h.dtype == .float32, floatTypes.contains(dtype)
+        else { return nil }
+        let rows = f.s0.dim(0), hidden = f.s0.dim(1)
+        guard rows >= 32, hidden == 2304 else { return nil }
+        let hView: MLXArray
+        if sharedH {
+            guard h.ndim == 3, h.dim(0) == 1, h.dim(1) == rows, h.dim(2) == hidden else { return nil }
+            hView = h.squeezed(axis: 0)
+        } else {
+            guard h.ndim == 4, h.dim(0) == 1, h.dim(1) == rows, h.dim(2) == 3, h.dim(3) == hidden else { return nil }
+            hView = h.squeezed(axis: 0)
+        }
+        func gView(_ g: MLXArray) -> MLXArray? {
+            guard g.dtype == .bfloat16, g.dim(-1) == 64, g.size == rows * 64 else { return nil }
+            return (g.ndim == 2) ? g : ((g.ndim == 3 && g.dim(0) == 1) ? g.squeezed(axis: 0) : g.reshaped(rows, 64))
+        }
+        guard let gv0 = gView(g0), let gv1 = gView(g1), let gv2 = gView(g2) else { return nil }
+        let wf0 = Inkling2ExactFP32.exactWeight(gates.0.forget), wg0 = Inkling2ExactFP32.exactWeight(gates.0.gain)
+        let wf1 = Inkling2ExactFP32.exactWeight(gates.1.forget), wg1 = Inkling2ExactFP32.exactWeight(gates.1.gain)
+        let wf2 = Inkling2ExactFP32.exactWeight(gates.2.forget), wg2 = Inkling2ExactFP32.exactWeight(gates.2.gain)
+        let ws = [wf0, wg0, wf1, wg1, wf2, wg2]
+        guard ws.allSatisfy({ $0.dtype == .bfloat16 && $0.shape == [hidden, 64] && $0.strides == [64, 1] })
+        else { return nil }
+        let w0 = norms.0.weight, w1 = norms.1.weight, w2 = norms.2.weight, eps = norms.0.eps
+        guard norms.1.eps == eps, norms.2.eps == eps,
+            floatTypes.contains(w0.dtype), w1.dtype == w0.dtype, w2.dtype == w0.dtype,
+            w0.shape == [hidden], w1.shape == [hidden], w2.shape == [hidden],
+            w0.strides == [1], w1.strides == [1], w2.strides == [1]
+        else { return nil }
+        let s1Key = Key(kind: 10, types: [.bfloat16], values: [rows, hidden, sharedH ? 1 : 0])
+        let s1Launch = launches.launch(s1Key) {
+            messageGateFactored3Kernel.prepare(
+                template: [("C", hidden), ("SHARED_H", sharedH)],
+                grid: (((hidden + 31) / 32) * 32, ((rows + 63) / 64) * 8, 3),
+                threadGroup: (32, 8, 1),
+                outputShapes: [[rows, hidden], [rows, hidden], [rows, hidden]],
+                outputDTypes: [.float32, .float32, .float32])
+        }
+        let tmp = s1Launch([gv0, gv1, gv2, wf0, wg0, wf1, wg1, wf2, wg2, hView, f.s0, f.s1, f.inv0, f.inv1, f.weights])
+        let (epsB, invB) = (bits(eps), bits(Float(1.0 / Double(hidden))))
+        let simds = 9
+        let s2Key = Key(kind: 8, types: [w0.dtype, dtype], values: [rows, hidden, epsB, simds])
+        let s2Launch = launches.launch(s2Key) {
+            rmsNormCast3Kernel.prepare(
+                template: [
+                    ("W", w0.dtype), ("Y", dtype), ("C", hidden), ("SIMDS", simds),
+                    ("INV_C", invB), ("EPS", epsB),
+                ],
+                grid: (simds * 32, 3 * rows, 1), threadGroup: (simds * 32, 1, 1),
+                outputShapes: [[rows, hidden], [rows, hidden], [rows, hidden]],
+                outputDTypes: [dtype, dtype, dtype])
+        }
+        let out = s2Launch([tmp[0], tmp[1], tmp[2], w0, w1, w2])
+        return (out[0].reshaped(1, rows, hidden), out[1].reshaped(1, rows, hidden), out[2].reshaped(1, rows, hidden))
+    }
+
     static func bits(_ value: Float) -> Int { Int(Int32(bitPattern: value.bitPattern)) }
 
     // MARK: - Launches
@@ -877,5 +980,74 @@ else { device Y* yp=y+base+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3
 }
 }
 """#,
+        ensureRowContiguous: true)
+
+    private static func makeFactoredStagedBody(threeGates: Bool) -> String {
+        let sel = threeGates ? """
+const int M=g0_shape[0], q=int(threadgroup_position_in_grid.z);
+const device bfloat *gq=(q==0)?g0:((q==1)?g1:g2);
+const device bfloat *wfp=(q==0)?wf0:((q==1)?wf1:wf2), *wgp=(q==0)?wg0:((q==1)?wg1:wg2);
+device float *tp=(q==0)?t0:((q==1)?t1:t2);
+const size_t hrow_stride=SHARED_H?size_t(C):size_t(3)*C, hq_off=SHARED_H?0:size_t(q)*C;
+""" : """
+const int M=g_shape[0], q=QIDX;
+const device bfloat *gq=g, *wfp=wf, *wgp=wg;
+device float *tp=tmp;
+const size_t hrow_stride=size_t(C), hq_off=0;
+"""
+        return """
+#pragma clang fp contract(off)
+constexpr int K=64, K8=8, BM=64, BN=32, RM=8, TX=32, NT=256;
+\(sel)
+const int tx=int(thread_position_in_threadgroup.x), ty=int(thread_position_in_threadgroup.y);
+const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=int(threadgroup_position_in_grid.x)*BN, gn=n0+tx;
+threadgroup uint4 sg[BM*K8], swf[K8*BN], swg[K8*BN];
+for (int e=tid; e<BM*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, gm=m0+r; sg[r*K8+k8]=gm<M?*(const device uint4*)(gq+size_t(gm)*K+(k8<<3)):uint4(0); }
+for (int e=tid; e<BN*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, col=n0+r; swf[k8*BN+r]=col<C?*(const device uint4*)(wfp+size_t(col)*K+(k8<<3)):uint4(0); swg[k8*BN+r]=col<C?*(const device uint4*)(wgp+size_t(col)*K+(k8<<3)):uint4(0); }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (gn>=C) return;
+float af[RM]={0,0,0,0,0,0,0,0}, ag[RM]={0,0,0,0,0,0,0,0};
+_Pragma("clang loop unroll(disable)")
+for (int k8=0; k8<K8; ++k8) {
+    const uint4 fu=swf[k8*BN+tx], gu=swg[k8*BN+tx];
+    const float4 flo=float4(as_type<bfloat4>(fu.xy)), fhi=float4(as_type<bfloat4>(fu.zw));
+    const float4 glo=float4(as_type<bfloat4>(gu.xy)), ghi=float4(as_type<bfloat4>(gu.zw));
+    _Pragma("clang loop unroll(full)")
+    for (int i=0; i<RM; ++i) {
+        const uint4 xu=sg[(ty*RM+i)*K8+k8];
+        const float4 xlo=float4(as_type<bfloat4>(xu.xy)), xhi=float4(as_type<bfloat4>(xu.zw));
+        float a=af[i], b=ag[i];
+        a=fma(xlo.x,flo.x,a); b=fma(xlo.x,glo.x,b); a=fma(xlo.y,flo.y,a); b=fma(xlo.y,glo.y,b);
+        a=fma(xlo.z,flo.z,a); b=fma(xlo.z,glo.z,b); a=fma(xlo.w,flo.w,a); b=fma(xlo.w,glo.w,b);
+        a=fma(xhi.x,fhi.x,a); b=fma(xhi.x,ghi.x,b); a=fma(xhi.y,fhi.y,a); b=fma(xhi.y,ghi.y,b);
+        a=fma(xhi.z,fhi.z,a); b=fma(xhi.z,ghi.z,b); a=fma(xhi.w,fhi.w,a); b=fma(xhi.w,ghi.w,b);
+        af[i]=a; ag[i]=b;
+    }
+}
+_Pragma("clang loop unroll(full)")
+for (int i=0; i<RM; ++i) {
+    const int gm=m0+ty*RM+i;
+    if (gm<M) {
+        const float hv=h[size_t(gm)*hrow_stride+hq_off+gn];
+        const float w0=mw[(gm*4+q)*2+0], w1=mw[(gm*4+q)*2+1];
+        const float mv=fma(w1,float(s1[size_t(gm)*C+gn])*inv1[gm],w0*(float(s0[size_t(gm)*C+gn])*inv0[gm]));
+        tp[size_t(gm)*C+gn]=(1.0f-metal::precise::tanh(af[i]))*hv+metal::precise::tanh(ag[i])*mv;
+    }
+}
+"""
+    }
+
+    static let messageGateFactored1Kernel = MLXFast.metalKernel(
+        name: "inkling2_stage_msggate_fact1",
+        inputNames: ["g", "wf", "wg", "h", "s0", "s1", "inv0", "inv1", "mw"],
+        outputNames: ["tmp"],
+        source: makeFactoredStagedBody(threeGates: false),
+        ensureRowContiguous: true)
+
+    static let messageGateFactored3Kernel = MLXFast.metalKernel(
+        name: "inkling2_stage_msggate_fact3",
+        inputNames: ["g0", "g1", "g2", "wf0", "wg0", "wf1", "wg1", "wf2", "wg2", "h", "s0", "s1", "inv0", "inv1", "mw"],
+        outputNames: ["t0", "t1", "t2"],
+        source: makeFactoredStagedBody(threeGates: true),
         ensureRowContiguous: true)
 }

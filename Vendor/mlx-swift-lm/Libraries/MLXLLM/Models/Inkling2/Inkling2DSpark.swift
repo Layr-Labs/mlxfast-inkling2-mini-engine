@@ -322,12 +322,14 @@ public struct Inkling2DSparkCertifiedUnembed {
             }
             if (tid == 0) {
                 const float p = isfinite(top) && bests[0] >= 1.0f ? min(1.0f, 1.0f / bests[0]) : 1.0f;
-                probability[r] = p;
-                rowCount[r] = previousProbability[r] * p < rowSkipParams[1] ? 2 : 3;
+                const float cumP = (STEP == 0 ? 1.0f : previousProbability[r]) * p;
+                const int prevRows = (STEP == 0) ? 1 : previousRowCount[r];
+                probability[r] = cumP;
+                rowCount[r] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1]) ? (STEP + 2) : prevRows;
             }
             """
         var inputs: [String] = ["exact", "bias", "table", "reachHigh"]
-        inputs.append(contentsOf: ["tau", "list", "count", "previousProbability", "rowSkipParams"])
+        inputs.append(contentsOf: ["tau", "list", "count", "previousProbability", "previousRowCount", "rowSkipParams"])
         let outputs: [String] = ["token", "probability", "rowCount"]
         return MLXFast.metalKernel(
             name: "inkling2_dspark_certified_row_limit", inputNames: inputs,
@@ -335,8 +337,8 @@ public struct Inkling2DSparkCertifiedUnembed {
     }()
 
     func selectWithRowSkip(
-        rows: MLXArray, lower: MLXArray, upper: MLXArray, bias: MLXArray,
-        previousProbability: MLXArray, parameters: MLXArray
+        rows: MLXArray, lower: MLXArray, upper: MLXArray, bias: MLXArray, step: Int,
+        previousProbability: MLXArray, previousRowCount: MLXArray, parameters: MLXArray
     ) -> Inkling2DSparkRowSelection {
         let r = bias.dim(0), n = bias.dim(1)
         let reach = Self.reachKernel(
@@ -348,11 +350,11 @@ public struct Inkling2DSparkCertifiedUnembed {
         let list = head.candidates(upper: reach[1], atLeast: tau)
         let exact = head.exactProducts(rows, indices: list.indices, count: list.count)
         var inputs: [MLXArray] = [exact, bias, softcap.table, reach[1]]
-        inputs.append(contentsOf: [tau, list.indices, list.count, previousProbability, parameters])
+        inputs.append(contentsOf: [tau, list.indices, list.count, previousProbability, previousRowCount, parameters])
         let shapes: [[Int]] = [[r], [r], [r]]
         let dtypes: [DType] = [.int32, .float32, .int32]
         let out = Self.rowSkipSelectKernel(
-            inputs, template: [("N", n), ("V", vocabularySize), ("THREADS", 256)],
+            inputs, template: [("N", n), ("V", vocabularySize), ("THREADS", 256), ("STEP", step)],
             grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
             outputShapes: shapes, outputDTypes: dtypes)
         return .init(ids: out[0], probability: out[1], rowCount: out[2])
@@ -421,6 +423,7 @@ public final class Inkling2DSparkModel: Module {
     private var rnnStateWeightBF16: MLXArray?
     private var rnnContextWeight: MLXArray?
     private var rnnContextWeightBF16: MLXArray?
+    private var rnnContextQ8: QuantizedLinearWeights?
     private var rnnRowWeight: MLXArray?
     private var rnnFeatWeight: MLXArray?
     private var rnnBias: MLXArray?
@@ -497,6 +500,8 @@ public final class Inkling2DSparkModel: Module {
     static let fusedKernelsEnabled: Bool = boolEnvDefaultOn("INKLING2_DSPARK_FUSED_KERNELS")
     /// Trim final-layer Q, SDPA, O, MLP, and final norm to `1 ... activeDepth` (`DARKBLOOM_INKLING2_DSPARK_LAST_TRIM`, default ON).
     static let lastLayerTrimEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_LAST_TRIM")
+    /// In-memory sym-Q8 quantization of `markovContext` weight (`DARKBLOOM_INKLING2_DSPARK_CTX_Q8`, default ON).
+    static let contextQ8Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_CTX_Q8")
 
     // MARK: Custom Metal kernels
 
@@ -1284,6 +1289,76 @@ public final class Inkling2DSparkModel: Module {
     """,
         header: metalHeader)
 
+    /// Fused sym-Q8 Markov context (`group_size = 64`, halves `rnnContextW` DRAM 7.08 -> 3.65 MB).
+    private static let markovContextSymQ8Kernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_markov_context_sym_q8",
+        inputNames: ["rows", "feat", "wq", "scales", "bias"],
+        outputNames: ["out"],
+        source: """
+    constexpr uint H8 = uint(H / 8), HG = uint(H / 64);
+    const uint S = uint(rows_shape[1]), sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint tg = threadgroup_position_in_grid.x, tgsPerB = (uint(C) + 3u) >> 2;
+    const uint b = tg / tgsPerB, c = (tg % tgsPerB) * 4u + sg;
+    if (c >= uint(C)) return;
+    const device uint2 *rw2 = (const device uint2*)wq + size_t(c) * (2u * H8), *fw2 = rw2 + H8;
+    const device half *rs = scales + size_t(c) * (2u * HG), *fs = rs + HG;
+    const device uint4* f4 = (const device uint4*)(feat + size_t(b) * uint(H));
+    const device uint4* r4 = (const device uint4*)(rows + size_t(b) * S * uint(H));
+    if (S == 2u) {
+        float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f;
+        for (uint i = lane; i < H8; i += 32u) {
+            const uint g = i >> 3;
+            const uint2 fu = fw2[i], ru = rw2[i];
+            const float fsc = float(fs[g]), rsc = float(rs[g]);
+            float4 x0, x1;
+            dspark_u4_bf16(f4[i], x0, x1);
+            fAcc = fma(fsc, dot(float4(as_type<char4>(fu.x)), x0) + dot(float4(as_type<char4>(fu.y)), x1), fAcc);
+            const float4 w0 = float4(as_type<char4>(ru.x)), w1 = float4(as_type<char4>(ru.y));
+            dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(w0, x0) + dot(w1, x1), a0);
+            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(w0, x0) + dot(w1, x1), a1);
+        }
+        const float baseVal = bias[c] + simd_sum(fAcc);
+        const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1);
+        if (lane == 0u) { const size_t ob = size_t(b) * 2u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; }
+    } else if (S == 3u) {
+        float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+        for (uint i = lane; i < H8; i += 32u) {
+            const uint g = i >> 3;
+            const uint2 fu = fw2[i], ru = rw2[i];
+            const float fsc = float(fs[g]), rsc = float(rs[g]);
+            float4 x0, x1;
+            dspark_u4_bf16(f4[i], x0, x1);
+            fAcc = fma(fsc, dot(float4(as_type<char4>(fu.x)), x0) + dot(float4(as_type<char4>(fu.y)), x1), fAcc);
+            const float4 w0 = float4(as_type<char4>(ru.x)), w1 = float4(as_type<char4>(ru.y));
+            dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(w0, x0) + dot(w1, x1), a0);
+            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(w0, x0) + dot(w1, x1), a1);
+            dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(w0, x0) + dot(w1, x1), a2);
+        }
+        const float baseVal = bias[c] + simd_sum(fAcc);
+        const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2);
+        if (lane == 0u) { const size_t ob = size_t(b) * 3u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; }
+    } else {
+        float fAcc = 0.0f;
+        for (uint i = lane; i < H8; i += 32u) {
+            const uint2 fu = fw2[i];
+            float4 x0, x1; dspark_u4_bf16(f4[i], x0, x1);
+            fAcc = fma(float(fs[i >> 3]), dot(float4(as_type<char4>(fu.x)), x0) + dot(float4(as_type<char4>(fu.y)), x1), fAcc);
+        }
+        const float baseVal = bias[c] + simd_sum(fAcc);
+        for (uint s = 0u; s < S; s++) {
+            float a0 = 0.0f;
+            for (uint i = lane; i < H8; i += 32u) {
+                const uint2 ru = rw2[i];
+                float4 x0, x1; dspark_u4_bf16(r4[size_t(s) * H8 + i], x0, x1);
+                a0 = fma(float(rs[i >> 3]), dot(float4(as_type<char4>(ru.x)), x0) + dot(float4(as_type<char4>(ru.y)), x1), a0);
+            }
+            const float v0 = baseVal + simd_sum(a0);
+            if (lane == 0u) out[(size_t(b) * S + s) * uint(C) + c] = v0;
+        }
+    }
+    """,
+        header: metalHeader)
+
     /// Fused Markov GRU step (`ZERO_STATE` skips state read and halves `rnnStateW` DRAM on step 0).
     private static let markovGruKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_markov_gru", inputNames: ["state", "previous", "context", "tokenEmb", "rnnStateW"], outputNames: ["nextState", "latent"],
@@ -1587,13 +1662,15 @@ public final class Inkling2DSparkModel: Module {
             mass = simd_sum(mass);
             if (lane == 0u) {
                 const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
-                probability[b] = p;
-                rowCount[b] = previousProbability[b] * p < rowSkipParams[1] ? 2 : 3;
+                const float cumP = (STEP == 0 ? 1.0f : previousProbability[b]) * p;
+                const int prevRows = (STEP == 0) ? 1 : previousRowCount[b];
+                probability[b] = cumP;
+                rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1]) ? (STEP + 2) : prevRows;
             }
             """)
         var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
         inputs.append(contentsOf: ["foldWeight", "latent", "foldBias", "tokenMap", "prev0", "prev1"])
-        inputs.append(contentsOf: ["previousProbability", "rowSkipParams"])
+        inputs.append(contentsOf: ["previousProbability", "previousRowCount", "rowSkipParams"])
         let outputs: [String] = ["token", "probability", "rowCount"]
         return MLXFast.metalKernel(
             name: "inkling2_dspark_exact_topk_row_limit", inputNames: inputs,
@@ -1692,12 +1769,21 @@ public final class Inkling2DSparkModel: Module {
             rnnStateWeightBF16 = s; rnnContextWeightBF16 = ctx
             rnnStateWeight = nil; rnnContextWeight = nil; rnnRowWeight = nil; rnnFeatWeight = nil
             toEval += [s, ctx]
+            if Self.fusedKernelsEnabled, Self.contextQ8Enabled, Self.dsparkAttnBits == 8,
+                dtype == .bfloat16, c.hiddenSize >= 512, c.hiddenSize % 64 == 0, (3 * r) % 8 == 0,
+                let q = Self.quantizeWeight(ctx, bits: 8)
+            {
+                rnnContextQ8 = q
+                toEval += [q.weight, q.scales]
+            } else {
+                rnnContextQ8 = nil
+            }
         } else {
             let w = rawRnnW.asType(.float32), s = contiguous(w[0..., 0 ..< (2 * r)].transposed())
             let ctx = w[0..., (2 * r)...].transposed()
             let rw = ctx[0 ..< c.hiddenSize, 0...], fw = ctx[c.hiddenSize..., 0...]
             rnnStateWeight = s; rnnContextWeight = ctx; rnnRowWeight = rw; rnnFeatWeight = fw
-            rnnStateWeightBF16 = nil; rnnContextWeightBF16 = nil
+            rnnStateWeightBF16 = nil; rnnContextWeightBF16 = nil; rnnContextQ8 = nil
             toEval += [s, ctx, rw, fw]
         }
 
@@ -2266,6 +2352,16 @@ public final class Inkling2DSparkModel: Module {
 
     func markovContext(rows: MLXArray, markovFeatures: MLXArray) -> MLXArray {
         let (batch, steps, hidden) = (rows.dim(0), rows.dim(1), rows.dim(2)), outCols = 3 * configuration.markovRank
+        if Self.fusedKernelsEnabled, let q = rnnContextQ8, q.fastKind == 8,
+            rows.dtype == .bfloat16, markovFeatures.dtype == .bfloat16, hidden % 64 == 0, hidden > 0, steps > 0
+        {
+            let tgsPerB = (outCols + 3) / 4
+            return Self.runCached(24, batch, steps, hidden, outCols, [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
+                Self.markovContextSymQ8Kernel.prepare(
+                    template: [("H", hidden), ("C", outCols)], grid: (batch * tgsPerB * 128, 1, 1),
+                    threadGroup: (128, 1, 1), outputShapes: [[batch, steps, outCols]], outputDTypes: [.float32])
+            }[0]
+        }
         if Self.fusedKernelsEnabled, let ctxW = rnnContextWeightBF16,
             rows.dtype == .bfloat16, markovFeatures.dtype == .bfloat16, hidden % 8 == 0, hidden > 0, steps > 0
         {
@@ -2598,17 +2694,18 @@ public final class Inkling2DSparkModel: Module {
     /// rows overestimates confidence; the scores themselves approximate full draft logits.
     func draftWithRowSkip(
         base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead,
-        hiddenRow: MLXArray?, shortlist: Inkling2DSparkShortlist?,
-        previousProbability: MLXArray, parameters: MLXArray, appendPrev: [MLXArray] = []
+        hiddenRow: MLXArray?, shortlist: Inkling2DSparkShortlist?, step: Int,
+        previousProbability: MLXArray, previousRowCount: MLXArray, parameters: MLXArray,
+        appendPrev: [MLXArray] = []
     ) -> Inkling2DSparkRowSelection {
         let c = configuration
         func fallback() -> Inkling2DSparkRowSelection {
             let ids = draftTokens(
                 base: base, latent: latent, head: head, hiddenRow: hiddenRow, shortlist: shortlist,
                 appendPrev: appendPrev)
-            return .init(ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.three)
+            return .init(ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.unlimited)
         }
-        guard Self.fusedKernelsEnabled, c.markovRank == 256, base.dim(0) == 1,
+        guard Self.fusedKernelsEnabled, (0 ... 2).contains(step), c.markovRank == 256, base.dim(0) == 1,
             base.dtype == .bfloat16, latent.dtype == .bfloat16, Self.topKRefine > 0,
             Self.dsparkBaseBits < 16, let hiddenRow,
             hiddenRow.dtype == .bfloat16, head.unembedding.dtype == .bfloat16,
@@ -2649,16 +2746,15 @@ public final class Inkling2DSparkModel: Module {
                 outputShapes: [[totalCands], [totalCands]], outputDTypes: [.float32, .uint32])
         }
         let nPrev = appendPrev.count <= 2 ? appendPrev.count : 0
-        let prev0 = nPrev >= 1 ? appendPrev[0] : part[1]
-        let prev1 = nPrev >= 2 ? appendPrev[1] : prev0
+        let prev0 = nPrev >= 1 ? appendPrev[0].reshaped(1) : Self.dummyI32
+        let prev1 = nPrev >= 2 ? appendPrev[1].reshaped(1) : Self.dummyI32
         var inputs: [MLXArray] = [part[0], part[1], head.unembedding, hiddenRow]
         inputs.append(contentsOf: [head.foldWeight, latent, head.foldBias, shortlist?.rows ?? part[1], prev0, prev1])
-        inputs.append(previousProbability)
-        inputs.append(parameters)
-        let out = Self.runCached(115, 1, totalCands, topK, (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0), inputs) {
+        inputs.append(contentsOf: [previousProbability, previousRowCount, parameters])
+        let out = Self.runCached(115, step, totalCands, topK, (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0), inputs) {
             let template: [(String, any KernelTemplateArg)] = [
                 ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
-                ("APPEND_PREV", nPrev),
+                ("APPEND_PREV", nPrev), ("STEP", step),
             ]
             let tokShape = nPrev > 0 ? [1, nPrev + 1] : [1]
             let shapes: [[Int]] = [tokShape, [1], [1]]
@@ -2672,19 +2768,20 @@ public final class Inkling2DSparkModel: Module {
 
     func draftWithRowSkip(
         plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
-        head: Inkling2DSparkFoldedHead, previousProbability: MLXArray, parameters: MLXArray,
-        appendPrev: [MLXArray] = []
+        head: Inkling2DSparkFoldedHead, previousProbability: MLXArray, previousRowCount: MLXArray,
+        parameters: MLXArray, appendPrev: [MLXArray] = []
     ) -> Inkling2DSparkRowSelection {
         let stepRange = step ..< (step + 1)
         if let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
-            let rows = plan.rows
+            let rows = plan.rows, (0 ... 2).contains(step)
         {
             let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())
             let sel = certified.selectWithRowSkip(
                 rows: rows[0..., stepRange, 0...].squeezed(axis: 1),
                 lower: lower[0..., stepRange, 0...].squeezed(axis: 1),
-                upper: upper[0..., stepRange, 0...].squeezed(axis: 1), bias: bias,
-                previousProbability: previousProbability, parameters: parameters)
+                upper: upper[0..., stepRange, 0...].squeezed(axis: 1), bias: bias, step: step,
+                previousProbability: previousProbability, previousRowCount: previousRowCount,
+                parameters: parameters)
             let ids = appendPrev.isEmpty ? sel.ids : stacked(appendPrev + [sel.ids], axis: 1)
             return .init(ids: ids, probability: sel.probability, rowCount: sel.rowCount)
         }
@@ -2693,12 +2790,12 @@ public final class Inkling2DSparkModel: Module {
             return draftWithRowSkip(
                 base: base[0..., stepRange, 0...].squeezed(axis: 1), latent: latent, head: head,
                 hiddenRow: plan.rows.map { $0[0..., stepRange, 0...].squeezed(axis: 1) },
-                shortlist: shortlist, previousProbability: previousProbability, parameters: parameters,
-                appendPrev: appendPrev)
+                shortlist: shortlist, step: step, previousProbability: previousProbability,
+                previousRowCount: previousRowCount, parameters: parameters, appendPrev: appendPrev)
         }
         return .init(
             ids: draftTokens(plan: plan, step: step, latent: latent, head: head, appendPrev: appendPrev),
-            probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.three)
+            probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.unlimited)
     }
 
     /// Greedy draft ids `[B]` int32 (or `[B, appendPrev.count + 1]`) of Markov step `step`: zero-copy
