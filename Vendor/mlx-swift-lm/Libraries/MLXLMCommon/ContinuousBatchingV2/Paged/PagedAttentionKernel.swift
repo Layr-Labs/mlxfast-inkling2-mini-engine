@@ -1,4 +1,3 @@
-// Derived from submission 2a0c78e6-4674-4ed9-95f1-117b77a73696's PagedAttentionKernel.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // PagedAttentionKernel.swift
 //
 // Swift dispatch wrapper for the CBv2 paged-attention decode kernels

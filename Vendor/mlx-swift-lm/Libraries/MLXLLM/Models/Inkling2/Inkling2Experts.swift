@@ -132,6 +132,14 @@ final class Inkling2Router: Module {
         self.routeScale = routeScale
     }
 
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        Inkling2PrefillRouter.invalidate(weight)
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
     /// `DARKBLOOM_INKLING2_PREFILL_ROUTER_SELECT=0` keeps the graph below
     /// after the logits of a prompt chunk.
     static let selectKernelEnabled: Bool = {
@@ -145,7 +153,11 @@ final class Inkling2Router: Module {
 
     /// `x`: `[N, hidden]`. Returns expert indices `[N, k]` (uint32) and weights `[N, k]` FP32.
     func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
-        let logits = Inkling2RowExact.fp32Rows(x, weight)
+        if Self.selectKernelOverride ?? Self.selectKernelEnabled,
+            Inkling2Diagnostics.routerIndices == nil, Inkling2Diagnostics.routerSelection == nil,
+            let fused = Inkling2PrefillRouter.route(x, router: self)
+        { return fused }
+        let logits = Inkling2PrefillRouter.logits(x, weight: weight) ?? Inkling2RowExact.fp32Rows(x, weight)
         // One select kernel per row gives the graph's bits: MLX's argPartition
         // is a stable full sort, so its first k indices are the kernel's picks
         // (selection descending, lower expert on a tie), added in that order.

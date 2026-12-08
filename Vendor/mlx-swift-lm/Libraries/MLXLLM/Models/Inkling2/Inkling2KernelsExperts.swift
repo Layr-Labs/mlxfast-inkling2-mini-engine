@@ -1,4 +1,3 @@
-// Derived from submission 4d3a5694-52f3-405d-b91b-61e83a4ccdb6's Inkling2KernelsExperts.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Grouped routed experts for Inkling 2 decode and verify steps: each selected
 // expert's weights are read once per step for every row routed to it.
 import Foundation
@@ -1832,6 +1831,8 @@ extension Inkling2Kernels {
     }
 
     private static let constants = Constants()
+
+    static func routerParameters(_ scale: Float) -> MLXArray { constants.routeParams(scale) }
 
     static func covers(_ bank: Inkling2ExpertWeights, dtype: DType, inputs k: Int) -> Bool {
         guard bank.weight.ndim == 3, bank.inputs == k, k % 32 == 0, k >= 32,

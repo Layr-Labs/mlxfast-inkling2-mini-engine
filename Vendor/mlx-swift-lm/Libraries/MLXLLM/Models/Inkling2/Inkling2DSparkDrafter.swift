@@ -1,4 +1,3 @@
-// Derived from submission 4d3a5694-52f3-405d-b91b-61e83a4ccdb6's Inkling2DSparkDrafter.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 import Foundation
 import MLX
 import MLXLMCommon

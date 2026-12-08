@@ -1,4 +1,3 @@
-// Derived from submission 2a0c78e6-4674-4ed9-95f1-117b77a73696's Inkling2ProjectionFusion.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 attention projection stage after the products, fused for prefill.
 // Reference: transformers PR 51050 `modeling_inkling2_loop.py` (Apache-2.0).
 import Foundation

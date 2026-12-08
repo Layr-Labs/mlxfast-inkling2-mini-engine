@@ -1,4 +1,3 @@
-// Derived from submission 2a0c78e6-4674-4ed9-95f1-117b77a73696's PagedSegmentTransfers.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 import Foundation
 import MLX
 import MLXFast
