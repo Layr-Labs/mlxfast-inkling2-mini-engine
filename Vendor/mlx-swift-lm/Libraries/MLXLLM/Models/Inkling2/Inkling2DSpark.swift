@@ -545,7 +545,18 @@ public final class Inkling2DSparkModel: Module {
         var x = concatenated(
             [anchors.reshaped(batch, 1, c.hiddenSize).asType(dtype), masks], axis: 1)
         var residual = x
-        var h = inkling2DSparkRMS(x, layers[0].inputNorm.weight, eps: eps).asType(dtype)
+        // Before the first attention operation all mask rows are identical. Project
+        // one representative and restore its positions before RoPE and attention.
+        // The residual always carries the complete block.
+        let compactFirst =
+            batch == 1 && block > 2 && layers.count > 1
+            && layers[0].attention.qProj is QuantizedLinear
+            && layers[0].attention.kProj is QuantizedLinear
+            && layers[0].attention.vProj is QuantizedLinear
+        let maskRows =
+            compactFirst ? MLXArray([Int32(0)] + Array(repeating: Int32(1), count: block - 1)) : nil
+        let firstInput = compactFirst ? x[0..., 0 ..< 2, 0...] : x
+        var h = inkling2DSparkRMS(firstInput, layers[0].inputNorm.weight, eps: eps).asType(dtype)
         let offsets =
             devicePositions?.reshaped(batch).asType(.int32)
             ?? MLXArray(positions.map { Int32($0) })
@@ -562,15 +573,22 @@ public final class Inkling2DSparkModel: Module {
             }
             let attention = layer.attention
             // Q follows the row subset; K/V stay [B, kvHeads, block, headDim].
-            var q = attention.qProj(partial ? h[0..., rows, 0...] : h)
-                .reshaped(batch, n, c.numAttentionHeads, c.headDim)
-            var k = attention.kProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
-            let v = attention.vProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
-                .transposed(0, 2, 1, 3)
+            let projectedRows = index == 0 && compactFirst ? 2 : block
+            let qInput = partial ? h[0..., rows, 0...] : h
+            var q = attention.qProj(qInput)
+                .reshaped(batch, partial ? n : projectedRows, c.numAttentionHeads, c.headDim)
+            var k = attention.kProj(h).reshaped(batch, projectedRows, c.numKeyValueHeads, c.headDim)
+            var v = attention.vProj(h).reshaped(batch, projectedRows, c.numKeyValueHeads, c.headDim)
             q = inkling2DSparkRMS(q, attention.qNorm.weight, eps: eps).asType(dtype)
-                .transposed(0, 2, 1, 3)
             k = inkling2DSparkRMS(k, attention.kNorm.weight, eps: eps).asType(dtype)
-                .transposed(0, 2, 1, 3)
+            if index == 0, let maskRows {
+                q = take(q, maskRows, axis: 1)
+                k = take(k, maskRows, axis: 1)
+                v = take(v, maskRows, axis: 1)
+            }
+            q = q.transposed(0, 2, 1, 3)
+            k = k.transposed(0, 2, 1, 3)
+            v = v.transposed(0, 2, 1, 3)
             // RoPE positions are `offset + arange(T)`, so a row slice has to
             // start its angle at that row's position.
             let shift = rows.lowerBound
