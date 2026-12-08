@@ -1140,7 +1140,7 @@ extension Inkling2Kernels {
     /// the row mix for `r`, keeps `gsel`'s gate input in threadgroup memory,
     /// and computes `OUTS` down outputs with `SK` lanes each (exact split-GEMV
     /// bits). Threadgroup `grid.x == 0` writes `hg` (and `res`/`an`).
-    private static func mixDownKernel(convolved: Bool) -> MLXFast.MLXFastKernel {
+    private static func mixDownKernel(convolved: Bool, sharedRows: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = ["hg", "dn"] + (convolved ? ["res", "an"] : [])
         var head = replacingOnce(
@@ -1165,7 +1165,7 @@ extension Inkling2Kernels {
             "if (writer) {\n                res[size_t(r) * H + e] = v;\n            }")
         conv = replacingOnce(
             conv, "if (CAP || t == L - 1) {", "if (writer && (CAP || t == L - 1)) {")
-        let mmaFastPath = """
+        let mmaPrelude = """
 if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>) {
     constexpr int TILES = OUTS / 8, NITER = MMA_DOWN ? ((KD / 32) / SK) : 1;
     constexpr int PF = NITER < 3 ? NITER : 3;
@@ -1179,6 +1179,8 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
     const int sub = fn / 2, xoff = (fm / 2) * 8;
     const device DWT* dw = gsel == 0 ? dw0 : gsel == 1 ? dw1 : dw2;
     const device uint4* wp = isMMA ? (const device uint4*)(dw + size_t(nbLocal + tileI * 8 + fm) * KD + sub * 8) : nullptr;
+"""
+        let mmaPrepare = """
     for (int s = 0; s < S - 1; s++) {
         const device T* bs = s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3 : s == 4 ? b4 : b5;
         for (int i = 0; i < EPT; i++) {
@@ -1240,11 +1242,15 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
     }
     const float t0 = ink2_simd_total(g0), t1 = ink2_simd_total(g1);
     if (lane == 0) { red[0 * NSGP + sgi] = t0; red[1 * NSGP + sgi] = t1; }
+"""
+        let mmaPrefetch = """
     uint4 wb[PF];
     if (isMMA) {
         #pragma unroll
         for (int p = 0; p < PF; p++) wb[p] = wp[(ks + p * SK) * 4];
     }
+"""
+        let mmaRound = """
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 2) {
         float t = 0.0f;
@@ -1258,6 +1264,8 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
         if (e < H) { xs[e] = static_cast<PO>(mix_q[i] * hs); xs[H + e] = static_cast<PO>(mv[i] * ms); }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+        let mmaAccumulate = """
     if (!isMMA) return;
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (int i0 = 0; i0 < NITER; i0 += PF) {
@@ -1273,7 +1281,11 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
             }
         }
     }
+"""
+        let mmaPublish = """
     simdgroup_store(acc, mma_out + (tileI * SK + ks) * 64, 8);
+"""
+        let mmaArrival = """
     simdgroup_barrier(mem_flags::mem_threadgroup);
     atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
     uint arrived = 0;
@@ -1281,6 +1293,8 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
     arrived = simd_broadcast(arrived, 0);
     if (arrived == uint(SK - 1)) {
         atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
+"""
+        let mmaOutput = """
         if (lane < 8) {
             threadgroup float* tb = mma_out + tileI * SK * 64;
             float v = tb[lane * 8];
@@ -1292,6 +1306,9 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
     return;
 }
 """
+        let mmaFastPath = [
+            mmaPrelude, mmaPrepare, mmaPrefetch, mmaRound, mmaAccumulate, mmaPublish, mmaArrival, mmaOutput,
+        ].joined(separator: "\n")
         let body = """
 const int tgi = int(threadgroup_position_in_grid.x), gsel = (tgi * OUTS) / RANK, qsel = NQ == 3 ? gsel : 0;
 if (writer) {
@@ -1352,21 +1369,233 @@ if (tid < OUTS * SK) {
                 }
             }
             """
+        let partial = convolved ? conv : mixPartialGiven
+        let source: String
+        if sharedRows {
+            let accumulate = replacingOnce(
+                mmaAccumulate,
+                """
+                                const uint4 xw = *((const threadgroup uint4*)(xs + s * 32 + xoff));
+                                ink2_md_mma_4pairs<PO>(acc, cur, ushort4(xw >> sh));
+                """,
+                """
+                                ink2_mma_step<DWT, 0, 1, false, PO>(
+                                    input, ink2_rows_contiguous{0}, r0, r1, fn, live - 1, s * 32 + xoff,
+                                    fm & 1, ink2_raw8<DWT, 0>{cur}, nullptr, &acc);
+                """)
+            let rowPartial = partial.replacingOccurrences(of: "st[S - 1][i]", with: "states[r][S - 1][i]")
+            source = [
+                sharedMixDownHead, mmaPrelude, "    // Mix each live row with the original logical threads.",
+                sharedMixDownPrepare(rowPartial), mmaPrefetch, sharedMixDownRound, accumulate,
+                sharedMixDownPublish, mmaArrival, sharedMixDownOutput,
+            ].joined(separator: "\n")
+        } else {
+            source = head + partial + mmaFastPath + mixBody + body
+        }
         return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")",
+            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")\(sharedRows ? "_shared_w3" : "")",
             inputNames: partialInputs + [
                 "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
                 "dw0", "dw1", "dw2",
             ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
             outputNames: outputs,
-            source: head + (convolved ? conv : mixPartialGiven) + mmaFastPath + mixBody + body,
-            header: rowHeader + stagedLoaderHeader + mmaHelper,
+            source: source,
+            header: rowHeader + stagedLoaderHeader + (sharedRows ? sharedMixDownLoader : mmaHelper),
             ensureRowContiguous: !convolved)
     }
 
     private static let mixDownKernels = [
         mixDownKernel(convolved: false), mixDownKernel(convolved: true),
     ]
+    private static let sharedMixDownKernels = [
+        mixDownKernel(convolved: false, sharedRows: true),
+        mixDownKernel(convolved: true, sharedRows: true),
+    ]
+
+    private static let sharedMixDownHead = """
+constexpr int ROWS = 3, NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
+constexpr int KD = 2 * H, RED_COLS = S >= 2 ? S : 2;
+static_assert(H == 2304 && RANK == 64 && SK == 8 && S <= 4);
+static_assert(sizeof(PO) == 2 && (OUTS == 8 || OUTS == 16));
+static_assert(ROWS * KD * sizeof(PO) + (ROWS * RED_COLS * (NSGP + 2) + OUTS * SK * ROWS)
+    * sizeof(float) + 4 * sizeof(atomic_uint) <= 32768);
+threadgroup uint4 xs4[ROWS * KD * sizeof(PO) / 16];
+threadgroup PO* xs = (threadgroup PO*)xs4;
+threadgroup float partials[ROWS * RED_COLS * NSGP];
+threadgroup float stateSums[ROWS * RED_COLS], querySums[ROWS * RED_COLS];
+threadgroup float mma_out[OUTS * SK * ROWS];
+threadgroup atomic_uint done_cnt[4];
+const int tid = int(thread_index_in_threadgroup), lane = int(thread_index_in_simdgroup);
+const int sgi = int(simdgroup_index_in_threadgroup), rowsTotal = ROWS;
+const int live = min(ROWS, max(1, liveRows[0]));
+const bool writer = threadgroup_position_in_grid.x == 0;
+const float rinv = 1.0f / float(H);
+"""
+
+    private static func sharedMixDownPrepare(_ partial: String) -> String {
+        """
+    float states[ROWS][S][EPT];
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) if (r < live) {
+        \(partial)
+        const size_t rowOffset = size_t(r) * H;
+        #pragma unroll
+        for (int s = 0; s < S - 1; s++) {
+            const device T* bs = (s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3 : s == 4 ? b4 : b5)
+                + rowOffset;
+            #pragma unroll
+            for (int i = 0; i < EPT; i++) {
+                const int e = tid + NT * i;
+                states[r][s][i] = e < H ? float(bs[e]) : 0.0f;
+            }
+        }
+    }
+    float mixed[ROWS][EPT];
+    if constexpr (NQ == 0) {
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) if (r < live) {
+            #pragma unroll
+            for (int i = 0; i < EPT; i++) mixed[r][i] = states[r][S - 1][i];
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) if (r < live) {
+            #pragma unroll
+            for (int s = 0; s < S; s++) {
+                float v = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) v = fma(states[r][s][i], states[r][s][i], v);
+                v = ink2_simd_total(v);
+                if (lane == 0) partials[(r * S + s) * NSGP + sgi] = v;
+            }
+        }
+        ink2_mix_down_reduce<S, NSGP>(partials, stateSums, live, tid);
+        float qv[EPT];
+        #pragma unroll
+        for (int i = 0; i < EPT; i++) {
+            const int e = tid + NT * i;
+            qv[i] = e < H ? qy[qsel * H + e] : 0.0f;
+        }
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) if (r < live) {
+            #pragma unroll
+            for (int s = 0; s < S; s++) {
+                const float scale = metal::precise::rsqrt(stateSums[r * S + s] * rinv + 1e-6f);
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) states[r][s][i] *= scale;
+                float v = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) v = fma(states[r][s][i], qv[i], v);
+                v = ink2_simd_total(v);
+                if (lane == 0) partials[(r * S + s) * NSGP + sgi] = v;
+            }
+        }
+        ink2_mix_down_reduce<S, NSGP>(partials, querySums, live, tid);
+        const float qscale = metal::precise::rsqrt(float(H));
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) if (r < live) {
+            float sc[S], mx = -INFINITY, tot = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < S; s++) { sc[s] = querySums[r * S + s] * qscale; mx = max(mx, sc[s]); }
+            #pragma unroll
+            for (int s = 0; s < S; s++) { sc[s] = metal::precise::exp(sc[s] - mx); tot += sc[s]; }
+            float ws[S];
+            #pragma unroll
+            for (int s = 0; s < S; s++) ws[s] = sc[s] / tot;
+            #pragma unroll
+            for (int i = 0; i < EPT; i++) {
+                float v = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < S; s++) v = fma(ws[s], states[r][s][i], v);
+                mixed[r][i] = v;
+            }
+        }
+    }
+    float mv[ROWS][EPT];
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) if (r < live) {
+        float g0 = 0.0f, g1 = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < EPT; i++) {
+            const int e = tid + NT * i;
+            if (nbLocal == 0 && e < H) hg[(size_t(gsel) * rowsTotal + r) * H + e] = mixed[r][i];
+            mv[r][i] = e < H ? float(m[r * m_strides[0] + (MSG0 + gsel) * m_strides[1] + e * m_strides[2]]) : 0.0f;
+            g0 = fma(mixed[r][i], mixed[r][i], g0);
+            g1 = fma(mv[r][i], mv[r][i], g1);
+        }
+        const float t0 = ink2_simd_total(g0), t1 = ink2_simd_total(g1);
+        if (lane == 0) {
+            partials[(r * 2 + 0) * NSGP + sgi] = t0;
+            partials[(r * 2 + 1) * NSGP + sgi] = t1;
+        }
+    }
+"""
+    }
+
+    private static let sharedMixDownRound = """
+    // The query reduction has already joined every reader of stateSums.
+    ink2_mix_down_reduce<2, NSGP, true>(partials, stateSums, live, tid, rinv);
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) if (r < live) {
+        const float hs = stateSums[2 * r], ms = stateSums[2 * r + 1];
+        #pragma unroll
+        for (int i = 0; i < EPT; i++) {
+            const int e = tid + NT * i;
+            if (e < H) {
+                xs[r * KD + e] = static_cast<PO>(mixed[r][i] * hs);
+                xs[r * KD + H + e] = static_cast<PO>(mv[r][i] * ms);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ink2_md_input<PO, KD> input{xs};
+    const int r0 = min(fn, live - 1), r1 = min(fn + 1, live - 1);
+"""
+
+    private static let sharedMixDownPublish = """
+    // The two elements of an 8x8 fragment lane are (fm, fn) and (fm, fn + 1).
+    threadgroup float* tile = mma_out + ((tileI * SK + ks) * 8 + fm) * ROWS;
+    if (fn < live) tile[fn] = acc.thread_elements()[0];
+    if (fn + 1 < live) tile[fn + 1] = acc.thread_elements()[1];
+"""
+
+    private static let sharedMixDownOutput = """
+        if (lane < 8 * live) {
+            const int o = lane % 8, r = lane / 8;
+            const threadgroup float* tb = mma_out + (tileI * SK * 8 + o) * ROWS + r;
+            float v = tb[0];
+            #pragma unroll
+            for (int s = 1; s < SK; s++) v += tb[s * 8 * ROWS];
+            dn[size_t(r) * (NN * RANK) + nb0 + tileI * 8 + o] = static_cast<DOT>(v);
+        }
+    }
+}
+"""
+
+    private static let sharedMixDownLoader = """
+
+        template <int NV, int NSG, bool SCALE = false>
+        inline void ink2_mix_down_reduce(threadgroup float* partials, threadgroup float* results,
+                                        int live, int tid, float rinv = 0.0f) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < live * NV) {
+                float t = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < NSG; s++) t += partials[tid * NSG + s];
+                results[tid] = SCALE ? metal::precise::rsqrt(t * rinv + 1e-6f) : t;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        template <typename T, int K>
+        struct ink2_md_input {
+            const threadgroup T* x;
+            inline vec<T, 4> load4(int row, int kx, int pick) const {
+                const uint4 u = *((const threadgroup uint4*)(x + row * K + kx));
+                return as_type<vec<T, 4>>(ushort4(u >> (pick ? 16u : 0u)));
+            }
+        };
+        """
 
     /// Down-projection outputs per threadgroup of the fused mix + down
     /// (`DARKBLOOM_INKLING2_MIXDOWN_OUTS`: 4, 8, 16 or 32; default adaptive
@@ -1384,6 +1613,8 @@ if (tid < OUTS * SK) {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN"] != "0"
     static let mixDownMultiRowEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_MULTI"] != "0"
+    private static let sharedMixDownEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_SHARED_W3"] != "0"
 
     static func rowMixDown(
         partial: MLXArray?,
@@ -1392,6 +1623,7 @@ if (tid < OUTS * SK) {
         messages: MLXArray, msg0: Int, eps: Float, dtype: DType, rows: Int, hidden: Int,
         capture: Bool = false, flatWeight: MLXArray? = nil, convKernel: Int? = nil,
         preValidatedDown: (downs3: [MLXArray], rank: Int, dtype: DType)? = nil,
+        verifyWindow: Bool = false,
         epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil
     ) -> [MLXArray]? {
         let nn = norms.count, maxRows = mixDownMultiRowEnabled ? 8 : 1
@@ -1421,14 +1653,22 @@ if (tid < OUTS * SK) {
         let normType = norms[0].dtype, partialType = partial?.dtype ?? .float32
         let downType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
+        let sharedRows = sharedMixDownEnabled && verifyWindow && rows == 3 && hidden == 2304
+            && rank == 64 && s <= 4 && dtype == .bfloat16 && mmaDown && preValidatedDown != nil
+            && messages.shape == [3, 4, hidden] && (messages.dtype == .float32 || messages.dtype == .bfloat16)
+            && (convolved.map {
+                nn == 1 && capture && ks == 4 && $0.tokens == 3 && $0.state.shape == [1, 3, hidden]
+                    && $0.state.dtype == dtype && $0.a.dtype == dtype && $0.hidden.dtype == dtype
+                    && flatWeight?.dtype == .float32
+            } ?? (nn == 3 && partial?.shape == [3, hidden] && partialType == dtype))
         var key = LaunchKey(kernel: 45, dtype: dtype, weightType: dwType, a: hidden, b: rank)
         key.c = s * 1000 + nq * 100 + nn * 10 + msg0
         key.d = (convolved == nil ? 0 : 1) + (capture ? 2 : 0) + (convolved?.boundary == true ? 4 : 0)
             + (partialType == .float32 ? 8 : 0) + (normType == .float32 ? 16 : 0)
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
-        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0)
-        let kernel = mixDownKernels[convolved == nil ? 0 : 1]
+        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0) + (sharedRows ? 1_000_000 : 0)
+        let kernel = (sharedRows ? sharedMixDownKernels : mixDownKernels)[convolved == nil ? 0 : 1]
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
@@ -1440,7 +1680,8 @@ if (tid < OUTS * SK) {
             else { t.append(("PT", partialType)) }
             let outShapes = [[nn, rows, hidden], [rows, nn * rank]] + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
             return kernel.prepare(
-                template: t, grid: (rowThreads * (nn * rank / outs), rows, 1), threadGroup: (rowThreads, 1, 1),
+                template: t, grid: (rowThreads * (nn * rank / outs), sharedRows ? 1 : rows, 1),
+                threadGroup: (rowThreads, 1, 1),
                 outputShapes: outShapes, outputDTypes: [.float32, downType] + (convolved == nil ? [] : [.float32, dtype]))
         }
         let dT = layerConstants.dummy(dtype), ln = nn - 1
@@ -2690,6 +2931,7 @@ extension Inkling2Kernels {
         else { msg = nil }
         let lc = step.launchCache, eps = attention.eps, flat = hidden.reshaped(rows, h)
         let convSlot = step.engine?.packedConvStates(slot: slot)
+        let verifyWindow = b == 1 && l == 3 && step.capture && Inkling2Diagnostics.section == nil
 
         let normed: MLXArray
         var tailInputs: (partial: [MLXArray], norms: [MLXArray])?
@@ -2697,7 +2939,8 @@ extension Inkling2Kernels {
             let fusedDown = rowMixDown(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: gateModules, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
-                preValidatedDown: prep.attnGateDown, epsParams: prep.epsParams, launchCache: lc)
+                preValidatedDown: prep.attnGateDown, verifyWindow: verifyWindow,
+                epsParams: prep.epsParams, launchCache: lc)
             let prepOut = fusedDown ?? rowMix(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: true, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
@@ -2817,7 +3060,8 @@ extension Inkling2Kernels {
             rowMixDown(partial: nil, convolved: postConv, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                 gates: [gate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
                 capture: capture, flatWeight: prep.postAttnConvFlat, convKernel: convKernel,
-                preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams, launchCache: lc)
+                preValidatedDown: prep.mlpGateDown, verifyWindow: verifyWindow,
+                epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams, launchCache: lc)
         } }
         let post = postDown ?? rowMix(
             partial: nil, convolved: postConv, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
