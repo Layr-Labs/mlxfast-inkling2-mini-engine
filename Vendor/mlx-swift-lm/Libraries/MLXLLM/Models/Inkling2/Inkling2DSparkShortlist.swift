@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXFast
 
 /// The vocabulary rows the DSpark drafter may propose. Drafts are only
 /// proposals: the target verifies each one, so a token off this list costs at
@@ -68,6 +69,13 @@ public struct Inkling2DSparkShortlist {
         eval(self.rows, self.tokens, foldBias, foldWeight, foldScales, foldBiases)
     }
 
+    private func draftScores(base: MLXArray, latent: MLXArray) -> MLXArray {
+        let product = quantizedMM(
+            latent.asType(foldScales.dtype), foldWeight, scales: foldScales, biases: foldBiases,
+            transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
+        return base + (foldBias + product)
+    }
+
     /// Greedy draft ids [B] int32 from the listed base logits [B, M] and the step's latent [B, r].
     func draftTokens(base: MLXArray, latent: MLXArray) -> MLXArray {
         if let fused = Inkling2DSparkModel.foldQ4ArgmaxListed(
@@ -76,12 +84,95 @@ public struct Inkling2DSparkShortlist {
         {
             return fused
         }
-        let product = quantizedMM(
-            latent.asType(foldScales.dtype), foldWeight, scales: foldScales, biases: foldBiases,
-            transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
-        let best = argMax(base + (foldBias + product), axis: -1)
-        return take(tokens, best, axis: 0)
+        return take(tokens, argMax(draftScores(base: base, latent: latent), axis: -1), axis: 0)
     }
+
+    /// Same rounded scores and earliest-ID tie break as the existing argmax.
+    /// Fold the second maximum into that reduction instead of materializing a
+    /// masked vocabulary row and submitting a second MLX reduction chain.
+    func draftWithConfidence(base: MLXArray, latent: MLXArray) -> (MLXArray, MLXArray) {
+        precondition(base.dim(0) == 1)
+        if let fused = Inkling2DSparkModel.foldQ4ConfidenceListed(
+            base: base, foldBias: foldBias, wq: foldWeight, scales: foldScales,
+            biases: foldBiases, latent: latent, tokens: tokens, bits: bits, groupSize: groupSize)
+        {
+            return fused
+        }
+        let scores = draftScores(base: base, latent: latent)
+        let tiles = 128
+        let part = Self.confidencePart(
+            [scores], template: [("N", scores.dim(1)), ("TILES", tiles)],
+            grid: (32 * tiles, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[tiles, 4]], outputDTypes: [.uint32])[0]
+        let result = Self.confidenceFinal(
+            [part, tokens], template: [("TILES", tiles)],
+            grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1], [1]], outputDTypes: [.int32, .float32])
+        return (result[0], result[1])
+    }
+
+    private static let confidencePart = MLXFast.metalKernel(
+        name: "inkling2_dspark_margin_part", inputNames: ["scores"], outputNames: ["part"],
+        source: """
+            const uint tile = threadgroup_position_in_grid.x;
+            const uint lane = thread_index_in_simdgroup;
+            constexpr uint span = (N + TILES - 1) / TILES;
+            const uint start = tile * span;
+            const uint end = min(start + span, uint(N));
+            float first = -INFINITY, second = -INFINITY;
+            uint idx = 0xFFFFFFFFu, nanIdx = 0xFFFFFFFFu;
+            for (uint i = start + lane; i < end; i += 32) {
+                const float x = float(scores[i]);
+                if (isnan(x)) {
+                    nanIdx = min(nanIdx, i);
+                } else if (x > first || (x == first && i < idx)) {
+                    second = first;
+                    first = x;
+                    idx = i;
+                } else {
+                    second = max(second, x);
+                }
+            }
+            const float best = simd_max(first);
+            const uint id = simd_min(first == best ? idx : 0xFFFFFFFFu);
+            const float runner = simd_max(idx == id ? second : first);
+            const uint nanID = simd_min(nanIdx);
+            if (lane == 0) {
+                part[4 * tile] = as_type<uint>(best);
+                part[4 * tile + 1] = as_type<uint>(runner);
+                part[4 * tile + 2] = id;
+                part[4 * tile + 3] = nanID;
+            }
+            """)
+
+    private static let confidenceFinal = MLXFast.metalKernel(
+        name: "inkling2_dspark_margin_final", inputNames: ["part", "tokens"],
+        outputNames: ["token", "margin"], source: """
+            const uint lane = thread_index_in_simdgroup;
+            float first = -INFINITY, second = -INFINITY;
+            uint idx = 0xFFFFFFFFu, nanIdx = 0xFFFFFFFFu;
+            for (uint t = lane; t < TILES; t += 32) {
+                const float x = as_type<float>(part[4 * t]);
+                const float y = as_type<float>(part[4 * t + 1]);
+                const uint i = part[4 * t + 2];
+                nanIdx = min(nanIdx, part[4 * t + 3]);
+                if (x > first || (x == first && i < idx)) {
+                    second = max(first, y);
+                    first = x;
+                    idx = i;
+                } else {
+                    second = max(second, x);
+                }
+            }
+            const float best = simd_max(first);
+            const uint id = simd_min(first == best ? idx : 0xFFFFFFFFu);
+            const float runner = simd_max(idx == id ? second : first);
+            const uint nanID = simd_min(nanIdx);
+            if (lane == 0) {
+                token[0] = tokens[nanID == 0xFFFFFFFFu ? id : nanID];
+                margin[0] = (nanID == 0xFFFFFFFFu && isfinite(best)) ? best - runner : 0.0f;
+            }
+            """)
 
     static let vocabularySize = 200058
 

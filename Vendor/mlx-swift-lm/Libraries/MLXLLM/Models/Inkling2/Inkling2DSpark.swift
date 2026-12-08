@@ -823,7 +823,17 @@ public final class Inkling2DSparkModel: Module {
         name: "inkling2_dspark_fold_q4_argmax",
         inputNames: ["base", "foldBias", "wq", "scales", "biases", "latent"],
         outputNames: ["tgVal", "tgIdx"],
-        source: """
+        source: foldQ4ArgmaxSource(confidence: false))
+
+    private static let foldQ4ConfidenceKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_q4_confidence",
+        inputNames: ["base", "foldBias", "wq", "scales", "biases", "latent"],
+        outputNames: ["tgVal", "tgIdx", "tgSecond"],
+        source: foldQ4ArgmaxSource(confidence: true))
+
+    private static func foldQ4ArgmaxSource(confidence: Bool) -> String {
+        """
+            #define CONFIDENCE \(confidence ? 1 : 0)
             constexpr int TM = 4;
             constexpr int BM = 8;
             const uint lane = thread_index_in_simdgroup;
@@ -845,6 +855,9 @@ public final class Inkling2DSparkModel: Module {
 
             float bestVal = -INFINITY;
             uint bestIdx = 0u;
+            #if CONFIDENCE
+            float secondVal = -INFINITY;
+            #endif
             if (rowBase < uint(V)) {
                 for (int tm = 0; tm < TM; tm++) {
                     const uint row = rowBase + uint(tm);
@@ -866,34 +879,60 @@ public final class Inkling2DSparkModel: Module {
                             float(foldBias[row]) + float(static_cast<bfloat16_t>(tot))));
                         const float val = float(static_cast<bfloat16_t>(float(base[row]) + b));
                         if (val > bestVal || (val == bestVal && row < bestIdx)) {
+                            #if CONFIDENCE
+                            secondVal = bestVal;
+                            #endif
                             bestVal = val;
                             bestIdx = row;
                         }
+                        #if CONFIDENCE
+                        else { secondVal = max(secondVal, val); }
+                        #endif
                     }
                 }
             }
             threadgroup float sVal[BM];
             threadgroup uint sIdx[BM];
+            #if CONFIDENCE
+            threadgroup float sSecond[BM];
+            #endif
             if (lane == 0) {
                 sVal[sg] = bestVal;
                 sIdx[sg] = bestIdx;
+                #if CONFIDENCE
+                sSecond[sg] = secondVal;
+                #endif
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg == 0 && lane == 0) {
                 float bv = sVal[0];
                 uint bi = sIdx[0];
+                #if CONFIDENCE
+                float sv = sSecond[0];
+                #endif
                 for (int s = 1; s < BM; s++) {
                     const float ov = sVal[s];
                     const uint oi = sIdx[s];
                     if (ov > bv || (ov == bv && oi < bi)) {
+                        #if CONFIDENCE
+                        sv = max(bv, sSecond[s]);
+                        #endif
                         bv = ov;
                         bi = oi;
                     }
+                    #if CONFIDENCE
+                    else { sv = max(sv, ov); }
+                    #endif
                 }
                 tgVal[tg] = bv;
                 tgIdx[tg] = bi;
+                #if CONFIDENCE
+                tgSecond[tg] = sv;
+                #endif
             }
-            """)
+            #undef CONFIDENCE
+            """
+    }
 
     /// Final 1-TG reduction over per-TG `(tgVal, tgIdx)` maxima -> `[1]` int32.
     private static let foldArgmaxFinalKernel = MLXFast.metalKernel(
@@ -970,6 +1009,80 @@ public final class Inkling2DSparkModel: Module {
                 out[0] = tokens[si[0]];
             }
             """)
+
+    private static let foldQ4ConfidenceFinal = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_q4_confidence_final",
+        inputNames: ["tgVal", "tgIdx", "tgSecond", "tokens"],
+        outputNames: ["out", "margin"],
+        source: """
+            const uint tid = thread_index_in_threadgroup;
+            float best = -INFINITY, second = -INFINITY;
+            uint index = 0xFFFFFFFFu;
+            for (uint i = tid; i < uint(G); i += 256u) {
+                const float v = tgVal[i];
+                const uint j = tgIdx[i];
+                if (v > best || (v == best && j < index)) {
+                    second = max(best, tgSecond[i]);
+                    best = v;
+                    index = j;
+                } else {
+                    second = max(second, v);
+                }
+            }
+            threadgroup float bv[256], sv[256];
+            threadgroup uint bi[256];
+            bv[tid] = best;
+            sv[tid] = second;
+            bi[tid] = index;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint h = 128u; h > 0u; h >>= 1) {
+                if (tid < h) {
+                    const float v = bv[tid + h];
+                    const uint j = bi[tid + h];
+                    if (v > bv[tid] || (v == bv[tid] && j < bi[tid])) {
+                        sv[tid] = max(bv[tid], sv[tid + h]);
+                        bv[tid] = v;
+                        bi[tid] = j;
+                    } else {
+                        sv[tid] = max(sv[tid], v);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0) {
+                out[0] = tokens[bi[0]];
+                margin[0] = (isfinite(bv[0]) && isfinite(sv[0])) ? bv[0] - sv[0] : 0.0f;
+            }
+            """)
+
+    /// Same Q4 affine score and shortlist lookup as the promoted one-best
+    /// scorer. The runner-up shares its dot products and the same two launches.
+    static func foldQ4ConfidenceListed(
+        base: MLXArray, foldBias: MLXArray, wq: MLXArray, scales: MLXArray, biases: MLXArray,
+        latent: MLXArray, tokens: MLXArray, bits: Int, groupSize: Int
+    ) -> (MLXArray, MLXArray)? {
+        let count = tokens.dim(0)
+        guard base.dim(0) == 1, base.dim(1) == count, latent.dim(0) == 1, latent.dim(1) == 256,
+            base.dtype == .bfloat16, foldBias.dtype == .bfloat16,
+            bits == 4, groupSize == 64, scales.dtype == .bfloat16, biases.dtype == .bfloat16,
+            count > 0
+        else { return nil }
+        let groups = (count + 31) / 32
+        let part = cachedFoldLaunch(FoldArgmaxKey(kind: 4, v: count, g: groups)) {
+            foldQ4ConfidenceKernel.prepare(
+                template: [("V", count)], grid: (groups * 32, 8, 1), threadGroup: (32, 8, 1),
+                outputShapes: [[groups], [groups], [groups]],
+                outputDTypes: [.float32, .uint32, .float32])
+        }
+        let final = cachedFoldLaunch(FoldArgmaxKey(kind: 5, v: count, g: groups)) {
+            foldQ4ConfidenceFinal.prepare(
+                template: [("G", groups)], grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[1], [1]], outputDTypes: [.int32, .float32])
+        }
+        let partials = part([base, foldBias, wq, scales, biases, latent.asType(.bfloat16)])
+        let result = final(partials + [tokens])
+        return (result[0], result[1])
+    }
 
     /// Fused 1-pass Q4 affine folded-head + base + foldBias + argmax + shortlist token lookup (`B = 1`).
     static func foldQ4ArgmaxListed(
