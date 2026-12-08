@@ -680,28 +680,39 @@ for (int j=0; j<PER; ++j) {
     v0[j]=i<H?(float(s0[base+i])*i0):0.0f;
     v1[j]=i<H?(float(s1[base+i])*i1):0.0f;
 }
-device bfloat* outs[3]={o0,o1,o2};
 if constexpr (SHARED_H) {
-    float xh[PER]; float sh=0.0f;
-    for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; xh[j]=i<H?h[base+i]:0.0f; sh=fma(xh[j],xh[j],sh); }
-    sh=simd_sum(sh); if (lane==0) stat[simd]=sh; threadgroup_barrier(mem_flags::mem_threadgroup);
-    float th=0.0f; for (int g=0; g<SIMDS; ++g) th+=stat[g];
+    const float w00=mw[(row*4+0)*2+0], w01=mw[(row*4+0)*2+1];
+    const float w10=mw[(row*4+1)*2+0], w11=mw[(row*4+1)*2+1];
+    const float w20=mw[(row*4+2)*2+0], w21=mw[(row*4+2)*2+1];
+    float xh[PER]; float sh=0.0f, sm0=0.0f, sm1=0.0f, sm2=0.0f;
+    for (int j=0; j<PER; ++j) {
+        const int i=int(tid)+j*T;
+        const float hv=i<H?h[base+i]:0.0f, a=v0[j], b=v1[j];
+        xh[j]=hv; sh=fma(hv,hv,sh);
+        float m0=0.0f; m0=fma(w00,a,m0); m0=fma(w01,b,m0); sm0=fma(m0,m0,sm0);
+        float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1); sm1=fma(m1,m1,sm1);
+        float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2); sm2=fma(m2,m2,sm2);
+    }
+    sh=simd_sum(sh); sm0=simd_sum(sm0); sm1=simd_sum(sm1); sm2=simd_sum(sm2);
+    if (lane==0) { stat[simd]=sh; stat[SIMDS+simd]=sm0; stat[2*SIMDS+simd]=sm1; stat[3*SIMDS+simd]=sm2; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float th=0.0f, tm0=0.0f, tm1=0.0f, tm2=0.0f;
+    for (int g=0; g<SIMDS; ++g) { th+=stat[g]; tm0+=stat[SIMDS+g]; tm1+=stat[2*SIMDS+g]; tm2+=stat[3*SIMDS+g]; }
     const float ih=rsqrt(th/float(H)+1e-6f);
-    bfloat rh[PER]; for (int j=0; j<PER; ++j) rh[j]=bfloat(xh[j]*ih);
-    for (int q=0; q<3; ++q) {
-        const float w0=mw[(row*4+q)*2+0], w1=mw[(row*4+q)*2+1];
-        float xm[PER]; float sm=0.0f;
-        for (int j=0; j<PER; ++j) {
-            float mv=0.0f; mv=fma(w0,v0[j],mv); mv=fma(w1,v1[j],mv);
-            xm[j]=mv; sm=fma(mv,mv,sm);
+    const float im0=rsqrt(tm0/float(H)+1e-6f), im1=rsqrt(tm1/float(H)+1e-6f), im2=rsqrt(tm2/float(H)+1e-6f);
+    device bfloat *p0=o0+ob, *p1=o1+ob, *p2=o2+ob;
+    for (int j=0; j<PER; ++j) {
+        const int i=int(tid)+j*T;
+        if (i<H) {
+            const bfloat rh=bfloat(xh[j]*ih); const float a=v0[j], b=v1[j];
+            float m0=0.0f; m0=fma(w00,a,m0); m0=fma(w01,b,m0);
+            float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1);
+            float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2);
+            p0[i]=rh; p0[H+i]=bfloat(m0*im0); p1[i]=rh; p1[H+i]=bfloat(m1*im1); p2[i]=rh; p2[H+i]=bfloat(m2*im2);
         }
-        sm=simd_sum(sm); if (lane==0) stat[(q+1)*SIMDS+simd]=sm; threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tm=0.0f; for (int g=0; g<SIMDS; ++g) tm+=stat[(q+1)*SIMDS+g];
-        const float im=rsqrt(tm/float(H)+1e-6f);
-        device bfloat* op=outs[q]+ob;
-        for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { op[i]=rh[j]; op[H+i]=bfloat(xm[j]*im); } }
     }
 } else {
+    device bfloat* outs[3]={o0,o1,o2};
     for (int q=0; q<3; ++q) {
         const size_t hb=(size_t(row)*3+q)*H;
         const float w0=mw[(row*4+q)*2+0], w1=mw[(row*4+q)*2+1];
