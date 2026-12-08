@@ -843,6 +843,7 @@ extension EngineLoopV2 {
         draftSteps.reserveCapacity(k)
         var assistantEvalTargets: [MLXArray] = []
         let prelaunchedDraftIDs: MLXArray?
+        var rawActiveVerifyLength: MLXArray? = nil
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states = rowMetadata.map { row -> any CBv2MTPRequestState in
                 guard let state = row.assistantState else {
@@ -859,6 +860,7 @@ extension EngineLoopV2 {
                 // the previous round's finalize; consume it directly.
                 prelaunchedDraftIDs = prelaunched.draftIDs
                 draftSteps = prelaunched.draftSteps
+                rawActiveVerifyLength = prelaunched.activeVerifyLength
                 assistantEvalTargets.append(contentsOf: prelaunched.evalTargets)
                 mtp.recordEarlyDraftSubmission()
             } else {
@@ -875,9 +877,16 @@ extension EngineLoopV2 {
                 } else {
                     ids = blockDrafter.draftBlock(
                         tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
+                    if batch == 1,
+                        let adaptiveDrafter =
+                            blockDrafter as? any CBv2MTPAdaptiveVerifyLengthDrafter
+                    {
+                        rawActiveVerifyLength = adaptiveDrafter.activeVerifyLength(for: states)
+                    }
                 }
                 let evalTargets =
-                    [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
+                    [ids] + (rawActiveVerifyLength.map { [$0] } ?? [])
+                    + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
                 retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
                 try requireNativeWork()
                 asyncEval(evalTargets)
@@ -987,9 +996,21 @@ extension EngineLoopV2 {
             for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
         }
         let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
+        let activeVerifyLength: MLXArray? =
+            (batch == 1
+                && verifyRows[0].rec.request.tokenConstraint == nil
+                && verifyRows[0].rec.request.sampling.topLogprobs == 0
+                && verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
+                && logitDiagnostic == nil
+                && !mtp.usesMarginalPolicy)
+            ? rawActiveVerifyLength : nil
 
-        let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp)
+        let target = try CBv2MTPActiveVerifyLength.$current.withValue(
+            activeVerifyLength.map(CBv2MTPActiveVerifyLength.init)
+        ) {
+            try mtpBuildTargetVerification(
+                columns: targetColumns, rows: verifyRows, driver: mtp)
+        }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {
@@ -1003,6 +1024,9 @@ extension EngineLoopV2 {
         if let accept = target.accept {
             packetParts.append(accept.asType(.int32).reshaped([-1]))
         }
+        if let activeVerifyLength {
+            packetParts.append(activeVerifyLength.asType(.int32).reshaped([1]))
+        }
         let acceptancePacket = concatenated(packetParts, axis: 0)
         assistantOwnersTransferred = true
         var result = CBv2MTPRoundInFlight.Verify(
@@ -1015,6 +1039,7 @@ extension EngineLoopV2 {
             recurrentEvaluations: target.recurrent,
             policyTopTwoValues: target.policyTopTwo?.values,
             hasAcceptMask: target.accept != nil)
+        result.hasActiveVerifyLength = activeVerifyLength != nil
         result.constraintLogits = target.constraintLogits
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics

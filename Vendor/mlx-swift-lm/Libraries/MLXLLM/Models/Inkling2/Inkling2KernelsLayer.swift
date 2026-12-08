@@ -1290,6 +1290,86 @@ extension Inkling2Kernels {
             """,
         header: rowHeader)
 
+    /// Fused message-gate tail + RMS scale in one 1024-thread-per-row launch (eliminates the
+    /// `[nn, rows, H]` FP32 intermediate write/read and the `gateTailScale` launch when the
+    /// scaled output is consumed directly, e.g. MLP input). Exact same lane-ladder and
+    /// 32-simdgroup reduction order as `gateTailPartialKernel` + `gateTailScaleKernel`.
+    private static let gateTailFusedKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_fused",
+        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "nw0", "nw1", "nw2", "prm"],
+        outputNames: ["out"],
+        source: """
+            constexpr int NT = 1024;
+            constexpr int EPT = (H + NT - 1) / NT;
+            threadgroup float dv[RANK];
+            threadgroup float red[32];
+            const int tid = int(thread_index_in_threadgroup);
+            const int lane = int(thread_index_in_simdgroup);
+            const int sgi = int(simdgroup_index_in_threadgroup);
+            const int r = int(threadgroup_position_in_grid.x);
+            const int g = int(threadgroup_position_in_grid.y);
+            const int rowsTotal = int(threadgroups_per_grid.x);
+            const device GWT* fw = g == 0 ? f0 : g == 1 ? f1 : f2;
+            const device GWT* gw = g == 0 ? g0 : g == 1 ? g1 : g2;
+            const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
+            for (int j = tid; j < RANK; j += NT) {
+                dv[j] = float(d[size_t(r) * NDT + g * RANK + j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const size_t base = (size_t(g) * rowsTotal + r) * H;
+            float vals[EPT];
+            float ss = 0.0f;
+            for (int i = 0; i < EPT; i++) {
+                const int e = tid + NT * i;
+                if (e >= H) {
+                    vals[i] = 0.0f;
+                    continue;
+                }
+                float fl = 0.0f;
+                float gl = 0.0f;
+                if (RANK % 8 == 0) {
+                    for (int j0 = 0; j0 < RANK; j0 += 8) {
+                        const ink2_v8 fv = ink2_load8<GWT>(fw + size_t(e) * RANK + j0);
+                        const ink2_v8 gv = ink2_load8<GWT>(gw + size_t(e) * RANK + j0);
+                        const float fa[8] = {fv.lo.x, fv.lo.y, fv.lo.z, fv.lo.w, fv.hi.x, fv.hi.y, fv.hi.z, fv.hi.w};
+                        const float ga[8] = {gv.lo.x, gv.lo.y, gv.lo.z, gv.lo.w, gv.hi.x, gv.hi.y, gv.hi.z, gv.hi.w};
+                        #pragma unroll
+                        for (int j = 0; j < 8; j++) {
+                            fl = fma(dv[j0 + j], fa[j], fl);
+                            gl = fma(dv[j0 + j], ga[j], gl);
+                        }
+                    }
+                } else {
+                    for (int j = 0; j < RANK; j++) {
+                        fl = fma(dv[j], float(fw[size_t(e) * RANK + j]), fl);
+                        gl = fma(dv[j], float(gw[size_t(e) * RANK + j]), gl);
+                    }
+                }
+                const float h = hg[base + e];
+                const float mm = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                const float v = (1.0f - metal::precise::tanh(fl)) * h + metal::precise::tanh(gl) * mm;
+                vals[i] = v;
+                ss = fma(v, v, ss);
+            }
+            ss = ink2_simd_total(ss);
+            if (lane == 0) {
+                red[sgi] = ss;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float t = 0.0f;
+            for (int s = 0; s < 32; s++) {
+                t += red[s];
+            }
+            const float scale = metal::precise::rsqrt(t / float(H) + prm[0]);
+            for (int i = 0; i < EPT; i++) {
+                const int e = tid + NT * i;
+                if (e < H) {
+                    out[base + e] = static_cast<T>(float(nw[e]) * (vals[i] * scale));
+                }
+            }
+            """,
+        header: rowHeader)
+
     /// Attention inputs of one layer application from its projections `p`
     /// (`[R, NTOT]`): scaled L2-clipped queries and relative states (times
     /// the log scale on full layers), K/V short convolutions (static, or
@@ -1691,7 +1771,7 @@ extension Inkling2Kernels {
     /// `(1 - tanh(f)) h + tanh(g) m` and the weighted norms (one launch).
     /// Values `[nn, rows, H]` (FP32) and per-simdgroup totals `[nn, rows, 32]`
     /// of the gate tails, before the scale (`gateTailScale`).
-    private static func messageGatesPartial(
+    static func messageGatesPartial(
         _ gates: [Inkling2MessageGate], pre: MLXArray?, down precomputed: MLXArray? = nil,
         hg: MLXArray, messages: MLXArray,
         msg0: Int, norms: [MLXArray], dtype: DType, rows: Int, hidden: Int
@@ -1737,7 +1817,7 @@ extension Inkling2Kernels {
     }
 
     /// The gate tails' weighted norms in T from their values and totals.
-    private static func gateTailScale(
+    static func gateTailScale(
         _ partial: [MLXArray], norms: [MLXArray], eps: Float, dtype: DType, rows: Int, hidden: Int
     ) -> MLXArray {
         let nn = partial[0].dim(0)
@@ -1752,6 +1832,52 @@ extension Inkling2Kernels {
         }
         return scaleLaunch(
             partial + (0 ..< 3).map { norms[min($0, nn - 1)] } + [layerConstants.params([eps])])[0]
+    }
+
+    /// Single-launch fused gate tail + RMS scale (`[nn, rows, hidden]` in `dtype`), bit-identical
+    /// to `messageGatesPartial` followed by `gateTailScale`.
+    static func messageGatesFused(
+        _ gates: [Inkling2MessageGate], pre: MLXArray?, down precomputed: MLXArray? = nil,
+        hg: MLXArray, messages: MLXArray, msg0: Int, norms: [MLXArray], eps: Float,
+        dtype: DType, rows: Int, hidden: Int
+    ) -> MLXArray? {
+        let nn = gates.count
+        let rank = gates[0].down.dim(0)
+        let fg = (0 ..< 3).flatMap { i -> [MLXArray] in
+            let g = gates[min(i, nn - 1)]
+            return [halfCopies.copy(g.forget), halfCopies.copy(g.gain)]
+        }
+        let gateType = fg[0].dtype
+        guard fg.allSatisfy({ $0.dtype == gateType }),
+            let down = precomputed
+                ?? pre.flatMap({ pre in
+                    segmentedProduct(
+                        (0 ..< nn).map { plane(pre, $0) },
+                        gates.enumerated().map {
+                            Segment(input: $0.offset, weight: $0.element.down)
+                        },
+                        outType: referenceRounding ? dtype : .float32)
+                })
+        else { return nil }
+        var key = LaunchKey(
+            kernel: 59, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows)
+        key.c = nn * 100 + msg0
+        key.d = rank
+        key.e = gateType == .float32 ? 1 : 0
+        key.f = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
+        let launch = launches.launch(key) {
+            gateTailFusedKernel.prepare(
+                template: [
+                    ("T", dtype), ("GWT", gateType), ("NWT", norms[0].dtype),
+                    ("H", hidden), ("RANK", rank), ("NDT", nn * rank),
+                    ("MSG0", msg0), ("MT", messages.dtype),
+                ],
+                grid: (rowThreads * rows, nn, 1), threadGroup: (rowThreads, 1, 1),
+                outputShapes: [[nn, rows, hidden]], outputDTypes: [dtype])
+        }
+        return launch(
+            [down, hg, messages] + fg + (0 ..< 3).map { norms[min($0, nn - 1)] }
+                + [layerConstants.params([eps])])[0]
     }
 
     /// The decode/verify application of `layer` through the fused kernels;
@@ -1848,19 +1974,26 @@ extension Inkling2Kernels {
                     partial: flat, convolved: nil, blocks: blocks, queries: mixQueries,
                     norms: mixNorms, gates: true, messages: msg,
                     msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h)
-            guard
-                let partial = messageGatesPartial(
-                    gateModules, pre: fusedDown == nil ? prep[0] : nil,
-                    down: fusedDown?[1], hg: fusedDown?[0] ?? prep[1], messages: msg, msg0: 0,
-                    norms: tailNorms, dtype: dtype, rows: rows, hidden: h)
-            else { return nil }
             if rows == 1 {
-                // One row: the projections compute the gate tails' outputs on load.
+                guard
+                    let partial = messageGatesPartial(
+                        gateModules, pre: fusedDown == nil ? prep[0] : nil,
+                        down: fusedDown?[1], hg: fusedDown?[0] ?? prep[1], messages: msg, msg0: 0,
+                        norms: tailNorms, dtype: dtype, rows: rows, hidden: h)
+                else { return nil }
+                // One row: the coded transformed projection computes the gate tails on load.
                 tailInputs = (partial, tailNorms)
                 normed = partial[0]
             } else {
-                normed = gateTailScale(
-                    partial, norms: tailNorms, eps: eps, dtype: dtype, rows: rows, hidden: h)
+                // Multi-row (2..8): single-launch fused gate tail + RMS scale eliminates the
+                // `[3, rows, H]` FP32 intermediate and `gateTailScale` launch before coded MMA.
+                guard
+                    let fused = messageGatesFused(
+                        gateModules, pre: fusedDown == nil ? prep[0] : nil,
+                        down: fusedDown?[1], hg: fusedDown?[0] ?? prep[1], messages: msg, msg0: 0,
+                        norms: tailNorms, eps: eps, dtype: dtype, rows: rows, hidden: h)
+                else { return nil }
+                normed = fused
             }
         } else {
             normed =
@@ -1892,15 +2025,20 @@ extension Inkling2Kernels {
                     vals: tail.partial[0], parts: tail.partial[1], norms: tail.norms, eps: eps),
                 segments, k: h, dtype: dtype, outType: dtype)
         }
-        let viaScale =
-            tailInputs.map {
-                gateTailScale(
-                    $0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h)
-            } ?? normed
-        let inputs = distinct ? (0 ..< 3).map { plane(viaScale, $0) } : [plane(viaScale, 0)]
-        guard let products = transformed ?? segmentedProduct(inputs, segments, outType: dtype)
-        else {
-            preconditionFailure("Inkling2 fused layer: projection shapes changed after the check")
+        let products: MLXArray
+        if let transformed {
+            products = transformed
+        } else {
+            let viaScale =
+                tailInputs.map {
+                    gateTailScale(
+                        $0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h)
+                } ?? normed
+            let inputs = distinct ? (0 ..< 3).map { plane(viaScale, $0) } : [plane(viaScale, 0)]
+            guard let segmented = segmentedProduct(inputs, segments, outType: dtype) else {
+                preconditionFailure("Inkling2 fused layer: projection shapes changed after the check")
+            }
+            products = segmented
         }
         let qo = 0
         let ro = wq.dim(0)
@@ -1988,17 +2126,10 @@ extension Inkling2Kernels {
 
         // 4. Output gate and projection.
         let width = heads * headDim
-        var gateKey = LaunchKey(kernel: 33, dtype: dtype, a: width, b: rows, c: ntot)
-        gateKey.d = go
-        let gateLaunch = launches.launch(gateKey) {
-            outputGateKernel.prepare(
-                template: [("T", dtype), ("W", width), ("NTOT", ntot), ("GO", go)],
-                grid: ((rows * width + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[rows, width]], outputDTypes: [dtype])
-        }
-        // One row: the output projection computes the gate on load.
+        // When coded projections are off, 1-row uses raw transformedProduct; when coded projections
+        // are on, outputGateKernel (single sigmoid pass) + coded BT=1 MMA beats per-tile sigmoid.
         let oneRowProjected =
-            rows == 1
+            rows == 1 && !Inkling2BytesProjection.active
             ? transformedProduct(
                 .outputGate(
                     attended: attended.reshaped(rows, width), products: products, offset: go),
@@ -2008,6 +2139,14 @@ extension Inkling2Kernels {
         if let oneRowProjected {
             projected = oneRowProjected
         } else {
+            var gateKey = LaunchKey(kernel: 33, dtype: dtype, a: width, b: rows, c: ntot)
+            gateKey.d = go
+            let gateLaunch = launches.launch(gateKey) {
+                outputGateKernel.prepare(
+                    template: [("T", dtype), ("W", width), ("NTOT", ntot), ("GO", go)],
+                    grid: ((rows * width + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[rows, width]], outputDTypes: [dtype])
+            }
             let gated = gateLaunch([attended.reshaped(rows, width), products])[0]
             // The output projection as a one-segment product (split K eight ways).
             guard
@@ -2057,17 +2196,28 @@ extension Inkling2Kernels {
         var mlpInput = plane(post[0], 0)
         var mlpTail: [MLXArray]?
         if let mlpGate, let msg {
-            guard
-                let partial = messageGatesPartial(
-                    [mlpGate], pre: postDown == nil ? post[0] : nil,
-                    down: postDown?[1], hg: postDown?[0] ?? post[1], messages: msg, msg0: 3,
-                    norms: [layer.mlpNorm.weight], dtype: dtype, rows: rows, hidden: h)
-            else { preconditionFailure("Inkling2 fused layer: message gate not covered") }
-            mlpTail = partial
-            mlpInput = plane(
-                gateTailScale(
-                    partial, norms: [layer.mlpNorm.weight], eps: layer.mlpNorm.eps, dtype: dtype,
-                    rows: rows, hidden: h), 0)
+            if rows == 1 && routerTailOnLoad {
+                guard
+                    let partial = messageGatesPartial(
+                        [mlpGate], pre: postDown == nil ? post[0] : nil,
+                        down: postDown?[1], hg: postDown?[0] ?? post[1], messages: msg, msg0: 3,
+                        norms: [layer.mlpNorm.weight], dtype: dtype, rows: rows, hidden: h)
+                else { preconditionFailure("Inkling2 fused layer: message gate not covered") }
+                mlpTail = partial
+                mlpInput = plane(
+                    gateTailScale(
+                        partial, norms: [layer.mlpNorm.weight], eps: layer.mlpNorm.eps,
+                        dtype: dtype, rows: rows, hidden: h), 0)
+            } else {
+                guard
+                    let fused = messageGatesFused(
+                        [mlpGate], pre: postDown == nil ? post[0] : nil,
+                        down: postDown?[1], hg: postDown?[0] ?? post[1], messages: msg, msg0: 3,
+                        norms: [layer.mlpNorm.weight], eps: layer.mlpNorm.eps, dtype: dtype,
+                        rows: rows, hidden: h)
+                else { preconditionFailure("Inkling2 fused layer: message gate not covered") }
+                mlpInput = plane(fused, 0)
+            }
         }
         Inkling2Diagnostics.section?("post-attention", [mlpInput, residual])
 

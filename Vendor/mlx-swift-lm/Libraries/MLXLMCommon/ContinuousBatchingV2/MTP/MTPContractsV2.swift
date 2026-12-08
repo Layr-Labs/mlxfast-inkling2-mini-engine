@@ -508,6 +508,25 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     func dropSpeculation(requestState: any CBv2MTPRequestState)
 }
 
+/// Device-side `[1]` int32 active verify row count (`1 ... 1 + k`) bound around
+/// single-row target verification so MoE expert planning and certified head
+/// selection skip pruned tail draft rows without a host sync.
+public struct CBv2MTPActiveVerifyLength: @unchecked Sendable {
+    public let value: MLXArray
+    public init(_ value: MLXArray) { self.value = value }
+    @TaskLocal public static var current: CBv2MTPActiveVerifyLength? = nil
+}
+
+/// Optional refinement for block drafters that compute a per-round device-side
+/// active verify row count (`[1]` int32 in `1 ... 1 + depth`) from draft
+/// confidence margins with zero extra CPU-GPU synchronization.
+public protocol CBv2MTPAdaptiveVerifyLengthDrafter: CBv2MTPBatchedBlockDrafter {
+    /// Returns the `[1]` int32 active verify row count for the most recently
+    /// staged `draftBlock` round on `requestStates`, or nil when full depth
+    /// verification should run.
+    func activeVerifyLength(for requestStates: [any CBv2MTPRequestState]) -> MLXArray?
+}
+
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
 /// given draft index `step`'s draft logits `[rows, vocab]` for the round's
 /// rows in order, each sampled row's proposal is the keyed race the target's

@@ -244,10 +244,15 @@ extension EngineLoopV2 {
         let draftCount = verify.rows.count * k
         let targetWidth = 1 + k
         // Typical acceptance appends its [B, k] mask after every other part.
+        // Active verify length appends one `[1]` int32 at the very end.
         let acceptBase: Int? =
             verify.hasAcceptMask
             ? draftCount + verify.rows.count * targetWidth
                 + (verify.shortlistIDs != nil ? verify.rows.count * targetWidth : 0)
+            : nil
+        let activeVerifyLen: Int? =
+            verify.hasActiveVerifyLength && !host.isEmpty
+            ? max(1, min(targetWidth, Int(host[host.count - 1])))
             : nil
         var anyRejected = false
 
@@ -324,19 +329,22 @@ extension EngineLoopV2 {
                 continue
             }
 
+            let maxAccepted = activeVerifyLen.map { min(k, max(0, $0 - 1)) } ?? k
             var accepted = 0
             if let span = metadata.freeSpan {
-                while accepted < k, targets[accepted] == drafts[accepted],
+                while accepted < maxAccepted, targets[accepted] == drafts[accepted],
                     span.continues(with: drafts[accepted])
                 {
                     accepted += 1
                 }
             } else if let acceptBase {
-                while accepted < k, host[acceptBase + batchIndex * k + accepted] != 0 {
+                while accepted < maxAccepted, host[acceptBase + batchIndex * k + accepted] != 0 {
                     accepted += 1
                 }
             } else {
-                while accepted < k, targets[accepted] == drafts[accepted] { accepted += 1 }
+                while accepted < maxAccepted, targets[accepted] == drafts[accepted] {
+                    accepted += 1
+                }
             }
             let committed = (0 ..< targetWidth).map { $0 < accepted ? drafts[$0] : targets[$0] }
             var naturalEmitted = accepted + 1
@@ -556,8 +564,14 @@ extension EngineLoopV2 {
                     let ids = blockDrafter.draftBlock(
                         tokens: seeds, hidden: nextCarryHiddens, requestStates: nextStates,
                         depth: nextDepth)
+                    let prelaunchActiveLen: MLXArray? =
+                        (batch == 1)
+                        ? (blockDrafter as? any CBv2MTPAdaptiveVerifyLengthDrafter)?
+                            .activeVerifyLength(for: nextStates)
+                        : nil
                     let evalTargets =
-                        [ids] + nextStates.flatMap { blockDrafter.evaluationTargets(for: $0) }
+                        [ids] + (prelaunchActiveLen.map { [$0] } ?? [])
+                        + nextStates.flatMap { blockDrafter.evaluationTargets(for: $0) }
                     withSpeculativeCommandBuffers {
                         asyncEval(evalTargets)
                     }
@@ -567,7 +581,8 @@ extension EngineLoopV2 {
                     mtp.storePrelaunchedDraft(
                         CBv2MTPPrelaunchedDraft(
                             rowIDs: nextRowIDs, seedTokens: nextSeedTokens, k: nextDepth,
-                            draftIDs: ids, draftSteps: steps, evalTargets: evalTargets))
+                            draftIDs: ids, draftSteps: steps, evalTargets: evalTargets,
+                            activeVerifyLength: prelaunchActiveLen))
                 }
             }
         }
