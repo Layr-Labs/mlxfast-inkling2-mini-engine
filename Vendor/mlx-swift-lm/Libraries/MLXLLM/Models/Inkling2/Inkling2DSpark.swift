@@ -921,7 +921,9 @@ public final class Inkling2DSparkModel: Module {
         }
         """)
 
-    /// Fused `kNormContext + RoPE + transpose` over `[N, 2 * KVH * HD]` -> `[1, KVH, N, HD]` K & V.
+    /// Fused `kNormContext + RoPE + transpose` over `[N, 2 * KVH * HD]` -> `[1, KVH, outCap, HD]`
+    /// K & V (`startPos = [start, outCap]`), writing directly into the first cache allocation
+    /// (`outCap >= N`) without zero-fill or `sliceUpdate` copies and compiling one shader for all capacities.
     private static let ctxKVNormRoPEKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_ctx_kv_norm_rope",
         inputNames: ["kv", "kNorm", "freqs", "startPos"],
@@ -929,7 +931,7 @@ public final class Inkling2DSparkModel: Module {
         source: """
             constexpr uint HALF = uint(HD / 2);
             constexpr uint TOTAL_H = uint(2 * KVH);
-            const uint N = uint(kv_shape[0]);
+            const uint outCap = uint(startPos[1]);
             const uint tg = threadgroup_position_in_grid.x;
             const uint i = thread_index_in_threadgroup;
             const uint head = tg % TOTAL_H;
@@ -937,11 +939,56 @@ public final class Inkling2DSparkModel: Module {
             const size_t inBase = (size_t(tok) * TOTAL_H + head) * HD;
             if (head >= uint(KVH)) {
                 const uint vh = head - uint(KVH);
-                const size_t oBase = (size_t(vh) * N + tok) * HD;
+                const size_t oBase = (size_t(vh) * outCap + tok) * HD;
                 vOut[oBase + i] = kv[inBase + i];
                 vOut[oBase + i + HALF] = kv[inBase + i + HALF];
                 return;
             }
+            const float x1 = float(kv[inBase + i]);
+            const float x2 = float(kv[inBase + i + HALF]);
+            float ss = fma(x1, x1, x2 * x2);
+            ss = simd_sum(ss);
+            threadgroup float smem[4];
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            if (lane == 0u) {
+                smem[sg] = ss;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            constexpr uint NSG_NORM = HALF / 32u;
+            float total = 0.0f;
+            #pragma unroll
+            for (uint s = 0u; s < NSG_NORM; s++) {
+                total += smem[s];
+            }
+            const float eps = as_type<float>(uint(EPS_BITS));
+            const float invRms = rsqrt(total / float(HD) + eps);
+            const float n1 = float(static_cast<bfloat16_t>(x1 * invRms * float(kNorm[i])));
+            const float n2 = float(static_cast<bfloat16_t>(x2 * invRms * float(kNorm[i + HALF])));
+            const float pos = float(startPos[0] + int(tok));
+            const float theta = pos / freqs[i];
+            const float c = metal::fast::cos(theta);
+            const float s = metal::fast::sin(theta);
+            const size_t oBase = (size_t(head) * outCap + tok) * HD;
+            kOut[oBase + i] = static_cast<bfloat16_t>(n1 * c - n2 * s);
+            kOut[oBase + i + HALF] = static_cast<bfloat16_t>(n1 * s + n2 * c);
+            """)
+
+    /// Fused `kNormContext + RoPE + transpose` for K only (`[N, 2 * KVH * HD]` -> `[1, KVH, N, HD]`),
+    /// leaving V as a zero-copy strided view into `kv` on non-first-allocation calls.
+    private static let ctxKeyNormRoPEKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_ctx_key_norm_rope",
+        inputNames: ["kv", "kNorm", "freqs", "startPos"],
+        outputNames: ["kOut"],
+        source: """
+            constexpr uint HALF = uint(HD / 2);
+            constexpr uint TOTAL_H = uint(2 * KVH);
+            const uint N = uint(kv_shape[0]);
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint i = thread_index_in_threadgroup;
+            const uint head = tg % uint(KVH);
+            const uint tok = tg / uint(KVH);
+            const size_t inBase = (size_t(tok) * TOTAL_H + head) * HD;
             const float x1 = float(kv[inBase + i]);
             const float x2 = float(kv[inBase + i + HALF]);
             float ss = fma(x1, x1, x2 * x2);
@@ -972,8 +1019,10 @@ public final class Inkling2DSparkModel: Module {
             kOut[oBase + i + HALF] = static_cast<bfloat16_t>(n1 * s + n2 * c);
             """)
 
-    /// Fused FlashDecoding Stage 1 (`B = 1`, `BLOCK = 8`, `D = 128`, `2 * GQA` simdgroups splitting
-    /// `D` in half: 60 GPR / 7,456 B TG / 0 B spill on g17s, shared `tgKV` + per-head aliased `myP`).
+    /// Fused FlashDecoding Stage 1 (`B = 1`, `BLOCK = 8`, `D = 128`, `GQA` simdgroups, full `D`
+    /// per SG with in-register fragment online softmax). Complete non-seam tiles load K/V directly
+    /// from device memory via `simdgroup_load` with zero threadgroup memory and zero barriers;
+    /// partial or ctx/blk seam tiles cooperatively stage into `tgK`/`tgV`.
     private static let sdpaPartKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_sdpa_part",
         inputNames: ["q", "ctxK", "ctxV", "blkK", "blkV", "meta"],
@@ -983,107 +1032,145 @@ public final class Inkling2DSparkModel: Module {
         const uint tg = threadgroup_position_in_grid.x;
         const uint kvh = tg / uint(SPLIT_K), sp = tg % uint(SPLIT_K);
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup;
-        const uint qIdx = sg % uint(GQA), dh = sg / uint(GQA);
-        const uint qh = kvh * uint(GQA) + qIdx;
+        const uint qh = kvh * uint(GQA) + sg;
         const int cap = int(ctxK_shape[2]), startSlot = meta[0], ctxLen = meta[1];
         const int totalT = ctxLen + BLOCK, chunk = (totalT + SPLIT_K - 1) / SPLIT_K;
         const int tStart = int(sp) * chunk, tEnd = min(totalT, tStart + chunk);
         const float scale = rsqrt(float(D));
-        const int fm = ((int(lane) / 4) & 4) + ((int(lane) / 2) % 4);
-        threadgroup bfloat16_t tgKV[BK * D];
-        threadgroup float tgS[2 * GQA * BLOCK * BK], tgM[GQA * BLOCK], tgL[GQA * BLOCK], tgAlpha[GQA * BLOCK];
-        if (dh == 0u && lane < uint(BLOCK)) { tgM[qIdx * BLOCK + lane] = -INFINITY; tgL[qIdx * BLOCK + lane] = 0.0f; }
+        const int qid = int(lane) / 4;
+        const int row = (qid & 4) + ((int(lane) / 2) % 4);
+        const int col = (qid & 2) * 2 + (int(lane) % 2) * 2;
+        float rowMax = -INFINITY, rowSum = 0.0f;
         const size_t ctxOffH = size_t(kvh) * cap * D, blkOffH = size_t(kvh) * BLOCK * D;
+        const device bfloat16_t* qPtr = q + size_t(qh) * BLOCK * D;
+        threadgroup bfloat16_t tgK[BK * D], tgV[BK * D];
         #define OINIT(k) simdgroup_float8x8 o##k = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         OINIT(0) OINIT(1) OINIT(2) OINIT(3) OINIT(4) OINIT(5) OINIT(6) OINIT(7)
+        OINIT(8) OINIT(9) OINIT(10) OINIT(11) OINIT(12) OINIT(13) OINIT(14) OINIT(15)
         #undef OINIT
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int t0 = tStart; t0 < tEnd; t0 += BK) {
             const int tileLen = min(BK, tEnd - t0);
-            for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
-                const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
-                uint4 val = uint4(0u);
-                if (t < tEnd) {
-                    const bool inCtx = t < ctxLen;
-                    val = *((const device uint4*)(inCtx ? (ctxK + ctxOffH + size_t(startSlot + t) * D + d8)
-                                                        : (blkK + blkOffH + size_t(t - ctxLen) * D + d8)));
-                }
-                *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int seam = ctxLen - t0;
+            const bool second = tileLen == BK;
+            const bool hasSecond = tileLen > 8;
+            const bool direct = (tileLen == 8 || second) && (seam <= 0 || seam == 8 || seam >= tileLen);
             simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            const device bfloat16_t* qPtr = q + size_t(qh) * BLOCK * D + dh * 64u;
-            #pragma clang loop unroll(disable)
-            for (int c = 0; c < 8; c++) {
-                simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
-                simdgroup_load(qm, qPtr + c * 8, D);
-                simdgroup_load(k0, tgKV + dh * 64u + c * 8, D, ulong2(0, 0), true);
-                simdgroup_load(k1, tgKV + 8 * D + dh * 64u + c * 8, D, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(s0, qm, k0, s0);
-                simdgroup_multiply_accumulate(s1, qm, k1, s1);
-            }
-            threadgroup float* myS = tgS + (dh * GQA + qIdx) * BLOCK * BK;
-            simdgroup_store(s0, myS, BK); simdgroup_store(s1, myS + 8, BK);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
-                const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
-                uint4 val = uint4(0u);
-                if (t < tEnd) {
-                    const bool inCtx = t < ctxLen;
-                    val = *((const device uint4*)(inCtx ? (ctxV + ctxOffH + size_t(startSlot + t) * D + d8)
-                                                        : (blkV + blkOffH + size_t(t - ctxLen) * D + d8)));
+            if (direct) {
+                const device bfloat16_t* k0Base = (seam > 0)
+                    ? (ctxK + ctxOffH + size_t(startSlot + t0) * D)
+                    : (blkK + blkOffH + size_t(t0 - ctxLen) * D);
+                const device bfloat16_t* k1Base = (seam >= BK)
+                    ? (ctxK + ctxOffH + size_t(startSlot + t0 + 8) * D)
+                    : (blkK + blkOffH + size_t(t0 + 8 - ctxLen) * D);
+                #pragma clang loop unroll(disable)
+                for (int c = 0; c < 16; c++) {
+                    simdgroup_matrix<bfloat16_t, 8, 8> qm, k0;
+                    simdgroup_load(qm, qPtr + c * 8, D);
+                    simdgroup_load(k0, k0Base + c * 8, D, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s0, qm, k0, s0);
+                    if (second) {
+                        simdgroup_matrix<bfloat16_t, 8, 8> k1;
+                        simdgroup_load(k1, k1Base + c * 8, D, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(s1, qm, k1, s1);
+                    }
                 }
-                *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
-            }
-            threadgroup bfloat16_t* myP = reinterpret_cast<threadgroup bfloat16_t*>(tgS + qIdx * BLOCK * BK);
-            if (dh == 0u) {
-                threadgroup float* sLo = tgS + qIdx * BLOCK * BK;
-                threadgroup float* sHi = tgS + (GQA + qIdx) * BLOCK * BK;
-                const uint row = lane >> 2;
-                const int c0 = int((lane & 3u) << 2);
-                const float sv0 = (c0 + 0 < tileLen) ? ((sLo[row * BK + c0 + 0] + sHi[row * BK + c0 + 0]) * scale) : -INFINITY;
-                const float sv1 = (c0 + 1 < tileLen) ? ((sLo[row * BK + c0 + 1] + sHi[row * BK + c0 + 1]) * scale) : -INFINITY;
-                const float sv2 = (c0 + 2 < tileLen) ? ((sLo[row * BK + c0 + 2] + sHi[row * BK + c0 + 2]) * scale) : -INFINITY;
-                const float sv3 = (c0 + 3 < tileLen) ? ((sLo[row * BK + c0 + 3] + sHi[row * BK + c0 + 3]) * scale) : -INFINITY;
-                float rmax = max(max(sv0, sv1), max(sv2, sv3));
-                rmax = max(rmax, simd_shuffle_xor(rmax, 1)); rmax = max(rmax, simd_shuffle_xor(rmax, 2));
-                const float mOld = tgM[qIdx * BLOCK + row], mNew = max(mOld, rmax);
-                const float alpha = (mOld == -INFINITY || !isfinite(mNew)) ? 0.0f : exp(mOld - mNew);
-                const bool okM = isfinite(mNew);
-                const float pv0 = (c0 + 0 < tileLen && okM) ? exp(sv0 - mNew) : 0.0f;
-                const float pv1 = (c0 + 1 < tileLen && okM) ? exp(sv1 - mNew) : 0.0f;
-                const float pv2 = (c0 + 2 < tileLen && okM) ? exp(sv2 - mNew) : 0.0f;
-                const float pv3 = (c0 + 3 < tileLen && okM) ? exp(sv3 - mNew) : 0.0f;
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                myP[row * BK + c0 + 0] = static_cast<bfloat16_t>(pv0); myP[row * BK + c0 + 1] = static_cast<bfloat16_t>(pv1);
-                myP[row * BK + c0 + 2] = static_cast<bfloat16_t>(pv2); myP[row * BK + c0 + 3] = static_cast<bfloat16_t>(pv3);
-                float rsum = (pv0 + pv1) + (pv2 + pv3);
-                rsum += simd_shuffle_xor(rsum, 1); rsum += simd_shuffle_xor(rsum, 2);
-                if ((lane & 3u) == 0u) {
-                    tgM[qIdx * BLOCK + row] = mNew; tgL[qIdx * BLOCK + row] = tgL[qIdx * BLOCK + row] * alpha + rsum;
-                    tgAlpha[qIdx * BLOCK + row] = alpha;
+            } else {
+                const int loadRows = hasSecond ? BK : 8;
+                for (int idx = int(tid); idx < loadRows * (D / 8); idx += GQA * 32) {
+                    const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
+                    uint4 kv = uint4(0u), vv = uint4(0u);
+                    if (t < tEnd) {
+                        const bool inCtx = t < ctxLen;
+                        const size_t off = inCtx ? (ctxOffH + size_t(startSlot + t) * D + d8)
+                                                 : (blkOffH + size_t(t - ctxLen) * D + d8);
+                        kv = *((const device uint4*)((inCtx ? ctxK : blkK) + off));
+                        vv = *((const device uint4*)((inCtx ? ctxV : blkV) + off));
+                    }
+                    *((threadgroup uint4*)(tgK + tk * D + d8)) = kv;
+                    *((threadgroup uint4*)(tgV + tk * D + d8)) = vv;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma clang loop unroll(disable)
+                for (int c = 0; c < 16; c++) {
+                    simdgroup_matrix<bfloat16_t, 8, 8> qm, k0;
+                    simdgroup_load(qm, qPtr + c * 8, D);
+                    simdgroup_load(k0, tgK + c * 8, D, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s0, qm, k0, s0);
+                    if (hasSecond) {
+                        simdgroup_matrix<bfloat16_t, 8, 8> k1;
+                        simdgroup_load(k1, tgK + 8 * D + c * 8, D, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(s1, qm, k1, s1);
+                    }
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float aL = tgAlpha[qIdx * BLOCK + fm];
-            simdgroup_matrix<bfloat16_t, 8, 8> p0, p1, v0, v1;
-            simdgroup_load(p0, myP, BK); simdgroup_load(p1, myP + 8, BK);
-            threadgroup bfloat16_t* tgVHalf = tgKV + dh * 64u;
-            #define SACC(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
-                simdgroup_load(v0, tgVHalf + (ci) * 8, D); simdgroup_load(v1, tgVHalf + 8 * D + (ci) * 8, D); \
-                simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi);
-            SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
-            #undef SACC
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float s00 = (col < tileLen) ? (s0.thread_elements()[0] * scale) : -INFINITY;
+            const float s01 = (col + 1 < tileLen) ? (s0.thread_elements()[1] * scale) : -INFINITY;
+            const float s10 = (hasSecond && 8 + col < tileLen) ? (s1.thread_elements()[0] * scale) : -INFINITY;
+            const float s11 = (hasSecond && 9 + col < tileLen) ? (s1.thread_elements()[1] * scale) : -INFINITY;
+            float rmax = max(max(s00, s01), max(s10, s11));
+            rmax = max(rmax, simd_shuffle_xor(rmax, 1));
+            rmax = max(rmax, simd_shuffle_xor(rmax, 8));
+            const float mNew = max(rowMax, rmax);
+            const float alpha = (rowMax == -INFINITY || !isfinite(mNew)) ? 0.0f : exp(rowMax - mNew);
+            const bool okM = isfinite(mNew);
+            const float p00 = (col < tileLen && okM) ? exp(s00 - mNew) : 0.0f;
+            const float p01 = (col + 1 < tileLen && okM) ? exp(s01 - mNew) : 0.0f;
+            const float p10 = (hasSecond && 8 + col < tileLen && okM) ? exp(s10 - mNew) : 0.0f;
+            const float p11 = (hasSecond && 9 + col < tileLen && okM) ? exp(s11 - mNew) : 0.0f;
+            float rsum = (p00 + p01) + (p10 + p11);
+            rsum += simd_shuffle_xor(rsum, 1);
+            rsum += simd_shuffle_xor(rsum, 8);
+            rowMax = mNew;
+            rowSum = rowSum * alpha + rsum;
+            simdgroup_matrix<bfloat16_t, 8, 8> p0, p1;
+            p0.thread_elements()[0] = static_cast<bfloat16_t>(p00);
+            p0.thread_elements()[1] = static_cast<bfloat16_t>(p01);
+            p1.thread_elements()[0] = static_cast<bfloat16_t>(p10);
+            p1.thread_elements()[1] = static_cast<bfloat16_t>(p11);
+            if (direct) {
+                const device bfloat16_t* v0Base = (seam > 0)
+                    ? (ctxV + ctxOffH + size_t(startSlot + t0) * D)
+                    : (blkV + blkOffH + size_t(t0 - ctxLen) * D);
+                const device bfloat16_t* v1Base = (seam >= BK)
+                    ? (ctxV + ctxOffH + size_t(startSlot + t0 + 8) * D)
+                    : (blkV + blkOffH + size_t(t0 + 8 - ctxLen) * D);
+                simdgroup_matrix<bfloat16_t, 8, 8> v0, v1;
+                #define DACC(oi, ci) \
+                    oi.thread_elements()[0] *= alpha; oi.thread_elements()[1] *= alpha; \
+                    simdgroup_load(v0, v0Base + (ci) * 8, D); \
+                    simdgroup_multiply_accumulate(oi, p0, v0, oi); \
+                    if (second) { \
+                        simdgroup_load(v1, v1Base + (ci) * 8, D); \
+                        simdgroup_multiply_accumulate(oi, p1, v1, oi); \
+                    }
+                DACC(o0,0) DACC(o1,1) DACC(o2,2) DACC(o3,3) DACC(o4,4) DACC(o5,5) DACC(o6,6) DACC(o7,7)
+                DACC(o8,8) DACC(o9,9) DACC(o10,10) DACC(o11,11) DACC(o12,12) DACC(o13,13) DACC(o14,14) DACC(o15,15)
+                #undef DACC
+            } else {
+                simdgroup_matrix<bfloat16_t, 8, 8> v0, v1;
+                #define TACC(oi, ci) \
+                    oi.thread_elements()[0] *= alpha; oi.thread_elements()[1] *= alpha; \
+                    simdgroup_load(v0, tgV + (ci) * 8, D); \
+                    simdgroup_multiply_accumulate(oi, p0, v0, oi); \
+                    if (hasSecond) { \
+                        simdgroup_load(v1, tgV + 8 * D + (ci) * 8, D); \
+                        simdgroup_multiply_accumulate(oi, p1, v1, oi); \
+                    }
+                TACC(o0,0) TACC(o1,1) TACC(o2,2) TACC(o3,3) TACC(o4,4) TACC(o5,5) TACC(o6,6) TACC(o7,7)
+                TACC(o8,8) TACC(o9,9) TACC(o10,10) TACC(o11,11) TACC(o12,12) TACC(o13,13) TACC(o14,14) TACC(o15,15)
+                #undef TACC
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
-        device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * BLOCK * D + dh * 64u;
+        device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * BLOCK * D;
         #define OST(oi, ci) simdgroup_store(oi, oDst + (ci) * 8, D);
         OST(o0,0) OST(o1,1) OST(o2,2) OST(o3,3) OST(o4,4) OST(o5,5) OST(o6,6) OST(o7,7)
+        OST(o8,8) OST(o9,9) OST(o10,10) OST(o11,11) OST(o12,12) OST(o13,13) OST(o14,14) OST(o15,15)
         #undef OST
-        if (dh == 0u && lane < uint(BLOCK)) {
-            const size_t sIdx = size_t(qh * uint(SPLIT_K) + sp) * BLOCK + lane;
-            pMax[sIdx] = tgM[qIdx * BLOCK + lane]; pSum[sIdx] = tgL[qIdx * BLOCK + lane];
+        if (col == 0) {
+            const size_t sIdx = size_t(qh * uint(SPLIT_K) + sp) * BLOCK + uint(row);
+            pMax[sIdx] = rowMax; pSum[sIdx] = rowSum;
         }
         """,
         header: metalHeader)
@@ -1233,6 +1320,7 @@ public final class Inkling2DSparkModel: Module {
         """, mutableInputs: ["k0", "v0", "k1", "v1", "k2", "v2"])
 
     /// Fused native-BF16 Markov context: `bias + feat @ featW^T + rows @ rowW^T` -> `[B, S, C]` fp32.
+    /// When `TERMINAL == true`, skips dead gate/candidate channels (`c < 2 * R`) on final step `S - 1`.
     private static let markovContextKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_markov_context",
         inputNames: ["rows", "feat", "ctxW", "bias"],
@@ -1243,6 +1331,10 @@ public final class Inkling2DSparkModel: Module {
     const uint tg = threadgroup_position_in_grid.x, tgsPerB = (uint(C) + 3u) >> 2;
     const uint b = tg / tgsPerB, c = (tg % tgsPerB) * 4u + sg;
     if (c >= uint(C)) return;
+    const bool deadTail = TERMINAL && (c < uint((C / 3) * 2));
+    const uint count = S - uint(deadTail);
+    if (deadTail && lane == 0u) out[(size_t(b) * S + (S - 1u)) * uint(C) + c] = 0.0f;
+    if (count == 0u) return;
     const device uint4* rw4 = (const device uint4*)(ctxW + size_t(c) * uint(2 * H)), *fw4 = rw4 + H8;
     const device uint4* f4 = (const device uint4*)(feat + size_t(b) * uint(H));
     const device uint4* r4 = (const device uint4*)(rows + size_t(b) * S * uint(H));
@@ -1253,7 +1345,7 @@ public final class Inkling2DSparkModel: Module {
         fAcc += dot(w0, x0) + dot(w1, x1);
     }
     const float baseVal = bias[c] + simd_sum(fAcc);
-    if (S == 2u) {
+    if (count == 2u) {
         float a0 = 0.0f, a1 = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
             float4 w0, w1, x0, x1;
@@ -1262,8 +1354,8 @@ public final class Inkling2DSparkModel: Module {
             dspark_u4_bf16(r4[H8 + i], x0, x1); a1 += dot(w0, x0) + dot(w1, x1);
         }
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1);
-        if (lane == 0u) { const size_t ob = size_t(b) * 2u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; }
-    } else if (S == 3u) {
+        if (lane == 0u) { const size_t ob = size_t(b) * S * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; }
+    } else if (count == 3u) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
             float4 w0, w1, x0, x1;
@@ -1273,9 +1365,9 @@ public final class Inkling2DSparkModel: Module {
             dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 += dot(w0, x0) + dot(w1, x1);
         }
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2);
-        if (lane == 0u) { const size_t ob = size_t(b) * 3u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; }
+        if (lane == 0u) { const size_t ob = size_t(b) * S * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; }
     } else {
-        for (uint s = 0u; s < S; s++) {
+        for (uint s = 0u; s < count; s++) {
             float a0 = 0.0f;
             for (uint i = lane; i < H8; i += 32u) {
                 float4 w0, w1, x0, x1;
@@ -1290,6 +1382,7 @@ public final class Inkling2DSparkModel: Module {
         header: metalHeader)
 
     /// Fused sym-Q8 Markov context (`group_size = 64`, halves `rnnContextW` DRAM 7.08 -> 3.65 MB).
+    /// When `TERMINAL == true`, skips dead gate/candidate channels (`c < 2 * R`) on final step `S - 1`.
     private static let markovContextSymQ8Kernel = MLXFast.metalKernel(
         name: "inkling2_dspark_markov_context_sym_q8",
         inputNames: ["rows", "feat", "wq", "scales", "bias"],
@@ -1300,11 +1393,30 @@ public final class Inkling2DSparkModel: Module {
     const uint tg = threadgroup_position_in_grid.x, tgsPerB = (uint(C) + 3u) >> 2;
     const uint b = tg / tgsPerB, c = (tg % tgsPerB) * 4u + sg;
     if (c >= uint(C)) return;
+    const bool deadTail = TERMINAL && (c < uint((C / 3) * 2));
+    const uint count = S - uint(deadTail);
+    if (deadTail && lane == 0u) out[(size_t(b) * S + (S - 1u)) * uint(C) + c] = 0.0f;
+    if (count == 0u) return;
     const device uint2 *rw2 = (const device uint2*)wq + size_t(c) * (2u * H8), *fw2 = rw2 + H8;
     const device half *rs = scales + size_t(c) * (2u * HG), *fs = rs + HG;
     const device uint4* f4 = (const device uint4*)(feat + size_t(b) * uint(H));
     const device uint4* r4 = (const device uint4*)(rows + size_t(b) * S * uint(H));
-    if (S == 2u) {
+    if (count == 1u) {
+        float fAcc = 0.0f, a0 = 0.0f;
+        for (uint i = lane; i < H8; i += 32u) {
+            const uint g = i >> 3;
+            const uint2 fu = fw2[i], ru = rw2[i];
+            const float fsc = float(fs[g]), rsc = float(rs[g]);
+            float4 x0, x1;
+            dspark_u4_bf16(f4[i], x0, x1);
+            fAcc = fma(fsc, dot(float4(as_type<char4>(fu.x)), x0) + dot(float4(as_type<char4>(fu.y)), x1), fAcc);
+            dspark_u4_bf16(r4[i], x0, x1);
+            a0 = fma(rsc, dot(float4(as_type<char4>(ru.x)), x0) + dot(float4(as_type<char4>(ru.y)), x1), a0);
+        }
+        const float baseVal = bias[c] + simd_sum(fAcc);
+        const float v0 = baseVal + simd_sum(a0);
+        if (lane == 0u) out[size_t(b) * S * uint(C) + c] = v0;
+    } else if (count == 2u) {
         float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
             const uint g = i >> 3;
@@ -1319,8 +1431,8 @@ public final class Inkling2DSparkModel: Module {
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1);
-        if (lane == 0u) { const size_t ob = size_t(b) * 2u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; }
-    } else if (S == 3u) {
+        if (lane == 0u) { const size_t ob = size_t(b) * S * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; }
+    } else if (count == 3u) {
         float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
             const uint g = i >> 3;
@@ -1336,7 +1448,7 @@ public final class Inkling2DSparkModel: Module {
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2);
-        if (lane == 0u) { const size_t ob = size_t(b) * 3u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; }
+        if (lane == 0u) { const size_t ob = size_t(b) * S * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; }
     } else {
         float fAcc = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
@@ -1345,7 +1457,7 @@ public final class Inkling2DSparkModel: Module {
             fAcc = fma(float(fs[i >> 3]), dot(float4(as_type<char4>(fu.x)), x0) + dot(float4(as_type<char4>(fu.y)), x1), fAcc);
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
-        for (uint s = 0u; s < S; s++) {
+        for (uint s = 0u; s < count; s++) {
             float a0 = 0.0f;
             for (uint i = lane; i < H8; i += 32u) {
                 const uint2 ru = rw2[i];
@@ -1355,6 +1467,80 @@ public final class Inkling2DSparkModel: Module {
             const float v0 = baseVal + simd_sum(a0);
             if (lane == 0u) out[(size_t(b) * S + s) * uint(C) + c] = v0;
         }
+    }
+    """,
+        header: metalHeader)
+
+    /// Zero-TG, zero-barrier initial Markov GRU step (`R = 256`, initial state is zero).
+    /// When `FINAL == true` (1-step chain), computes only the output latent (3x less `rnnStateW`
+    /// DRAM read and skips gate/candidate/nextState).
+    private static let initialMarkovKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_markov_initial",
+        inputNames: ["previous", "context", "tokenEmb", "rnnStateW"],
+        outputNames: ["nextState", "latent"],
+        source: """
+    constexpr uint TGS = uint(R / 4);
+    const uint tg = threadgroup_position_in_grid.x, b = tg / TGS;
+    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint c = (tg % TGS) * 4u + sg;
+    const int tok = previous[b];
+    float4 x0, x1, w0, w1;
+    dspark_u4_bf16(((const device uint4*)(tokenEmb + size_t(tok) * uint(R)))[lane], x0, x1);
+    const size_t cb = size_t(b) * uint(3 * R) + c;
+    if constexpr (FINAL) {
+        dspark_u4_bf16(((const device uint4*)(rnnStateW + size_t(c + uint(2 * R)) * uint(2 * R) + uint(R)))[lane], w0, w1);
+        const float acc2 = context[cb + uint(2 * R)] + simd_sum(dot(x0, w0) + dot(x1, w1));
+        if (lane == 0u) {
+            latent[size_t(b) * uint(R) + c] = static_cast<bfloat16_t>(tanh(float(static_cast<bfloat16_t>(acc2))));
+            if (b == 0u && c == 0u) nextState[0] = static_cast<bfloat16_t>(0.0f);
+        }
+    } else {
+        dspark_u4_bf16(((const device uint4*)(rnnStateW + size_t(c) * uint(2 * R) + uint(R)))[lane], w0, w1);
+        const float a0 = dot(x0, w0) + dot(x1, w1);
+        dspark_u4_bf16(((const device uint4*)(rnnStateW + size_t(c + uint(R)) * uint(2 * R) + uint(R)))[lane], w0, w1);
+        const float a1 = dot(x0, w0) + dot(x1, w1);
+        dspark_u4_bf16(((const device uint4*)(rnnStateW + size_t(c + uint(2 * R)) * uint(2 * R) + uint(R)))[lane], w0, w1);
+        const float a2 = dot(x0, w0) + dot(x1, w1);
+        const float acc0 = context[cb] + simd_sum(a0);
+        const float acc1 = context[cb + uint(R)] + simd_sum(a1);
+        const float acc2 = context[cb + uint(2 * R)] + simd_sum(a2);
+        if (lane == 0u) {
+            const float g_in = float(static_cast<bfloat16_t>(acc0));
+            const float y = 1.0f / (1.0f + exp(abs(g_in)));
+            const float gate = float(static_cast<bfloat16_t>(g_in < 0.0f ? y : 1.0f - y));
+            const float cand = float(static_cast<bfloat16_t>(tanh(float(static_cast<bfloat16_t>(acc1)))));
+            const float ns = (1.0f - gate) * cand;
+            nextState[size_t(b) * uint(R) + c] = static_cast<bfloat16_t>(ns == 0.0f ? 0.0f : ns);
+            latent[size_t(b) * uint(R) + c] = static_cast<bfloat16_t>(tanh(float(static_cast<bfloat16_t>(acc2))));
+        }
+    }
+    """,
+        header: metalHeader)
+
+    /// Zero-TG, zero-barrier terminal Markov GRU step (`R = 256`): computes only `latent`
+    /// (`c + 2 * R`), cutting `rnnStateW` DRAM reads by 3x and skipping gate/candidate/nextState.
+    private static let finalMarkovKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_markov_final",
+        inputNames: ["state", "previous", "context", "tokenEmb", "rnnStateW"],
+        outputNames: ["latent"],
+        source: """
+    constexpr uint TGS = uint(R / 4);
+    const uint tg = threadgroup_position_in_grid.x, b = tg / TGS;
+    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint c = (tg % TGS) * 4u + sg;
+    const int tok = previous[b];
+    float4 s0, s1, e0, e1, w0, w1;
+    dspark_u4_bf16(((const device uint4*)(state + size_t(b) * uint(R)))[lane], s0, s1);
+    dspark_u4_bf16(((const device uint4*)(tokenEmb + size_t(tok) * uint(R)))[lane], e0, e1);
+    const device uint4* r2 = (const device uint4*)(rnnStateW + size_t(c + uint(2 * R)) * uint(2 * R));
+    dspark_u4_bf16(r2[lane], w0, w1);
+    float a2 = dot(s0, w0) + dot(s1, w1);
+    dspark_u4_bf16(r2[uint(R / 8) + lane], w0, w1);
+    a2 += dot(e0, w0) + dot(e1, w1);
+    const size_t cb = size_t(b) * uint(3 * R) + c;
+    const float acc2 = context[cb + uint(2 * R)] + simd_sum(a2);
+    if (lane == 0u) {
+        latent[size_t(b) * uint(R) + c] = static_cast<bfloat16_t>(tanh(float(static_cast<bfloat16_t>(acc2))));
     }
     """,
         header: metalHeader)
@@ -1999,33 +2185,82 @@ public final class Inkling2DSparkModel: Module {
     }
 
     /// Context K/V of draft layer `layer` for `features` [N, featureCount *
-    /// hidden] at positions `start ..< start + N`: [1, kvHeads, N, headDim].
-    public func contextKV(layer index: Int, features: MLXArray, start: Int) -> (
-        keys: MLXArray, values: MLXArray
-    ) {
+    /// hidden] at positions `start ..< start + N`: `[1, kvHeads, outCap, headDim]`
+    /// where `outCap = max(N, capacity ?? N)`. When `capacity > N` (first contiguous allocation),
+    /// writes directly into the full-capacity buffer without zero-fill or `sliceUpdate`; otherwise
+    /// returns a zero-copy strided V view and halves K/V norm+RoPE threadgroups.
+    public func contextKV(
+        layer index: Int, features: MLXArray, start: Int, capacity: Int? = nil
+    ) -> (keys: MLXArray, values: MLXArray) {
         let c = configuration
         let layer = layers[index]
         let n = features.dim(0)
+        let outCap = max(n, capacity ?? n)
         let context = mixFeatures(features, row: index, weight: layer.featureNorm.weight)
         if index < derivedLayers.count, let kvCtxQ = derivedLayers[index].kvContext {
             let kv = quantizedLinear(context, kvCtxQ)
+            let kvWidth = c.numKeyValueHeads * c.headDim
             if Self.fusedKernelsEnabled, kv.dtype == .bfloat16,
                 layer.attention.kNormContext.weight.dtype == .bfloat16,
                 c.headDim % 64 == 0, c.headDim <= 256
             {
-                let half = c.headDim / 2, totalHeads = 2 * c.numKeyValueHeads, eb = Int(eps.bitPattern)
-                let out = Self.runCached(6, n, c.numKeyValueHeads, c.headDim, eb, [
-                    kv, layer.attention.kNormContext.weight, ropeFrequencies!, MLXArray([Int32(start)]),
-                ]) {
+                let half = c.headDim / 2, eb = Int(eps.bitPattern)
+                if outCap > n {
+                    let totalHeads = 2 * c.numKeyValueHeads
+                    let out = Self.runCached(
+                        6, n, outCap, (c.numKeyValueHeads << 12) | c.headDim, eb,
+                        [
+                            kv, layer.attention.kNormContext.weight, ropeFrequencies!,
+                            MLXArray([Int32(start), Int32(outCap)]),
+                        ]
+                    ) {
+                        Self.ctxKVNormRoPEKernel.prepare(
+                            template: [
+                                ("KVH", c.numKeyValueHeads), ("HD", c.headDim), ("EPS_BITS", eb),
+                            ],
+                            grid: (n * totalHeads * half, 1, 1), threadGroup: (half, 1, 1),
+                            outputShapes: [
+                                [1, c.numKeyValueHeads, outCap, c.headDim],
+                                [1, c.numKeyValueHeads, outCap, c.headDim],
+                            ],
+                            outputDTypes: [.bfloat16, .bfloat16])
+                    }
+                    return (out[0], out[1])
+                }
+                if kv.ndim == 2, kv.dim(1) == 2 * kvWidth, kv.strides[1] == 1 {
+                    let keys = Self.runCached(27, n, c.numKeyValueHeads, c.headDim, eb, [
+                        kv, layer.attention.kNormContext.weight, ropeFrequencies!, MLXArray([Int32(start)]),
+                    ]) {
+                        Self.ctxKeyNormRoPEKernel.prepare(
+                            template: [("KVH", c.numKeyValueHeads), ("HD", c.headDim), ("EPS_BITS", eb)],
+                            grid: (n * c.numKeyValueHeads * half, 1, 1), threadGroup: (half, 1, 1),
+                            outputShapes: [[1, c.numKeyValueHeads, n, c.headDim]],
+                            outputDTypes: [.bfloat16])
+                    }[0]
+                    let values = asStrided(
+                        kv, [1, c.numKeyValueHeads, n, c.headDim],
+                        strides: [0, c.headDim, kv.strides[0], 1],
+                        offset: n == 0 ? 0 : kvWidth)
+                    return (keys, values)
+                }
+                let totalHeads = 2 * c.numKeyValueHeads
+                let out = Self.runCached(
+                    6, n, n, (c.numKeyValueHeads << 12) | c.headDim, eb,
+                    [
+                        kv, layer.attention.kNormContext.weight, ropeFrequencies!,
+                        MLXArray([Int32(start), Int32(n)]),
+                    ]
+                ) {
                     Self.ctxKVNormRoPEKernel.prepare(
-                        template: [("KVH", c.numKeyValueHeads), ("HD", c.headDim), ("EPS_BITS", eb)],
+                        template: [
+                            ("KVH", c.numKeyValueHeads), ("HD", c.headDim), ("EPS_BITS", eb),
+                        ],
                         grid: (n * totalHeads * half, 1, 1), threadGroup: (half, 1, 1),
                         outputShapes: [[1, c.numKeyValueHeads, n, c.headDim], [1, c.numKeyValueHeads, n, c.headDim]],
                         outputDTypes: [.bfloat16, .bfloat16])
                 }
                 return (out[0], out[1])
             }
-            let kvWidth = c.numKeyValueHeads * c.headDim
             var keys = kv[0..., 0 ..< kvWidth].reshaped(1, n, c.numKeyValueHeads, c.headDim)
             let values = kv[0..., kvWidth...].reshaped(1, n, c.numKeyValueHeads, c.headDim)
                 .transposed(0, 2, 1, 3)
@@ -2317,7 +2552,7 @@ public final class Inkling2DSparkModel: Module {
                     outputDTypes: [.float32, .float32, .float32])
                 : Self.sdpaPartKernel.prepare(
                     template: [("GQA", gqa), ("SPLIT_K", sk)],
-                    grid: (c.numKeyValueHeads * sk * 2 * gqa * 32, 1, 1), threadGroup: (2 * gqa * 32, 1, 1),
+                    grid: (c.numKeyValueHeads * sk * gqa * 32, 1, 1), threadGroup: (gqa * 32, 1, 1),
                     outputShapes: [
                         [c.numAttentionHeads, sk, block, c.headDim],
                         [c.numAttentionHeads, sk, block], [c.numAttentionHeads, sk, block],
@@ -2350,15 +2585,16 @@ public final class Inkling2DSparkModel: Module {
             weight: markovHead.featureNorm.weight)
     }
 
-    func markovContext(rows: MLXArray, markovFeatures: MLXArray) -> MLXArray {
+    func markovContext(rows: MLXArray, markovFeatures: MLXArray, terminal: Bool = false) -> MLXArray {
         let (batch, steps, hidden) = (rows.dim(0), rows.dim(1), rows.dim(2)), outCols = 3 * configuration.markovRank
+        let keyCols = (outCols << 1) | (terminal ? 1 : 0)
         if Self.fusedKernelsEnabled, let q = rnnContextQ8, q.fastKind == 8,
             rows.dtype == .bfloat16, markovFeatures.dtype == .bfloat16, hidden % 64 == 0, hidden > 0, steps > 0
         {
             let tgsPerB = (outCols + 3) / 4
-            return Self.runCached(24, batch, steps, hidden, outCols, [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
+            return Self.runCached(24, batch, steps, hidden, keyCols, [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
                 Self.markovContextSymQ8Kernel.prepare(
-                    template: [("H", hidden), ("C", outCols)], grid: (batch * tgsPerB * 128, 1, 1),
+                    template: [("H", hidden), ("C", outCols), ("TERMINAL", terminal)], grid: (batch * tgsPerB * 128, 1, 1),
                     threadGroup: (128, 1, 1), outputShapes: [[batch, steps, outCols]], outputDTypes: [.float32])
             }[0]
         }
@@ -2366,9 +2602,9 @@ public final class Inkling2DSparkModel: Module {
             rows.dtype == .bfloat16, markovFeatures.dtype == .bfloat16, hidden % 8 == 0, hidden > 0, steps > 0
         {
             let tgsPerB = (outCols + 3) / 4
-            return Self.runCached(10, batch, steps, hidden, outCols, [rows, markovFeatures, ctxW, rnnBias!]) {
+            return Self.runCached(10, batch, steps, hidden, keyCols, [rows, markovFeatures, ctxW, rnnBias!]) {
                 Self.markovContextKernel.prepare(
-                    template: [("H", hidden), ("C", outCols)], grid: (batch * tgsPerB * 128, 1, 1),
+                    template: [("H", hidden), ("C", outCols), ("TERMINAL", terminal)], grid: (batch * tgsPerB * 128, 1, 1),
                     threadGroup: (128, 1, 1), outputShapes: [[batch, steps, outCols]], outputDTypes: [.float32])
             }[0]
         }
@@ -2387,12 +2623,13 @@ public final class Inkling2DSparkModel: Module {
     }
 
     /// Base logits and recurrent context for the mask rows `rows` [B, S, hidden].
-    func markovPlan(rows: MLXArray, markovFeatures: MLXArray, head: Inkling2DSparkFoldedHead)
-        -> Inkling2DSparkMarkovPlan
-    {
+    func markovPlan(
+        rows: MLXArray, markovFeatures: MLXArray, head: Inkling2DSparkFoldedHead,
+        terminal: Bool = false
+    ) -> Inkling2DSparkMarkovPlan {
         let (batch, steps, hidden) = (rows.dim(0), rows.dim(1), rows.dim(2))
         let flat = rows.reshaped(batch * steps, hidden)
-        let context = markovContext(rows: rows, markovFeatures: markovFeatures)
+        let context = markovContext(rows: rows, markovFeatures: markovFeatures, terminal: terminal)
         if let certified = head.certified, flat.dtype == .bfloat16,
             batch * steps <= Inkling2DSparkCertifiedUnembed.rowLimit,
             certified.head.columns == hidden, certified.head.rows == head.unembedding.dim(0)
@@ -2540,6 +2777,64 @@ public final class Inkling2DSparkModel: Module {
         let out = raw[0..., (2 * r)...].asType(dtype)
         let next = gate * st + (1 - gate) * candidate
         return (next, tanh(out))
+    }
+
+    /// Block-chain recurrence step using zero-TG specialized kernels for the first and final steps
+    /// (pruning the unused terminal state update and cutting terminal `rnnStateW` reads by 3x).
+    func blockMarkovLatent(
+        state: inout MLXArray?, previous: MLXArray, context: MLXArray, isFirst: Bool, isLast: Bool
+    ) -> MLXArray {
+        let r = configuration.markovRank
+        let batch = previous.dim(0)
+        if isFirst {
+            if Self.fusedKernelsEnabled, r == 256, dtype == .bfloat16,
+                markovHead.tokenEmbedding.weight.dtype == .bfloat16,
+                context.dtype == .float32, let rnnStateW = rnnStateWeightBF16
+            {
+                let prev = previous.reshaped(batch).asType(.int32), tgsPerB = r / 4
+                let out = Self.runCached(25, batch, r, isLast ? 1 : 0, 0, [
+                    prev, context, markovHead.tokenEmbedding.weight, rnnStateW,
+                ]) {
+                    Self.initialMarkovKernel.prepare(
+                        template: [("R", r), ("FINAL", isLast)],
+                        grid: (batch * tgsPerB * 128, 1, 1), threadGroup: (128, 1, 1),
+                        outputShapes: [isLast ? [1] : [batch, r], [batch, r]],
+                        outputDTypes: [.bfloat16, .bfloat16])
+                }
+                state = isLast ? nil : out[0]
+                return out[1]
+            }
+            let next = markovStep(
+                state: initialMarkovState(batch: batch), previous: previous, context: context,
+                zeroState: true)
+            state = isLast ? nil : next.state
+            return next.latent
+        }
+        let currentState = state!
+        if isLast {
+            if Self.fusedKernelsEnabled, r == 256, currentState.dtype == .bfloat16,
+                dtype == .bfloat16, markovHead.tokenEmbedding.weight.dtype == .bfloat16,
+                context.dtype == .float32, let rnnStateW = rnnStateWeightBF16
+            {
+                let prev = previous.reshaped(batch).asType(.int32), tgsPerB = r / 4
+                let out = Self.runCached(26, batch, r, 0, 0, [
+                    currentState, prev, context, markovHead.tokenEmbedding.weight, rnnStateW,
+                ]) {
+                    Self.finalMarkovKernel.prepare(
+                        template: [("R", r)],
+                        grid: (batch * tgsPerB * 128, 1, 1), threadGroup: (128, 1, 1),
+                        outputShapes: [[batch, r]], outputDTypes: [.bfloat16])
+                }
+                state = nil
+                return out[0]
+            }
+            let next = markovStep(state: currentState, previous: previous, context: context)
+            state = nil
+            return next.latent
+        }
+        let next = markovStep(state: currentState, previous: previous, context: context)
+        state = next.state
+        return next.latent
     }
 
     /// Softcapped draft logits over the unpadded vocabulary [B, vocabulary].
@@ -2847,16 +3142,16 @@ public final class Inkling2DSparkModel: Module {
         let hidden = blockHidden(anchors: anchors, positions: [position], contexts: contexts)
         let plan = markovPlan(
             rows: hidden[0..., 1 ... depth, 0...], markovFeatures: markovFeatures(lastFeatures),
-            head: head)
-        var state = initialMarkovState(batch: 1)
+            head: head, terminal: true)
+        var state: MLXArray? = nil
         var previous = anchor.reshaped(1).asType(.int32)
         var drafts: [MLXArray] = []
         for step in 0 ..< depth {
-            let next = markovStep(
-                state: state, previous: previous,
-                context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1))
-            state = next.state
-            previous = draftTokens(plan: plan, step: step, latent: next.latent, head: head)
+            let latent = blockMarkovLatent(
+                state: &state, previous: previous,
+                context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
+                isFirst: step == 0, isLast: step == depth - 1)
+            previous = draftTokens(plan: plan, step: step, latent: latent, head: head)
             drafts.append(previous)
         }
         return (concatenated(drafts, axis: 0), hidden)

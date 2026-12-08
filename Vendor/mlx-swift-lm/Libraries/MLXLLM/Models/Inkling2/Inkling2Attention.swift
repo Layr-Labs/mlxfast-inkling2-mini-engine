@@ -31,6 +31,9 @@ public struct Inkling2AttentionInputs {
     /// A prompt chunk (`Inkling2Model.cbv2RecurrentPrefill`), whatever its
     /// length; false for decode steps and verify windows.
     public var isPrefill: Bool = false
+    /// Optional `[B, L, heads * headDim]` gate logits fused into the prefill
+    /// attention epilogue (`attended * sigmoid(outputGate)`).
+    public var outputGate: MLXArray? = nil
 }
 
 /// Set while `cbv2RecurrentPrefill` runs, so every attention call of a
@@ -60,6 +63,12 @@ extension Inkling2StepState {
     /// `relativeStates @ relativeProjection` in-kernel.
     var needsRelativeLogits: Bool {
         !((self as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore)
+    }
+
+    /// Whether `attend` accepts `inputs.outputGate` and guarantees the returned
+    /// tensor is already gated (fused in the prefill kernel or applied inside core).
+    var supportsFusedPrefillOutputGate: Bool {
+        (self as? Inkling2EngineStepState)?.core is Inkling2KernelAttentionCore
     }
 }
 
@@ -446,13 +455,20 @@ final class Inkling2Attention: Module {
             ).transposed(0, 2, 1, 3)
             : relativeStates
 
+        let fusePrefillGate =
+            Inkling2PrefillStep.active && state.supportsFusedPrefillOutputGate
+            && Inkling2StageFusion.active
+        let prefillGateLogits = fusePrefillGate ? (products?.gate ?? project(outputGate, x)) : nil
         let attended = state.attend(
             slot: slot,
             Inkling2AttentionInputs(
                 queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
                 relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
                 sinks: sinks, positions: state.positions, window: window, scale: scale,
-                isPrefill: Inkling2PrefillStep.active))
+                isPrefill: Inkling2PrefillStep.active, outputGate: prefillGateLogits))
+        if fusePrefillGate {
+            return project(outputProjection, attended)
+        }
         let gateLogits = products?.gate ?? project(outputGate, x)
         let gated =
             Inkling2StageFusion.outputGate(attended, gate: gateLogits)

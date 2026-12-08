@@ -1379,6 +1379,12 @@ enum Inkling2PagedAttentionMetal {
                 const int hr = kvh * GQA + pair % GQA;
                 const float2 f = ink2::sink_factors(m[r], l[r], float(sinks[ink2::io_row<TM>(b, hr, ir, QH, L)]));
                 device T* orow = out + ((size_t)(b * L + ir) * QH + hr) * D;
+                PREFILL_STORE
+            }
+        """#
+
+    /// Plain prefill epilogue store (`out[b, ir, hr, d] = T(finish_value(...))`).
+    static let prefillPlainStore = #"""
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
                     vec<T, 4> ov;
@@ -1386,7 +1392,34 @@ enum Inkling2PagedAttentionMetal {
                     for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
                     *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
-            }
+        """#
+
+    /// Fused prefill output-gate epilogue (`T(float(T(finish_value)) * sigmoid(float(gate)))`),
+    /// 0-ULP bit-identical to `prefillPlainStore` followed by `Inkling2StageFusion.outputGate`.
+    static let prefillGatedStore = #"""
+                const device T* grow = gate + int64_t(b) * gate_strides[0]
+                    + int64_t(ir) * gate_strides[1] + int64_t(hr) * D;
+                const bool vecG = (reinterpret_cast<ulong>(grow) & (sizeof(vec<T, 4>) - 1ul)) == 0ul;
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    const int off = c * 16 + fc.x;
+                    vec<T, 4> gv;
+                    if (vecG) {
+                        gv = *reinterpret_cast<const device vec<T, 4>*>(grow + off);
+                    } else {
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) gv[e] = grow[off + e];
+                    }
+                    vec<T, 4> ov;
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < 4; e++) {
+                        const float av = float(T(ink2::finish_value(o[c][r * 4 + e], f)));
+                        const float g = float(gv[e]);
+                        const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+                        ov[e] = T(av * (g < 0.0f ? s : 1.0f - s));
+                    }
+                    *reinterpret_cast<device vec<T, 4>*>(orow + off) = ov;
+                }
         """#
 
     /// Sequential kernel (prefill chunks). One threadgroup per (row, kv head,

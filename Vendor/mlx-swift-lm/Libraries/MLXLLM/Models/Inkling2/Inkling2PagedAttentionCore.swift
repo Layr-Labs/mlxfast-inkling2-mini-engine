@@ -90,6 +90,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 window: inputs.window) == .prefill
         let bucketing = bucketing
         let engine = paged.poolIdentity
+        var gateApplied = false
         let output = paged.attendWithModelKernel(
             keys: inputs.keys, values: inputs.values,
             // Prompt chunks keep the cache's write path so any chunk length can
@@ -127,10 +128,21 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 kernel: Self.kernel(
                     queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
                     dtype: keys.dtype, headDim: keys.dim(3),
-                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window))
+                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window),
+                outputGate: inputs.outputGate)
+            gateApplied = result.outputGated
             return (result.output, result.writeFence)
         }
-        return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+        var attended = output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+        if let gate = inputs.outputGate, !gateApplied {
+            attended =
+                Inkling2StageFusion.outputGate(attended, gate: gate)
+                ?? (Inkling2Fused.active
+                    ? Inkling2Fused.outputGate(attended, gate: gate)
+                    : (attended.asType(.float32) * sigmoid(gate.asType(.float32)))
+                        .asType(attended.dtype))
+        }
+        return attended
     }
 
     /// Prefill chunks run on the neural accelerators when the GPU has them:
