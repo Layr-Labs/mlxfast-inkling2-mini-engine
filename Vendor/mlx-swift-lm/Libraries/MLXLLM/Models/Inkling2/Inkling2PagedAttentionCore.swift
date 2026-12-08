@@ -131,10 +131,17 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 // Bound (unlimited outside row-limited rounds) for every batch-1 window, so
                 // one pipeline serves both.
                 liveRows: Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
-                    && !inputs.isPrefill ? Inkling2RowSkip.rows : nil)
+                    && !inputs.isPrefill ? Inkling2RowSkip.rows : nil,
+                prefillOutputGate: inputs.prefillOutputGate)
+            if let gate = inputs.prefillOutputGate, !result.prefillOutputGateApplied {
+                return (Inkling2Attention.applyOutputGate(result.output, gate: gate), result.writeFence)
+            }
             return (result.output, result.writeFence)
         }
-        return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+        if let output { return output }
+        let empty = MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+        return inputs.prefillOutputGate.map { Inkling2Attention.applyOutputGate(empty, gate: $0) }
+            ?? empty
     }
 
     /// Fused `attentionPrep` + `fused8Body` path for decode/verify steps (`L <= 4`, `KS == 4`).

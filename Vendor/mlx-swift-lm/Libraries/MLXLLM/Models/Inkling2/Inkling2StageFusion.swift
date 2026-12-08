@@ -37,6 +37,31 @@ enum Inkling2StageFusion {
 
     static let floatTypes: Set<DType> = [.bfloat16, .float16, .float32]
 
+    // Both attention paths use the same Metal sigmoid. The 16-bit gate's
+    // entire domain fits in a table without introducing any approximation.
+    nonisolated(unsafe) static let bfloatGateTable = makeGateTable(.bfloat16)
+    nonisolated(unsafe) static let halfGateTable = makeGateTable(.float16)
+
+    private static let gateTableKernel = MLXFast.metalKernel(
+        name: "inkling2_output_gate_table",
+        inputNames: [], outputNames: ["table"],
+        source: #"""
+            const uint i = thread_position_in_grid.x;
+            const float g = float(as_type<T>(ushort(i)));
+            const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+            table[i] = g < 0.0f ? s : 1.0f - s;
+            """#)
+
+    private static func makeGateTable(_ dtype: DType) -> MLXArray {
+        let count = 1 << 16
+        let launch = gateTableKernel.prepare(
+            template: [("T", dtype)], grid: (count, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[count]], outputDTypes: [.float32])
+        let table = launch([])[0]
+        eval(table)
+        return table
+    }
+
     /// What follows the convolution output `y` (in the input's dtype).
     enum Tail {
         /// `y.asType(.float32)`.

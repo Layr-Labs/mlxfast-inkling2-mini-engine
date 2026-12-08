@@ -1,3 +1,4 @@
+// Threadgroup-staged prefill GEMM derived from kshitij-hash's Yukon submission 7f69a050-c4a1-4a3c-96bd-f0ea05cc9716 (Apache 2.0).
 // Inkling 2 prefill products on the M5 neural accelerators with one fixed tile.
 import Foundation
 import MLX
@@ -54,10 +55,11 @@ enum Inkling2PrefillGEMM {
         let k = shape.last!
         let rows = x.size / k
         let n = w.dim(0)
+        let bk = k % 64 == 0 ? 64 : 32
         let launch = launches.launch(Key(n: n, k: k, rows: rows, dtype: x.dtype)) {
             kernel.prepare(
                 template: [
-                    ("T", x.dtype), ("N", n), ("K", k), ("TM", rowFragments),
+                    ("T", x.dtype), ("N", n), ("K", k), ("BK", bk), ("TM", rowFragments),
                     ("TP", columnPairs), ("WM", rowGroups), ("WN", columnGroups),
                 ],
                 grid: (
@@ -100,86 +102,148 @@ enum Inkling2PrefillGEMM {
 
     /// Rows past M read row M - 1 and columns past N read row N - 1 of `w`;
     /// neither is stored. Empty 16-row fragments are skipped.
+    /// Coalesced 128-bit `uint4` threadgroup-staged (`BK = 64` when `K % 64 == 0`,
+    /// else `BK = 32`), zero `compiler_barrier`, 0-ULP bit-identical `16x32x16` MMA order.
     static let kernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm", inputNames: ["x", "w"], outputNames: ["y"],
         source: #"""
             constexpr int SM = 16 * TM;
             constexpr int SN = 32 * TP;
+            constexpr int BM = WM * SM;
+            constexpr int BN = WN * SN;
+            constexpr int PAD = 8;
+            constexpr int LDA = BK + PAD;
+            constexpr int LDB = BK + PAD;
+            constexpr int KB = K / BK;
+
+            const uint tid = thread_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const int M = int(x_shape[0]);
-            const int r0 = int(threadgroup_position_in_grid.y) * (WM * SM) + (int(sg) / WN) * SM;
-            const int c0 = int(threadgroup_position_in_grid.x) * (WN * SN) + (int(sg) % WN) * SN;
-            if (r0 >= M || c0 >= N) return;
-            const int vf = min(TM, (M - r0 + 15) / 16);
+            const int tg_r0 = int(threadgroup_position_in_grid.y) * BM;
+            const int tg_c0 = int(threadgroup_position_in_grid.x) * BN;
+            const int sg_r0 = (int(sg) / WN) * SM;
+            const int sg_c0 = (int(sg) % WN) * SN;
+            const int r0 = tg_r0 + sg_r0;
+            const int c0 = tg_c0 + sg_c0;
+            const int vf = (r0 < M && c0 < N) ? min(TM, (M - r0 + 15) / 16) : 0;
+
+            threadgroup T as[BM * LDA];
+            threadgroup T bs[BN * LDB];
+
             const short2 fc = dg::coord(lane);
-            const device T* arow[TM * 2];
-            _Pragma("clang loop unroll(full)")
-            for (int f = 0; f < TM; f++) {
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 2; i++) {
-                    const int r = min(r0 + f * 16 + fc.y + i * 8, M - 1);
-                    arow[f * 2 + i] = x + size_t(r) * K + fc.x;
-                }
-            }
-            const device T* wrow[TP * 4];
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < TP * 2; t++) {
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 2; i++) {
-                    const int n = min(c0 + t * 16 + fc.y + i * 8, N - 1);
-                    wrow[t * 2 + i] = w + size_t(n) * K + fc.x;
-                }
-            }
+            const int a_sg_off = (sg_r0 + fc.y) * LDA + fc.x;
+            const int b_sg_off = (sg_c0 + fc.y) * LDB + fc.x;
+
             vec<float, 8> acc[TM][TP * 2];
             _Pragma("clang loop unroll(full)")
             for (int f = 0; f < TM; f++) {
                 _Pragma("clang loop unroll(full)")
                 for (int t = 0; t < TP * 2; t++) acc[f][t] = 0.0f;
             }
-            _Pragma("clang loop unroll(disable)")
-            for (int k0 = 0; k0 < K; k0 += 32) {
-                volatile int compiler_barrier;
-                vec<T, 8> a[TM][2];
-                vec<T, 8> b[TP * 2][2];
-                _Pragma("clang loop unroll(full)")
-                for (int f = 0; f < TM; f++) {
-                    if (f < vf) {
+
+            if constexpr (BK == 64) {
+                const int lr = int(tid >> 3), lc = int(tid & 7u) * 8;
+                const device T* a0 = x + size_t(min(tg_r0 + lr, M - 1)) * K + lc;
+                const device T* a1 = x + size_t(min(tg_r0 + lr + 32, M - 1)) * K + lc;
+                const device T* b0 = w + size_t(min(tg_c0 + lr, N - 1)) * K + lc;
+                const device T* b1 = w + size_t(min(tg_c0 + lr + 32, N - 1)) * K + lc;
+                const device T* b2 = w + size_t(min(tg_c0 + lr + 64, N - 1)) * K + lc;
+                const device T* b3 = w + size_t(min(tg_c0 + lr + 96, N - 1)) * K + lc;
+                _Pragma("clang loop unroll(disable)")
+                for (int kb = 0; kb < KB; kb++) {
+                    const int k0 = kb * 64;
+                    *(threadgroup uint4*)(as + lr * LDA + lc) = *(const device uint4*)(a0 + k0);
+                    *(threadgroup uint4*)(as + (lr + 32) * LDA + lc) = *(const device uint4*)(a1 + k0);
+                    *(threadgroup uint4*)(bs + lr * LDB + lc) = *(const device uint4*)(b0 + k0);
+                    *(threadgroup uint4*)(bs + (lr + 32) * LDB + lc) = *(const device uint4*)(b1 + k0);
+                    *(threadgroup uint4*)(bs + (lr + 64) * LDB + lc) = *(const device uint4*)(b2 + k0);
+                    *(threadgroup uint4*)(bs + (lr + 96) * LDB + lc) = *(const device uint4*)(b3 + k0);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (vf > 0) {
+                        const threadgroup T* acur = as + a_sg_off;
+                        const threadgroup T* bcur = bs + b_sg_off;
                         _Pragma("clang loop unroll(full)")
-                        for (int h = 0; h < 2; h++) {
+                        for (int h = 0; h < 4; h++) {
+                            vec<T, 8> b[TP * 2];
                             _Pragma("clang loop unroll(full)")
-                            for (int i = 0; i < 2; i++) {
-                                const vec<T, 4> v = *(const device vec<T, 4>*)(arow[f * 2 + i] + k0 + h * 16);
+                            for (int t = 0; t < TP * 2; t++) {
                                 _Pragma("clang loop unroll(full)")
-                                for (int j = 0; j < 4; j++) a[f][h][i * 4 + j] = v[j];
+                                for (int i = 0; i < 2; i++) {
+                                    const vec<T, 4> v = *(const threadgroup vec<T, 4>*)(bcur + (t * 16 + i * 8) * LDB + h * 16);
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int j = 0; j < 4; j++) b[t][i * 4 + j] = v[j];
+                                }
+                            }
+                            _Pragma("clang loop unroll(full)")
+                            for (int f = 0; f < TM; f++) {
+                                if (f < vf) {
+                                    vec<T, 8> a;
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int i = 0; i < 2; i++) {
+                                        const vec<T, 4> v = *(const threadgroup vec<T, 4>*)(acur + (f * 16 + i * 8) * LDA + h * 16);
+                                        _Pragma("clang loop unroll(full)")
+                                        for (int j = 0; j < 4; j++) a[i * 4 + j] = v[j];
+                                    }
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int t = 0; t < TP * 2; t += 2) {
+                                        dg::mma<T>(acc[f][t], acc[f][t + 1], a, b[t], b[t + 1]);
+                                    }
+                                }
                             }
                         }
                     }
+                    if (kb + 1 < KB) threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                _Pragma("clang loop unroll(full)")
-                for (int t = 0; t < TP * 2; t++) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int h = 0; h < 2; h++) {
+            } else {
+                const int lr = int(tid >> 2), lc = int(tid & 3u) * 8;
+                const device T* a0 = x + size_t(min(tg_r0 + lr, M - 1)) * K + lc;
+                const device T* b0 = w + size_t(min(tg_c0 + lr, N - 1)) * K + lc;
+                const device T* b1 = w + size_t(min(tg_c0 + lr + 64, N - 1)) * K + lc;
+                _Pragma("clang loop unroll(disable)")
+                for (int kb = 0; kb < KB; kb++) {
+                    const int k0 = kb * 32;
+                    *(threadgroup uint4*)(as + lr * LDA + lc) = *(const device uint4*)(a0 + k0);
+                    *(threadgroup uint4*)(bs + lr * LDB + lc) = *(const device uint4*)(b0 + k0);
+                    *(threadgroup uint4*)(bs + (lr + 64) * LDB + lc) = *(const device uint4*)(b1 + k0);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (vf > 0) {
+                        const threadgroup T* acur = as + a_sg_off;
+                        const threadgroup T* bcur = bs + b_sg_off;
                         _Pragma("clang loop unroll(full)")
-                        for (int i = 0; i < 2; i++) {
-                            const vec<T, 4> v = *(const device vec<T, 4>*)(wrow[t * 2 + i] + k0 + h * 16);
+                        for (int h = 0; h < 2; h++) {
+                            vec<T, 8> b[TP * 2];
                             _Pragma("clang loop unroll(full)")
-                            for (int j = 0; j < 4; j++) b[t][h][i * 4 + j] = v[j];
+                            for (int t = 0; t < TP * 2; t++) {
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < 2; i++) {
+                                    const vec<T, 4> v = *(const threadgroup vec<T, 4>*)(bcur + (t * 16 + i * 8) * LDB + h * 16);
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int j = 0; j < 4; j++) b[t][i * 4 + j] = v[j];
+                                }
+                            }
+                            _Pragma("clang loop unroll(full)")
+                            for (int f = 0; f < TM; f++) {
+                                if (f < vf) {
+                                    vec<T, 8> a;
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int i = 0; i < 2; i++) {
+                                        const vec<T, 4> v = *(const threadgroup vec<T, 4>*)(acur + (f * 16 + i * 8) * LDA + h * 16);
+                                        _Pragma("clang loop unroll(full)")
+                                        for (int j = 0; j < 4; j++) a[i * 4 + j] = v[j];
+                                    }
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int t = 0; t < TP * 2; t += 2) {
+                                        dg::mma<T>(acc[f][t], acc[f][t + 1], a, b[t], b[t + 1]);
+                                    }
+                                }
+                            }
                         }
                     }
+                    if (kb + 1 < KB) threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
-                _Pragma("clang loop unroll(full)")
-                for (int f = 0; f < TM; f++) {
-                    if (f < vf) {
-                        _Pragma("clang loop unroll(full)")
-                        for (int t = 0; t < TP * 2; t += 2) {
-                            _Pragma("clang loop unroll(full)")
-                            for (int h = 0; h < 2; h++) dg::mma<T>(acc[f][t], acc[f][t + 1], a[f][h], b[t][h], b[t + 1][h]);
-                        }
-                    }
-                }
-                (void)compiler_barrier;
             }
+            if (vf == 0) return;
             _Pragma("clang loop unroll(full)")
             for (int f = 0; f < TM; f++) {
                 if (f >= vf) continue;
