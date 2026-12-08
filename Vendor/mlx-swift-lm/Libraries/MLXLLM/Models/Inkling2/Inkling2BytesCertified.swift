@@ -681,6 +681,50 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         header: certifiedHeader,
         atomicOutputs: true)
 
+    /// The second greedy pass scans the survivors in one threadgroup.
+    /// Only the written prefix is read downstream, so the list needs no fill.
+    private static let compactStageTwoKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_compact_stage_two",
+        inputNames: ["hi", "tau", "inList", "inCount", "liveRows"],
+        outputNames: ["list", "count"],
+        source: """
+        const uint tid = thread_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint stride = threads_per_threadgroup.x;
+        const uint totalIn = inCount[0];
+        const int R = int(hi_shape[0]);
+        const int live = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
+        threadgroup atomic_uint kept;
+        if (tid == 0u) atomic_store_explicit(&kept, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint start = 0; start < totalIn; start += stride) {
+            const uint idx = start + tid;
+            bool keep = false;
+            if (idx < totalIn) {
+                for (int r = 0; r < live; r++) {
+                    if (hi[size_t(r) * N + idx] >= ink2_read_tau(tau[r])) {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+            const uint vote = keep ? 1u : 0u;
+            const uint total = simd_sum(vote);
+            if (total > 0u) {
+                const uint offset = simd_prefix_exclusive_sum(vote);
+                uint base = 0u;
+                if (lane == 0u) {
+                    base = atomic_fetch_add_explicit(&kept, total, memory_order_relaxed);
+                }
+                base = simd_broadcast_first(base);
+                if (keep) list[base + offset] = inList[idx];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) count[0] = atomic_load_explicit(&kept, memory_order_relaxed);
+        """,
+        header: certifiedHeader)
+
     /// Proxy bounds through 8x8 bfloat MMA tiles with LM16 constant LUT (`33 GPR` on M5M & M3U for
     /// Stage 1, 0 B spill across all R via `RB in {1, 2}` + `tgp.y`).
     private static let proxyTileKernel = MLXFast.metalKernel(
@@ -1569,11 +1613,25 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         return (out[0], out[1])
     }
 
+    private static let compactStageTwoEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STAGE2_COMPACT"] != "0"
+
     private func compact(
         _ hi: MLXArray, _ tau: MLXArray, inList: MLXArray? = nil, inCount: MLXArray? = nil,
         fromList: Bool = false, liveRows: MLXArray? = nil
     ) -> (MLXArray, MLXArray) {
         let empty = Self.emptyU32, isHi16 = hi.dtype == .uint16, hasLR = liveRows != nil
+        if Self.compactStageTwoEnabled, fromList, hi.dtype == .float32, hi.dim(0) <= 4,
+            let inList, let inCount
+        {
+            let out = Self.launch(
+                Self.compactStageTwoKernel, "compactKernel_singleGroup",
+                [hi, tau, inList, inCount, liveRows ?? Self.emptyI32],
+                template: [("N", rows), ("HAS_LIVE_ROWS", hasLR)],
+                grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rows], [1]], outputDTypes: [.uint32, .uint32])
+            return (out[0], out[1])
+        }
         let out = Self.launch(
             Self.compactKernel, "compactKernel",
             [hi, tau, inList ?? empty, inCount ?? empty, liveRows ?? Self.emptyI32],
