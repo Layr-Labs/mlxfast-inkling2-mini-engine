@@ -521,53 +521,66 @@ public final class Inkling2DSparkModel: Module {
         if (valid > 0) {
             const int row = nb + min(fm, valid - 1);
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (int g = ks; g < K / 64; g += SK) {
-                const float sc = float(scales[size_t(row) * (K / 64) + g]);
-                const float bi = float(biases[size_t(row) * (K / 64) + g]);
+            const int nGroups = K / 64;
+            if (ks < nGroups) {
+                float sc = float(scales[size_t(row) * nGroups + ks]);
+                float bi = float(biases[size_t(row) * nGroups + ks]);
                 uint2 w64 = uint2(0u);
                 uint4 w128 = uint4(0u);
-                if constexpr (BITS == 4) w64 = ((const device uint2*)wq)[size_t(row) * (K / 16) + g * 4 + int(q)];
-                else w128 = ((const device uint4*)wq)[size_t(row) * (K / 16) + g * 4 + int(q)];
-                #pragma unroll
-                for (int half_ = 0; half_ < 2; half_++) {
-                    const uint src = lane0 | (half_ ? ((q >= 2u) ? 9u : 8u) : ((q >= 2u) ? 1u : 0u));
-                    simdgroup_matrix<T, 8, 8> A0, A1, A2, A3, B0, B1, B2, B3;
-                    if constexpr (BITS == 4) {
-                        const uint wLo = simd_shuffle(w64.x, src), wHi = simd_shuffle(w64.y, src);
-                        const uint w = (q & 1u) ? wHi : wLo;
-                        A0.thread_elements()[0] = static_cast<T>(fma(sc, float(w & 0xFu), bi));
-                        A0.thread_elements()[1] = static_cast<T>(fma(sc, float((w >> 4) & 0xFu), bi));
-                        A1.thread_elements()[0] = static_cast<T>(fma(sc, float((w >> 8) & 0xFu), bi));
-                        A1.thread_elements()[1] = static_cast<T>(fma(sc, float((w >> 12) & 0xFu), bi));
-                        A2.thread_elements()[0] = static_cast<T>(fma(sc, float((w >> 16) & 0xFu), bi));
-                        A2.thread_elements()[1] = static_cast<T>(fma(sc, float((w >> 20) & 0xFu), bi));
-                        A3.thread_elements()[0] = static_cast<T>(fma(sc, float((w >> 24) & 0xFu), bi));
-                        A3.thread_elements()[1] = static_cast<T>(fma(sc, float((w >> 28) & 0xFu), bi));
-                    } else {
-                        const uint wx0 = simd_shuffle(w128.x, src), wx1 = simd_shuffle(w128.y, src);
-                        const uint wx2 = simd_shuffle(w128.z, src), wx3 = simd_shuffle(w128.w, src);
-                        const uchar4 c0 = as_type<uchar4>((q & 1u) ? wx2 : wx0);
-                        const uchar4 c1 = as_type<uchar4>((q & 1u) ? wx3 : wx1);
-                        A0.thread_elements()[0] = static_cast<T>(fma(sc, float(c0.x), bi));
-                        A0.thread_elements()[1] = static_cast<T>(fma(sc, float(c0.y), bi));
-                        A1.thread_elements()[0] = static_cast<T>(fma(sc, float(c0.z), bi));
-                        A1.thread_elements()[1] = static_cast<T>(fma(sc, float(c0.w), bi));
-                        A2.thread_elements()[0] = static_cast<T>(fma(sc, float(c1.x), bi));
-                        A2.thread_elements()[1] = static_cast<T>(fma(sc, float(c1.y), bi));
-                        A3.thread_elements()[0] = static_cast<T>(fma(sc, float(c1.z), bi));
-                        A3.thread_elements()[1] = static_cast<T>(fma(sc, float(c1.w), bi));
+                if constexpr (BITS == 4) w64 = ((const device uint2*)wq)[size_t(row) * (K / 16) + ks * 4 + int(q)];
+                else w128 = ((const device uint4*)wq)[size_t(row) * (K / 16) + ks * 4 + int(q)];
+                for (int g = ks; g < nGroups; g += SK) {
+                    float nSc = 0.0f, nBi = 0.0f;
+                    uint2 nW64 = uint2(0u);
+                    uint4 nW128 = uint4(0u);
+                    if (g + SK < nGroups) {
+                        nSc = float(scales[size_t(row) * nGroups + g + SK]);
+                        nBi = float(biases[size_t(row) * nGroups + g + SK]);
+                        if constexpr (BITS == 4) nW64 = ((const device uint2*)wq)[size_t(row) * (K / 16) + (g + SK) * 4 + int(q)];
+                        else nW128 = ((const device uint4*)wq)[size_t(row) * (K / 16) + (g + SK) * 4 + int(q)];
                     }
-                    const int kx = (g * 2 + half_) * 32 + (fm / 2) * 8;
-                    const uint4 u = *((const device uint4*)(x + xo0 + kx));
-                    const uint4 v = *((const device uint4*)(x + xo1 + kx));
-                    B0.thread_elements()[0] = as_type<T>(ushort(u.x >> sh)); B0.thread_elements()[1] = as_type<T>(ushort(v.x >> sh));
-                    B1.thread_elements()[0] = as_type<T>(ushort(u.y >> sh)); B1.thread_elements()[1] = as_type<T>(ushort(v.y >> sh));
-                    B2.thread_elements()[0] = as_type<T>(ushort(u.z >> sh)); B2.thread_elements()[1] = as_type<T>(ushort(v.z >> sh));
-                    B3.thread_elements()[0] = as_type<T>(ushort(u.w >> sh)); B3.thread_elements()[1] = as_type<T>(ushort(v.w >> sh));
-                    simdgroup_multiply_accumulate(acc, A0, B0, acc);
-                    simdgroup_multiply_accumulate(acc, A1, B1, acc);
-                    simdgroup_multiply_accumulate(acc, A2, B2, acc);
-                    simdgroup_multiply_accumulate(acc, A3, B3, acc);
+                    #pragma unroll
+                    for (int half_ = 0; half_ < 2; half_++) {
+                        const uint src = lane0 | (half_ ? ((q >= 2u) ? 9u : 8u) : ((q >= 2u) ? 1u : 0u));
+                        simdgroup_matrix<T, 8, 8> A0, A1, A2, A3, B0, B1, B2, B3;
+                        if constexpr (BITS == 4) {
+                            const uint wLo = simd_shuffle(w64.x, src), wHi = simd_shuffle(w64.y, src);
+                            const uint w = (q & 1u) ? wHi : wLo;
+                            A0.thread_elements()[0] = static_cast<T>(fma(sc, float(w & 0xFu), bi));
+                            A0.thread_elements()[1] = static_cast<T>(fma(sc, float((w >> 4) & 0xFu), bi));
+                            A1.thread_elements()[0] = static_cast<T>(fma(sc, float((w >> 8) & 0xFu), bi));
+                            A1.thread_elements()[1] = static_cast<T>(fma(sc, float((w >> 12) & 0xFu), bi));
+                            A2.thread_elements()[0] = static_cast<T>(fma(sc, float((w >> 16) & 0xFu), bi));
+                            A2.thread_elements()[1] = static_cast<T>(fma(sc, float((w >> 20) & 0xFu), bi));
+                            A3.thread_elements()[0] = static_cast<T>(fma(sc, float((w >> 24) & 0xFu), bi));
+                            A3.thread_elements()[1] = static_cast<T>(fma(sc, float((w >> 28) & 0xFu), bi));
+                        } else {
+                            const uint wx0 = simd_shuffle(w128.x, src), wx1 = simd_shuffle(w128.y, src);
+                            const uint wx2 = simd_shuffle(w128.z, src), wx3 = simd_shuffle(w128.w, src);
+                            const uchar4 c0 = as_type<uchar4>((q & 1u) ? wx2 : wx0);
+                            const uchar4 c1 = as_type<uchar4>((q & 1u) ? wx3 : wx1);
+                            A0.thread_elements()[0] = static_cast<T>(fma(sc, float(c0.x), bi));
+                            A0.thread_elements()[1] = static_cast<T>(fma(sc, float(c0.y), bi));
+                            A1.thread_elements()[0] = static_cast<T>(fma(sc, float(c0.z), bi));
+                            A1.thread_elements()[1] = static_cast<T>(fma(sc, float(c0.w), bi));
+                            A2.thread_elements()[0] = static_cast<T>(fma(sc, float(c1.x), bi));
+                            A2.thread_elements()[1] = static_cast<T>(fma(sc, float(c1.y), bi));
+                            A3.thread_elements()[0] = static_cast<T>(fma(sc, float(c1.z), bi));
+                            A3.thread_elements()[1] = static_cast<T>(fma(sc, float(c1.w), bi));
+                        }
+                        const int kx = (g * 2 + half_) * 32 + (fm / 2) * 8;
+                        const uint4 u = *((const device uint4*)(x + xo0 + kx));
+                        const uint4 v = *((const device uint4*)(x + xo1 + kx));
+                        B0.thread_elements()[0] = as_type<T>(ushort(u.x >> sh)); B0.thread_elements()[1] = as_type<T>(ushort(v.x >> sh));
+                        B1.thread_elements()[0] = as_type<T>(ushort(u.y >> sh)); B1.thread_elements()[1] = as_type<T>(ushort(v.y >> sh));
+                        B2.thread_elements()[0] = as_type<T>(ushort(u.z >> sh)); B2.thread_elements()[1] = as_type<T>(ushort(v.z >> sh));
+                        B3.thread_elements()[0] = as_type<T>(ushort(u.w >> sh)); B3.thread_elements()[1] = as_type<T>(ushort(v.w >> sh));
+                        simdgroup_multiply_accumulate(acc, A0, B0, acc);
+                        simdgroup_multiply_accumulate(acc, A1, B1, acc);
+                        simdgroup_multiply_accumulate(acc, A2, B2, acc);
+                        simdgroup_multiply_accumulate(acc, A3, B3, acc);
+                    }
+                    sc = nSc; bi = nBi; w64 = nW64; w128 = nW128;
                 }
             }
             if constexpr (SK == 1) {
@@ -1038,8 +1051,8 @@ public final class Inkling2DSparkModel: Module {
         #undef TRIM_OUT
         """)
 
-    /// FlashDecoding Stage 2 merge: combines `SPLIT_K` splits for any `Q_ROWS` (`1 ... 8`)
-    /// and writes `[1, Q_ROWS, QH * D]` directly in post-transpose layout ready for `oProj`.
+    /// FlashDecoding Stage 2 merge: 1 simdgroup (32 threads) per `(tok, qh)` with
+    /// SIMD-shuffle split weights (128x fewer `exp()` calls) and coalesced `float4` loads.
     private static let sdpaMergeKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_sdpa_merge",
         inputNames: ["pOut", "pMax", "pSum"],
@@ -1047,33 +1060,48 @@ public final class Inkling2DSparkModel: Module {
         source: """
             constexpr int D = 128;
             const uint Q_ROWS = uint(pMax_shape[2]);
-            const uint gid = thread_position_in_grid.x;
-            const uint total = Q_ROWS * uint(QH * D);
-            if (gid >= total) {
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint qh = tg % uint(QH);
+            const uint tok = tg / uint(QH);
+            if (tok >= Q_ROWS) {
                 return;
             }
-            const uint d = gid % uint(D);
-            const uint qh = (gid / uint(D)) % uint(QH);
-            const uint tok = gid / uint(QH * D);
-            float mMax = -INFINITY;
-            #pragma unroll
-            for (int sp = 0; sp < SPLIT_K; sp++) {
-                const float m = pMax[size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok];
-                mMax = max(mMax, m);
+            float myM = -INFINITY;
+            float myL = 0.0f;
+            if (lane < uint(SPLIT_K)) {
+                const size_t sIdx = size_t(qh * uint(SPLIT_K) + lane) * Q_ROWS + tok;
+                myM = pMax[sIdx];
+                myL = pSum[sIdx];
             }
+            const float mMax = simd_max(myM);
+            const float myW = (lane < uint(SPLIT_K) && myL > 0.0f) ? exp(myM - mMax) : 0.0f;
             float lTot = 0.0f;
-            float acc = 0.0f;
+            float4 acc = float4(0.0f);
+            const uint d4 = lane * 4u;
             #pragma unroll
             for (int sp = 0; sp < SPLIT_K; sp++) {
-                const size_t sIdx = size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok;
-                const float l = pSum[sIdx];
+                const float l = simd_shuffle(myL, ushort(sp));
+                const float w = simd_shuffle(myW, ushort(sp));
                 if (l > 0.0f) {
-                    const float w = exp(pMax[sIdx] - mMax);
+                    const size_t sIdx = size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok;
                     lTot = fma(l, w, lTot);
-                    acc = fma(pOut[sIdx * uint(D) + d], w, acc);
+                    const float4 v = *((const device float4*)(pOut + sIdx * uint(D) + d4));
+                    acc = fma(v, float4(w), acc);
                 }
             }
-            out[gid] = static_cast<bfloat16_t>(lTot > 0.0f ? (acc / lTot) : 0.0f);
+            const size_t outBase = (size_t(tok) * uint(QH) + qh) * uint(D) + d4;
+            if (lTot > 0.0f) {
+                out[outBase + 0] = static_cast<bfloat16_t>(acc.x / lTot);
+                out[outBase + 1] = static_cast<bfloat16_t>(acc.y / lTot);
+                out[outBase + 2] = static_cast<bfloat16_t>(acc.z / lTot);
+                out[outBase + 3] = static_cast<bfloat16_t>(acc.w / lTot);
+            } else {
+                out[outBase + 0] = static_cast<bfloat16_t>(0.0f);
+                out[outBase + 1] = static_cast<bfloat16_t>(0.0f);
+                out[outBase + 2] = static_cast<bfloat16_t>(0.0f);
+                out[outBase + 3] = static_cast<bfloat16_t>(0.0f);
+            }
             """)
 
     /// Fused native-BF16 Markov context: `bias + feat @ featW^T + rows @ rowW^T` -> `[B, S, C]` fp32.
@@ -1986,11 +2014,10 @@ public final class Inkling2DSparkModel: Module {
                     ],
                     outputDTypes: [.float32, .float32, .float32])
             }
-            let mergeTotal = qRows * c.numAttentionHeads * c.headDim
             let attendedFlat = Self.runCached(9, qRows, c.numAttentionHeads, c.headDim, sk, part) {
                 Self.sdpaMergeKernel.prepare(
                     template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk)],
-                    grid: ((mergeTotal + 127) / 128 * 128, 1, 1), threadGroup: (128, 1, 1),
+                    grid: (qRows * c.numAttentionHeads * 32, 1, 1), threadGroup: (32, 1, 1),
                     outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
                     outputDTypes: [.bfloat16])
             }[0]
