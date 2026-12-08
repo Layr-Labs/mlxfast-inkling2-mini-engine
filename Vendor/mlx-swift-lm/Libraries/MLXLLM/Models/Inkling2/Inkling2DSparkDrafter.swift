@@ -1115,10 +1115,16 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 
         let targets = targetTokens.reshaped([1, n]).asType(.int32)
         let drafts = draftTokens.reshaped([1, k]).asType(.int32)
-        let match = equal(drafts, targets[0..., 0 ..< k]).asType(.int32)
-        let accepted = cumprod(match, axis: 1).sum().asType(.int32)
-        let carrySlot = accepted.reshaped([1, 1])
-        let seedToken = maximum(takeAlong(targets, carrySlot, axis: 1), MLXArray(Int32(0)))
+        let accepted: MLXArray
+        let seedToken: MLXArray
+        if Inkling2DSparkModel.fusedKernelsEnabled {
+            (accepted, seedToken) = model.speculateAnchor(drafts: drafts, targets: targets)
+        } else {
+            let match = equal(drafts, targets[0..., 0 ..< k]).asType(.int32)
+            accepted = cumprod(match, axis: 1).sum().asType(.int32)
+            let carrySlot = accepted.reshaped([1, 1])
+            seedToken = maximum(takeAlong(targets, carrySlot, axis: 1), MLXArray(Int32(0)))
+        }
         let anchor = target.dsparkNormedEmbedding(seedToken).reshaped(1, c.hiddenSize)
         let features = targetHidden[0, 0 ..< n, 0...]
         let depth = min(max(draftDepth, 1), draftLimit)
