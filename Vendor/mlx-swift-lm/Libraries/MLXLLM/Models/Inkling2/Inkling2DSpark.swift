@@ -1228,19 +1228,22 @@ public final class Inkling2DSparkModel: Module {
         """, mutableInputs: ["k0", "v0", "k1", "v1", "k2", "v2"])
 
     /// Fused native-BF16 Markov context: `bias + feat @ featW^T + rows @ rowW^T` -> `[B, S, C]` fp32.
+    /// Single-read over `ctxW` for any `S_CONST in 1...8`; `PRUNE_LAST` skips unused final-step gate/cand (`c < 2R`).
     private static let markovContextKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_markov_context",
         inputNames: ["rows", "feat", "ctxW", "bias"],
         outputNames: ["out"],
         source: """
-    constexpr uint H8 = uint(H / 8);
-    const uint S = uint(rows_shape[1]), sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    constexpr uint H8 = uint(H / 8), R = uint(C / 3);
+    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint tg = threadgroup_position_in_grid.x, tgsPerB = (uint(C) + 3u) >> 2;
     const uint b = tg / tgsPerB, c = (tg % tgsPerB) * 4u + sg;
     if (c >= uint(C)) return;
+    const uint nSteps = (PRUNE_LAST && c < 2u * R) ? uint(S_CONST - 1) : uint(S_CONST);
+    if (nSteps == 0u) return;
     const device uint4* rw4 = (const device uint4*)(ctxW + size_t(c) * uint(2 * H)), *fw4 = rw4 + H8;
     const device uint4* f4 = (const device uint4*)(feat + size_t(b) * uint(H));
-    const device uint4* r4 = (const device uint4*)(rows + size_t(b) * S * uint(H));
+    const device uint4* r4 = (const device uint4*)(rows + size_t(b) * uint(S_CONST) * uint(H));
     float fAcc = 0.0f;
     for (uint i = lane; i < H8; i += 32u) {
         float4 w0, w1, x0, x1;
@@ -1248,46 +1251,37 @@ public final class Inkling2DSparkModel: Module {
         fAcc += dot(w0, x0) + dot(w1, x1);
     }
     const float baseVal = bias[c] + simd_sum(fAcc);
-    if (S == 2u) {
-        float a0 = 0.0f, a1 = 0.0f;
-        for (uint i = lane; i < H8; i += 32u) {
-            float4 w0, w1, x0, x1;
-            dspark_u4_bf16(rw4[i], w0, w1);
-            dspark_u4_bf16(r4[i], x0, x1); a0 += dot(w0, x0) + dot(w1, x1);
-            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 += dot(w0, x0) + dot(w1, x1);
-        }
-        const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1);
-        if (lane == 0u) { const size_t ob = size_t(b) * 2u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; }
-    } else if (S == 3u) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-        for (uint i = lane; i < H8; i += 32u) {
-            float4 w0, w1, x0, x1;
-            dspark_u4_bf16(rw4[i], w0, w1);
-            dspark_u4_bf16(r4[i], x0, x1); a0 += dot(w0, x0) + dot(w1, x1);
-            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 += dot(w0, x0) + dot(w1, x1);
-            dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 += dot(w0, x0) + dot(w1, x1);
-        }
-        const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2);
-        if (lane == 0u) { const size_t ob = size_t(b) * 3u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; }
-    } else {
-        for (uint s = 0u; s < S; s++) {
-            float a0 = 0.0f;
-            for (uint i = lane; i < H8; i += 32u) {
-                float4 w0, w1, x0, x1;
-                dspark_u4_bf16(rw4[i], w0, w1);
-                dspark_u4_bf16(r4[size_t(s) * H8 + i], x0, x1); a0 += dot(w0, x0) + dot(w1, x1);
+    float acc[S_CONST];
+    #pragma unroll
+    for (int s = 0; s < S_CONST; s++) acc[s] = 0.0f;
+    for (uint i = lane; i < H8; i += 32u) {
+        float4 w0, w1, x0, x1;
+        dspark_u4_bf16(rw4[i], w0, w1);
+        #pragma unroll
+        for (int s = 0; s < S_CONST; s++) {
+            if (uint(s) < nSteps) {
+                dspark_u4_bf16(r4[size_t(s) * H8 + i], x0, x1);
+                acc[s] += dot(w0, x0) + dot(w1, x1);
             }
-            const float v0 = baseVal + simd_sum(a0);
-            if (lane == 0u) out[(size_t(b) * S + s) * uint(C) + c] = v0;
+        }
+    }
+    const size_t ob = size_t(b) * uint(S_CONST) * uint(C) + c;
+    #pragma unroll
+    for (int s = 0; s < S_CONST; s++) {
+        if (uint(s) < nSteps) {
+            const float v = baseVal + simd_sum(acc[s]);
+            if (lane == 0u) out[ob + size_t(s) * uint(C)] = v;
         }
     }
     """,
         header: metalHeader)
 
-    /// Fused Markov GRU step (`ZERO_STATE` skips state read and halves `rnnStateW` DRAM on step 0).
+    /// Fused Markov GRU step (`ZERO_STATE` halves `rnnStateW` on step 0; `TERMINAL` skips unused
+    /// `nextState` & reads only 1/3 of `rnnStateW` on final step; `HAS_GATE` exits early on dead steps).
     private static let markovGruKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_markov_gru", inputNames: ["state", "previous", "context", "tokenEmb", "rnnStateW"], outputNames: ["nextState", "latent"],
+        name: "inkling2_dspark_markov_gru", inputNames: ["state", "previous", "context", "tokenEmb", "rnnStateW", "gate"], outputNames: ["nextState", "latent"],
         source: """
+    if (HAS_GATE && gate[1] == 0.0f) return;
     constexpr uint R8 = uint(R / 8), K8 = uint(2 * R / 8), TGS = uint(R / 4);
     const uint tg = threadgroup_position_in_grid.x, b = tg / TGS, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup, c = (tg % TGS) * 4u + sg;
     const int tok = previous[b]; float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
@@ -1296,8 +1290,10 @@ public final class Inkling2DSparkModel: Module {
         if (tid < R8) { float4 a, d; dspark_u4_bf16(((const device uint4*)(tokenEmb + size_t(tok) * uint(R)))[tid], a, d); inp[2u * tid] = a; inp[2u * tid + 1u] = d; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float4 x0 = inp[2u * lane], x1 = inp[2u * lane + 1u]; float4 w0, w1;
-        dspark_u4_bf16(((const device uint4*)(rnnStateW + size_t(c) * uint(2 * R) + uint(R)))[lane], w0, w1); a0 = dot(x0, w0) + dot(x1, w1);
-        dspark_u4_bf16(((const device uint4*)(rnnStateW + size_t(c + uint(R)) * uint(2 * R) + uint(R)))[lane], w0, w1); a1 = dot(x0, w0) + dot(x1, w1);
+        if constexpr (!TERMINAL) {
+            dspark_u4_bf16(((const device uint4*)(rnnStateW + size_t(c) * uint(2 * R) + uint(R)))[lane], w0, w1); a0 = dot(x0, w0) + dot(x1, w1);
+            dspark_u4_bf16(((const device uint4*)(rnnStateW + size_t(c + uint(R)) * uint(2 * R) + uint(R)))[lane], w0, w1); a1 = dot(x0, w0) + dot(x1, w1);
+        }
         dspark_u4_bf16(((const device uint4*)(rnnStateW + size_t(c + uint(2 * R)) * uint(2 * R) + uint(R)))[lane], w0, w1); a2 = dot(x0, w0) + dot(x1, w1);
     } else {
         threadgroup float4 inp[2 * R / 4];
@@ -1307,30 +1303,40 @@ public final class Inkling2DSparkModel: Module {
         const device uint4 *r0 = (const device uint4*)(rnnStateW + size_t(c) * uint(2 * R)), *r1 = (const device uint4*)(rnnStateW + size_t(c + uint(R)) * uint(2 * R)), *r2 = (const device uint4*)(rnnStateW + size_t(c + uint(2 * R)) * uint(2 * R));
         for (uint i = lane; i < K8; i += 32u) {
             const float4 x0 = inp[2u * i], x1 = inp[2u * i + 1u]; float4 w0, w1;
-            dspark_u4_bf16(r0[i], w0, w1); a0 += dot(x0, w0) + dot(x1, w1);
-            dspark_u4_bf16(r1[i], w0, w1); a1 += dot(x0, w0) + dot(x1, w1);
+            if constexpr (!TERMINAL) {
+                dspark_u4_bf16(r0[i], w0, w1); a0 += dot(x0, w0) + dot(x1, w1);
+                dspark_u4_bf16(r1[i], w0, w1); a1 += dot(x0, w0) + dot(x1, w1);
+            }
             dspark_u4_bf16(r2[i], w0, w1); a2 += dot(x0, w0) + dot(x1, w1);
         }
     }
     const size_t cb = size_t(b) * uint(3 * R) + c;
-    const float acc0 = context[cb] + simd_sum(a0), acc1 = context[cb + uint(R)] + simd_sum(a1), acc2 = context[cb + uint(2 * R)] + simd_sum(a2);
-    if (lane == 0u) {
-        const float g_in = float(static_cast<bfloat16_t>(acc0)), y = 1.0f / (1.0f + exp(abs(g_in))), gate = float(static_cast<bfloat16_t>(g_in < 0.0f ? y : 1.0f - y));
-        const float cand = float(static_cast<bfloat16_t>(tanh(float(static_cast<bfloat16_t>(acc1))))), sold = ZERO_STATE ? 0.0f : float(state[size_t(b) * uint(R) + c]);
-        nextState[size_t(b) * uint(R) + c] = static_cast<bfloat16_t>(gate * sold + (1.0f - gate) * cand);
-        latent[size_t(b) * uint(R) + c] = static_cast<bfloat16_t>(tanh(float(static_cast<bfloat16_t>(acc2))));
+    const float acc2 = context[cb + uint(2 * R)] + simd_sum(a2);
+    if constexpr (!TERMINAL) {
+        const float acc0 = context[cb] + simd_sum(a0), acc1 = context[cb + uint(R)] + simd_sum(a1);
+        if (lane == 0u) {
+            const float g_in = float(static_cast<bfloat16_t>(acc0)), y = 1.0f / (1.0f + exp(abs(g_in))), gateV = float(static_cast<bfloat16_t>(g_in < 0.0f ? y : 1.0f - y));
+            const float cand = float(static_cast<bfloat16_t>(tanh(float(static_cast<bfloat16_t>(acc1))))), sold = ZERO_STATE ? 0.0f : float(state[size_t(b) * uint(R) + c]);
+            nextState[size_t(b) * uint(R) + c] = static_cast<bfloat16_t>(gateV * sold + (1.0f - gateV) * cand);
+            latent[size_t(b) * uint(R) + c] = static_cast<bfloat16_t>(tanh(float(static_cast<bfloat16_t>(acc2))));
+        }
+    } else {
+        if (lane == 0u) {
+            latent[size_t(b) * uint(R) + c] = static_cast<bfloat16_t>(tanh(float(static_cast<bfloat16_t>(acc2))));
+        }
     }
     """, header: metalHeader)
 
     /// Fused Stage-1 Q4/Q8/BF16 `foldWeight` dot + `base` + `foldBias` + per-TG top-`OUT_PER_TG`
     /// over `0 ..< V` (`R = 256`, `group_size = 64`), `TM = 4`. When `OUT_PER_TG > 1` (exact top-K
     /// refinement), uses 4 KB-page strided quads (32 rows/TG/wave, spreading top-16K BPE tokens
-    /// across all TGs) and per-SG top-2 -> per-TG top-4 distinct candidates.
+    /// across all TGs) and per-SG top-2 -> per-TG top-4 distinct candidates. `HAS_GATE` exits early.
     private static let foldArgmaxPartKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_fold_argmax_part",
-        inputNames: ["base", "latent", "foldBias", "foldW", "foldScales", "foldBiases"],
+        inputNames: ["base", "latent", "foldBias", "foldW", "foldScales", "foldBiases", "gate"],
         outputNames: ["partVal", "partIdx"],
         source: """
+        if (HAS_GATE && gate[1] == 0.0f) return;
         constexpr uint SG_PER_TG = 8u;
         const uint tg = threadgroup_position_in_grid.x, b = tg / uint(GROUPS), gIdx = tg % uint(GROUPS);
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup;
@@ -1553,7 +1559,29 @@ public final class Inkling2DSparkModel: Module {
         header: metalHeader)
 
     private static let rowSkipTopKKernel: MLXFast.MLXFastKernel = {
-        var source = exactTopKArgmaxSource
+        let earlyExitHeader = """
+            if (HAS_GATE && gateIn[1] == 0.0f) {
+                if (thread_index_in_threadgroup == 0u) {
+                    const uint b0 = threadgroup_position_in_grid.x;
+                    const int minR = int(gateParams[7]);
+                    const int prevR = max(minR, int(gateIn[2] + 0.5f));
+                    if constexpr (APPEND_PREV == 0) { token[b0] = 0; }
+                    else if constexpr (APPEND_PREV == 1) { token[2u * b0] = prev0[b0]; token[2u * b0 + 1u] = 0; }
+                    else { token[3u * b0] = prev0[b0]; token[3u * b0 + 1u] = prev1[b0]; token[3u * b0 + 2u] = 0; }
+                    probability[b0] = 0.0f;
+                    rowCount[b0] = prevR;
+                    if constexpr (!IS_LAST) {
+                        gateOut[0] = gateIn[0];
+                        gateOut[1] = 0.0f;
+                        gateOut[2] = float(prevR);
+                        gateOut[3] = 0.0f;
+                    }
+                }
+                return;
+            }
+
+            """
+        var source = earlyExitHeader + exactTopKArgmaxSource
         source = source.replacingOccurrences(
             of: "threadgroup uint smIdx[NSG * PER_SG], candTok[K_LIM];",
             with: """
@@ -1587,14 +1615,28 @@ public final class Inkling2DSparkModel: Module {
             mass = simd_sum(mass);
             if (lane == 0u) {
                 const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
+                const int minR = int(gateParams[7]);
+                const float prevCumP = (STEP_IDX == 0) ? 1.0f : gateIn[0];
+                const int prevR = (STEP_IDX == 0) ? minR : max(minR, int(gateIn[2] + 0.5f));
+                const bool prevKept = (STEP_IDX == 0) ? true : (gateIn[3] > 0.5f);
+                const float newP = prevCumP * p;
+                const bool keepThis = prevKept && ((newP >= gateParams[STEP_IDX]) || (STEP_IDX + 2 <= minR));
+                const int bestR = keepThis ? (STEP_IDX + 2) : prevR;
                 probability[b] = p;
-                rowCount[b] = previousProbability[b] * p < rowSkipParams[1] ? 2 : 3;
+                rowCount[b] = bestR;
+                if constexpr (!IS_LAST) {
+                    const bool aliveNext = keepThis && ((newP >= gateParams[STEP_IDX + 1]) || (STEP_IDX + 3 <= minR));
+                    gateOut[0] = newP;
+                    gateOut[1] = EARLY_EXIT ? (aliveNext ? 1.0f : 0.0f) : 1.0f;
+                    gateOut[2] = float(bestR);
+                    gateOut[3] = keepThis ? 1.0f : 0.0f;
+                }
             }
             """)
         var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
         inputs.append(contentsOf: ["foldWeight", "latent", "foldBias", "tokenMap", "prev0", "prev1"])
-        inputs.append(contentsOf: ["previousProbability", "rowSkipParams"])
-        let outputs: [String] = ["token", "probability", "rowCount"]
+        inputs.append(contentsOf: ["gateIn", "gateParams", "rowSkipParams"])
+        let outputs: [String] = ["token", "probability", "rowCount", "gateOut"]
         return MLXFast.metalKernel(
             name: "inkling2_dspark_exact_topk_row_limit", inputNames: inputs,
             outputNames: outputs, source: source, header: metalHeader)
@@ -2264,16 +2306,18 @@ public final class Inkling2DSparkModel: Module {
             weight: markovHead.featureNorm.weight)
     }
 
-    func markovContext(rows: MLXArray, markovFeatures: MLXArray) -> MLXArray {
+    func markovContext(rows: MLXArray, markovFeatures: MLXArray, pruneLast: Bool = false) -> MLXArray {
         let (batch, steps, hidden) = (rows.dim(0), rows.dim(1), rows.dim(2)), outCols = 3 * configuration.markovRank
         if Self.fusedKernelsEnabled, let ctxW = rnnContextWeightBF16,
-            rows.dtype == .bfloat16, markovFeatures.dtype == .bfloat16, hidden % 8 == 0, hidden > 0, steps > 0
+            rows.dtype == .bfloat16, markovFeatures.dtype == .bfloat16, hidden % 8 == 0, hidden > 0, steps > 0, steps <= 8
         {
             let tgsPerB = (outCols + 3) / 4
-            return Self.runCached(10, batch, steps, hidden, outCols, [rows, markovFeatures, ctxW, rnnBias!]) {
+            let prune = pruneLast && outCols == 3 * configuration.markovRank
+            return Self.runCached(10, batch, (steps << 1) | (prune ? 1 : 0), hidden, outCols, [rows, markovFeatures, ctxW, rnnBias!]) {
                 Self.markovContextKernel.prepare(
-                    template: [("H", hidden), ("C", outCols)], grid: (batch * tgsPerB * 128, 1, 1),
-                    threadGroup: (128, 1, 1), outputShapes: [[batch, steps, outCols]], outputDTypes: [.float32])
+                    template: [("H", hidden), ("C", outCols), ("S_CONST", steps), ("PRUNE_LAST", prune)],
+                    grid: (batch * tgsPerB * 128, 1, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[batch, steps, outCols]], outputDTypes: [.float32])
             }[0]
         }
         if let rowW = rnnRowWeight, let featW = rnnFeatWeight {
@@ -2291,12 +2335,13 @@ public final class Inkling2DSparkModel: Module {
     }
 
     /// Base logits and recurrent context for the mask rows `rows` [B, S, hidden].
-    func markovPlan(rows: MLXArray, markovFeatures: MLXArray, head: Inkling2DSparkFoldedHead)
-        -> Inkling2DSparkMarkovPlan
-    {
+    func markovPlan(
+        rows: MLXArray, markovFeatures: MLXArray, head: Inkling2DSparkFoldedHead,
+        pruneLast: Bool = false
+    ) -> Inkling2DSparkMarkovPlan {
         let (batch, steps, hidden) = (rows.dim(0), rows.dim(1), rows.dim(2))
         let flat = rows.reshaped(batch * steps, hidden)
-        let context = markovContext(rows: rows, markovFeatures: markovFeatures)
+        let context = markovContext(rows: rows, markovFeatures: markovFeatures, pruneLast: pruneLast)
         if let certified = head.certified, flat.dtype == .bfloat16,
             batch * steps <= Inkling2DSparkCertifiedUnembed.rowLimit,
             certified.head.columns == hidden, certified.head.rows == head.unembedding.dim(0)
@@ -2412,9 +2457,12 @@ public final class Inkling2DSparkModel: Module {
     }
 
     /// One recurrence step for every row: returns the new state [B, r] and
-    /// the latent [B, r]. Set `zeroState = true` on step 0 to skip state reads.
+    /// the latent [B, r]. Set `zeroState = true` on step 0 to skip state reads,
+    /// `terminal = true` on the final step to skip unused `nextState` (1/3 DRAM),
+    /// and `gate` for GPU early-exit on dead steps.
     func markovStep(
-        state: MLXArray, previous: MLXArray, context: MLXArray, zeroState: Bool = false
+        state: MLXArray, previous: MLXArray, context: MLXArray, zeroState: Bool = false,
+        terminal: Bool = false, gate: MLXArray? = nil
     ) -> (state: MLXArray, latent: MLXArray) {
         let r = configuration.markovRank
         let batch = zeroState ? previous.dim(0) : state.dim(0)
@@ -2424,13 +2472,20 @@ public final class Inkling2DSparkModel: Module {
         {
             let prev = previous.reshaped(batch).asType(.int32), tgsPerB = r / 4
             let stateIn = zeroState ? rnnStateW : state
-            let out = Self.runCached(zeroState ? 23 : 11, batch, r, zeroState ? 1 : 0, 0, [
-                stateIn, prev, context, markovHead.tokenEmbedding.weight, rnnStateW,
+            let hasGate = gate != nil
+            let gateIn = gate ?? Inkling2RowSkip.dummyGate
+            let flags = (zeroState ? 1 : 0) | (terminal ? 2 : 0) | (hasGate ? 4 : 0)
+            let out = Self.runCached(zeroState ? 23 : 11, batch, r, flags, 0, [
+                stateIn, prev, context, markovHead.tokenEmbedding.weight, rnnStateW, gateIn,
             ]) {
                 Self.markovGruKernel.prepare(
-                    template: [("R", r), ("ZERO_STATE", zeroState)],
+                    template: [
+                        ("R", r), ("ZERO_STATE", zeroState), ("TERMINAL", terminal),
+                        ("HAS_GATE", hasGate),
+                    ],
                     grid: (batch * tgsPerB * 128, 1, 1), threadGroup: (128, 1, 1),
-                    outputShapes: [[batch, r], [batch, r]], outputDTypes: [.bfloat16, .bfloat16])
+                    outputShapes: [terminal ? [1] : [batch, r], [batch, r]],
+                    outputDTypes: [.bfloat16, .bfloat16])
             }
             return (out[0], out[1])
         }
@@ -2529,12 +2584,12 @@ public final class Inkling2DSparkModel: Module {
                 let outPerTg = 4, totalCands = groups * outPerTg
                 let part = Self.runCached(
                     12, batch, vocabCount, nPad, (groups << 12) | (bits << 4) | outPerTg,
-                    [base, latent, biasInput, wInput, sInput, bInput]
+                    [base, latent, biasInput, wInput, sInput, bInput, Inkling2RowSkip.dummyGate]
                 ) {
                     Self.foldArgmaxPartKernel.prepare(
                         template: [
                             ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groups),
-                            ("BITS", bits), ("OUT_PER_TG", outPerTg),
+                            ("BITS", bits), ("OUT_PER_TG", outPerTg), ("HAS_GATE", false),
                         ],
                         grid: (batch * groups * 256, 1, 1), threadGroup: (256, 1, 1),
                         outputShapes: [[batch * totalCands], [batch * totalCands]],
@@ -2563,12 +2618,12 @@ public final class Inkling2DSparkModel: Module {
             }
             let part = Self.runCached(
                 12, batch, vocabCount, nPad, (groups << 12) | (bits << 4) | 1,
-                [base, latent, biasInput, wInput, sInput, bInput]
+                [base, latent, biasInput, wInput, sInput, bInput, Inkling2RowSkip.dummyGate]
             ) {
                 Self.foldArgmaxPartKernel.prepare(
                     template: [
                         ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groups), ("BITS", bits),
-                        ("OUT_PER_TG", 1),
+                        ("OUT_PER_TG", 1), ("HAS_GATE", false),
                     ],
                     grid: (batch * groups * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[batch * groups], [batch * groups]],
@@ -2594,19 +2649,23 @@ public final class Inkling2DSparkModel: Module {
         return appendPrev.isEmpty ? tok : stacked(appendPrev + [tok], axis: 1)
     }
 
-    /// Softmax on the already-refined candidates. Omitting other vocabulary
-    /// rows overestimates confidence; the scores themselves approximate full draft logits.
+    /// Softmax on the already-refined candidates with general step-wise Dinkelbach/Bayes gating
+    /// and GPU early-exit (`gateIn` / `gateOut`) across steps `0 ..< depth`.
     func draftWithRowSkip(
         base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead,
         hiddenRow: MLXArray?, shortlist: Inkling2DSparkShortlist?,
-        previousProbability: MLXArray, parameters: MLXArray, appendPrev: [MLXArray] = []
+        previousProbability: MLXArray, parameters: MLXArray,
+        gateIn: MLXArray? = nil, stepIdx: Int = 0, isLast: Bool = true,
+        appendPrev: [MLXArray] = []
     ) -> Inkling2DSparkRowSelection {
         let c = configuration
         func fallback() -> Inkling2DSparkRowSelection {
             let ids = draftTokens(
                 base: base, latent: latent, head: head, hiddenRow: hiddenRow, shortlist: shortlist,
                 appendPrev: appendPrev)
-            return .init(ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.three)
+            return .init(
+                ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.eight,
+                gateOut: isLast ? nil : Inkling2RowSkip.dummyGate)
         }
         guard Self.fusedKernelsEnabled, c.markovRank == 256, base.dim(0) == 1,
             base.dtype == .bfloat16, latent.dtype == .bfloat16, Self.topKRefine > 0,
@@ -2639,40 +2698,57 @@ public final class Inkling2DSparkModel: Module {
         }
         let topK = Self.topKRefine
         let totalCands = groups * 4
-        let partInputs: [MLXArray] = [base, latent, foldBias, w, scales, biases]
-        let part = Self.runCached(12, 1, vocabCount, nPad, (groups << 12) | (bits << 4) | 4, partInputs) {
+        let hasGate = gateIn != nil && stepIdx > 0
+        let gateArr = gateIn ?? Inkling2RowSkip.dummyGate
+        let partInputs: [MLXArray] = [base, latent, foldBias, w, scales, biases, gateArr]
+        let partFlags = (groups << 12) | (bits << 4) | 4 | (hasGate ? (1 << 28) : 0)
+        let part = Self.runCached(12, 1, vocabCount, nPad, partFlags, partInputs) {
             let template: [(String, any KernelTemplateArg)] = [
-                ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groups), ("BITS", bits), ("OUT_PER_TG", 4),
+                ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groups), ("BITS", bits),
+                ("OUT_PER_TG", 4), ("HAS_GATE", hasGate),
             ]
             return Self.foldArgmaxPartKernel.prepare(
                 template: template, grid: (groups * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[totalCands], [totalCands]], outputDTypes: [.float32, .uint32])
         }
         let nPrev = appendPrev.count <= 2 ? appendPrev.count : 0
-        let prev0 = nPrev >= 1 ? appendPrev[0] : part[1]
-        let prev1 = nPrev >= 2 ? appendPrev[1] : prev0
+        let prev0 = nPrev >= 1 ? appendPrev[0].reshaped(1) : Self.dummyI32
+        let prev1 = nPrev >= 2 ? appendPrev[1].reshaped(1) : Self.dummyI32
         var inputs: [MLXArray] = [part[0], part[1], head.unembedding, hiddenRow]
         inputs.append(contentsOf: [head.foldWeight, latent, head.foldBias, shortlist?.rows ?? part[1], prev0, prev1])
-        inputs.append(previousProbability)
+        inputs.append(gateArr)
+        inputs.append(Inkling2RowSkip.gateParams)
         inputs.append(parameters)
-        let out = Self.runCached(115, 1, totalCands, topK, (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0), inputs) {
+        let ee = Inkling2RowSkip.earlyExitEnabled
+        let keyD =
+            (hiddenRow.dim(1) << 12)
+            | (stepIdx << 8)
+            | (nPrev << 5)
+            | (isLast ? 16 : 0)
+            | (ee ? 8 : 0)
+            | (hasGate ? 4 : 0)
+            | (hasMap ? 1 : 0)
+        let out = Self.runCached(115, 1, totalCands, topK, keyD, inputs) {
             let template: [(String, any KernelTemplateArg)] = [
                 ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
-                ("APPEND_PREV", nPrev),
+                ("STEP_IDX", stepIdx), ("IS_LAST", isLast), ("HAS_GATE", hasGate),
+                ("EARLY_EXIT", ee), ("APPEND_PREV", nPrev),
             ]
             let tokShape = nPrev > 0 ? [1, nPrev + 1] : [1]
-            let shapes: [[Int]] = [tokShape, [1], [1]]
-            let dtypes: [DType] = [.int32, .float32, .int32]
+            let shapes: [[Int]] = [tokShape, [1], [1], isLast ? [1] : [8]]
+            let dtypes: [DType] = [.int32, .float32, .int32, .float32]
             return Self.rowSkipTopKKernel.prepare(
                 template: template, grid: (512, 1, 1), threadGroup: (512, 1, 1),
                 outputShapes: shapes, outputDTypes: dtypes)
         }
-        return .init(ids: out[0], probability: out[1], rowCount: out[2])
+        let tokOut = (appendPrev.count > 2) ? stacked(appendPrev + [out[0]], axis: 1) : out[0]
+        return .init(ids: tokOut, probability: out[1], rowCount: out[2], gateOut: isLast ? nil : out[3])
     }
 
     func draftWithRowSkip(
         plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
         head: Inkling2DSparkFoldedHead, previousProbability: MLXArray, parameters: MLXArray,
+        gateIn: MLXArray? = nil, stepIdx: Int? = nil, isLast: Bool = true,
         appendPrev: [MLXArray] = []
     ) -> Inkling2DSparkRowSelection {
         let stepRange = step ..< (step + 1)
@@ -2686,7 +2762,9 @@ public final class Inkling2DSparkModel: Module {
                 upper: upper[0..., stepRange, 0...].squeezed(axis: 1), bias: bias,
                 previousProbability: previousProbability, parameters: parameters)
             let ids = appendPrev.isEmpty ? sel.ids : stacked(appendPrev + [sel.ids], axis: 1)
-            return .init(ids: ids, probability: sel.probability, rowCount: sel.rowCount)
+            return .init(
+                ids: ids, probability: sel.probability, rowCount: sel.rowCount,
+                gateOut: isLast ? nil : Inkling2RowSkip.dummyGate)
         }
         if let base = plan.listedLogits ?? plan.baseLogits {
             let shortlist = plan.listedLogits != nil ? head.shortlist : nil
@@ -2694,11 +2772,13 @@ public final class Inkling2DSparkModel: Module {
                 base: base[0..., stepRange, 0...].squeezed(axis: 1), latent: latent, head: head,
                 hiddenRow: plan.rows.map { $0[0..., stepRange, 0...].squeezed(axis: 1) },
                 shortlist: shortlist, previousProbability: previousProbability, parameters: parameters,
+                gateIn: gateIn, stepIdx: stepIdx ?? step, isLast: isLast,
                 appendPrev: appendPrev)
         }
         return .init(
             ids: draftTokens(plan: plan, step: step, latent: latent, head: head, appendPrev: appendPrev),
-            probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.three)
+            probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.eight,
+            gateOut: isLast ? nil : Inkling2RowSkip.dummyGate)
     }
 
     /// Greedy draft ids `[B]` int32 (or `[B, appendPrev.count + 1]`) of Markov step `step`: zero-copy

@@ -29,6 +29,9 @@ enum Inkling2MoEPrefill {
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
 
+    /// `DARKBLOOM_INKLING2_MOE_HEAVY_FIRST=0` emits prefill expert tiles in ascending expert order.
+    static let heavyFirstEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_HEAVY_FIRST")
+
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
 
@@ -308,12 +311,15 @@ enum Inkling2MoEPrefill {
 
         let plan = launches.launch(
             Key(
-                kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
+                kind: 0, format: heavyFirstEnabled ? 1 : 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
                 tile: Tile(rows: tile.rows, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
             )
         ) {
             planKernel.prepare(
-                template: [("E", experts), ("BM", tile.rows), ("MAXT", maximumTiles)],
+                template: [
+                    ("E", experts), ("BM", tile.rows), ("MAXT", maximumTiles),
+                    ("HEAVY_FIRST", heavyFirstEnabled),
+                ],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
                 outputDTypes: [.int32, .int32, .int32])
@@ -494,6 +500,9 @@ out[i] = i < 65536u ? inkling_prefill_act::gate(z, caps[0]) : inkling_prefill_ac
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
     /// lists the pairs by ascending expert and `tiles` has one
     /// (expert, first, count, 0) row per tile of at most BM pairs, expert -1 past the last.
+    /// When `HEAVY_FIRST` is enabled, emits tiles in 3 descending work buckets
+    /// (`> BM/2`, `> BM/4`, `<= BM/4`) in a single warp pass (0-ULP identical outputs,
+    /// eliminates NAX tail-wave stragglers from late heavy experts).
     static let planKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan", inputNames: ["idx"],
         outputNames: ["tiles", "order", "inv"],
@@ -512,28 +521,72 @@ if (simdgroup_index_in_threadgroup == 0) {
     const int lane = int(thread_index_in_simdgroup);
     int tot[EPL];
     int pairs = 0;
-    int chunks = 0;
-    for (int j = 0; j < EPL; j++) {
-        const int x = lane * EPL + j;
-        tot[j] = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
-        pairs += tot[j];
-        chunks += (tot[j] + BM - 1) / BM;
-    }
-    int at = simd_prefix_exclusive_sum(pairs);
-    int item = simd_prefix_exclusive_sum(chunks);
-    for (int j = 0; j < EPL; j++) {
-        const int x = lane * EPL + j;
-        if (x < E) {
-            atomic_store_explicit(&counts[x], at, memory_order_relaxed);
+    if constexpr (HEAVY_FIRST) {
+        int h0 = 0, h1 = 0, h2 = 0;
+        constexpr int B_HEAVY = BM >> 1;
+        constexpr int B_MED = BM >> 2;
+        for (int j = 0; j < EPL; j++) {
+            const int x = lane * EPL + j;
+            tot[j] = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
+            pairs += tot[j];
             for (int q = 0; q * BM < tot[j]; q++) {
-                *reinterpret_cast<device int4*>(tiles + (item + q) * 4) =
-                    int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
+                const int tc = min(BM, tot[j] - q * BM);
+                if (tc > B_HEAVY) h0++;
+                else if (tc > B_MED) h1++;
+                else h2++;
             }
-            at += tot[j];
-            item += (tot[j] + BM - 1) / BM;
         }
+        int at = simd_prefix_exclusive_sum(pairs);
+        const int off0 = simd_prefix_exclusive_sum(h0);
+        const int tot0 = simd_broadcast(off0 + h0, ushort(31));
+        const int off1 = simd_prefix_exclusive_sum(h1);
+        const int tot1 = simd_broadcast(off1 + h1, ushort(31));
+        const int off2 = simd_prefix_exclusive_sum(h2);
+        const int tot2 = simd_broadcast(off2 + h2, ushort(31));
+        int i0 = off0;
+        int i1 = tot0 + off1;
+        int i2 = tot0 + tot1 + off2;
+        for (int j = 0; j < EPL; j++) {
+            const int x = lane * EPL + j;
+            if (x < E) {
+                atomic_store_explicit(&counts[x], at, memory_order_relaxed);
+                for (int q = 0; q * BM < tot[j]; q++) {
+                    const int tc = min(BM, tot[j] - q * BM);
+                    int dst;
+                    if (tc > B_HEAVY) dst = i0++;
+                    else if (tc > B_MED) dst = i1++;
+                    else dst = i2++;
+                    *reinterpret_cast<device int4*>(tiles + dst * 4) =
+                        int4(x, at + q * BM, tc, 0);
+                }
+                at += tot[j];
+            }
+        }
+        if (lane == 31) ntiles = tot0 + tot1 + tot2;
+    } else {
+        int chunks = 0;
+        for (int j = 0; j < EPL; j++) {
+            const int x = lane * EPL + j;
+            tot[j] = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
+            pairs += tot[j];
+            chunks += (tot[j] + BM - 1) / BM;
+        }
+        int at = simd_prefix_exclusive_sum(pairs);
+        int item = simd_prefix_exclusive_sum(chunks);
+        for (int j = 0; j < EPL; j++) {
+            const int x = lane * EPL + j;
+            if (x < E) {
+                atomic_store_explicit(&counts[x], at, memory_order_relaxed);
+                for (int q = 0; q * BM < tot[j]; q++) {
+                    *reinterpret_cast<device int4*>(tiles + (item + q) * 4) =
+                        int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
+                }
+                at += tot[j];
+                item += (tot[j] + BM - 1) / BM;
+            }
+        }
+        if (lane == 31) ntiles = item;
     }
-    if (lane == 31) ntiles = item;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 // Order inside an expert is not fixed: every pair's result depends only on its own row.

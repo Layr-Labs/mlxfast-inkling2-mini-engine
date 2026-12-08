@@ -644,6 +644,42 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         header: certifiedHeader,
         mutableInputs: ["tauBits"])
 
+    private static let compactNoClearKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_compact_noclear",
+        inputNames: ["hi", "tau", "inList", "inCount", "liveRows", "count"],
+        outputNames: ["list"],
+        source: """
+        const uint totalIn = FROM_LIST ? inCount[0] : uint(N);
+        if (threadgroup_position_in_grid.x * 256u >= totalIn) return;
+        const uint idx = thread_position_in_grid.x;
+        const int R = int(hi_shape[0]), lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
+        bool keep = false;
+        if (idx < totalIn) {
+            for (int r = 0; r < lr; r++) {
+                if constexpr (HI16) {
+                    if (uint(hi[size_t(r) * N + idx]) >= tau[r]) { keep = true; break; }
+                } else {
+                    if (hi[size_t(r) * N + idx] >= ink2_read_tau(tau[r])) { keep = true; break; }
+                }
+            }
+        }
+        const uint vote = keep ? 1u : 0u, total = simd_sum(vote);
+        if (total > 0u) {
+            const uint off = simd_prefix_exclusive_sum(vote);
+            uint base = 0u;
+            if (thread_index_in_simdgroup == 0u) {
+                base = atomic_fetch_add_explicit(
+                    reinterpret_cast<device atomic_uint*>(count), total, memory_order_relaxed);
+            }
+            base = simd_broadcast_first(base);
+            if (keep) {
+                list[base + off] = FROM_LIST ? inList[idx] : idx;
+            }
+        }
+        """,
+        header: certifiedHeader,
+        mutableInputs: ["count"])
+
     /// Appends every row with `hi[r, idx] >= tau[r]` (or `uint(hi16) >= minHb[r]` when `HI16`) for
     /// some live row `r < lr` to `list` (any order). Supports float32/uint32 `tau`, `HI16`, and `HAS_LIVE_ROWS`.
     private static let compactKernel = MLXFast.metalKernel(
@@ -1330,8 +1366,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             let noise = SamplerV2.exponentialNoise(fromUniform: u)
             let greedyRows = (0 ..< r).map { $0 % 2 == 1 }
             let g = greedy(hidden)
-            if r == 3, Inkling2RowSkip.enabled {
-                let gLR = greedy(hidden, liveRows: Inkling2RowSkip.three)
+            if (r == 3 || r == 4), Inkling2RowSkip.enabled {
+                let gLR = greedy(hidden, liveRows: r == 3 ? Inkling2RowSkip.three : Inkling2RowSkip.eight)
                 eval(gLR.tokens, gLR.nonFinite)
             }
             let race = select(
@@ -1371,14 +1407,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             codes4, scales4, rowScale4, bound4, bits: 4, hidden, norm, list: empty, count: empty,
             listed: false, tauBits: tauBits, liveRows: lr)
         let (tau1, minHb1) = exactTau(hidden, norm: norm, tauBits: tauBits, dep: hi4, liveRows: lr)
-        let (list1, count1) = compact(
+        let (list1, count1) = compactNoClear(
             hi4, hi4.dtype == .uint16 ? minHb1 : tau1, inList: empty, inCount: empty,
             fromList: false, liveRows: lr)
         // Stage 2: int8 bounds over stage-1 survivors (dense hi8, in-place tau1).
         let hi8 = boundsTau(
             codes8, scales8, rowScale4, bound8, bits: 8, hidden, norm, list: list1, count: count1,
             listed: true, tauBits: tau1, liveRows: lr)
-        let (list2, count2) = compact(
+        let (list2, count2) = compactNoClear(
             hi8, tau1, inList: list1, inCount: count1, fromList: true, liveRows: lr)
         // Stage 3: exact logits of remaining rows; first maximum.
         let exact = exactLogits(hidden, list: list2, count: count2, liveRows: lr)
@@ -1567,6 +1603,21 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             outputDTypes: [.float32, .float32],
             initValue: (listed && !tauMode) ? -Float.infinity : nil)
         return (out[0], out[1])
+    }
+
+    private func compactNoClear(
+        _ hi: MLXArray, _ tau: MLXArray, inList: MLXArray? = nil, inCount: MLXArray? = nil,
+        fromList: Bool = false, liveRows: MLXArray? = nil
+    ) -> (MLXArray, MLXArray) {
+        let empty = Self.emptyU32, isHi16 = hi.dtype == .uint16, hasLR = liveRows != nil
+        let count = MLXArray([UInt32(0)], [1])
+        let out = Self.launch(
+            Self.compactNoClearKernel, "compactNoClearKernel",
+            [hi, tau, inList ?? empty, inCount ?? empty, liveRows ?? Self.emptyI32, count],
+            template: [("N", rows), ("FROM_LIST", fromList), ("HI16", isHi16), ("HAS_LIVE_ROWS", hasLR)],
+            grid: ((rows + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[rows]], outputDTypes: [.uint32])
+        return (out[0], count)
     }
 
     private func compact(
