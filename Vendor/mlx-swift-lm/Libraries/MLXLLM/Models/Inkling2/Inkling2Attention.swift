@@ -427,6 +427,7 @@ final class Inkling2Attention: Module {
         let gateLogits = products?.gate ?? project(outputGate, x)
         let gated =
             Inkling2StageFusion.outputGate(attended, gate: gateLogits)
+            ?? Inkling2ProjectionFusion.outputGate(attended, gate: gateLogits)
             ?? (Inkling2Fused.active
                 ? Inkling2Fused.outputGate(attended, gate: gateLogits)
                 : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))

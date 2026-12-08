@@ -50,7 +50,7 @@ enum Inkling2ExactFP32 {
                     const int c = e % BK;
                     const int gm = m0 + r;
                     const int gk = k0 + c;
-                    xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                    xs[c][r] = (gm < M && gk < K) ? static_cast<float>(x[size_t(gm) * K + gk]) : 0.0f;
                 }
                 for (int e = tid; e < BN * BK; e += 256) {
                     const int r = e / BK;
@@ -193,7 +193,7 @@ enum Inkling2ExactFP32 {
                     const int e = tid + idx * NT;
                     if (BM * BK % NT == 0 || e < BM * BK) {
                         const int r = e / BK, c = e % BK, gm = m0 + r;
-                        xs[0][c][r] = (gm < M && c < K) ? x[size_t(gm) * K + c] : 0.0f;
+                        xs[0][c][r] = (gm < M && c < K) ? static_cast<float>(x[size_t(gm) * K + c]) : 0.0f;
                     }
                 }
                 for (int idx = 0; idx < RW; ++idx) {
@@ -207,14 +207,14 @@ enum Inkling2ExactFP32 {
             }
             for (int kb = 0, k0 = 0; k0 < K; ++kb, k0 += BK) {
                 const int cur = kb & 1, nxt = cur ^ 1, kn = k0 + BK;
-                float rx[RX]; WT rw[RW];
+                XT rx[RX]; WT rw[RW];
                 if (kn < K) {
                     _Pragma("clang loop unroll(full)")
                     for (int idx = 0; idx < RX; ++idx) {
                         const int e = tid + idx * NT;
                         if (BM * BK % NT == 0 || e < BM * BK) {
                             const int r = e / BK, c = e % BK, gm = m0 + r, gk = kn + c;
-                            rx[idx] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                            rx[idx] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : XT(0);
                         }
                     }
                     _Pragma("clang loop unroll(full)")
@@ -237,7 +237,7 @@ enum Inkling2ExactFP32 {
                 }
                 if (kn < K) {
                     _Pragma("clang loop unroll(full)")
-                    for (int idx = 0; idx < RX; ++idx) { const int e = tid + idx * NT; if (BM * BK % NT == 0 || e < BM * BK) xs[nxt][e % BK][e / BK] = rx[idx]; }
+                    for (int idx = 0; idx < RX; ++idx) { const int e = tid + idx * NT; if (BM * BK % NT == 0 || e < BM * BK) xs[nxt][e % BK][e / BK] = static_cast<float>(rx[idx]); }
                     _Pragma("clang loop unroll(full)")
                     for (int idx = 0; idx < RW; ++idx) { const int e = tid + idx * NT; if (BN * BK % NT == 0 || e < BN * BK) ws[nxt][e % BK][e / BK] = static_cast<float>(rw[idx]); }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -245,7 +245,7 @@ enum Inkling2ExactFP32 {
             }
         } else {
             for (int k0 = 0; k0 < K; k0 += BK) {
-                for (int e = tid; e < BM * BK; e += NT) { const int r = e / BK, c = e % BK, gm = m0 + r, gk = k0 + c; xs[0][c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f; }
+                for (int e = tid; e < BM * BK; e += NT) { const int r = e / BK, c = e % BK, gm = m0 + r, gk = k0 + c; xs[0][c][r] = (gm < M && gk < K) ? static_cast<float>(x[size_t(gm) * K + gk]) : 0.0f; }
                 for (int e = tid; e < BN * BK; e += NT) { const int r = e / BK, c = e % BK, gn = n0 + r, gk = k0 + c; ws[0][c][r] = (gn < N && gk < K) ? static_cast<float>(w[size_t(gn) * K + gk]) : 0.0f; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
@@ -276,6 +276,7 @@ enum Inkling2ExactFP32 {
         let tile: Tile
         let rows: Int
         let outputs: Int
+        let inputType: DType
         let weightType: DType
     }
 
@@ -336,19 +337,22 @@ enum Inkling2ExactFP32 {
     private static let launches = Launches()
 
     /// `matmul` on `tile`: the same bits as the 64 x 64 kernel. Accepts `.float32`
-    /// or exact `.bfloat16` weights (widened to FP32 on load).
+    /// or `.bfloat16` inputs and weights (widened to FP32 on load).
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray, tile: Tile) -> MLXArray {
+        let input = (x.dtype == .bfloat16 || x.dtype == .float32) ? x : x.asType(.float32)
         let weight = exactWeight(w)
-        let m = x.dim(0)
+        let m = input.dim(0)
         let n = weight.dim(0)
         let (tx, ty) = tile.threads
         let launch = launches.launch(
-            LaunchKey(tile: tile, rows: m, outputs: n, weightType: weight.dtype)
+            LaunchKey(
+                tile: tile, rows: m, outputs: n, inputType: input.dtype, weightType: weight.dtype)
         ) {
             tiledKernel.prepare(
                 template: [
                     ("BM", tile.rows), ("BN", tile.columns), ("BK", tile.depth),
-                    ("RM", tile.threadRows), ("RN", tile.threadColumns), ("WT", weight.dtype),
+                    ("RM", tile.threadRows), ("RN", tile.threadColumns),
+                    ("XT", input.dtype), ("WT", weight.dtype),
                 ],
                 grid: (
                     ((n + tile.columns - 1) / tile.columns) * tx,
@@ -356,10 +360,10 @@ enum Inkling2ExactFP32 {
                 ),
                 threadGroup: (tx, ty, 1), outputShapes: [[m, n]], outputDTypes: [.float32])
         }
-        return launch([x, weight])[0]
+        return launch([input, weight])[0]
     }
 
-    /// `x` `[M, K]` FP32, `w` `[N, K]` FP32 or exact BF16. Returns `[M, N]` FP32.
+    /// `x` `[M, K]` FP32 or BF16, `w` `[N, K]` FP32 or exact BF16. Returns `[M, N]` FP32.
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray {
         let m = x.dim(0)
         let n = w.dim(0)
@@ -367,10 +371,11 @@ enum Inkling2ExactFP32 {
             let chosen = Self.tile(outputs: n)
             if chosen.valid { return matmul(x, transposedWeight: w, tile: chosen) }
         }
+        let input = (x.dtype == .bfloat16 || x.dtype == .float32) ? x : x.asType(.float32)
         let weight = exactWeight(w)
         return kernel(
-            [x, weight],
-            template: [("WT", weight.dtype)],
+            [input, weight],
+            template: [("XT", input.dtype), ("WT", weight.dtype)],
             grid: (((n + 63) / 64) * 16, ((m + 63) / 64) * 16, 1), threadGroup: (16, 16, 1),
             outputShapes: [[m, n]], outputDTypes: [.float32]
         )[0]
