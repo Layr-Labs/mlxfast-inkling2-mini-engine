@@ -52,6 +52,16 @@ enum Inkling2StageFusion {
         _ module: Inkling2ShortConvolution, _ x: MLXArray, tail: Tail, slot: Int,
         kind: Inkling2ConvKind, state: Inkling2StepState
     ) -> (output: MLXArray, next: MLXArray)? {
+        if Inkling2PromptV2.active, x.ndim == 3, x.dim(1) >= 16 {
+            let promptTail: Inkling2PromptV2Stage.Tail
+            switch tail {
+            case .widened: promptTail = .widened
+            case .added(let value): promptTail = .added(value)
+            case .residual(let value, let type): promptTail = .residual(value, type)
+            }
+            return Inkling2PromptV2Stage.convolution(
+                module, x, tail: promptTail, slot: slot, kind: kind, state: state)
+        }
         guard active, x.ndim == 3, floatTypes.contains(x.dtype) else { return nil }
         let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
         let kernel = module.kernel
@@ -112,6 +122,9 @@ enum Inkling2StageFusion {
 
     /// Single-pass `norm(x).asType(dtype)` matching MLX's `row_reduce` tree, or compiled cast.
     static func rmsNormCast(_ norm: Inkling2RMSNorm, _ x: MLXArray, dtype: DType) -> MLXArray {
+        if Inkling2PromptV2.active, x.ndim == 3, x.dim(1) > 1 {
+            return norm(x).asType(dtype)
+        }
         guard active, rmsNormCastFuseEnabled else { return norm(x).asType(dtype) }
         let w = norm.weight
         if x.ndim == 3, x.strides[2] == 1, w.ndim == 1, w.strides[0] == 1,
@@ -140,6 +153,9 @@ enum Inkling2StageFusion {
     /// `(attended.f32 * sigmoid(gate.f32)).asType(attended.dtype)` for 3D
     /// inputs with unit inner stride (e.g. strided concatenated `gate` slices).
     static func outputGate(_ attended: MLXArray, gate: MLXArray) -> MLXArray? {
+        if Inkling2PromptV2.active {
+            return Inkling2PromptV2Projection.outputGate(attended, gate: gate)
+        }
         guard active, attended.ndim == 3, gate.ndim == 3, attended.shape == gate.shape,
             attended.dtype == gate.dtype, floatTypes.contains(attended.dtype),
             attended.strides[2] == 1, gate.strides[2] == 1, attended.size > 0

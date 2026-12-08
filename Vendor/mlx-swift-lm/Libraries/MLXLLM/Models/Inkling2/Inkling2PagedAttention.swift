@@ -512,6 +512,18 @@ public enum Inkling2PagedAttention {
                 ], stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
+        if pass == .prefill, Inkling2PromptV2.active {
+            let launch = Inkling2PromptV2Attention.launch(
+                variant: variant, batch: b, length: l, heads: queryHeads,
+                grid: (kvHeads * groups * threads, b, 1), threads: threads)
+            var inputs: [MLXArray] = [queries, relativeStates, proj, sinks, newKeys, newValues]
+            inputs.append(contentsOf: storageInputs)
+            inputs.append(cache.tables)
+            inputs.append(plan.rowInfo)
+            inputs.append(cache.writeFence)
+            let outputs = launch(inputs, stream: stream)
+            return Output(output: outputs[0], writeFence: outputs[1])
+        }
         if pass == .prefill {
             let launch = launches.launch(
                 .init(pass: .prefill, variant: variant, b: b, l: l, heads: queryHeads, parts: 0)

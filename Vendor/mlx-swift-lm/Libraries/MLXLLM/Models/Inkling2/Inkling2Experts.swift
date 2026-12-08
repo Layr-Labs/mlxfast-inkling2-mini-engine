@@ -145,6 +145,14 @@ final class Inkling2Router: Module {
 
     /// `x`: `[N, hidden]`. Returns expert indices `[N, k]` (uint32) and weights `[N, k]` FP32.
     func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
+        if Inkling2PromptV2.active, Self.selectKernelOverride ?? Self.selectKernelEnabled,
+            let fused = Inkling2PromptV2FP32.routerPrefill(
+                self, x, needSelection: Inkling2Diagnostics.routerSelection != nil)
+        {
+            Inkling2Diagnostics.routerIndices?(fused.0)
+            if let selection = fused.2 { Inkling2Diagnostics.routerSelection?(selection) }
+            return (fused.0, fused.1)
+        }
         let logits = Inkling2RowExact.fp32Rows(x, weight)
         // One select kernel per row gives the graph's bits: MLX's argPartition
         // is a stable full sort, so its first k indices are the kernel's picks

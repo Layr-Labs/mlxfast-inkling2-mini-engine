@@ -58,6 +58,9 @@ enum Inkling2ProjectionFusion {
     static func clip(_ products: MLXArray, _ module: Inkling2ScaledL2Clip, tau: MLXArray?)
         -> MLXArray?
     {
+        if Inkling2PromptV2.active {
+            return Inkling2PromptV2Projection.clip(products, module, tau: tau)
+        }
         let scale = module.scale
         guard active, products.ndim == 3, scale.ndim == 2, floatTypes.contains(products.dtype),
             floatTypes.contains(scale.dtype), products.strides[2] == 1
@@ -108,6 +111,16 @@ enum Inkling2ProjectionFusion {
         heads: Int, tail: Tail, dtype: DType, slot: Int, kind: Inkling2ConvKind,
         state: Inkling2StepState
     ) -> MLXArray? {
+        if Inkling2PromptV2.active {
+            let promptTail: Inkling2PromptV2Projection.Tail
+            switch tail {
+            case .clip(let value): promptTail = .clip(value)
+            case .norm(let value): promptTail = .norm(value)
+            }
+            return Inkling2PromptV2Projection.convolution(
+                module, products, input: input, projected: projected, heads: heads,
+                tail: promptTail, dtype: dtype, slot: slot, kind: kind, state: state)
+        }
         guard active, products.ndim == 3, products.dtype == dtype, floatTypes.contains(dtype),
             products.strides[2] == 1
         else { return nil }

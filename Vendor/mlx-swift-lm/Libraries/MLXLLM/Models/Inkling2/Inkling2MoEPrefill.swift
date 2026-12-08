@@ -187,6 +187,7 @@ enum Inkling2MoEPrefill {
     /// `Inkling2SparseMoE` for a prefill call: the module's router, then the
     /// grouped kernels. Nil when the kernels are off or do not cover the call.
     static func sparseMoE(_ moe: Inkling2SparseMoE, _ x: MLXArray) -> MLXArray? {
+        if Inkling2PromptV2.active { return Inkling2PromptV2MoE.sparseMoE(moe, x) }
         guard active, let gateUp = Bank(moe.experts.gateUp), let down = Bank(moe.experts.down)
         else { return nil }
         let shape = x.shape
@@ -208,6 +209,11 @@ enum Inkling2MoEPrefill {
         _ moe: Inkling2SparseMoE, _ x: MLXArray, _ conv: Inkling2ShortConvolution,
         residual: MLXArray, dtype: DType, slot: Int, state: Inkling2StepState
     ) -> (output: MLXArray, next: MLXArray)? {
+        if Inkling2PromptV2.active {
+            guard postMLPFuseEnabled else { return nil }
+            return Inkling2PromptV2MoE.sparseMoEWithPostMLP(
+                moe, x, conv, residual: residual, dtype: dtype, slot: slot, state: state)
+        }
         guard active, postMLPFuseEnabled, Inkling2StageFusion.active, Inkling2Diagnostics.section == nil,
             x.ndim == 3, x.dtype == .bfloat16, residual.shape == x.shape, residual.dtype == .float32,
             dtype == .bfloat16, let gateUp = Bank(moe.experts.gateUp), let down = Bank(moe.experts.down)

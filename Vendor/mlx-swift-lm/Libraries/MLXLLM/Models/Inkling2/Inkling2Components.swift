@@ -230,6 +230,11 @@ final class Inkling2MessageGate: Module {
                 [Inkling2Math.unweightedRMSNorm(h), Inkling2Math.unweightedRMSNorm(m)], axis: -1
             ).asType(down.dtype)
         }
+        if Inkling2PromptV2.active, Inkling2Fused.concatenationActive,
+            let fused = _fused.weight,
+            let output = Inkling2PromptV2Stage.messageGate(
+                Inkling2RowExact.matmul(mixed, transposedWeight: down), fused: fused, h: h, m: m)
+        { return output }
         let g = Inkling2RowExact.matmul(mixed, transposedWeight: down).asType(.float32)
         let fl: MLXArray
         let gl: MLXArray
