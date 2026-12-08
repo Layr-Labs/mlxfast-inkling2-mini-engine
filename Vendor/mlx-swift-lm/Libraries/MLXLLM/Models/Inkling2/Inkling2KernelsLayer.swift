@@ -2660,64 +2660,56 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
         header: rowHeader,
         ensureRowContiguous: false)
 
-    /// 2D-parallel capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...8`,
-    /// `KS == 4`): `grid.y` parallelizes across rows `t = 0..<ROWS` with `ROWS`-specialized
-    /// branchless combines, sunk `c4` load, and optional `rt` elision (`0 B` spill).
+    /// 1D single-pass capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...8`,
+    /// `KS == 4`): each channel thread computes `combineRow(t)` once per live row in registers and
+    /// slides `(h0, h1, h2, h3)` across `t = 0..<live`, eliminating redundant expert reads (`0 B` spill).
     private static let postMLPCapture2DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap2d",
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows"],
         outputNames: ["out", "rt", "sn"],
         source: """
             const int e = int(thread_position_in_grid.x);
-            const int t = int(threadgroup_position_in_grid.y);
-            if (t >= min(ROWS, max(1, liveRows[0]))) return;
             const int ltid = int(thread_index_in_threadgroup);
-            const int startRow = (ROWS <= 4) ? 0 : max(0, t - 3);
-            const int nLive = (ROWS <= 4) ? (t + 1) : (t - startRow + 1);
-            constexpr int MAXW = ROWS < 4 ? ROWS : 4;
-            threadgroup int order[MAXW][TOPK];
-            threadgroup float wl_ord[MAXW][TOPK];
-            if (ltid < nLive) {
-                const int row = startRow + ltid;
+            const int live = min(ROWS, max(1, liveRows[0]));
+            threadgroup int order[ROWS][TOPK];
+            threadgroup float wl_ord[ROWS][TOPK];
+            if (ltid < live) {
                 uint ids[TOPK];
-                for (int u = 0; u < TOPK; u++) ids[u] = idx[row * TOPK + u];
+                for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
                 for (int s = 0; s < TOPK; s++) {
                     int rank = 0;
                     for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
-                    order[ltid][rank] = row * TOPK + s;
-                    wl_ord[ltid][rank] = wts[row * TOPK + s];
+                    order[ltid][rank] = ltid * TOPK + s;
+                    wl_ord[ltid][rank] = wts[ltid * TOPK + s];
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (e >= H) return;
             const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
             const device T* ye = y + e;
-            auto combineRow = [&](int slot) -> T {
-                float sum = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[slot][k]) * H]) * wl_ord[slot][k];
-                return static_cast<T>(sum);
-            };
-            T h0, h1, h2, h3;
-            if (t == 0) { h0 = mp[mpe]; h1 = mp[mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
-            else if (ROWS == 2 || t == 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
-            else if (ROWS == 3 || t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
-            else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }
             const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
-            float acc = fma(float(h0), c4.x, 0.0f);
-            acc = fma(float(h1), c4.y, acc);
-            acc = fma(float(h2), c4.z, acc);
-            const float now = float(h3);
-            acc = fma(now, c4.w, acc);
-            float yv = (acc + now) * norm;
-            if (RR) yv = float(static_cast<T>(yv));
-            out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
-            if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
-            const size_t base = size_t(t) * 3;
-            sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
-            sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
-            sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+            for (int t = 0; t < live; t++) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
+                const T h3 = static_cast<T>(sum);
+                float acc = fma(float(h0), c4.x, 0.0f);
+                acc = fma(float(h1), c4.y, acc);
+                acc = fma(float(h2), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) yv = float(static_cast<T>(yv));
+                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                const size_t base = size_t(t) * 3;
+                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                h0 = h1; h1 = h2; h2 = h3;
+            }
             """,
         header: rowHeader,
         ensureRowContiguous: false)
@@ -3428,12 +3420,12 @@ extension Inkling2Kernels {
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
         } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
-            let tg = 128
+            let tg = 64
             var postKey = LaunchKey(kernel: 64, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
             finished = lc.launch(postKey) {
                 postMLPCapture2DKernel.prepare(
                     template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding), ("WRITE_RT", writeRT)],
-                    grid: ((h + tg - 1) / tg * tg, l, 1), threadGroup: (tg, 1, 1),
+                    grid: ((h + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [rows, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, liveRowsScalar(allowSkip: true)])
         } else {

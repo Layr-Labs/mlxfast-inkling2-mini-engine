@@ -601,7 +601,7 @@ extension Inkling2Kernels {
     /// that many more in flight. Same loads, same FMAs in the same order:
     /// same bits. `DARKBLOOM_INKLING2_EXPERT_NP1_PF`.
     nonisolated(unsafe) static var expertGroupNp1Prefetch = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 2)
+        "DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 0)
 
     /// Values the grouped GEMVs' row and pair knobs take: gate/up rows per
     /// lane, the tile threshold (at most a work item's pairs), and the step
