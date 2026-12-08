@@ -696,6 +696,143 @@ public final class Inkling2DSparkModel: Module {
         return logits.asType(dtype)[0..., 0 ..< c.vocabularySize]
     }
 
+    /// Fused 1-pass Q4 affine folded head + base + foldBias + argmax over `0 ..< V` (rank = 256,
+    /// groupSize = 64, 4-bit affine, B = 1). Zero `[1, N]` intermediate logit buffer; every lane
+    /// reads one uint32 (8 nibbles) coalesced across 32 lanes with no K-loop.
+    private static let foldQ4ArgmaxKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_q4_argmax",
+        inputNames: ["base", "foldBias", "wq", "scales", "biases", "latent"],
+        outputNames: ["tgVal", "tgIdx"],
+        source: """
+            constexpr int TM = 4;
+            constexpr int BM = 8;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint rowBase = (tg * uint(BM) + sg) * uint(TM);
+            const int k0 = int(lane) * 8;
+            const uint4 lu = *((const device uint4*)(latent + k0));
+            const float x0 = as_type<float>(lu.x << 16);
+            const float x1 = as_type<float>(lu.x & 0xFFFF0000u);
+            const float x2 = as_type<float>(lu.y << 16);
+            const float x3 = as_type<float>(lu.y & 0xFFFF0000u);
+            const float x4 = as_type<float>(lu.z << 16);
+            const float x5 = as_type<float>(lu.z & 0xFFFF0000u);
+            const float x6 = as_type<float>(lu.w << 16);
+            const float x7 = as_type<float>(lu.w & 0xFFFF0000u);
+            const float xSum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+            const int g = int(lane) / 8;
+
+            float bestVal = -INFINITY;
+            uint bestIdx = 0u;
+            if (rowBase < uint(V)) {
+                for (int tm = 0; tm < TM; tm++) {
+                    const uint row = rowBase + uint(tm);
+                    const uint r = min(row, uint(V - 1));
+                    const uint word = wq[size_t(r) * 32u + lane];
+                    const float sc = float(scales[size_t(r) * 4u + uint(g)]);
+                    const float bi = float(biases[size_t(r) * 4u + uint(g)]);
+                    float d = float(word & 0xFu) * x0;
+                    d = fma(float((word >> 4) & 0xFu), x1, d);
+                    d = fma(float((word >> 8) & 0xFu), x2, d);
+                    d = fma(float((word >> 12) & 0xFu), x3, d);
+                    d = fma(float((word >> 16) & 0xFu), x4, d);
+                    d = fma(float((word >> 20) & 0xFu), x5, d);
+                    d = fma(float((word >> 24) & 0xFu), x6, d);
+                    d = fma(float(word >> 28), x7, d);
+                    const float tot = simd_sum(fma(d, sc, bi * xSum));
+                    if (lane == 0 && row < uint(V)) {
+                        const float b = float(static_cast<bfloat16_t>(
+                            float(foldBias[row]) + float(static_cast<bfloat16_t>(tot))));
+                        const float val = float(static_cast<bfloat16_t>(float(base[row]) + b));
+                        if (val > bestVal || (val == bestVal && row < bestIdx)) {
+                            bestVal = val;
+                            bestIdx = row;
+                        }
+                    }
+                }
+            }
+            threadgroup float sVal[BM];
+            threadgroup uint sIdx[BM];
+            if (lane == 0) {
+                sVal[sg] = bestVal;
+                sIdx[sg] = bestIdx;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0 && lane == 0) {
+                float bv = sVal[0];
+                uint bi = sIdx[0];
+                for (int s = 1; s < BM; s++) {
+                    const float ov = sVal[s];
+                    const uint oi = sIdx[s];
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                tgVal[tg] = bv;
+                tgIdx[tg] = bi;
+            }
+            """)
+
+    /// Final 1-TG reduction over per-TG `(tgVal, tgIdx)` maxima -> `[1]` int32.
+    private static let foldArgmaxFinalKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_argmax_final",
+        inputNames: ["tgVal", "tgIdx"],
+        outputNames: ["out"],
+        source: """
+            const uint tid = thread_index_in_threadgroup;
+            float bv = -INFINITY;
+            uint bi = 0xFFFFFFFFu;
+            for (uint i = tid; i < uint(G); i += 256u) {
+                const float ov = tgVal[i];
+                const uint oi = tgIdx[i];
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            threadgroup float sv[256];
+            threadgroup uint si[256];
+            sv[tid] = bv;
+            si[tid] = bi;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint h = 128u; h > 0u; h >>= 1) {
+                if (tid < h) {
+                    const float ov = sv[tid + h];
+                    const uint oi = si[tid + h];
+                    if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) {
+                        sv[tid] = ov;
+                        si[tid] = oi;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0) {
+                out[0] = int(si[0]);
+            }
+            """)
+
+    private struct FoldArgmaxKey: Hashable {
+        var kind: Int
+        var v: Int
+        var g: Int
+    }
+    private static let foldArgmaxLock = NSLock()
+    nonisolated(unsafe) private static var foldArgmaxCache:
+        [FoldArgmaxKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedFoldLaunch(
+        _ key: FoldArgmaxKey, _ make: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        foldArgmaxLock.withLock {
+            if let existing = foldArgmaxCache[key] { return existing }
+            let built = make()
+            foldArgmaxCache[key] = built
+            return built
+        }
+    }
+
     /// Greedy draft ids [B] int32.
     /// Since `tanh(x / cap) * cap` is strictly monotonic for `cap > 0`, argMax
     /// over `base + bias` avoids 4 full-vocabulary (201k) elementwise passes per
@@ -703,8 +840,32 @@ public final class Inkling2DSparkModel: Module {
     func draftTokens(base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead)
         -> MLXArray
     {
-        let logits = base + foldBiasProduct(latent, head: head)
         let vocab = configuration.vocabularySize
+        if base.dim(0) == 1, latent.dim(0) == 1, latent.dim(1) == 256,
+            base.dtype == .bfloat16, head.foldBias.dtype == .bfloat16,
+            let q = head.foldWeightQuantized,
+            head.foldQuantBits == 4, head.foldQuantGroupSize == 64,
+            q.scales.dtype == .bfloat16, q.biases.dtype == .bfloat16
+        {
+            let groups = (vocab + 31) / 32
+            let l1 = Self.cachedFoldLaunch(FoldArgmaxKey(kind: 1, v: vocab, g: groups)) {
+                Self.foldQ4ArgmaxKernel.prepare(
+                    template: [("V", vocab)],
+                    grid: (groups * 32, 8, 1), threadGroup: (32, 8, 1),
+                    outputShapes: [[groups], [groups]], outputDTypes: [.float32, .uint32])
+            }
+            let l2 = Self.cachedFoldLaunch(FoldArgmaxKey(kind: 2, v: vocab, g: groups)) {
+                Self.foldArgmaxFinalKernel.prepare(
+                    template: [("G", groups)],
+                    grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[1]], outputDTypes: [.int32])
+            }
+            let partials = l1([
+                base, head.foldBias, q.wq, q.scales, q.biases, latent.asType(.bfloat16),
+            ])
+            return l2(partials)[0]
+        }
+        let logits = base + foldBiasProduct(latent, head: head)
         let sliced = logits.dim(1) == vocab ? logits : logits[0..., 0 ..< vocab]
         return argMax(sliced, axis: -1).asType(.int32)
     }

@@ -657,8 +657,10 @@ enum Inkling2MoEPrefill {
                         (void)compiler_barrier;
                     }
                 }
-                if (more) moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (more) {
+                    moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
             }
             const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
             _Pragma("clang loop unroll(full)")

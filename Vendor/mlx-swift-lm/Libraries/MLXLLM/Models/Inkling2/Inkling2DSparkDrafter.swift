@@ -147,6 +147,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             folded.proxyHead = certified
         }
         self.head = folded
+        // Warm fused Q4 folded-head argmax kernels at load, not in a timed round.
+        if folded.foldWeightQuantized != nil {
+            eval(
+                model.draftTokens(
+                    base: MLXArray.zeros([1, folded.unembedding.dim(0)], dtype: .bfloat16),
+                    latent: MLXArray.zeros([1, model.configuration.markovRank], dtype: .bfloat16),
+                    head: folded))
+        }
         self.compiledChain = compile(inputs: [], outputs: [], shapeless: false) {
             [model, folded] args in
             [
@@ -380,6 +388,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if let frontier = s.frontier { s.pending.append(frontier) }
         if count > 1 { s.pending.append(rows[0..., 0 ..< (count - 1), 0...]) }
         s.frontier = rows[0..., (count - 1) ..< count, 0...]
+        // Eagerly flush prompt context KV (> 8 rows) during prefill observation so Round 1
+        // only projects the 1-row seed and does not disable zero-bubble draft pre-launch.
+        if s.paged != nil, s.restored == nil, s.prefixContext == nil, s.pendingRows > 8 {
+            flushContext(s)
+        }
     }
 
     /// Writes every queued feature row into the context cache.

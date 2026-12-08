@@ -746,6 +746,101 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             """)
 
+    /// Fast 1-pass coalesced 32-lane int6 proxy dot product (`R <= 8`) -> `[R, N]` bf16.
+    /// Zero threadgroup `buf`, zero barriers, 100% coalesced 32-lane loads across K.
+    private static let proxyDotFastKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_dot6_fast",
+        inputNames: ["codes", "scales", "x"],
+        outputNames: ["out"],
+        source: """
+            constexpr int NI = K / 256;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint base = (tg * uint(BM) + sg) * uint(TM);
+            if (base >= uint(N)) {
+                return;
+            }
+            uint r[TM];
+            for (int tm = 0; tm < TM; tm++) {
+                r[tm] = min(base + uint(tm), uint(N - 1));
+            }
+            float acc[V][TM];
+            for (int v = 0; v < V; v++) {
+                for (int tm = 0; tm < TM; tm++) {
+                    acc[v][tm] = 0.0f;
+                }
+            }
+            for (int i = 0; i < NI; i++) {
+                const int k0 = i * 256 + int(lane) * 8;
+                float xs[V][8];
+                for (int v = 0; v < V; v++) {
+                    const uint4 u = *((const device uint4*)(x + size_t(v) * K + k0));
+                    xs[v][0] = as_type<float>(u.x << 16);
+                    xs[v][1] = as_type<float>(u.x & 0xFFFF0000u);
+                    xs[v][2] = as_type<float>(u.y << 16);
+                    xs[v][3] = as_type<float>(u.y & 0xFFFF0000u);
+                    xs[v][4] = as_type<float>(u.z << 16);
+                    xs[v][5] = as_type<float>(u.z & 0xFFFF0000u);
+                    xs[v][6] = as_type<float>(u.w << 16);
+                    xs[v][7] = as_type<float>(u.w & 0xFFFF0000u);
+                }
+                for (int tm = 0; tm < TM; tm++) {
+                    float q[8];
+                    const device ushort* p =
+                        (const device ushort*)codes + size_t(r[tm]) * (K / 8 * 3) + (k0 / 8) * 3;
+                    const ulong bits = ulong(p[0]) | (ulong(p[1]) << 16) | (ulong(p[2]) << 32);
+                    for (int t = 0; t < 8; t++) {
+                        q[t] = float(int((bits >> (6 * t)) & 63ul) - 32);
+                    }
+                    const float s = float(scales[size_t(r[tm]) * (K / 64) + k0 / 64]);
+                    for (int v = 0; v < V; v++) {
+                        float p0 = q[0] * xs[v][0];
+                        for (int t = 1; t < 8; t++) {
+                            p0 = fma(q[t], xs[v][t], p0);
+                        }
+                        acc[v][tm] = fma(s, p0, acc[v][tm]);
+                    }
+                }
+            }
+            for (int v = 0; v < V; v++) {
+                for (int tm = 0; tm < TM; tm++) {
+                    acc[v][tm] = simd_sum(acc[v][tm]);
+                }
+            }
+            if (lane == 0) {
+                for (int tm = 0; tm < TM; tm++) {
+                    if (base + uint(tm) < uint(N)) {
+                        const uint row = r[tm];
+                        for (int v = 0; v < V; v++) {
+                            out[size_t(v) * N + row] = static_cast<bfloat16_t>(acc[v][tm]);
+                        }
+                    }
+                }
+            }
+            """)
+
+    private struct CachedLaunchKey: Hashable {
+        var kind: Int
+        var a: Int
+        var b: Int
+        var c: Int
+        var d: Int
+    }
+    private static let launchCacheLock = NSLock()
+    nonisolated(unsafe) private static var launchCache: [CachedLaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedLaunch(
+        _ key: CachedLaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let existing = launchCache[key] { return existing }
+            let built = make()
+            launchCache[key] = built
+            return built
+        }
+    }
+
     // MARK: Launches
 
     /// Research and tests: when true, every launch records the MLX library it needs in
@@ -789,14 +884,19 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// inputs in constant and device memory), 9, 17 and 33 (the tile widths RB 2, 4, 8).
     public func warm(maxRows: Int = 64) {
         precondition((1 ... 64).contains(maxRows), "warm-up covers 1 ... 64 rows")
-        for r in [1, 2, 8, 9, 17, 33] where r <= maxRows {
+        for r in [1, 2, 3, 4, 8, 9, 17, 33] where r <= maxRows {
             let hidden = MLXRandom.normal([r, columns], key: MLXRandom.key(UInt64(r)))
                 .asType(.bfloat16)
+            let g = greedy(hidden)
+            let d6 = proxyDot(hidden)
+            if r == 3 || r == 4 {
+                eval(g.tokens, g.nonFinite, d6)
+                continue
+            }
             let u = MLXRandom.uniform(
                 low: Float(0), high: Float(1), [r, rows], key: MLXRandom.key(UInt64(100 + r)))
             let noise = SamplerV2.exponentialNoise(fromUniform: u)
             let greedyRows = (0 ..< r).map { $0 % 2 == 1 }
-            let g = greedy(hidden)
             let race = select(
                 hidden, greedy: greedyRows,
                 temperature: MLXArray.full([r, 1], values: MLXArray(Float(0.8))), noise: noise)
@@ -805,7 +905,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             let n = MLXArray([UInt32(rows)])
             let b8 = proxyBounds(hidden, proxy: .int8)
             let b6 = proxyBounds(hidden, proxy: .int6, rows: (all, n))
-            let d6 = proxyDot(hidden)
             eval(g.tokens, g.nonFinite, race.tokens, race.nonFinite, b8.lower, b6.upper, d6)
         }
     }
@@ -823,7 +922,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
                 && (1 ... 64).contains(hidden.dim(0)),
             "certified head needs bf16 [1...64, K]")
-        let r = hidden.dim(0)
         let norm = Self.upperNorm(hidden)
         let empty = MLXArray([UInt32(0)])
 
@@ -858,6 +956,20 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let r = hidden.dim(0)
         let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
         let sk = Inkling2Kernels.splitK(columns)
+        if !Self.censusEnabled {
+            let launch = Self.cachedLaunch(
+                CachedLaunchKey(kind: 5, a: r, b: columns, c: rows, d: tileGroups)
+            ) {
+                Self.exactKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("K", columns), ("N", rows), ("RB", rb),
+                        ("SK", sk), ("TILEGROUPS", tileGroups),
+                    ],
+                    grid: (tileGroups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+                    outputShapes: [[r, rows]], outputDTypes: [.bfloat16])
+            }
+            return launch([hidden, weight, list, count])[0]
+        }
         return Self.launch(
             Self.exactKernel, "exactKernel",
             [hidden, weight, list, count],
@@ -874,6 +986,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         tokens: MLXArray, flags: MLXArray
     ) {
         let r = exact.dim(0)
+        if !Self.censusEnabled {
+            let launch = Self.cachedLaunch(
+                CachedLaunchKey(kind: 6, a: r, b: rows, c: 0, d: 0)
+            ) {
+                Self.selectKernel.prepare(
+                    template: [("N", rows), ("THREADS", 256)],
+                    grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[r], [r]], outputDTypes: [.int32, .int32])
+            }
+            let out = launch([exact, softcapTable, list, count])
+            return (out[0], out[1])
+        }
         let out = Self.launch(
             Self.selectKernel, "selectKernel",
             [exact, softcapTable, list, count],
@@ -1271,6 +1395,20 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 && (1 ... 64).contains(hidden.dim(0)),
             "proxy dot needs bf16 [1...64, K]")
         let r = hidden.dim(0)
+        if r <= 8 && !Self.censusEnabled {
+            let bm = 8
+            let tm = r <= 4 ? 4 : 2
+            let groups = (rows + tm * bm - 1) / (tm * bm)
+            let launch = Self.cachedLaunch(
+                CachedLaunchKey(kind: 7, a: r, b: columns, c: rows, d: bm * 16 + tm)
+            ) {
+                Self.proxyDotFastKernel.prepare(
+                    template: [("V", r), ("K", columns), ("N", rows), ("BM", bm), ("TM", tm)],
+                    grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
+                    outputShapes: [[r, rows]], outputDTypes: [.bfloat16])
+            }
+            return launch([codes6, scales6, hidden])[0]
+        }
         let rb = r <= 8 ? 1 : r <= 16 ? 2 : r <= 32 ? 4 : 8
         let sk = Inkling2Kernels.splitK(columns)
         let groups = (rows + 7) / 8
