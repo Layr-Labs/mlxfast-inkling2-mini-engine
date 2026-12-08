@@ -2079,7 +2079,12 @@ for (int r = 0; r < ROWS; r++) {
                 if (e < H) {
                     const T xv = static_cast<T>(float(nw0[e]) * (mv[i] * nscale));
                     xs[e] = xv;
-                    if (writer) mlpOut[rH + e] = xv;
+                    if (writer) {
+                        mlpOut[rH + e] = xv;
+                        if constexpr (COPY_X) {
+                            if (lr > 1) copiedX[rH + ((e & ~31) | ((e & 6) << 2) | ((e >> 2) & 6) | (e & 1))] = xv;
+                        }
+                    }
                 }
             }
             """
@@ -2090,7 +2095,7 @@ for (int r = 0; r < ROWS; r++) {
                 "qy", "nw0", "prm", "lp", "liveRows", "rw", "rbias", "rparams", "counters",
             ],
             outputNames: [
-                "mlpOut", "res", "an", "indices", "weights", "selection", "logits", "items", "order",
+                "mlpOut", "res", "an", "indices", "weights", "selection", "logits", "items", "order", "copiedX",
             ],
             source: head + "\n" + conv + "\n" + body + "\n" + fusedRouterTail,
             header: fusedMlpRouterHeader,
@@ -2104,7 +2109,7 @@ for (int r = 0; r < ROWS; r++) {
     private static let gateTailScaleRouterKernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_scale_router",
         inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters"],
-        outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
+        outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order", "copiedX"],
         source: """
             constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
             constexpr int G = E / 8, PAIRS = ROWS * TOPK;
@@ -2149,7 +2154,12 @@ for (int r = 0; r < ROWS; r++) {
                 if (e < H) {
                     const T xv = static_cast<T>(float(nw[e]) * (vs[i] * scale));
                     xs[e] = xv;
-                    if (writer) mlpOut[rH + e] = xv;
+                    if (writer) {
+                        mlpOut[rH + e] = xv;
+                        if constexpr (COPY_X) {
+                            if (lr > 1) copiedX[rH + ((e & ~31) | ((e & 6) << 2) | ((e >> 2) & 6) | (e & 1))] = xv;
+                        }
+                    }
                 }
             }
             """ + "\n" + fusedRouterTail,
@@ -2908,8 +2918,9 @@ extension Inkling2Kernels {
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
+        let copyInput = expertLayoutSwizzle && rows <= 3 && hidden % 32 == 0 && dtype == .bfloat16
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
-            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot
+            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (copyInput ? 10_000 : 0)
         key.e = ks + 100 * experts
         let launch = launchCache.launch(key) {
             mixConvNormRouterKernel.prepare(
@@ -2918,13 +2929,15 @@ extension Inkling2Kernels {
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
                     ("BOUNDARY", convolved.boundary), ("CAP", capture),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                    ("COPY_X", copyInput),
                 ],
                 grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, hidden], [capture ? rows : rows / convolved.tokens, convolved.state.dim(1), hidden],
                     [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],
+                    copyInput ? [rows, hidden] : [1],
                 ],
-                outputDTypes: [dtype, .float32, dtype, .uint32, .float32, .float32, .float32, .int32, .int32])
+                outputDTypes: [dtype, .float32, dtype, .uint32, .float32, .float32, .float32, .int32, .int32, dtype])
         }
         let dT = layerConstants.dummy(dtype), dF = layerConstants.dummy(.float32)
         let bias = router.bias.dtype == .float32 ? router.bias : router.bias.asType(.float32)
@@ -2936,7 +2949,7 @@ extension Inkling2Kernels {
             w, bias, routerParamsArray(router.routeScale), counters,
         ]
         let out = launch(inp)
-        storeFusedPlan(indices: out[3], items: out[7], order: out[8], experts: experts, topK: topK, rows: rows, slots: slots)
+        storeFusedPlan(indices: out[3], items: out[7], order: out[8], source: out[0], copiedInput: copyInput ? out[9] : nil, experts: experts, topK: topK, rows: rows, slots: slots)
         return (out[0], out[1], out[2], out[3], out[4], out[5])
     }
 
@@ -2986,22 +2999,25 @@ extension Inkling2Kernels {
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot
+        let copyInput = expertLayoutSwizzle && rows <= 3 && hidden % 32 == 0 && dtype == .bfloat16
+        rkey.d = slot + (copyInput ? 10_000 : 0)
         let launch = launchCache.launch(rkey) {
             gateTailScaleRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                    ("COPY_X", copyInput),
                 ],
                 grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],
+                    copyInput ? [rows, hidden] : [1],
                 ],
-                outputDTypes: [dtype, .uint32, .float32, .float32, .float32, .int32, .int32])
+                outputDTypes: [dtype, .uint32, .float32, .float32, .float32, .int32, .int32, dtype])
         }
         let bias = router.bias.dtype == .float32 ? router.bias : router.bias.asType(.float32)
         let out = launch([vals, norm, epsParams, lrScalar, w, bias, routerParamsArray(router.routeScale), counters])
-        storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots)
+        storeFusedPlan(indices: out[1], items: out[5], order: out[6], source: out[0], copiedInput: copyInput ? out[7] : nil, experts: experts, topK: topK, rows: rows, slots: slots)
         return (out[0], out[1], out[2], out[3])
     }
 

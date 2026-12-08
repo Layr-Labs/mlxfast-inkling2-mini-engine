@@ -1,3 +1,4 @@
+// Derived from submission 113d113c-9b7c-49ba-8c4a-9757bcb36317's Inkling2MoEPrefill.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 routed experts for prefill on the M5 neural accelerators.
 // Reference: transformers PR 51050 `Inkling2LoopExperts` (Apache-2.0).
 import Foundation
