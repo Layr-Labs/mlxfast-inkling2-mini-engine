@@ -157,16 +157,9 @@ public final class PagedKVPool {
     /// Authoritative native types and roots in dense attention-storage order.
     public let layerDTypes: [DType]
     private let layerGroupKeys: [PagedKVGroupKey]
-    /// First owning layer index per group, used as the fallback fence reporter
-    /// in `PagedLayerCache.innerState()` before any layer has updated the fence.
-    private let groupFirstLayer: [PagedKVGroupKey: Int]
 
     public func groupKey(forLayer index: Int) -> PagedKVGroupKey {
         layerGroupKeys[index]
-    }
-
-    func isFirstLayer(_ index: Int, forGroup key: PagedKVGroupKey) -> Bool {
-        groupFirstLayer[key] == index
     }
     /// Validated Metal source retained for the pool's lifetime. Kernel
     /// dispatch never touches Bundle.module and therefore has no
@@ -421,12 +414,6 @@ public final class PagedKVPool {
         self.config = config
         self.layerDTypes = resolvedTypes
         self.layerGroupKeys = groupKeys
-        var firstLayer: [PagedKVGroupKey: Int] = [:]
-        for (index, kind) in layerKinds.enumerated() where kind.sharesKVWithLayer == nil {
-            let key = groupKeys[index]
-            if firstLayer[key] == nil { firstLayer[key] = index }
-        }
-        self.groupFirstLayer = firstLayer
         self.gatheredAttentionScratchBound =
             config.gatheredAttention?.admissionMode == .poolLifetime
                 && layerKinds.contains { $0.headDim != $0.valueHeadDim }
