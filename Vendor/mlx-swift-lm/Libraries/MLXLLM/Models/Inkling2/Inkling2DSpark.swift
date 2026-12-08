@@ -1284,33 +1284,41 @@ public final class Inkling2DSparkModel: Module {
         source: """
             constexpr int D = 128;
             const uint Q_ROWS = uint(pMax_shape[2]);
-            const uint gid = thread_position_in_grid.x;
-            const uint total = Q_ROWS * uint(QH * D);
-            if (gid >= total) {
-                return;
+            // All 128 output channels use the same softmax merge weights.
+            // Calculate them once per query/head and keep the original FMA order.
+            static_assert(SPLIT_K <= 32, "one SIMD group prepares split weights");
+            const uint row = threadgroup_position_in_grid.x;
+            const uint d = thread_index_in_threadgroup;
+            const uint qh = row % uint(QH);
+            const uint tok = row / uint(QH);
+            const size_t base = size_t(qh) * uint(SPLIT_K) * Q_ROWS + tok;
+            threadgroup float weights[SPLIT_K];
+            threadgroup float sums[SPLIT_K];
+            if (d < 32u) {
+                const bool valid = d < uint(SPLIT_K);
+                const size_t splitIndex = base + size_t(d) * Q_ROWS;
+                const float splitMax = valid ? pMax[splitIndex] : -INFINITY;
+                const float peak = simd_max(max(-INFINITY, splitMax));
+                if (valid) {
+                    const float splitSum = pSum[splitIndex];
+                    weights[d] = splitSum > 0.0f ? exp(splitMax - peak) : 0.0f;
+                    sums[d] = splitSum;
+                }
             }
-            const uint d = gid % uint(D);
-            const uint qh = (gid / uint(D)) % uint(QH);
-            const uint tok = gid / uint(QH * D);
-            float mMax = -INFINITY;
-            #pragma unroll
-            for (int sp = 0; sp < SPLIT_K; sp++) {
-                const float m = pMax[size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok];
-                mMax = max(mMax, m);
-            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             float lTot = 0.0f;
             float acc = 0.0f;
             #pragma unroll
             for (int sp = 0; sp < SPLIT_K; sp++) {
-                const size_t sIdx = size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok;
-                const float l = pSum[sIdx];
+                const float l = sums[sp];
                 if (l > 0.0f) {
-                    const float w = exp(pMax[sIdx] - mMax);
+                    const size_t sIdx = base + size_t(sp) * Q_ROWS;
+                    const float w = weights[sp];
                     lTot = fma(l, w, lTot);
                     acc = fma(pOut[sIdx * uint(D) + d], w, acc);
                 }
             }
-            out[gid] = static_cast<bfloat16_t>(lTot > 0.0f ? (acc / lTot) : 0.0f);
+            out[row * uint(D) + d] = static_cast<bfloat16_t>(lTot > 0.0f ? (acc / lTot) : 0.0f);
             """)
 
     /// Fused native-BF16 Markov context: `bias + feat @ featW^T + rows @ rowW^T` -> `[B, S, C]` fp32.

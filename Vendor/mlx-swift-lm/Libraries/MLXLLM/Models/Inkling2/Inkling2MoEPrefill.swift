@@ -90,6 +90,12 @@ enum Inkling2MoEPrefill {
     static let smallTile = Tile(
         rows: 64, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
 
+    /// The same row plan with half as many output columns and SIMD groups
+    /// per threadgroup for the down projection. The smaller weight buffer
+    /// lets more threadgroups run together while preserving each dot product.
+    static let smallDownTile = Tile(
+        rows: 64, columns: 32, depth: 64, rowGroups: 4, columnGroups: 1, padding: 16)
+
     /// Selects the tile for a prefill call: honors `tileOverride` and
     /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `smallTile` when
     /// `(rows * topK) / max(experts, 1) <= 48` and `defaultTile` above.
@@ -271,12 +277,13 @@ enum Inkling2MoEPrefill {
         let experts = gateUp.experts
         let maximumTiles = pairs / tile.rows + min(experts, pairs)
         let downTile: Tile = {
-            if let dt = envDownTile, tileOverride == nil, dt.rows == tile.rows,
-                covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK, gateUp: gateUp, down: down, tile: dt)
-            {
-                return dt
-            }
-            return tile
+            let defaultDownTile = envTile == nil && tile == smallTile ? smallDownTile : nil
+            guard tileOverride == nil, let selected = envDownTile ?? defaultDownTile,
+                selected.rows == tile.rows,
+                covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK,
+                       gateUp: gateUp, down: down, tile: selected)
+            else { return tile }
+            return selected
         }()
 
         let plan = launches.launch(
