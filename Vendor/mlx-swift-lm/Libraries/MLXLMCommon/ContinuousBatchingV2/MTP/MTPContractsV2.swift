@@ -508,6 +508,14 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     func dropSpeculation(requestState: any CBv2MTPRequestState)
 }
 
+/// Optional depth recommendation for a previously submitted greedy draft block.
+/// Must return nil for unsupported cohorts or a non-confirmed candidate. The
+/// scheduler still bounds the recommendation by its output and capacity budgets.
+public protocol CBv2MTPConfidenceDepthRecommending: CBv2MTPPostVerifySpeculating {
+    var recommendsConfidenceDepth: Bool { get }
+    func recommendedVerifyDepth(requestState: any CBv2MTPRequestState) -> Int?
+}
+
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
 /// given draft index `step`'s draft logits `[rows, vocab]` for the round's
 /// rows in order, each sampled row's proposal is the keyed race the target's
