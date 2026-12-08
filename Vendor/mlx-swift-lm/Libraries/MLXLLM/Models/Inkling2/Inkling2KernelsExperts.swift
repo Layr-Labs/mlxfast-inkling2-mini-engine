@@ -55,21 +55,21 @@ extension Inkling2Kernels {
         else { names.append("liveRows") }
         var body = source.replacingOccurrences(
             of: "const int assignments = idx_shape[0] * TOPK;",
-            with: "const int assignments = (idx_shape[0] == 3 && liveRows[0] < 3) ? 2 * TOPK : idx_shape[0] * TOPK;")
+            with: "const int assignments = min(int(idx_shape[0]), int(liveRows[0])) * TOPK;")
         body = body.replacingOccurrences(
-            of: "i < PAIRS;", with: "i < ((ROWS == 3 && liveRows[0] < 3) ? 2 * TOPK : PAIRS);")
+            of: "i < PAIRS;", with: "i < min(ROWS, int(liveRows[0])) * TOPK;")
         // The register plan: a skipped row's lanes hold no pair, so no work item counts them.
         body = body.replacingOccurrences(
             of: "const int myE = (lane < PAIRS) ?",
-            with: "const int myE = (lane < ((ROWS == 3 && liveRows[0] < 3) ? 2 * TOPK : PAIRS)) ?")
+            with: "const int myE = (int(lane) < min(ROWS, int(liveRows[0])) * TOPK) ?")
         if name.contains("_down") {
             // Exactly one y work item initializes the omitted pair outputs; no other
             // work item writes them, and no skipped activation is ever read.
             let zero = """
-                if (ROWS == 3 && liveRows[0] < 3 && threadgroup_position_in_grid.y == 0) {
-                    for (uint z = thread_position_in_grid.x; z < uint(TOPK * N);
+                if (int(liveRows[0]) < ROWS && threadgroup_position_in_grid.y == 0) {
+                    for (uint z = thread_position_in_grid.x; z < uint((ROWS - int(liveRows[0])) * TOPK * N);
                          z += threads_per_grid.x) {
-                        out[uint(2 * TOPK * N) + z] = T(0);
+                        out[uint(int(liveRows[0]) * TOPK * N) + z] = T(0);
                     }
                 }
 

@@ -322,8 +322,12 @@ public struct Inkling2DSparkCertifiedUnembed {
             }
             if (tid == 0) {
                 const float p = isfinite(top) && bests[0] >= 1.0f ? min(1.0f, 1.0f / bests[0]) : 1.0f;
-                probability[r] = p;
-                rowCount[r] = previousProbability[r] * p < rowSkipParams[1] ? 2 : 3;
+                // [product, rows so far]: the product never grows, so a dropped draft ends the count.
+                const float product = previousProbability[0] * p;
+                const float live = previousProbability[1] + (product < rowSkipParams[1] ? 0.0f : 1.0f);
+                probability[0] = product;
+                probability[1] = live;
+                rowCount[0] = max(2, int(live));
             }
             """
         var inputs: [String] = ["exact", "bias", "table", "reachHigh"]
@@ -349,7 +353,7 @@ public struct Inkling2DSparkCertifiedUnembed {
         let exact = head.exactProducts(rows, indices: list.indices, count: list.count)
         var inputs: [MLXArray] = [exact, bias, softcap.table, reach[1]]
         inputs.append(contentsOf: [tau, list.indices, list.count, previousProbability, parameters])
-        let shapes: [[Int]] = [[r], [r], [r]]
+        let shapes: [[Int]] = [[r], [2], [1]]
         let dtypes: [DType] = [.int32, .float32, .int32]
         let out = Self.rowSkipSelectKernel(
             inputs, template: [("N", n), ("V", vocabularySize), ("THREADS", 256)],
@@ -1554,8 +1558,12 @@ public final class Inkling2DSparkModel: Module {
             mass = simd_sum(mass);
             if (lane == 0u) {
                 const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
-                probability[b] = p;
-                rowCount[b] = previousProbability[b] * p < rowSkipParams[1] ? 2 : 3;
+                // [product, rows so far]: the product never grows, so a dropped draft ends the count.
+                const float product = previousProbability[0] * p;
+                const float live = previousProbability[1] + (product < rowSkipParams[1] ? 0.0f : 1.0f);
+                probability[0] = product;
+                probability[1] = live;
+                rowCount[0] = max(2, int(live));
             }
             """)
         var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
@@ -2562,7 +2570,7 @@ public final class Inkling2DSparkModel: Module {
         func fallback() -> Inkling2DSparkRowSelection {
             let ids = draftTokens(
                 base: base, latent: latent, head: head, hiddenRow: hiddenRow, shortlist: shortlist)
-            return .init(ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.three)
+            return .init(ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.all)
         }
         guard Self.fusedKernelsEnabled, c.markovRank == 256, base.dim(0) == 1,
             base.dtype == .bfloat16, latent.dtype == .bfloat16, Self.topKRefine > 0,
@@ -2612,7 +2620,7 @@ public final class Inkling2DSparkModel: Module {
             let template: [(String, any KernelTemplateArg)] = [
                 ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
             ]
-            let shapes: [[Int]] = [[1], [1], [1]]
+            let shapes: [[Int]] = [[1], [2], [1]]
             let dtypes: [DType] = [.int32, .float32, .int32]
             return Self.rowSkipTopKKernel.prepare(
                 template: template, grid: (512, 1, 1), threadGroup: (512, 1, 1),
@@ -2643,7 +2651,7 @@ public final class Inkling2DSparkModel: Module {
         }
         return .init(
             ids: draftTokens(plan: plan, step: step, latent: latent, head: head),
-            probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.three)
+            probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.all)
     }
 
     /// Greedy draft ids [B] int32 of Markov step `step`: shortlist-accelerated approximate + exact
