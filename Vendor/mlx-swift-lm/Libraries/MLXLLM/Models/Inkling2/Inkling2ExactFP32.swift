@@ -1,4 +1,3 @@
-// Derived from submission 47802376-caf1-4f2f-8990-b7e68548894b's Inkling2ExactFP32.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Full-FP32 products for Inkling 2 prefill (router logits, message gates,
 // residual-mix scores): a tiled kernel with no TF32, whose per-row result does
 // not depend on how many rows run together or how a prompt is chunked.

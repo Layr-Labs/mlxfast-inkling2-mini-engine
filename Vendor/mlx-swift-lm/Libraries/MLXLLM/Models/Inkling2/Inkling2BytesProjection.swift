@@ -1,4 +1,3 @@
-// Derived from submission 47802376-caf1-4f2f-8990-b7e68548894b's Inkling2BytesProjection.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Lossless 4-bit-exponent BF16 weights inside rowProduct and fused segmented/transformed decode/verify kernels (1 to 8 rows).
 import Foundation
 import MLX

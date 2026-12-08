@@ -120,7 +120,10 @@ enum Inkling2RowExact {
         _ x: MLXArray, transposedWeight w: MLXArray, blockRows: Int? = nil
     ) -> MLXArray {
         let blockRows = blockRows ?? prefillBlockRows
-        guard invariantPrefill else { return MLX.matmul(x, w.T) }
+        if !invariantPrefill {
+            if let y = Inkling2PrefillGEMM.matmulDirect(x, transposedWeight: w) { return y }
+            return MLX.matmul(x, w.T)
+        }
         if let y = Inkling2PrefillGEMM.matmul(x, transposedWeight: w) { return y }
         let shape = x.shape
         let k = shape.last!
