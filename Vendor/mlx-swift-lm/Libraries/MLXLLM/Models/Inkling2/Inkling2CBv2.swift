@@ -322,7 +322,7 @@ extension Inkling2Model {
     func cbv2Hidden(
         _ tokens: MLXArray, inputEmbedding: MLXArray?, cache: [KVCache]?,
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
-        capture: Set<Int> = [], capturesPositions: Bool = false
+        capture: Set<Int> = [], capturesPositions: Bool = false, lastTokenOnly: Bool = false
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
         let embeddings = inputEmbedding ?? model.embed(tokens)
         Inkling2Diagnostics.step(
@@ -333,7 +333,9 @@ extension Inkling2Model {
             core: pagedAttentionCore, dtype: activationDType,
             capturesPositions: capturesPositions)
         return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
-            model(embeddings: embeddings, state: state, capture: capture)
+            model(
+                embeddings: embeddings, state: state, capture: capture,
+                lastTokenOnly: lastTokenOnly)
         }
     }
 
@@ -394,12 +396,13 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
     public func cbv2Forward(
         _ tokens: MLXArray, caches: [KVCache], recurrentState: [CBv2RecurrentStateEvaluation]
     ) -> MLXArray {
-        Inkling2RowExact.$active.withValue(Self.rowExact(tokens, nil)) {
+        let wholePrompt = tokens.dim(1) > Self.promptHeadRows
+        return Inkling2RowExact.$active.withValue(Self.rowExact(tokens, nil)) {
             let hidden = cbv2Hidden(
                 tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
-                positionIds: nil
+                positionIds: nil, lastTokenOnly: wholePrompt && invariantPrefillBlockRows == nil
             ).hidden
-            return hidden.dim(1) > Self.promptHeadRows ? lastPromptLogits(hidden) : logits(hidden)
+            return wholePrompt ? lastPromptLogits(hidden) : logits(hidden)
         }
     }
 
@@ -458,7 +461,8 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
         let hidden = Inkling2PrefillStep.$active.withValue(true) {
             cbv2Hidden(
                 inputs, inputEmbedding: inputEmbedding, cache: cache,
-                recurrentState: recurrentState, positionIds: positionIds
+                recurrentState: recurrentState, positionIds: positionIds,
+                lastTokenOnly: invariantPrefillBlockRows == nil
             ).hidden
         }
         Inkling2Diagnostics.step(self, "prefill-built", inputEmbedding?.dim(1) ?? inputs.dim(1))

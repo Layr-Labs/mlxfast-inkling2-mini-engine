@@ -204,9 +204,46 @@ extension PagedKVPool {
         }
     }
 
+    /// Unbound host-zeroed pools (e.g. `Inkling2PagedStepper` reserving 32K tokens
+    /// for a 512-token timed prefill) defer segment materialization until pages are
+    /// claimed, avoiding ~1.2 GB of unused anonymous mmap + Metal buffer wrapping.
+    /// EngineV2 always binds `physicalLease`, so decode stays eagerly materialized.
+    var usesLazyUnboundSegments: Bool {
+        config.hostZeroedSegments && physicalLease == nil && nativeModelBinding == nil
+            && segmentGrant != nil
+    }
+
+    /// Lazily materialize one additional host-zeroed segment for `g` when its
+    /// free list empties within its already-admitted `pagesReserved`.
+    func materializeNextSegment(for g: PagedKVGroup) {
+        guard usesLazyUnboundSegments, let grant = segmentGrant else { return }
+        let snap = grant.snapshot()
+        let target = min(g.pagesReserved, g.committedUsablePages + 1)
+        guard target > g.committedUsablePages,
+            let plan = try? g.planGrowth(usablePages: target),
+            !plan.segmentIDs.isEmpty
+        else { return }
+        let extra = plan.physicalBytes - g.committedSegmentBytes
+        guard bytesMaterialized + extra <= snap.bytes,
+            let prepared = try? g.prepareGrowth(
+                plan, evaluate: slabEval, admission: memoryAdmission,
+                hostZeroed: config.hostZeroedSegments)
+        else { return }
+        let actual =
+            bytesMaterialized - g.committedSegmentBytes
+            + prepared.segments.values.reduce(0) { $0 + $1.allocatedBytes }
+        let accepted = grant.publish(expected: snap, physicalBytes: actual) {
+            g.installGrowth(prepared)
+        }
+        storageTelemetry.record(accepted)
+    }
+
     func materializeSegments(all: Bool) throws {
         if let binding = nativeModelBinding {
             try materializeIssuedNativeSegments(all: all, binding: binding)
+            return
+        }
+        if !all, usesLazyUnboundSegments {
             return
         }
         let grant = segmentGrant!.snapshot()

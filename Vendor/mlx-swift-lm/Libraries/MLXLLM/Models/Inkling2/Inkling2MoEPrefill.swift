@@ -152,6 +152,35 @@ enum Inkling2MoEPrefill {
             && gateUp.stored(dtype: dtype) && down.stored(dtype: dtype)
     }
 
+    /// Whether the grouped prefill MoE kernels handle `moe` at `rows` tokens
+    /// with the same row-independent arithmetic as full-prompt prefill.
+    static func supportsRows(
+        _ moe: Inkling2SparseMoE, rows: Int, hidden: Int, dtype: DType
+    ) -> Bool {
+        guard active, let gateUp = Bank(moe.experts.gateUp), let down = Bank(moe.experts.down)
+        else { return false }
+        let tunedTile: Tile? =
+            hasEnvironmentTile
+            ? nil
+            : (gateUp.format == .nvfp4
+                ? nvfp4AutotunedTile : (gateUp.format == .mxfp8 ? mxfp8AutotunedTile : nil))
+        let tunedDown: Tile? =
+            hasEnvironmentTile
+            ? nil
+            : (down.format == .nvfp4
+                ? (nvfp4DownAutotunedTile ?? nvfp4AutotunedTile)
+                : (down.format == .mxfp8 ? (mxfp8DownAutotunedTile ?? mxfp8AutotunedTile) : nil))
+        let tile = tileOverride ?? tunedTile ?? defaultTile
+        let downTile = tileOverride ?? tunedDown ?? tile
+        return covers(
+            rows: rows, hidden: hidden, dtype: dtype, topK: moe.router.topK,
+            gateUp: gateUp, down: down, tile: tile)
+            && (downTile == tile
+                || covers(
+                    rows: rows, hidden: hidden, dtype: dtype, topK: moe.router.topK,
+                    gateUp: gateUp, down: down, tile: downTile))
+    }
+
     /// `Inkling2SparseMoE` for a prefill call: the module's router, then the
     /// grouped kernels. Nil when the kernels are off or do not cover the call.
     static func sparseMoE(_ moe: Inkling2SparseMoE, _ x: MLXArray) -> MLXArray? {

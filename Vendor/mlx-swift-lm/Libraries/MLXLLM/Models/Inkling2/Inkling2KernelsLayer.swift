@@ -2089,7 +2089,15 @@ extension Inkling2Kernels {
                     [Segment(input: 0, weight: halfCopies.copy(router.weight))], k: h,
                     dtype: dtype, outType: .float32)
             } : nil
-        if routerOnLoad == nil, rows <= Inkling2Kernels.routerMaxRows,
+        var plannedRouting: [MLXArray]? = nil
+        if routerOnLoad == nil, rows >= 2, rows <= Inkling2Kernels.routerMaxRows,
+            Inkling2Kernels.fusedRouterPlan, Inkling2Kernels.expertGroupPlanned,
+            let fused = Inkling2Kernels.routerSelectPlan(
+                router, mlpInput, activeVerifyLen: CBv2MTPActiveVerifyLength.current?.value)
+        {
+            (indices, routeWeights, selection) = (fused.0, fused.1, fused.2)
+            plannedRouting = [fused.3, fused.4]
+        } else if routerOnLoad == nil, rows <= Inkling2Kernels.routerMaxRows,
             let fused = Inkling2Kernels.routerSelect(router, mlpInput)
         {
             (indices, routeWeights, selection) = fused
@@ -2108,7 +2116,8 @@ extension Inkling2Kernels {
         guard
             let expertOutputs = expertsUpDown(
                 mlpInput, indices: indices, gateUp: gateUp, down: downBank,
-                gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
+                gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap,
+                plan: plannedRouting)
         else { preconditionFailure("Inkling2 fused layer: experts not covered") }
 
         // 7. Combine, post-MLP conv, residual.
