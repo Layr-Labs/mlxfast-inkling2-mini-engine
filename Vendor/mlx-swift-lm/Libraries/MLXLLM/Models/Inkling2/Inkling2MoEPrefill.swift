@@ -28,6 +28,17 @@ enum Inkling2MoEPrefill {
 
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
+    static let activationTableEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_SWIGLU_TABLE")
+
+    static func prepareActivationTable(gateCap: Float, upCap: Float) {
+        if active && activationTableEnabled && validActivationCaps(gateCap, upCap) {
+            _ = constants.activationTable(gateCap, upCap)
+        }
+    }
+
+    private static func validActivationCaps(_ gateCap: Float, _ upCap: Float) -> Bool {
+        gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
+    }
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -295,8 +306,10 @@ enum Inkling2MoEPrefill {
 
         func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
             let (n, k) = (bank.outputs, bank.inputs)
+            let useTable = up && input.dtype == .bfloat16 && activationTableEnabled && pairs >= 1024
+                && validActivationCaps(gateCap, upCap)
             let key = Key(
-                kind: up ? 1 : 2, format: bank.formatCode, n: n, k: k, experts: experts,
+                kind: useTable ? 5 : (up ? 1 : 2), format: bank.formatCode, n: n, k: k, experts: experts,
                 topK: topK, rows: rows, tile: useTile)
             let launch = launches.launch(key) {
                 gemmKernel.prepare(
@@ -304,7 +317,7 @@ enum Inkling2MoEPrefill {
                         ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
                         ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
                         ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
-                        ("PAD", useTile.padding), ("RELAX", true), ("UP", up),
+                        ("PAD", useTile.padding), ("RELAX", true), ("UP", up), ("ACT_TABLE", useTable),
                     ],
                     grid: (n / useTile.columns * useTile.threads, maximumTiles, 1),
                     threadGroup: (useTile.threads, 1, 1),
@@ -312,7 +325,8 @@ enum Inkling2MoEPrefill {
             }
             return launch([
                 input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
-                bank.globalScale ?? constants.ones, constants.caps(gateCap, upCap),
+                bank.globalScale ?? constants.ones,
+                useTable ? constants.activationTable(gateCap, upCap) : constants.caps(gateCap, upCap),
             ])[0]
         }
 
@@ -388,6 +402,7 @@ enum Inkling2MoEPrefill {
     final class Constants: @unchecked Sendable {
         private let lock = NSLock()
         private var caps: [UInt64: MLXArray] = [:]
+        private var activationTables: [UInt64: MLXArray] = [:]
         // Eight elements: smaller inputs bind in the constant address space.
         let bytes = MLXArray([UInt8](repeating: 0, count: 8))
         let ones = MLXArray([Float](repeating: 1, count: 8))
@@ -413,11 +428,60 @@ enum Inkling2MoEPrefill {
                 return a
             }
         }
+
+        func activationTable(_ gate: Float, _ up: Float) -> MLXArray {
+            let params = caps(gate, up)
+            let key = UInt64(gate.bitPattern) << 32 | UInt64(up.bitPattern)
+            return lock.withLock {
+                if let table = activationTables[key] { return table }
+                let table = activationTableKernel(
+                    [params], template: [("T", DType.bfloat16)],
+                    grid: (131_328, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[131_074]], outputDTypes: [.float32])[0]
+                eval(table)
+                if activationTables.count >= 16 { activationTables.removeAll(keepingCapacity: true) }
+                activationTables[key] = table
+                return table
+            }
+        }
     }
 
     static let constants = Constants()
 
     // MARK: - Kernels
+
+    private static let activationHeader = #"""
+namespace moe {
+inline float gate_factor(float g, float gc) {
+    return (metal::precise::tanh(g / gc) * gc) * (1.0f / (1.0f + metal::precise::exp(-g)));
+}
+inline float up_factor(float u, float uc) {
+    return metal::precise::tanh(u / uc) * uc;
+}
+inline float act(float g, float u, float gc, float uc) {
+    return gate_factor(g, gc) * up_factor(u, uc);
+}
+template <typename T, typename Table>
+inline float act_table(T g, T u, Table table) {
+    const ushort gb = as_type<ushort>(g), ub = as_type<ushort>(u);
+    if ((gb & 0x7fffu) >= 0x7f80u || (ub & 0x7fffu) >= 0x7f80u)
+        return act(float(g), float(u), table[131072u], table[131073u]);
+    return table[gb] * table[65536u + ub];
+}
+}
+"""#
+
+    private static let activationTableKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_swiglu_table", inputNames: ["caps"], outputNames: ["out"],
+        source: #"""
+const uint i = thread_position_in_grid.x;
+if (i < 131072u) {
+    const float x = float(as_type<T>(ushort(i & 65535u)));
+    out[i] = i < 65536u ? moe::gate_factor(x, caps[0]) : moe::up_factor(x, caps[1]);
+} else if (i < 131074u) {
+    out[i] = caps[i - 131072u];
+}
+"""#, header: activationHeader + "\n")
 
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
     /// lists the pairs by ascending expert and `tiles` has one
@@ -677,8 +741,8 @@ for (int kb = 0; kb < KB; kb++) {
     }
 }
 const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
-const float gc = UP ? caps[0] : 1.0f;
-const float uc = UP ? caps[1] : 1.0f;
+const float gc = UP && !ACT_TABLE ? caps[0] : 1.0f;
+const float uc = UP && !ACT_TABLE ? caps[1] : 1.0f;
 _Pragma("clang loop unroll(full)")
 for (int f = 0; f < TM; f++) {
     if (f >= vf) continue;
@@ -691,13 +755,18 @@ for (int f = 0; f < TM; f++) {
             _Pragma("clang loop unroll(full)")
             for (int t = 0; t < TN; t++) {
                 const int n = n0 + sn * SN + t * 16 + fc.x;
-                const float g0 = float(static_cast<T>(acc[f][t][i * 4 + 0] * inv));
-                const float u0 = float(static_cast<T>(acc[f][t][i * 4 + 1] * inv));
-                const float g1 = float(static_cast<T>(acc[f][t][i * 4 + 2] * inv));
-                const float u1 = float(static_cast<T>(acc[f][t][i * 4 + 3] * inv));
+                const T g0 = static_cast<T>(acc[f][t][i * 4 + 0] * inv);
+                const T u0 = static_cast<T>(acc[f][t][i * 4 + 1] * inv);
+                const T g1 = static_cast<T>(acc[f][t][i * 4 + 2] * inv);
+                const T u1 = static_cast<T>(acc[f][t][i * 4 + 3] * inv);
                 vec<T, 2> o;
-                o[0] = static_cast<T>(moe::act(g0, u0, gc, uc));
-                o[1] = static_cast<T>(moe::act(g1, u1, gc, uc));
+                if constexpr (ACT_TABLE) {
+                    o[0] = static_cast<T>(moe::act_table(g0, u0, caps));
+                    o[1] = static_cast<T>(moe::act_table(g1, u1, caps));
+                } else {
+                    o[0] = static_cast<T>(moe::act(float(g0), float(u0), gc, uc));
+                    o[1] = static_cast<T>(moe::act(float(g1), float(u1), gc, uc));
+                }
                 *(device vec<T, 2>*)(orow + n / 2) = o;
             }
         } else {
@@ -714,7 +783,7 @@ for (int f = 0; f < TM; f++) {
     }
 }
 """#,
-        header: header)
+        header: header + "\n" + activationHeader + "\n")
 
     /// Each token's rows times their route weights, summed in FP32 in ascending
     /// expert order from zero, rounded to T. One threadgroup per token sorts
@@ -1025,10 +1094,6 @@ inline void store(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
     }
 }
 
-inline float act(float g, float u, float gc, float uc) {
-    const float gated = (metal::precise::tanh(g / gc) * gc) * (1.0f / (1.0f + metal::precise::exp(-g)));
-    return gated * (metal::precise::tanh(u / uc) * uc);
-}
 }  // namespace moe
 
 """#
