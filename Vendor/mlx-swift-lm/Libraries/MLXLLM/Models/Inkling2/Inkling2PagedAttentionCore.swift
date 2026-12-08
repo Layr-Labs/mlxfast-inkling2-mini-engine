@@ -106,15 +106,20 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                             itemCount: $0.itemCount)
                     }, tables: pages.tables, writeFence: pages.writeFence)
             }
+            let selectedKernel = Self.kernel(
+                queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
+                dtype: keys.dtype, headDim: keys.dim(3),
+                relativeWidth: inputs.relativeProjection.dim(0), window: pages.window)
+            let fusedGate =
+                (selectedKernel == .prefill || l > Inkling2PagedAttention.splitMaximumQueries)
+                ? inputs.outputGate : nil
             let result = Inkling2PagedAttention.attend(
                 queries: queries, newKeys: keys, newValues: values,
                 relativeStates: inputs.relativeStates, proj: inputs.relativeProjection,
                 sinks: sinks, cache: cache, plan: plan, write: pages.writesTokens,
                 layout: .tokenMajor,
-                kernel: Self.kernel(
-                    queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
-                    dtype: keys.dtype, headDim: keys.dim(3),
-                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window))
+                kernel: selectedKernel,
+                outputGate: fusedGate)
             return (result.output, result.writeFence)
         }
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
@@ -136,6 +141,17 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             && relativeWidth <= 16 && (window == nil || slidingPrefillOnAccelerators)
         return accelerated && (prefill || queries > Inkling2PagedAttention.splitMaximumQueries)
             ? .prefill : .automatic
+    }
+
+    static func canFuseOutputGate(
+        queries: Int, prefill: Bool, dtype: DType, headDim: Int, relativeWidth: Int, window: Int?,
+        gate: MLXArray?
+    ) -> Bool {
+        guard let gate, gate.dtype == dtype else { return false }
+        let selected = kernel(
+            queries: queries, prefill: prefill, writes: false, dtype: dtype, headDim: headDim,
+            relativeWidth: relativeWidth, window: window)
+        return selected == .prefill || queries > Inkling2PagedAttention.splitMaximumQueries
     }
 
     /// Calls over more segments than one dispatch binds run one split

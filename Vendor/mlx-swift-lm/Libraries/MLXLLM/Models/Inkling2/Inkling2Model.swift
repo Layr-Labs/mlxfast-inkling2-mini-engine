@@ -456,6 +456,8 @@ public final class Inkling2Model: Module, LLMModel {
         for layer in model.layers {
             layer.prepareForInference()
             _ = Inkling2ExactFP32.exactWeight(layer.mlp.router.weight)
+            _ = Inkling2MoEPrefill.constants.activationFactors(
+                layer.mlp.gateSoftcap, layer.mlp.upSoftcap)
             for gate in layer.controllers?.gates ?? [] {
                 _ = Inkling2ExactFP32.exactWeight(gate.forget)
                 _ = Inkling2ExactFP32.exactWeight(gate.gain)

@@ -333,6 +333,7 @@ public enum Inkling2PagedAttention {
         layout: Layout = .headMajor,
         kernel: Kernel = .automatic,
         subPartitions: Int? = nil,
+        outputGate: MLXArray? = nil,
         stream: StreamOrDevice = .default
     ) -> Output {
         // One shape read per array: each read copies the shape out of MLX.
@@ -495,10 +496,17 @@ public enum Inkling2PagedAttention {
         // partition); the sequential and prefill kernels one.
         let passPSUB = pass == .split || pass == .fused ? psub : 1
         let threads = 32 * blocks * passPSUB
+        let hasGate =
+            outputGate != nil && (pass == .prefill || pass == .sequential)
+        if let gate = outputGate, hasGate {
+            precondition(
+                gate.shape == [b, l, queryHeads * headDim] && gate.dtype == dtype,
+                "outputGate must be [B, L, QH * D] matching attention dtype")
+        }
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
-            write: write, psub: passPSUB)
+            write: write, psub: passPSUB, hasGate: hasGate)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -530,17 +538,21 @@ public enum Inkling2PagedAttention {
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
-            let outputs = launch(
+            var inputs =
                 [
-                    contiguous(queries, stream: stream),
-                    contiguous(relativeStates, stream: stream),
-                    contiguous(proj, stream: stream),
-                    contiguous(sinks, stream: stream),
-                    contiguous(newKeys, stream: stream),
-                    contiguous(newValues, stream: stream),
+                    ensureContiguous(queries, stream: stream),
+                    ensureContiguous(relativeStates, stream: stream),
+                    ensureContiguous(proj, stream: stream),
+                    ensureContiguous(sinks, stream: stream),
+                    ensureContiguous(newKeys, stream: stream),
+                    ensureContiguous(newValues, stream: stream),
                 ] + storageInputs + [
                     cache.tables, plan.rowInfo, cache.writeFence,
-                ], stream: stream)
+                ]
+            if hasGate, let gate = outputGate {
+                inputs.append(gate)
+            }
+            let outputs = launch(inputs, stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
         if pass == .sequential {
@@ -553,17 +565,21 @@ public enum Inkling2PagedAttention {
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
-            let outputs = launch(
+            var inputs =
                 [
-                    contiguous(queries, stream: stream),
-                    contiguous(relativeStates, stream: stream),
-                    contiguous(proj, stream: stream),
-                    contiguous(sinks, stream: stream),
-                    contiguous(newKeys, stream: stream),
-                    contiguous(newValues, stream: stream),
+                    ensureContiguous(queries, stream: stream),
+                    ensureContiguous(relativeStates, stream: stream),
+                    ensureContiguous(proj, stream: stream),
+                    ensureContiguous(sinks, stream: stream),
+                    ensureContiguous(newKeys, stream: stream),
+                    ensureContiguous(newValues, stream: stream),
                 ] + storageInputs + [
                     cache.tables, plan.rowInfo, cache.writeFence,
-                ], stream: stream)
+                ]
+            if hasGate, let gate = outputGate {
+                inputs.append(contiguous(gate, stream: stream))
+            }
+            let outputs = launch(inputs, stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
 
@@ -714,6 +730,7 @@ public enum Inkling2PagedAttention {
         layout: Layout = .headMajor,
         kernel: Kernel = .automatic,
         subPartitions: Int? = nil,
+        outputGate: MLXArray? = nil,
         stream: StreamOrDevice = .default
     ) -> Output {
         attend(
@@ -849,6 +866,21 @@ public enum Inkling2PagedAttention {
         case prefill
     }
 
+    private static func ensureContiguous(_ x: MLXArray, stream: StreamOrDevice) -> MLXArray {
+        let shape = x.shape
+        let strides = x.strides
+        var expected = 1
+        var rowMajor = true
+        for i in stride(from: shape.count - 1, through: 0, by: -1) {
+            if shape[i] > 1 && strides[i] != expected {
+                rowMajor = false
+                break
+            }
+            expected *= shape[i]
+        }
+        return rowMajor ? x : contiguous(x, stream: stream)
+    }
+
     /// Queries per prefill threadgroup (16 x GQA rows, three simdgroups at GQA 3).
     static let prefillQueriesPerThreadgroup = 16
 
@@ -867,6 +899,8 @@ public enum Inkling2PagedAttention {
         /// Simdgroups per block of the split family: 2 take a partition's two
         /// halves in parallel, 1 takes them in order. Same bits.
         var psub: Int = 1
+        /// Fuse `attended * sigmoid(gate)` in the prefill/sequential epilogue.
+        var hasGate: Bool = false
 
         /// The merge pass depends on the dtype, head dim and layout only.
         var mergeVariant: Variant {
@@ -912,7 +946,7 @@ public enum Inkling2PagedAttention {
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
-                    + (psub > 1 ? "_p\(psub)" : "")
+                    + (psub > 1 ? "_p\(psub)" : "") + (hasGate ? "_gate" : "")
             }
         }
     }
@@ -1004,8 +1038,43 @@ public enum Inkling2PagedAttention {
                         (extra, workspace, outputs) = (
                             ["items", "segrange", "partials"], ["partials"], ["fence"]
                         )
-                    default: (extra, workspace, outputs) = ([], [], ["out", "fence"])
+                    default:
+                        (extra, workspace, outputs) = (
+                            variant.hasGate ? ["ogate"] : [], [], ["out", "fence"]
+                        )
                     }
+                    let prefillEpilogue =
+                        variant.hasGate
+                        ? """
+                        const device T* grow = ogate + (size_t)b * ogate_strides[0] + (size_t)ir * ogate_strides[1] + (size_t)hr * D + c * 16 + fc.x;
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) {
+                            const float av = float(T(ink2::finish_value(o[c][r * 4 + e], f)));
+                            const float g = float(grow[e]);
+                            const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+                            ov[e] = T(av * (g < 0.0f ? s : 1.0f - s));
+                        }
+                        """
+                        : """
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                        """
+                    let seqEpilogue =
+                        variant.hasGate
+                        ? """
+                        const float av0 = float(T(ink2::finish_value(ro[c * 2], f)));
+                        const float g0 = float(ogate[outOff + c * 8 + fc.x]);
+                        const float s0 = 1.0f / (1.0f + metal::precise::exp(metal::abs(g0)));
+                        orow[c * 8 + fc.x] = T(av0 * (g0 < 0.0f ? s0 : 1.0f - s0));
+                        const float av1 = float(T(ink2::finish_value(ro[c * 2 + 1], f)));
+                        const float g1 = float(ogate[outOff + c * 8 + fc.x + 1]);
+                        const float s1 = 1.0f / (1.0f + metal::precise::exp(metal::abs(g1)));
+                        orow[c * 8 + fc.x + 1] = T(av1 * (g1 < 0.0f ? s1 : 1.0f - s1));
+                        """
+                        : """
+                        orow[c * 8 + fc.x] = T(ink2::finish_value(ro[c * 2], f));
+                        orow[c * 8 + fc.x + 1] = T(ink2::finish_value(ro[c * 2 + 1], f));
+                        """
                     // The split pass never reads the sinks (the merge applies them).
                     let perQuery =
                         pass == .split || items
@@ -1019,7 +1088,11 @@ public enum Inkling2PagedAttention {
                         source: body.replacingOccurrences(
                             of: "PAGES_DECL", with: binding.declaration
                         ).replacingOccurrences(
-                            of: "ITEM_DECL", with: items ? bucketItems : gridItems),
+                            of: "ITEM_DECL", with: items ? bucketItems : gridItems
+                        ).replacingOccurrences(
+                            of: "OGATE_PREFILL_EPILOGUE", with: prefillEpilogue
+                        ).replacingOccurrences(
+                            of: "OGATE_SEQ_EPILOGUE", with: seqEpilogue),
                         header: Inkling2PagedAttentionMetal.header
                             + (pass == .prefill ? Inkling2PagedAttentionMetal.prefillHeader : ""),
                         ensureRowContiguous: pass != .prefill,

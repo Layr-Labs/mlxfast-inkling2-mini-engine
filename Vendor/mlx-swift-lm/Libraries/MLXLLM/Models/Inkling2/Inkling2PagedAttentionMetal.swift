@@ -1378,12 +1378,12 @@ enum Inkling2PagedAttentionMetal {
                 const int ir = i0 + pair / GQA;
                 const int hr = kvh * GQA + pair % GQA;
                 const float2 f = ink2::sink_factors(m[r], l[r], float(sinks[ink2::io_row<TM>(b, hr, ir, QH, L)]));
-                device T* orow = out + ((size_t)(b * L + ir) * QH + hr) * D;
+                const size_t outOff = ((size_t)(b * L + ir) * QH + hr) * D;
+                device T* orow = out + outOff;
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
                     vec<T, 4> ov;
-                    _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    OGATE_PREFILL_EPILOGUE
                     *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
             }
@@ -1538,11 +1538,11 @@ enum Inkling2PagedAttentionMetal {
                 const int h = kvh * GQA + pair % GQA;
                 const float2 f =
                     ink2::sink_factors(rm, rl, float(sinks[ink2::io_row<TM>(b, h, i, QH, L)]));
-                device T* orow = out + ((size_t)(b * L + i) * QH + h) * D;
+                const size_t outOff = ((size_t)(b * L + i) * QH + h) * D;
+                device T* orow = out + outOff;
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
-                    orow[c * 8 + fc.x] = T(ink2::finish_value(ro[c * 2], f));
-                    orow[c * 8 + fc.x + 1] = T(ink2::finish_value(ro[c * 2 + 1], f));
+                    OGATE_SEQ_EPILOGUE
                 }
             }
         """#

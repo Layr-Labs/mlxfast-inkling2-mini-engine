@@ -55,21 +55,24 @@ extension Inkling2Kernels {
         else { names.append("liveRows") }
         var body = source.replacingOccurrences(
             of: "const int assignments = idx_shape[0] * TOPK;",
-            with: "const int assignments = (idx_shape[0] == 3 && liveRows[0] < 3) ? 2 * TOPK : idx_shape[0] * TOPK;")
+            with: "const int assignments = (idx_shape[0] >= 3 && liveRows[0] < idx_shape[0]) ? max(liveRows[0], 1) * TOPK : idx_shape[0] * TOPK;")
         body = body.replacingOccurrences(
-            of: "i < PAIRS;", with: "i < ((ROWS == 3 && liveRows[0] < 3) ? 2 * TOPK : PAIRS);")
+            of: "i < PAIRS;",
+            with: "i < ((ROWS >= 3 && liveRows[0] < ROWS) ? max(liveRows[0], 1) * TOPK : PAIRS);")
         // The register plan: a skipped row's lanes hold no pair, so no work item counts them.
         body = body.replacingOccurrences(
             of: "const int myE = (lane < PAIRS) ?",
-            with: "const int myE = (lane < ((ROWS == 3 && liveRows[0] < 3) ? 2 * TOPK : PAIRS)) ?")
+            with: "const int myE = (lane < ((ROWS >= 3 && liveRows[0] < ROWS) ? max(liveRows[0], 1) * TOPK : PAIRS)) ?")
         if name.contains("_down") {
             // Exactly one y work item initializes the omitted pair outputs; no other
             // work item writes them, and no skipped activation is ever read.
             let zero = """
-                if (ROWS == 3 && liveRows[0] < 3 && threadgroup_position_in_grid.y == 0) {
-                    for (uint z = thread_position_in_grid.x; z < uint(TOPK * N);
+                if (ROWS >= 3 && liveRows[0] < ROWS && threadgroup_position_in_grid.y == 0) {
+                    const uint livePairs = uint(max(liveRows[0], 1)) * uint(TOPK);
+                    const uint totalPairs = uint(ROWS) * uint(TOPK);
+                    for (uint z = thread_position_in_grid.x; z < (totalPairs - livePairs) * uint(N);
                          z += threads_per_grid.x) {
-                        out[uint(2 * TOPK * N) + z] = T(0);
+                        out[livePairs * uint(N) + z] = T(0);
                     }
                 }
 
