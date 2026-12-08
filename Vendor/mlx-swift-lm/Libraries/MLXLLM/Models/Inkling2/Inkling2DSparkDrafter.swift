@@ -1,5 +1,3 @@
-// Derived from submission 57fe56e4-8822-4f62-8839-c0750aab7fbc's Inkling2DSparkDrafter.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
-// Derived from submission 113d113c-9b7c-49ba-8c4a-9757bcb36317's Inkling2DSparkDrafter.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -241,12 +239,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     let ws0 = model.markovStep(state: wf, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...], zeroState: true)
                     let ws = model.markovStep(state: ws0.state, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
                     var warmStep: [MLXArray] = [wi.h, wi.residual, wc, wc3, wc4, ws0.state, ws0.latent, ws.state, ws.latent]
-                    if Inkling2RowSkip.enabled && Inkling2RowSkip.gateDeadSteps {
+                    if Inkling2RowSkip.enabled && Inkling2RowSkip.gateDeadSteps, let rowSkipParameters {
                         for gs in [1, 2, 3] {
                             let wsg = model.markovStep(
                                 state: ws0.state, previous: MLXArray([Int32(0)]),
                                 context: wc[0..., 0, 0...], gateStep: gs,
-                                previousRowCount: Inkling2RowSkip.five)
+                                previousRowCount: Inkling2RowSkip.five,
+                                previousProbability: Inkling2RowSkip.one,
+                                rowSkipParameters: rowSkipParameters)
                             warmStep.append(contentsOf: [wsg.state, wsg.latent])
                         }
                     }
@@ -435,29 +435,20 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             self.basePositions = Array(repeating: 0, count: c.numHiddenLayers)
         }
 
-        func initialCapacity(for count: Int) -> Int {
-            let aligned = ((count + 128 + 255) / 256) * 256
-            return max(count, min(maximumSequenceLength, max(1024, aligned)))
-        }
-
-        func installFirstLayer(keys newK: MLXArray, values newV: MLXArray, capacity: Int) {
-            let k = newK.asType(dtype), v = newV.asType(dtype)
-            let tail = capacity - k.dim(2)
-            if tail == 0 {
-                keys.append(k)
-                values.append(v)
-            } else {
-                // Generic projections return just the live rows.
-                let pad = MLXArray.zeros([1, configuration.numKeyValueHeads, tail, configuration.headDim], dtype: dtype)
-                keys.append(concatenated([k, pad], axis: 2))
-                values.append(concatenated([v, pad], axis: 2))
-            }
-        }
-
         func appendLayer(index: Int, keys newK: MLXArray, values newV: MLXArray) {
             let c = configuration
             let n = newK.dim(2)
             guard n > 0 else { return }
+            if keys.isEmpty {
+                let aligned = ((n + 128 + 255) / 256) * 256
+                let cap = max(n, min(maximumSequenceLength, max(1024, aligned)))
+                keys = (0 ..< c.numHiddenLayers).map { _ in
+                    MLXArray.zeros([1, c.numKeyValueHeads, cap, c.headDim], dtype: dtype)
+                }
+                values = (0 ..< c.numHiddenLayers).map { _ in
+                    MLXArray.zeros([1, c.numKeyValueHeads, cap, c.headDim], dtype: dtype)
+                }
+            }
             let slot = written - basePositions[index]
             let oldCap = keys[index].dim(2)
             if slot + n <= oldCap {
@@ -751,17 +742,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     ? rows.reshaped(total, configuration.featureWidth)
                     : rows.squeezed(axis: 0)[start ..< end, 0...]
                 let position = contiguous.written
-                let count = end - start
-                let firstWrite = contiguous.keys.isEmpty
-                let capacity = firstWrite ? contiguous.initialCapacity(for: count) : count
                 for index in 0 ..< configuration.numHiddenLayers {
                     let (keys, values) = model.contextKV(
-                        layer: index, features: features, start: position, capacity: capacity)
-                    if firstWrite {
-                        contiguous.installFirstLayer(keys: keys, values: values, capacity: capacity)
-                    } else {
-                        contiguous.appendLayer(index: index, keys: keys, values: values)
-                    }
+                        layer: index, features: features, start: position)
+                    contiguous.appendLayer(index: index, keys: keys, values: values)
                 }
                 contiguous.advanceWritten(by: end - start)
             }
@@ -1103,7 +1087,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
-                    zeroState: step == 0, gateStep: gStep, previousRowCount: rowCount)
+                    zeroState: step == 0, gateStep: gStep, previousRowCount: rowCount,
+                    previousProbability: probability, rowSkipParameters: rowSkipParameters)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
                 if useRowSkip, let rowSkipParameters {
@@ -1305,7 +1290,8 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
-                    zeroState: step == 0, gateStep: gStep, previousRowCount: nextRowCount)
+                    zeroState: step == 0, gateStep: gStep, previousRowCount: nextRowCount,
+                    previousProbability: probability, rowSkipParameters: rowSkipParameters)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
                 if useRowSkip, let rowSkipParameters {
