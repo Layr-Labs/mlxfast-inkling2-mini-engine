@@ -326,6 +326,22 @@ public final class Inkling2DSparkModel: Module {
     private var rnnContextWeightNative: MLXArray?
     private var rnnBias: MLXArray?
 
+    /// Inference-only caches held outside `Module` reflection (`parameters()`,
+    /// `leafModules()`, `quantize()`) so the module tree stays unchanged.
+    private final class InferenceCache: @unchecked Sendable {
+        struct FusedLayer {
+            let kvContext: QuantizedLinear?
+            let qkv: QuantizedLinear?
+            let kv: QuantizedLinear?
+            let gateUp: QuantizedLinear?
+        }
+        var fusedLayers: [FusedLayer] = []
+        var maskQIn0: MLXArray?
+        var maskKIn0: MLXArray?
+        var maskVIn0: MLXArray?
+    }
+    private let inferenceCache = InferenceCache()
+
     public init(_ configuration: Inkling2DSparkConfiguration) {
         self.configuration = configuration
         _layers.wrappedValue = (0 ..< configuration.numHiddenLayers).map { _ in
@@ -393,6 +409,85 @@ public final class Inkling2DSparkModel: Module {
         }
     }
 
+    /// Concatenate matching in-memory `QuantizedLinear` projections along output rows.
+    private static func fuseQuantizedLinears(_ linears: [Linear]) -> QuantizedLinear? {
+        var qs: [QuantizedLinear] = []
+        qs.reserveCapacity(linears.count)
+        for linear in linears {
+            guard let q = linear as? QuantizedLinear, q.bias == nil, q.globalScale == nil else {
+                return nil
+            }
+            qs.append(q)
+        }
+        guard let first = qs.first,
+            qs.allSatisfy({
+                $0.groupSize == first.groupSize && $0.bits == first.bits && $0.mode == first.mode
+                    && ($0.biases != nil) == (first.biases != nil)
+            })
+        else { return nil }
+        let weight = concatenated(qs.map(\.weight), axis: 0)
+        let scales = concatenated(qs.map(\.scales), axis: 0)
+        let biases: MLXArray? =
+            first.biases != nil ? concatenated(qs.compactMap(\.biases), axis: 0) : nil
+        let fused = QuantizedLinear(
+            weight: weight, bias: nil, scales: scales, biases: biases,
+            groupSize: first.groupSize, bits: first.bits, mode: first.mode)
+        if let biases {
+            eval(weight, scales, biases)
+        } else {
+            eval(weight, scales)
+        }
+        return fused
+    }
+
+    /// Build in-memory fused quantized projections and precomputed Layer-0 static
+    /// mask Q/K/V rows once at load.
+    func prepareInferenceCaches() {
+        let c = configuration
+        var fusedLayers: [InferenceCache.FusedLayer] = []
+        fusedLayers.reserveCapacity(layers.count)
+        for layer in layers {
+            let attn = layer.attention
+            fusedLayers.append(
+                InferenceCache.FusedLayer(
+                    kvContext: Self.fuseQuantizedLinears([attn.kProjContext, attn.vProjContext]),
+                    qkv: Self.fuseQuantizedLinears([attn.qProj, attn.kProj, attn.vProj]),
+                    kv: Self.fuseQuantizedLinears([attn.kProj, attn.vProj]),
+                    gateUp: Self.fuseQuantizedLinears([layer.mlp.gateProj, layer.mlp.upProj])))
+        }
+        inferenceCache.fusedLayers = fusedLayers
+
+        if !layers.isEmpty {
+            let layer0 = layers[0]
+            let hMask = inkling2DSparkRMS(
+                maskEmbedding.reshaped(1, 1, c.hiddenSize), layer0.inputNorm.weight, eps: eps
+            ).asType(dtype)
+            let qDim = c.numAttentionHeads * c.headDim
+            let kvDim = c.numKeyValueHeads * c.headDim
+            let qRaw: MLXArray
+            let kRaw: MLXArray
+            let vRaw: MLXArray
+            if let fusedQKV = fusedLayers[0].qkv {
+                let qkv = fusedQKV(hMask)
+                qRaw = qkv[0..., 0..., 0 ..< qDim]
+                kRaw = qkv[0..., 0..., qDim ..< (qDim + kvDim)]
+                vRaw = qkv[0..., 0..., (qDim + kvDim)...]
+            } else {
+                qRaw = layer0.attention.qProj(hMask)
+                kRaw = layer0.attention.kProj(hMask)
+                vRaw = layer0.attention.vProj(hMask)
+            }
+            eval(qRaw, kRaw, vRaw)
+            inferenceCache.maskQIn0 = qRaw
+            inferenceCache.maskKIn0 = kRaw
+            inferenceCache.maskVIn0 = vRaw
+        } else {
+            inferenceCache.maskQIn0 = nil
+            inferenceCache.maskKIn0 = nil
+            inferenceCache.maskVIn0 = nil
+        }
+    }
+
     /// Weights derived from loaded parameters. Call after every weight update.
     public func prepareDerivedWeights() {
         let c = configuration
@@ -419,6 +514,7 @@ public final class Inkling2DSparkModel: Module {
         eval(
             [fuseAlpha!, ropeFrequencies!, rnnStateWeight!, rnnStateWeightNative!,
              rnnContextWeight!, rnnBias!] + [rnnContextWeightNative].compactMap { $0 })
+        prepareInferenceCaches()
     }
 
     /// Folds `hidden_out` into the unembedding in fp32 chunks (the reference
@@ -521,8 +617,20 @@ public final class Inkling2DSparkModel: Module {
         let layer = layers[index]
         let n = features.dim(0)
         let context = mixFeatures(features, row: index, weight: layer.featureNorm.weight)
-        let kRaw = layer.attention.kProjContext(context)
-        let values = layer.attention.vProjContext(context)
+        let kvDim = c.numKeyValueHeads * c.headDim
+        let kRaw: MLXArray
+        let vRaw: MLXArray
+        if index < inferenceCache.fusedLayers.count,
+            let fusedKV = inferenceCache.fusedLayers[index].kvContext
+        {
+            let kv = fusedKV(context)
+            kRaw = kv[0..., 0 ..< kvDim]
+            vRaw = kv[0..., kvDim...]
+        } else {
+            kRaw = layer.attention.kProjContext(context)
+            vRaw = layer.attention.vProjContext(context)
+        }
+        let values = vRaw
             .reshaped(1, n, c.numKeyValueHeads, c.headDim).transposed(0, 2, 1, 3)
         if let kFused = Inkling2DSparkKernels.kNormRopeTranspose(
             kIn: kRaw, kW: layer.attention.kNormContext.weight, ropeFreqs: ropeFrequencies!,
@@ -551,6 +659,27 @@ public final class Inkling2DSparkModel: Module {
         return (inkling2DSparkRMS(sum, weight, eps: eps).asType(dtype), sum.asType(dtype))
     }
 
+    @inline(__always)
+    private func runMLP(layerIndex index: Int, _ h: MLXArray) -> MLXArray {
+        let mlp = layers[index].mlp
+        if index < inferenceCache.fusedLayers.count,
+            let fusedGU = inferenceCache.fusedLayers[index].gateUp
+        {
+            let gu = fusedGU(h)
+            if let act = Inkling2DSparkKernels.swigluSplit(gu) {
+                return mlp.downProj(act)
+            }
+            let mid = configuration.intermediateSize
+            let g = gu[.ellipsis, 0 ..< mid]
+            let u = gu[.ellipsis, mid...]
+            if let fused = Inkling2DSparkKernels.swiglu(g, u) {
+                return mlp.downProj(fused)
+            }
+            return mlp.downProj((silu(g.asType(.float32)) * u.asType(.float32)).asType(h.dtype))
+        }
+        return mlp(h)
+    }
+
     /// Zero-copy `B = 1` paged block forward using `Inkling2DSparkKernels`:
     /// reads committed context K/V directly from `PagedLayerCache` pages (with
     /// optional device-side speculated K/V + `accepted` mask), eliminating all
@@ -575,6 +704,8 @@ public final class Inkling2DSparkModel: Module {
         var residual = initBlock.residual
         var x = residual
         let scale = 1 / Float(c.headDim).squareRoot()
+        let qDim = c.numAttentionHeads * c.headDim
+        let kvDim = c.numKeyValueHeads * c.headDim
         for (index, layer) in layers.enumerated() {
             let fullRows = 0 ..< block
             let rows = index == layers.count - 1 ? (lastPositions ?? fullRows) : fullRows
@@ -584,9 +715,50 @@ public final class Inkling2DSparkModel: Module {
                 (h, residual) = addNorm(x, residual, layer.inputNorm.weight)
             }
             let attention = layer.attention
-            let qIn = attention.qProj(partial ? h[0..., rows, 0...] : h)
-            let kIn = attention.kProj(h)
-            let vIn = attention.vProj(h).reshaped(block, c.numKeyValueHeads, c.headDim)
+            let fused =
+                index < inferenceCache.fusedLayers.count ? inferenceCache.fusedLayers[index] : nil
+            let qIn: MLXArray
+            let kIn: MLXArray
+            let vIn: MLXArray
+            if index == 0, !partial, block > 1,
+                let maskQ0 = inferenceCache.maskQIn0,
+                let maskK0 = inferenceCache.maskKIn0,
+                let maskV0 = inferenceCache.maskVIn0
+            {
+                let hAnchor = h[0..., 0 ..< 1, 0...]
+                let qA: MLXArray
+                let kA: MLXArray
+                let vA: MLXArray
+                if let fusedQKV = fused?.qkv {
+                    let qkv = fusedQKV(hAnchor)
+                    qA = qkv[0..., 0..., 0 ..< qDim]
+                    kA = qkv[0..., 0..., qDim ..< (qDim + kvDim)]
+                    vA = qkv[0..., 0..., (qDim + kvDim)...]
+                } else {
+                    qA = attention.qProj(hAnchor)
+                    kA = attention.kProj(hAnchor)
+                    vA = attention.vProj(hAnchor)
+                }
+                qIn = concatenated([qA, broadcast(maskQ0, to: [1, block - 1, qDim])], axis: 1)
+                kIn = concatenated([kA, broadcast(maskK0, to: [1, block - 1, kvDim])], axis: 1)
+                vIn = concatenated([vA, broadcast(maskV0, to: [1, block - 1, kvDim])], axis: 1)
+                    .reshaped(block, c.numKeyValueHeads, c.headDim)
+            } else if !partial, let fusedQKV = fused?.qkv {
+                let qkv = fusedQKV(h)
+                qIn = qkv[0..., 0..., 0 ..< qDim]
+                kIn = qkv[0..., 0..., qDim ..< (qDim + kvDim)]
+                vIn = qkv[0..., 0..., (qDim + kvDim)...]
+                    .reshaped(block, c.numKeyValueHeads, c.headDim)
+            } else if partial, let fusedKV = fused?.kv {
+                qIn = attention.qProj(h[0..., rows, 0...])
+                let kv = fusedKV(h)
+                kIn = kv[0..., 0..., 0 ..< kvDim]
+                vIn = kv[0..., 0..., kvDim...].reshaped(block, c.numKeyValueHeads, c.headDim)
+            } else {
+                qIn = attention.qProj(partial ? h[0..., rows, 0...] : h)
+                kIn = attention.kProj(h)
+                vIn = attention.vProj(h).reshaped(block, c.numKeyValueHeads, c.headDim)
+            }
             guard
                 let qk = Inkling2DSparkKernels.qkNormRope(
                     qIn: qIn, kIn: kIn, qW: attention.qNorm.weight, kW: attention.kNorm.weight,
@@ -604,9 +776,9 @@ public final class Inkling2DSparkModel: Module {
                 attended, partial ? residual[0..., rows, 0...] : residual,
                 layer.postAttentionNorm.weight)
             if index == layers.count - 1, partial {
-                return addNorm(layer.mlp(h), residual, norm.weight, writeSum: false).0
+                return addNorm(runMLP(layerIndex: index, h), residual, norm.weight, writeSum: false).0
             }
-            x = layer.mlp(h)
+            x = runMLP(layerIndex: index, h)
         }
         return addNorm(x, residual, norm.weight, writeSum: false).0
     }
@@ -747,7 +919,12 @@ public final class Inkling2DSparkModel: Module {
             proxyHead.columns == hidden, proxyHead.rows == head.unembedding.dim(0)
         {
             if let shortlist = head.shortlist {
-                let listed = proxyHead.proxyDot(flat, rows: shortlist.rows)
+                let listed: MLXArray
+                if let c6 = shortlist.codes6, let s6 = shortlist.scales6 {
+                    listed = proxyHead.proxyDot(flat, codes6: c6, scales6: s6)
+                } else {
+                    listed = proxyHead.proxyDot(flat, rows: shortlist.rows)
+                }
                 return .init(
                     baseLogits: nil, context: context,
                     listedLogits: listed.reshaped(batch, steps, -1))
@@ -1001,10 +1178,230 @@ public final class Inkling2DSparkModel: Module {
         return l2(partials + [tokens])[0]
     }
 
+    /// Fused 1-pass Q4 affine folded head + base + foldBias + argmax + online post-softcap
+    /// softmax probability over `0 ..< V` (`B = 1`, `rank = 256`, `groupSize = 64`).
+    private static let foldQ4ArgmaxProbKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_q4_argmax_prob",
+        inputNames: ["base", "foldBias", "wq", "scales", "biases", "latent"],
+        outputNames: ["tgRaw", "tgIdx", "tgCap", "tgSum"],
+        source: """
+            constexpr int TM = 4;
+            constexpr int BM = 8;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint rowBase = (tg * uint(BM) + sg) * uint(TM);
+            const int k0 = int(lane) * 8;
+            const uint4 lu = *((const device uint4*)(latent + k0));
+            const float x0 = as_type<float>(lu.x << 16);
+            const float x1 = as_type<float>(lu.x & 0xFFFF0000u);
+            const float x2 = as_type<float>(lu.y << 16);
+            const float x3 = as_type<float>(lu.y & 0xFFFF0000u);
+            const float x4 = as_type<float>(lu.z << 16);
+            const float x5 = as_type<float>(lu.z & 0xFFFF0000u);
+            const float x6 = as_type<float>(lu.w << 16);
+            const float x7 = as_type<float>(lu.w & 0xFFFF0000u);
+            const float xSum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+            const int g = int(lane) / 8;
+            const float cap = as_type<float>(uint(CAP_BITS));
+
+            float bestRaw = -INFINITY;
+            uint bestIdx = 0xFFFFFFFFu;
+            float bestCap = -INFINITY;
+            float sumExp = 0.0f;
+            if (rowBase < uint(V)) {
+                for (int tm = 0; tm < TM; tm++) {
+                    const uint row = rowBase + uint(tm);
+                    const uint r = min(row, uint(V - 1));
+                    const uint word = wq[size_t(r) * 32u + lane];
+                    const float sc = float(scales[size_t(r) * 4u + uint(g)]);
+                    const float bi = float(biases[size_t(r) * 4u + uint(g)]);
+                    float d = float(word & 0xFu) * x0;
+                    d = fma(float((word >> 4) & 0xFu), x1, d);
+                    d = fma(float((word >> 8) & 0xFu), x2, d);
+                    d = fma(float((word >> 12) & 0xFu), x3, d);
+                    d = fma(float((word >> 16) & 0xFu), x4, d);
+                    d = fma(float((word >> 20) & 0xFu), x5, d);
+                    d = fma(float((word >> 24) & 0xFu), x6, d);
+                    d = fma(float(word >> 28), x7, d);
+                    const float tot = simd_sum(fma(d, sc, bi * xSum));
+                    if (lane == 0 && row < uint(V)) {
+                        const float b = float(static_cast<bfloat16_t>(
+                            float(foldBias[row]) + float(static_cast<bfloat16_t>(tot))));
+                        const float val = float(static_cast<bfloat16_t>(float(base[row]) + b));
+                        if (val > bestRaw || (val == bestRaw && row < bestIdx)) {
+                            bestRaw = val;
+                            bestIdx = row;
+                        }
+                        const float capped =
+                            cap > 0.0f ? (metal::precise::tanh(val / cap) * cap) : val;
+                        if (metal::isfinite(capped)) {
+                            if (sumExp == 0.0f) {
+                                bestCap = capped;
+                                sumExp = 1.0f;
+                            } else if (capped > bestCap) {
+                                sumExp = sumExp * metal::exp(bestCap - capped) + 1.0f;
+                                bestCap = capped;
+                            } else {
+                                sumExp += metal::exp(capped - bestCap);
+                            }
+                        }
+                    }
+                }
+            }
+            threadgroup float sRaw[BM];
+            threadgroup uint sIdx[BM];
+            threadgroup float sCap[BM];
+            threadgroup float sSum[BM];
+            if (lane == 0) {
+                sRaw[sg] = bestRaw;
+                sIdx[sg] = bestIdx;
+                sCap[sg] = bestCap;
+                sSum[sg] = sumExp;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0 && lane == 0) {
+                float br = sRaw[0];
+                uint bi = sIdx[0];
+                float bc = sCap[0];
+                float bs = sSum[0];
+                for (int s = 1; s < BM; s++) {
+                    const float oraw = sRaw[s];
+                    const uint oi = sIdx[s];
+                    if (oraw > br || (oraw == br && oi < bi)) {
+                        br = oraw;
+                        bi = oi;
+                    }
+                    const float oc = sCap[s];
+                    const float os = sSum[s];
+                    if (os > 0.0f) {
+                        if (bs == 0.0f) {
+                            bc = oc;
+                            bs = os;
+                        } else {
+                            const float m = metal::max(bc, oc);
+                            bs = bs * metal::exp(bc - m) + os * metal::exp(oc - m);
+                            bc = m;
+                        }
+                    }
+                }
+                tgRaw[tg] = br;
+                tgIdx[tg] = bi;
+                tgCap[tg] = bc;
+                tgSum[tg] = bs;
+            }
+            """)
+
+    /// Final 1-TG reduction over per-TG `(tgRaw, tgIdx, tgCap, tgSum)` -> `[1]` int32 token
+    /// mapped through `tokens` and `[1]` float32 exact post-softcap softmax probability.
+    private static let foldArgmaxProbListedFinalKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_argmax_prob_listed_final",
+        inputNames: ["tgRaw", "tgIdx", "tgCap", "tgSum", "tokens"],
+        outputNames: ["outTok", "outProb"],
+        source: """
+            const uint tid = thread_index_in_threadgroup;
+            float br = -INFINITY;
+            uint bi = 0xFFFFFFFFu;
+            float bc = -INFINITY;
+            float bs = 0.0f;
+            for (uint i = tid; i < uint(G); i += 256u) {
+                const float oraw = tgRaw[i];
+                const uint oi = tgIdx[i];
+                if (oraw > br || (oraw == br && oi < bi)) {
+                    br = oraw;
+                    bi = oi;
+                }
+                const float oc = tgCap[i];
+                const float os = tgSum[i];
+                if (os > 0.0f) {
+                    if (bs == 0.0f) {
+                        bc = oc;
+                        bs = os;
+                    } else {
+                        const float m = metal::max(bc, oc);
+                        bs = bs * metal::exp(bc - m) + os * metal::exp(oc - m);
+                        bc = m;
+                    }
+                }
+            }
+            threadgroup float sr[256];
+            threadgroup uint si[256];
+            threadgroup float sc[256];
+            threadgroup float ss[256];
+            sr[tid] = br;
+            si[tid] = bi;
+            sc[tid] = bc;
+            ss[tid] = bs;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint h = 128u; h > 0u; h >>= 1) {
+                if (tid < h) {
+                    const float oraw = sr[tid + h];
+                    const uint oi = si[tid + h];
+                    if (oraw > sr[tid] || (oraw == sr[tid] && oi < si[tid])) {
+                        sr[tid] = oraw;
+                        si[tid] = oi;
+                    }
+                    const float oc = sc[tid + h];
+                    const float os = ss[tid + h];
+                    if (os > 0.0f) {
+                        if (ss[tid] == 0.0f) {
+                            sc[tid] = oc;
+                            ss[tid] = os;
+                        } else {
+                            const float m = metal::max(sc[tid], oc);
+                            ss[tid] = ss[tid] * metal::exp(sc[tid] - m) + os * metal::exp(oc - m);
+                            sc[tid] = m;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0) {
+                outTok[0] = tokens[si[0]];
+                outProb[0] = (ss[0] > 0.0f && metal::isfinite(sc[0])) ? (1.0f / ss[0]) : 0.0f;
+            }
+            """)
+
+    /// Fused 1-pass Q4 affine folded-head + base + foldBias + argmax + shortlist token lookup
+    /// and post-softcap softmax probability (`B = 1`).
+    static func foldQ4ArgmaxProbListed(
+        base: MLXArray, foldBias: MLXArray, wq: MLXArray, scales: MLXArray, biases: MLXArray,
+        latent: MLXArray, tokens: MLXArray, bits: Int, groupSize: Int, cap: Float
+    ) -> (token: MLXArray, prob: MLXArray)? {
+        let count = tokens.dim(0)
+        guard base.dim(0) == 1, base.dim(1) == count, latent.dim(0) == 1, latent.dim(1) == 256,
+            base.dtype == .bfloat16, foldBias.dtype == .bfloat16,
+            bits == 4, groupSize == 64,
+            scales.dtype == .bfloat16, biases.dtype == .bfloat16, count > 0
+        else { return nil }
+        let groups = (count + 31) / 32
+        let capBits = Int(Int32(bitPattern: cap.bitPattern))
+        let l1 = Self.cachedFoldLaunch(FoldArgmaxKey(kind: 4, v: count, g: groups, extra: capBits))
+        {
+            Self.foldQ4ArgmaxProbKernel.prepare(
+                template: [("V", count), ("CAP_BITS", capBits)],
+                grid: (groups * 32, 8, 1), threadGroup: (32, 8, 1),
+                outputShapes: [[groups], [groups], [groups], [groups]],
+                outputDTypes: [.float32, .uint32, .float32, .float32])
+        }
+        let l2 = Self.cachedFoldLaunch(FoldArgmaxKey(kind: 5, v: count, g: groups)) {
+            Self.foldArgmaxProbListedFinalKernel.prepare(
+                template: [("G", groups)],
+                grid: (256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[1], [1]], outputDTypes: [.int32, .float32])
+        }
+        let partials = l1([
+            base, foldBias, wq, scales, biases, latent.asType(.bfloat16),
+        ])
+        let out = l2(partials + [tokens])
+        return (out[0], out[1])
+    }
+
     private struct FoldArgmaxKey: Hashable {
         var kind: Int
         var v: Int
         var g: Int
+        var extra: Int = 0
     }
     private static let foldArgmaxLock = NSLock()
     nonisolated(unsafe) private static var foldArgmaxCache:
@@ -1078,6 +1475,20 @@ public final class Inkling2DSparkModel: Module {
             upper: upper[0..., step, 0...], bias: bias)
     }
 
+    /// Greedy draft id [1] int32 and optional post-softcap softmax probability [1] float32
+    /// over the shortlisted vocabulary in one pass.
+    func draftTokenAndProb(
+        plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
+        head: Inkling2DSparkFoldedHead
+    ) -> (token: MLXArray, prob: MLXArray?) {
+        if let shortlist = head.shortlist, let listed = plan.listedLogits {
+            return shortlist.draftTokenAndProb(
+                base: listed[0..., step, 0...], latent: latent,
+                cap: configuration.finalLogitSoftcapping)
+        }
+        return (draftTokens(plan: plan, step: step, latent: latent, head: head), nil)
+    }
+
     /// Zero recurrent state for `batch` rows.
     func initialMarkovState(batch: Int) -> MLXArray {
         MLXArray.zeros([batch, configuration.markovRank], dtype: dtype)
@@ -1141,6 +1552,7 @@ public final class Inkling2DSparkModel: Module {
             model.applyDSparkQuantization()
             // Evaluate packed quantized parameters once so no request pays.
             eval(model.parameters())
+            model.prepareInferenceCaches()
         }
         return model
     }

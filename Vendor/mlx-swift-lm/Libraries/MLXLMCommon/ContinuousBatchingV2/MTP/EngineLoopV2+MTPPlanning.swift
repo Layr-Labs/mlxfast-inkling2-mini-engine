@@ -390,6 +390,22 @@ extension EngineLoopV2 {
             }
             lower(to: marginalDepth, reason: "marginal_policy")
         }
+        if depth > 0, rows.count == 1, eligibleRows.count == 1, !decision.isExploration,
+            mtp.config.fixedDraftTokens != nil,
+            eligibleRows[0].request.sampling.temperature == 0,
+            eligibleRows[0].request.tokenConstraint == nil
+        {
+            if let preK = mtp.prelaunchedDepth(for: [eligibleRows[0].id]) {
+                lower(to: preK, reason: "confidence_width")
+            } else if clamp != nil,
+                let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
+                let state = mtp.peekAssistantState(for: eligibleRows[0].id),
+                let recommended = speculator.recommendedVerifyDepth(
+                    offeredDepth: depth, requestState: state)
+            {
+                lower(to: max(recommended, 1), reason: "confidence_width")
+            }
+        }
         if depth > 0, mtp.usesAdaptiveFixedDepth, !eligibleRows.isEmpty {
             let adaptive = mtp.selectAdaptiveFixedDepth(
                 for: eligibleRows.map(\.id),

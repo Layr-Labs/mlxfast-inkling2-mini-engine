@@ -526,6 +526,14 @@ extension EngineLoopV2 {
                 }
                 adaptiveFixedObserved = true
                 var nextDepth = min(fixedBaseDepth, mtp.config.maxDraftTokens)
+                if outcomes.count == 1,
+                    outcomes[0].rec.request.sampling.temperature == 0,
+                    let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
+                    let recommended = speculator.recommendedVerifyDepth(
+                        offeredDepth: nextDepth, requestState: nextStates[0])
+                {
+                    nextDepth = min(max(recommended, 1), nextDepth)
+                }
                 if mtp.usesAdaptiveFixedDepth {
                     nextDepth = mtp.selectAdaptiveFixedDepth(
                         for: nextRowIDs, offeredDepth: nextDepth, remainingTokens: nextRemaining)

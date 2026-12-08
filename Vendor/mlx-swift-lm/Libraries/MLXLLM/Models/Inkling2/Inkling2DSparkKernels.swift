@@ -1014,6 +1014,53 @@ enum Inkling2DSparkKernels {
         return launch([gate.reshaped(total), up.reshaped(total)])[0].reshaped(gate.shape)
     }
 
+    private static let swigluSplitKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_swiglu_split",
+        inputNames: ["gu"],
+        outputNames: ["out"],
+        source: """
+            const size_t gid = size_t(thread_position_in_grid.x) * 4;
+            if (gid >= size_t(ROWS) * size_t(M)) return;
+            const size_t r = gid / size_t(M);
+            const size_t c = gid % size_t(M);
+            const device T* row = gu + r * size_t(2 * M);
+            const vec<T, 4> g = *reinterpret_cast<const device vec<T, 4>*>(row + c);
+            const vec<T, 4> u = *reinterpret_cast<const device vec<T, 4>*>(row + size_t(M) + c);
+            vec<T, 4> o;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 4; i++) {
+                const float gf = float(g[i]);
+                const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gf)));
+                const float sig = gf < 0.0f ? y : 1.0f - y;
+                o[i] = static_cast<T>(gf * sig * float(u[i]));
+            }
+            *reinterpret_cast<device vec<T, 4>*>(out + gid) = o;
+            """)
+
+    /// Zero-copy SwiGLU over fused `[..., 2 * M]` gate||up output -> `[..., M]`.
+    static func swigluSplit(_ gu: MLXArray) -> MLXArray? {
+        guard active, gu.ndim >= 2, gu.dtype == .bfloat16 || gu.dtype == .float16 else {
+            return nil
+        }
+        let width = gu.dim(gu.ndim - 1)
+        guard width > 0, width % 8 == 0 else { return nil }
+        let m = width / 2
+        let rows = gu.size / width
+        guard rows > 0 else { return nil }
+        let total = rows * m
+        let vecs = total / 4
+        var outShape = gu.shape
+        outShape[outShape.count - 1] = m
+        let key = LaunchKey(kernel: 208, dtype: gu.dtype, a: rows, b: m)
+        let launch = launches.launch(key) {
+            swigluSplitKernel.prepare(
+                template: [("T", gu.dtype), ("ROWS", rows), ("M", m)],
+                grid: ((vecs + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[total]], outputDTypes: [gu.dtype])
+        }
+        return launch([gu.reshaped(rows, width)])[0].reshaped(outShape)
+    }
+
     private static let markovStepKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_markov_step",
         inputNames: ["state", "previous", "context", "w1", "rnnW"],

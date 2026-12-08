@@ -336,6 +336,38 @@ public final class Inkling2Model: Module, LLMModel {
     public func prepare() throws {
         for layer in model.layers { layer.prepareForInference() }
         Inkling2BytesProjection.warm(self)
+        warmVerifyExperts()
+    }
+
+    /// Pre-compiles grouped expert decode shaders for verify widths `1...6`
+    /// (`rows = 2...7`) across one NVFP4 and one MXFP8 layer at load time so
+    /// dynamic verify widths pay zero Metal JIT compilation during timed decode.
+    private func warmVerifyExperts() {
+        guard Inkling2Kernels.active else { return }
+        let h = configuration.text.hiddenSize
+        var warmedFormats: Set<Int> = []
+        for layer in model.layers {
+            let mlp = layer.mlp
+            guard let gateUp = Inkling2Kernels.weights(of: mlp.experts.gateUp),
+                let down = Inkling2Kernels.weights(of: mlp.experts.down),
+                gateUp.format != .dense,
+                warmedFormats.insert(gateUp.formatCode).inserted
+            else { continue }
+            let topK = mlp.router.topK
+            for rows in [2, 3, 4, 5, 6, 7] {
+                let x = MLXArray.zeros([rows, h], dtype: .bfloat16)
+                let idx = MLXArray(Array(0 ..< UInt32(topK)), [1, topK])
+                    .broadcast(to: [rows, topK]).asType(.uint32)
+                let wts = MLXArray.ones([rows, topK], dtype: .float32) / Float(topK)
+                if let out = Inkling2Kernels.expertProduct(
+                    x, indices: idx, weights: wts, gateUp: gateUp, down: down,
+                    gateCap: mlp.gateSoftcap, upCap: mlp.upSoftcap)
+                {
+                    eval(out)
+                }
+            }
+            if warmedFormats.count >= 2 { break }
+        }
     }
 
     /// A parameter update anywhere below drops the concatenated projections

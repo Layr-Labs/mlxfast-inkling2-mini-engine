@@ -506,6 +506,19 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
 
     /// Drops any pending speculation so the next round drafts normally.
     func dropSpeculation(requestState: any CBv2MTPRequestState)
+
+    /// Optional drafter-recommended verify depth (`1...offeredDepth`) for the
+    /// next single-row greedy round, based on confirmed post-verify drafter
+    /// confidence. Return nil to keep `offeredDepth`.
+    func recommendedVerifyDepth(
+        offeredDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> Int?
+}
+
+extension CBv2MTPPostVerifySpeculating {
+    public func recommendedVerifyDepth(
+        offeredDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> Int? { nil }
 }
 
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):

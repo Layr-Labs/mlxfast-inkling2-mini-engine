@@ -151,12 +151,21 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             {
                 folded.shortlist = shortlist
                 // Compile the listed kernels at load, not in a timed round.
-                for count in [1, 2, 8] {
+                for count in [1, 2, 3, 4, 5, 6, 8] {
                     let hidden = MLXArray.zeros([count, certified.columns], dtype: .bfloat16)
-                    let listed = certified.proxyDot(hidden, rows: shortlist.rows)
+                    let listed: MLXArray
+                    if let c6 = shortlist.codes6, let s6 = shortlist.scales6 {
+                        listed = certified.proxyDot(hidden, codes6: c6, scales6: s6)
+                    } else {
+                        listed = certified.proxyDot(hidden, rows: shortlist.rows)
+                    }
                     let latent = MLXArray.zeros(
                         [1, model.configuration.markovRank], dtype: model.dtype)
-                    eval(shortlist.draftTokens(base: listed[0 ..< 1], latent: latent))
+                    let tok = shortlist.draftTokens(base: listed[0 ..< 1], latent: latent)
+                    let tp = shortlist.draftTokenAndProb(
+                        base: listed[0 ..< 1], latent: latent,
+                        cap: model.configuration.finalLogitSoftcapping)
+                    eval([tok, tp.token] + [tp.prob].compactMap { $0 })
                 }
             }
         }
@@ -199,20 +208,41 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         accepted: warmAcc
                     )
                 }
-                let dWarm = min(max(1, resolvedDraftLimit), 2)
-                if let b1 = model.blockHiddenPaged(
-                    anchor: warmAnchor, position: 1, devicePosition: nil, pages: warmPages,
-                    specs: nil, workspace: warmPaged.attentionWorkspace,
-                    lastPositions: 1 ..< (dWarm + 1))
-                {
-                    eval(b1)
+                let maxWarmD = min(max(1, resolvedDraftLimit), 6)
+                for dWarm in 1 ... maxWarmD {
+                    if let b1 = model.blockHiddenPaged(
+                        anchor: warmAnchor, position: 1, devicePosition: nil, pages: warmPages,
+                        specs: nil, workspace: warmPaged.attentionWorkspace,
+                        lastPositions: 1 ..< (dWarm + 1))
+                    {
+                        eval(b1)
+                    }
+                    if dWarm == 2 || dWarm == maxWarmD {
+                        if let b2 = model.blockHiddenPaged(
+                            anchor: warmAnchor, position: 1, devicePosition: warmPos, pages: warmPages,
+                            specs: warmSpecs, workspace: warmPaged.attentionWorkspace,
+                            lastPositions: 1 ..< (dWarm + 1))
+                        {
+                            eval(b2)
+                        }
+                    }
                 }
-                if let b2 = model.blockHiddenPaged(
-                    anchor: warmAnchor, position: 1, devicePosition: warmPos, pages: warmPages,
-                    specs: warmSpecs, workspace: warmPaged.attentionWorkspace,
-                    lastPositions: 1 ..< (dWarm + 1))
-                {
-                    eval(b2)
+                if maxWarmD >= 4 {
+                    let warmSpecLen = maxWarmD + 1
+                    let warmSpecsMax = (0 ..< c.numHiddenLayers).map { _ in
+                        (
+                            keys: MLXArray.zeros([1, c.numKeyValueHeads, warmSpecLen, c.headDim], dtype: model.dtype),
+                            values: MLXArray.zeros([1, c.numKeyValueHeads, warmSpecLen, c.headDim], dtype: model.dtype),
+                            accepted: warmAcc
+                        )
+                    }
+                    if let bMax = model.blockHiddenPaged(
+                        anchor: warmAnchor, position: 1, devicePosition: warmPos, pages: warmPages,
+                        specs: warmSpecsMax, workspace: warmPaged.attentionWorkspace,
+                        lastPositions: 1 ..< (maxWarmD + 1))
+                    {
+                        eval(bMax)
+                    }
                 }
                 let st = model.initialMarkovState(batch: 1)
                 let stepOut = model.markovStep(
@@ -339,8 +369,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let blockDepth: Int
             let startWritten: Int
             let ids: MLXArray
+            let probs: MLXArray?
             let projectedKV: [(keys: MLXArray, values: MLXArray)]
             var confirmedAccepted: Int? = nil
+            var recommendedDepth: Int? = nil
         }
         var paged: PagedState?
         var committedInputCount = 0
@@ -601,7 +633,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let states = requestStates.map { state($0) }
         if batch == 1, selection == nil, !benchmarkNullDrafts,
             let spec = states[0].speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth == depth, states[0].stagedInputCount == 0,
+            spec.blockDepth >= depth, states[0].stagedInputCount == 0,
             !states[0].seedWritten, states[0].restored == nil,
             states[0].pendingRows == accepted, let paged = states[0].paged,
             paged.written == spec.startWritten
@@ -623,9 +655,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     values: kv.values[0..., 0..., 0 ..< (accepted + 1), 0...])
             }
             CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
+            let chosenIDs = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
             s.stagedInputCount = depth
-            s.roots.append(spec.ids)
-            return spec.ids
+            s.roots.append(chosenIDs)
+            return chosenIDs
         }
         for s in states { s.speculation = nil }
         if benchmarkNullDrafts {
@@ -879,6 +912,25 @@ extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
 
 /// Post-verify speculation, ported from kshitij-hash f5330d33 / 082234d4.
 extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
+    /// `DARKBLOOM_INKLING2_DSPARK_WIDTH`: unset means on; "0","false","off","no" disables
+    /// confidence-gated verify width selection.
+    static let dynamicVerifyWidthEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_WIDTH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Cumulative drafter probability threshold (`DARKBLOOM_INKLING2_DSPARK_WIDTH_THRESHOLD`,
+    /// default 0.65): keep the longest prefix whose product of draft probabilities clears this.
+    static let dynamicVerifyWidthThreshold: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_WIDTH_THRESHOLD"],
+            let v = Float(raw), v.isFinite, v > 0, v <= 1
+        {
+            return v
+        }
+        return 0.65
+    }()
+
     /// `DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC`: unset means on; "0",
     /// "off", "false", "no" means off.
     static let postVerifySpeculationEnabled: Bool = {
@@ -973,18 +1025,65 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         var previous = seedToken.reshaped(1)
         var proposals: [MLXArray] = []
         proposals.reserveCapacity(depth)
+        var stepProbs: [MLXArray] = []
+        let trackProbs = Self.dynamicVerifyWidthEnabled && depth > 1
+        if trackProbs { stepProbs.reserveCapacity(depth) }
         for step in 0 ..< depth {
             let next = model.markovStep(
                 state: markov, previous: previous, context: plan.context[0..., step, 0...])
             markov = next.state
-            previous = model.draftTokens(plan: plan, step: step, latent: next.latent, head: head)
+            if trackProbs {
+                let tp = model.draftTokenAndProb(
+                    plan: plan, step: step, latent: next.latent, head: head)
+                previous = tp.token
+                if let p = tp.prob { stepProbs.append(p) }
+            } else {
+                previous = model.draftTokens(plan: plan, step: step, latent: next.latent, head: head)
+            }
             proposals.append(previous)
         }
         let ids = stacked(proposals, axis: 1)
+        let probs: MLXArray? =
+            (trackProbs && stepProbs.count == depth) ? concatenated(stepProbs, axis: 0) : nil
         s.speculation = State.Speculation(
-            verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
+            verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, probs: probs,
             projectedKV: projectedKV)
-        return [ids] + projectedKV.flatMap { [$0.keys, $0.values] }
+        return [ids] + [probs].compactMap { $0 } + projectedKV.flatMap { [$0.keys, $0.values] }
+    }
+
+    public func recommendedVerifyDepth(
+        offeredDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> Int? {
+        guard Self.dynamicVerifyWidthEnabled, offeredDepth > 1,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released
+        else { return nil }
+        guard var spec = s.speculation, spec.confirmedAccepted != nil else {
+            // Opening round (before post-verify probabilities exist): verify 2 drafts.
+            return min(2, offeredDepth)
+        }
+        if let cached = spec.recommendedDepth {
+            return min(max(cached, 1), offeredDepth)
+        }
+        guard let probs = spec.probs else { return nil }
+        let ps = probs.asArray(Float.self)
+        let limit = min(offeredDepth, min(spec.blockDepth, ps.count))
+        guard limit >= 1 else { return nil }
+        let threshold = Self.dynamicVerifyWidthThreshold
+        var width = 1
+        var prod: Float = 1.0
+        for i in 0 ..< limit {
+            let p = ps[i]
+            guard p.isFinite, p > 0 else { break }
+            prod *= p
+            if prod >= threshold {
+                width = i + 1
+            } else {
+                break
+            }
+        }
+        spec.recommendedDepth = width
+        s.speculation = spec
+        return width
     }
 
     public func confirmSpeculation(
