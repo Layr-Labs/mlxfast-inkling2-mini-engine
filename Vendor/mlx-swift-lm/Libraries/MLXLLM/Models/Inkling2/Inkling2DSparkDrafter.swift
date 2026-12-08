@@ -156,7 +156,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         self.target = target
         let rowSkipParameters: MLXArray?
         if Inkling2RowSkip.enabled {
-            let values: [Float] = [model.configuration.finalLogitSoftcapping, Inkling2RowSkip.threshold]
+            let values: [Float] = [
+                model.configuration.finalLogitSoftcapping, Inkling2RowSkip.threshold,
+                Inkling2RowSkip.firstThreshold,
+            ]
             rowSkipParameters = MLXArray(values)
         } else { rowSkipParameters = nil }
         self.rowSkipParameters = rowSkipParameters

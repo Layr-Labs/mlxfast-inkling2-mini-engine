@@ -26,28 +26,30 @@ private let cbv2MTPAcceptancePacketKernel = MLXFast.metalKernel(
         """)
 
 /// The impossible proposal is acceptance-only; the actual draft tensor is unchanged.
-private let cbv2MTPRowLimitedPacketKernel = MLXFast.metalKernel(
+/// Draft `i` (verified by row `i + 1`) is dead when `i + 1 >= rowLimit`: limit 2 kills
+/// the second draft, limit 1 both (a forced rejection of the first draft).
+private let cbv2MTPRowLimitedPacketLaunch = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_packet",
     inputNames: ["drafts", "targets", "flags", "rowLimit"],
     outputNames: ["packet"],
     source: """
         const uint i = thread_position_in_grid.x;
-        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
-        const uint t = uint(targets_shape[0]);
+        constexpr uint d = 2u;
+        constexpr uint t = 3u;
         if (i < d) {
-            packet[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
+            packet[i] = int(i) + 1 >= int(rowLimit[0]) ? -2 : drafts[i];
         } else if (i < d + t) {
             const uint j = i - d;
             packet[i] = flags[j] != 0 ? -1 : targets[j];
         }
-        """)
+        """).prepare(grid: (5, 1, 1), threadGroup: (5, 1, 1), outputShapes: [[5]], outputDTypes: [.int32])
 
-private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
+private let cbv2MTPRowLimitedDraftsLaunch = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_drafts", inputNames: ["drafts", "rowLimit"],
     outputNames: ["out"], source: """
         const uint i = thread_position_in_grid.x;
-        out[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
-        """)
+        out[i] = int(i) + 1 >= int(rowLimit[0]) ? -2 : drafts[i];
+        """).prepare(grid: (2, 1, 1), threadGroup: (2, 1, 1), outputShapes: [[1, 2]], outputDTypes: [.int32])
 
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
@@ -1119,13 +1121,11 @@ extension EngineLoopV2 {
             target.scores.ndim == 1, target.scores.dtype == .int32,
             flags.ndim == 1, flags.dtype == .int32
         {
-            let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
             if let rowLimit {
-                acceptancePacket = cbv2MTPRowLimitedPacketKernel(
-                    [draftIDs, target.scores, flags, rowLimit],
-                    grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
-                    outputShapes: [[total]], outputDTypes: [.int32])[0]
+                // Row limits are produced only for a single request with two draft tokens.
+                acceptancePacket = cbv2MTPRowLimitedPacketLaunch([draftIDs, target.scores, flags, rowLimit])[0]
             } else {
+                let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
                 acceptancePacket = cbv2MTPAcceptancePacketKernel(
                     [draftIDs, target.scores, flags],
                     grid: (total, 1, 1),
@@ -1140,9 +1140,7 @@ extension EngineLoopV2 {
                 } ?? target.scores
             let packetDrafts: MLXArray
             if let rowLimit {
-                packetDrafts = cbv2MTPRowLimitedDraftsKernel(
-                    [draftIDs, rowLimit], grid: (2, 1, 1), threadGroup: (2, 1, 1),
-                    outputShapes: [[1, 2]], outputDTypes: [.int32])[0]
+                packetDrafts = cbv2MTPRowLimitedDraftsLaunch([draftIDs, rowLimit])[0]
             } else { packetDrafts = draftIDs }
             var packetParts = [packetDrafts.reshaped([-1]), targetScores.reshaped([-1])]
             if let shortlist = target.shortlist {

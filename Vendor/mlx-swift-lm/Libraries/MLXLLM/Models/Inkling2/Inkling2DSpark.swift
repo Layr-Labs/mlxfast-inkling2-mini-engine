@@ -1,3 +1,4 @@
+// Includes the drafter attention direct matrix loads of submission 2941d359-3542-4d1d-bffb-b420380f14a2 (jungjipdo, Apache 2.0).
 import Foundation
 import MLX
 import MLXLMCommon
@@ -323,7 +324,8 @@ public struct Inkling2DSparkCertifiedUnembed {
             if (tid == 0) {
                 const float p = isfinite(top) && bests[0] >= 1.0f ? min(1.0f, 1.0f / bests[0]) : 1.0f;
                 probability[r] = p;
-                rowCount[r] = previousProbability[r] * p < rowSkipParams[1] ? 2 : 3;
+                rowCount[r] = previousProbability[r] < rowSkipParams[2]
+                    ? 1 : (previousProbability[r] * p < rowSkipParams[1] ? 2 : 3);
             }
             """
         var inputs: [String] = ["exact", "bias", "table", "reachHigh"]
@@ -995,41 +997,65 @@ public final class Inkling2DSparkModel: Module {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int t0 = tStart; t0 < tEnd; t0 += BK) {
             const int tileLen = min(BK, tEnd - t0);
-            for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
-                const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
-                uint4 val = uint4(0u);
-                if (t < tEnd) {
-                    const bool inCtx = t < ctxLen;
-                    val = *((const device uint4*)(inCtx ? (ctxK + ctxOffH + size_t(startSlot + t) * D + d8)
-                                                        : (blkK + blkOffH + size_t(t - ctxLen) * D + d8)));
+            // Each matrix load needs eight consecutive rows from a single source.
+            const int seam = ctxLen - t0;
+            const bool second = tileLen == BK;
+            const bool direct = (tileLen == 8 || second)
+                && (seam <= 0 || seam == 8 || seam >= tileLen);
+            const bool ctx0 = t0 < ctxLen, ctx1 = t0 + 8 < ctxLen;
+            const size_t off0 = !direct ? 0 : (ctx0 ? ctxOffH + size_t(startSlot + t0) * D
+                                                    : blkOffH + size_t(t0 - ctxLen) * D);
+            const size_t off1 = !(direct && second) ? 0 : (ctx1 ? ctxOffH + size_t(startSlot + t0 + 8) * D
+                                                                : blkOffH + size_t(t0 + 8 - ctxLen) * D);
+            if (!direct) {
+                for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
+                    const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
+                    uint4 val = uint4(0u);
+                    if (t < tEnd) {
+                        const bool inCtx = t < ctxLen;
+                        val = *((const device uint4*)(inCtx ? (ctxK + ctxOffH + size_t(startSlot + t) * D + d8)
+                                                            : (blkK + blkOffH + size_t(t - ctxLen) * D + d8)));
+                    }
+                    *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
                 }
-                *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             const device bfloat16_t* qPtr = q + size_t(qh) * BLOCK * D + dh * 64u;
+            const device bfloat16_t* kFirst = (ctx0 ? ctxK : blkK) + off0;
+            const device bfloat16_t* kHigh = (ctx1 ? ctxK : blkK) + off1;
+            #define LOAD_PAIR(lowMat, highMat, first, high, col, trans) \
+                if (direct) { \
+                    simdgroup_load(lowMat, first + dh * 64u + col, D, ulong2(0), trans); \
+                    if (second) { simdgroup_load(highMat, high + dh * 64u + col, D, ulong2(0), trans); } \
+                    else { highMat = make_filled_simdgroup_matrix<bfloat16_t, 8, 8>(bfloat16_t(0)); } \
+                } else { \
+                    simdgroup_load(lowMat, tgKV + dh * 64u + col, D, ulong2(0), trans); \
+                    simdgroup_load(highMat, tgKV + 8 * D + dh * 64u + col, D, ulong2(0), trans); \
+                }
             #pragma clang loop unroll(disable)
             for (int c = 0; c < 8; c++) {
                 simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
                 simdgroup_load(qm, qPtr + c * 8, D);
-                simdgroup_load(k0, tgKV + dh * 64u + c * 8, D, ulong2(0, 0), true);
-                simdgroup_load(k1, tgKV + 8 * D + dh * 64u + c * 8, D, ulong2(0, 0), true);
+                LOAD_PAIR(k0, k1, kFirst, kHigh, (c * 8), true)
                 simdgroup_multiply_accumulate(s0, qm, k0, s0);
                 simdgroup_multiply_accumulate(s1, qm, k1, s1);
             }
             threadgroup float* myS = tgS + (dh * GQA + qIdx) * BLOCK * BK;
             simdgroup_store(s0, myS, BK); simdgroup_store(s1, myS + 8, BK);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
-                const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
-                uint4 val = uint4(0u);
-                if (t < tEnd) {
-                    const bool inCtx = t < ctxLen;
-                    val = *((const device uint4*)(inCtx ? (ctxV + ctxOffH + size_t(startSlot + t) * D + d8)
-                                                        : (blkV + blkOffH + size_t(t - ctxLen) * D + d8)));
+            if (!direct) {
+                for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
+                    const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
+                    uint4 val = uint4(0u);
+                    if (t < tEnd) {
+                        const bool inCtx = t < ctxLen;
+                        val = *((const device uint4*)(inCtx ? (ctxV + ctxOffH + size_t(startSlot + t) * D + d8)
+                                                            : (blkV + blkOffH + size_t(t - ctxLen) * D + d8)));
+                    }
+                    *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
                 }
-                *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
             }
             threadgroup bfloat16_t* myP = reinterpret_cast<threadgroup bfloat16_t*>(tgS + qIdx * BLOCK * BK);
             if (dh == 0u) {
@@ -1064,12 +1090,14 @@ public final class Inkling2DSparkModel: Module {
             const float aL = tgAlpha[qIdx * BLOCK + fm];
             simdgroup_matrix<bfloat16_t, 8, 8> p0, p1, v0, v1;
             simdgroup_load(p0, myP, BK); simdgroup_load(p1, myP + 8, BK);
-            threadgroup bfloat16_t* tgVHalf = tgKV + dh * 64u;
+            const device bfloat16_t* vFirst = (ctx0 ? ctxV : blkV) + off0;
+            const device bfloat16_t* vHigh = (ctx1 ? ctxV : blkV) + off1;
             #define SACC(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
-                simdgroup_load(v0, tgVHalf + (ci) * 8, D); simdgroup_load(v1, tgVHalf + 8 * D + (ci) * 8, D); \
+                LOAD_PAIR(v0, v1, vFirst, vHigh, ((ci) * 8), false) \
                 simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi);
             SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
             #undef SACC
+            #undef LOAD_PAIR
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * BLOCK * D + dh * 64u;
@@ -1233,55 +1261,62 @@ public final class Inkling2DSparkModel: Module {
         inputNames: ["rows", "feat", "ctxW", "bias"],
         outputNames: ["out"],
         source: """
-    constexpr uint H8 = uint(H / 8);
-    const uint S = uint(rows_shape[1]), sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    const uint tg = threadgroup_position_in_grid.x, tgsPerB = (uint(C) + 3u) >> 2;
-    const uint b = tg / tgsPerB, c = (tg % tgsPerB) * 4u + sg;
-    if (c >= uint(C)) return;
-    const device uint4* rw4 = (const device uint4*)(ctxW + size_t(c) * uint(2 * H)), *fw4 = rw4 + H8;
-    const device uint4* f4 = (const device uint4*)(feat + size_t(b) * uint(H));
-    const device uint4* r4 = (const device uint4*)(rows + size_t(b) * S * uint(H));
-    float fAcc = 0.0f;
-    for (uint i = lane; i < H8; i += 32u) {
-        float4 w0, w1, x0, x1;
-        dspark_u4_bf16(fw4[i], w0, w1); dspark_u4_bf16(f4[i], x0, x1);
-        fAcc += dot(w0, x0) + dot(w1, x1);
-    }
-    const float baseVal = bias[c] + simd_sum(fAcc);
-    if (S == 2u) {
-        float a0 = 0.0f, a1 = 0.0f;
+        constexpr uint H8 = uint(H / 8), COLS = (C % 2 == 0) ? 2u : 1u;
+        constexpr uint TILE = STEPS < 3 ? uint(STEPS) : 3u;
+        constexpr uint GROUPS = (uint(C) + 4u * COLS - 1u) / (4u * COLS);
+        const uint tg = threadgroup_position_in_grid.x, b = tg / GROUPS;
+        const uint lane = thread_index_in_simdgroup;
+        const uint first = ((tg % GROUPS) * 4u + simdgroup_index_in_threadgroup) * COLS;
+        if (first >= uint(C)) return;
+
+        const device uint4* features = (const device uint4*)feat + size_t(b) * H8;
+        const device uint4* input = (const device uint4*)rows + size_t(b) * STEPS * H8;
+        const device uint4* weights = (const device uint4*)ctxW + size_t(first) * 2u * H8;
+        float base[COLS] = {};
         for (uint i = lane; i < H8; i += 32u) {
-            float4 w0, w1, x0, x1;
-            dspark_u4_bf16(rw4[i], w0, w1);
-            dspark_u4_bf16(r4[i], x0, x1); a0 += dot(w0, x0) + dot(w1, x1);
-            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 += dot(w0, x0) + dot(w1, x1);
-        }
-        const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1);
-        if (lane == 0u) { const size_t ob = size_t(b) * 2u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; }
-    } else if (S == 3u) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-        for (uint i = lane; i < H8; i += 32u) {
-            float4 w0, w1, x0, x1;
-            dspark_u4_bf16(rw4[i], w0, w1);
-            dspark_u4_bf16(r4[i], x0, x1); a0 += dot(w0, x0) + dot(w1, x1);
-            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 += dot(w0, x0) + dot(w1, x1);
-            dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 += dot(w0, x0) + dot(w1, x1);
-        }
-        const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2);
-        if (lane == 0u) { const size_t ob = size_t(b) * 3u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; }
-    } else {
-        for (uint s = 0u; s < S; s++) {
-            float a0 = 0.0f;
-            for (uint i = lane; i < H8; i += 32u) {
-                float4 w0, w1, x0, x1;
-                dspark_u4_bf16(rw4[i], w0, w1);
-                dspark_u4_bf16(r4[size_t(s) * H8 + i], x0, x1); a0 += dot(w0, x0) + dot(w1, x1);
+            float4 x0, x1;
+            dspark_u4_bf16(features[i], x0, x1);
+            #pragma unroll
+            for (uint c = 0; c < COLS; ++c) {
+                float4 w0, w1;
+                dspark_u4_bf16(weights[(2u * c + 1u) * H8 + i], w0, w1);
+                base[c] += dot(w0, x0) + dot(w1, x1);
             }
-            const float v0 = baseVal + simd_sum(a0);
-            if (lane == 0u) out[(size_t(b) * S + s) * uint(C) + c] = v0;
         }
-    }
-    """,
+        #pragma unroll
+        for (uint c = 0; c < COLS; ++c) base[c] = bias[first + c] + simd_sum(base[c]);
+
+        for (uint start = 0; start < uint(STEPS); start += TILE) {
+            float acc[TILE][COLS] = {};
+            for (uint i = lane; i < H8; i += 32u) {
+                float4 w0[COLS], w1[COLS];
+                #pragma unroll
+                for (uint c = 0; c < COLS; ++c) {
+                    dspark_u4_bf16(weights[2u * c * H8 + i], w0[c], w1[c]);
+                }
+                #pragma unroll
+                for (uint t = 0; t < TILE; ++t) {
+                    if (start + t >= uint(STEPS)) break;
+                    float4 x0, x1;
+                    dspark_u4_bf16(input[size_t(start + t) * H8 + i], x0, x1);
+                    #pragma unroll
+                    for (uint c = 0; c < COLS; ++c) {
+                        acc[t][c] += dot(w0[c], x0) + dot(w1[c], x1);
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint t = 0; t < TILE; ++t) {
+                if (start + t >= uint(STEPS)) break;
+                const size_t dst = (size_t(b) * STEPS + start + t) * C + first;
+                #pragma unroll
+                for (uint c = 0; c < COLS; ++c) {
+                    const float value = base[c] + simd_sum(acc[t][c]);
+                    if (lane == 0u) out[dst + c] = value;
+                }
+            }
+        }
+        """,
         header: metalHeader)
 
     /// Fused Markov GRU step (`ZERO_STATE` skips state read and halves `rnnStateW` DRAM on step 0).
@@ -1588,7 +1623,8 @@ public final class Inkling2DSparkModel: Module {
             if (lane == 0u) {
                 const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
                 probability[b] = p;
-                rowCount[b] = previousProbability[b] * p < rowSkipParams[1] ? 2 : 3;
+                rowCount[b] = previousProbability[b] < rowSkipParams[2]
+                    ? 1 : (previousProbability[b] * p < rowSkipParams[1] ? 2 : 3);
             }
             """)
         var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
@@ -2269,10 +2305,12 @@ public final class Inkling2DSparkModel: Module {
         if Self.fusedKernelsEnabled, let ctxW = rnnContextWeightBF16,
             rows.dtype == .bfloat16, markovFeatures.dtype == .bfloat16, hidden % 8 == 0, hidden > 0, steps > 0
         {
-            let tgsPerB = (outCols + 3) / 4
+            let columnsPerGroup = outCols.isMultiple(of: 2) ? 8 : 4
+            let tgsPerB = (outCols + columnsPerGroup - 1) / columnsPerGroup
             return Self.runCached(10, batch, steps, hidden, outCols, [rows, markovFeatures, ctxW, rnnBias!]) {
                 Self.markovContextKernel.prepare(
-                    template: [("H", hidden), ("C", outCols)], grid: (batch * tgsPerB * 128, 1, 1),
+                    template: [("H", hidden), ("C", outCols), ("STEPS", steps)],
+                    grid: (batch * tgsPerB * 128, 1, 1),
                     threadGroup: (128, 1, 1), outputShapes: [[batch, steps, outCols]], outputDTypes: [.float32])
             }[0]
         }
