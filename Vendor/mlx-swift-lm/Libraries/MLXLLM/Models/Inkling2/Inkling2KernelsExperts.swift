@@ -416,6 +416,11 @@ extension Inkling2Kernels {
     /// `DARKBLOOM_INKLING2_EXPERT_GROUP_UP_ROWS`.
     nonisolated(unsafe) static var expertGroupUpRowsPerLane = expertGroupKnob(
         "DARKBLOOM_INKLING2_EXPERT_GROUP_UP_ROWS", default: 2)
+    /// Down rows per lane of the grouped GEMVs: 1 or 2 adjacent output rows per lane; same bits.
+    /// `DARKBLOOM_INKLING2_EXPERT_GROUP_DOWN_ROWS`.
+    nonisolated(unsafe) static var expertGroupDownRowsPerLane = expertGroupKnob(
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_DOWN_ROWS", default: 2)
+    @TaskLocal static var groupDownRowsOverride: Int? = nil
     /// Steps of 9 to 32 rows (a drafter verify window of several streams runs
     /// streams x window rows whose consecutive tokens share experts) run the
     /// mixed launches by default: planned grouped GEMVs that take each
@@ -1493,9 +1498,11 @@ extension Inkling2Kernels {
         constexpr bool STAGE_FULL =
             (FMT == 1 || FMT == 2) && IO >= 1 && sizeof(T) == 2 && MAXP <= 4
             && (MAXP * K * 2 <= 14336);
-        constexpr int STAGE_MODE = STAGE_FULL ? 1 : 0;
+        constexpr int STAGE_MODE = STAGE_FULL ? 1
+            : (((FMT == 1 || FMT == 2) && IO >= 1 && sizeof(T) == 2 && MAXP <= 4) ? 2 : 0);
         threadgroup half2 ink2e_hlut[FMT == 1 ? 256 : 1];
-        threadgroup uint4 xtg4[STAGE_FULL ? (MAXP * K / 8) : 1];
+        threadgroup uint4 xtg4[STAGE_MODE == 1 ? (MAXP * K / 8)
+            : (STAGE_MODE == 2 ? (MAXP * SK * 4) : 1)];
         if constexpr (FMT == 1) {
             ink2e_fill_e2m1_half_lut(ink2e_hlut, tid, nt);
         }
@@ -1708,15 +1715,17 @@ extension Inkling2Kernels {
         source: plannedGroupPreamble + groupTileBranch(up: false) + downGroupBlocksBody,
         header: expertsGemvHeader)
 
-    /// Down projection of 2 to MAXP rows: one output row per lane group.
+    /// Down projection of 2 to MAXP rows: RD (1 or 2) adjacent output rows per lane group.
     private static let downGroupBody = """
 
         constexpr bool STAGE_FULL =
             (FMT == 1 || FMT == 2) && IO >= 1 && sizeof(T) == 2 && MAXP <= 4
             && (MAXP * K * 2 <= 14336);
-        constexpr int STAGE_MODE = STAGE_FULL ? 1 : 0;
+        constexpr int STAGE_MODE = STAGE_FULL ? 1
+            : (((FMT == 1 || FMT == 2) && IO >= 1 && sizeof(T) == 2 && MAXP <= 4) ? 2 : 0);
         threadgroup half2 ink2e_hlut[FMT == 1 ? 256 : 1];
-        threadgroup uint4 xtg4[STAGE_FULL ? (MAXP * K / 8) : 1];
+        threadgroup uint4 xtg4[STAGE_MODE == 1 ? (MAXP * K / 8)
+            : (STAGE_MODE == 2 ? (MAXP * SK * 4) : 1)];
         if constexpr (FMT == 1) {
             ink2e_fill_e2m1_half_lut(ink2e_hlut, tid, nt);
         }
@@ -1735,20 +1744,23 @@ extension Inkling2Kernels {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         const int sub = int(tid) % SK;
-        const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
-        const bool valid = n < N;
-        const size_t r0 = size_t(expert) * N + size_t(valid ? n : 0);
-        float acc[MAXP];
-        ink2e_group_chains<T, WT, FMT, K, SK, 1, MAXP, 1, IO, STAGE_MODE>(
+        const int n0 = (int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK) * RD;
+        const bool valid = n0 < N;
+        const size_t r0 = size_t(expert) * N + size_t(valid ? n0 : 0);
+        float acc[MAXP * RD];
+        ink2e_group_chains<T, WT, FMT, K, SK, RD, MAXP, 1, IO, STAGE_MODE>(
             x, xtg4, ink2_list, pairs, w + r0 * ink2_row_stride<FMT, K>(),
             sc + (FMT == 0 ? size_t(0) : r0 * ink2_scale_stride<FMT, K>()), sub, tid, nt,
             ink2e_hlut, acc);
         const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
         #pragma unroll
         for (int p = 0; p < MAXP; p++) {
-            const float v = ink2e_chain_total<SK>(acc[p]);
-            if (p < pairs && valid && sub == 0) {
-                out[size_t(ink2_list[p]) * N + n] = static_cast<T>(v * inv);
+            #pragma unroll
+            for (int r = 0; r < RD; r++) {
+                const float v = ink2e_chain_total<SK>(acc[p * RD + r]);
+                if (p < pairs && valid && sub == 0) {
+                    out[size_t(ink2_list[p]) * N + n0 + r] = static_cast<T>(v * inv);
+                }
             }
         }
         """
@@ -2133,13 +2145,15 @@ extension Inkling2Kernels {
         {
             let gru = expertGroupUpRowsPerLane == 1 && 2 * expertSK(hidden) <= 32 ? 1 : 2
             let upPerTile = 256 / expertSK(hidden) / (3 - gru)
-            let downPerTile = 256 / expertSK(intermediate)
             // Work items: gathered in every threadgroup, or once by the `plan` launch.
             let groupPlanned = expertGroupPlanned
             // Items of `tileAt` pairs or more as MMA tiles (threadgroups of eight simdgroups).
             let tileAt =
                 block > 0 && expertGroupTileAt >= 2 && expertSK(hidden) == 8
                     && expertSK(intermediate) == 8 ? min(expertGroupTileAt, 99) : 0
+            let grd = (block == 0 && tileAt == 0 && hidden % 2 == 0)
+                ? (Self.groupDownRowsOverride ?? Self.expertGroupDownRowsPerLane) : 1
+            let downPerTile = (256 / expertSK(intermediate)) * grd
             let maxPairs =
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]
@@ -2177,8 +2191,8 @@ extension Inkling2Kernels {
                 [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
             let downKey = LaunchKey(
                 kernel: 55 + flags, dtype: x.dtype, weightType: down.weight.dtype,
-                a: down.formatCode + (groupPlanned ? 100 : 0) + 1000 * block + 10_000 * tileAt
-                    + (block > 0 ? 1_000_000 * blockForm : 0),
+                a: down.formatCode + 10 * grd + (groupPlanned ? 100 : 0) + 1000 * block
+                    + 10_000 * tileAt + (block > 0 ? 1_000_000 * blockForm : 0),
                 b: hidden, c: intermediate, d: experts, e: topK, f: rows)
             let downLaunch = launches.launch(downKey) {
                 (tileAt > 0
@@ -2189,6 +2203,7 @@ extension Inkling2Kernels {
                         template: template(
                             down, n: hidden, k: intermediate, pf: 1, shared: block > 0)
                             + [("MAXP", maxPairs)]
+                            + (block == 0 && tileAt == 0 ? [("RD", grd)] : [])
                             + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", downPerTile / 8)] : []),
                         grid: ((hidden + downPerTile - 1) / downPerTile * 256, slots, 1),
                         threadGroup: (256, 1, 1),

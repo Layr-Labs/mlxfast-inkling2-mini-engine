@@ -149,22 +149,23 @@ final class Inkling2DecoderLayer: Module {
                 )
             }
             if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
-                q = controllers.query(q, message: mq)
-                k = controllers.key(k, message: mk)
-                v = controllers.value(v, message: mv)
+                queryInput = controllers.query.normalized(q, message: mq, norm: queryNorm!, outDType: dtype)
+                keyInput = controllers.key.normalized(k, message: mk, norm: keyNorm!, outDType: dtype)
+                valueInput = controllers.value.normalized(v, message: mv, norm: valueNorm!, outDType: dtype)
+            } else {
+                queryInput = queryNorm!(q).asType(dtype)
+                keyInput = keyNorm!(k).asType(dtype)
+                valueInput = valueNorm!(v).asType(dtype)
             }
-            queryInput = queryNorm!(q).asType(dtype)
-            keyInput = keyNorm!(k).asType(dtype)
-            valueInput = valueNorm!(v).asType(dtype)
         } else {
             let x =
                 attentionInput.map { $0(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...] }
                 ?? hidden
             let norm = inputNorm!
             if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
-                queryInput = norm(controllers.query(x, message: mq)).asType(dtype)
-                keyInput = norm(controllers.key(x, message: mk)).asType(dtype)
-                valueInput = norm(controllers.value(x, message: mv)).asType(dtype)
+                queryInput = controllers.query.normalized(x, message: mq, norm: norm, outDType: dtype)
+                keyInput = controllers.key.normalized(x, message: mk, norm: norm, outDType: dtype)
+                valueInput = controllers.value.normalized(x, message: mv, norm: norm, outDType: dtype)
             } else {
                 queryInput = norm(x).asType(dtype)
                 keyInput = queryInput
@@ -194,11 +195,13 @@ final class Inkling2DecoderLayer: Module {
                 residual = hidden.asType(.float32) + residual
             }
         }
-        var mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
+        let mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
+        let mlpNormed: MLXArray
         if let controllers, let mm = message(3) {
-            mlpIn = controllers.mlp(mlpIn, message: mm)
+            mlpNormed = controllers.mlp.normalized(mlpIn, message: mm, norm: mlpNorm, outDType: dtype)
+        } else {
+            mlpNormed = mlpNorm(mlpIn).asType(dtype)
         }
-        let mlpNormed = mlpNorm(mlpIn).asType(dtype)
         Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
         let output: MLXArray
         let mlpState: MLXArray

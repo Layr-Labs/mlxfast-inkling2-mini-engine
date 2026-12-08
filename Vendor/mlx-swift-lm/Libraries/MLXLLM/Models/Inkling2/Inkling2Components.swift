@@ -248,6 +248,37 @@ final class Inkling2MessageGate: Module {
         }
         return (1 - tanh(fl)) * h + tanh(gl) * m
     }
+
+    /// `norm(self(h, message: m)).asType(outDType)`, fused into one kernel on prefill
+    /// when `Inkling2StageFusion.messageGateNorm` covers it (0-ULP bit-identical).
+    func normalized(
+        _ h: MLXArray, message m: MLXArray, norm: Inkling2RMSNorm, outDType: DType
+    ) -> MLXArray {
+        if Inkling2Fused.concatenationActive, let fused = _fused.weight,
+            !Inkling2RowExact.active, Inkling2StageFusion.active,
+            Inkling2StageFusion.messageGateNormActive
+        {
+            let hf = h.asType(.float32)
+            let mf = m.asType(.float32)
+            let mixed: MLXArray
+            if Inkling2GateInput.supported(hf, mf, dtype: down.dtype) {
+                mixed = Inkling2GateInput.normalized(hf, mf, dtype: down.dtype)
+            } else {
+                mixed = concatenated(
+                    [Inkling2Math.unweightedRMSNorm(hf), Inkling2Math.unweightedRMSNorm(mf)],
+                    axis: -1
+                ).asType(down.dtype)
+            }
+            let gRaw = Inkling2RowExact.matmul(mixed, transposedWeight: down)
+            if let fusedOut = Inkling2StageFusion.messageGateNorm(
+                gRaw, fused: fused, h: hf, m: mf, normWeight: norm.weight, eps: norm.eps,
+                outDType: outDType)
+            {
+                return fusedOut
+            }
+        }
+        return norm(self(h, message: m)).asType(outDType)
+    }
 }
 
 /// Attention over the stack of completed block states plus the partial state

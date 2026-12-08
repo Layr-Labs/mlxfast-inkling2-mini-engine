@@ -97,6 +97,10 @@ enum Inkling2ProjectionFusion {
         return launch([products, scale, tauValues, constants.zeros])[0]
     }
 
+    /// Test hook: overrides streaming prefill KV convolution for the current task.
+    @TaskLocal static var convPrefillOverride: Bool? = nil
+    static var convPrefillActive: Bool { convPrefillOverride ?? true }
+
     /// The convolution of `products` `[B, L, heads * 128]` (rows may be
     /// strided) with its carried state, then `tail`, in `dtype`: what
     /// `convolve` then `l2Clip(...).asType(dtype)` or
@@ -167,6 +171,29 @@ enum Inkling2ProjectionFusion {
         // With the stage kernels on, the kernel also writes the carried state
         // (the same rows of `previous ++ products`, copied).
         let writesState = Inkling2StageFusion.active && previous.dtype == dtype
+        // Streaming BT = 16 vec<T, 4> prefill path: caches taps and K-1 rolling window in
+        // registers across BT tokens per simdgroup (0-ULP bit-identical to convolutionStateKernel).
+        if writesState, convPrefillActive, l >= 16, kernel <= 8,
+            products.strides[0] % 4 == 0, products.strides[1] % 4 == 0,
+            previous.strides[2] == 1, previous.strides[1] % 4 == 0, previous.strides[0] % 4 == 0
+        {
+            let bt = 16
+            let chunks = (l + bt - 1) / bt
+            let key = Key(
+                kind: 4, types: [dtype, previous.dtype, dynamicValues.dtype],
+                values: [heads, kernel, b, l, dynamic != nil ? 1 : 0, tailCode, bits(tailValue)])
+            let launch = launches.launch(key) {
+                convolutionStatePrefillKernel.prepare(
+                    template: template + [("BT", bt)],
+                    grid: (heads * 32, chunks * b, 1),
+                    threadGroup: (min(heads, 8) * 32, 1, 1),
+                    outputShapes: [[b, l, heads, wideRow], [b, kernel - 1, c]],
+                    outputDTypes: [dtype, dtype])
+            }
+            let out = launch([products, previous, taps, dynamicValues, constants.zeros])
+            state.setConvState(slot: slot, kind, out[1], input: products)
+            return out[0]
+        }
         let key = Key(
             kind: writesState ? 3 : 2, types: [dtype, previous.dtype, dynamicValues.dtype],
             values: [heads, kernel, b, l, dynamic != nil ? 1 : 0, tailCode, bits(tailValue)])
@@ -388,6 +415,136 @@ enum Inkling2ProjectionFusion {
                 }
             }
             """#, header: header, ensureRowContiguous: false)
+
+    /// Streaming prefill KV convolution + L2 clip / RMSNorm + carried state (L >= 16, K <= 8):
+    /// one simdgroup per (head, BT-token chunk), lane i owns 4 consecutive channels, caching taps
+    /// and K-1 rolling window in registers with vec<T, 4> loads/stores. Bit-identical to
+    /// `convolutionStateKernel` (`#pragma clang fp contract(off)`, identical tap & `simd_sum` order).
+    static let convolutionStatePrefillKernel = MLXFast.metalKernel(
+        name: "inkling2_projection_convolution_state_prefill",
+        inputNames: ["x", "prev", "taps", "dyn", "zeros"], outputNames: ["y", "next"],
+        source: #"""
+            #pragma clang fp contract(off)
+            const int lane = int(thread_index_in_simdgroup);
+            const int head = int(thread_position_in_grid.x) >> 5;
+            const int B = x_shape[0];
+            const int L = x_shape[1];
+            if (head >= H) {
+                return;
+            }
+            const int chunksPerRow = (L + BT - 1) / BT;
+            const int chunkY = int(threadgroup_position_in_grid.y);
+            const int b = chunkY / chunksPerRow;
+            const int chunk = chunkY - b * chunksPerRow;
+            if (b >= B) {
+                return;
+            }
+            const int t0 = chunk * BT;
+            const int tEnd = min(L, t0 + BT);
+            constexpr int HM = K - 1;
+            const int first = head * 128 + lane * 4;
+            const uint zero = zeros[0];
+            const float divVal = as_type<float>(DIV);
+            const int64_t xb = int64_t(b) * x_strides[0] + first;
+            const int64_t pb = int64_t(b) * prev_strides[0] + first;
+
+            float4 tapW[K];
+            for (int j = 0; j < K; ++j) {
+                if (DYN) {
+                    const int64_t tOff = int64_t(j) * taps_strides[0] + first * taps_strides[1];
+                    tapW[j] = float4(
+                        taps[tOff + 0 * taps_strides[1]],
+                        taps[tOff + 1 * taps_strides[1]],
+                        taps[tOff + 2 * taps_strides[1]],
+                        taps[tOff + 3 * taps_strides[1]]);
+                } else {
+                    tapW[j] = float4(
+                        taps[(first + 0) * taps_strides[0] + j * taps_strides[1]],
+                        taps[(first + 1) * taps_strides[0] + j * taps_strides[1]],
+                        taps[(first + 2) * taps_strides[0] + j * taps_strides[1]],
+                        taps[(first + 3) * taps_strides[0] + j * taps_strides[1]]);
+                }
+            }
+
+            float4 win[HM];
+            for (int h = 0; h < HM; ++h) {
+                const int r = t0 + h;
+                if (r < HM) {
+                    const vec<P, 4> pv = *(const device vec<P, 4>*)(prev + pb + int64_t(r) * prev_strides[1]);
+                    win[h] = float4(float(pv[0]), float(pv[1]), float(pv[2]), float(pv[3]));
+                } else {
+                    const vec<T, 4> xv = *(const device vec<T, 4>*)(x + xb + int64_t(r - HM) * x_strides[1]);
+                    win[h] = float4(float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]));
+                }
+            }
+
+            for (int t = t0; t < tEnd; ++t) {
+                const vec<T, 4> xv = *(const device vec<T, 4>*)(x + xb + int64_t(t) * x_strides[1]);
+                const float4 cur = float4(float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]));
+                float4 acc;
+                if (DYN) {
+                    const int64_t dBase = int64_t(b) * dyn_strides[0] + int64_t(t) * dyn_strides[1]
+                        + int64_t(head * K) * dyn_strides[2];
+                    const float d0 = static_cast<float>(dyn[dBase]);
+                    acc = cur * (tapW[0] + d0);
+                    for (int j = 1; j < K; ++j) {
+                        const float dj = static_cast<float>(dyn[dBase + int64_t(j) * dyn_strides[2]]);
+                        acc = acc + (win[HM - j] * (tapW[j] + dj));
+                    }
+                } else {
+                    acc = win[0] * tapW[0];
+                    for (int j = 1; j < HM; ++j) {
+                        acc = acc + (win[j] * tapW[j]);
+                    }
+                    acc = acc + (cur * tapW[HM]);
+                }
+                const float4 conv = (acc + cur) / divVal;
+                const float v0 = static_cast<float>(static_cast<T>(conv.x));
+                const float v1 = static_cast<float>(static_cast<T>(conv.y));
+                const float v2 = static_cast<float>(static_cast<T>(conv.z));
+                const float v3 = static_cast<float>(static_cast<T>(conv.w));
+
+                float total = 0.0f;
+                total = inkling2_pf_materialized(v0 * v0, zero) + total;
+                total = inkling2_pf_materialized(v1 * v1, zero) + total;
+                total = inkling2_pf_materialized(v2 * v2, zero) + total;
+                total = inkling2_pf_materialized(v3 * v3, zero) + total;
+                total = simd_sum(total);
+
+                float factor;
+                if (TAIL == 0) {
+                    factor = inkling2_pf_clip_factor(total, as_type<float>(TV), as_type<float>(CEPS));
+                } else {
+                    const float mean = total * as_type<float>(INV);
+                    const float shifted = mean + as_type<float>(TV);
+                    factor = metal::precise::rsqrt(shifted);
+                }
+                vec<T, 4> ov;
+                ov[0] = static_cast<T>(v0 * factor);
+                ov[1] = static_cast<T>(v1 * factor);
+                ov[2] = static_cast<T>(v2 * factor);
+                ov[3] = static_cast<T>(v3 * factor);
+                const int64_t outOff = int64_t(b * L + t) * (H * 128) + first;
+                *(device vec<T, 4>*)(y + outOff) = ov;
+
+                for (int j = 0; j < HM - 1; ++j) {
+                    win[j] = win[j + 1];
+                }
+                win[HM - 1] = cur;
+            }
+
+            if (tEnd == L) {
+                for (int r = 0; r < HM; ++r) {
+                    vec<T, 4> st;
+                    st[0] = static_cast<T>(win[r].x);
+                    st[1] = static_cast<T>(win[r].y);
+                    st[2] = static_cast<T>(win[r].z);
+                    st[3] = static_cast<T>(win[r].w);
+                    *(device vec<T, 4>*)(next + (int64_t(b) * HM + r) * (H * 128) + first) = st;
+                }
+            }
+            """#,
+        header: header, ensureRowContiguous: false)
 
     static let convolutionSource = #"""
         const int lane = int(thread_index_in_simdgroup);

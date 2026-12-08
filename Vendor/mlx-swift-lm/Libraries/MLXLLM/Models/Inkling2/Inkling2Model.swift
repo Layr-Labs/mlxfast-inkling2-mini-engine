@@ -336,6 +336,7 @@ public final class Inkling2Model: Module, LLMModel {
     public func prepare() throws {
         for layer in model.layers { layer.prepareForInference() }
         Inkling2BytesProjection.warm(self)
+        Inkling2MoEPrefill.autotune(model: self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections

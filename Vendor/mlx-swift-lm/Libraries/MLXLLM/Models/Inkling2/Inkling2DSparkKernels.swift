@@ -977,6 +977,306 @@ enum Inkling2DSparkKernels {
         return launch([kIn, kW, ropeFreqs, posParams])[0]
     }
 
+    private static let qkvPackedNormRopeKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_qkv_packed_norm_rope",
+        inputNames: ["qkv", "qW", "kW", "ropeFreqs", "posParams", "devPos"],
+        outputNames: ["qOut", "kOut", "vOut"],
+        source: """
+            const int tg = int(threadgroup_position_in_grid.x);
+            const int lane = int(thread_index_in_simdgroup);
+            constexpr int Q_TGS = BLOCK * QH;
+            constexpr int K_TGS = BLOCK * KVH;
+            constexpr int ROW_STRIDE = (QH + 2 * KVH) * D;
+            constexpr int HALF = D / 2;
+            constexpr int PAIRS = HALF / 32;
+            if (tg >= Q_TGS + K_TGS) {
+                const int idx = tg - Q_TGS - K_TGS;
+                const int tok = idx / KVH;
+                const int h = idx - tok * KVH;
+                const device T* src = qkv + (size_t)tok * ROW_STRIDE + (QH + KVH + h) * D;
+                device T* dst = vOut + (size_t)idx * D;
+                _Pragma("clang loop unroll(full)")
+                for (int p = 0; p < PAIRS; p++) {
+                    const int j = lane + p * 32;
+                    dst[j] = src[j];
+                    dst[j + HALF] = src[j + HALF];
+                }
+                return;
+            }
+            const bool isQ = tg < Q_TGS;
+            const int idx = isQ ? tg : (tg - Q_TGS);
+            const int nh = isQ ? QH : KVH;
+            const int tok = idx / nh;
+            const int h = idx - tok * nh;
+            const int basePos = USE_DEV_POS ? int(devPos[0]) : posParams[1];
+            const int pos = basePos + tok;
+            const device T* src = qkv + (size_t)tok * ROW_STRIDE + (isQ ? h : (QH + h)) * D;
+            const device WT* w = isQ ? qW : kW;
+            device T* dst = (isQ ? qOut : kOut) + (size_t)idx * D;
+            float lo[PAIRS];
+            float hi[PAIRS];
+            float ss = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int p = 0; p < PAIRS; p++) {
+                const int j = lane + p * 32;
+                lo[p] = float(src[j]);
+                hi[p] = float(src[j + HALF]);
+                ss = fma(lo[p], lo[p], fma(hi[p], hi[p], ss));
+            }
+            const float inv = metal::precise::rsqrt(simd_sum(ss) / float(D) + as_type<float>(uint(EPS_BITS)));
+            _Pragma("clang loop unroll(full)")
+            for (int p = 0; p < PAIRS; p++) {
+                const int j = lane + p * 32;
+                const float x0 = float(static_cast<T>(lo[p] * inv * float(w[j])));
+                const float x1 = float(static_cast<T>(hi[p] * inv * float(w[j + HALF])));
+                const float theta = float(pos) / ropeFreqs[j];
+                const float c = cos(theta);
+                const float s = sin(theta);
+                dst[j] = static_cast<T>(x0 * c - x1 * s);
+                dst[j + HALF] = static_cast<T>(x0 * s + x1 * c);
+            }
+            """)
+
+    /// Fused split + Q/K RMSNorm + RoPE + V copy from packed `[1, block, (qh + 2*kvh)*d]`.
+    static func qkvPackedNormRope(
+        qkv: MLXArray, qW: MLXArray, kW: MLXArray,
+        ropeFreqs: MLXArray, hostBasePos: Int, devicePos: MLXArray?,
+        block: Int, qh: Int, kvh: Int, headDim: Int, eps: Float, dtype: DType
+    ) -> (q: MLXArray, k: MLXArray, v: MLXArray)? {
+        guard active, dtype == .bfloat16 || dtype == .float16,
+            headDim % 64 == 0, qW.dtype == kW.dtype
+        else { return nil }
+        let useDev = devicePos != nil
+        let epsBits = Int(Int32(bitPattern: eps.bitPattern))
+        let posParams = constants.params([Int32(0), Int32(hostBasePos), 0, 0, 0, 0, 0, 0])
+        let devPos = devicePos?.reshaped(-1).asType(.int32) ?? constants.dummy(.int32)
+        let totalHeads = block * (qh + 2 * kvh)
+        let key = LaunchKey(
+            kernel: 208, dtype: dtype, weightType: qW.dtype,
+            a: headDim * 100 + qh, b: kvh * 100 + block, c: useDev ? 1 : 0, d: epsBits)
+        let launch = launches.launch(key) {
+            qkvPackedNormRopeKernel.prepare(
+                template: [
+                    ("T", dtype), ("WT", qW.dtype), ("D", headDim), ("QH", qh), ("KVH", kvh),
+                    ("BLOCK", block), ("EPS_BITS", epsBits), ("USE_DEV_POS", useDev),
+                ],
+                grid: (totalHeads * 32, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[block, qh, headDim], [block, kvh, headDim], [block, kvh, headDim]],
+                outputDTypes: [dtype, dtype, dtype])
+        }
+        let out = launch([qkv, qW, kW, ropeFreqs, posParams, devPos])
+        return (out[0], out[1], out[2])
+    }
+
+    private static let qAndKvPackedNormRopeKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_q_kv_packed_norm_rope",
+        inputNames: ["qIn", "kvIn", "qW", "kW", "ropeFreqs", "posParams", "devPos"],
+        outputNames: ["qOut", "kOut", "vOut"],
+        source: """
+            const int tg = int(threadgroup_position_in_grid.x);
+            const int lane = int(thread_index_in_simdgroup);
+            constexpr int Q_TGS = NQ * QH;
+            constexpr int K_TGS = BLOCK * KVH;
+            constexpr int KV_STRIDE = 2 * KVH * D;
+            constexpr int HALF = D / 2;
+            constexpr int PAIRS = HALF / 32;
+            if (tg >= Q_TGS + K_TGS) {
+                const int idx = tg - Q_TGS - K_TGS;
+                const int tok = idx / KVH;
+                const int h = idx - tok * KVH;
+                const device T* src = kvIn + (size_t)tok * KV_STRIDE + (KVH + h) * D;
+                device T* dst = vOut + (size_t)idx * D;
+                _Pragma("clang loop unroll(full)")
+                for (int p = 0; p < PAIRS; p++) {
+                    const int j = lane + p * 32;
+                    dst[j] = src[j];
+                    dst[j + HALF] = src[j + HALF];
+                }
+                return;
+            }
+            const bool isQ = tg < Q_TGS;
+            const int idx = isQ ? tg : (tg - Q_TGS);
+            const int nh = isQ ? QH : KVH;
+            const int tok = idx / nh;
+            const int h = idx - tok * nh;
+            const int basePos = USE_DEV_POS ? int(devPos[0]) : posParams[1];
+            const int pos = basePos + (isQ ? posParams[0] : 0) + tok;
+            const device T* src = isQ
+                ? (qIn + (size_t)idx * D)
+                : (kvIn + (size_t)tok * KV_STRIDE + h * D);
+            const device WT* w = isQ ? qW : kW;
+            device T* dst = (isQ ? qOut : kOut) + (size_t)idx * D;
+            float lo[PAIRS];
+            float hi[PAIRS];
+            float ss = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int p = 0; p < PAIRS; p++) {
+                const int j = lane + p * 32;
+                lo[p] = float(src[j]);
+                hi[p] = float(src[j + HALF]);
+                ss = fma(lo[p], lo[p], fma(hi[p], hi[p], ss));
+            }
+            const float inv = metal::precise::rsqrt(simd_sum(ss) / float(D) + as_type<float>(uint(EPS_BITS)));
+            _Pragma("clang loop unroll(full)")
+            for (int p = 0; p < PAIRS; p++) {
+                const int j = lane + p * 32;
+                const float x0 = float(static_cast<T>(lo[p] * inv * float(w[j])));
+                const float x1 = float(static_cast<T>(hi[p] * inv * float(w[j + HALF])));
+                const float theta = float(pos) / ropeFreqs[j];
+                const float c = cos(theta);
+                const float s = sin(theta);
+                dst[j] = static_cast<T>(x0 * c - x1 * s);
+                dst[j + HALF] = static_cast<T>(x0 * s + x1 * c);
+            }
+            """)
+
+    /// Fused partial-layer Q norm+RoPE and packed `[1, block, 2*kvh*d]` K norm+RoPE + V split.
+    static func qAndKvPackedNormRope(
+        qIn: MLXArray, kvIn: MLXArray, qW: MLXArray, kW: MLXArray,
+        ropeFreqs: MLXArray, qShift: Int, hostBasePos: Int, devicePos: MLXArray?,
+        nq: Int, block: Int, qh: Int, kvh: Int, headDim: Int, eps: Float, dtype: DType
+    ) -> (q: MLXArray, k: MLXArray, v: MLXArray)? {
+        guard active, dtype == .bfloat16 || dtype == .float16,
+            headDim % 64 == 0, qW.dtype == kW.dtype
+        else { return nil }
+        let useDev = devicePos != nil
+        let epsBits = Int(Int32(bitPattern: eps.bitPattern))
+        let posParams = constants.params([Int32(qShift), Int32(hostBasePos), 0, 0, 0, 0, 0, 0])
+        let devPos = devicePos?.reshaped(-1).asType(.int32) ?? constants.dummy(.int32)
+        let totalHeads = nq * qh + 2 * block * kvh
+        let key = LaunchKey(
+            kernel: 209, dtype: dtype, weightType: qW.dtype,
+            a: headDim * 100 + qh, b: kvh * 100 + nq, c: block * 10 + (useDev ? 1 : 0),
+            d: epsBits)
+        let launch = launches.launch(key) {
+            qAndKvPackedNormRopeKernel.prepare(
+                template: [
+                    ("T", dtype), ("WT", qW.dtype), ("D", headDim), ("QH", qh), ("KVH", kvh),
+                    ("NQ", nq), ("BLOCK", block), ("EPS_BITS", epsBits), ("USE_DEV_POS", useDev),
+                ],
+                grid: (totalHeads * 32, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[nq, qh, headDim], [block, kvh, headDim], [block, kvh, headDim]],
+                outputDTypes: [dtype, dtype, dtype])
+        }
+        let out = launch([qIn, kvIn, qW, kW, ropeFreqs, posParams, devPos])
+        return (out[0], out[1], out[2])
+    }
+
+    private static let kvContextPackedNormRopeTransposeKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_kv_ctx_packed_norm_rope_t",
+        inputNames: ["kvIn", "kW", "ropeFreqs", "posParams"],
+        outputNames: ["kOut", "vOut"],
+        source: """
+            const int tg = int(threadgroup_position_in_grid.x);
+            const int lane = int(thread_index_in_simdgroup);
+            const int tok = tg / KVH;
+            const int h = tg - tok * KVH;
+            const int pos = posParams[0] + tok;
+            constexpr int KV_STRIDE = 2 * KVH * D;
+            constexpr int HALF = D / 2;
+            constexpr int PAIRS = HALF / 32;
+            const device T* kSrc = kvIn + (size_t)tok * KV_STRIDE + h * D;
+            const device T* vSrc = kSrc + KVH * D;
+            const size_t dstOff = ((size_t)h * N + tok) * D;
+            device T* kDst = kOut + dstOff;
+            device T* vDst = vOut + dstOff;
+            float lo[PAIRS];
+            float hi[PAIRS];
+            float ss = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int p = 0; p < PAIRS; p++) {
+                const int j = lane + p * 32;
+                lo[p] = float(kSrc[j]);
+                hi[p] = float(kSrc[j + HALF]);
+                ss = fma(lo[p], lo[p], fma(hi[p], hi[p], ss));
+                vDst[j] = vSrc[j];
+                vDst[j + HALF] = vSrc[j + HALF];
+            }
+            const float inv = metal::precise::rsqrt(simd_sum(ss) / float(D) + as_type<float>(uint(EPS_BITS)));
+            _Pragma("clang loop unroll(full)")
+            for (int p = 0; p < PAIRS; p++) {
+                const int j = lane + p * 32;
+                const float x0 = float(static_cast<T>(lo[p] * inv * float(kW[j])));
+                const float x1 = float(static_cast<T>(hi[p] * inv * float(kW[j + HALF])));
+                const float theta = float(pos) / ropeFreqs[j];
+                const float c = cos(theta);
+                const float s = sin(theta);
+                kDst[j] = static_cast<T>(x0 * c - x1 * s);
+                kDst[j + HALF] = static_cast<T>(x0 * s + x1 * c);
+            }
+            """)
+
+    /// Fuses context K RMSNorm+RoPE+transpose AND context V transpose from packed `[n, 2*kvh*d]`.
+    static func kvContextPackedNormRopeTranspose(
+        kvIn: MLXArray, kW: MLXArray, ropeFreqs: MLXArray,
+        start: Int, n: Int, kvh: Int, headDim: Int, eps: Float, dtype: DType
+    ) -> (keys: MLXArray, values: MLXArray)? {
+        guard active, dtype == .bfloat16 || dtype == .float16, headDim % 64 == 0, n > 0 else {
+            return nil
+        }
+        let epsBits = Int(Int32(bitPattern: eps.bitPattern))
+        let posParams = constants.params([Int32(start), 0, 0, 0, 0, 0, 0, 0])
+        let key = LaunchKey(
+            kernel: 210, dtype: dtype, weightType: kW.dtype,
+            a: headDim * 100 + kvh, b: n, c: epsBits)
+        let launch = launches.launch(key) {
+            kvContextPackedNormRopeTransposeKernel.prepare(
+                template: [
+                    ("T", dtype), ("WT", kW.dtype), ("D", headDim), ("KVH", kvh),
+                    ("N", n), ("EPS_BITS", epsBits),
+                ],
+                grid: (n * kvh * 32, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[1, kvh, n, headDim], [1, kvh, n, headDim]],
+                outputDTypes: [dtype, dtype])
+        }
+        let out = launch([kvIn, kW, ropeFreqs, posParams])
+        return (out[0], out[1])
+    }
+
+    private static let swigluPackedKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_swiglu_packed",
+        inputNames: ["gateUp"],
+        outputNames: ["out"],
+        source: """
+            const size_t gid = size_t(thread_position_in_grid.x) * 4;
+            if (gid >= size_t(TOTAL)) return;
+            const size_t row = gid / size_t(I);
+            const size_t col = gid - row * size_t(I);
+            const size_t base = row * size_t(2 * I) + col;
+            const vec<T, 4> g = *reinterpret_cast<const device vec<T, 4>*>(gateUp + base);
+            const vec<T, 4> u = *reinterpret_cast<const device vec<T, 4>*>(gateUp + base + size_t(I));
+            vec<T, 4> o;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 4; i++) {
+                const float gf = float(g[i]);
+                const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gf)));
+                const float sig = gf < 0.0f ? y : 1.0f - y;
+                o[i] = static_cast<T>(gf * sig * float(u[i]));
+            }
+            *reinterpret_cast<device vec<T, 4>*>(out + gid) = o;
+            """)
+
+    static func swigluPacked(_ gateUp: MLXArray) -> MLXArray? {
+        let last = gateUp.dim(-1)
+        let inter = last / 2
+        guard active, gateUp.dtype == .bfloat16 || gateUp.dtype == .float16,
+            last == 2 * inter, inter % 4 == 0, inter > 0, gateUp.size > 0
+        else { return nil }
+        let rows = gateUp.size / last
+        let total = rows * inter
+        let vecs = total / 4
+        var outShape = gateUp.shape
+        outShape[outShape.count - 1] = inter
+        let key = LaunchKey(kernel: 211, dtype: gateUp.dtype, a: rows, b: inter)
+        let launch = launches.launch(key) {
+            swigluPackedKernel.prepare(
+                template: [("T", gateUp.dtype), ("TOTAL", total), ("I", inter)],
+                grid: ((vecs + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[total]], outputDTypes: [gateUp.dtype])
+        }
+        return launch([gateUp.reshaped(rows, last)])[0].reshaped(outShape)
+    }
+
     private static let swigluKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_swiglu",
         inputNames: ["gate", "up"],

@@ -81,7 +81,155 @@ enum Inkling2MoEPrefill {
         return tile.valid ? tile : Tile()
     }()
 
-    /// One expert bank as the kernels read it.
+        // Autotuning runs once per process during untimed model.prepare() on M5 Max NAX.
+        nonisolated(unsafe) static var autotuneCompleted = false
+
+        /// Load-time bit-checked NAX tile autotuner for L = 512 prefill across NVFP4 & MXFP8
+        /// (gate/up and down separately). Only runs when NAX is active and no explicit env tile
+        /// is set. Every candidate must match `defaultTile` 0-ULP bit-for-bit before selection.
+        static func autotune(model: Inkling2Model) {
+            guard active, !hasEnvironmentTile, !autotuneCompleted else { return }
+            autotuneCompleted = true
+            var nvfp4Sample: Inkling2SparseMoE? = nil
+            var mxfp8Sample: Inkling2SparseMoE? = nil
+            for layer in model.model.layers {
+                guard let gateUp = Bank(layer.mlp.experts.gateUp) else { continue }
+                if gateUp.format == .nvfp4 && nvfp4Sample == nil {
+                    nvfp4Sample = layer.mlp
+                } else if gateUp.format == .mxfp8 && mxfp8Sample == nil {
+                    mxfp8Sample = layer.mlp
+                }
+                if nvfp4Sample != nil && mxfp8Sample != nil { break }
+            }
+            let candidates: [Tile] = [
+                defaultTile,
+                Tile(rows: 64, columns: 64, depth: 32, rowGroups: 2, columnGroups: 2, padding: 8),
+                Tile(rows: 64, columns: 128, depth: 32, rowGroups: 2, columnGroups: 4, padding: 8),
+                Tile(rows: 32, columns: 128, depth: 32, rowGroups: 1, columnGroups: 4, padding: 8),
+                Tile(rows: 32, columns: 64, depth: 32, rowGroups: 1, columnGroups: 2, padding: 8),
+                Tile(rows: 32, columns: 64, depth: 64, rowGroups: 2, columnGroups: 2, padding: 16),
+            ]
+            let rows = 512
+            let key = MLXRandom.key(0x4D4F_4550)
+
+            func tunePhase(
+                input: MLXArray, indices: MLXArray, bank: Bank, up: Bool,
+                gateCap: Float, upCap: Float, topK: Int
+            ) -> Tile {
+                let experts = bank.experts
+                let pairs = rows * topK
+                let flatIdx = (indices.dtype == .uint32 ? indices : indices.asType(.uint32))
+                    .reshaped(pairs)
+
+                func runTile(_ tile: Tile) -> MLXArray? {
+                    guard tile.valid,
+                        bank.outputs % tile.columns == 0,
+                        bank.inputs % tile.depth == 0
+                    else { return nil }
+                    let maxT = pairs / tile.rows + min(experts, pairs)
+                    let plan = launches.launch(
+                        Key(
+                            kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK,
+                            rows: rows, tile: tile)
+                    ) {
+                        planKernel.prepare(
+                            template: [("E", experts), ("BM", tile.rows), ("MAXT", maxT)],
+                            grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                            outputShapes: [[maxT * 4], [pairs]], outputDTypes: [.int32, .int32])
+                    }([flatIdx])
+                    let launch = launches.launch(
+                        Key(
+                            kind: up ? 1 : 2, format: bank.formatCode, n: bank.outputs,
+                            k: bank.inputs, experts: experts, topK: topK, rows: rows, tile: tile)
+                    ) {
+                        gemmKernel.prepare(
+                            template: [
+                                ("T", input.dtype), ("FMT", bank.formatCode), ("N", bank.outputs),
+                                ("K", bank.inputs), ("E", experts), ("TOPK", topK),
+                                ("BM", tile.rows), ("BN", tile.columns), ("BK", tile.depth),
+                                ("WM", tile.rowGroups), ("WN", tile.columnGroups),
+                                ("PAD", tile.padding), ("RELAX", true), ("UP", up),
+                            ],
+                            grid: (bank.outputs / tile.columns * tile.threads, maxT, 1),
+                            threadGroup: (tile.threads, 1, 1),
+                            outputShapes: [[pairs, up ? bank.outputs / 2 : bank.outputs]],
+                            outputDTypes: [input.dtype])
+                    }
+                    return launch([
+                        input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
+                        bank.globalScale ?? constants.ones, constants.caps(gateCap, upCap),
+                    ])[0]
+                }
+
+                guard let ref = runTile(defaultTile) else { return defaultTile }
+                eval(ref)
+                var bestTile = defaultTile
+                var bestTime = Double.infinity
+                for tile in candidates {
+                    guard let out = runTile(tile) else { continue }
+                    eval(out)
+                    if tile != defaultTile {
+                        let diff = abs(out.asType(.float32) - ref.asType(.float32)).max()
+                            .item(Float.self)
+                        if diff != 0.0 || diff.isNaN { continue }
+                    }
+                    // Warm 1x then median of 3 timed runs
+                    if let w = runTile(tile) { eval(w) }
+                    var samples: [Double] = []
+                    samples.reserveCapacity(3)
+                    for _ in 0 ..< 3 {
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        if let r = runTile(tile) { eval(r) }
+                        samples.append(CFAbsoluteTimeGetCurrent() - t0)
+                    }
+                    samples.sort()
+                    if samples[1] < bestTime {
+                        bestTime = samples[1]
+                        bestTile = tile
+                    }
+                }
+                return bestTile
+            }
+
+            func tuneSample(_ moe: Inkling2SparseMoE) -> (up: Tile, down: Tile)? {
+                guard let gateUp = Bank(moe.experts.gateUp), let down = Bank(moe.experts.down)
+                else { return nil }
+                let hidden = gateUp.inputs
+                let topK = moe.router.topK
+                let x = MLXRandom.normal([rows, hidden], scale: 0.25, key: key).asType(.bfloat16)
+                // Deterministic pseudo-realistic top-K routing with average ~32 pairs/expert.
+                var ids = [UInt32](repeating: 0, count: rows * topK)
+                for r in 0 ..< rows {
+                    let base = (r * 17) % gateUp.experts
+                    for k in 0 ..< topK {
+                        ids[r * topK + k] = UInt32((base + k * 7) % gateUp.experts)
+                    }
+                }
+                let indices = MLXArray(ids, [rows, topK])
+                eval(x, indices)
+                let upTile = tunePhase(
+                    input: x, indices: indices, bank: gateUp, up: true,
+                    gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, topK: topK)
+                let act = MLXRandom.normal([rows * topK, down.inputs], scale: 0.25, key: key)
+                    .asType(.bfloat16)
+                eval(act)
+                let downTile = tunePhase(
+                    input: act, indices: indices, bank: down, up: false,
+                    gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, topK: topK)
+                return (upTile, downTile)
+            }
+
+            if let s = nvfp4Sample, let tuned = tuneSample(s) {
+                nvfp4AutotunedTile = tuned.up
+                nvfp4DownAutotunedTile = tuned.down
+            }
+            if let s = mxfp8Sample, let tuned = tuneSample(s) {
+                mxfp8AutotunedTile = tuned.up
+                mxfp8DownAutotunedTile = tuned.down
+            }
+        }
+
+        /// One expert bank as the kernels read it.
     struct Bank {
         let format: Inkling2ExpertFormat
         let weight: MLXArray
@@ -1017,16 +1165,27 @@ enum Inkling2MoEPrefill {
                     dst[1] = uint4(p[4], p[5], p[6], p[7]);
                 } else if (FMT == 2) {
                     const float s = u[j].s != 0u ? as_type<float>(u[j].s << 23) : 5.877471754111438e-39f;
-                    vec<T, 4> o[4];
+                    const bool fastScale = u[j].s < 247u;
+                    const float s8 = fastScale ? (s * 256.0f) : 256.0f;
+                    uint p[8];
                     _Pragma("clang loop unroll(full)")
                     for (int q4 = 0; q4 < 4; q4++) {
                         const uint word = q4 == 0 ? u[j].d.x : (q4 == 1 ? u[j].d.y : (q4 == 2 ? u[j].d.z : u[j].d.w));
-                        _Pragma("clang loop unroll(full)")
-                        for (int b = 0; b < 4; b++) o[q4][b] = static_cast<T>(e4m3((word >> (8 * b)) & 255u) * s);
+                        const uint loPair = (word & 0x000000FFu) | ((word & 0x0000FF00u) << 8);
+                        const uint hiPair = ((word >> 16) & 0x000000FFu) | ((word >> 8) & 0x00FF0000u);
+                        const uint h0 = ((loPair & 0x007F007Fu) << 7) | ((loPair & 0x00800080u) << 8);
+                        const uint h1 = ((hiPair & 0x007F007Fu) << 7) | ((hiPair & 0x00800080u) << 8);
+                        float2 v0 = float2(as_type<half2>(h0)) * s8;
+                        float2 v1 = float2(as_type<half2>(h1)) * s8;
+                        if (!fastScale) {
+                            v0 *= s;
+                            v1 *= s;
+                        }
+                        p[q4 * 2 + 0] = pack2(v0.x, v0.y);
+                        p[q4 * 2 + 1] = pack2(v1.x, v1.y);
                     }
-                    threadgroup vec<T, 4>* dv = (threadgroup vec<T, 4>*)dst;
-                    _Pragma("clang loop unroll(full)")
-                    for (int q4 = 0; q4 < 4; q4++) dv[q4] = o[q4];
+                    dst[0] = uint4(p[0], p[1], p[2], p[3]);
+                    dst[1] = uint4(p[4], p[5], p[6], p[7]);
                 } else {
                     dst[0] = u[j].d;
                 }
