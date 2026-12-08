@@ -1,4 +1,3 @@
-// Derived from submission 57fe56e4-8822-4f62-8839-c0750aab7fbc's Inkling2BytesCertified.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Certified-exact greedy token selection over the unembedding.
 import Foundation
 import MLX
