@@ -24,6 +24,8 @@ enum Inkling2StageFusion {
     static let enabled: Bool = envFlag("DARKBLOOM_INKLING2_STAGE_FUSION")
     /// `DARKBLOOM_INKLING2_CONV_PREFILL_STREAM=0` keeps `convolutionKernel`.
     static let convPrefillStreamEnabled: Bool = envFlag("DARKBLOOM_INKLING2_CONV_PREFILL_STREAM")
+    /// `DARKBLOOM_INKLING2_CONV_PREFILL_BT32=0` keeps `BT = 8` in `convolutionPrefillKernel`.
+    static let convPrefillBT32Enabled: Bool = envFlag("DARKBLOOM_INKLING2_CONV_PREFILL_BT32")
     /// `DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE=0` keeps `norm(x).asType(dtype)`.
     static let rmsNormCastFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE")
     /// `DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE=0` keeps separate `messageGate` + `rmsNormCast`.
@@ -88,11 +90,11 @@ enum Inkling2StageFusion {
             ("DIV", bits(sqrt(Float(kernel + 1)))),
         ]
         if convPrefillStreamEnabled, l >= 16, c >= 8, c % 4 == 0, kernel <= 8 {
-            let bt = 8
+            let bt = (convPrefillBT32Enabled && l >= 32) ? 32 : 8
             let chunks = (l + bt - 1) / bt
             let key = Key(
                 kind: 3, types: [x.dtype, module.weight.dtype, other.dtype, outputType],
-                values: [kernel, b, l, c, tailCode, hasPrev ? 1 : 0])
+                values: [kernel, b, l, c, tailCode, hasPrev ? 1 : 0, bt])
             let launch = launches.launch(key) {
                 convolutionPrefillKernel.prepare(
                     template: baseTpl + [("BT", bt)],

@@ -1517,11 +1517,13 @@ enum Inkling2PagedAttentionMetal {
                 const int hr = kvh * GQA + pair % GQA;
                 const float2 f = ink2::sink_factors(m[r], l[r], float(sinks[ink2::io_row<TM>(b, hr, ir, QH, L)]));
                 device T* orow = out + ((size_t)(b * L + ir) * QH + hr) * D;
+                PREFILL_OGATE_PTR_DECL
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
                     vec<T, 4> ov;
                     _Pragma("clang loop unroll(full)")
                     for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    PREFILL_OGATE_APPLY
                     *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
             }
@@ -1677,10 +1679,14 @@ enum Inkling2PagedAttentionMetal {
                 const float2 f =
                     ink2::sink_factors(rm, rl, float(sinks[ink2::io_row<TM>(b, h, i, QH, L)]));
                 device T* orow = out + ((size_t)(b * L + i) * QH + h) * D;
+                SEQ_OGATE_PTR_DECL
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
-                    orow[c * 8 + fc.x] = T(ink2::finish_value(ro[c * 2], f));
-                    orow[c * 8 + fc.x + 1] = T(ink2::finish_value(ro[c * 2 + 1], f));
+                    T v0 = T(ink2::finish_value(ro[c * 2], f));
+                    T v1 = T(ink2::finish_value(ro[c * 2 + 1], f));
+                    SEQ_OGATE_APPLY
+                    orow[c * 8 + fc.x] = v0;
+                    orow[c * 8 + fc.x + 1] = v1;
                 }
             }
         """#
@@ -2253,11 +2259,13 @@ enum Inkling2PagedAttentionMetal {
                 const float2 f = ink2::sink_factors(rm, rl, float(sinks[ink2::io_row<TM>(b, qh_row, qi_row, QH, L)]));
                 threadgroup const float* rop = tg_ro + fc.y * D;
                 device T* orow = out + ((size_t)(b * L + qi_row) * QH + qh_row) * D;
+                SEQ8_OGATE_PTR_DECL
                 _Pragma("clang loop unroll(full)")
                 for (int ci = 0; ci < C_PER_SG; ci++) {
                     const float2 rv = *reinterpret_cast<threadgroup const float2*>(rop + (c_base + ci) * 8 + fc.x);
-                    *reinterpret_cast<device vec<T, 2>*>(orow + (c_base + ci) * 8 + fc.x) =
-                        vec<T, 2>(T(ink2::finish_value(rv.x, f)), T(ink2::finish_value(rv.y, f)));
+                    vec<T, 2> ov(T(ink2::finish_value(rv.x, f)), T(ink2::finish_value(rv.y, f)));
+                    SEQ8_OGATE_APPLY
+                    *reinterpret_cast<device vec<T, 2>*>(orow + (c_base + ci) * 8 + fc.x) = ov;
                 }
             }
         """#
