@@ -58,6 +58,76 @@ struct BaseNAXFrag {
     return short2{fn, fm};
   }
 
+  template <typename T, typename Ptr>
+  METAL_FUNC static constexpr void load_vec4(
+      thread dtype_frag_t<T>& dst,
+      short base,
+      Ptr p) {
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < kElemCols; j++) {
+      dst[base + j] = static_cast<T>(p[j]);
+    }
+  }
+
+  template <typename T, typename U>
+  METAL_FUNC static void load_vec4(
+      thread dtype_frag_t<T>& dst,
+      short base,
+      const device U* p) {
+    if constexpr (
+        (sizeof(U) == 2 || sizeof(U) == 4) && !metal::is_same_v<U, bool>) {
+      if ((reinterpret_cast<uintptr_t>(p) & (sizeof(metal::vec<U, 4>) - 1)) ==
+          0) {
+        const auto v = *reinterpret_cast<const device metal::vec<U, 4>*>(p);
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; j++) {
+          dst[base + j] = static_cast<T>(v[j]);
+        }
+        return;
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < kElemCols; j++) {
+      dst[base + j] = static_cast<T>(p[j]);
+    }
+  }
+
+  template <typename T, typename Ptr>
+  METAL_FUNC static constexpr void store_vec4(
+      const thread dtype_frag_t<T>& src,
+      short base,
+      Ptr p) {
+    using U = pointer_element_t<Ptr>;
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < kElemCols; j++) {
+      p[j] = static_cast<U>(src[base + j]);
+    }
+  }
+
+  template <typename T, typename U>
+  METAL_FUNC static void store_vec4(
+      const thread dtype_frag_t<T>& src,
+      short base,
+      device U* p) {
+    if constexpr (
+        (sizeof(U) == 2 || sizeof(U) == 4) && !metal::is_same_v<U, bool>) {
+      if ((reinterpret_cast<uintptr_t>(p) & (sizeof(metal::vec<U, 4>) - 1)) ==
+          0) {
+        const metal::vec<U, 4> v(
+            static_cast<U>(src[base + 0]),
+            static_cast<U>(src[base + 1]),
+            static_cast<U>(src[base + 2]),
+            static_cast<U>(src[base + 3]));
+        *reinterpret_cast<device metal::vec<U, 4>*>(p) = v;
+        return;
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < kElemCols; j++) {
+      p[j] = static_cast<U>(src[base + j]);
+    }
+  }
+
   template <
       typename T,
       typename SrcPtrType,
@@ -80,7 +150,9 @@ struct BaseNAXFrag {
       const auto r = off_x + i * kElemRowsJump;
       const auto c = off_y;
 
-      if constexpr (metal::is_same_v<StrY, Int<1>>) {
+      if constexpr (metal::is_same_v<StrY, Int<1>> && kElemCols == 4) {
+        load_vec4<T>(dst, i * kElemCols, &src[r * str_x + c]);
+      } else if constexpr (metal::is_same_v<StrY, Int<1>>) {
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < kElemCols; j++) {
           dst[i * kElemCols + j] = static_cast<T>(src[r * str_x + c + j]);
@@ -206,7 +278,9 @@ struct BaseNAXFrag {
       const auto r = off_x + i * kElemRowsJump;
       const auto c = off_y;
 
-      if constexpr (metal::is_same_v<StrY, Int<1>>) {
+      if constexpr (metal::is_same_v<StrY, Int<1>> && kElemCols == 4) {
+        store_vec4<T>(src, i * kElemCols, &dst[r * str_x + c]);
+      } else if constexpr (metal::is_same_v<StrY, Int<1>>) {
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < kElemCols; j++) {
           dst[r * str_x + c + j] = static_cast<U>(src[i * kElemCols + j]);
