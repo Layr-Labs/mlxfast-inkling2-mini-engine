@@ -860,8 +860,7 @@ public final class Inkling2DSparkModel: Module {
             kOut[oBase + i + HALF] = static_cast<bfloat16_t>(n1 * s + n2 * c);
             """)
 
-    /// Fused FlashDecoding Stage 1 (`B = 1`, `BLOCK = 8`, `D = 128`): zero-alloca / zero-spill
-    /// (streams L1-resident Q, bf16 `tgV`/`tgP` for 2x MMA throughput & < 11 KB TG mem, scalar `o0..o15`).
+    /// Full-block drafter attention. Shares K/V tiles and keeps the online softmax in MMA fragment order.
     private static let sdpaPartKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_sdpa_part",
         inputNames: ["q", "ctxK", "ctxV", "blkK", "blkV", "meta"],
@@ -877,21 +876,18 @@ public final class Inkling2DSparkModel: Module {
         const int tStart = int(sp) * chunk, tEnd = min(totalT, tStart + chunk);
         const float scale = rsqrt(float(D));
         const int fm = ((int(lane) / 4) & 4) + ((int(lane) / 2) % 4);
-        threadgroup bfloat16_t tgK[BK * D], tgV[BK * D], tgP[GQA * BLOCK * BK];
-        threadgroup float tgS[GQA * BLOCK * BK], tgM[GQA * BLOCK], tgL[GQA * BLOCK], tgAlpha[GQA * BLOCK];
-        if (lane < uint(BLOCK)) { tgM[sg * BLOCK + lane] = -INFINITY; tgL[sg * BLOCK + lane] = 0.0f; }
+        const int col = ((int(lane) / 4) & 2) * 2 + (int(lane) % 2) * 2;
+        threadgroup bfloat16_t tgK[BK * D], tgV[BK * D];
+        float rowMax = -INFINITY, rowSum = 0.0f;
         const device bfloat16_t* qPtr = q + size_t(qh) * BLOCK * D;
         #define OINIT(k) simdgroup_float8x8 o##k = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         OINIT(0) OINIT(1) OINIT(2) OINIT(3) OINIT(4) OINIT(5) OINIT(6) OINIT(7)
         OINIT(8) OINIT(9) OINIT(10) OINIT(11) OINIT(12) OINIT(13) OINIT(14) OINIT(15)
         #undef OINIT
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         const device bfloat16_t* ctxKHead = ctxK + size_t(kvh) * cap * D;
         const device bfloat16_t* ctxVHead = ctxV + size_t(kvh) * cap * D;
         const device bfloat16_t* blkKHead = blkK + size_t(kvh) * BLOCK * D;
         const device bfloat16_t* blkVHead = blkV + size_t(kvh) * BLOCK * D;
-        threadgroup float* myS = tgS + sg * BLOCK * BK;
-        threadgroup bfloat16_t* myP = tgP + sg * BLOCK * BK;
         for (int t0 = tStart; t0 < tEnd; t0 += BK) {
             const int tileLen = min(BK, tEnd - t0);
             for (int idx = int(tid); idx < BK * (D / 8); idx += GQA * 32) {
@@ -917,36 +913,35 @@ public final class Inkling2DSparkModel: Module {
                 simdgroup_multiply_accumulate(s0, qm, k0, s0);
                 simdgroup_multiply_accumulate(s1, qm, k1, s1);
             }
-            simdgroup_store(s0, myS, BK); simdgroup_store(s1, myS + 8, BK);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            const uint row = lane >> 2;
-            const int c0 = int((lane & 3u) << 2);
-            const float sv0 = (c0 + 0 < tileLen) ? (myS[row * BK + c0 + 0] * scale) : -INFINITY;
-            const float sv1 = (c0 + 1 < tileLen) ? (myS[row * BK + c0 + 1] * scale) : -INFINITY;
-            const float sv2 = (c0 + 2 < tileLen) ? (myS[row * BK + c0 + 2] * scale) : -INFINITY;
-            const float sv3 = (c0 + 3 < tileLen) ? (myS[row * BK + c0 + 3] * scale) : -INFINITY;
-            float rmax = max(max(sv0, sv1), max(sv2, sv3));
-            rmax = max(rmax, simd_shuffle_xor(rmax, 1)); rmax = max(rmax, simd_shuffle_xor(rmax, 2));
-            const float mOld = tgM[sg * BLOCK + row], mNew = max(mOld, rmax);
-            const float alpha = (mOld == -INFINITY || !isfinite(mNew)) ? 0.0f : exp(mOld - mNew);
-            const bool okM = isfinite(mNew);
-            const float pv0 = (c0 + 0 < tileLen && okM) ? exp(sv0 - mNew) : 0.0f;
-            const float pv1 = (c0 + 1 < tileLen && okM) ? exp(sv1 - mNew) : 0.0f;
-            const float pv2 = (c0 + 2 < tileLen && okM) ? exp(sv2 - mNew) : 0.0f;
-            const float pv3 = (c0 + 3 < tileLen && okM) ? exp(sv3 - mNew) : 0.0f;
-            myP[row * BK + c0 + 0] = static_cast<bfloat16_t>(pv0); myP[row * BK + c0 + 1] = static_cast<bfloat16_t>(pv1);
-            myP[row * BK + c0 + 2] = static_cast<bfloat16_t>(pv2); myP[row * BK + c0 + 3] = static_cast<bfloat16_t>(pv3);
-            float rsum = (pv0 + pv1) + (pv2 + pv3);
-            rsum += simd_shuffle_xor(rsum, 1); rsum += simd_shuffle_xor(rsum, 2);
-            if ((lane & 3u) == 0u) {
-                tgM[sg * BLOCK + row] = mNew; tgL[sg * BLOCK + row] = tgL[sg * BLOCK + row] * alpha + rsum;
-                tgAlpha[sg * BLOCK + row] = alpha;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            const float aL = tgAlpha[sg * BLOCK + fm];
+            // Each lane owns two adjacent columns in each 8x8 fragment.
+            // XOR 1 joins adjacent pairs. XOR 8 joins the two four-column groups in the same row.
+            const float s00 = col < tileLen ? s0.thread_elements()[0] * scale : -INFINITY;
+            const float s01 = col + 1 < tileLen ? s0.thread_elements()[1] * scale : -INFINITY;
+            const float s10 = col + 8 < tileLen ? s1.thread_elements()[0] * scale : -INFINITY;
+            const float s11 = col + 9 < tileLen ? s1.thread_elements()[1] * scale : -INFINITY;
+            float tileMax = max(max(s00, s01), max(s10, s11));
+            tileMax = max(tileMax, simd_shuffle_xor(tileMax, 1));
+            tileMax = max(tileMax, simd_shuffle_xor(tileMax, 8));
+            const float nextMax = max(rowMax, tileMax);
+            const bool finiteMax = isfinite(nextMax);
+            const float alpha = (rowMax == -INFINITY || !finiteMax) ? 0.0f : exp(rowMax - nextMax);
+            const float p00 = col < tileLen && finiteMax ? exp(s00 - nextMax) : 0.0f;
+            const float p01 = col + 1 < tileLen && finiteMax ? exp(s01 - nextMax) : 0.0f;
+            const float p10 = col + 8 < tileLen && finiteMax ? exp(s10 - nextMax) : 0.0f;
+            const float p11 = col + 9 < tileLen && finiteMax ? exp(s11 - nextMax) : 0.0f;
+            float leftSum = p00 + p01, rightSum = p10 + p11;
+            leftSum += simd_shuffle_xor(leftSum, 1);
+            rightSum += simd_shuffle_xor(rightSum, 1);
+            leftSum += simd_shuffle_xor(leftSum, 8);
+            rightSum += simd_shuffle_xor(rightSum, 8);
+            rowSum = rowSum * alpha + (leftSum + rightSum);
+            rowMax = nextMax;
             simdgroup_matrix<bfloat16_t, 8, 8> p0, p1, v0, v1;
-            simdgroup_load(p0, myP, BK); simdgroup_load(p1, myP + 8, BK);
-            #define SACC(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
+            p0.thread_elements()[0] = static_cast<bfloat16_t>(p00);
+            p0.thread_elements()[1] = static_cast<bfloat16_t>(p01);
+            p1.thread_elements()[0] = static_cast<bfloat16_t>(p10);
+            p1.thread_elements()[1] = static_cast<bfloat16_t>(p11);
+            #define SACC(oi, ci) oi.thread_elements()[0] *= alpha; oi.thread_elements()[1] *= alpha; \
                 simdgroup_load(v0, tgV + (ci) * 8, D); simdgroup_load(v1, tgV + 8 * D + (ci) * 8, D); \
                 simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi);
             SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
@@ -959,9 +954,9 @@ public final class Inkling2DSparkModel: Module {
         OST(o0,0) OST(o1,1) OST(o2,2) OST(o3,3) OST(o4,4) OST(o5,5) OST(o6,6) OST(o7,7)
         OST(o8,8) OST(o9,9) OST(o10,10) OST(o11,11) OST(o12,12) OST(o13,13) OST(o14,14) OST(o15,15)
         #undef OST
-        if (lane < uint(BLOCK)) {
-            const size_t sIdx = size_t(qh * uint(SPLIT_K) + sp) * BLOCK + lane;
-            pMax[sIdx] = tgM[sg * BLOCK + lane]; pSum[sIdx] = tgL[sg * BLOCK + lane];
+        if (col == 0) {
+            const size_t sIdx = size_t(qh * uint(SPLIT_K) + sp) * BLOCK + fm;
+            pMax[sIdx] = rowMax; pSum[sIdx] = rowSum;
         }
         """,
         header: metalHeader)
