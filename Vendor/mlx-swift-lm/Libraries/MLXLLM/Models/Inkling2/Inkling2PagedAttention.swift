@@ -495,10 +495,14 @@ public enum Inkling2PagedAttention {
         // partition); the sequential and prefill kernels one.
         let passPSUB = pass == .split || pass == .fused ? psub : 1
         let threads = 32 * blocks * passPSUB
+        let stagePromptKeys = pass == .prefill && stagedPromptKeysEnabled && qpt == 16
+            && b == 1 && tokenMajor && dtype == .bfloat16 && headDim == 128 && gqa == 3
+            && l % 32 == 0 && (plan.window ?? l) >= l
+            && plan.rows.allSatisfy { $0.queryStart == 0 && $0.base == 0 }
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
-            write: write, psub: passPSUB)
+            write: write, psub: passPSUB, stagePromptKeys: stagePromptKeys)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -852,6 +856,9 @@ public enum Inkling2PagedAttention {
     /// Queries per prefill threadgroup (16 x GQA rows, three simdgroups at GQA 3).
     static let prefillQueriesPerThreadgroup = 16
 
+    private static let stagedPromptKeysEnabled =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_STAGE_KEYS"] ?? "1") == "1"
+
     /// Everything a kernel's source and template depend on.
     struct Variant: Hashable {
         let dtype: DType
@@ -867,6 +874,7 @@ public enum Inkling2PagedAttention {
         /// Simdgroups per block of the split family: 2 take a partition's two
         /// halves in parallel, 1 takes them in order. Same bits.
         var psub: Int = 1
+        var stagePromptKeys: Bool = false
 
         /// The merge pass depends on the dtype, head dim and layout only.
         var mergeVariant: Variant {
@@ -890,6 +898,7 @@ public enum Inkling2PagedAttention {
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
+                    ("STAGE_PROMPT_KEYS", stagePromptKeys),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -913,6 +922,7 @@ public enum Inkling2PagedAttention {
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
+                    + (stagePromptKeys ? "_stagedkeys" : "")
             }
         }
     }

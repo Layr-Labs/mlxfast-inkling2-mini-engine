@@ -1068,6 +1068,11 @@ enum Inkling2PagedAttentionMetal {
     static let prefillBody = #"""
             constexpr int NF = D / 16;          // dim fragments
             constexpr int BK = 32;              // keys per tile
+            constexpr int KVEC = D / 4, KPITCH = KVEC + 2;
+            static_assert(!STAGE_PROMPT_KEYS || (QPT == 16 && NS == 3 && GQA == 3 && TM
+                && S == 16 && D == 128 && sizeof(T) == 2), "staged prompt keys need full QPT16 tiles");
+            static_assert(!STAGE_PROMPT_KEYS || (NS * 16 * 48 * sizeof(float)
+                + BK * KPITCH * sizeof(vec<T, 4>) <= 32 * 1024), "prefill scratch exceeds 32 KiB");
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tid = thread_position_in_threadgroup.x;
@@ -1101,7 +1106,7 @@ enum Inkling2PagedAttentionMetal {
                     pages, tid);
             }
             const int pair0 = (int)sg * 16;
-            if (pair0 >= pairs) return;
+            if (!STAGE_PROMPT_KEYS && pair0 >= pairs) return;
             const short2 fc = na::coord(lane);
             // Compact per-thread row indices (streams Q/rel from L1 instead of holding qf[NF] across loop).
             uint qrow[2];
@@ -1130,14 +1135,26 @@ enum Inkling2PagedAttentionMetal {
             float l[2] = {0.0f, 0.0f};
             threadgroup float scratch_all[NS * 16 * 48];
             threadgroup float* scratch = scratch_all + sg * 16 * 48;
+            threadgroup vec<T, 4> staged_keys[STAGE_PROMPT_KEYS ? BK * KPITCH : 1];
             const device int32_t* table = tables + (size_t)b * maxp;
             const size_t head = (size_t)kvh * S * D;
             const int dense_stride = TM ? KVH * D : D;
             const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
-            const int k_beg = (kmin / BK) * BK;
+            // The fresh short prompt has no window eviction, and each 16-query
+            // group is inside one 32-key tile. Every simdgroup visits the same
+            // tiles and reaches both threadgroup barriers.
+            const int k_beg = STAGE_PROMPT_KEYS ? 0 : (kmin / BK) * BK;
+            const int last_key = STAGE_PROMPT_KEYS ? (i0 / BK) * BK : qlast;
             uint pg_cur = (tlen > 0u) ? ((uint(k_beg) / uint(S)) % tlen) : 0u;
-            for (int k0 = k_beg; k0 <= qlast; k0 += BK) {
+            for (int k0 = k_beg; k0 <= last_key; k0 += BK) {
+                if constexpr (STAGE_PROMPT_KEYS) {
+                    for (int i = int(tid); i < BK * KVEC; i += 32 * NS) {
+                        const int row = i / KVEC, col = i % KVEC;
+                        const size_t src = size_t(k0 + row) * dense_stride + col * 4;
+                        staged_keys[row * KPITCH + col] = *reinterpret_cast<const device vec<T, 4>*>(kn + src);
+                    }
+                }
                 const uint pg_next = (pg_cur + 1u < tlen) ? (pg_cur + 1u) : 0u;
                 const bool interior = k0 >= kall_lo && k0 >= base && k0 + BK - 1 <= kall_hi;
                 // Relative bias FIRST (disjoint register lifetime from QK scores s0/s1; skips dead bi==0 half).
@@ -1187,8 +1204,11 @@ enum Inkling2PagedAttentionMetal {
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
+                if constexpr (STAGE_PROMPT_KEYS) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
                 // S = Q K^T over 32 keys (uniform page bases, zero inner-loop divisions, hoisted uniform_kv).
-                const bool fast_dense = (k0 >= max(kmin, qstart) && k0 + BK - 1 < qstart + L);
+                const bool fast_dense = STAGE_PROMPT_KEYS || (k0 >= max(kmin, qstart) && k0 + BK - 1 < qstart + L);
                 const bool fast_cached = (!fast_dense && k0 >= kmin && k0 + BK - 1 < qstart);
                 int ea = 0, eb = 0;
                 const device T* kpg0;
@@ -1217,8 +1237,11 @@ enum Inkling2PagedAttentionMetal {
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
                             const vec<T, 4> qv = (qpos[r] >= 0) ? *reinterpret_cast<const device vec<T, 4>*>(q + (size_t)qrow[r] * D + co + fc.x) : vec<T, 4>(0);
-                            const vec<T, 4> x = *reinterpret_cast<const device vec<T, 4>*>(kp0 + r * s8 + co);
-                            const vec<T, 4> y = *reinterpret_cast<const device vec<T, 4>*>(kp2 + r * s8 + co);
+                            const int kr = fc.y + r * 8, kc = (co + fc.x) / 4;
+                            const vec<T, 4> x = STAGE_PROMPT_KEYS ? staged_keys[kr * KPITCH + kc]
+                                : *reinterpret_cast<const device vec<T, 4>*>(kp0 + r * s8 + co);
+                            const vec<T, 4> y = STAGE_PROMPT_KEYS ? staged_keys[(16 + kr) * KPITCH + kc]
+                                : *reinterpret_cast<const device vec<T, 4>*>(kp2 + r * s8 + co);
                             _Pragma("clang loop unroll(full)")
                             for (int e = 0; e < 4; e++) { qc[r * 4 + e] = qv[e]; ka[r * 4 + e] = x[e]; kb[r * 4 + e] = y[e]; }
                         }
@@ -1368,6 +1391,9 @@ enum Inkling2PagedAttentionMetal {
                             na::mma<float, float, T, false>(o[c], o[c + 1], kh == 0 ? s0 : s1, va, vb);
                         }
                     }
+                }
+                if (STAGE_PROMPT_KEYS && k0 < last_key) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
                 pg_cur = (pg_next + 1u < tlen) ? (pg_next + 1u) : 0u;
             }
