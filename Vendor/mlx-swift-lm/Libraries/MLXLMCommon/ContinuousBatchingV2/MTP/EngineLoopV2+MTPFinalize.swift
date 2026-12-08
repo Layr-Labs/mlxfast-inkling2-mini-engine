@@ -124,6 +124,8 @@ extension EngineLoopV2 {
     ) -> Bool {
         let batch = rows.count
         guard CBv2MTPPrelaunchedDraft.enabled, batch > 0,
+            !(batch == 1 && mtp.verifyPrefixDrafter?.hasPreparedVerifyPrefix(
+                requestState: rows[0].state) == true),
             batch <= mtp.config.maxSpeculativeBatch,
             let fixedBaseDepth = mtp.config.fixedDraftTokens, fixedBaseDepth > 0,
             mtp.speculativeRoundsSuppression == nil, mtp.planDepthLimitForTesting == nil,

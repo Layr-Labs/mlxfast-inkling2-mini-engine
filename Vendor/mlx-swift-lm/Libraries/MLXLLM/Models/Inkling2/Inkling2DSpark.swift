@@ -1210,7 +1210,7 @@ public final class Inkling2DSparkModel: Module {
             "partVal", "partIdx", "unembedding", "hiddenRow", "foldWeight", "latent", "foldBias",
             "tokenMap",
         ],
-        outputNames: ["token"],
+        outputNames: ["token", "gap"],
         source: """
         constexpr int NSG = 16, THREADS = 512, ITEMS = (M + THREADS - 1) / THREADS;
         constexpr int K_LIM = K_TOP < M ? K_TOP : M;
@@ -1265,7 +1265,7 @@ public final class Inkling2DSparkModel: Module {
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sgBestVal = -INFINITY;
+        float sgBestVal = -INFINITY, sgSecond = -INFINITY;
         uint sgBestIdx = 0xFFFFFFFFu;
         for (int k = int(sg); k < K_LIM; k += NSG) {
             const uint tok = candTok[k];
@@ -1285,11 +1285,19 @@ public final class Inkling2DSparkModel: Module {
                 acc += dot(fw0, l0) + dot(fw1, l1);
             }
             const float score = simd_sum(acc) + float(foldBias[tok]);
-            if (lane == 0u && dspark_better(score, tok, sgBestVal, sgBestIdx)) {
-                sgBestVal = score; sgBestIdx = tok;
+            if (lane == 0u) {
+                if (dspark_better(score, tok, sgBestVal, sgBestIdx)) {
+                    if constexpr (CONFIDENCE) sgSecond = sgBestVal;
+                    sgBestVal = score; sgBestIdx = tok;
+                } else if constexpr (CONFIDENCE) {
+                    sgSecond = max(sgSecond, score);
+                }
             }
         }
-        if (lane == 0u) { smVal[0][sg] = sgBestVal; smIdx[0][sg] = sgBestIdx; }
+        if (lane == 0u) {
+            smVal[0][sg] = sgBestVal; smIdx[0][sg] = sgBestIdx;
+            if constexpr (CONFIDENCE) smVal[1][sg] = sgSecond;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             float gv = (lane < uint(NSG)) ? smVal[0][lane] : -INFINITY;
@@ -1299,7 +1307,17 @@ public final class Inkling2DSparkModel: Module {
                 const float ov = simd_shuffle_xor(gv, d); const uint oi = simd_shuffle_xor(gi, d);
                 if (dspark_better(ov, oi, gv, gi)) { gv = ov; gi = oi; }
             }
-            if (lane == 0u) token[b] = int(gi == 0xFFFFFFFFu ? (HAS_MAP ? tokenMap[0] : 0u) : gi);
+            float margin = INFINITY;
+            if constexpr (CONFIDENCE) {
+                const uint winner = simd_broadcast_first(gi);
+                const float runner = simd_max(lane < uint(NSG)
+                    ? (smIdx[0][lane] == winner ? smVal[1][lane] : smVal[0][lane]) : -INFINITY);
+                if (isfinite(gv) && isfinite(runner)) margin = gv - runner;
+            }
+            if (lane == 0u) {
+                token[b] = int(gi == 0xFFFFFFFFu ? (HAS_MAP ? tokenMap[0] : 0u) : gi);
+                gap[b] = margin;
+            }
         }
         """,
         header: metalHeader)
@@ -2054,6 +2072,14 @@ public final class Inkling2DSparkModel: Module {
         base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead,
         hiddenRow: MLXArray? = nil, shortlist: Inkling2DSparkShortlist? = nil
     ) -> MLXArray {
+        draftGreedySelection(base: base, latent: latent, head: head, hiddenRow: hiddenRow,
+            shortlist: shortlist, confidence: false).0
+    }
+
+    func draftGreedySelection(
+        base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead,
+        hiddenRow: MLXArray?, shortlist: Inkling2DSparkShortlist?, confidence: Bool
+    ) -> (MLXArray, MLXArray?) {
         let c = configuration
         if Self.fusedKernelsEnabled, c.markovRank == 256,
             base.dtype == .bfloat16, latent.dtype == .bfloat16
@@ -2070,7 +2096,7 @@ public final class Inkling2DSparkModel: Module {
             let hasMap: Bool
             if let shortlist {
                 guard shortlist.foldBias.dtype == .bfloat16, nPad >= shortlist.count else {
-                    return shortlist.draftTokens(base: base, latent: latent)
+                    return (shortlist.draftTokens(base: base, latent: latent), nil)
                 }
                 vocabCount = shortlist.count
                 groups = vocabCount >= 8192 ? 256 : max(1, (vocabCount + 31) / 32)
@@ -2096,12 +2122,12 @@ public final class Inkling2DSparkModel: Module {
                     sInput = head.foldBias
                     bInput = head.foldBias
                 } else {
-                    return argMax(draftLogits(base: base, latent: latent, head: head), axis: -1)
-                        .asType(.int32)
+                    return (argMax(draftLogits(base: base, latent: latent, head: head), axis: -1)
+                        .asType(.int32), nil)
                 }
             } else {
-                return argMax(draftLogits(base: base, latent: latent, head: head), axis: -1)
-                    .asType(.int32)
+                return (argMax(draftLogits(base: base, latent: latent, head: head), axis: -1)
+                    .asType(.int32), nil)
             }
             let topK = Self.topKRefine
             if topK > 0, Self.dsparkBaseBits < 16, let hiddenRow,
@@ -2124,7 +2150,7 @@ public final class Inkling2DSparkModel: Module {
                     grid: (batch * groups * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[batch * totalCands], [batch * totalCands]],
                     outputDTypes: [.float32, .uint32])
-                return Self.exactTopKArgmaxKernel(
+                let result = Self.exactTopKArgmaxKernel(
                     [
                         part[0], part[1], head.unembedding, hiddenRow,
                         head.foldWeight, latent, head.foldBias,
@@ -2132,10 +2158,11 @@ public final class Inkling2DSparkModel: Module {
                     ],
                     template: [
                         ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)),
-                        ("HAS_MAP", hasMap),
+                        ("HAS_MAP", hasMap), ("CONFIDENCE", confidence),
                     ],
                     grid: (batch * 512, 1, 1), threadGroup: (512, 1, 1),
-                    outputShapes: [[batch]], outputDTypes: [.int32])[0]
+                    outputShapes: [[batch], [batch]], outputDTypes: [.int32, .float32])
+                return (result[0], confidence ? result[1] : nil)
             }
             let part = Self.foldArgmaxPartKernel(
                 [base, latent, biasInput, wInput, sInput, bInput],
@@ -2146,16 +2173,16 @@ public final class Inkling2DSparkModel: Module {
                 grid: (batch * groups * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[batch * groups], [batch * groups]],
                 outputDTypes: [.float32, .uint32])
-            return Self.foldArgmaxFinalKernel(
+            return (Self.foldArgmaxFinalKernel(
                 [part[0], part[1], shortlist?.rows ?? part[1]],
                 template: [("GROUPS", groups), ("HAS_MAP", hasMap)],
                 grid: (batch * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[batch]], outputDTypes: [.int32])[0]
+                outputShapes: [[batch]], outputDTypes: [.int32])[0], nil)
         }
         if let shortlist {
-            return shortlist.draftTokens(base: base, latent: latent)
+            return (shortlist.draftTokens(base: base, latent: latent), nil)
         }
-        return argMax(draftLogits(base: base, latent: latent, head: head), axis: -1).asType(.int32)
+        return (argMax(draftLogits(base: base, latent: latent, head: head), axis: -1).asType(.int32), nil)
     }
 
     /// Greedy draft ids [B] int32 of Markov step `step`: shortlist-accelerated approximate + exact

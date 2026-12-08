@@ -486,6 +486,13 @@ public protocol CBv2MTPBatchedBlockDrafter: CBv2MTPRequestStatefulDrafter {
     ) -> MLXArray
 }
 
+/// A post-verify block can recommend consuming just its first draft.
+public protocol CBv2MTPVerifyPrefixRecommending: CBv2MTPRequestStatefulDrafter {
+    var recommendsVerifyPrefix: Bool { get }
+    func hasPreparedVerifyPrefix(requestState: any CBv2MTPRequestState) -> Bool
+    func prefersOneDraft(requestState: any CBv2MTPRequestState) -> Bool
+}
+
 /// Optional post-verify device-outcome speculation for request-stateful drafters.
 /// Right after a round's verify graph is submitted, the drafter can enqueue the
 /// next round's draft directly behind the verify on the GPU using device-computed

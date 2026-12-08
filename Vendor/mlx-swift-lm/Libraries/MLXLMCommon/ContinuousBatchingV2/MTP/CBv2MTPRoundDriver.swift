@@ -923,6 +923,19 @@ final class CBv2MTPRoundDriver {
             && usesRequestStatefulDrafter && config.fixedDraftTokens == nil
     }
 
+    var verifyPrefixDrafter: (any CBv2MTPVerifyPrefixRecommending)? {
+        guard config.fixedDraftTokens == 2, !usesFastAdaptiveDepth,
+            let provider = drafter as? any CBv2MTPVerifyPrefixRecommending,
+            provider.recommendsVerifyPrefix
+        else { return nil }
+        return provider
+    }
+
+    func prefersOneDraft(for id: CBv2RequestID) -> Bool {
+        guard let provider = verifyPrefixDrafter, let state = assistantStates[id] else { return false }
+        return provider.prefersOneDraft(requestState: state)
+    }
+
     /// Opt-in zero-sync fast-adapting cost-curve depth selector. Operates when
     /// `usesMarginalPolicy` is off (so the certified verify head stays enabled
     /// and zero `cbv2TopTwoRows` host syncs occur) and `maxDraftTokens >= 2`.
