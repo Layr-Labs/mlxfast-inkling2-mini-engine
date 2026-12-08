@@ -2079,7 +2079,12 @@ for (int r = 0; r < ROWS; r++) {
                 if (e < H) {
                     const T xv = static_cast<T>(float(nw0[e]) * (mv[i] * nscale));
                     xs[e] = xv;
-                    if (writer) mlpOut[rH + e] = xv;
+                    if (writer) {
+                        const int dstE = PERM_OUT
+                            ? ((e & ~31) | (((e >> 1) & 3) << 3) | (((e >> 3) & 3) << 1) | (e & 1))
+                            : e;
+                        mlpOut[rH + dstE] = xv;
+                    }
                 }
             }
             """
@@ -2149,7 +2154,12 @@ for (int r = 0; r < ROWS; r++) {
                 if (e < H) {
                     const T xv = static_cast<T>(float(nw[e]) * (vs[i] * scale));
                     xs[e] = xv;
-                    if (writer) mlpOut[rH + e] = xv;
+                    if (writer) {
+                        const int dstE = PERM_OUT
+                            ? ((e & ~31) | (((e >> 1) & 3) << 3) | (((e >> 3) & 3) << 1) | (e & 1))
+                            : e;
+                        mlpOut[rH + dstE] = xv;
+                    }
                 }
             }
             """ + "\n" + fusedRouterTail,
@@ -2890,7 +2900,7 @@ extension Inkling2Kernels {
         blocks: [MLXArray], queries: MLXArray?, norm: MLXArray, router: Inkling2Router, routerWeight w: MLXArray,
         eps: Float, dtype: DType, rows: Int, hidden: Int, capture: Bool,
         flatWeight: MLXArray, convKernel ks: Int, epsParams: MLXArray, tokensParams: MLXArray,
-        launchCache: LocalLaunchCache
+        permOut: Bool = false, launchCache: LocalLaunchCache
     ) -> (mlpInput: MLXArray, residual: MLXArray, postAttnState: MLXArray,
           indices: MLXArray, weights: MLXArray, selection: MLXArray)?
     {
@@ -2909,14 +2919,14 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
-            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot
+            + (convolved.tokens == 1 ? 8 : 0) + (permOut ? 16 : 0) + 32 * slot
         key.e = ks + 100 * experts
         let launch = launchCache.launch(key) {
             mixConvNormRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
-                    ("BOUNDARY", convolved.boundary), ("CAP", capture),
+                    ("BOUNDARY", convolved.boundary), ("CAP", capture), ("PERM_OUT", permOut),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
                 ],
                 grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
@@ -2946,7 +2956,7 @@ extension Inkling2Kernels {
         router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
         dtype: DType, rows: Int, hidden: Int,
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)?,
-        epsParams: MLXArray, launchCache: LocalLaunchCache
+        epsParams: MLXArray, permOut: Bool = false, launchCache: LocalLaunchCache
     ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
     {
         guard fusedMlpRouterEnabled, gateTailCoalescedEnabled, gateTailSharedEnabled,
@@ -2986,11 +2996,11 @@ extension Inkling2Kernels {
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot
+        rkey.d = (permOut ? 1 : 0) + 2 * slot
         let launch = launchCache.launch(rkey) {
             gateTailScaleRouterKernel.prepare(
                 template: [
-                    ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
+                    ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("PERM_OUT", permOut),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
                 ],
                 grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
@@ -3336,6 +3346,11 @@ extension Inkling2Kernels {
         let residual: MLXArray, postAttnState: MLXArray, mlpInput: MLXArray
         var mlpTail: [MLXArray]?
         var fusedRoute: (indices: MLXArray, weights: MLXArray, selection: MLXArray)?
+        var mlpInputPermuted = false
+        let allowPermIn = Inkling2Diagnostics.section == nil
+            && canPermuteGateUpInput(
+                rows: rows, topK: router.topK, hidden: h, dtype: dtype,
+                gateUp: prep.gateUp, down: prep.downBank)
         if let mlpGate, let msg {
             let postDown = rowMixDown(partial: nil, convolved: postConv, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                 gates: [mlpGate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
@@ -3353,9 +3368,10 @@ extension Inkling2Kernels {
                 hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norm: prep.mlpNorms[0],
                 router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
-                epsParams: prep.mlpEpsParams, launchCache: lc)
+                epsParams: prep.mlpEpsParams, permOut: allowPermIn, launchCache: lc)
             {
                 mlpInput = fr.mlpInput
+                mlpInputPermuted = allowPermIn
                 fusedRoute = (fr.indices, fr.weights, fr.selection)
             } else if !(rows == 1 && routerTailOnLoad), let flatMlp = messageGatesFlatAndScale(
                 [mlpGate], pre: postDown == nil ? post[0] : nil, down: postDown?[1],
@@ -3378,9 +3394,11 @@ extension Inkling2Kernels {
             router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
             dtype: dtype, rows: rows, hidden: h, capture: capture,
             flatWeight: prep.postAttnConvFlat, convKernel: convKernel,
-            epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams, launchCache: lc)
+            epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams,
+            permOut: allowPermIn, launchCache: lc)
         {
             mlpInput = fr.mlpInput; residual = fr.residual; postAttnState = fr.postAttnState
+            mlpInputPermuted = allowPermIn
             fusedRoute = (fr.indices, fr.weights, fr.selection)
             if engine == nil { state.setConvState(slot: slot, .postAttention, postAttnState, input: projected.reshaped(b, l, h)) }
         } else {
@@ -3412,7 +3430,7 @@ extension Inkling2Kernels {
         }
         Inkling2Diagnostics.routerIndices?(indices); Inkling2Diagnostics.routerSelection?(selection)
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
-        guard let expertOutputs = expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
+        guard let expertOutputs = expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap, permInput: mlpInputPermuted)
         else { preconditionFailure("Inkling2 fused layer: experts not covered") }
 
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)

@@ -518,6 +518,14 @@ public final class Inkling2DSparkModel: Module {
     static let gruQ8Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_GRU_Q8")
     /// Fused 3-layer batched native-BF16 prefill `contextKV` (`DARKBLOOM_INKLING2_DSPARK_PREFILL_CTX_FUSED`, default ON).
     static let fusedPrefillCtxEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREFILL_CTX_FUSED")
+    /// Minimum `qRows` to use MMA `sdpaPartKernel` on the trimmed final layer
+    /// (`DARKBLOOM_INKLING2_DSPARK_TRIM_MMA_MIN`, default 4 so `qRows <= 3` uses zero-TG direct-KV `sdpaPartTrimKernel`).
+    static let trimMMAMin: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_TRIM_MMA_MIN"],
+            let v = Int(raw)
+        else { return 4 }
+        return max(1, min(v, 8))
+    }()
 
     // MARK: Custom Metal kernels
 
@@ -3537,7 +3545,7 @@ public final class Inkling2DSparkModel: Module {
             let meta = contextMetas?[index] ?? MLXArray([Int32(ctx.startSlot), Int32(ctx.ctxLen)])
             let isTrim = index == layers.count - 1 && trimActive != nil
             let qRows = isTrim ? trimActive! : block
-            let useMMA = !isTrim || qRows >= 2
+            let useMMA = !isTrim || qRows >= Self.trimMMAMin
             let sk = useMMA
                 ? (ctx.ctxLen >= (isTrim ? 256 : 384) ? 16 : (ctx.ctxLen >= 128 ? 8 : 4))
                 : (ctx.ctxLen >= 256 ? 32 : (ctx.ctxLen >= 128 ? 16 : 8))

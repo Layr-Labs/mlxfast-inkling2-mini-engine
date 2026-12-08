@@ -1520,8 +1520,7 @@ enum Inkling2PagedAttentionMetal {
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
                     vec<T, 4> ov;
-                    _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    PREFILL_OGATE_EPILOGUE
                     *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
             }
@@ -1679,8 +1678,7 @@ enum Inkling2PagedAttentionMetal {
                 device T* orow = out + ((size_t)(b * L + i) * QH + h) * D;
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
-                    orow[c * 8 + fc.x] = T(ink2::finish_value(ro[c * 2], f));
-                    orow[c * 8 + fc.x + 1] = T(ink2::finish_value(ro[c * 2 + 1], f));
+                    SEQ_OGATE_EPILOGUE
                 }
             }
         """#
@@ -2239,8 +2237,7 @@ enum Inkling2PagedAttentionMetal {
                 _Pragma("clang loop unroll(full)")
                 for (int ci = 0; ci < C_PER_SG; ci++) {
                     const float2 rv = *reinterpret_cast<threadgroup const float2*>(rop + (c_base + ci) * 8 + fc.x);
-                    *reinterpret_cast<device vec<T, 2>*>(orow + (c_base + ci) * 8 + fc.x) =
-                        vec<T, 2>(T(ink2::finish_value(rv.x, f)), T(ink2::finish_value(rv.y, f)));
+                    SEQ8_OGATE_EPILOGUE
                 }
             }
         """#
