@@ -1481,65 +1481,59 @@ extension Inkling2Kernels {
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "lp"],
         outputNames: ["out", "rt", "sn"],
         source: """
-            // One thread per (row, element): no reductions, so the work spreads
-            // over the whole grid (H padded to whole threadgroups).
+            // One thread per (row, element): HP is a multiple of 256 and TG divides
+            // 256, so every thread in a threadgroup shares the exact same row `r`.
+            // Compute the KS expert-id sort orders and weights ONCE per threadgroup
+            // (in KS threads) instead of redundantly in every thread.
             constexpr int HP = (H + 255) / 256 * 256;
-            constexpr int NT = HP;
-            constexpr int EPT = 1;
             const int tid = int(thread_position_in_grid.x) % HP;
             const int r = int(thread_position_in_grid.x) / HP;
+            const int ltid = int(thread_index_in_threadgroup);
             // Tokens per row: compile-time 1 for decode rows (LC = 1), else a
             // runtime value (one library for every verify-window size).
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = r / L;
             const int t = r % L;
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
-            // Hoisted per-token: order[live taps] depends only on idx (token), not on e.
-            // Computed once per thread before its element loop; reused for every hidden
-            // element and for the captured state, preserving the same accumulation
-            // order and cast points as the one-row path.
-            int order[KS][TOPK];
-            bool live[KS];
-            for (int j = 0; j < KS; j++) {
+            threadgroup int tg_order[KS][TOPK];
+            threadgroup float tg_wts[KS][TOPK];
+            threadgroup bool tg_live[KS];
+            if (ltid < KS) {
+                const int j = ltid;
                 const int src = t - (KS - 1) + j;
-                live[j] = src >= 0;
+                tg_live[j] = src >= 0;
                 const int row = b * L + max(src, 0);
                 uint ids[TOPK];
                 for (int u = 0; u < TOPK; u++) {
                     ids[u] = idx[row * TOPK + u];
+                    tg_wts[j][u] = wts[row * TOPK + u];
                 }
                 for (int s = 0; s < TOPK; s++) {
                     int rank = 0;
                     for (int u = 0; u < TOPK; u++) {
                         rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
                     }
-                    order[j][rank] = s;
+                    tg_order[j][rank] = s;
                 }
             }
-            for (int i = 0; i < EPT; i++) {
-                const int e = tid + NT * i;
-                if (e >= H) {
-                    continue;
-                }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int e = tid;
+            if (e < H) {
                 // Per-element expert combines for the KS taps, T-rounded once.
                 // Reused for both the convolution and the captured state to avoid
                 // a second y/wts load + ordered reduction for the same token.
                 T tap[KS];
                 for (int j = 0; j < KS; j++) {
-                    if (live[j]) {
+                    if (tg_live[j]) {
                         const int row = b * L + (t - (KS - 1) + j);
-                        // Loads first (they do not depend on the id order), then
-                        // the same products added in expert-id order.
                         float yl[TOPK];
-                        float wl[TOPK];
                         for (int s = 0; s < TOPK; s++) {
                             yl[s] = float(y[size_t(row * TOPK + s) * H + e]);
-                            wl[s] = wts[row * TOPK + s];
                         }
                         float sum = 0.0f;
                         for (int k = 0; k < TOPK; k++) {
-                            const int s = order[j][k];
-                            sum += yl[s] * wl[s];
+                            const int s = tg_order[j][k];
+                            sum += yl[s] * tg_wts[j][s];
                         }
                         tap[j] = static_cast<T>(sum);
                     } else {
@@ -1559,7 +1553,9 @@ extension Inkling2Kernels {
                     yv = float(static_cast<T>(yv));
                 }
                 out[size_t(r) * H + e] = static_cast<T>(res[size_t(r) * H + e] + yv);
-                rt[size_t(r) * H + e] = static_cast<T>(now);
+                if constexpr (WRITE_RT) {
+                    rt[size_t(r) * H + e] = static_cast<T>(now);
+                }
                 // Packed postAttention || postMLP state rows (the last KS - 1 of
                 // this token's context): after the row's last token, or (CAP)
                 // after every token of a verify window. The first half copies
@@ -2116,20 +2112,22 @@ extension Inkling2Kernels {
             state.convState(slot: slot, .postMLP)
             ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let topK = router.topK
+        let writeRT = engine == nil || Inkling2Diagnostics.section != nil
         var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l)
         postKey.d = topK * 100 + convKernel
-        postKey.e = capture ? 1 : 0
+        postKey.e = (capture ? 1 : 0) + (writeRT ? 2 : 0)
         let postLaunch = launches.launch(postKey) {
             postMLPKernel.prepare(
                 template: [
                     ("T", dtype), ("H", h), ("TOPK", topK), ("KS", convKernel),
                     ("LC", l == 1 ? 1 : 0),
-                    ("RR", referenceRounding), ("CAP", capture),
+                    ("RR", referenceRounding), ("CAP", capture), ("WRITE_RT", writeRT),
                 ],
                 grid: ((h + 255) / 256 * 256 * rows, 1, 1),
                 threadGroup: (postMLPThreadgroup, 1, 1),
                 outputShapes: [
-                    [rows, h], [rows, h], [capture ? rows : b, convKernel - 1, 2 * h],
+                    [rows, h], writeRT ? [rows, h] : [1, 1],
+                    [capture ? rows : b, convKernel - 1, 2 * h],
                 ],
                 outputDTypes: [dtype, dtype, dtype])
         }
