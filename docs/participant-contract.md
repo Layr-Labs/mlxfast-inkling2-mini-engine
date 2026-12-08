@@ -82,7 +82,7 @@ default (`source: "pinned"`, `enabled: false`).
 
 | Key | Value |
 |---|---|
-| `maxTotalBytes` | `6380287` (at-rest surface `5,855,999` bytes + `512 KiB` headroom) |
+| `maxTotalBytes` | `8500000` (8.5 MB decimal; raised from `6,380,287` to leave ~2.35 MB headroom over the live frontier surface) |
 | `maxFileBytes` | `524288` |
 | `maxGrowthBytes` | `262144` |
 | `exemptPathMaxBytes` | `512000000` (inactive while `exemptPaths` is absent) |

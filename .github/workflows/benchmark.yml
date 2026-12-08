@@ -50,30 +50,31 @@ jobs:
           submodules: false
           persist-credentials: false
           # Full history so the protected default branch is present as
-          # origin/<default branch> for the trusted merge-base surface gate.
+          # origin/<default branch> for the trusted protected-tip surface gate.
           fetch-depth: 0
 
       - name: Candidate diff stays inside the protected base's editable surface
         id: surface
         # THE DISPATCHED COMMIT DOES NOT JUDGE ITSELF. The editablePaths
-        # allowlist and every gate script are extracted from the merge base of
-        # the dispatched commit and the protected default branch. Any touch
-        # outside the protected base's editablePaths (including benchmark.json
-        # or workflow scripts) fails before the self-hosted box ever runs.
+        # allowlist and every gate script are extracted from the protected
+        # default branch tip (origin/<default branch>), never from the candidate
+        # or merge-base. Every file outside editablePaths must match the
+        # protected default branch tip identically (blocking M1 stale-base
+        # downgrades and tampering), while queued submissions branched before an
+        # editablePaths-only frontier promotion remain valid.
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           base_ref="refs/remotes/origin/${DEFAULT_BRANCH}"
-          if ! git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+          if ! base_sha="$(git rev-parse --verify --quiet "${base_ref}^{commit}")"; then
             echo "::error::the protected default branch ${DEFAULT_BRANCH} is not in the checkout (${base_ref}); refusing to judge the candidate against its own benchmark.json" >&2
             exit 1
           fi
-          if ! git merge-base --is-ancestor "${base_ref}" "${GITHUB_SHA}"; then
-            echo "::error::the dispatched commit ${GITHUB_SHA} is not based on current protected ${DEFAULT_BRANCH} (${base_ref}); rebase onto latest ${DEFAULT_BRANCH} before submitting" >&2
+          if ! git merge-base "${base_sha}" "${GITHUB_SHA}" >/dev/null 2>&1; then
+            echo "::error::the dispatched commit ${GITHUB_SHA} shares no history with protected ${DEFAULT_BRANCH} (${base_sha}); refusing unrelated-history submission" >&2
             exit 1
           fi
-          base_sha="$(git rev-parse --verify --quiet "${base_ref}^{commit}")"
           trusted="${RUNNER_TEMP}/trusted-surface-gate"
           mkdir -p "${trusted}"
           for script in \
@@ -85,9 +86,14 @@ jobs:
             git show "${base_sha}:.github/scripts/${script}" > "${trusted}/${script}"
             chmod 755 "${trusted}/${script}"
           done
-          echo "protected base ${base_sha} (merge base with ${DEFAULT_BRANCH}); candidate ${GITHUB_SHA}"
-          BASE_SHA="${base_sha}" HEAD_SHA="${GITHUB_SHA}" CONTRACT_PATH=benchmark.json \
-            "${trusted}/enforce-modifiable-surface.sh"
+          echo "protected base ${base_sha} (${DEFAULT_BRANCH} tip); candidate ${GITHUB_SHA}"
+          if ! BASE_SHA="${base_sha}" HEAD_SHA="${GITHUB_SHA}" CONTRACT_PATH=benchmark.json \
+            "${trusted}/enforce-modifiable-surface.sh"; then
+            if ! git merge-base --is-ancestor "${base_sha}" "${GITHUB_SHA}" >/dev/null 2>&1; then
+              echo "::error::non-editable/protected files in ${GITHUB_SHA} differ from current protected ${DEFAULT_BRANCH} (${base_sha}); rebase onto latest ${DEFAULT_BRANCH} before submitting" >&2
+            fi
+            exit 1
+          fi
           {
             echo "base_sha=${base_sha}"
             echo "trusted_dir=${trusted}"
@@ -168,15 +174,14 @@ jobs:
         run: |
           set -euo pipefail
           base_ref="refs/remotes/origin/${DEFAULT_BRANCH}"
-          if ! git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+          if ! base_sha="$(git rev-parse --verify --quiet "${base_ref}^{commit}")"; then
             echo "::error::the protected default branch ${DEFAULT_BRANCH} is not in the checkout (${base_ref}); refusing to run on the ranked box" >&2
             exit 1
           fi
-          if ! git merge-base --is-ancestor "${base_ref}" "${GITHUB_SHA}"; then
-            echo "::error::the dispatched commit ${GITHUB_SHA} is not based on current protected ${DEFAULT_BRANCH} (${base_ref}); refusing stale-base submission on the ranked box" >&2
+          if ! git merge-base "${base_sha}" "${GITHUB_SHA}" >/dev/null 2>&1; then
+            echo "::error::the dispatched commit ${GITHUB_SHA} shares no history with protected ${DEFAULT_BRANCH} (${base_sha}); refusing unrelated-history submission on the ranked box" >&2
             exit 1
           fi
-          base_sha="$(git rev-parse --verify --quiet "${base_ref}^{commit}")"
           trusted="${RUNNER_TEMP}/ranked-trusted-gate"
           rm -rf "${trusted}"
           mkdir -p "${trusted}"
@@ -184,8 +189,13 @@ jobs:
             git show "${base_sha}:.github/scripts/${script}" > "${trusted}/${script}"
             chmod 755 "${trusted}/${script}"
           done
-          BASE_SHA="${base_sha}" HEAD_SHA="${GITHUB_SHA}" CONTRACT_PATH=benchmark.json \
-            "${trusted}/enforce-modifiable-surface.sh"
+          if ! BASE_SHA="${base_sha}" HEAD_SHA="${GITHUB_SHA}" CONTRACT_PATH=benchmark.json \
+            "${trusted}/enforce-modifiable-surface.sh"; then
+            if ! git merge-base --is-ancestor "${base_sha}" "${GITHUB_SHA}" >/dev/null 2>&1; then
+              echo "::error::non-editable/protected files in ${GITHUB_SHA} differ from current protected ${DEFAULT_BRANCH} (${base_sha}); refusing stale non-editable submission on the ranked box -- rebase onto latest ${DEFAULT_BRANCH}" >&2
+            fi
+            exit 1
+          fi
           BASE_SHA="${base_sha}" "${trusted}/apply-optional-defaults.sh"
 
       - name: Runner environment carries the box paths and the toolchain

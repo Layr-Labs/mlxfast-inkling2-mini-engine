@@ -116,7 +116,7 @@ resolve_cap() { # resolve_cap VAR_NAME CONTRACT_KEY FALLBACK
 
 # Fallbacks must equal benchmark.json's declared caps (checked by
 # tools/lint-benchmark-manifest.py and tools/test-submission-security.sh).
-resolve_cap MAX_BYTES maxTotalBytes 6380287
+resolve_cap MAX_BYTES maxTotalBytes 8500000
 resolve_cap MAX_FILE_BYTES maxFileBytes 524288
 resolve_cap MAX_GROWTH_BYTES maxGrowthBytes 262144
 
