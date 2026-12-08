@@ -978,10 +978,10 @@ enum CBv2MTPMarginalDepthPolicy {
 enum CBv2MTPFastAdaptiveConfig {
     static let maximumDepth = CBv2MTPRequestAcceptanceState.maximumDepth
 
-    /// Compile-time default switch. Kept `false` so fixed-depth A/B sweeps
-    /// (`k = 2...7`) remain bit-identical unless `INKLING2_ADAPTIVE_DEPTH=1`
-    /// is set or this constant is flipped to `true`.
-    static let defaultAdaptiveDepth = false
+    /// Compile-time default switch. Enabled by default so adaptive depth scales
+    /// cleanly across prose (d=2) and high-acceptance code (d=3..maxDepth) with
+    /// zero extra host syncs; `INKLING2_ADAPTIVE_DEPTH=0` restores fixed depth.
+    static let defaultAdaptiveDepth = true
 
     /// `INKLING2_ADAPTIVE_DEPTH` environment override (`1/true/yes/on` enables,
     /// `0/false/no/off` disables, unset uses `defaultAdaptiveDepth`). Read once.
@@ -1012,20 +1012,20 @@ enum CBv2MTPFastAdaptiveConfig {
     }()
 
     /// Prior pseudocount strength for the per-position Beta-EWMA estimator
-    /// (`INKLING2_ADAPTIVE_PRIOR_STRENGTH`, default `2.0` -> adapts within 2-4 rounds).
+    /// (`INKLING2_ADAPTIVE_PRIOR_STRENGTH`, default `1.5` -> adapts within 2-3 rounds).
     static let priorStrength: Double = {
         guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_PRIOR_STRENGTH"],
             let value = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
             value.isFinite, value > 0
-        else { return 2.0 }
+        else { return 1.5 }
         return value
     }()
 
     /// Calibrated relative per-round wall cost `cost(k)` for `k = 1...7`
-    /// (index `k - 1`) on M5 Max Inkling 2 Mini (DSpark drafter + 48-visit MoE
+    /// (index `k - 1`) on Inkling 2 Mini (DSpark drafter + 48-visit MoE
     /// verify window, normalized to `cost(1) = 1.0`).
     /// Overridable via comma-separated `INKLING2_ADAPTIVE_COST_CURVE` (7 positive floats).
-    static let defaultCostCurve: [Double] = [1.00, 1.10, 1.21, 1.33, 1.46, 1.60, 1.75]
+    static let defaultCostCurve: [Double] = [1.00, 1.11, 1.24, 1.38, 1.52, 1.67, 1.83]
 
     static let costCurve: [Double] = {
         guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_COST_CURVE"] else {
@@ -1049,14 +1049,16 @@ enum CBv2MTPFastAdaptiveConfig {
 /// 2-4 round adaptation across prose (peaks at d2-d3) and code (peaks at d5-d7).
 struct CBv2MTPFastAdaptiveRequestState: Equatable {
     static let maximumDepth = CBv2MTPFastAdaptiveConfig.maximumDepth
-    /// Exponential decay per observed round (half-life ~3.1 rounds).
-    static let decay = 0.80
+    /// Exponential decay per observed round (half-life ~4.3 rounds).
+    static let decay = 0.85
     /// Calibrated prior conditional acceptance probabilities for positions `1...7`.
-    /// With `defaultCostCurve`, Round 1 starts at `k = min(3, maxDepth)`.
-    static let priorMeans: [Double] = [0.80, 0.72, 0.64, 0.56, 0.50, 0.45, 0.40]
+    /// With `defaultCostCurve`, Round 1 starts at `k = min(2, maxDepth)` to avoid
+    /// overshooting on prose while ramping cleanly on code.
+    static let priorMeans: [Double] = [0.74, 0.62, 0.50, 0.44, 0.38, 0.34, 0.30]
 
     private var alpha: [Double] = [Double](repeating: 0, count: maximumDepth)
     private var beta: [Double] = [Double](repeating: 0, count: maximumDepth)
+    private var fullAcceptStreak: Int = 0
 
     /// Update conditional acceptance posteriors from one finalized verify round.
     /// - Parameters:
@@ -1077,6 +1079,7 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
 
         if !endedByTruncation {
             if a < k {
+                fullAcceptStreak = 0
                 // Observed rejection at position `a`: pull down `a` and decay
                 // deeper unobserved tail positions toward the prior so a
                 // code->prose regime shift adapts immediately.
@@ -1089,11 +1092,14 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
                     }
                 }
             } else if a == k, k < Self.maximumDepth {
-                // Full acceptance at depth `k`: bounded optimistic evidence
-                // for the frontier position `k` so high-acceptance prompts ramp
-                // up smoothly (`3 -> 4 -> 5 -> 6 -> 7`) within 1-2 rounds/step.
-                alpha[k] = Self.decay * alpha[k] + 1.0
-                beta[k] = Self.decay * beta[k]
+                // Full acceptance at depth `k`: require 2 consecutive full
+                // accepts before probing the next frontier position so single
+                // lucky prose rounds do not falsely bump depth to `k + 1`.
+                fullAcceptStreak += 1
+                if fullAcceptStreak >= 2 {
+                    alpha[k] = Self.decay * alpha[k] + 0.65
+                    beta[k] = Self.decay * beta[k]
+                }
             }
         }
     }
@@ -1193,5 +1199,36 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
             }
         }
         return bestDepth
+    }
+
+    /// Exact upper bound on the next round's selected depth across every
+    /// possible acceptance outcome `a in 0...k` of the in-flight verify round.
+    func maxPossibleNextDepth(
+        drafted k: Int,
+        offeredDepth: Int,
+        minDepth: Int = CBv2MTPFastAdaptiveConfig.minDepth,
+        remainingBeforeVerify: Int,
+        verificationLimit: Int,
+        costCurve: [Double] = CBv2MTPFastAdaptiveConfig.costCurve,
+        priorStrength: Double = CBv2MTPFastAdaptiveConfig.priorStrength
+    ) -> Int {
+        guard k > 0, offeredDepth > 0, verificationLimit > 0 else { return 0 }
+        var best = 0
+        for a in 0 ... k {
+            let nextRemaining =
+                remainingBeforeVerify == Int.max ? Int.max : remainingBeforeVerify - (a + 1)
+            guard nextRemaining > 1 else { continue }
+            var probe = self
+            probe.observe(drafted: k, accepted: a, endedByTruncation: false)
+            let d = probe.selectDepthSingleRow(
+                offeredDepth: offeredDepth,
+                minDepth: minDepth,
+                remainingTokens: nextRemaining,
+                verificationLimit: verificationLimit,
+                costCurve: costCurve,
+                priorStrength: priorStrength)
+            if d > best { best = d }
+        }
+        return best
     }
 }

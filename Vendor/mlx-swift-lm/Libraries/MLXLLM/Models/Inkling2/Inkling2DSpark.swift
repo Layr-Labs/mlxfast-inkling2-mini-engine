@@ -403,8 +403,8 @@ public final class Inkling2DSparkModel: Module {
 
     /// Quantization bit-width for DSpark MLP weights (`INKLING2_DSPARK_BITS`: 4, 8, or 16; default 4).
     static let dsparkBits: Int = parseBitsEnv("INKLING2_DSPARK_BITS", default: 4)
-    /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 8, or 16; default 8).
-    static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", default: 8)
+    /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 8, or 16; default 4).
+    static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", default: 4)
     /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 4, 8, or 16; default 4).
     static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", default: 4)
     /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 6, 8, or 16; default 6).
@@ -419,12 +419,12 @@ public final class Inkling2DSparkModel: Module {
     /// Use shared `Inkling2CertifiedHead.approximateBaseLogits` (int6 or int8) when available.
     static var approxBaseEnabled: Bool { dsparkBaseBits == 6 || dsparkBaseBits == 8 }
     /// Exact BF16 top-K refinement count for approximate DSpark draft argmax
-    /// (`INKLING2_DSPARK_TOPK_REFINE`: 0 = off, default 32, max 64).
+    /// (`INKLING2_DSPARK_TOPK_REFINE`: 0 = off (default), max 64).
     static let topKRefine: Int = {
         guard let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_TOPK_REFINE"]
-        else { return 32 }
+        else { return 0 }
         if ["false", "off", "no"].contains(raw.lowercased()) { return 0 }
-        guard let v = Int(raw) else { return 32 }
+        guard let v = Int(raw) else { return 0 }
         return max(0, min(v, 64))
     }()
     /// Enable custom fused Metal kernels for DSpark (`INKLING2_DSPARK_FUSED_KERNELS`, default ON).

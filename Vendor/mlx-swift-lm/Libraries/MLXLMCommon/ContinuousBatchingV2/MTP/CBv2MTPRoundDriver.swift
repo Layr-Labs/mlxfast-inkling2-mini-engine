@@ -947,6 +947,27 @@ final class CBv2MTPRoundDriver {
             verificationLimit: verificationLimit)
     }
 
+    /// Upper bound on the next round's selected draft depth over all possible
+    /// outcomes `a in 0...k` of the in-flight verify round, so post-verify
+    /// speculation hits 100% across depth transitions without wasting extra
+    /// Markov steps on low-acceptance prose.
+    func predictedMaxNextDraftDepth(
+        for id: CBv2RequestID,
+        verifyDepth k: Int,
+        remainingBeforeVerify: Int
+    ) -> Int {
+        guard usesFastAdaptiveDepth else {
+            return config.fixedDraftTokens ?? config.maxDraftTokens
+        }
+        let cap = config.maxDraftTokens
+        let state = fastAdaptiveStates[id] ?? CBv2MTPFastAdaptiveRequestState()
+        return state.maxPossibleNextDepth(
+            drafted: k,
+            offeredDepth: cap,
+            remainingBeforeVerify: remainingBeforeVerify,
+            verificationLimit: cap)
+    }
+
     func fastAdaptiveDepth(
         rows: [(id: CBv2RequestID, remainingTokens: Int)],
         offeredDepth: Int,

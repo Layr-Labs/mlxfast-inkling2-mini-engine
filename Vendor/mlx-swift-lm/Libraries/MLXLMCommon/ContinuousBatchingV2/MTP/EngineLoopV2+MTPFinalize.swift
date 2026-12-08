@@ -1242,7 +1242,12 @@ extension EngineLoopV2 {
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
-        let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let rowID = verify.rows[0].id
+        let remainingBeforeVerify =
+            scheduler.record(for: rowID).map { $0.request.maxTokens - $0.generatedTokenCount }
+            ?? Int.max
+        let nextDraftDepth = mtp.predictedMaxNextDraftDepth(
+            for: rowID, verifyDepth: k, remainingBeforeVerify: remainingBeforeVerify)
         guard nextDraftDepth > 0 else { return }
         let roots = speculator.speculateNextRound(
             targetTokens: targetTokens,

@@ -305,12 +305,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// updated in-place via MLX donor `sliceUpdate` with zero per-round snapshots and zero
     /// concatenation with block K/V. Sliding layers compact when crossing buffer capacity.
     final class ContiguousState {
+        nonisolated(unsafe) static let emptyPlaceholder = MLXArray.zeros([0], dtype: .bfloat16)
         let configuration: Inkling2DSparkConfiguration
         let dtype: DType
         let maximumSequenceLength: Int
         var keys: [MLXArray] = []
         var values: [MLXArray] = []
-        var evalTargets: [MLXArray] = []
+        var evalTargets: [MLXArray] { keys + values }
+        var dirtyEval: Bool = false
         var basePositions: [Int]
         var written: Int = 0
         private var released = false
@@ -320,11 +322,6 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             self.dtype = dtype
             self.maximumSequenceLength = maximumSequenceLength
             self.basePositions = Array(repeating: 0, count: c.numHiddenLayers)
-        }
-
-        private func syncEvalTarget(_ index: Int) {
-            evalTargets[index] = keys[index]
-            evalTargets[configuration.numHiddenLayers + index] = values[index]
         }
 
         func appendLayer(index: Int, keys newK: MLXArray, values newV: MLXArray) {
@@ -340,14 +337,19 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 values = (0 ..< c.numHiddenLayers).map { _ in
                     MLXArray.zeros([1, c.numKeyValueHeads, cap, c.headDim], dtype: dtype)
                 }
-                evalTargets = keys + values
             }
             let slot = written - basePositions[index]
             let oldCap = keys[index].dim(2)
             if slot + n <= oldCap {
-                keys[index][0..., 0..., slot ..< (slot + n), 0...] = newK
-                values[index][0..., 0..., slot ..< (slot + n), 0...] = newV
-                syncEvalTarget(index)
+                let kBuf = keys[index]
+                keys[index] = Self.emptyPlaceholder
+                kBuf[0..., 0..., slot ..< (slot + n), 0...] = newK
+                keys[index] = kBuf
+                let vBuf = values[index]
+                values[index] = Self.emptyPlaceholder
+                vBuf[0..., 0..., slot ..< (slot + n), 0...] = newV
+                values[index] = vBuf
+                dirtyEval = true
                 return
             }
             if c.isLocal(layer: index), written > c.slidingWindowSize {
@@ -369,7 +371,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     values[index] = concatenated([retainedV, newV], axis: 2)
                 }
                 basePositions[index] = written - retain
-                syncEvalTarget(index)
+                dirtyEval = true
                 return
             }
             let needed = slot + n
@@ -387,19 +389,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 keys[index] = concatenated([prefixK, newK], axis: 2)
                 values[index] = concatenated([prefixV, newV], axis: 2)
             }
-            syncEvalTarget(index)
+            dirtyEval = true
         }
 
         func advanceWritten(by n: Int) {
             written += n
         }
 
-        func installSpeculated(
-            keys newKeys: [MLXArray], values newValues: [MLXArray], advanceBy n: Int
-        ) {
-            keys = newKeys
-            values = newValues
-            evalTargets = newKeys + newValues
+        func confirmSpeculated(advanceBy n: Int) {
+            dirtyEval = false
             written += n
         }
 
@@ -428,7 +426,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             guard !released else { return }
             keys = []
             values = []
-            evalTargets = []
+            dirtyEval = false
             written = 0
             released = true
         }
@@ -448,8 +446,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let startWritten: Int
             let ids: MLXArray
             let projectedKV: [(keys: MLXArray, values: MLXArray)]?
-            let nextContiguousKeys: [MLXArray]?
-            let nextContiguousValues: [MLXArray]?
+            let isContiguous: Bool
             var confirmedAccepted: Int? = nil
         }
         var paged: PagedState?
@@ -487,7 +484,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var arrays: [MLXArray] {
             var out: [MLXArray] = []
             if let p = paged { for c in p.caches { out.append(contentsOf: c.innerState()) } }
-            if let c = contiguous { out.append(contentsOf: c.evalTargets) }
+            if let c = contiguous, c.dirtyEval { out.append(contentsOf: c.evalTargets) }
             if !pending.isEmpty { out.append(contentsOf: pending) }
             if let f = frontier { out.append(f) }
             if let m = markovState { out.append(m) }
@@ -785,15 +782,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let states = batch == 1 ? [singleState!] : requestStates.map { state($0) }
         if batch == 1, selection == nil, !benchmarkNullDrafts,
             let s = singleState, let spec = s.speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth == depth, s.stagedInputCount == 0,
+            spec.blockDepth >= depth, s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted
         {
             var matched = false
             if let contiguous = s.contiguous, contiguous.written == spec.startWritten,
-                let nextKeys = spec.nextContiguousKeys, let nextValues = spec.nextContiguousValues
+                spec.isContiguous
             {
-                contiguous.installSpeculated(
-                    keys: nextKeys, values: nextValues, advanceBy: accepted + 1)
+                contiguous.confirmSpeculated(advanceBy: accepted + 1)
                 matched = true
             } else if let paged = s.paged, paged.written == spec.startWritten,
                 let projectedKV = spec.projectedKV
@@ -814,9 +810,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.frontier = nil
                 s.pending.removeAll(keepingCapacity: true)
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
+                let ids = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
                 s.stagedInputCount = depth
-                s.roots.append(spec.ids)
-                return spec.ids
+                s.roots.append(ids)
+                return ids
             }
         }
         for s in states { s.speculation = nil }
@@ -1162,10 +1159,14 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             for layer in 0 ..< c.numHiddenLayers {
                 let slot = start - contiguous.basePositions[layer]
                 let projected = model.contextKV(layer: layer, features: features, start: start)
-                var kBuf = contiguous.keys[layer]
-                var vBuf = contiguous.values[layer]
+                let kBuf = contiguous.keys[layer]
+                contiguous.keys[layer] = ContiguousState.emptyPlaceholder
                 kBuf[0..., 0..., slot ..< (slot + n), 0...] = projected.keys
+                contiguous.keys[layer] = kBuf
+                let vBuf = contiguous.values[layer]
+                contiguous.values[layer] = ContiguousState.emptyPlaceholder
                 vBuf[0..., 0..., slot ..< (slot + n), 0...] = projected.values
+                contiguous.values[layer] = vBuf
                 nextKeys.append(kBuf)
                 nextValues.append(vBuf)
                 let endSlot = MLXArray([Int32(slot + 1)], [1]) + accepted1
@@ -1180,7 +1181,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             let ids = finishDraft(rows: rows)
             s.speculation = State.Speculation(
                 verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
-                projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
+                projectedKV: nil, isContiguous: true)
             return [ids] + nextKeys + nextValues
         }
 
@@ -1218,7 +1219,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         let ids = finishDraft(rows: rows)
         s.speculation = State.Speculation(
             verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
-            projectedKV: projectedKV, nextContiguousKeys: nil, nextContiguousValues: nil)
+            projectedKV: projectedKV, isContiguous: false)
         return [ids] + projectedKV.flatMap { [$0.keys, $0.values] }
     }
 
