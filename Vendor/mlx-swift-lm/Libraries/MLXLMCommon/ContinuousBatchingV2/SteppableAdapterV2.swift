@@ -47,14 +47,20 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
     }
 
     private func asKVCaches(_ caches: [CBv2AttendingLayerCache]) -> [KVCache] {
-        caches.map { cache -> KVCache in
-            guard let kv = cache as? KVCache else {
+        var result: [KVCache] = []
+        result.reserveCapacity(caches.count)
+        for cache in caches {
+            if let paged = cache as? PagedLayerCache {
+                result.append(paged)
+            } else if let kv = cache as? KVCache {
+                result.append(kv)
+            } else {
                 fatalError(
                     "CBv2 layer cache \(type(of: cache)) must conform to KVCache to drive "
                         + "\(type(of: model)) through callAsFunction(_:cache:)")
             }
-            return kv
         }
+        return result
     }
 }
 

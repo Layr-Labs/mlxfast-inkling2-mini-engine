@@ -16,9 +16,19 @@ extension Inkling2Model: Inkling2DSparkTarget {
 }
 
 extension Inkling2Model {
+    private static let defaultDSparkVisits = [5, 23, 41, 48]
+    private static let defaultDSparkVisitSet: Set<Int> = [5, 23, 41, 48]
+
     /// The drafter's target visits; the last one is the final-norm output.
     public var dsparkVisits: [Int] {
-        configuration.mtp?.targetLayerIds ?? [5, 23, 41, configuration.text.visitCount]
+        if let ids = configuration.mtp?.targetLayerIds { return ids }
+        let n = configuration.text.visitCount
+        return n == 48 ? Self.defaultDSparkVisits : [5, 23, 41, n]
+    }
+
+    private var dsparkVisitSet: Set<Int> {
+        let visits = dsparkVisits
+        return visits == Self.defaultDSparkVisits ? Self.defaultDSparkVisitSet : Set(visits)
     }
 
     func dsparkFeatures(_ captured: Inkling2CapturedHidden) -> MLXArray {
@@ -40,7 +50,7 @@ extension Inkling2Model: CBv2RecurrentMTPForwardable {
     ) -> (logits: MLXArray, lastHidden: MLXArray) {
         let (logits, captured) = cbv2ForwardCapturing(
             tokens, caches: caches, recurrentState: recurrentState, positionIds: positionIds,
-            captureVisits: Set(dsparkVisits))
+            captureVisits: dsparkVisitSet)
         return (logits, dsparkFeatures(captured))
     }
 }
@@ -53,7 +63,7 @@ extension Inkling2Model: CBv2RecurrentCaptureMTPForwardable {
     ) -> (logits: MLXArray, lastHidden: MLXArray) {
         let (logits, captured) = cbv2ForwardCapturing(
             tokens, caches: caches, recurrentState: recurrentState, positionIds: positionIds,
-            captureVisits: Set(dsparkVisits), capturesPositions: true)
+            captureVisits: dsparkVisitSet, capturesPositions: true)
         return (logits, dsparkFeatures(captured))
     }
 }
@@ -70,7 +80,7 @@ extension Inkling2Model: CBv2RecurrentPrefillHiddenForwardable {
         let (hidden, captured) = Inkling2PrefillStep.$active.withValue(true) {
             cbv2Hidden(
                 tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
-                positionIds: positionIds, capture: Set(dsparkVisits))
+                positionIds: positionIds, capture: dsparkVisitSet)
         }
         Inkling2Diagnostics.stepHook?("prefill-built", tokens.dim(1))
         let last = hidden[0..., (hidden.dim(1) - 1)..., 0...]

@@ -185,8 +185,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     let wf = MLXArray.zeros([1, c.hiddenSize], dtype: .bfloat16)
                     let wi = model.initBlockNorm(anchors: wf)
                     let wc = model.markovContext(rows: MLXArray.zeros([1, 2, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf)
-                    let ws = model.markovStep(state: model.initialMarkovState(batch: 1), previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
-                    eval(wi.h, wi.residual, wc, ws.state, ws.latent)
+                    let ws0 = model.markovStep(state: wf, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...], zeroState: true)
+                    let ws = model.markovStep(state: ws0.state, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
+                    eval(wi.h, wi.residual, wc, ws0.state, ws0.latent, ws.state, ws.latent)
                     if model.canUseFusedContiguousSDPA {
                         let kDummy = MLXArray.zeros([1, c.numKeyValueHeads, 256, c.headDim], dtype: .bfloat16)
                         let ctxs = (0 ..< c.numHiddenLayers).map { _ in
@@ -195,6 +196,19 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         let wb = model.blockHiddenContiguous(
                             anchor: wf, position: 256, contexts: ctxs, activeDepth: min(2, c.draftTokens))
                         eval(wb)
+                        if model.canUseFusedSpec3 {
+                            let wk = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
+                            let wv = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
+                            eval(wk + wv)
+                            for kWarm in [2, 3] where kWarm <= c.draftTokens {
+                                let fs = model.fusedSpecPreambleAndContextKV(
+                                    targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
+                                    drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
+                                    features: MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16),
+                                    start: 0, slots: (0, 0, 0), kBufs: wk, vBufs: wv, depth: kWarm)
+                                eval([fs.seedToken, fs.position, fs.markovFeat] + fs.metas)
+                            }
+                        }
                     }
                 }
             }
@@ -944,13 +958,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 ?? [plan.context, seeds.reshaped(batch), base]
             result = compiledChain(chainArgs)[0]
         } else {
-            var markov = model.initialMarkovState(batch: batch)
+            var markov: MLXArray? = nil
             var previous = seeds.reshaped(batch)
             var drafts: [MLXArray] = []
             drafts.reserveCapacity(depth)
             for step in 0 ..< depth {
                 let next = model.markovStep(
-                    state: markov, previous: previous, context: plan.context[0..., step, 0...])
+                    state: markov ?? previous, previous: previous,
+                    context: plan.context[0..., step, 0...], zeroState: step == 0)
                 markov = next.state
                 previous = model.draftTokens(
                     plan: plan, step: step, latent: next.latent, head: head)
@@ -1114,30 +1129,30 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 
         let targets = targetTokens.reshaped([1, n]).asType(.int32)
         let drafts = draftTokens.reshaped([1, k]).asType(.int32)
-        let match = equal(drafts, targets[0..., 0 ..< k]).asType(.int32)
-        let accepted = cumprod(match, axis: 1).sum().asType(.int32)
-        let carrySlot = accepted.reshaped([1, 1])
-        let seedToken = maximum(takeAlong(targets, carrySlot, axis: 1), MLXArray(Int32(0)))
-        let anchor = target.dsparkNormedEmbedding(seedToken).reshaped(1, c.hiddenSize)
         let features = targetHidden[0, 0 ..< n, 0...]
         let depth = min(max(draftDepth, 1), draftLimit)
 
-        func finishDraft(rows: MLXArray) -> MLXArray {
-            let last = take(targetHidden[0], accepted, axis: 0).reshaped(1, c.featureWidth)
-            let plan = model.markovPlan(
-                rows: rows, markovFeatures: model.markovFeatures(last), head: head)
-            var markov = model.initialMarkovState(batch: 1)
-            var previous = seedToken.reshaped(1)
+        func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
+            let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head)
+            var markov: MLXArray? = nil
+            var previous = seed.reshaped(1)
             var proposals: [MLXArray] = []
             proposals.reserveCapacity(depth)
             for step in 0 ..< depth {
                 let next = model.markovStep(
-                    state: markov, previous: previous, context: plan.context[0..., step, 0...])
+                    state: markov ?? previous, previous: previous,
+                    context: plan.context[0..., step, 0...], zeroState: step == 0)
                 markov = next.state
                 previous = model.draftTokens(plan: plan, step: step, latent: next.latent, head: head)
                 proposals.append(previous)
             }
             return depth == 1 ? proposals[0].reshaped(1, 1) : stacked(proposals, axis: 1)
+        }
+
+        func fallbackPreamble() -> (accepted: MLXArray, seedToken: MLXArray, anchor: MLXArray) {
+            let acc = cumprod(equal(drafts, targets[0..., 0 ..< k]).asType(.int32), axis: 1).sum().asType(.int32)
+            let seed = maximum(takeAlong(targets, acc.reshaped([1, 1]), axis: 1), MLXArray(Int32(0)))
+            return (acc, seed, target.dsparkNormedEmbedding(seed).reshaped(1, c.hiddenSize))
         }
 
         if let contiguous = s.contiguous, !contiguous.keys.isEmpty,
@@ -1148,33 +1163,36 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 let slot = start - contiguous.basePositions[layer]
                 guard slot >= 0, slot + n <= contiguous.keys[layer].dim(2) else { return [] }
             }
-            var nextKeys: [MLXArray] = []
-            var nextValues: [MLXArray] = []
+            if model.canUseFusedSpec3 && c.numHiddenLayers == 3 && features.dtype == .bfloat16 {
+                let s0 = start - contiguous.basePositions[0], s1 = start - contiguous.basePositions[1], s2 = start - contiguous.basePositions[2]
+                let kBufs = contiguous.keys, vBufs = contiguous.values
+                let fused = model.fusedSpecPreambleAndContextKV(
+                    targets: targets, drafts: drafts, features: features,
+                    start: start, slots: (s0, s1, s2), kBufs: kBufs, vBufs: vBufs, depth: k)
+                let anchor = target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
+                let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
+                let rows = model.blockHiddenContiguous(
+                    anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
+                    devicePositions: fused.position, contextMetas: fused.metas)
+                let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
+                s.speculation = State.Speculation(
+                    verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
+                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                return [ids] + fused.metas
+            }
+            let (accepted, seedToken, anchor) = fallbackPreamble()
+            var nextKeys: [MLXArray] = [], nextValues: [MLXArray] = [], metas: [MLXArray] = []
             var contexts: [(keys: MLXArray, values: MLXArray, startSlot: Int, ctxLen: Int)] = []
-            var metas: [MLXArray] = []
-            nextKeys.reserveCapacity(c.numHiddenLayers)
-            nextValues.reserveCapacity(c.numHiddenLayers)
-            contexts.reserveCapacity(c.numHiddenLayers)
-            metas.reserveCapacity(c.numHiddenLayers)
-            let accepted1 = accepted.reshaped([1])
-            let winCap = MLXArray([Int32(c.slidingWindowSize)], [1])
+            let accepted1 = accepted.reshaped([1]), winCap = MLXArray([Int32(c.slidingWindowSize)], [1])
             for layer in 0 ..< c.numHiddenLayers {
                 let slot = start - contiguous.basePositions[layer]
                 let projected = model.contextKV(layer: layer, features: features, start: start)
-                // Release the buffer's second reference before sliceUpdate so MLX donates in-place
-                // (writes only unwritten scratch slots `slot ..< slot + n`; `contiguous.written`
-                // stays `start`, so `0 ..< slot` remains bit-exact even if speculation is dropped).
-                var kBuf = contiguous.keys[layer]
-                var vBuf = contiguous.values[layer]
-                let placeholder = MLXArray(Int32(0))
-                contiguous.keys[layer] = placeholder
-                contiguous.values[layer] = placeholder
+                var kBuf = contiguous.keys[layer], vBuf = contiguous.values[layer]
+                let ph = MLXArray(Int32(0)); contiguous.keys[layer] = ph; contiguous.values[layer] = ph
                 kBuf[0..., 0..., slot ..< (slot + n), 0...] = projected.keys
                 vBuf[0..., 0..., slot ..< (slot + n), 0...] = projected.values
-                contiguous.keys[layer] = kBuf
-                contiguous.values[layer] = vBuf
-                nextKeys.append(kBuf)
-                nextValues.append(vBuf)
+                contiguous.keys[layer] = kBuf; contiguous.values[layer] = vBuf
+                nextKeys.append(kBuf); nextValues.append(vBuf)
                 let endSlot = MLXArray([Int32(slot + 1)], [1]) + accepted1
                 let ctxLen = c.isLocal(layer: layer) ? minimum(endSlot, winCap) : endSlot
                 metas.append(concatenated([endSlot - ctxLen, ctxLen], axis: 0))
@@ -1184,13 +1202,15 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             let rows = model.blockHiddenContiguous(
                 anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
                 devicePositions: position, contextMetas: metas)
-            let ids = finishDraft(rows: rows)
+            let last = take(targetHidden[0], accepted, axis: 0).reshaped(1, c.featureWidth)
+            let ids = finishDraft(rows: rows, markovFeat: model.markovFeatures(last), seed: seedToken)
             s.speculation = State.Speculation(
                 verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                 projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
             return [ids] + nextKeys + nextValues
         }
 
+        let (accepted, seedToken, anchor) = fallbackPreamble()
         guard let paged = s.paged else { return [] }
         let start = paged.written
         guard start + n <= c.slidingWindowSize else { return [] }
@@ -1222,7 +1242,8 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         let rows = model.blockHidden(
             anchors: anchor, positions: [start + 1], contexts: contexts, activeDepth: depth,
             devicePositions: position)
-        let ids = finishDraft(rows: rows)
+        let last = take(targetHidden[0], accepted, axis: 0).reshaped(1, c.featureWidth)
+        let ids = finishDraft(rows: rows, markovFeat: model.markovFeatures(last), seed: seedToken)
         s.speculation = State.Speculation(
             verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
             projectedKV: projectedKV, nextContiguousKeys: nil, nextContiguousValues: nil)

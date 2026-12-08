@@ -950,11 +950,15 @@ extension EngineLoopV2 {
                 asyncEval(evalTargets)
                 try nativeWorkSubmitted()
                 mtp.recordEarlyDraftSubmission()
-                flushPendingMTPPostFinalize()
+                // Post-verify speculating drafters already started on GPU at
+                // acceptancePacket completion; keep post-finalize deferred
+                // until after target verify submits (`EngineLoopV2.step`).
+                if !(blockDrafter is any CBv2MTPPostVerifySpeculating) {
+                    flushPendingMTPPostFinalize()
+                }
                 assistantEvalTargets.append(contentsOf: evalTargets)
                 if ids.ndim == 2 && ids.dim(0) == batch && ids.dim(1) == k {
                     blockDraftIDs = ids
-                    blockDraftColumns = (0 ..< k).map { ids[0..., $0 ..< $0 + 1] }
                 } else {
                     for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
                 }
@@ -1062,10 +1066,12 @@ extension EngineLoopV2 {
             for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
         }
         let targetColumns =
-            [seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) })
+            blockDraftIDs != nil
+            ? [seedColumn]
+            : ([seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) }))
 
         let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp)
+            columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {

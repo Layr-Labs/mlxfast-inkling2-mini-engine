@@ -12,50 +12,55 @@ enum PagedSegmentTransfers {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    private static let transferHeader = """
+        template <typename T> inline vec<T,4> xfer_ld4(const device T* p) {
+          return (reinterpret_cast<uintptr_t>(p) & (alignof(vec<T,4>) - 1)) == 0
+            ? *reinterpret_cast<const device vec<T,4>*>(p) : vec<T,4>(p[0],p[1],p[2],p[3]);
+        }
+        template <typename T> inline vec<T,4> xfer_ld4(const constant T* p) { return vec<T,4>(p[0],p[1],p[2],p[3]); }
+        template <typename T> inline void xfer_st4(device T* p, vec<T,4> v) {
+          if ((reinterpret_cast<uintptr_t>(p) & (alignof(vec<T,4>) - 1)) == 0) *reinterpret_cast<device vec<T,4>*>(p) = v;
+          else { p[0]=v[0]; p[1]=v[1]; p[2]=v[2]; p[3]=v[3]; }
+        }
+        """
+
     private static let writeBody = """
-        const int d0 = int(thread_position_in_grid.x) * V;
-        const int h = int(thread_position_in_grid.y);
-        const int r = int(thread_position_in_grid.z);
-        const int token = records[r * 3];
-        const int page = records[r * 3 + 1];
-        const int slot = records[r * 3 + 2];
+        const int d0 = int(thread_position_in_grid.x) * V, h = int(thread_position_in_grid.y), r = int(thread_position_in_grid.z);
+        const int token = records[r * 3], page = records[r * 3 + 1], slot = records[r * 3 + 2];
         if (page > 0) {
-            const int64_t ks = (int64_t)h * keys_strides[0] + (int64_t)token * keys_strides[1] + (int64_t)d0 * keys_strides[2];
-            const int64_t vs = (int64_t)h * values_strides[0] + (int64_t)token * values_strides[1] + (int64_t)d0 * values_strides[2];
-            const size_t target = (((size_t)page * H + h) * S + slot) * D + d0;
-            device T* destination = storage;
-            if (V == 4 && keys_strides[2] == 1 && values_strides[2] == 1) {
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    destination[target + i] = keys[ks + i];
-                    destination[VBASE + target + i] = values[vs + i];
-                }
-            } else {
-                const int64_t kd = keys_strides[2];
-                const int64_t vd = values_strides[2];
-                for (int i = 0; i < V; ++i) {
-                    destination[target + i] = keys[ks + i * kd];
-                    destination[VBASE + target + i] = values[vs + i * vd];
-                }
-            }
+          const int64_t ks = (int64_t)h * keys_strides[0] + (int64_t)token * keys_strides[1] + (int64_t)d0 * keys_strides[2];
+          const int64_t vs = (int64_t)h * values_strides[0] + (int64_t)token * values_strides[1] + (int64_t)d0 * values_strides[2];
+          const size_t dst = (((size_t)page * H + h) * S + slot) * D + d0;
+          device T* out = storage;
+          if (V == 8 && keys_strides[2] == 1 && values_strides[2] == 1) {
+            vec<T,4> k0 = xfer_ld4(keys + ks), k1 = xfer_ld4(keys + ks + 4);
+            vec<T,4> v0 = xfer_ld4(values + vs), v1 = xfer_ld4(values + vs + 4);
+            xfer_st4(out + dst, k0); xfer_st4(out + dst + 4, k1);
+            xfer_st4(out + VBASE + dst, v0); xfer_st4(out + VBASE + dst + 4, v1);
+          } else if (V == 4 && keys_strides[2] == 1 && values_strides[2] == 1) {
+            xfer_st4(out + dst, xfer_ld4(keys + ks));
+            xfer_st4(out + VBASE + dst, xfer_ld4(values + vs));
+          } else {
+            const int64_t kd = keys_strides[2], vd = values_strides[2];
+            for (int i = 0; i < V; ++i) { out[dst + i] = keys[ks + i * kd]; out[VBASE + dst + i] = values[vs + i * vd]; }
+          }
         }
         if (h == 0 && d0 == 0 && r == 0) fence[0] = previous[0] + 1;
         """
 
     private static let readBody = """
-        const int h = int(thread_position_in_grid.y);
-        const int d = int(thread_position_in_grid.x);
-        const int r = int(thread_position_in_grid.z);
-        const int token = records[r * 3];
-        const int page = records[r * 3 + 1];
-        const int slot = records[r * 3 + 2];
-        const int count = output_shape[3];
-        const size_t source = (((size_t)page * H + h) * S + slot) * D + d;
-        const size_t target = ((size_t)h * count + token) * D + d;
-        device T* destination = output;
-        destination[target] = storage[source];
-        destination[(size_t)H * count * D + target] = storage[VBASE + source];
-        if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+        const int d0 = int(thread_position_in_grid.x) * V, h = int(thread_position_in_grid.y), r = int(thread_position_in_grid.z);
+        const int token = records[r * 3], page = records[r * 3 + 1], slot = records[r * 3 + 2], count = output_shape[3];
+        const size_t src = (((size_t)page * H + h) * S + slot) * D + d0;
+        const size_t dst = ((size_t)h * count + token) * D + d0, vOut = (size_t)H * count * D + dst;
+        device T* out = output;
+        if (V == 4) {
+          xfer_st4(out + dst, xfer_ld4(storage + src));
+          xfer_st4(out + vOut, xfer_ld4(storage + VBASE + src));
+        } else {
+          for (int i = 0; i < V; ++i) { out[dst + i] = storage[src + i]; out[vOut + i] = storage[VBASE + src + i]; }
+        }
+        if (h == 0 && d0 == 0 && r == 0) fence[0] = previous[0] + 1;
         """
 
     /// Depends is a buffer alias, not an encoded Metal dependency. A later
@@ -92,8 +97,8 @@ enum PagedSegmentTransfers {
                     ? (reading ? readBody : writeBody)
                     : (reading
                         ? PagedQuantizedTransfers.readBody : PagedQuantizedTransfers.writeBody),
-                header: quantization == nil ? "" : PagedQuantizedMetal.header,
-                ensureRowContiguous: reading && quantization == nil,
+                header: quantization == nil ? transferHeader : PagedQuantizedMetal.header,
+                ensureRowContiguous: (reading && quantization == nil) || (!v2Enabled && quantization == nil),
                 mutableInputs: [reading ? "output" : "storage"])
             kernels[key] = made
             return made
@@ -185,7 +190,14 @@ enum PagedSegmentTransfers {
         precondition(values.shape == keys.shape)
         let k = keys
         let v = values
-        let vec = (group.key.quantization == nil && group.key.headDim % 4 == 0) ? 4 : 1
+        let vec: Int
+        if group.key.quantization == nil && v2Enabled {
+            if group.key.headDim % 8 == 0 { vec = 8 }
+            else if group.key.headDim % 4 == 0 { vec = 4 }
+            else { vec = 1 }
+        } else {
+            vec = 1
+        }
         let dx = group.key.headDim / vec
         let tx = group.key.quantization == nil ? min(256, dx) : group.key.headDim
         let ty = group.key.quantization == nil ? min(group.key.kvHeads, max(1, 256 / tx)) : 1
@@ -241,6 +253,10 @@ enum PagedSegmentTransfers {
         }
         let output = MLXArray.zeros([2, 1, h, count, d], dtype: group.dtype, stream: stream)
         var fence = group.writeFence
+        let rVec = (group.key.quantization == nil && v2Enabled && d % 4 == 0) ? 4 : 1
+        let rdx = d / rVec
+        let rtx = group.key.quantization == nil ? min(256, rdx) : d
+        let rty = group.key.quantization == nil ? min(h, max(1, 256 / rtx)) : 1
         for (segment, triples) in buckets(group: group, slots: slots) {
             let offset = group.key.quantization == nil ? [] : [quantizedValueBase(segment)]
             fence =
@@ -249,10 +265,10 @@ enum PagedSegmentTransfers {
                     template: [
                         ("T", group.dtype), ("H", h), ("D", d),
                         ("S", group.pageSize),
-                    ] + (group.key.quantization == nil ? [("VBASE", segment.valueOffset)] : [])
+                    ] + (group.key.quantization == nil ? [("VBASE", segment.valueOffset), ("V", rVec)] : [])
                         + quantizationTemplate(group),
-                    grid: (d, h, triples.count / 3),
-                    threadGroup: (group.key.quantization == nil ? min(256, d) : d, 1, 1),
+                    grid: (rdx, h, triples.count / 3),
+                    threadGroup: (rtx, rty, 1),
                     outputShapes: [[1]], outputDTypes: [.int32], stream: stream)[0]
         }
         fence =
