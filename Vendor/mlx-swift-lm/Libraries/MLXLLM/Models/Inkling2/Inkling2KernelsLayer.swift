@@ -1864,27 +1864,29 @@ for (int r = 0; r < ROWS; r++) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         device atomic_float* scOut = reinterpret_cast<device atomic_float*>(logits);
         device atomic_float* selOut = reinterpret_cast<device atomic_float*>(selection);
-        if (tid < 8) {
-            float xv = mma_buf[tid * 8];
-            #pragma unroll
-            for (int s = 1; s < SK; s++) xv += mma_buf[s * 64 + tid * 8];
-            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
-            const float sc = xv < 0.0f ? y : 1.0f - y;
-            const int e = nb0 + tid;
-            atomic_store_explicit(&scOut[size_t(r) * E + e], sc, memory_order_relaxed);
-            atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
         const uint totalTGs = uint(G * lr);
-        if (tid == 0) {
-            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-            const uint arr = atomic_fetch_add_explicit(&both[SLOT], 1u, memory_order_relaxed);
-            dev_arr[0] = arr;
-            if (arr == totalTGs - 1u) {
+        if (sgi == 0) {
+            if (lane < 8) {
+                float xv = mma_buf[lane * 8];
+                #pragma unroll
+                for (int s = 1; s < SK; s++) xv += mma_buf[s * 64 + lane * 8];
+                const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
+                const float sc = xv < 0.0f ? y : 1.0f - y;
+                const int e = nb0 + lane;
+                atomic_store_explicit(&scOut[size_t(r) * E + e], sc, memory_order_relaxed);
+                atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);
+            }
+            simdgroup_barrier(mem_flags::mem_device);
+            if (lane == 0) {
                 atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
-                atomic_store_explicit(&both[1], 0u, memory_order_relaxed);
+                const uint arr = atomic_fetch_add_explicit(&both[SLOT], 1u, memory_order_relaxed);
+                dev_arr[0] = arr;
+                if (arr == totalTGs - 1u) {
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
+                    atomic_store_explicit(&both[1], 0u, memory_order_relaxed);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

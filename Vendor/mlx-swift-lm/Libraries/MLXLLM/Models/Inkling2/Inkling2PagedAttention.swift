@@ -545,7 +545,7 @@ public enum Inkling2PagedAttention {
         }
         let threads = 32 * blocks * passPSUB
         // A fresh prompt contained in its window reads all keys and values from
-        // the current chunk. Full tiles also avoid missing query-head lanes.
+        // the current chunk; full tiles also avoid missing query-head lanes.
         let densePrefill = pass == .prefill && densePrefillEnabled
             && l % 32 == 0 && l % qpt == 0 && (qpt * gqa) % 16 == 0
             && (plan.window ?? l) >= l
@@ -571,7 +571,7 @@ public enum Inkling2PagedAttention {
                     outputDTypes: [dtype, .int32])
             }
             var args = [MLXArray]()
-            args.reserveCapacity(11 + storageInputs.count)
+            args.reserveCapacity(12 + storageInputs.count)
             args.append(queries); args.append(relativeStates); args.append(proj)
             args.append(sinks); args.append(newKeys); args.append(newValues)
             args.append(contentsOf: storageInputs)
@@ -587,7 +587,7 @@ public enum Inkling2PagedAttention {
             ) {
                 $0.prepare(
                     template: variant.template(pass: .prefill),
-                    grid: (kvHeads * groups * threads, b, 1), threadGroup: (threads, 1, 1),
+                    grid: (kvHeads * groups * blocks * 32, b, 1), threadGroup: (32, 1, 1),
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
@@ -783,6 +783,7 @@ public enum Inkling2PagedAttention {
         layout: Layout = .headMajor,
         kernel: Kernel = .automatic,
         subPartitions: Int? = nil,
+        liveRows: MLXArray? = nil,
         stream: StreamOrDevice = .default
     ) -> Output {
         attend(
@@ -793,7 +794,7 @@ public enum Inkling2PagedAttention {
                 rows: rows, queries: queries.dim(layout == .tokenMajor ? 1 : 2), window: window,
                 scale: scale),
             write: write, layout: layout, kernel: kernel, subPartitions: subPartitions,
-            stream: stream)
+            liveRows: liveRows, stream: stream)
     }
 
     /// Metal's threadgroup memory limit, which every variant must fit.
@@ -921,6 +922,7 @@ public enum Inkling2PagedAttention {
     /// Queries per prefill threadgroup (16 x GQA rows, three simdgroups at GQA 3).
     static let prefillQueriesPerThreadgroup = 16
 
+    /// `DARKBLOOM_INKLING2_DENSE_PREFILL=0` disables the dense fresh-prompt NAX prefill specialization.
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
 
@@ -942,7 +944,7 @@ public enum Inkling2PagedAttention {
         /// Prefill pass only: fresh prompt contained in its window with full 32-key tiles.
         var densePrefill: Bool = false
         /// The fused kernel takes a batch-1 verify window's row limit (`deadTile`).
-        var rowLimited = false
+        var rowLimited: Bool = false
 
         /// The merge pass depends on the dtype, head dim and layout only.
         var mergeVariant: Variant {
@@ -952,8 +954,8 @@ public enum Inkling2PagedAttention {
         }
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
-        /// Simdgroups of a prefill threadgroup (16 rows each).
-        var prefillSimdgroups: Int { (qpt * gqa + 15) / 16 }
+        /// Simdgroups of a prefill threadgroup: 1 SG/TG (32 threads) maximizes M5 Max TG-SRAM occupancy.
+        var prefillSimdgroups: Int { 1 }
 
         func template(pass: Pass) -> [(String, any KernelTemplateArg)] {
             if pass == .merge || pass == .mergeAfter {

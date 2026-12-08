@@ -1,18 +1,10 @@
-// Zero-escape 5-bit packed E4M3 scale codec for NVFP4 MoE expert banks (layers 0..19).
-// Cuts NVFP4 scale DRAM traffic by 33.3% (144 B -> 96 B/row on gateUp; 72 B -> 48 B/row on down)
-// with ZERO escapes on 99.999%+ of lanes/rows (sentinel baseCode == 63 falls back to raw `sc`),
-// ZERO lookup tables, ZERO serial bitstream dependencies, and 100% GPU bit-exact self-verification.
-//
-// Formats:
-//   - mode 1 (`K = 2304`, `SB = 72`, `SK = 8`, 9 SBs/lane):
-//     Warp-coalesced `[E, N / 4, 3, 32]` uint32 (`128 B` per warp step).
-//     Each lane holds 3 uint32s (`sw0, sw1, sw2`) packing its 9 SBs (18 scales x 5 bits = 90 bits)
-//     plus 6-bit per-lane `baseCode = base - 64` in bits 30..31 of `sw0, sw1, sw2` (63 = raw fallback).
-//     All 18 scales are preloaded into 3 registers BEFORE the K-loop -> 0 scale loads in inner loop.
-//   - mode 2 (`K = 1152`, `SB = 36`, any `SK`):
-//     Row-contiguous `[E, N, 12]` uint32 (`48 B/row` vs `72 B/row`, fits inside 1 cache line).
-//     Each word `w` packs 3 consecutive SBs (6 scales x 5 bits = bits 0..29);
-//     bits 30..31 of words `0, 1, 2` store 6-bit per-row `baseCode = base - 64` (63 = raw fallback).
+// Zero-escape packed scale codecs for MoE expert banks:
+//   - NVFP4 (layers 0..19): 5-bit packed E4M3 scales (-33.3% scale DRAM, 0 K-loop loads).
+//     mode 1 (K=2304): [E, N/4, 3, 32] uint32 (96 B/row); mode 3 (K=1152): [E, N/4, 48] uint32 (48 B/row).
+//   - MXFP8 (layers 20..23): 3-bit packed E8M0 exponent scales (-55.6% scale DRAM, 0 K-loop loads).
+//     mode 4 (K=2304): [E, N/4, 32] uint32 (32 B/row, 2 cache lines/warp, per-row base in bits 27..30).
+//     mode 5 (K=1152): [E, N/4, 32] uint16 (16 B/row, 1 cache line/warp, per-row base in bits 12..15 of sub 4,5).
+// All codecs are 100% lossless, GPU bit-exact verified (mismatches == 0), with sentinel raw fallback.
 import Foundation
 import MLX
 
@@ -20,15 +12,19 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
     let experts: Int
     let outputs: Int
     let inputs: Int
-    let mode: Int          // 1 = warp-coalesced 9-SB/lane (K=2304), 2 = row-packed 3-SB/word (K=1152)
-    let packed: MLXArray   // uint32
+    let mode: Int          // 1/3 = NVFP4 5-bit (K=2304/1152), 4/5 = MXFP8 3-bit (K=2304/1152)
+    let packed: MLXArray   // uint32 (modes 1, 3, 4) or uint16 (mode 5)
+    let allFit: Bool       // true when 0 rows overflowed to raw fallback (verified on GPU)
 
-    init(experts: Int, outputs: Int, inputs: Int, mode: Int, packed: MLXArray) {
+    init(
+        experts: Int, outputs: Int, inputs: Int, mode: Int, packed: MLXArray, allFit: Bool = false
+    ) {
         self.experts = experts
         self.outputs = outputs
         self.inputs = inputs
         self.mode = mode
         self.packed = packed
+        self.allFit = allFit
     }
 }
 
@@ -37,30 +33,37 @@ enum Inkling2NVFP4Scales5 {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NVFP4_SC5"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    static let mxSc3Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MXFP8_SC3"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var banks: [ObjectIdentifier: (MLXArray, Inkling2NVFP4Scales5Bank?)] = [:]
 
     static func lookup(_ scales: MLXArray) -> Inkling2NVFP4Scales5Bank? {
-        guard enabled else { return nil }
+        guard enabled || mxSc3Enabled else { return nil }
         let id = ObjectIdentifier(scales)
-        return lock.withLock { banks[id]?.1 }
+        guard let bank = lock.withLock({ banks[id]?.1 }) else { return nil }
+        return (bank.mode >= 4 ? mxSc3Enabled : enabled) ? bank : nil
     }
 
     /// Encodes, verifies and registers one bank's scales outside `warm(_:)`
     /// (expert-kernel tests and benchmarks on synthetic banks).
     @discardableResult
-    static func warm(scales sc: MLXArray, k: Int) -> Inkling2NVFP4Scales5Bank? {
-        guard enabled else { return nil }
+    static func warm(
+        scales sc: MLXArray, k: Int, format: Inkling2ExpertFormat = .nvfp4
+    ) -> Inkling2NVFP4Scales5Bank? {
+        guard (format == .mxfp8 ? mxSc3Enabled : enabled) else { return nil }
         let id = ObjectIdentifier(sc)
         if let hit = lock.withLock({ banks[id] }) { return hit.1 }
-        let built = encodeAndVerify(sc, k: k)
+        let built = encodeAndVerify(sc, k: k, format: format)
         lock.withLock { if banks[id] == nil { banks[id] = (sc, built) } }
         return built
     }
 
     static func warm(_ model: Inkling2Model) {
-        guard enabled else { return }
+        guard enabled || mxSc3Enabled else { return }
         let logEnabled = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NVFP4_SC5_LOG"] == "1"
         let t0 = logEnabled ? CFAbsoluteTimeGetCurrent() : 0
         var builtCount = 0
@@ -68,12 +71,13 @@ enum Inkling2NVFP4Scales5 {
         var totalPack = 0
         for (li, layer) in model.model.layers.enumerated() {
             for (bi, bank) in [layer.mlp.experts.gateUp, layer.mlp.experts.down].enumerated() {
-                guard let q = bank as? Inkling2QuantizedExpertBank, q.format == .nvfp4
+                guard let q = bank as? Inkling2QuantizedExpertBank,
+                    (q.format == .nvfp4 && enabled) || (q.format == .mxfp8 && mxSc3Enabled)
                 else { continue }
                 let sc = q.scales
                 let id = ObjectIdentifier(sc)
                 if lock.withLock({ banks[id] != nil }) { continue }
-                let built = encodeAndVerify(sc, k: q.inputDimensions)
+                let built = encodeAndVerify(sc, k: q.inputDimensions, format: q.format)
                 lock.withLock {
                     if banks[id] == nil { banks[id] = (sc, built) }
                 }
@@ -81,15 +85,15 @@ enum Inkling2NVFP4Scales5 {
                     builtCount += 1
                     totalRaw += sc.nbytes
                     totalPack += built.packed.nbytes
-                    if logEnabled && li < 2 {
+                    if logEnabled && (li < 2 || q.format == .mxfp8) {
                         let name = bi == 0 ? "gateUp" : "down"
-                        let msg = String(format: "[NVFP4Sc5] L%02d %@ mode=%d %d->%d B ok\n",
-                            li, name, built.mode, sc.nbytes, built.packed.nbytes)
+                        let msg = String(format: "[ExpertSc] L%02d %@ mode=%d allFit=%d %d->%d B ok\n",
+                            li, name, built.mode, built.allFit ? 1 : 0, sc.nbytes, built.packed.nbytes)
                         FileHandle.standardError.write(Data(msg.utf8))
                     }
                 } else if logEnabled {
                     let name = bi == 0 ? "gateUp" : "down"
-                    let msg = "[NVFP4Sc5] L\(li) \(name) FAILED\n"
+                    let msg = "[ExpertSc] L\(li) \(name) FAILED\n"
                     FileHandle.standardError.write(Data(msg.utf8))
                 }
             }
@@ -97,14 +101,14 @@ enum Inkling2NVFP4Scales5 {
         Memory.clearCache()
         if logEnabled {
             let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-            let msg = String(format: "[NVFP4Sc5] warmed %d banks %.1f->%.1f MB (%.1f%%) in %.1f ms\n",
+            let msg = String(format: "[ExpertSc] warmed %d banks %.1f->%.1f MB (%.1f%%) in %.1f ms\n",
                 builtCount, Double(totalRaw) / 1e6, Double(totalPack) / 1e6,
                 totalRaw > 0 ? Double(totalPack) * 100.0 / Double(totalRaw) : 0.0, ms)
             FileHandle.standardError.write(Data(msg.utf8))
         }
     }
 
-    // Mode 1: K = 2304 (SB = 72, SK = 8, 9 SBs/lane) -> [E, N/4, 3, 32] uint32.
+    // Mode 1: K = 2304 (SB = 72, SK = 8, 9 SBs/lane) -> [E, N/4, 3, 32] uint32 (96 B/row).
     private static let encodeMode1Kernel = MLXFast.metalKernel(
         name: "inkling2_nvfp4_sc5_encode_m1",
         inputNames: ["sc", "prm"],
@@ -187,9 +191,7 @@ enum Inkling2NVFP4Scales5 {
                 for (uint j = 0u; j < 3u; j++) {
                     const uint it = g * 3u + j;
                     const uint pair = w >> (j * 10u);
-                    const uint ra = base + (pair & 31u);
-                    const uint rb = base + ((pair >> 5) & 31u);
-                    const uint rec = ra | (rb << 8);
+                    const uint rec = (base + (pair & 31u)) | ((base + ((pair >> 5) & 31u)) << 8);
                     if (rec != uint(srow[ks + it * 8u])) bad++;
                 }
             }
@@ -198,17 +200,24 @@ enum Inkling2NVFP4Scales5 {
             }
             """)
 
-    // Mode 2: K = 1152 (SB = 36, W = 12 words/row) -> [E, N, 12] uint32 (48 B/row).
-    private static let encodeMode2Kernel = MLXFast.metalKernel(
-        name: "inkling2_nvfp4_sc5_encode_m2",
+    // Mode 3: Warp-coalesced K = 1152 (SB = 36, SK = 8) -> [E, N/4, 48] uint32 (48 B/row, 0 K-loop loads).
+    private static let encodeMode3Kernel = MLXFast.metalKernel(
+        name: "inkling2_nvfp4_sc5_encode_m3",
         inputNames: ["sc", "prm"],
         outputNames: ["packed"],
         source: """
             const uint E = prm[0], N = prm[1];
-            const uint totalRows = E * N;
-            const uint rowIdx = thread_position_in_grid.x;
-            if (rowIdx >= totalRows) return;
-            const device ushort* srow = ((const device ushort*)sc) + size_t(rowIdx) * 36u;
+            const uint totalWarps = E * (N >> 2);
+            const uint gtid = thread_position_in_grid.x;
+            const uint warpIdx = gtid >> 5;
+            const uint lane32 = gtid & 31u;
+            if (warpIdx >= totalWarps) return;
+            const uint tilesPerE = N >> 2;
+            const uint e = warpIdx / tilesPerE;
+            const uint rInTile = lane32 >> 3;
+            const uint sub = lane32 & 7u;
+            const uint row = (warpIdx % tilesPerE) * 4u + rInTile;
+            const device ushort* srow = ((const device ushort*)sc) + (size_t(e) * N + row) * 36u;
             uint mn = 255u, mx = 0u;
             for (uint s = 0u; s < 36u; s++) {
                 const uint p = uint(srow[s]);
@@ -219,64 +228,177 @@ enum Inkling2NVFP4Scales5 {
             const bool fits = (mn >= 64u) && (mx - mn <= 31u) && (mn - 64u < 63u);
             const uint baseCode = fits ? (mn - 64u) : 63u;
             const uint base = fits ? mn : 0u;
-            device uint* dst = packed + size_t(rowIdx) * 12u;
-            for (uint g = 0u; g < 12u; g++) {
-                uint acc = 0u;
-                if (fits) {
-                    #pragma unroll
-                    for (uint j = 0u; j < 3u; j++) {
-                        const uint p = uint(srow[g * 3u + j]);
-                        const uint a = (p & 0xFFu) - base;
-                        const uint b = (p >> 8) - base;
-                        acc |= ((a & 31u) | ((b & 31u) << 5)) << (j * 10u);
-                    }
+            uint w0 = 0u;
+            if (fits) {
+                #pragma unroll
+                for (uint it = 0u; it < 3u; it++) {
+                    const uint p = uint(srow[sub + it * 8u]);
+                    const uint a = (p & 0xFFu) - base, b = (p >> 8) - base;
+                    w0 |= ((a & 31u) | ((b & 31u) << 5)) << (it * 10u);
                 }
-                if (g == 0u) acc |= (baseCode & 3u) << 30;
-                else if (g == 1u) acc |= ((baseCode >> 2) & 3u) << 30;
-                else if (g == 2u) acc |= ((baseCode >> 4) & 3u) << 30;
-                dst[g] = acc;
+            }
+            w0 |= ((sub & 1u) ? ((baseCode >> 4) & 3u) : (baseCode & 3u)) << 30;
+            device uint* dst = packed + size_t(warpIdx) * 48u;
+            dst[lane32] = w0;
+            if (sub < 4u) {
+                uint w1 = 0u;
+                if (fits) {
+                    const uint p3 = uint(srow[sub + 24u]);
+                    const uint p4 = uint(srow[sub + 32u]);
+                    const uint p3h = uint(srow[sub + 28u]);
+                    w1 |= (((p3 & 0xFFu) - base) & 31u) | ((((p3 >> 8) - base) & 31u) << 5);
+                    w1 |= ((((p4 & 0xFFu) - base) & 31u) | ((((p4 >> 8) - base) & 31u) << 5)) << 10;
+                    w1 |= ((((p3h & 0xFFu) - base) & 31u) | ((((p3h >> 8) - base) & 31u) << 5)) << 20;
+                }
+                if ((sub & 1u) == 0u) w1 |= ((baseCode >> 2) & 3u) << 30;
+                dst[32u + (rInTile << 2) + sub] = w1;
             }
             """)
 
-    private static let verifyMode2Kernel = MLXFast.metalKernel(
-        name: "inkling2_nvfp4_sc5_verify_m2",
+    private static let verifyMode3Kernel = MLXFast.metalKernel(
+        name: "inkling2_nvfp4_sc5_verify_m3",
         inputNames: ["packed", "sc", "prm"],
         outputNames: ["mismatches"],
         source: """
             const uint E = prm[0], N = prm[1];
-            const uint totalRows = E * N;
-            const uint rowIdx = thread_position_in_grid.x;
-            if (rowIdx >= totalRows) return;
-            const device ushort* srow = ((const device ushort*)sc) + size_t(rowIdx) * 36u;
-            const device uint* src = packed + size_t(rowIdx) * 12u;
-            const uint baseCode = (src[0] >> 30) | ((src[1] >> 28) & 0xCu) | ((src[2] >> 26) & 0x30u);
+            const uint totalWarps = E * (N >> 2);
+            const uint gtid = thread_position_in_grid.x;
+            const uint warpIdx = gtid >> 5;
+            const uint lane32 = gtid & 31u;
+            if (warpIdx >= totalWarps) return;
+            const uint tilesPerE = N >> 2;
+            const uint e = warpIdx / tilesPerE;
+            const uint rInTile = lane32 >> 3;
+            const uint sub = lane32 & 7u;
+            const uint row = (warpIdx % tilesPerE) * 4u + rInTile;
+            const device ushort* srow = ((const device ushort*)sc) + (size_t(e) * N + row) * 36u;
+            const device uint* tile = packed + size_t(warpIdx) * 48u;
+            const uint w0 = tile[lane32];
+            const uint w1 = tile[32u + (rInTile << 2) + (sub & 3u)];
+            const uint my = (w0 >> 30) | ((w1 >> 28) & 0xCu);
+            const uint other = simd_shuffle_xor(my, 1u);
+            const uint baseCode = (sub & 1u)
+                ? ((other & 0xFu) | ((my & 3u) << 4))
+                : ((my & 0xFu) | ((other & 3u) << 4));
             if (baseCode == 63u) return;
             const uint base = baseCode + 64u;
+            const uint sw1 = (sub < 4u) ? w1 : (w1 >> 20);
             uint bad = 0u;
-            for (uint g = 0u; g < 12u; g++) {
-                const uint w = src[g];
-                #pragma unroll
-                for (uint j = 0u; j < 3u; j++) {
-                    const uint pair = w >> (j * 10u);
-                    const uint rec = (base + (pair & 31u)) | ((base + ((pair >> 5) & 31u)) << 8);
-                    if (rec != uint(srow[g * 3u + j])) bad++;
-                }
+            for (uint it = 0u; it < 5u; it++) {
+                const uint s = sub + it * 8u;
+                if (s >= 36u) break;
+                const uint pair = (it < 3u) ? (w0 >> (it * 10u)) : (sw1 >> ((it - 3u) * 10u));
+                const uint rec = (base + (pair & 31u)) | ((base + ((pair >> 5) & 31u)) << 8);
+                if (rec != uint(srow[s])) bad++;
             }
             if (bad != 0u) {
                 atomic_fetch_add_explicit((device atomic_uint*)mismatches, bad, memory_order_relaxed);
             }
             """)
 
-    static func encodeAndVerify(_ scales: MLXArray, k: Int) -> Inkling2NVFP4Scales5Bank? {
+    // Modes 4 & 5: MXFP8 3-bit E8M0 scales (K=2304 -> [E,N/4,32] u32; K=1152 -> [E,N/4,32] u16).
+    private static let encodeMxSc3Kernel = MLXFast.metalKernel(
+        name: "inkling2_mxfp8_sc3_encode",
+        inputNames: ["sc", "prm"],
+        outputNames: ["packed"],
+        source: """
+const uint E = prm[0], N = prm[1], totalWarps = E * (N >> 2);
+const uint gtid = thread_position_in_grid.x, warpIdx = gtid >> 5, lane32 = gtid & 31u;
+if (warpIdx >= totalWarps) return;
+const uint tilesPerE = N >> 2, e = warpIdx / tilesPerE, sub = lane32 & 7u;
+const uint row = (warpIdx % tilesPerE) * 4u + (lane32 >> 3);
+constexpr uint SB = (MODE == 4) ? 72u : 36u, IT = (MODE == 4) ? 9u : 5u;
+const device uchar* srow = sc + (size_t(e) * N + row) * SB;
+uint mn = 255u, mx = 0u, vals[IT];
+#pragma unroll
+for (uint it = 0u; it < IT; it++) {
+    const uint s = sub + it * 8u;
+    if (MODE == 4 || s < SB) { const uint v = uint(srow[s]); vals[it] = v; mn = min(mn, v); mx = max(mx, v); }
+    else vals[it] = 0u;
+}
+mn = min(mn, simd_shuffle_xor(mn, 1u)); mn = min(mn, simd_shuffle_xor(mn, 2u)); mn = min(mn, simd_shuffle_xor(mn, 4u));
+mx = max(mx, simd_shuffle_xor(mx, 1u)); mx = max(mx, simd_shuffle_xor(mx, 2u)); mx = max(mx, simd_shuffle_xor(mx, 4u));
+const bool fits = (mx - mn <= 7u) && (mn < 255u);
+const uint base = fits ? mn : 255u;
+uint w = 0u;
+if (fits) {
+    #pragma unroll
+    for (uint it = 0u; it < IT; it++) {
+        if (MODE == 4 || sub + it * 8u < SB) w |= ((vals[it] - base) & 7u) << (it * 3u);
+    }
+}
+if constexpr (MODE == 4) {
+    w |= ((sub & 1u) ? ((base >> 4) & 0xFu) : (base & 0xFu)) << 27;
+    packed[size_t(warpIdx) * 32u + lane32] = w;
+} else {
+    if (sub == 4u) w |= (base & 0xFu) << 12;
+    else if (sub == 5u) w |= ((base >> 4) & 0xFu) << 12;
+    packed[size_t(warpIdx) * 32u + lane32] = ushort(w);
+}
+""")
+
+    private static let verifyMxSc3Kernel = MLXFast.metalKernel(
+        name: "inkling2_mxfp8_sc3_verify",
+        inputNames: ["packed", "sc", "prm"],
+        outputNames: ["stats"],
+        source: """
+const uint E = prm[0], N = prm[1], totalWarps = E * (N >> 2);
+const uint gtid = thread_position_in_grid.x, warpIdx = gtid >> 5, lane32 = gtid & 31u;
+if (warpIdx >= totalWarps) return;
+const uint tilesPerE = N >> 2, e = warpIdx / tilesPerE, rInTile = lane32 >> 3, sub = lane32 & 7u;
+const uint row = (warpIdx % tilesPerE) * 4u + rInTile;
+constexpr uint SB = (MODE == 4) ? 72u : 36u, IT = (MODE == 4) ? 9u : 5u;
+const device uchar* srow = sc + (size_t(e) * N + row) * SB;
+const uint w = uint(packed[size_t(warpIdx) * 32u + lane32]);
+uint base;
+if constexpr (MODE == 4) {
+    const uint nib = (w >> 27) & 0xFu, other = simd_shuffle_xor(nib, 1u);
+    base = (sub & 1u) ? (other | (nib << 4)) : (nib | (other << 4));
+} else {
+    const uint nib = w >> 12;
+    base = simd_shuffle(nib, ushort((rInTile << 3) | 4u)) | (simd_shuffle(nib, ushort((rInTile << 3) | 5u)) << 4);
+}
+if (base == 255u) {
+    if (sub == 0u) atomic_fetch_add_explicit((device atomic_uint*)(stats + 1), 1u, memory_order_relaxed);
+    return;
+}
+uint bad = 0u, sw = w;
+#pragma unroll
+for (uint it = 0u; it < IT; it++, sw >>= 3) {
+    const uint s = sub + it * 8u;
+    if ((MODE == 4 || s < SB) && (base + (sw & 7u)) != uint(srow[s])) bad++;
+}
+if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory_order_relaxed);
+""")
+
+    static func encodeAndVerify(
+        _ scales: MLXArray, k: Int, format: Inkling2ExpertFormat = .nvfp4
+    ) -> Inkling2NVFP4Scales5Bank? {
         guard scales.ndim == 3, scales.dtype == .uint8 else { return nil }
-        let e = scales.dim(0)
-        let n = scales.dim(1)
-        let sCount = scales.dim(2)
-        guard sCount == k / 16, e >= 8, n % 4 == 0 else { return nil }
+        let (e, n, sCount) = (scales.dim(0), scales.dim(1), scales.dim(2))
+        guard e >= 8, n % 4 == 0 else { return nil }
         let prm = MLXArray([UInt32(e), UInt32(n), UInt32(k), 0, 0, 0, 0, 0], [8])
+        let grid = ((e * (n / 4) * 32 + 255) / 256) * 256
+        if format == .mxfp8 {
+            guard sCount == k / 32, k == 2304 || k == 1152 else { return nil }
+            let mode = k == 2304 ? 4 : 5
+            let dt: DType = mode == 4 ? .uint32 : .uint16
+            let packed = encodeMxSc3Kernel(
+                [scales, prm], template: [("MODE", mode)],
+                grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[e, n / 4, 32]], outputDTypes: [dt])[0]
+            let stats = verifyMxSc3Kernel(
+                [packed, scales, prm], template: [("MODE", mode)],
+                grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
+            eval(packed, stats)
+            let st = stats.asArray(UInt32.self)
+            guard st[0] == 0 else { return nil }
+            return Inkling2NVFP4Scales5Bank(
+                experts: e, outputs: n, inputs: k, mode: mode, packed: packed, allFit: st[1] == 0)
+        }
+        guard sCount == k / 16 else { return nil }
         if k == 2304 {
-            let totalWarps = e * (n / 4)
-            let grid = ((totalWarps * 32 + 255) / 256) * 256
             let packed = encodeMode1Kernel(
                 [scales, prm],
                 grid: (grid, 1, 1), threadGroup: (256, 1, 1),
@@ -289,19 +411,17 @@ enum Inkling2NVFP4Scales5 {
             guard mm.item(UInt32.self) == 0 else { return nil }
             return Inkling2NVFP4Scales5Bank(experts: e, outputs: n, inputs: k, mode: 1, packed: packed)
         } else if k == 1152 {
-            let totalRows = e * n
-            let grid = ((totalRows + 255) / 256) * 256
-            let packed = encodeMode2Kernel(
+            let packed = encodeMode3Kernel(
                 [scales, prm],
                 grid: (grid, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[e, n, 12]], outputDTypes: [.uint32])[0]
-            let mm = verifyMode2Kernel(
+                outputShapes: [[e, n / 4, 48]], outputDTypes: [.uint32])[0]
+            let mm = verifyMode3Kernel(
                 [packed, scales, prm],
                 grid: (grid, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
             eval(packed, mm)
             guard mm.item(UInt32.self) == 0 else { return nil }
-            return Inkling2NVFP4Scales5Bank(experts: e, outputs: n, inputs: k, mode: 2, packed: packed)
+            return Inkling2NVFP4Scales5Bank(experts: e, outputs: n, inputs: k, mode: 3, packed: packed)
         }
         return nil
     }

@@ -28,7 +28,12 @@ enum Inkling2MoEPrefill {
 
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
-    static let packedSSMEnabled = (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_SSM"] ?? "1") == "1"
+
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_PSC5=0` reads raw E4M3 scales instead of packed 5-bit scales.
+    static let psc5Enabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_PSC5")
+
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TUNE=0` skips first-call tile/buffering/psc5 autotuning.
+    static let tuneEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_TUNE")
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -50,7 +55,8 @@ enum Inkling2MoEPrefill {
         var rowGroups = 4
         var columnGroups = 2
         /// Padding of each weight-tile row in threadgroup memory (elements).
-        var padding = 8
+        /// `0` enables the bank-conflict-free XOR-swizzled 64-wide layout (`16.0 KiB` TG).
+        var padding = 0
 
         var threads: Int { 32 * rowGroups * columnGroups }
 
@@ -85,23 +91,17 @@ enum Inkling2MoEPrefill {
     /// The tuned tile for large batches (> 48 avg pairs/expert), or `envTile`.
     static let defaultTile: Tile = envTile ?? Tile()
 
-    /// Low-GPR, conflict-free adaptive `BM = 128` tile (`4x2` simdgroups, `TM = 2`,
-    /// `TN = 2`, `20.0 KiB` TG mem, 0-way bank conflicts, 0 B spill on `applegpu_g17s`):
-    /// strided row mapping gives identical 1-pass `kk += 32` load balance for
-    /// `<= 64`-pair experts while eliminating 2x weight DRAM re-reads on `65..128`-pair
-    /// hot experts.
+    /// Bank-conflict-free XOR-swizzled `BM = 128, BN = 64, BK = 64` tile (`4x2`
+    /// simdgroups, `NT = 256`, `TM = 2`, `TN = 2`, `PAD = 0`, `16.0 KiB` TG mem exact,
+    /// `80-82 GPR`, `0 B` spill on `applegpu_g17s`): cuts double-buffered weight SRAM
+    /// from `20.0 KiB` (1 TG/core) to `16.0 KiB` (2 TGs/core = 2x occupancy) while
+    /// preserving full `BM = 128` hot-expert reuse and peak 128 B/cycle TG bandwidth.
     static let adaptiveTile = Tile(
-        rows: 128, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
+        rows: 128, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 0)
 
     /// Legacy `BM = 64` tile kept selectable via `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`.
     static let smallTile = Tile(
-        rows: 64, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
-
-    /// The same row plan with half as many output columns and SIMD groups
-    /// per threadgroup for the down projection. The smaller weight buffer
-    /// lets more threadgroups run together while preserving each dot product.
-    static let smallDownTile = Tile(
-        rows: 64, columns: 32, depth: 64, rowGroups: 4, columnGroups: 1, padding: 16)
+        rows: 64, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 0)
 
     /// Selects the tile for a prefill call: honors `tileOverride` and
     /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `adaptiveTile`.
@@ -116,6 +116,7 @@ enum Inkling2MoEPrefill {
         let weight: MLXArray
         let scales: MLXArray?
         let globalScale: MLXArray?
+        let packedScales: Inkling2NVFP4Scales5Bank?
         let experts: Int
         let outputs: Int
         let inputs: Int
@@ -126,17 +127,27 @@ enum Inkling2MoEPrefill {
                 weight = q.weight
                 scales = q.scales
                 globalScale = q.globalScale
+                packedScales = q.format == .nvfp4 ? Inkling2NVFP4Scales5.lookup(q.scales) : nil
             } else if let d = bank as? Inkling2DenseExpertBank {
                 format = .dense
                 weight = d.weight
                 scales = nil
                 globalScale = nil
+                packedScales = nil
             } else {
                 return nil
             }
             experts = bank.experts
             outputs = bank.outputDimensions
             inputs = bank.inputDimensions
+        }
+
+        var psc5Mode: Int {
+            guard psc5Enabled, format == .nvfp4, let p = packedScales,
+                p.experts == experts, p.outputs == outputs, p.inputs == inputs, outputs % 4 == 0,
+                (p.mode == 1 && inputs == 2304) || (p.mode == 3 && inputs == 1152)
+            else { return 0 }
+            return p.mode
         }
 
         var formatCode: Int {
@@ -273,41 +284,197 @@ enum Inkling2MoEPrefill {
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
-        let engine = state as? Inkling2EngineStepState
-        let attentionNext: MLXArray? = {
-            guard packedSSMEnabled, let engine, engine.dtype == dtype, l > 16,
-                let next = engine.prefillAttentionStateForPackedSSM(slot: slot),
-                next.shape == [b, kConv - 1, hidden], next.dtype == x.dtype
-            else { return nil }
-            return next
-        }()
-        let packedSSM = attentionNext != nil
         let key = Key(
-            kind: packedSSM ? 6 : 4, format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
+            kind: 4, format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
             n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
         let launch = launches.launch(key) {
-            let kernel = packedSSM ? combinePackedPostMLPKernel : combinePostMLPKernel
-            return kernel.prepare(
+            combinePostMLPKernel.prepare(
                 template: [
                     ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
                     ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
                     ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                 ],
                 grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
-                outputShapes: [[b, l, hidden], [b, kConv - 1, packedSSM ? 2 * hidden : hidden]],
-                outputDTypes: [dtype, x.dtype])
+                outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
         }
-        var inputs = [projected, flatIndices, invOrder, w, prev, conv.weight, residual.reshaped(b, l, hidden)]
-        if let attentionNext, let engine {
-            inputs.append(attentionNext)
-            let out = launch(inputs)
-            engine.stagePrefillPackedSSM(slot: slot, ssm: out[1], length: l)
-            return (out[0], out[1][0..., 0..., hidden...])
-        }
-        let out = launch(inputs)
+        let out = launch([
+            projected, flatIndices, invOrder, w, prev, conv.weight,
+            residual.reshaped(b, l, hidden),
+        ])
         state.setConvState(slot: slot, .postMLP, out[1], input: out[0])
         return (out[0], out[1])
     }
+
+    struct ExecConfig: Hashable, Sendable {
+        let tile: Tile; let doubleBuffered: Bool; let usePsc5: Bool
+    }
+
+    private static func runPlan(
+        _ flatIndices: MLXArray, rows: Int, topK: Int, experts: Int, bm: Int, bm2: Int? = nil
+    ) -> [MLXArray] {
+        let pairs = rows * topK, maxT = pairs / bm + min(experts, pairs)
+        let dummy = Tile(rows: bm, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
+        if let bm2 {
+            let maxT2 = pairs / bm2 + min(experts, pairs)
+            return launches.launch(Key(kind: 6, format: bm2, n: 0, k: 0, experts: experts, topK: topK, rows: rows, tile: dummy)) {
+                planDualKernel.prepare(
+                    template: [("E", experts), ("BM", bm), ("MAXT", maxT), ("BM2", bm2), ("MAXT2", maxT2)],
+                    grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                    outputShapes: [[maxT * 4], [pairs], [pairs], [maxT2 * 4]],
+                    outputDTypes: [.int32, .int32, .int32, .int32])
+            }([flatIndices])
+        }
+        return launches.launch(Key(kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows, tile: dummy)) {
+            planKernel.prepare(
+                template: [("E", experts), ("BM", bm), ("MAXT", maxT)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[maxT * 4], [pairs], [pairs]],
+                outputDTypes: [.int32, .int32, .int32])
+        }([flatIndices])
+    }
+
+    private static func runGemm(
+        _ input: MLXArray, tiles: MLXArray, order: MLXArray, bank: Bank, up: Bool,
+        gateCap: Float, upCap: Float, rows: Int, topK: Int, cfg: ExecConfig
+    ) -> MLXArray {
+        let (n, k, experts) = (bank.outputs, bank.inputs, bank.experts), pairs = rows * topK, useTile = cfg.tile
+        let maxT = pairs / useTile.rows + min(experts, pairs)
+        let swiz = useTile.padding == 0 && useTile.depth == 64 && useTile.columns == 64 && useTile.threads == 256
+        let dbuf = swiz ? cfg.doubleBuffered : true
+        let psc5 = (swiz && cfg.usePsc5) ? bank.psc5Mode : 0
+        let table = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
+            && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
+        let key = Key(
+            kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode | (dbuf ? 8 : 0) | (psc5 << 4),
+            n: n, k: k, experts: experts, topK: topK, rows: rows, tile: useTile)
+        let launch = launches.launch(key) {
+            gemmKernel.prepare(
+                template: [
+                    ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
+                    ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
+                    ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
+                    ("PAD", useTile.padding), ("RELAX", true), ("UP", up), ("TABLE", table),
+                    ("DBUF", dbuf), ("PSC5", psc5),
+                ],
+                grid: (n / useTile.columns * useTile.threads, maxT, 1), threadGroup: (useTile.threads, 1, 1),
+                outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
+        }
+        return launch([
+            input, tiles, order, bank.weight, bank.scales ?? constants.bytes,
+            bank.globalScale ?? constants.ones,
+            table ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap),
+            psc5 != 0 ? bank.packedScales!.packed : constants.uints,
+        ])[0]
+    }
+
+    /// Zero-inversion, 0-uint16-bit-diff first-call autotuner for M5 Max MoE prefill.
+    private final class MoEAutotuner: @unchecked Sendable {
+        struct CacheKey: Hashable {
+            let format: Int; let upN: Int; let upK: Int; let downN: Int; let downK: Int
+            let experts: Int; let topK: Int; let hasUpPsc: Bool; let hasDownPsc: Bool
+        }
+        private let lock = NSLock()
+        private var cache: [CacheKey: (up: ExecConfig, down: ExecConfig)] = [:]
+
+        func resolve(
+            x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
+            gateCap: Float, upCap: Float
+        ) -> (up: ExecConfig, down: ExecConfig)? {
+            let key = CacheKey(
+                format: gateUp.formatCode, upN: gateUp.outputs, upK: gateUp.inputs,
+                downN: down.outputs, downK: down.inputs, experts: gateUp.experts, topK: topK,
+                hasUpPsc: gateUp.psc5Mode != 0, hasDownPsc: down.psc5Mode != 0)
+            if let hit = lock.withLock({ cache[key] }) { return hit }
+            guard x.dim(0) >= 128 else { return nil }
+            let chosen = benchmark(
+                x: x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+                gateCap: gateCap, upCap: upCap)
+            return lock.withLock {
+                if let existing = cache[key] { return existing }
+                cache[key] = chosen; return chosen
+            }
+        }
+
+        private func race(
+            input: MLXArray, bank: Bank, up: Bool, gateCap: Float, upCap: Float, rows: Int,
+            topK: Int, t128: MLXArray, t64: MLXArray, order: MLXArray, candidates: [ExecConfig]
+        ) -> (winner: ExecConfig, refOut: MLXArray) {
+            let base = candidates[0]
+            func tFor(_ c: ExecConfig) -> MLXArray { c.tile.rows == 128 ? t128 : t64 }
+            let refOut = Inkling2MoEPrefill.runGemm(
+                input, tiles: tFor(base), order: order, bank: bank, up: up,
+                gateCap: gateCap, upCap: upCap, rows: rows, topK: topK, cfg: base)
+            eval(refOut)
+            let refBits = refOut.view(dtype: .uint16)
+            var passed: [ExecConfig] = [base]
+            for cfg in candidates.dropFirst() {
+                let out = Inkling2MoEPrefill.runGemm(
+                    input, tiles: tFor(cfg), order: order, bank: bank, up: up,
+                    gateCap: gateCap, upCap: upCap, rows: rows, topK: topK, cfg: cfg)
+                eval(out)
+                if (out.view(dtype: .uint16) .== refBits).all().item(Bool.self) { passed.append(cfg) }
+            }
+            guard passed.count > 1 else { return (base, refOut) }
+            var times = [[UInt64]](repeating: [], count: passed.count)
+            for round in 0 ..< 3 {
+                for step in 0 ..< passed.count {
+                    let idx = (step + round) % passed.count, cfg = passed[idx], tArr = tFor(cfg)
+                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    let o0 = Inkling2MoEPrefill.runGemm(
+                        input, tiles: tArr, order: order, bank: bank, up: up,
+                        gateCap: gateCap, upCap: upCap, rows: rows, topK: topK, cfg: cfg)
+                    let o1 = Inkling2MoEPrefill.runGemm(
+                        input, tiles: tArr, order: order, bank: bank, up: up,
+                        gateCap: gateCap, upCap: upCap, rows: rows, topK: topK, cfg: cfg)
+                    eval(o0, o1)
+                    times[idx].append(DispatchTime.now().uptimeNanoseconds - t0)
+                }
+            }
+            func med(_ xs: [UInt64]) -> UInt64 { let s = xs.sorted(); return s[s.count / 2] }
+            let baseNs = med(times[0])
+            var bestIdx = 0, bestNs = baseNs
+            for i in 1 ..< passed.count { let ns = med(times[i]); if ns < bestNs { bestNs = ns; bestIdx = i } }
+            return ((bestIdx > 0 && bestNs * 100 <= baseNs * 99) ? passed[bestIdx] : base, refOut)
+        }
+
+        private func benchmark(
+            x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
+            gateCap: Float, upCap: Float
+        ) -> (up: ExecConfig, down: ExecConfig) {
+            let rows = x.dim(0)
+            eval(x, flatIndices)
+            let plan = Inkling2MoEPrefill.runPlan(
+                flatIndices, rows: rows, topK: topK, experts: gateUp.experts, bm: 128, bm2: 64)
+            eval(plan)
+            let (t128, order, t64) = (plan[0], plan[1], plan[3])
+            let big = Inkling2MoEPrefill.adaptiveTile, sml = Inkling2MoEPrefill.smallTile
+            func cands(_ b: Bank) -> [ExecConfig] {
+                b.psc5Mode != 0
+                    ? [
+                        ExecConfig(tile: big, doubleBuffered: true, usePsc5: false),
+                        ExecConfig(tile: big, doubleBuffered: true, usePsc5: true),
+                        ExecConfig(tile: sml, doubleBuffered: false, usePsc5: true),
+                        ExecConfig(tile: sml, doubleBuffered: true, usePsc5: true),
+                        ExecConfig(tile: big, doubleBuffered: false, usePsc5: false),
+                    ]
+                    : [
+                        ExecConfig(tile: big, doubleBuffered: true, usePsc5: false),
+                        ExecConfig(tile: big, doubleBuffered: false, usePsc5: false),
+                        ExecConfig(tile: sml, doubleBuffered: false, usePsc5: false),
+                    ]
+            }
+            let upRes = race(
+                input: x, bank: gateUp, up: true, gateCap: gateCap, upCap: upCap,
+                rows: rows, topK: topK, t128: t128, t64: t64, order: order, candidates: cands(gateUp))
+            let downRes = race(
+                input: upRes.refOut, bank: down, up: false, gateCap: gateCap, upCap: upCap,
+                rows: rows, topK: topK, t128: t128, t64: t64, order: order, candidates: cands(down))
+            Memory.clearCache()
+            return (upRes.winner, downRes.winner)
+        }
+    }
+
+    private static let moeAutotuner = MoEAutotuner()
 
     /// Runs plan + gate/up + down prefill GEMMs returning `projected` `[R * topK, H]` in sorted
     /// expert order plus `invOrder` mapping token-pair index `i` -> sorted row `slot`.
@@ -315,65 +482,45 @@ enum Inkling2MoEPrefill {
         _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
         gateCap: Float, upCap: Float, tile: Tile
     ) -> (projected: MLXArray, invOrder: MLXArray) {
-        let rows = x.dim(0)
-        let pairs = rows * topK
-        let experts = gateUp.experts
-        let maximumTiles = pairs / tile.rows + min(experts, pairs)
+        let rows = x.dim(0), experts = gateUp.experts
         let downTile: Tile = {
-            let defaultDownTile = envTile == nil && tile == smallTile ? smallDownTile : nil
-            guard tileOverride == nil, let selected = envDownTile ?? defaultDownTile,
-                selected.rows == tile.rows,
-                covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK,
-                       gateUp: gateUp, down: down, tile: selected)
-            else { return tile }
-            return selected
+            if let dt = envDownTile, tileOverride == nil, dt.rows == tile.rows,
+                covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK, gateUp: gateUp, down: down, tile: dt)
+            { return dt }
+            return tile
         }()
-
-        let plan = launches.launch(
-            Key(
-                kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
-                tile: Tile(rows: tile.rows, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
-            )
-        ) {
-            planKernel.prepare(
-                template: [("E", experts), ("BM", tile.rows), ("MAXT", maximumTiles)],
-                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-                outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
-                outputDTypes: [.int32, .int32, .int32])
-        }([flatIndices])
-        Inkling2Diagnostics.section?("moe-sort", plan)
-
-        func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
-            let (n, k) = (bank.outputs, bank.inputs)
-            let table = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
-                && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
-            let key = Key(
-                kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode, n: n, k: k, experts: experts,
-                topK: topK, rows: rows, tile: useTile)
-            let launch = launches.launch(key) {
-                gemmKernel.prepare(
-                    template: [
-                        ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
-                        ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
-                        ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
-                        ("PAD", useTile.padding), ("RELAX", true), ("UP", up), ("TABLE", table),
-                    ],
-                    grid: (n / useTile.columns * useTile.threads, maximumTiles, 1),
-                    threadGroup: (useTile.threads, 1, 1),
-                    outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
-            }
-            return launch([
-                input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
-                bank.globalScale ?? constants.ones,
-                table ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap),
-            ])[0]
+        let upCfg: ExecConfig, downCfg: ExecConfig
+        if tuneEnabled, tileOverride == nil, envTile == nil, envDownTile == nil,
+            Inkling2Diagnostics.section == nil, tile == adaptiveTile, x.dtype == .bfloat16,
+            covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK, gateUp: gateUp, down: down, tile: smallTile),
+            let tuned = moeAutotuner.resolve(
+                x: x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+                gateCap: gateCap, upCap: upCap)
+        {
+            (upCfg, downCfg) = (tuned.up, tuned.down)
+        } else {
+            upCfg = ExecConfig(tile: tile, doubleBuffered: true, usePsc5: gateUp.psc5Mode != 0)
+            downCfg = ExecConfig(tile: downTile, doubleBuffered: true, usePsc5: down.psc5Mode != 0)
         }
-
-        let activated = product(x, gateUp, up: true, useTile: tile)
+        let upTiles: MLXArray, downTiles: MLXArray, order: MLXArray, invOrder: MLXArray
+        if upCfg.tile.rows == downCfg.tile.rows {
+            let plan = runPlan(flatIndices, rows: rows, topK: topK, experts: experts, bm: upCfg.tile.rows)
+            Inkling2Diagnostics.section?("moe-sort", plan)
+            (upTiles, downTiles, order, invOrder) = (plan[0], plan[0], plan[1], plan[2])
+        } else {
+            let plan = runPlan(flatIndices, rows: rows, topK: topK, experts: experts, bm: upCfg.tile.rows, bm2: downCfg.tile.rows)
+            Inkling2Diagnostics.section?("moe-sort", [plan[0], plan[1], plan[2]])
+            (upTiles, order, invOrder, downTiles) = (plan[0], plan[1], plan[2], plan[3])
+        }
+        let activated = runGemm(
+            x, tiles: upTiles, order: order, bank: gateUp, up: true,
+            gateCap: gateCap, upCap: upCap, rows: rows, topK: topK, cfg: upCfg)
         Inkling2Diagnostics.section?("moe-gate-up+act", [activated])
-        let projected = product(activated, down, up: false, useTile: downTile)
+        let projected = runGemm(
+            activated, tiles: downTiles, order: order, bank: down, up: false,
+            gateCap: gateCap, upCap: upCap, rows: rows, topK: topK, cfg: downCfg)
         Inkling2Diagnostics.section?("moe-down", [projected])
-        return (projected, plan[2])
+        return (projected, invOrder)
     }
 
     /// The routed experts of `x` `[R, H]` for `indices` `[R, topK]` (distinct
@@ -448,6 +595,7 @@ enum Inkling2MoEPrefill {
         private var activationTables: [UInt64: MLXArray] = [:]
         // Eight elements: smaller inputs bind in the constant address space.
         let bytes = MLXArray([UInt8](repeating: 0, count: 8))
+        let uints = MLXArray([UInt32](repeating: 0, count: 8))
         let ones = MLXArray([Float](repeating: 1, count: 8))
         let bf16Zeros = MLXArray.zeros([8], dtype: .bfloat16)
         let f16Zeros = MLXArray.zeros([8], dtype: .float16)
@@ -514,86 +662,54 @@ out[i] = i < 65536u ? inkling_prefill_act::gate(z, caps[0]) : inkling_prefill_ac
 """#,
         header: activationHeader)
 
-    /// One threadgroup of 1024 threads groups the pairs by expert: `order`
-    /// lists the pairs by ascending expert and `tiles` has one
-    /// (expert, first, count, 0) row per tile of at most BM pairs in 4-bucket
-    /// heavy-first LPT order (>64, 33..64, 17..32, 1..16), expert -1 past the last.
+    private static func planSource(dual: Bool) -> String {
+        """
+        threadgroup atomic_int counts[E];
+        threadgroup int ntiles\(dual ? ", ntiles2" : "");
+        constexpr int EPL = (E + 31) / 32;
+        const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x), P = int(idx_shape[0]);
+        for (int e = tid; e < E; e += nt) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = tid; i < P; i += nt) atomic_fetch_add_explicit(&counts[idx[i]], 1, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simdgroup_index_in_threadgroup == 0) {
+            const int lane = int(thread_index_in_simdgroup);
+            int tot[EPL];
+            int pairs = 0, chunks = 0\(dual ? ", chunks2 = 0" : "");
+            for (int j = 0; j < EPL; j++) {
+                const int x = lane * EPL + j;
+                const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
+                tot[j] = c; pairs += c; chunks += (c + BM - 1) / BM;\(dual ? " chunks2 += (c + BM2 - 1) / BM2;" : "")
+            }
+            int at = simd_prefix_exclusive_sum(pairs), item = simd_prefix_exclusive_sum(chunks)\(dual ? ", item2 = simd_prefix_exclusive_sum(chunks2)" : "");
+            for (int j = 0; j < EPL; j++) {
+                const int x = lane * EPL + j;
+                if (x < E) {
+                    atomic_store_explicit(&counts[x], at, memory_order_relaxed);
+                    for (int q = 0; q * BM < tot[j]; q++) *reinterpret_cast<device int4*>(tiles + (item + q) * 4) = int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
+                    \(dual ? "for (int q = 0; q * BM2 < tot[j]; q++) *reinterpret_cast<device int4*>(tiles2 + (item2 + q) * 4) = int4(x, at + q * BM2, min(BM2, tot[j] - q * BM2), 0);" : "")
+                    at += tot[j]; item += (tot[j] + BM - 1) / BM;\(dual ? " item2 += (tot[j] + BM2 - 1) / BM2;" : "")
+                }
+            }
+            if (lane == 31) { ntiles = item;\(dual ? " ntiles2 = item2;" : "") }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = tid; i < P; i += nt) {
+            const int slot = atomic_fetch_add_explicit(&counts[idx[i]], 1, memory_order_relaxed);
+            order[slot] = i; inv[i] = slot;
+        }
+        for (int row = ntiles + tid; row < MAXT; row += nt) *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
+        \(dual ? "for (int row = ntiles2 + tid; row < MAXT2; row += nt) *reinterpret_cast<device int4*>(tiles2 + row * 4) = int4(-1, 0, 0, 0);" : "")
+        """
+    }
+
     static let planKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan", inputNames: ["idx"],
-        outputNames: ["tiles", "order", "inv"],
-        source: #"""
-threadgroup atomic_int counts[E];
-threadgroup int ntiles;
-constexpr int EPL = (E + 31) / 32;
-const int tid = int(thread_index_in_threadgroup);
-const int nt = int(threads_per_threadgroup.x);
-const int P = int(idx_shape[0]);
-for (int e = tid; e < E; e += nt) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (int i = tid; i < P; i += nt) atomic_fetch_add_explicit(&counts[idx[i]], 1, memory_order_relaxed);
-threadgroup_barrier(mem_flags::mem_threadgroup);
-if (simdgroup_index_in_threadgroup == 0) {
-    const int lane = int(thread_index_in_simdgroup);
-    int tot[EPL];
-    int pairs = 0;
-    int b0 = 0, b1 = 0, b2 = 0, b3 = 0;
-    for (int j = 0; j < EPL; j++) {
-        const int x = lane * EPL + j;
-        const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
-        tot[j] = c;
-        pairs += c;
-        for (int q = 0; q * BM < c; q++) {
-            const int cnt = min(BM, c - q * BM);
-            if (cnt > 64) b0++;
-            else if (cnt > 32) b1++;
-            else if (cnt > 16) b2++;
-            else b3++;
-        }
-    }
-    int at = simd_prefix_exclusive_sum(pairs);
-    const int p0 = simd_prefix_exclusive_sum(b0);
-    const int p1 = simd_prefix_exclusive_sum(b1);
-    const int p2 = simd_prefix_exclusive_sum(b2);
-    const int p3 = simd_prefix_exclusive_sum(b3);
-    const int t0 = simd_broadcast(p0 + b0, 31);
-    const int t1 = simd_broadcast(p1 + b1, 31);
-    const int t2 = simd_broadcast(p2 + b2, 31);
-    const int t3 = simd_broadcast(p3 + b3, 31);
-    int i0 = p0;
-    int i1 = t0 + p1;
-    int i2 = t0 + t1 + p2;
-    int i3 = t0 + t1 + t2 + p3;
-    for (int j = 0; j < EPL; j++) {
-        const int x = lane * EPL + j;
-        if (x < E) {
-            atomic_store_explicit(&counts[x], at, memory_order_relaxed);
-            for (int q = 0; q * BM < tot[j]; q++) {
-                const int cnt = min(BM, tot[j] - q * BM);
-                int dst;
-                if (cnt > 64) dst = i0++;
-                else if (cnt > 32) dst = i1++;
-                else if (cnt > 16) dst = i2++;
-                else dst = i3++;
-                *reinterpret_cast<device int4*>(tiles + dst * 4) =
-                    int4(x, at + q * BM, cnt, 0);
-            }
-            at += tot[j];
-        }
-    }
-    if (lane == 31) ntiles = t0 + t1 + t2 + t3;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-// Order inside an expert is not fixed: every pair's result depends only on its own row.
-for (int i = tid; i < P; i += nt) {
-    const uint e = idx[i];
-    const int slot = atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed);
-    order[slot] = i;
-    inv[i] = slot;
-}
-for (int row = ntiles + tid; row < MAXT; row += nt) {
-    *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
-}
-"""#)
+        outputNames: ["tiles", "order", "inv"], source: planSource(dual: false))
+
+    static let planDualKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_plan_dual", inputNames: ["idx"],
+        outputNames: ["tiles", "order", "inv", "tiles2"], source: planSource(dual: true))
 
     /// Grouped expert product on the neural accelerators, one threadgroup per
     /// (column tile, row tile), weight tiles dequantized into double-buffered
@@ -603,7 +719,7 @@ for (int row = ntiles + tid; row < MAXT; row += nt) {
     /// the pair's index `[P, N]`.
     static let gemmKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_gemm",
-        inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps"], outputNames: ["out"],
+        inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps", "psc"], outputNames: ["out"],
         source: #"""
 constexpr int NSG = WM * WN;
 constexpr int NT = NSG * 32;
@@ -616,7 +732,11 @@ constexpr int UPR = BK / moe::unit_values<FMT>();
 constexpr int UPT = (BN * UPR + NT - 1) / NT;
 constexpr int KB = K / BK;
 constexpr bool EXACT1 = (UPT == 1 && BN * UPR == NT);
-threadgroup T ws[2 * BN * LDW];
+constexpr bool SWIZ = (PAD == 0 && BK == 64 && EXACT1);
+constexpr int NBUF = (SWIZ && !DBUF) ? 1 : 2;
+constexpr bool USE_PSC5 = (SWIZ && FMT == 1 && (PSC5 == 1 || PSC5 == 3));
+constexpr int PSC_MODE = USE_PSC5 ? PSC5 : 0;
+threadgroup T ws[NBUF * BN * LDW];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint tid = thread_index_in_threadgroup;
@@ -664,147 +784,105 @@ const device uchar* wp_base = FMT == 1 ? (wb + grow1 * (K / 2) + size_t(wc * 8))
     : (FMT == 2 ? (wb + grow1 * K + size_t(wc * 16)) : (wb + (grow1 * K + size_t(wc * 8)) * 2));
 const device uchar* scp_base = FMT == 1 ? (sc + grow1 * (K / 16) + size_t(wc))
     : (FMT == 2 ? (sc + grow1 * (K / 32) + size_t((wc * 16) / 32)) : sc);
-const int ws_off = wrow * LDW + wc * moe::unit_values<FMT>();
-if constexpr (EXACT1) {
+const int ws_off = SWIZ
+    ? ((wrow << 3) | ((wc * 2) ^ (((wrow & 3) << 1) | ((wrow >> 2) & 1))))
+    : (wrow * LDW + wc * moe::unit_values<FMT>());
+moe_psc::PscState ps;
+if constexpr (USE_PSC5) moe_psc::init_psc<FMT, PSC_MODE, N>(ps, psc, expert, n0, wrow, wc);
+if constexpr (SWIZ) {
+    moe_psc::fetch_psc<FMT, PSC_MODE, BK>(u[0], ps, wp_base, scp_base, 0, lane);
+    threadgroup uint4* ws_u4 = (threadgroup uint4*)ws;
+    moe::store_one<T, FMT>(ws_u4 + ws_off, ws_u4 + (ws_off ^ 1), u[0]);
+} else if constexpr (EXACT1) {
     moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
-    moe::store_one<T, FMT>(ws + ws_off, u[0]);
+    threadgroup uint4* dst = (threadgroup uint4*)(ws + ws_off);
+    moe::store_one<T, FMT>(dst, dst + 1, u[0]);
 } else {
     moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
     moe::store<T, FMT, BN, BK, LDW, NT, UPT>(ws, u, tid);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int wp_sg = (sn * SN + fc.y) * LDW + fc.x;
+const int wp_sg = SWIZ
+    ? (((sn * SN + int(fc.y)) << 6) | (int(fc.x) ^ (((int(fc.y) & 3) << 4) | (((int(fc.y) >> 2) & 1) << 3))))
+    : ((sn * SN + fc.y) * LDW + fc.x);
 for (int kb = 0; kb < KB; kb++) {
-    const threadgroup T* cur = ws + (kb & 1) * (BN * LDW);
-    threadgroup T* nxt = ws + ((kb + 1) & 1) * (BN * LDW);
+    const threadgroup T* cur = (NBUF == 2) ? (ws + (kb & 1) * (BN * LDW)) : ws;
+    threadgroup T* nxt = (NBUF == 2) ? (ws + ((kb + 1) & 1) * (BN * LDW)) : ws;
     const bool more = kb + 1 < KB;
     if (more) {
-        if constexpr (EXACT1) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
+        if constexpr (SWIZ) moe_psc::fetch_psc<FMT, PSC_MODE, BK>(u[0], ps, wp_base, scp_base, kb + 1, lane);
+        else if constexpr (EXACT1) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
         else moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
     }
     const uint k0 = uint(kb * BK);
     if (vf == 1 && (BK % 32 == 0)) {
-        _Pragma("clang loop unroll(disable)")
-        for (int kk = 0; kk < BK; kk += 32) {
-            vec<T, 8> a[2];
-            _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < 2; h++) {
+        if constexpr (SWIZ && (TM == 1 || !DBUF)) {
+            moe::run_k16<T, RELAX, SWIZ, BK, LDW, TN, 1, false>(&acc[0][0], xbase, aoff, cur, wp_sg, k0, 1);
+        } else {
+            _Pragma("clang loop unroll(disable)")
+            for (int kk = 0; kk < BK; kk += 32) {
+                vec<T, 8> a[2];
                 _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 2; i++) {
+                for (int h = 0; h < 2; h++) _Pragma("clang loop unroll(full)") for (int i = 0; i < 2; i++) {
                     const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[i] + k0 + uint(kk + h * 16));
                     _Pragma("clang loop unroll(full)")
                     for (int j = 0; j < 4; j++) a[h][i * 4 + j] = v[j];
                 }
-            }
-            if constexpr (TN == 2) {
-                vec<T, 8> b[2][2];
-                _Pragma("clang loop unroll(full)")
-                for (int t = 0; t < 2; t++) {
-                    const threadgroup T* wp = cur + wp_sg + t * 16 * LDW + kk;
+                if constexpr (TN == 2) {
+                    vec<T, 8> b[2][2];
+                    const threadgroup T* w0 = SWIZ ? (cur + (wp_sg ^ kk)) : (cur + wp_sg + kk);
+                    const threadgroup T* w1 = SWIZ ? (cur + (wp_sg ^ (kk + 16))) : (w0 + 16);
+                    _Pragma("clang loop unroll(full)")
+                    for (int t = 0; t < 2; t++) _Pragma("clang loop unroll(full)") for (int i = 0; i < 2; i++) {
+                        const vec<T, 4> p0 = *(const threadgroup vec<T, 4>*)(w0 + (t * 16 + i * 8) * LDW);
+                        const vec<T, 4> p1 = *(const threadgroup vec<T, 4>*)(w1 + (t * 16 + i * 8) * LDW);
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < 4; j++) { b[t][0][i * 4 + j] = p0[j]; b[t][1][i * 4 + j] = p1[j]; }
+                    }
+                    moe::mma<T, RELAX>(acc[0][0], acc[0][1], a[0], b[0][0], b[1][0]);
+                    moe::mma<T, RELAX>(acc[0][0], acc[0][1], a[1], b[0][1], b[1][1]);
+                } else {
                     _Pragma("clang loop unroll(full)")
                     for (int h = 0; h < 2; h++) {
+                        const threadgroup T* wbase = SWIZ ? (cur + (wp_sg ^ (kk + h * 16))) : (cur + wp_sg + kk + h * 16);
                         _Pragma("clang loop unroll(full)")
-                        for (int i = 0; i < 2; i++) {
-                            const vec<T, 4> p = *(const threadgroup vec<T, 4>*)(wp + i * 8 * LDW + h * 16);
+                        for (int t = 0; t < TN; t += 2) {
+                            vec<T, 8> b0, b1;
+                            const threadgroup T* wp0 = wbase + t * 16 * LDW;
+                            const threadgroup T* wp1 = wp0 + 16 * LDW;
                             _Pragma("clang loop unroll(full)")
-                            for (int j = 0; j < 4; j++) b[t][h][i * 4 + j] = p[j];
+                            for (int i = 0; i < 2; i++) {
+                                const vec<T, 4> p0 = *(const threadgroup vec<T, 4>*)(wp0 + i * 8 * LDW);
+                                const vec<T, 4> p1 = *(const threadgroup vec<T, 4>*)(wp1 + i * 8 * LDW);
+                                _Pragma("clang loop unroll(full)")
+                                for (int j = 0; j < 4; j++) { b0[i * 4 + j] = p0[j]; b1[i * 4 + j] = p1[j]; }
+                            }
+                            moe::mma<T, RELAX>(acc[0][t], acc[0][t + 1], a[h], b0, b1);
                         }
-                    }
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int h = 0; h < 2; h++) {
-                    moe::mma<T, RELAX>(acc[0][0], acc[0][1], a[h], b[0][h], b[1][h]);
-                }
-            } else {
-                _Pragma("clang loop unroll(full)")
-                for (int h = 0; h < 2; h++) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int t = 0; t < TN; t += 2) {
-                        vec<T, 8> b0, b1;
-                        const threadgroup T* wp0 = cur + wp_sg + t * 16 * LDW + kk + h * 16;
-                        const threadgroup T* wp1 = wp0 + 16 * LDW;
-                        _Pragma("clang loop unroll(full)")
-                        for (int i = 0; i < 2; i++) {
-                            const vec<T, 4> p0 = *(const threadgroup vec<T, 4>*)(wp0 + i * 8 * LDW);
-                            const vec<T, 4> p1 = *(const threadgroup vec<T, 4>*)(wp1 + i * 8 * LDW);
-                            _Pragma("clang loop unroll(full)")
-                            for (int j = 0; j < 4; j++) { b0[i * 4 + j] = p0[j]; b1[i * 4 + j] = p1[j]; }
-                        }
-                        moe::mma<T, RELAX>(acc[0][t], acc[0][t + 1], a[h], b0, b1);
                     }
                 }
             }
         }
-    } else if (vf == TM) {
-        _Pragma("clang loop unroll(disable)")
-        for (int kk = 0; kk < BK; kk += 16) {
-            vec<T, 8> a[TM];
-            _Pragma("clang loop unroll(full)")
-            for (int f = 0; f < TM; f++) {
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 2; i++) {
-                    const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0 + uint(kk));
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < 4; j++) a[f][i * 4 + j] = v[j];
-                }
-            }
-            _Pragma("clang loop unroll(full)")
-            for (int t = 0; t < TN; t += 2) {
-                vec<T, 8> b0, b1;
-                const threadgroup T* wp0 = cur + wp_sg + t * 16 * LDW + kk;
-                const threadgroup T* wp1 = wp0 + 16 * LDW;
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 2; i++) {
-                    const vec<T, 4> p0 = *(const threadgroup vec<T, 4>*)(wp0 + i * 8 * LDW);
-                    const vec<T, 4> p1 = *(const threadgroup vec<T, 4>*)(wp1 + i * 8 * LDW);
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < 4; j++) { b0[i * 4 + j] = p0[j]; b1[i * 4 + j] = p1[j]; }
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int f = 0; f < TM; f++) {
-                    moe::mma<T, RELAX>(acc[f][t], acc[f][t + 1], a[f], b0, b1);
-                }
-            }
-        }
-    } else if (vf > 0) {
-        if constexpr (TM > 2 || (BK % 32 != 0)) {
-            _Pragma("clang loop unroll(disable)")
-            for (int kk = 0; kk < BK; kk += 16) {
-                vec<T, 8> a[TM];
-                _Pragma("clang loop unroll(full)")
-                for (int f = 0; f < TM; f++) {
-                    if (f < vf) {
-                        _Pragma("clang loop unroll(full)")
-                        for (int i = 0; i < 2; i++) {
-                            const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0 + uint(kk));
-                            _Pragma("clang loop unroll(full)")
-                            for (int j = 0; j < 4; j++) a[f][i * 4 + j] = v[j];
-                        }
-                    }
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int t = 0; t < TN; t += 2) {
-                    vec<T, 8> b0, b1;
-                    const threadgroup T* wp0 = cur + wp_sg + t * 16 * LDW + kk;
-                    const threadgroup T* wp1 = wp0 + 16 * LDW;
-                    _Pragma("clang loop unroll(full)")
-                    for (int i = 0; i < 2; i++) {
-                        const vec<T, 4> p0 = *(const threadgroup vec<T, 4>*)(wp0 + i * 8 * LDW);
-                        const vec<T, 4> p1 = *(const threadgroup vec<T, 4>*)(wp1 + i * 8 * LDW);
-                        _Pragma("clang loop unroll(full)")
-                        for (int j = 0; j < 4; j++) { b0[i * 4 + j] = p0[j]; b1[i * 4 + j] = p1[j]; }
-                    }
-                    _Pragma("clang loop unroll(full)")
-                    for (int f = 0; f < TM; f++) {
-                        if (f < vf) moe::mma<T, RELAX>(acc[f][t], acc[f][t + 1], a[f], b0, b1);
-                    }
-                }
+    } else if constexpr (TM > 1 || (BK % 32 != 0)) {
+        if (vf == TM) {
+            moe::run_k16<T, RELAX, SWIZ, BK, LDW, TN, TM, false>(&acc[0][0], xbase, aoff, cur, wp_sg, k0, TM);
+        } else if (vf > 0) {
+            if constexpr (TM > 2 || (BK % 32 != 0)) {
+                moe::run_k16<T, RELAX, SWIZ, BK, LDW, TN, TM, true>(&acc[0][0], xbase, aoff, cur, wp_sg, k0, vf);
             }
         }
     }
     if (more) {
-        if constexpr (EXACT1) moe::store_one<T, FMT>(nxt + ws_off, u[0]);
-        else moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
+        if constexpr (NBUF == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (SWIZ) {
+            threadgroup uint4* nxt_u4 = (threadgroup uint4*)nxt;
+            moe::store_one<T, FMT>(nxt_u4 + ws_off, nxt_u4 + (ws_off ^ 1), u[0]);
+        } else if constexpr (EXACT1) {
+            threadgroup uint4* dst = (threadgroup uint4*)(nxt + ws_off);
+            moe::store_one<T, FMT>(dst, dst + 1, u[0]);
+        } else {
+            moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
@@ -926,25 +1004,11 @@ for (int n = tid * 8; n < N; n += nt * 8) {
 """#)
 
     /// Fused prefill MoE combine + post-MLP conv + FP32 residual + next conv state (1 barrier/chunk, contiguous y).
-    static let combinePostMLPKernel = makeCombinePostMLPKernel(packedSSM: false)
-    static let combinePackedPostMLPKernel = makeCombinePostMLPKernel(packedSSM: true)
-
-    private static func makeCombinePostMLPKernel(packedSSM: Bool) -> MLXFast.MLXFastKernel {
-        let store = packedSSM ? """
-    for (int r = 0; r < HM; ++r) {
-            const size_t offset = size_t(b * HM + r) * N + n;
-            device T* packed = next + size_t(b * HM + r) * (2 * N) + n;
-            *(device vec<T, 4>*)packed = *(const device vec<T, 4>*)(attNext + offset);
-            *(device vec<T, 4>*)(packed + N) = win[r];
-        }
-    """ : """
-    for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
-    """
-        return MLXFast.metalKernel(
-            name: packedSSM ? "inkling2_moe_prefill_combine_packed_post_mlp" : "inkling2_moe_prefill_combine_post_mlp",
-            inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"] + (packedSSM ? ["attNext"] : []),
-            outputNames: ["out", "next"],
-            source: #"""
+    static let combinePostMLPKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_combine_post_mlp",
+        inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"],
+        outputNames: ["out", "next"],
+        source: #"""
 #pragma clang fp contract(off)
 const int B = res_shape[0], L = res_shape[1], n = int(thread_position_in_grid.x) * 4;
 const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
@@ -1049,10 +1113,9 @@ for (int t = t0; t < tEnd; ++t) {
 }
 if (tEnd == L) {
     _Pragma("clang loop unroll(full)")
-    \#(store)
+    for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
 }
 """#)
-    }
 
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""
@@ -1160,8 +1223,7 @@ inline void fetch(thread wunit_t<FMT>* u, const device uchar* w, const device uc
 
 // Registers -> exact bf16 in ws (block scales applied; NVFP4 global scale left for epilogue).
 template <typename T, int FMT>
-inline void store_one(threadgroup T* dst_t, thread const wunit_t<FMT>& u) {
-    threadgroup uint4* dst = (threadgroup uint4*)dst_t;
+inline void store_one(threadgroup uint4* dst0, threadgroup uint4* dst1, thread const wunit_t<FMT>& u) {
     if constexpr (FMT == 1) {
         const uint sb = u.s;
         const float s14 = float(as_type<half>(ushort(((sb & 0x7Fu) << 7) | ((sb & 0x80u) << 8)))) * 4194304.0f;
@@ -1171,7 +1233,7 @@ inline void store_one(threadgroup T* dst_t, thread const wunit_t<FMT>& u) {
             const float2 a1 = e2m1_pair(w0 >> 4) * s14;
             const float2 a2 = e2m1_pair(w0 >> 8) * s14;
             const float2 a3 = e2m1_pair(w0 >> 12) * s14;
-            dst[0] = uint4(pack2(a0.x, a1.x), pack2(a2.x, a3.x), pack2(a0.y, a1.y), pack2(a2.y, a3.y));
+            *dst0 = uint4(pack2(a0.x, a1.x), pack2(a2.x, a3.x), pack2(a0.y, a1.y), pack2(a2.y, a3.y));
         }
         const uint w1 = u.d.y;
         {
@@ -1179,7 +1241,7 @@ inline void store_one(threadgroup T* dst_t, thread const wunit_t<FMT>& u) {
             const float2 b1 = e2m1_pair(w1 >> 4) * s14;
             const float2 b2 = e2m1_pair(w1 >> 8) * s14;
             const float2 b3 = e2m1_pair(w1 >> 12) * s14;
-            dst[1] = uint4(pack2(b0.x, b1.x), pack2(b2.x, b3.x), pack2(b0.y, b1.y), pack2(b2.y, b3.y));
+            *dst1 = uint4(pack2(b0.x, b1.x), pack2(b2.x, b3.x), pack2(b0.y, b1.y), pack2(b2.y, b3.y));
         }
     } else if constexpr (FMT == 2) {
         const uint sb = u.s;
@@ -1197,10 +1259,10 @@ inline void store_one(threadgroup T* dst_t, thread const wunit_t<FMT>& u) {
                 p[q2 * 2 + 0] = as_type<uint>(vec<T, 2>(static_cast<T>(a0.x), static_cast<T>(a1.x)));
                 p[q2 * 2 + 1] = as_type<uint>(vec<T, 2>(static_cast<T>(a0.y), static_cast<T>(a1.y)));
             }
-            dst[hi] = uint4(p[0], p[1], p[2], p[3]);
+            *(hi == 0 ? dst0 : dst1) = uint4(p[0], p[1], p[2], p[3]);
         }
     } else {
-        dst[0] = u.d;
+        *dst0 = u.d;
     }
 }
 
@@ -1213,10 +1275,108 @@ inline void store(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
         if (BN * UPR % NT != 0 && q >= BN * UPR) break;
         const int row = q / UPR;
         const int c = q % UPR;
-        store_one<T, FMT>(ws + row * LDW + c * unit_values<FMT>(), u[j]);
+        threadgroup uint4* dst = (threadgroup uint4*)(ws + row * LDW + c * unit_values<FMT>());
+        store_one<T, FMT>(dst, dst + 1, u[j]);
+    }
+}
+
+template <typename T, bool RELAX, bool SWIZ, int BK, int LDW, int TN, int FMAX, bool CHECK_VF>
+inline void run_k16(thread vec<float, 8>* acc, const device T* xbase, thread const uint* aoff,
+                    const threadgroup T* cur, int wp_sg, uint k0, int vf) {
+    _Pragma("clang loop unroll(disable)")
+    for (int kk = 0; kk < BK; kk += 16) {
+        vec<T, 8> a[FMAX];
+        _Pragma("clang loop unroll(full)")
+        for (int f = 0; f < FMAX; f++) if (!CHECK_VF || f < vf) {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 2; i++) {
+                const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0 + uint(kk));
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; j++) a[f][i * 4 + j] = v[j];
+            }
+        }
+        const threadgroup T* wbase = SWIZ ? (cur + (wp_sg ^ kk)) : (cur + wp_sg + kk);
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TN; t += 2) {
+            vec<T, 8> b0, b1;
+            const threadgroup T* wp0 = wbase + t * 16 * LDW;
+            const threadgroup T* wp1 = wp0 + 16 * LDW;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 2; i++) {
+                const vec<T, 4> p0 = *(const threadgroup vec<T, 4>*)(wp0 + i * 8 * LDW);
+                const vec<T, 4> p1 = *(const threadgroup vec<T, 4>*)(wp1 + i * 8 * LDW);
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; j++) { b0[i * 4 + j] = p0[j]; b1[i * 4 + j] = p1[j]; }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int f = 0; f < FMAX; f++) if (!CHECK_VF || f < vf) mma<T, RELAX>(acc[f * TN + t], acc[f * TN + t + 1], a[f], b0, b1);
+        }
     }
 }
 }  // namespace moe
+
+namespace moe_psc {
+using namespace metal;
+struct PscState { uint w0a, w1a, w2a, w0b, w1b, w2b, base; };
+template <int FMT, int PSC5, int N>
+inline void init_psc(thread PscState& ps, const device uint* psc, int expert, int n0, int wrow, int wc) {
+    if constexpr (FMT == 1 && PSC5 == 1) {
+        const size_t warpIdx = size_t(expert) * (N >> 2) + size_t((n0 + wrow) >> 2);
+        const device uint* psrc = psc + warpIdx * 96u + (uint(wrow & 3) << 3);
+        ps.w0a = psrc[0u + uint(wc)];  ps.w1a = psrc[32u + uint(wc)];  ps.w2a = psrc[64u + uint(wc)];
+        ps.w0b = psrc[4u + uint(wc)];  ps.w1b = psrc[36u + uint(wc)];  ps.w2b = psrc[68u + uint(wc)];
+        const uint bcA = (ps.w0a >> 30) | ((ps.w1a >> 28) & 0xCu) | ((ps.w2a >> 26) & 0x30u);
+        const uint bcB = (ps.w0b >> 30) | ((ps.w1b >> 28) & 0xCu) | ((ps.w2b >> 26) & 0x30u);
+        ps.base = bcA | (bcB << 8);
+    } else if constexpr (FMT == 1 && PSC5 == 3) {
+        const size_t warpIdx = size_t(expert) * (N >> 2) + size_t((n0 + wrow) >> 2);
+        const uint rIn = uint(wrow & 3);
+        const device uint* ptile = psc + warpIdx * 48u;
+        ps.w0a = ptile[(rIn << 3) + uint(wc)];
+        ps.w0b = ptile[(rIn << 3) + 4u + uint(wc)];
+        ps.w1a = ptile[32u + (rIn << 2) + uint(wc)];
+        const uint my = (ps.w0a >> 30) | ((ps.w1a >> 28) & 0xCu);
+        const uint oth = simd_shuffle_xor(my, ushort(1));
+        ps.base = (wc & 1) ? ((oth & 0xFu) | ((my & 3u) << 4)) : ((my & 0xFu) | ((oth & 3u) << 4));
+    }
+}
+template <int FMT, int PSC5, int BK>
+inline void fetch_psc(thread moe::wunit_t<FMT>& u, thread const PscState& ps,
+                      const device uchar* wp, const device uchar* scp, int kb, uint lane) {
+    if constexpr (FMT == 1 && PSC5 == 1) {
+        u.d = *(const device uint2*)(wp + size_t(kb * (BK / 2)));
+        const uint it = uint(kb) >> 2, g = (it < 3u) ? 0u : ((it < 6u) ? 1u : 2u), j = it - g * 3u;
+        const bool lo4 = (kb & 2) == 0;
+        const uint wc = lane & 3u, src_wc = ((uint(kb) & 1u) << 1) | (wc >> 1);
+        const uint w_pick = lo4 ? ((g == 0u) ? ps.w0a : ((g == 1u) ? ps.w1a : ps.w2a))
+                                : ((g == 0u) ? ps.w0b : ((g == 1u) ? ps.w1b : ps.w2b));
+        const uint bc_pick = lo4 ? (ps.base & 0xFFu) : (ps.base >> 8);
+        const ushort sh_lane = ushort((lane & ~3u) | src_wc);
+        const uint w_got = simd_shuffle(w_pick, sh_lane);
+        const uint bc = simd_shuffle(bc_pick, sh_lane);
+        if (__builtin_expect(bc != 63u, 1)) {
+            const uint pair = w_got >> (j * 10u);
+            u.s = (bc + 64u) + ((wc & 1u) ? ((pair >> 5) & 31u) : (pair & 31u));
+        } else {
+            u.s = scp[kb * (BK / 16)];
+        }
+    } else if constexpr (FMT == 1 && PSC5 == 3) {
+        u.d = *(const device uint2*)(wp + size_t(kb * (BK / 2)));
+        if (__builtin_expect(ps.base != 63u, 1)) {
+            const uint it = uint(kb) >> 2, wc = lane & 3u, src_wc = ((uint(kb) & 1u) << 1) | (wc >> 1);
+            const bool lo4 = (kb & 2) == 0;
+            const uint w_pick = (it < 3u) ? (lo4 ? ps.w0a : ps.w0b) : ps.w1a;
+            const uint w_got = simd_shuffle(w_pick, ushort((lane & ~3u) | src_wc));
+            const uint pair = w_got >> ((it < 3u) ? (it * 10u) : (lo4 ? ((it - 3u) * 10u) : 20u));
+            u.s = (ps.base + 64u) + ((wc & 1u) ? ((pair >> 5) & 31u) : (pair & 31u));
+        } else {
+            u.s = scp[kb * (BK / 16)];
+        }
+    } else {
+        moe::fetch_at<FMT, BK>(u, wp, scp, kb);
+    }
+}
+}  // namespace moe_psc
 
 """#
 }
