@@ -1,3 +1,4 @@
+// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's Inkling2CBv2.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 on the CBv2 paged engine. Each sequence owns 48 slots (pass 1 of
 // every stored layer, then passes 2 and 3 of the loop layers): 8 full and 40
 // sliding-window paged K/V layers, and per slot four short-convolution states
@@ -105,7 +106,10 @@ enum Inkling2EarlySubmit {
     static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? 4)
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
-    static let firstFlush: Int? = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST").flatMap { $0 > 0 ? $0 : nil }
+    static let firstFlush: Int? = {
+        guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 1 }
+        return v > 0 ? v : nil
+    }()
     @TaskLocal static var strideOverride: Int? = nil
 
     static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
@@ -114,7 +118,7 @@ enum Inkling2EarlySubmit {
         else if prefill { guard length > 16 else { return nil }; s = prefillStride }
         else if rowExact { s = length >= 2 ? verifyStride : serialStride }
         else { return nil }
-        return s > 0 ? (firstFlush ?? s, s) : nil
+        return s > 0 ? (prefill ? s : (firstFlush ?? s), s) : nil
     }
 }
 
@@ -129,8 +133,9 @@ final class Inkling2EngineStepState: Inkling2StepState {
     let dtype: DType
     let capturesPositions: Bool
     let isLongPrefill: Bool
-    private let kvCaches: [(any KVCache)?]
-    private let gatheredCaches: [(any CBv2Qwen4GatheredCache)?]
+    private let kvCaches: [any KVCache]
+    private let pagedCaches: [PagedLayerCache]?
+    private var gatheredCaches: [(any CBv2Qwen4GatheredCache)?]?
     private var gatheredSlots: [PackedConvSlot?]
     private var zeroSingleRowSlot: PackedConvSlot?
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
@@ -142,6 +147,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
 
     init(
         configuration: Inkling2TextConfiguration, caches: [any CBv2AttendingLayerCache],
+        kvCaches: [any KVCache], pagedCaches: [PagedLayerCache]?,
         recurrentState: [CBv2RecurrentStateEvaluation], length: Int, positionIds: MLXArray?,
         core: Inkling2PagedAttentionCore, dtype: DType, capturesPositions: Bool = false
     ) {
@@ -152,13 +158,18 @@ final class Inkling2EngineStepState: Inkling2StepState {
         self.configuration = configuration; self.caches = caches; self.recurrentState = recurrentState
         self.core = core; self.dtype = dtype; self.capturesPositions = capturesPositions
         self.isLongPrefill = !Inkling2RowExact.active && length > 16
-        self.kvCaches = caches.map { $0 as? any KVCache }
-        self.gatheredCaches = caches.map { $0 as? any CBv2Qwen4GatheredCache }
+        self.kvCaches = kvCaches
+        self.pagedCaches = pagedCaches
+        self.gatheredCaches = pagedCaches != nil ? nil : caches.map { $0 as? any CBv2Qwen4GatheredCache }
         self.gatheredSlots = Array(repeating: nil, count: caches.count)
         stagedRoots.reserveCapacity(caches.count * 2 * recurrentState.count)
         pendingFlushSlots.reserveCapacity(16)
         seenFlushIDs.reserveCapacity(16)
-        rowOffsets = caches[0].rows.map(\.absoluteOffset)
+        if let firstPaged = pagedCaches?.first, let off = firstPaged.singleRowAbsoluteOffset {
+            rowOffsets = [off]
+        } else {
+            rowOffsets = caches[0].rows.map(\.absoluteOffset)
+        }
         precondition(
             recurrentState.count == rowOffsets.count,
             "Inkling2 CBv2 recurrent rows \(recurrentState.count) != batch \(rowOffsets.count)")
@@ -273,14 +284,17 @@ final class Inkling2EngineStepState: Inkling2StepState {
     }
 
     private func hasPendingWriteFault() -> Bool {
-        pendingFlushSlots.contains { gatheredCaches[$0]?.qwen4HasWriteFault == true }
+        if let pagedCaches { return pendingFlushSlots.contains { pagedCaches[$0].qwen4HasWriteFault } }
+        return gatheredCaches.map { g in pendingFlushSlots.contains { g[$0]?.qwen4HasWriteFault == true } } ?? false
     }
 
     func flushEarly(hidden: MLXArray) {
         guard !hasPendingWriteFault() else { return }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         guard !hasPendingWriteFault() else { return }
-        var roots = [hidden]
+        var roots: [MLXArray] = []
+        roots.reserveCapacity(1 + (stagedRoots.count - flushedStagedRootCount) + pendingFlushSlots.count)
+        roots.append(hidden)
         if flushedStagedRootCount < stagedRoots.count {
             roots.append(contentsOf: stagedRoots[flushedStagedRootCount...])
             flushedStagedRootCount = stagedRoots.count
@@ -288,8 +302,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
         if !pendingFlushSlots.isEmpty {
             seenFlushIDs.removeAll(keepingCapacity: true)
             for slot in pendingFlushSlots {
-                guard let kv = kvCaches[slot] else { continue }
-                for arr in kv.innerState() where seenFlushIDs.insert(ObjectIdentifier(arr)).inserted { roots.append(arr) }
+                let inner = pagedCaches?[slot].innerState() ?? (slot < kvCaches.count ? kvCaches[slot].innerState() : [])
+                for arr in inner where seenFlushIDs.insert(ObjectIdentifier(arr)).inserted { roots.append(arr) }
             }
             pendingFlushSlots.removeAll(keepingCapacity: true)
         }
@@ -344,13 +358,16 @@ extension Inkling2Model {
 
     var activationDType: DType { model.embedding.weight.dtype }
 
-    func attendingCaches(_ cache: [KVCache]?) -> [any CBv2AttendingLayerCache] {
-        (cache ?? []).map { cache in
-            guard let attending = cache as? any CBv2AttendingLayerCache else {
-                preconditionFailure("Inkling2 CBv2 target received a legacy KV cache")
-            }
-            return attending
+    func resolveCaches(_ cache: [KVCache]?) -> ([any CBv2AttendingLayerCache], [any KVCache], [PagedLayerCache]?) {
+        let kvs = cache ?? []
+        var att: [any CBv2AttendingLayerCache] = []; att.reserveCapacity(kvs.count)
+        var paged: [PagedLayerCache]? = kvs.isEmpty ? nil : []; paged?.reserveCapacity(kvs.count)
+        for item in kvs {
+            if let p = item as? PagedLayerCache { att.append(p); paged?.append(p) }
+            else if let a = item as? any CBv2AttendingLayerCache { att.append(a); paged = nil }
+            else { preconditionFailure("Inkling2 CBv2 target received a legacy KV cache") }
         }
+        return (att, kvs, paged)
     }
 
     /// Decode steps and verify windows (at most 16 positions per row) run
@@ -368,9 +385,10 @@ extension Inkling2Model {
         let embeddings = inputEmbedding ?? model.embed(tokens)
         Inkling2Diagnostics.step(
             self, Inkling2PrefillStep.active ? "prefill" : "forward", embeddings.dim(1))
-        let attending = attendingCaches(cache)
+        let (attending, kvs, paged) = resolveCaches(cache)
         let state = Inkling2EngineStepState(
             configuration: configuration.text, caches: attending,
+            kvCaches: kvs, pagedCaches: paged,
             recurrentState: recurrentState, length: embeddings.dim(1), positionIds: positionIds,
             core: pagedAttentionCore, dtype: activationDType,
             capturesPositions: capturesPositions)

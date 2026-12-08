@@ -1,3 +1,4 @@
+// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's Inkling2StageFusion.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 layer stages between the matmuls as single kernels.
 // Reference: transformers PR 51050 `modeling_inkling2_loop.py` (Apache-2.0).
 import Foundation
@@ -542,6 +543,7 @@ y[yb+c]=static_cast<T>(static_cast<float>(a[ab+c])*(gv<0.0f?s:1.0f-s));
         source: #"""
 #pragma clang fp contract(off)
 constexpr int NG=C/128, ITERS=NG/SIMDS, NT=SIMDS*32, K4=K/4;
+constexpr bool SY_TG=(ITERS==2)&&((BM*SIMDS*128*4+BM*(K+32)*4)<=32768);
 const int M=g_shape[0], m0=int(threadgroup_position_in_grid.y)*BM;
 if (m0>=M) return;
 const int nRows=min(BM,M-m0), lane=int(thread_index_in_simdgroup), simd=int(simdgroup_index_in_threadgroup), tid=simd*32+lane;
@@ -556,9 +558,9 @@ else { sg[r][k]=float(gp[0]); sg[r][k+1]=float(gp[1]); sg[r][k+2]=float(gp[2]); 
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const bool vecW=((reinterpret_cast<ulong>(wf)&(sizeof(vec<WT,4>)-1ul))==0ul)&&((reinterpret_cast<ulong>(wg)&(sizeof(vec<WT,4>)-1ul))==0ul);
 const bool vecNW=(reinterpret_cast<ulong>(nw)&(sizeof(vec<NW,4>)-1ul))==0ul, vecY=(reinterpret_cast<ulong>(y)&(sizeof(vec<Y,4>)-1ul))==0ul;
-threadgroup float sh[BM][32]; float4 yv[BM][ITERS];
+threadgroup float sh[BM][32]; threadgroup float4 sy[SY_TG?(BM*SIMDS*32):1]; float4 yv[BM][SY_TG?1:ITERS];
 for (int it=0; it<ITERS; ++it) {
-const int grp=simd+it*SIMDS, c0=grp*128+lane*4;
+const int grp=simd+it*SIMDS, c0=grp*128+lane*4, dst_it=SY_TG?0:it;
 float tot[BM]; for (int r=0; r<BM; ++r) tot[r]=0.0f;
 for (int j=0; j<4; ++j) {
 const int col=c0+j; const device WT *wfp=wf+size_t(col)*K, *wgp=wg+size_t(col)*K;
@@ -583,10 +585,13 @@ af[r]=fma(x.z,f2,af[r]); ag[r]=fma(x.z,g2,ag[r]); af[r]=fma(x.w,f3,af[r]); ag[r]
 for (int r=0; r<BM; ++r) if (r<nRows) {
 const int gm=m0+r;
 const float val=(1.0f-metal::precise::tanh(af[r]))*h[int64_t(gm)*hs0+col]+metal::precise::tanh(ag[r])*m[int64_t(gm)*ms0+col];
-yv[r][it][j]=val; tot[r]=(val*val)+tot[r];
+yv[r][dst_it][j]=val; tot[r]=(val*val)+tot[r];
 }
 }
-for (int r=0; r<BM; ++r) if (r<nRows) { const float s=simd_sum(tot[r]); if (lane==0) sh[r][grp]=s; }
+for (int r=0; r<BM; ++r) if (r<nRows) {
+if constexpr (SY_TG) { if (it==0) sy[(r*SIMDS+simd)*32+lane]=yv[r][0]; }
+const float s=simd_sum(tot[r]); if (lane==0) sh[r][grp]=s;
+}
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (simd<nRows) { const float red=simd_sum(lane<NG?sh[simd][lane]:0.0f); if (lane==0) sh[simd][0]=metal::precise::rsqrt(red*as_type<float>(INV_C)+as_type<float>(EPS)); }
@@ -597,7 +602,7 @@ float4 wv;
 if (vecNW) { const vec<NW,4> wt=*(const device vec<NW,4>*)(nw+c0); wv=float4(float(wt[0]),float(wt[1]),float(wt[2]),float(wt[3])); }
 else { wv=float4(float(nw[c0]),float(nw[c0+1]),float(nw[c0+2]),float(nw[c0+3])); }
 for (int r=0; r<BM; ++r) if (r<nRows) {
-const float inv=sh[r][0]; const float4 v=yv[r][it];
+const float inv=sh[r][0]; const float4 v=(SY_TG&&it==0)?sy[(r*SIMDS+simd)*32+lane]:yv[r][SY_TG?0:it];
 const vec<Y,4> ov=vec<Y,4>(static_cast<Y>(wv.x*(v.x*inv)),static_cast<Y>(wv.y*(v.y*inv)),static_cast<Y>(wv.z*(v.z*inv)),static_cast<Y>(wv.w*(v.w*inv)));
 if (vecY) { *(device vec<Y,4>*)(y+size_t(m0+r)*C+c0)=ov; }
 else { device Y* yp=y+size_t(m0+r)*C+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3]; }

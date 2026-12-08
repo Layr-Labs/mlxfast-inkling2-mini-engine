@@ -1,3 +1,4 @@
+// Derived from submission 240e45c5-4fa8-49d2-9e8b-0e7e13b6b9ff's Inkling2BytesCertified.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Certified-exact greedy token selection over the unembedding.
 import Foundation
 import MLX
@@ -429,57 +430,88 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }
         """ + "\n"
 
-    /// Fused `upperNorm`: 1 TG of 256 threads per row, scaled against overflow with 1.001x margin.
+    /// Fused `upperNorm`: single-pass fast path with exact scaled fallback for extreme magnitudes.
     private static let upperNormKernel = MLXFast.metalKernel(
-        name: "inkling2_certified_upper_norm",
-        inputNames: ["x"],
-        outputNames: ["out"],
+        name: "inkling2_certified_upper_norm", inputNames: ["x"], outputNames: ["out"],
         source: """
-        const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
-        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const device uint4* row4 = (const device uint4*)(x + size_t(r) * K);
-        float peak = 0.0f;
-        uint bad = 0u;
+        float peak = 0.0f, ss = 0.0f; uint bad = 0u;
         for (uint i = tid; i < uint(K / 8); i += 256u) {
-            float4 v0, v1;
-            ink2_u4_bf16(row4[i], v0, v1);
+            float4 v0, v1; ink2_u4_bf16(row4[i], v0, v1);
             const float4 a0 = fabs(v0), a1 = fabs(v1);
-            if (any(isnan(v0)) || any(isinf(v0)) || any(a0 > 1e30f) ||
-                any(isnan(v1)) || any(isinf(v1)) || any(a1 > 1e30f)) { bad = 1u; }
-            const float4 m = max(a0, a1);
-            peak = max(peak, max(max(m.x, m.y), max(m.z, m.w)));
-        }
-        peak = simd_max(peak); bad = simd_or(bad);
-        threadgroup float smPeak[8]; threadgroup uint smBad[8];
-        if (lane == 0u) { smPeak[sg] = peak; smBad[sg] = bad; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) {
-            float p = simd_max((lane < 8u) ? smPeak[lane] : 0.0f);
-            uint b = simd_or((lane < 8u) ? smBad[lane] : 0u);
-            if (lane == 0u) { smPeak[0] = p; smBad[0] = b; }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (smBad[0] != 0u) { if (tid == 0u) out[r] = INFINITY; return; }
-        const float scale = (smPeak[0] > 0.0f) ? smPeak[0] : 1.0f;
-        float ss = 0.0f;
-        for (uint i = tid; i < uint(K / 8); i += 256u) {
-            float4 v0, v1;
-            ink2_u4_bf16(row4[i], v0, v1);
-            v0 /= scale; v1 /= scale;
+            if (any(isnan(v0)) || any(isinf(v0)) || any(a0 > 1e30f) || any(isnan(v1)) || any(isinf(v1)) || any(a1 > 1e30f)) bad = 1u;
+            const float4 m = max(a0, a1); peak = max(peak, max(max(m.x, m.y), max(m.z, m.w)));
             ss += dot(v0, v0) + dot(v1, v1);
         }
-        ss = simd_sum(ss);
-        if (lane == 0u) smPeak[sg] = ss;
+        peak = simd_max(peak); ss = simd_sum(ss); bad = simd_or(bad);
+        threadgroup float smP[8], smS[8]; threadgroup uint smB[8];
+        if (lane == 0u) { smP[sg] = peak; smS[sg] = ss; smB[sg] = bad; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float tot = simd_sum((lane < 8u) ? smPeak[lane] : 0.0f);
-            if (lane == 0u) {
-                const float n = scale * sqrt(tot) * 1.001f;
-                out[r] = (isnan(n) || isinf(n)) ? INFINITY : n;
+            float p = simd_max(lane < 8u ? smP[lane] : 0.0f), s = simd_sum(lane < 8u ? smS[lane] : 0.0f);
+            uint b = simd_or(lane < 8u ? smB[lane] : 0u);
+            if (lane == 0u) { smP[0] = p; smS[0] = s; smB[0] = b; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (smB[0] != 0u) { if (tid == 0u) out[r] = INFINITY; return; }
+        const float pk = smP[0];
+        if (pk == 0.0f) { if (tid == 0u) out[r] = 0.0f; return; }
+        if (pk <= 1e15f && pk >= 1e-15f && isfinite(smS[0])) {
+            if (tid == 0u) { const float n = sqrt(smS[0]) * 1.001f; out[r] = (isnan(n) || isinf(n)) ? INFINITY : n; }
+            return;
+        }
+        float ss2 = 0.0f;
+        for (uint i = tid; i < uint(K / 8); i += 256u) { float4 v0, v1; ink2_u4_bf16(row4[i], v0, v1); v0 /= pk; v1 /= pk; ss2 += dot(v0, v0) + dot(v1, v1); }
+        ss2 = simd_sum(ss2); if (lane == 0u) smS[sg] = ss2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) { float tot = simd_sum(lane < 8u ? smS[lane] : 0.0f); if (lane == 0u) { const float n = pk * sqrt(tot) * 1.001f; out[r] = (isnan(n) || isinf(n)) ? INFINITY : n; } }
+        """, header: certifiedHeader)
+
+    /// Coalesced LM16-g32 multi-row (`R_CONST = 2, 3`) Stage-1 proxy (`TM = 2, BM = 8`, 60 GPR g17s / 53 GPR g15d, 0 B spill).
+    private static let proxyGemvMultiKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_gemv_multi",
+        inputNames: ["codes", "scales", "rowScale", "bound", "x", "norm", "lower", "upper", "tauBits"],
+        outputNames: ["hi"],
+        source: """
+        const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint base = (threadgroup_position_in_grid.x * uint(BM) + sg) * uint(TM);
+        uint bestOrd[R_CONST]; ulong bestPair[R_CONST];
+        for (int r = 0; r < R_CONST; r++) { bestOrd[r] = 0u; bestPair[r] = 0ull; }
+        if (base < uint(N)) {
+            uint rs[TM]; float acc[TM][R_CONST];
+            for (int t = 0; t < TM; t++) { rs[t] = min(base + uint(t), uint(N - 1)); for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f; }
+            const device uint4* x4 = (const device uint4*)x;
+            for (int i = 0; i < K / 256; i++) {
+                const uint idx = uint(i) * 32u + lane, gIdx = idx >> 2;
+                float sc[TM]; for (int t = 0; t < TM; t++) sc[t] = float(scales[size_t(rs[t]) * (K / 32) + gIdx]);
+                for (int r = 0; r < R_CONST; r++) {
+                    float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * (K / 8) + idx], xv0, xv1);
+                    for (int t = 0; t < TM; t++) acc[t][r] = fma(sc[t], ink2_dot_gemv8<4, K>(codes, rs[t], i, lane, xv0, xv1), acc[t][r]);
+                }
+            }
+            for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
+            if (lane == 0u) for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) {
+                const uint ri = rs[t]; const float rsc = rowScale[ri], bnd = bound[ri];
+                for (int r = 0; r < R_CONST; r++) {
+                    const float ai = acc[t][r] * rsc; uint lb, hb; ink2_bound_bits(ai, bnd, norm[r], lb, hb);
+                    bestOrd[r] = max(bestOrd[r], ink2_float_to_ord(lower[lb]));
+                    const uint oa = ink2_float_to_ord(ai); if (oa != 0u) bestPair[r] = max(bestPair[r], (ulong(oa) << 32) | ulong(ri));
+                    hi[size_t(r) * N + ri] = upper[hb];
+                }
             }
         }
-        """,
-        header: certifiedHeader)
+        threadgroup uint tgOrd[BM * R_CONST]; threadgroup ulong tgBest[BM * R_CONST];
+        if (lane == 0u) for (int r = 0; r < R_CONST; r++) { tgOrd[sg * uint(R_CONST) + uint(r)] = bestOrd[r]; tgBest[sg * uint(R_CONST) + uint(r)] = bestPair[r]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(tid) < R_CONST) {
+            uint mx = tgOrd[tid]; ulong bp = tgBest[tid];
+            for (int s = 1; s < BM; s++) { mx = max(mx, tgOrd[s * R_CONST + tid]); bp = max(bp, tgBest[s * R_CONST + tid]); }
+            device atomic_uint* tauA = reinterpret_cast<device atomic_uint*>(tauBits);
+            if (mx > atomic_load_explicit(&tauA[tid], memory_order_relaxed)) atomic_fetch_max_explicit(&tauA[tid], mx, memory_order_relaxed);
+            if (bp > reinterpret_cast<const device ulong*>(tauBits + 64)[tid]) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);
+        }
+        """, header: certifiedHeader, mutableInputs: ["tauBits"])
 
     /// Bounds from a proxy (`V == 1`): all rows (LIST 0) or device list (LIST 1). When
     /// `tauBits_shape[0] == 64` (greedy path), skips `lo` writes, fuses `tau = max(lo)` via
@@ -1000,48 +1032,30 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             """,
         header: "#include <metal_simdgroup_matrix>\n")
 
-    /// Single-pass LM16 int4 / int8 approximate unembedding for DSpark drafter (`V == 1`, GEMV path).
-    /// When `LISTED == true`, scores only the `N` vocabulary rows named by `list` (`[N]` uint32).
+    /// Single-pass LM16 int4/int8 DSpark base unembed (`V = 1...3`, coalesced GEMV, 0 B spill).
     private static let dsparkBaseGemvKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_base_gemv",
-        inputNames: ["codes", "scales", "rowScale", "x", "list"],
-        outputNames: ["out"],
+        name: "inkling2_dspark_base_gemv", inputNames: ["codes", "scales", "rowScale", "x", "list"], outputNames: ["out"],
         source: """
         constexpr int TM = (QB == 4 ? 2 : 4), NI = K / 256;
-        const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-        const uint base = (threadgroup_position_in_grid.x * BM + sg) * TM;
+        const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup, base = (threadgroup_position_in_grid.x * uint(BM) + sg) * uint(TM);
         if (base >= uint(N)) return;
-        uint rs[TM]; float acc[TM];
-        #pragma unroll
-        for (int t = 0; t < TM; t++) {
-            const uint a = min(base + uint(t), uint(N - 1));
-            rs[t] = LISTED ? list[a] : a;
-            acc[t] = 0.0f;
-        }
+        uint rs[TM]; float acc[TM][R_CONST];
+        for (int t = 0; t < TM; t++) { const uint a = min(base + uint(t), uint(N - 1)); rs[t] = LISTED ? list[a] : a; for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f; }
+        const device uint4* x4 = (const device uint4*)x;
         for (int i = 0; i < NI; i++) {
-            const int k0 = i * 256 + int(lane) * 8;
-            const int gIdx = (QB == 4) ? (k0 / 32) : (k0 / 64);
-            const int nGrp = (QB == 4) ? (K / 32) : (K / 64);
-            float4 xv0, xv1;
-            ink2_u4_bf16(*((const device uint4*)(x + k0)), xv0, xv1);
-            #pragma unroll
-            for (int t = 0; t < TM; t++) {
-                acc[t] = fma(float(scales[size_t(rs[t]) * nGrp + gIdx]), ink2_dot_gemv8<QB, K>(codes, rs[t], i, lane, xv0, xv1), acc[t]);
+            const int k0 = i * 256 + int(lane) * 8, gIdx = (QB == 4) ? (k0 / 32) : (k0 / 64), nGrp = (QB == 4) ? (K / 32) : (K / 64);
+            float sc[TM]; for (int t = 0; t < TM; t++) sc[t] = float(scales[size_t(rs[t]) * nGrp + gIdx]);
+            for (int r = 0; r < R_CONST; r++) {
+                float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * (K / 8) + i * 32 + int(lane)], xv0, xv1);
+                for (int t = 0; t < TM; t++) acc[t][r] = fma(sc[t], ink2_dot_gemv8<QB, K>(codes, rs[t], i, lane, xv0, xv1), acc[t][r]);
             }
         }
-        #pragma unroll
-        for (int t = 0; t < TM; t++) acc[t] = simd_sum(acc[t]);
-        if (lane == 0u) {
-            #pragma unroll
-            for (int t = 0; t < TM; t++) {
-                if (base + uint(t) < uint(N)) {
-                    const float v = (QB == 4) ? (acc[t] * rowScale[rs[t]]) : acc[t];
-                    out[base + uint(t)] = static_cast<bfloat16_t>(v);
-                }
-            }
+        for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
+        if (lane == 0u) for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) {
+            const float rsc = (QB == 4) ? rowScale[rs[t]] : 1.0f;
+            for (int r = 0; r < R_CONST; r++) out[size_t(r) * N + base + uint(t)] = static_cast<bfloat16_t>(acc[t][r] * rsc);
         }
-        """,
-        header: certifiedHeader)
+        """, header: certifiedHeader)
 
     /// Single-pass LM16 int4 / int8 approximate unembedding for DSpark drafter (`V = 2...64`, bfloat MMA).
     /// `SK = 1, NSG = 4`, `RB in {1, 2}` + `tgp.y` (`<= 48 GPR / 0 B spill` on M5M & M3U), zero TG mem.
@@ -1133,58 +1147,34 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         """,
         header: certifiedHeader)
 
-    /// Per row r over the listed rows: the non-finite flag (a NaN softcapped logit), and the token
-    /// MLX's `argMax` gives: the first NaN if any, else the first index of the maximum. One
-    /// threadgroup per row.
+    /// Per row r over the listed rows: 1-barrier simdgroup reduction (96 B TG, 15 GPR, 0 B spill).
     private static let selectKernel = MLXFast.metalKernel(
-        name: "inkling2_certified_select",
-        inputNames: ["logits", "table", "list", "count"],
-        outputNames: ["token", "flag"],
+        name: "inkling2_certified_select", inputNames: ["logits", "table", "list", "count"], outputNames: ["token", "flag"],
         source: """
-            const uint r = threadgroup_position_in_grid.x;
-            const uint tid = thread_index_in_threadgroup;
-            const uint total = count[0];
-            float best = -INFINITY;
-            uint index = 0xFFFFFFFFu;
-            uint firstNaN = 0xFFFFFFFFu;
-            for (uint i = tid; i < total; i += THREADS) {
-                const uint j = list[i];
-                const ushort b = as_type<ushort>(logits[size_t(r) * N + j]);
-                const float f = table[b];
-                if (isnan(f)) {
-                    firstNaN = min(firstNaN, j);
-                } else if (f > best || (f == best && j < index)) {
-                    best = f;
-                    index = j;
-                }
+        const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, total = count[0];
+        float best = -INFINITY; uint index = 0xFFFFFFFFu, firstNaN = 0xFFFFFFFFu;
+        for (uint i = tid; i < total; i += THREADS) {
+            const uint j = list[i]; const float f = table[as_type<ushort>(logits[size_t(r) * N + j])];
+            if (isnan(f)) firstNaN = min(firstNaN, j); else if (f > best || (f == best && j < index)) { best = f; index = j; }
+        }
+        for (ushort d = 16; d > 0; d >>= 1) {
+            const float ob = simd_shuffle_xor(best, d); const uint oi = simd_shuffle_xor(index, d);
+            if (ob > best || (ob == best && oi < index)) { best = ob; index = oi; }
+            firstNaN = min(firstNaN, simd_shuffle_xor(firstNaN, d));
+        }
+        threadgroup float sb[8]; threadgroup uint si[8], sn[8];
+        if (lane == 0u) { sb[sg] = best; si[sg] = index; sn[sg] = firstNaN; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float b = lane < 8u ? sb[lane] : -INFINITY; uint ix = lane < 8u ? si[lane] : 0xFFFFFFFFu, nn = lane < 8u ? sn[lane] : 0xFFFFFFFFu;
+            for (ushort d = 4; d > 0; d >>= 1) {
+                const float ob = simd_shuffle_xor(b, d); const uint oi = simd_shuffle_xor(ix, d);
+                if (ob > b || (ob == b && oi < ix)) { b = ob; ix = oi; }
+                nn = min(nn, simd_shuffle_xor(nn, d));
             }
-            threadgroup float bests[THREADS];
-            threadgroup uint indices[THREADS];
-            threadgroup uint nans[THREADS];
-            bests[tid] = best;
-            indices[tid] = index;
-            nans[tid] = firstNaN;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint half_ = THREADS / 2; half_ > 0; half_ >>= 1) {
-                if (tid < half_) {
-                    const float ob = bests[tid + half_];
-                    const uint oi = indices[tid + half_];
-                    if (ob > bests[tid] || (ob == bests[tid] && oi < indices[tid])) {
-                        bests[tid] = ob;
-                        indices[tid] = oi;
-                    }
-                    nans[tid] = min(nans[tid], nans[tid + half_]);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            if (tid == 0) {
-                // MLX's argMax takes the first NaN when there is one (the engine then fails the
-                // row on its non-finite flag); otherwise the first maximum.
-                const bool bad = nans[0] != 0xFFFFFFFFu;
-                token[r] = int(bad ? nans[0] : indices[0]);
-                flag[r] = bad ? 1 : 0;
-            }
-            """)
+            if (lane == 0u) { const bool bad = nn != 0xFFFFFFFFu; token[r] = int(bad ? nn : ix); flag[r] = bad ? 1 : 0; }
+        }
+        """)
 
     // MARK: Launches
 
@@ -1227,9 +1217,24 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// 64), greedy, temperature-only and through the public primitives, so no later call of any
     /// row count builds a library mid-request: row counts 1 (one-row proxy), 2 and 8 (R-sized
     /// inputs in constant and device memory), 9, 17 and 33 (the tile widths RB 2, 4, 8).
+    private struct LaunchKey: Hashable { let kind, a, b, c, d: Int }
+    private final class LaunchCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
+            lock.withLock {
+                if let hit = cache[key] { return hit }
+                if cache.count > 1024 { cache.removeAll() }
+                let built = make(); cache[key] = built; return built
+            }
+        }
+    }
+    private static let launchCache = LaunchCache()
+    nonisolated(unsafe) private static let emptyU32: MLXArray = { let a = MLXArray([UInt32(0)]); eval(a); return a }()
+
     public func warm(maxRows: Int = 64) {
         precondition((1 ... 64).contains(maxRows), "warm-up covers 1 ... 64 rows")
-        for r in [1, 2, 8, 9, 17, 33] where r <= maxRows {
+        for r in [1, 2, 3, 8, 9, 17, 33] where r <= maxRows {
             let hidden = MLXRandom.normal([r, columns], key: MLXRandom.key(UInt64(r)))
                 .asType(.bfloat16)
             let u = MLXRandom.uniform(
@@ -1262,7 +1267,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
                 && (1 ... 64).contains(hidden.dim(0)),
             "certified head needs bf16 [1...64, K]")
-        let norm = Self.upperNorm(hidden), empty = MLXArray([UInt32(0)])
+        let norm = Self.upperNorm(hidden), empty = Self.emptyU32
         let tauBits = MLXArray([UInt32](repeating: 0, count: 192), [192])
         // Stage 1: LM16-g32 int4 bounds + proxy argmax j* -> 1-row exact MMA tau tightening.
         let hi4 = boundsTau(
@@ -1334,12 +1339,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// non-finite or larger than 1e30 in magnitude (then every vocabulary row is a candidate).
     static func upperNorm(_ hidden: MLXArray) -> MLXArray {
         if hidden.ndim == 2, hidden.dtype == .bfloat16, hidden.dim(1) % 8 == 0, hidden.dim(0) > 0 {
-            let r = hidden.dim(0)
-            return Self.upperNormKernel(
-                [hidden],
-                template: [("K", hidden.dim(1))],
-                grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[r]], outputDTypes: [.float32])[0]
+            let r = hidden.dim(0), k = hidden.dim(1)
+            return Self.launchCache.launch(LaunchKey(kind: 1, a: r, b: k, c: 0, d: 0)) {
+                Self.upperNormKernel.prepare(
+                    template: [("K", k)],
+                    grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[r]], outputDTypes: [.float32])
+            }([hidden])[0]
         }
         let h = hidden.asType(.float32)
         let peak = abs(h).max(axis: -1)
@@ -1363,6 +1369,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             return gemvBounds(
                 codes, scales, rowScale, bound, bits: bits, x, norm, list: list, count: count,
                 listed: listed, lower: lowerEnvelope, upper: upperEnvelope, tauBits: tauBits).1
+        }
+        if bits == 4 && !listed && (r == 2 || r == 3) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
+            let bm = 8, tm = 2, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
+            return Self.launchCache.launch(LaunchKey(kind: 2, a: r, b: columns, c: rows, d: bm)) {
+                Self.proxyGemvMultiKernel.prepare(
+                    template: [("R_CONST", r), ("K", columns), ("N", rows), ("TM", tm), ("BM", bm)],
+                    grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+                    outputShapes: [[r, rows]], outputDTypes: [.float32])
+            }([codes, scales, rowScale, bound, x, norm, lowerEnvelope, upperEnvelope, tauBits])[0]
         }
         let rb = r <= 8 ? 1 : 2
         let mTiles = r <= 8 ? 1 : (r + 15) / 16
@@ -1813,7 +1828,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "approximateBaseLogits needs bits 4, 5, 6 or 8 and bf16 [V, K]")
         if let list { precondition(list.ndim == 1 && list.dtype == .uint32 && list.dim(0) > 0) }
         let (codes, scales, rsc, effectiveBits, listed, listInput): (MLXArray, MLXArray, MLXArray, Int, Bool, MLXArray)
-        let empty = MLXArray([UInt32(0)]), outCols = list?.dim(0) ?? rows
+        let empty = Self.emptyU32, outCols = list?.dim(0) ?? rows
         if bits == 8 {
             (codes, scales, rsc, effectiveBits, listed, listInput) = (codes8, scales8, rowScale4, 8, list != nil, list ?? empty)
         } else if let list, Self.dsparkQ4Enabled {
@@ -1823,13 +1838,20 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             (codes, scales, rsc, effectiveBits, listed, listInput) = (codes4, scales4, rowScale4, 4, list != nil, list ?? empty)
         }
         let v = inputRows.dim(0)
-        if v == 1 {
-            let bm = 4, tm = effectiveBits == 4 ? 2 : 4, groups = (outCols + tm * bm - 1) / (tm * bm)
-            return Self.dsparkBaseGemvKernel(
-                [codes, scales, rsc, inputRows, listInput],
-                template: [("QB", effectiveBits), ("K", columns), ("N", outCols), ("BM", bm), ("LISTED", listed)],
-                grid: (groups * 32, bm, 1), threadGroup: (32, bm, 1),
-                outputShapes: [[1, outCols]], outputDTypes: [.bfloat16])[0]
+        if v == 1 || (v <= 3 && effectiveBits == 4 && !listed) {
+            let bm = (v == 1) ? 4 : 8, tm = effectiveBits == 4 ? 2 : 4
+            let groups = (outCols + tm * bm - 1) / (tm * bm), threads = 32 * bm
+            return Self.launchCache.launch(
+                LaunchKey(kind: 3, a: v, b: outCols, c: columns, d: (effectiveBits << 4) | (bm << 1) | (listed ? 1 : 0))
+            ) {
+                Self.dsparkBaseGemvKernel.prepare(
+                    template: [
+                        ("QB", effectiveBits), ("K", columns), ("N", outCols), ("BM", bm),
+                        ("LISTED", listed), ("R_CONST", v),
+                    ],
+                    grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+                    outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
+            }([codes, scales, rsc, inputRows, listInput])[0]
         }
         if v <= 64 {
             return approximateBaseLogitsChunk(
