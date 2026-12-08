@@ -390,6 +390,11 @@ extension EngineLoopV2 {
             }
             lower(to: marginalDepth, reason: "marginal_policy")
         }
+        if depth > 1, rows.count == 1, eligibleRows.count == 1,
+            let width = mtp.plannedVerifyWidth(for: eligibleRows[0].id)
+        {
+            lower(to: max(width, 1), reason: "draft_confidence")
+        }
         if depth > 0, mtp.usesAdaptiveFixedDepth, !eligibleRows.isEmpty {
             let adaptive = mtp.selectAdaptiveFixedDepth(
                 for: eligibleRows.map(\.id),

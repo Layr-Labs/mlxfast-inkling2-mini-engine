@@ -151,12 +151,16 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             {
                 folded.shortlist = shortlist
                 // Compile the listed kernels at load, not in a timed round.
-                for count in [1, 2, 8] {
+                for count in 1 ... 8 {
                     let hidden = MLXArray.zeros([count, certified.columns], dtype: .bfloat16)
                     let listed = certified.proxyDot(hidden, rows: shortlist.rows)
                     let latent = MLXArray.zeros(
                         [1, model.configuration.markovRank], dtype: model.dtype)
                     eval(shortlist.draftTokens(base: listed[0 ..< 1], latent: latent))
+                    let confident = shortlist.draftWithConfidence(
+                        base: listed[0 ..< 1], latent: latent,
+                        cap: model.configuration.finalLogitSoftcapping)
+                    eval(confident.token, confident.confidence)
                 }
             }
         }
@@ -199,20 +203,28 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         accepted: warmAcc
                     )
                 }
-                let dWarm = min(max(1, resolvedDraftLimit), 2)
-                if let b1 = model.blockHiddenPaged(
-                    anchor: warmAnchor, position: 1, devicePosition: nil, pages: warmPages,
-                    specs: nil, workspace: warmPaged.attentionWorkspace,
-                    lastPositions: 1 ..< (dWarm + 1))
-                {
-                    eval(b1)
+                // The verify width changes every round, so compile every draft length and every
+                // context length (the window's rows) here, not in a timed round.
+                for dWarm in 1 ... max(1, resolvedDraftLimit) {
+                    if let b1 = model.blockHiddenPaged(
+                        anchor: warmAnchor, position: 1, devicePosition: nil, pages: warmPages,
+                        specs: nil, workspace: warmPaged.attentionWorkspace,
+                        lastPositions: 1 ..< (dWarm + 1))
+                    {
+                        eval(b1)
+                    }
+                    if let b2 = model.blockHiddenPaged(
+                        anchor: warmAnchor, position: 1, devicePosition: warmPos, pages: warmPages,
+                        specs: warmSpecs, workspace: warmPaged.attentionWorkspace,
+                        lastPositions: 1 ..< (dWarm + 1))
+                    {
+                        eval(b2)
+                    }
                 }
-                if let b2 = model.blockHiddenPaged(
-                    anchor: warmAnchor, position: 1, devicePosition: warmPos, pages: warmPages,
-                    specs: warmSpecs, workspace: warmPaged.attentionWorkspace,
-                    lastPositions: 1 ..< (dWarm + 1))
-                {
-                    eval(b2)
+                for rows in 1 ... (max(1, resolvedDraftLimit) + 1) {
+                    let features = MLXArray.zeros([rows, c.featureWidth], dtype: model.dtype)
+                    let kv = model.contextKV(layer: 0, features: features, start: 0)
+                    eval(kv.keys, kv.values)
                 }
                 let st = model.initialMarkovState(batch: 1)
                 let stepOut = model.markovStep(
@@ -340,8 +352,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let startWritten: Int
             let ids: MLXArray
             let projectedKV: [(keys: MLXArray, values: MLXArray)]
+            /// [blockDepth] float32: each draft's probability under the drafter.
+            let confidences: MLXArray?
             var confirmedAccepted: Int? = nil
         }
+        /// Confidences of the staged round's drafts, and the width chosen from them.
+        var roundConfidences: MLXArray?
+        var roundWidth: Int?
         var paged: PagedState?
         var committedInputCount = 0
         var stagedInputCount = 0
@@ -601,7 +618,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let states = requestStates.map { state($0) }
         if batch == 1, selection == nil, !benchmarkNullDrafts,
             let spec = states[0].speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth == depth, states[0].stagedInputCount == 0,
+            spec.blockDepth >= depth, states[0].stagedInputCount == 0,
             !states[0].seedWritten, states[0].restored == nil,
             states[0].pendingRows == accepted, let paged = states[0].paged,
             paged.written == spec.startWritten
@@ -625,7 +642,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
             s.stagedInputCount = depth
             s.roots.append(spec.ids)
-            return spec.ids
+            s.roundConfidences = spec.confidences
+            s.roundWidth = nil
+            return spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
         }
         for s in states { s.speculation = nil }
         if benchmarkNullDrafts {
@@ -832,6 +851,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.markovState = nil
         s.blockHidden = nil
         s.roots = []
+        s.roundConfidences = nil
+        s.roundWidth = nil
     }
 
     public func releaseRequestState(_ requestState: any CBv2MTPRequestState) {
@@ -874,6 +895,39 @@ extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
             costCurveDepthSelection: true,
             speculativeBatchLimit: maxSpeculativeRows,
             coupledProposals: coupledProposals)
+    }
+}
+
+/// How many of a round's drafts the target verifies.
+///
+/// The drafter always proposes the declared depth behind the previous verify. A verify row costs
+/// the same whether or not its draft is accepted, so the round keeps the longest prefix whose
+/// drafts are all accepted with probability at least `threshold` (the product of the drafter's own
+/// probabilities), and at least one draft.
+enum Inkling2DSparkWidthPolicy {
+    /// `DARKBLOOM_INKLING2_DSPARK_WIDTH=0` verifies every draft.
+    static let enabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_WIDTH"] != "0"
+
+    /// `DARKBLOOM_INKLING2_DSPARK_WIDTH_THRESHOLD`, default 0.65.
+    static let threshold: Float = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_WIDTH_THRESHOLD"]
+        guard let raw, let value = Float(raw), value > 0, value < 1 else { return 0.65 }
+        return value
+    }()
+
+    /// Width of a round without confidences (a request's first round).
+    static let unknownWidth = 2
+
+    static func width(_ confidences: [Float]) -> Int {
+        var reach: Float = 1
+        var width = 0
+        for p in confidences {
+            reach *= p
+            guard reach >= threshold else { break }
+            width += 1
+        }
+        return max(width, 1)
     }
 }
 
@@ -973,18 +1027,56 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         var previous = seedToken.reshaped(1)
         var proposals: [MLXArray] = []
         proposals.reserveCapacity(depth)
+        var confidences: [MLXArray] = []
+        confidences.reserveCapacity(depth)
         for step in 0 ..< depth {
             let next = model.markovStep(
                 state: markov, previous: previous, context: plan.context[0..., step, 0...])
             markov = next.state
-            previous = model.draftTokens(plan: plan, step: step, latent: next.latent, head: head)
+            if Inkling2DSparkWidthPolicy.enabled, let shortlist = head.shortlist,
+                let listed = plan.listedLogits
+            {
+                let draft = shortlist.draftWithConfidence(
+                    base: listed[0..., step, 0...], latent: next.latent,
+                    cap: c.finalLogitSoftcapping)
+                previous = draft.token
+                confidences.append(draft.confidence)
+            } else {
+                previous = model.draftTokens(
+                    plan: plan, step: step, latent: next.latent, head: head)
+            }
             proposals.append(previous)
         }
         let ids = stacked(proposals, axis: 1)
+        let confidence: MLXArray? =
+            confidences.count == depth ? concatenated(confidences, axis: 0) : nil
         s.speculation = State.Speculation(
             verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
-            projectedKV: projectedKV)
-        return [ids] + projectedKV.flatMap { [$0.keys, $0.values] }
+            projectedKV: projectedKV, confidences: confidence)
+        var evaluated: [MLXArray] = [ids]
+        if let confidence { evaluated.append(confidence) }
+        for kv in projectedKV {
+            evaluated.append(kv.keys)
+            evaluated.append(kv.values)
+        }
+        return evaluated
+    }
+
+    /// Drafts of the staged round worth verifying. Reads the confidences, so it
+    /// waits for the draft (already running behind the last verify), once per round.
+    public func plannedVerifyWidth(requestState: any CBv2MTPRequestState) -> Int? {
+        guard Inkling2DSparkWidthPolicy.enabled, head.shortlist != nil,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released
+        else { return nil }
+        if let width = s.roundWidth { return width }
+        let width: Int
+        if s.stagedInputCount > 0, let confidences = s.roundConfidences {
+            width = Inkling2DSparkWidthPolicy.width(confidences.asArray(Float.self))
+        } else {
+            width = Inkling2DSparkWidthPolicy.unknownWidth
+        }
+        if s.stagedInputCount > 0 { s.roundWidth = width }
+        return width
     }
 
     public func confirmSpeculation(

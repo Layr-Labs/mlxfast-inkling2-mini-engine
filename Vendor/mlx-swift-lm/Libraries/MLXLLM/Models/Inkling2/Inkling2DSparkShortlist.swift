@@ -70,6 +70,210 @@ public struct Inkling2DSparkShortlist {
         eval(self.rows, self.tokens, foldBias, foldWeight, foldScales, foldBiases)
     }
 
+    /// Argmax (first maximum) of one row of listed logits, and its softmax probability after the
+    /// drafter's softcap. The cap bounds every exponent, so one pass without a shift is safe.
+    private static let confidenceKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_draft_confidence",
+        inputNames: ["logits", "tokens", "cap"],
+        outputNames: ["token", "confidence"],
+        source: """
+            const uint tid = thread_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const float c = cap[0];
+            float best = -INFINITY;
+            uint index = 0xFFFFFFFFu;
+            float total = 0.0f;
+            for (uint j = tid; j < uint(COUNT); j += uint(THREADS)) {
+                const float v = float(logits[j]);
+                if (v > best) {
+                    best = v;
+                    index = j;
+                }
+                total += metal::exp(c * metal::tanh(v / c));
+            }
+            const float sgBest = simd_max(best);
+            const uint sgIndex = simd_min(best == sgBest ? index : 0xFFFFFFFFu);
+            const float sgTotal = simd_sum(total);
+            threadgroup float bests[THREADS / 16];
+            threadgroup uint indices[THREADS / 16];
+            threadgroup float totals[THREADS / 16];
+            if (lane == 0) {
+                bests[sg] = sgBest;
+                indices[sg] = sgIndex;
+                totals[sg] = sgTotal;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float b = bests[0];
+                uint i = indices[0];
+                float t = totals[0];
+                for (uint s = 1; s < simdgroups_per_threadgroup; s++) {
+                    if (bests[s] > b || (bests[s] == b && indices[s] < i)) {
+                        b = bests[s];
+                        i = indices[s];
+                    }
+                    t += totals[s];
+                }
+                token[0] = tokens[min(i, uint(COUNT) - 1)];
+                confidence[0] = metal::exp(c * metal::tanh(b / c)) / t;
+            }
+            """)
+
+    /// The record's fused fold, base, bias and argmax pass (`inkling2_dspark_fold_q4_argmax`), which
+    /// also sums `exp(softcap(score))` per threadgroup. Scores and the first-maximum rule are the same.
+    private static let foldConfidenceKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_q4_confidence",
+        inputNames: ["base", "foldBias", "wq", "scales", "biases", "latent", "cap"],
+        outputNames: ["tgVal", "tgIdx", "tgSum"],
+        source: """
+            constexpr int TM = 4;
+            constexpr int BM = 8;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint rowBase = (tg * uint(BM) + sg) * uint(TM);
+            const int k0 = int(lane) * 8;
+            const uint4 lu = *((const device uint4*)(latent + k0));
+            const float x0 = as_type<float>(lu.x << 16);
+            const float x1 = as_type<float>(lu.x & 0xFFFF0000u);
+            const float x2 = as_type<float>(lu.y << 16);
+            const float x3 = as_type<float>(lu.y & 0xFFFF0000u);
+            const float x4 = as_type<float>(lu.z << 16);
+            const float x5 = as_type<float>(lu.z & 0xFFFF0000u);
+            const float x6 = as_type<float>(lu.w << 16);
+            const float x7 = as_type<float>(lu.w & 0xFFFF0000u);
+            const float xSum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+            const int g = int(lane) / 8;
+
+            const float c = cap[0];
+            float total = 0.0f;
+            float bestVal = -INFINITY;
+            uint bestIdx = 0u;
+            if (rowBase < uint(V)) {
+                for (int tm = 0; tm < TM; tm++) {
+                    const uint row = rowBase + uint(tm);
+                    const uint r = min(row, uint(V - 1));
+                    const uint word = wq[size_t(r) * 32u + lane];
+                    const float sc = float(scales[size_t(r) * 4u + uint(g)]);
+                    const float bi = float(biases[size_t(r) * 4u + uint(g)]);
+                    float d = float(word & 0xFu) * x0;
+                    d = fma(float((word >> 4) & 0xFu), x1, d);
+                    d = fma(float((word >> 8) & 0xFu), x2, d);
+                    d = fma(float((word >> 12) & 0xFu), x3, d);
+                    d = fma(float((word >> 16) & 0xFu), x4, d);
+                    d = fma(float((word >> 20) & 0xFu), x5, d);
+                    d = fma(float((word >> 24) & 0xFu), x6, d);
+                    d = fma(float(word >> 28), x7, d);
+                    const float tot = simd_sum(fma(d, sc, bi * xSum));
+                    if (lane == 0 && row < uint(V)) {
+                        const float b = float(static_cast<bfloat16_t>(
+                            float(foldBias[row]) + float(static_cast<bfloat16_t>(tot))));
+                        const float val = float(static_cast<bfloat16_t>(float(base[row]) + b));
+                        total += metal::exp(c * metal::tanh(val / c));
+                        if (val > bestVal || (val == bestVal && row < bestIdx)) {
+                            bestVal = val;
+                            bestIdx = row;
+                        }
+                    }
+                }
+            }
+            threadgroup float sVal[BM];
+            threadgroup uint sIdx[BM];
+            threadgroup float sSum[BM];
+            if (lane == 0) {
+                sVal[sg] = bestVal;
+                sIdx[sg] = bestIdx;
+                sSum[sg] = total;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0 && lane == 0) {
+                float bv = sVal[0];
+                uint bi = sIdx[0];
+                float sum = sSum[0];
+                for (int s = 1; s < BM; s++) {
+                    const float ov = sVal[s];
+                    const uint oi = sIdx[s];
+                    sum += sSum[s];
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                tgVal[tg] = bv;
+                tgIdx[tg] = bi;
+                tgSum[tg] = sum;
+            }
+            """)
+
+    private static let foldConfidenceFinalKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_fold_confidence_final",
+        inputNames: ["tgVal", "tgIdx", "tgSum", "tokens", "cap"],
+        outputNames: ["token", "confidence"],
+        source: """
+            const uint lane = thread_index_in_simdgroup;
+            float best = -INFINITY;
+            uint index = 0xFFFFFFFFu;
+            float total = 0.0f;
+            for (uint i = lane; i < uint(G); i += 32u) {
+                const float v = tgVal[i];
+                const uint j = tgIdx[i];
+                if (v > best || (v == best && j < index)) {
+                    best = v;
+                    index = j;
+                }
+                total += tgSum[i];
+            }
+            const float b = simd_max(best);
+            const uint j = simd_min(best == b ? index : 0xFFFFFFFFu);
+            const float t = simd_sum(total);
+            if (lane == 0) {
+                const float c = cap[0];
+                token[0] = tokens[min(j, uint(COUNT) - 1u)];
+                confidence[0] = metal::exp(c * metal::tanh(b / c)) / t;
+            }
+            """)
+
+    /// One row's greedy draft [1] int32 and its probability [1] float32.
+    func draftWithConfidence(base: MLXArray, latent: MLXArray, cap: Float) -> (
+        token: MLXArray, confidence: MLXArray
+    ) {
+        let limit = MLXArray([cap])
+        let count = tokens.dim(0)
+        if base.shape == [1, count], latent.shape == [1, 256], base.dtype == .bfloat16,
+            foldBias.dtype == .bfloat16, foldScales.dtype == .bfloat16,
+            foldBiases.dtype == .bfloat16, bits == 4, groupSize == 64
+        {
+            let groups = (count + 31) / 32
+            let parts = Self.foldConfidenceKernel(
+                [
+                    base, foldBias, foldWeight, foldScales, foldBiases,
+                    latent.asType(.bfloat16), limit,
+                ],
+                template: [("V", count)],
+                grid: (groups * 32, 8, 1), threadGroup: (32, 8, 1),
+                outputShapes: [[groups], [groups], [groups]],
+                outputDTypes: [.float32, .uint32, .float32])
+            let out = Self.foldConfidenceFinalKernel(
+                [parts[0], parts[1], parts[2], tokens, limit],
+                template: [("G", groups), ("COUNT", count)],
+                grid: (32, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[1], [1]], outputDTypes: [.int32, .float32])
+            return (out[0], out[1])
+        }
+        let product = quantizedMM(
+            latent.asType(foldScales.dtype), foldWeight, scales: foldScales, biases: foldBiases,
+            transpose: true, groupSize: groupSize, bits: bits, mode: .affine)
+        let logits = (base + (foldBias + product)).reshaped(-1)
+        let threads = 512
+        let out = Self.confidenceKernel(
+            [logits, tokens, limit],
+            template: [("COUNT", tokens.dim(0)), ("THREADS", threads)],
+            grid: (threads, 1, 1), threadGroup: (threads, 1, 1),
+            outputShapes: [[1], [1]], outputDTypes: [.int32, .float32])
+        return (out[0], out[1])
+    }
+
     /// Greedy draft ids [B] int32 from the listed base logits [B, M] and the step's latent [B, r].
     func draftTokens(base: MLXArray, latent: MLXArray) -> MLXArray {
         if let fused = Inkling2DSparkModel.foldQ4ArgmaxListed(
