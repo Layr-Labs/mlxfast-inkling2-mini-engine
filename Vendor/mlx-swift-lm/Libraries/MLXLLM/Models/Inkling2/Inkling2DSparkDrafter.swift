@@ -107,6 +107,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// thread-safe (MLX guards the compiled function's own trace cache).
     private let compiledChain: ([MLXArray]) -> [MLXArray]
 
+    /// The chained draft's zero Markov state (`initialMarkovState(batch: 1)`), built once in
+    /// `init` and never mutated: each step rebinds the state, so no round pays a fill.
+    private let zeroMarkovRow: MLXArray
+
     /// The full path's chain, op by op (the compiled function's body).
     static func markovChain(
         model: Inkling2DSparkModel, head: Inkling2DSparkFoldedHead, context: MLXArray,
@@ -201,6 +205,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
         }
         self.head = folded
+        // Also warms the chained draft's int32 meta ops (vector-scalar add and maximum,
+        // vector-vector minimum), so no timed round builds their pipelines.
+        let zeroRow = model.initialMarkovState(batch: 1)
+        let warmLimits = MLXArray([Int32](repeating: 1, count: 4), [2, 2])
+        let warmMeta = minimum(
+            maximum(warmLimits + MLXArray(Int32(0)), MLXArray(Int32(0))), warmLimits)
+        eval(zeroRow, warmMeta)
+        self.zeroMarkovRow = zeroRow
         self.compiledChain = compile(inputs: [], outputs: [], shapeless: false) {
             [model, folded] args in
             let sl =
@@ -1124,10 +1136,12 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         let depth = min(max(draftDepth, 1), draftLimit)
 
         func finishDraft(rows: MLXArray) -> MLXArray {
-            let last = take(targetHidden[0], accepted, axis: 0).reshaped(1, c.featureWidth)
+            // Row `accepted` (<= k < n) of the `features` view: `targetHidden[0]` was an Int
+            // subscript, i.e. a `take` that copied every row first.
+            let last = take(features, accepted, axis: 0).reshaped(1, c.featureWidth)
             let plan = model.markovPlan(
                 rows: rows, markovFeatures: model.markovFeatures(last), head: head)
-            var markov = model.initialMarkovState(batch: 1)
+            var markov = zeroMarkovRow
             var previous = seedToken.reshaped(1)
             var proposals: [MLXArray] = []
             proposals.reserveCapacity(depth)
@@ -1157,9 +1171,23 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             nextValues.reserveCapacity(c.numHiddenLayers)
             contexts.reserveCapacity(c.numHiddenLayers)
             metas.reserveCapacity(c.numHiddenLayers)
-            let accepted1 = accepted.reshaped([1])
-            let winCap = MLXArray([Int32(c.slidingWindowSize)], [1])
-            for layer in 0 ..< c.numHiddenLayers {
+            // Row l < L: layer l's [startSlot, ctxLen] = [max(e - cap, 0), min(e, cap)] with
+            // e = slot + 1 + accepted (full layers: no cap). Row L: the anchor position
+            // start + 1 + accepted. Three dispatches in all (were 4-5 per layer, plus one).
+            let layerCount = c.numHiddenLayers
+            let uncapped = Int(Int32.max)
+            var shifted: [Int32] = []
+            var limits: [Int32] = []
+            for row in 0 ... layerCount {
+                let end = row < layerCount ? start - contiguous.basePositions[row] + 1 : start + 1
+                let cap = row < layerCount && c.isLocal(layer: row) ? c.slidingWindowSize : uncapped
+                shifted += [Int32(end - cap), Int32(end)]
+                limits += [Int32.max, Int32(cap)]
+            }
+            let table = minimum(
+                maximum(MLXArray(shifted, [layerCount + 1, 2]) + accepted, MLXArray(Int32(0))),
+                MLXArray(limits, [layerCount + 1, 2]))
+            for layer in 0 ..< layerCount {
                 let slot = start - contiguous.basePositions[layer]
                 let projected = model.contextKV(layer: layer, features: features, start: start)
                 // Release the buffer's second reference before sliceUpdate so MLX donates in-place
@@ -1176,12 +1204,10 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 contiguous.values[layer] = vBuf
                 nextKeys.append(kBuf)
                 nextValues.append(vBuf)
-                let endSlot = MLXArray([Int32(slot + 1)], [1]) + accepted1
-                let ctxLen = c.isLocal(layer: layer) ? minimum(endSlot, winCap) : endSlot
-                metas.append(concatenated([endSlot - ctxLen, ctxLen], axis: 0))
+                metas.append(table[layer ..< (layer + 1)].reshaped([2]))
                 contexts.append((keys: kBuf, values: vBuf, startSlot: 0, ctxLen: slot + 1))
             }
-            let position = MLXArray([Int32(start + 1)], [1]) + accepted1
+            let position = table[layerCount ..< (layerCount + 1), 1 ..< 2].reshaped([1])
             let rows = model.blockHiddenContiguous(
                 anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
                 devicePositions: position, contextMetas: metas)

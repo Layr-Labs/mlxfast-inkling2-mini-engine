@@ -362,15 +362,17 @@ enum Inkling2GateInput {
             const uint tid = thread_position_in_threadgroup.x;
             const uint lane = thread_index_in_simdgroup;
             const uint simd = simdgroup_index_in_threadgroup;
-            const size_t base = size_t(row) * H;
+            // Strided reads: a message plane is a slice of the [rows, 4, H] mix.
+            const int64_t hb = int64_t(row) * h_strides[0], hs = h_strides[1];
+            const int64_t mb = int64_t(row) * m_strides[0], ms = m_strides[1];
             float xh[PER];
             float xm[PER];
             float sh = 0.0f;
             float sm = 0.0f;
             for (int j = 0; j < PER; ++j) {
                 const int i = int(tid) + j * T;
-                xh[j] = i < H ? float(h[base + i]) : 0.0f;
-                xm[j] = i < H ? float(m[base + i]) : 0.0f;
+                xh[j] = i < H ? float(h[hb + int64_t(i) * hs]) : 0.0f;
+                xm[j] = i < H ? float(m[mb + int64_t(i) * ms]) : 0.0f;
                 sh = fma(xh[j], xh[j], sh);
                 sm = fma(xm[j], xm[j], sm);
             }
@@ -398,7 +400,7 @@ enum Inkling2GateInput {
                 }
             }
             """,
-        ensureRowContiguous: true
+        ensureRowContiguous: false
     )
 
     static func supported(_ h: MLXArray, _ m: MLXArray, dtype: DType) -> Bool {
