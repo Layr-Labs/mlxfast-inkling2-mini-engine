@@ -247,11 +247,7 @@ public struct Inkling2DSparkCertifiedUnembed {
     /// Per row (one threadgroup): over the listed rows in that row's reach
     /// (`reachHigh >= tau`, inside the vocabulary), the first maximum of
     /// `table[bf16(exact + bias)]`; MLX's argMax rule for NaN (the first NaN).
-    static let selectKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_certified_select",
-        inputNames: ["exact", "bias", "table", "reachHigh", "tau", "list", "count"],
-        outputNames: ["token"],
-        source: """
+    private static let rowSelectionSource = """
             const uint r = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup;
             const uint total = count[0];
@@ -296,7 +292,71 @@ public struct Inkling2DSparkCertifiedUnembed {
             if (tid == 0) {
                 token[r] = int(nans[0] != 0xFFFFFFFFu ? nans[0] : indices[0]);
             }
-            """)
+            """
+
+    static let selectKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_certified_select",
+        inputNames: ["exact", "bias", "table", "reachHigh", "tau", "list", "count"],
+        outputNames: ["token"],
+        source: rowSelectionSource)
+
+    static let rowSkipSelectKernel: MLXFast.MLXFastKernel = {
+        let probabilitySource = """
+            const float top = bests[0];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float mass = 0.0f;
+            for (uint k = tid; k < total; k += THREADS) {
+                const uint j = list[k];
+                const size_t at = size_t(r) * N + j;
+                if (j < uint(V) && reachHigh[at] >= floorTau) {
+                    const bfloat16_t value = exact[at] + bias[at];
+                    const float f = table[as_type<ushort>(value)];
+                    if (isfinite(f)) mass += metal::precise::exp(f - top);
+                }
+            }
+            bests[tid] = mass;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint half_ = THREADS / 2; half_ > 0; half_ >>= 1) {
+                if (tid < half_) bests[tid] += bests[tid + half_];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid == 0) {
+                const float p = isfinite(top) && bests[0] >= 1.0f ? min(1.0f, 1.0f / bests[0]) : 1.0f;
+                probability[r] = p;
+                rowCount[r] = previousProbability[r] * p < rowSkipParams[1] ? 2 : 3;
+            }
+            """
+        var inputs: [String] = ["exact", "bias", "table", "reachHigh"]
+        inputs.append(contentsOf: ["tau", "list", "count", "previousProbability", "rowSkipParams"])
+        let outputs: [String] = ["token", "probability", "rowCount"]
+        return MLXFast.metalKernel(
+            name: "inkling2_dspark_certified_row_limit", inputNames: inputs,
+            outputNames: outputs, source: rowSelectionSource + "\n" + probabilitySource)
+    }()
+
+    func selectWithRowSkip(
+        rows: MLXArray, lower: MLXArray, upper: MLXArray, bias: MLXArray,
+        previousProbability: MLXArray, parameters: MLXArray
+    ) -> Inkling2DSparkRowSelection {
+        let r = bias.dim(0), n = bias.dim(1)
+        let reach = Self.reachKernel(
+            [lower, upper, bias, softcap.lower, softcap.upper],
+            template: [("N", n), ("V", vocabularySize)],
+            grid: (r * n, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[r, n], [r, n]], outputDTypes: [.float32, .float32])
+        let tau = reach[0].max(axis: -1)
+        let list = head.candidates(upper: reach[1], atLeast: tau)
+        let exact = head.exactProducts(rows, indices: list.indices, count: list.count)
+        var inputs: [MLXArray] = [exact, bias, softcap.table, reach[1]]
+        inputs.append(contentsOf: [tau, list.indices, list.count, previousProbability, parameters])
+        let shapes: [[Int]] = [[r], [r], [r]]
+        let dtypes: [DType] = [.int32, .float32, .int32]
+        let out = Self.rowSkipSelectKernel(
+            inputs, template: [("N", n), ("V", vocabularySize), ("THREADS", 256)],
+            grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: shapes, outputDTypes: dtypes)
+        return .init(ids: out[0], probability: out[1], rowCount: out[2])
+    }
 
     /// Greedy drafts [R] int32 for bounds `lower`/`upper` [R, N] of the bf16
     /// base logits of `rows` [R, K], with the step's `bias` [R, N] bf16.
@@ -1521,14 +1581,7 @@ public final class Inkling2DSparkModel: Module {
     /// Fused Stage-2 exact BF16 top-K refinement: 2-barrier hierarchical selection (`16` SGs x
     /// top-4 -> `sg 0` register top-`K_TOP`, 28-30 GPR, 0 B spill), then scores exact BF16
     /// `unembedding` + `foldWeight` + `foldBias` in FP32 across 16 SGs and returns argmax `[B]`.
-    private static let exactTopKArgmaxKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_exact_topk_argmax",
-        inputNames: [
-            "partVal", "partIdx", "unembedding", "hiddenRow", "foldWeight", "latent", "foldBias",
-            "tokenMap",
-        ],
-        outputNames: ["token"],
-        source: """
+    private static let exactTopKArgmaxSource = """
         constexpr int NSG = 16, THREADS = 512, ITEMS = (M + THREADS - 1) / THREADS;
         constexpr int K_LIM = K_TOP < M ? K_TOP : M, PER_SG = 4;
         const uint b = threadgroup_position_in_grid.x;
@@ -1624,8 +1677,62 @@ public final class Inkling2DSparkModel: Module {
             }
             if (lane == 0u) token[b] = int(gi == 0xFFFFFFFFu ? (HAS_MAP ? tokenMap[0] : 0u) : gi);
         }
-        """,
+        """
+
+    private static let exactTopKArgmaxKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_exact_topk_argmax",
+        inputNames: [
+            "partVal", "partIdx", "unembedding", "hiddenRow", "foldWeight", "latent", "foldBias",
+            "tokenMap",
+        ],
+        outputNames: ["token"],
+        source: exactTopKArgmaxSource,
         header: metalHeader)
+
+    private static let rowSkipTopKKernel: MLXFast.MLXFastKernel = {
+        var source = exactTopKArgmaxSource
+        source = source.replacingOccurrences(
+            of: "threadgroup uint smIdx[NSG * PER_SG], candTok[K_LIM];",
+            with: """
+                threadgroup uint smIdx[NSG * PER_SG], candTok[K_LIM];
+                threadgroup float probabilityScores[K_LIM];
+                if (tid < uint(K_LIM)) probabilityScores[tid] = -INFINITY;
+                """)
+        source = source.replacingOccurrences(
+            of: "const float score = simd_sum(acc) + float(foldBias[tok]);",
+            with: """
+                const float score = simd_sum(acc) + float(foldBias[tok]);
+                if (lane == 0u) probabilityScores[k] = score;
+                """)
+        let tokenWrite = "if (lane == 0u) token[b] = int(gi == 0xFFFFFFFFu ? (HAS_MAP ? tokenMap[0] : 0u) : gi);"
+        source = source.replacingOccurrences(of: tokenWrite, with: tokenWrite + """
+
+            const float top = simd_broadcast_first(gv);
+            const float cap = rowSkipParams[0];
+            const float cappedTop = cap > 0.0f ? metal::precise::tanh(top / cap) * cap : top;
+            float mass = 0.0f;
+            for (int k = int(lane); k < K_LIM; k += 32) {
+                const float raw = probabilityScores[k];
+                if (isfinite(raw)) {
+                    const float value = cap > 0.0f ? metal::precise::tanh(raw / cap) * cap : raw;
+                    mass += metal::precise::exp(value - cappedTop);
+                }
+            }
+            mass = simd_sum(mass);
+            if (lane == 0u) {
+                const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
+                probability[b] = p;
+                rowCount[b] = previousProbability[b] * p < rowSkipParams[1] ? 2 : 3;
+            }
+            """)
+        var inputs: [String] = ["partVal", "partIdx", "unembedding", "hiddenRow"]
+        inputs.append(contentsOf: ["foldWeight", "latent", "foldBias", "tokenMap"])
+        inputs.append(contentsOf: ["previousProbability", "rowSkipParams"])
+        let outputs: [String] = ["token", "probability", "rowCount"]
+        return MLXFast.metalKernel(
+            name: "inkling2_dspark_exact_topk_row_limit", inputNames: inputs,
+            outputNames: outputs, source: source, header: metalHeader)
+    }()
 
     /// Fused Stage-2 argmax reduction over `GROUPS` partial `(val, idx)` pairs -> `[B]` int32,
     /// mapping through `tokenMap` when `HAS_MAP == true`.
@@ -2527,6 +2634,101 @@ public final class Inkling2DSparkModel: Module {
             return shortlist.draftTokens(base: base, latent: latent)
         }
         return argMax(draftLogits(base: base, latent: latent, head: head), axis: -1).asType(.int32)
+    }
+
+    /// Softmax on the already-refined candidates. Omitting other vocabulary
+    /// rows overestimates confidence; the scores themselves approximate full draft logits.
+    func draftWithRowSkip(
+        base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead,
+        hiddenRow: MLXArray?, shortlist: Inkling2DSparkShortlist?,
+        previousProbability: MLXArray, parameters: MLXArray
+    ) -> Inkling2DSparkRowSelection {
+        let c = configuration
+        func fallback() -> Inkling2DSparkRowSelection {
+            let ids = draftTokens(
+                base: base, latent: latent, head: head, hiddenRow: hiddenRow, shortlist: shortlist)
+            return .init(ids: ids, probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.three)
+        }
+        guard Self.fusedKernelsEnabled, c.markovRank == 256, base.dim(0) == 1,
+            base.dtype == .bfloat16, latent.dtype == .bfloat16, Self.topKRefine > 0,
+            Self.dsparkBaseBits < 16, let hiddenRow,
+            hiddenRow.dtype == .bfloat16, head.unembedding.dtype == .bfloat16,
+            head.foldWeight.dtype == .bfloat16, head.foldBias.dtype == .bfloat16,
+            hiddenRow.dim(1) == head.unembedding.dim(1), hiddenRow.dim(1) % 8 == 0,
+            hiddenRow.dim(1) <= 4096, head.unembedding.dim(0) >= c.vocabularySize,
+            head.foldWeight.dim(0) >= c.vocabularySize, head.foldWeight.dim(1) == 256
+        else { return fallback() }
+        let nPad = base.dim(1)
+        let vocabCount: Int, groups: Int, bits: Int
+        let w: MLXArray, scales: MLXArray, biases: MLXArray, foldBias: MLXArray
+        let hasMap: Bool
+        if let shortlist {
+            guard shortlist.foldBias.dtype == .bfloat16, nPad >= shortlist.count else { return fallback() }
+            vocabCount = shortlist.count
+            groups = vocabCount >= 8192 ? 256 : max(1, (vocabCount + 31) / 32)
+            bits = shortlist.bits
+            w = shortlist.foldWeight; scales = shortlist.foldScales
+            biases = shortlist.foldBiases; foldBias = shortlist.foldBias
+            hasMap = true
+        } else {
+            vocabCount = c.vocabularySize; groups = 512; foldBias = head.foldBias; hasMap = false
+            if let wq = head.foldWeightQ, let sq = head.foldScalesQ, let bq = head.foldBiasesQ {
+                bits = head.foldBits; w = wq; scales = sq; biases = bq
+            } else {
+                bits = 16; w = head.foldWeight; scales = head.foldBias; biases = head.foldBias
+            }
+        }
+        let topK = Self.topKRefine
+        let totalCands = groups * 4
+        let partInputs: [MLXArray] = [base, latent, foldBias, w, scales, biases]
+        let part = Self.runCached(12, 1, vocabCount, nPad, (groups << 12) | (bits << 4) | 4, partInputs) {
+            let template: [(String, any KernelTemplateArg)] = [
+                ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groups), ("BITS", bits), ("OUT_PER_TG", 4),
+            ]
+            return Self.foldArgmaxPartKernel.prepare(
+                template: template, grid: (groups * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[totalCands], [totalCands]], outputDTypes: [.float32, .uint32])
+        }
+        var inputs: [MLXArray] = [part[0], part[1], head.unembedding, hiddenRow]
+        inputs.append(contentsOf: [head.foldWeight, latent, head.foldBias, shortlist?.rows ?? part[1]])
+        inputs.append(previousProbability)
+        inputs.append(parameters)
+        let out = Self.runCached(115, 1, totalCands, topK, (hiddenRow.dim(1) << 1) | (hasMap ? 1 : 0), inputs) {
+            let template: [(String, any KernelTemplateArg)] = [
+                ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
+            ]
+            let shapes: [[Int]] = [[1], [1], [1]]
+            let dtypes: [DType] = [.int32, .float32, .int32]
+            return Self.rowSkipTopKKernel.prepare(
+                template: template, grid: (512, 1, 1), threadGroup: (512, 1, 1),
+                outputShapes: shapes, outputDTypes: dtypes)
+        }
+        return .init(ids: out[0], probability: out[1], rowCount: out[2])
+    }
+
+    func draftWithRowSkip(
+        plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
+        head: Inkling2DSparkFoldedHead, previousProbability: MLXArray, parameters: MLXArray
+    ) -> Inkling2DSparkRowSelection {
+        if let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
+            let rows = plan.rows
+        {
+            let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())
+            return certified.selectWithRowSkip(
+                rows: rows[0..., step, 0...], lower: lower[0..., step, 0...],
+                upper: upper[0..., step, 0...], bias: bias,
+                previousProbability: previousProbability, parameters: parameters)
+        }
+        if let base = plan.listedLogits ?? plan.baseLogits {
+            let shortlist = plan.listedLogits != nil ? head.shortlist : nil
+            return draftWithRowSkip(
+                base: base[0..., step, 0...], latent: latent, head: head,
+                hiddenRow: plan.rows?[0..., step, 0...], shortlist: shortlist,
+                previousProbability: previousProbability, parameters: parameters)
+        }
+        return .init(
+            ids: draftTokens(plan: plan, step: step, latent: latent, head: head),
+            probability: Inkling2RowSkip.one, rowCount: Inkling2RowSkip.three)
     }
 
     /// Greedy draft ids [B] int32 of Markov step `step`: shortlist-accelerated approximate + exact

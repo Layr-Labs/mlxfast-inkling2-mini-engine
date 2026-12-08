@@ -25,6 +25,30 @@ private let cbv2MTPAcceptancePacketKernel = MLXFast.metalKernel(
         }
         """)
 
+/// The impossible proposal is acceptance-only; the actual draft tensor is unchanged.
+private let cbv2MTPRowLimitedPacketKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_row_limited_packet",
+    inputNames: ["drafts", "targets", "flags", "rowLimit"],
+    outputNames: ["packet"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]);
+        if (i < d) {
+            packet[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            packet[i] = flags[j] != 0 ? -1 : targets[j];
+        }
+        """)
+
+private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_row_limited_drafts", inputNames: ["drafts", "rowLimit"],
+    outputNames: ["out"], source: """
+        const uint i = thread_position_in_grid.x;
+        out[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
+        """)
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -1064,8 +1088,18 @@ extension EngineLoopV2 {
         let targetColumns =
             [seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) })
 
-        let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp)
+        let rowLimit: MLXArray?
+        if batch == 1, k == 2, mtp.config.acceptance == .exact,
+            let state = rowMetadata[0].assistantState,
+            let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider
+        {
+            rowLimit = provider.verificationRowLimit(for: state)
+        } else {
+            rowLimit = nil
+        }
+        let target = try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+            try mtpBuildTargetVerification(columns: targetColumns, rows: verifyRows, driver: mtp)
+        }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
         if CBv2StepProfiler.enabled {
@@ -1079,18 +1113,31 @@ extension EngineLoopV2 {
             flags.ndim == 1, flags.dtype == .int32
         {
             let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
-            acceptancePacket = cbv2MTPAcceptancePacketKernel(
-                [draftIDs, target.scores, flags],
-                grid: (total, 1, 1),
-                threadGroup: (min(total, 256), 1, 1),
-                outputShapes: [[total]],
-                outputDTypes: [.int32])[0]
+            if let rowLimit {
+                acceptancePacket = cbv2MTPRowLimitedPacketKernel(
+                    [draftIDs, target.scores, flags, rowLimit],
+                    grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
+                    outputShapes: [[total]], outputDTypes: [.int32])[0]
+            } else {
+                acceptancePacket = cbv2MTPAcceptancePacketKernel(
+                    [draftIDs, target.scores, flags],
+                    grid: (total, 1, 1),
+                    threadGroup: (min(total, 256), 1, 1),
+                    outputShapes: [[total]],
+                    outputDTypes: [.int32])[0]
+            }
         } else {
             let targetScores =
                 target.nonFinite.map {
                     CBv2NonFiniteLogits.invalidatingTargets(target.scores, flags: $0)
                 } ?? target.scores
-            var packetParts = [draftIDs.reshaped([-1]), targetScores.reshaped([-1])]
+            let packetDrafts: MLXArray
+            if let rowLimit {
+                packetDrafts = cbv2MTPRowLimitedDraftsKernel(
+                    [draftIDs, rowLimit], grid: (2, 1, 1), threadGroup: (2, 1, 1),
+                    outputShapes: [[1, 2]], outputDTypes: [.int32])[0]
+            } else { packetDrafts = draftIDs }
+            var packetParts = [packetDrafts.reshaped([-1]), targetScores.reshaped([-1])]
             if let shortlist = target.shortlist {
                 packetParts.append(shortlist.massScaled.reshaped([-1]))
             }
