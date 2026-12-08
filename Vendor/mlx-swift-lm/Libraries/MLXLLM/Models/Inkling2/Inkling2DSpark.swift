@@ -1000,41 +1000,68 @@ public final class Inkling2DSparkModel: Module {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int t0 = tStart; t0 < tEnd; t0 += BK) {
             const int tileLen = min(BK, tEnd - t0);
-            for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
-                const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
-                uint4 val = uint4(0u);
-                if (t < tEnd) {
-                    const bool inCtx = t < ctxLen;
-                    val = *((const device uint4*)(inCtx ? (ctxK + ctxOffH + size_t(startSlot + t) * D + d8)
-                                                        : (blkK + blkOffH + size_t(t - ctxLen) * D + d8)));
-                }
-                *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool direct0 = (tileLen == 8 || tileLen == 16) && ((t0 + 8 <= ctxLen) || (t0 >= ctxLen));
+            const bool direct1 = (tileLen == 16) && ((t0 + 16 <= ctxLen) || (t0 + 8 >= ctxLen));
+            const bool directTile = direct0 && (tileLen == 8 || direct1);
             simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             const device bfloat16_t* qPtr = q + size_t(qh) * BLOCK * D + dh * 64u;
-            #pragma clang loop unroll(disable)
-            for (int c = 0; c < 8; c++) {
-                simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
-                simdgroup_load(qm, qPtr + c * 8, D);
-                simdgroup_load(k0, tgKV + dh * 64u + c * 8, D, ulong2(0, 0), true);
-                simdgroup_load(k1, tgKV + 8 * D + dh * 64u + c * 8, D, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(s0, qm, k0, s0);
-                simdgroup_multiply_accumulate(s1, qm, k1, s1);
+            if (directTile) {
+                const device bfloat16_t* kPtr0 = (t0 < ctxLen)
+                    ? (ctxK + ctxOffH + size_t(startSlot + t0) * D + dh * 64u)
+                    : (blkK + blkOffH + size_t(t0 - ctxLen) * D + dh * 64u);
+                const device bfloat16_t* kPtr1 = direct1
+                    ? ((t0 + 8 < ctxLen)
+                        ? (ctxK + ctxOffH + size_t(startSlot + t0 + 8) * D + dh * 64u)
+                        : (blkK + blkOffH + size_t(t0 + 8 - ctxLen) * D + dh * 64u))
+                    : kPtr0;
+                #pragma clang loop unroll(disable)
+                for (int c = 0; c < 8; c++) {
+                    simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
+                    simdgroup_load(qm, qPtr + c * 8, D);
+                    simdgroup_load(k0, kPtr0 + c * 8, D, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s0, qm, k0, s0);
+                    if (direct1) {
+                        simdgroup_load(k1, kPtr1 + c * 8, D, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(s1, qm, k1, s1);
+                    }
+                }
+            } else {
+                for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
+                    const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
+                    uint4 val = uint4(0u);
+                    if (t < tEnd) {
+                        const bool inCtx = t < ctxLen;
+                        val = *((const device uint4*)(inCtx ? (ctxK + ctxOffH + size_t(startSlot + t) * D + d8)
+                                                            : (blkK + blkOffH + size_t(t - ctxLen) * D + d8)));
+                    }
+                    *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma clang loop unroll(disable)
+                for (int c = 0; c < 8; c++) {
+                    simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
+                    simdgroup_load(qm, qPtr + c * 8, D);
+                    simdgroup_load(k0, tgKV + dh * 64u + c * 8, D, ulong2(0, 0), true);
+                    simdgroup_load(k1, tgKV + 8 * D + dh * 64u + c * 8, D, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(s0, qm, k0, s0);
+                    simdgroup_multiply_accumulate(s1, qm, k1, s1);
+                }
             }
             threadgroup float* myS = tgS + (dh * GQA + qIdx) * BLOCK * BK;
             simdgroup_store(s0, myS, BK); simdgroup_store(s1, myS + 8, BK);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
-                const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
-                uint4 val = uint4(0u);
-                if (t < tEnd) {
-                    const bool inCtx = t < ctxLen;
-                    val = *((const device uint4*)(inCtx ? (ctxV + ctxOffH + size_t(startSlot + t) * D + d8)
-                                                        : (blkV + blkOffH + size_t(t - ctxLen) * D + d8)));
+            if (!directTile) {
+                for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
+                    const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
+                    uint4 val = uint4(0u);
+                    if (t < tEnd) {
+                        const bool inCtx = t < ctxLen;
+                        val = *((const device uint4*)(inCtx ? (ctxV + ctxOffH + size_t(startSlot + t) * D + d8)
+                                                            : (blkV + blkOffH + size_t(t - ctxLen) * D + d8)));
+                    }
+                    *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
                 }
-                *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
             }
             threadgroup bfloat16_t* myP = reinterpret_cast<threadgroup bfloat16_t*>(tgS + qIdx * BLOCK * BK);
             if (dh == 0u) {
@@ -1069,12 +1096,29 @@ public final class Inkling2DSparkModel: Module {
             const float aL = tgAlpha[qIdx * BLOCK + fm];
             simdgroup_matrix<bfloat16_t, 8, 8> p0, p1, v0, v1;
             simdgroup_load(p0, myP, BK); simdgroup_load(p1, myP + 8, BK);
-            threadgroup bfloat16_t* tgVHalf = tgKV + dh * 64u;
-            #define SACC(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
-                simdgroup_load(v0, tgVHalf + (ci) * 8, D); simdgroup_load(v1, tgVHalf + 8 * D + (ci) * 8, D); \
-                simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi);
-            SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
-            #undef SACC
+            if (directTile) {
+                const device bfloat16_t* vPtr0 = (t0 < ctxLen)
+                    ? (ctxV + ctxOffH + size_t(startSlot + t0) * D + dh * 64u)
+                    : (blkV + blkOffH + size_t(t0 - ctxLen) * D + dh * 64u);
+                const device bfloat16_t* vPtr1 = direct1
+                    ? ((t0 + 8 < ctxLen)
+                        ? (ctxV + ctxOffH + size_t(startSlot + t0 + 8) * D + dh * 64u)
+                        : (blkV + blkOffH + size_t(t0 + 8 - ctxLen) * D + dh * 64u))
+                    : vPtr0;
+                #define SACCD(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
+                    simdgroup_load(v0, vPtr0 + (ci) * 8, D); \
+                    simdgroup_multiply_accumulate(oi, p0, v0, oi); \
+                    if (direct1) { simdgroup_load(v1, vPtr1 + (ci) * 8, D); simdgroup_multiply_accumulate(oi, p1, v1, oi); }
+                SACCD(o0,0) SACCD(o1,1) SACCD(o2,2) SACCD(o3,3) SACCD(o4,4) SACCD(o5,5) SACCD(o6,6) SACCD(o7,7)
+                #undef SACCD
+            } else {
+                threadgroup bfloat16_t* tgVHalf = tgKV + dh * 64u;
+                #define SACC(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
+                    simdgroup_load(v0, tgVHalf + (ci) * 8, D); simdgroup_load(v1, tgVHalf + 8 * D + (ci) * 8, D); \
+                    simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi);
+                SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
+                #undef SACC
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * BLOCK * D + dh * 64u;

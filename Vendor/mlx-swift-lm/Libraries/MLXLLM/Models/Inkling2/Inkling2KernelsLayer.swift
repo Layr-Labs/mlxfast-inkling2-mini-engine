@@ -42,6 +42,16 @@ extension Inkling2Kernels {
         private let dummyBF16 = LayerConstants.mkDummy(.bfloat16)
         private let dummyFP16 = LayerConstants.mkDummy(.float16)
         private let dummyFP32 = LayerConstants.mkDummy(.float32)
+        let gateTailCounters: MLXArray = {
+            let a = MLXArray([UInt32](repeating: 0, count: 3), [3])
+            eval(a)
+            return a
+        }()
+        let gateTailSgSums: MLXArray = {
+            let a = MLXArray([Float](repeating: 0, count: 3 * 8 * 32), [3 * 8 * 32])
+            eval(a)
+            return a
+        }()
         private let zeroP = LayerConstants.mkParams([0])
         private let eps1e6P = LayerConstants.mkParams([1e-6])
         private let tokP: [MLXArray] = (0 ... 16).map { LayerConstants.mkParams([Float($0)]) }
@@ -1564,6 +1574,194 @@ if (tid < OUTS * SK) {
             """,
         header: rowHeader)
 
+    /// Single-launch fused `gateTailFlat` + `gateTailScaleReduce` (`16` TGs of `128` threads per gate,
+    /// 64 logical `tid`s = 2 logical 32-lane simdgroups per TG, last-arriving TG normalizes in exact
+    /// ascending 32-simdgroup order for 0-ULP bit-identity, eliminating 48 kernel launches/round).
+    private static let gateTailFusedKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_fused",
+        inputNames: [
+            "d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2",
+            "nw0", "nw1", "nw2", "prm", "liveRows", "counters", "sgSums",
+        ],
+        outputNames: ["out", "vals"],
+        source: """
+constexpr int NT = 1024, NSGP = 32, EPT = (H + NT - 1) / NT;
+constexpr int NUM_TG = NT / (TA / 2);
+alignas(16) threadgroup float dv[ROWS * RANK];
+threadgroup float sm[64];
+threadgroup float scales[ROWS];
+threadgroup uint arrival[1];
+const int local = int(thread_index_in_threadgroup);
+const int tgx = int(threadgroup_position_in_grid.x);
+const int g = int(threadgroup_position_in_grid.y);
+const int isG = local & 1;
+const int localPair = local >> 1;
+const int tid = tgx * (TA / 2) + localPair;
+const int lr = min(ROWS, max(1, liveRows[0]));
+device coherent(device) float* valsCoh = reinterpret_cast<device coherent(device) float*>(vals);
+device coherent(device) float* sgCoh = reinterpret_cast<device coherent(device) float*>(sgSums);
+const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
+for (int idx = local; idx < lr * RANK; idx += TA)
+    dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float ss[ROWS];
+#pragma unroll
+for (int r = 0; r < ROWS; r++) ss[r] = 0.0f;
+#pragma unroll
+for (int it = 0; it < EPT; it++) {
+    const int e = tid + NT * it;
+    if (e < H) {
+        float acc[ROWS];
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
+        if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
+            const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+            const device uint4* wp = (const device uint4*)(w + size_t(e) * RANK);
+            if (lr == ROWS) {
+                #pragma unroll
+                for (int c = 0; c < RANK / 8; c++) {
+                    const uint4 wu = wp[c];
+                    const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                    const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; r++) {
+                        const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                        float a = acc[r];
+                        a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                        a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                        a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                        a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                        acc[r] = a;
+                    }
+                }
+            } else if (lr == 1) {
+                float a0 = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < RANK / 8; c++) {
+                    const uint4 wu = wp[c];
+                    const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                    const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                    const float4 d0 = dv4[c * 2 + 0], d1 = dv4[c * 2 + 1];
+                    a0 = fma(d0.x, p0.x, a0); a0 = fma(d0.y, p0.y, a0);
+                    a0 = fma(d0.z, p1.x, a0); a0 = fma(d0.w, p1.y, a0);
+                    a0 = fma(d1.x, p2.x, a0); a0 = fma(d1.y, p2.y, a0);
+                    a0 = fma(d1.z, p3.x, a0); a0 = fma(d1.w, p3.y, a0);
+                }
+                acc[0] = a0;
+            } else if (lr == 2 && ROWS > 2) {
+                float a0 = 0.0f, a1 = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < RANK / 8; c++) {
+                    const uint4 wu = wp[c];
+                    const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                    const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                    const float4 d00 = dv4[c * 2 + 0], d01 = dv4[c * 2 + 1];
+                    a0 = fma(d00.x, p0.x, a0); a0 = fma(d00.y, p0.y, a0);
+                    a0 = fma(d00.z, p1.x, a0); a0 = fma(d00.w, p1.y, a0);
+                    a0 = fma(d01.x, p2.x, a0); a0 = fma(d01.y, p2.y, a0);
+                    a0 = fma(d01.z, p3.x, a0); a0 = fma(d01.w, p3.y, a0);
+                    const float4 d10 = dv4[(RANK / 4) + c * 2 + 0], d11 = dv4[(RANK / 4) + c * 2 + 1];
+                    a1 = fma(d10.x, p0.x, a1); a1 = fma(d10.y, p0.y, a1);
+                    a1 = fma(d10.z, p1.x, a1); a1 = fma(d10.w, p1.y, a1);
+                    a1 = fma(d11.x, p2.x, a1); a1 = fma(d11.y, p2.y, a1);
+                    a1 = fma(d11.z, p3.x, a1); a1 = fma(d11.w, p3.y, a1);
+                }
+                acc[0] = a0; acc[1] = a1;
+            } else {
+                #pragma unroll
+                for (int c = 0; c < RANK / 8; c++) {
+                    const uint4 wu = wp[c];
+                    const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                    const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; r++) {
+                        if (r < lr) {
+                            const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                            float a = acc[r];
+                            a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                            a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                            a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                            a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                            acc[r] = a;
+                        }
+                    }
+                }
+            }
+        } else if constexpr (RANK % 8 == 0) {
+            for (int j0 = 0; j0 < RANK; j0 += 8) {
+                const ink2_v8 wv = ink2_load8<GWT>(w + size_t(e) * RANK + j0);
+                const float wa[8] = {wv.lo.x, wv.lo.y, wv.lo.z, wv.lo.w, wv.hi.x, wv.hi.y, wv.hi.z, wv.hi.w};
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    if (r < lr) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; j++) acc[r] = fma(dv[r * RANK + j0 + j], wa[j], acc[r]);
+                    }
+                }
+            }
+        } else {
+            for (int j = 0; j < RANK; j++) {
+                const float wv = float(w[size_t(e) * RANK + j]);
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) if (r < lr) acc[r] = fma(dv[r * RANK + j], wv, acc[r]);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+            if (r >= lr) break;
+            const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, ushort(1));
+            if (!isG) {
+                const size_t base = (size_t(g) * ROWS + r) * H;
+                const float v = (1.0f - tv) * hg[base + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                valsCoh[base + e] = v;
+                ss[r] = fma(v, v, ss[r]);
+            }
+        }
+    }
+}
+for (int r = 0; r < lr; r++) {
+    if (!isG) sm[localPair] = ss[r];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local < 64) {
+        const int sgiLocal = local >> 5;
+        const float tot = ink2_simd_total(sm[local]);
+        if ((local & 31) == 0) {
+            sgCoh[(g * ROWS + r) * NSGP + tgx * 2 + sgiLocal] = tot;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+device atomic_uint* cnt = reinterpret_cast<device atomic_uint*>(counters);
+if (local == 0) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const uint arr = atomic_fetch_add_explicit(&cnt[g], 1u, memory_order_relaxed);
+    arrival[0] = arr;
+    if (arr == uint(NUM_TG - 1)) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        atomic_store_explicit(&cnt[g], 0u, memory_order_relaxed);
+    }
+}
+threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+if (arrival[0] != uint(NUM_TG - 1)) return;
+if (local < lr) {
+    float t = 0.0f;
+    for (int s = 0; s < NSGP; s++) t += sgCoh[(g * ROWS + local) * NSGP + s];
+    scales[local] = metal::precise::rsqrt(t / float(H) + prm[0]);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
+for (int e = local; e < H; e += TA) {
+    const float wv = float(nw[e]);
+    for (int r = 0; r < lr; r++) {
+        const size_t base = (size_t(g) * ROWS + r) * H;
+        out[base + e] = static_cast<T>(wv * (valsCoh[base + e] * scales[r]));
+    }
+}
+""",
+        header: rowHeader,
+        mutableInputs: ["counters", "sgSums"])
+
     private static let gateTailFlatKernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_flat",
         inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
@@ -1573,6 +1771,8 @@ alignas(16) threadgroup float dv[ROWS * RANK];
 const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
 const int e = gid >> 1, isG = gid & 1, g = int(threadgroup_position_in_grid.y);
 const int lr = min(ROWS, max(1, liveRows[0]));
+device coherent(device) float* valsCoh = reinterpret_cast<device coherent(device) float*>(vals);
+device coherent(device) float* sgCoh = reinterpret_cast<device coherent(device) float*>(sgSums);
 const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
 for (int idx = local; idx < lr * RANK; idx += TA)
     dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
@@ -2358,13 +2558,38 @@ extension Inkling2Kernels {
         key.c = nn * 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta
         let lrScalar = liveRowsScalar(allowSkip: rows > 1)
+        let ln = nn - 1
+        if ta == 128, rows <= 8 {
+            var fkey = LaunchKey(kernel: 65, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
+            fkey.c = nn * 100 + msg0; fkey.d = rank
+            fkey.e = (gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0)
+                + 4 * (norms[0].dtype == .float32 ? 1 : norms[0].dtype == .float16 ? 2 : 0)
+            fkey.f = mf + 4 * ta
+            let numTG = 1024 / (ta / 2)
+            return lc.launch(fkey) {
+                gateTailFusedKernel.prepare(
+                    template: [
+                        ("T", dtype), ("GWT", gateType), ("NWT", norms[0].dtype), ("H", hidden),
+                        ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype),
+                        ("TA", ta), ("ROWS", rows),
+                    ],
+                    grid: (numTG * ta, nn, 1), threadGroup: (ta, 1, 1),
+                    outputShapes: [[nn, rows, hidden], [nn, rows, hidden]],
+                    outputDTypes: [dtype, .float32])
+            }(
+                [down, hg, messages] + fg
+                    + [
+                        norms[0], norms[min(1, ln)], norms[min(2, ln)],
+                        epsParams ?? layerConstants.param(eps), lrScalar,
+                        layerConstants.gateTailCounters, layerConstants.gateTailSgSums,
+                    ])[0]
+        }
         let vals = lc.launch(key) {
             gateTailFlatKernel.prepare(
                 template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows)],
                 grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
-        let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
         return lc.launch(skey) {
             gateTailScaleReduceKernel.prepare(
