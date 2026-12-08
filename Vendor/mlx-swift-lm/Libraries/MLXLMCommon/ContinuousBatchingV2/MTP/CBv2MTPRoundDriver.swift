@@ -1181,6 +1181,21 @@ final class CBv2MTPRoundDriver {
         }
     }
 
+    var confidenceDepthDrafter: (any CBv2MTPConfidenceDepthRecommending)? {
+        guard let fixed = config.fixedDraftTokens, fixed >= 3, !usesAdaptiveFixedDepth,
+            let provider = drafter as? any CBv2MTPConfidenceDepthRecommending,
+            provider.recommendsConfidenceDepth
+        else { return nil }
+        return provider
+    }
+
+    func confidenceVerifyDepth(for id: CBv2RequestID) -> Int {
+        guard let provider = confidenceDepthDrafter, let state = assistantStates[id] else {
+            return 2
+        }
+        return provider.recommendedVerifyDepth(requestState: state) ?? 2
+    }
+
     var usesAdaptiveFixedDepth: Bool {
         CBv2MTPAdaptiveFixedDepth.enabled && config.fixedDraftTokens != nil
             && config.maxDraftTokens > 1 && usesRequestStatefulDrafter

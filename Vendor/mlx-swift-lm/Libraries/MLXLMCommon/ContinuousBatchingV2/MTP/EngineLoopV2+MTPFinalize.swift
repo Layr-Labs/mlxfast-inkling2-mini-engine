@@ -430,6 +430,10 @@ extension EngineLoopV2 {
             scheduler.running.count == outcomes.count,
             let fixedBaseDepth = mtp.config.fixedDraftTokens,
             fixedBaseDepth > 0,
+            // The device already launched the next block. Let next-plan selection
+            // read its margin after host finalize instead of blocking here or
+            // consuming the block at a fixed depth.
+            !(outcomes.count == 1 && mtp.confidenceDepthDrafter != nil),
             let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter,
             let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
             !mtp.config.cohortExceedsDraftLimit(

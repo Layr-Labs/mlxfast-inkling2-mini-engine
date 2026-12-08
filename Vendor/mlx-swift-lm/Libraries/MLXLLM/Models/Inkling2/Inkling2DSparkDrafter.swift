@@ -339,6 +339,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let blockDepth: Int
             let startWritten: Int
             let ids: MLXArray
+            let margins: MLXArray?
             let projectedKV: [(keys: MLXArray, values: MLXArray)]
             var confirmedAccepted: Int? = nil
         }
@@ -601,7 +602,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let states = requestStates.map { state($0) }
         if batch == 1, selection == nil, !benchmarkNullDrafts,
             let spec = states[0].speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth == depth, states[0].stagedInputCount == 0,
+            (spec.blockDepth == depth || (spec.margins != nil && spec.blockDepth >= depth)),
+            states[0].stagedInputCount == 0,
             !states[0].seedWritten, states[0].restored == nil,
             states[0].pendingRows == accepted, let paged = states[0].paged,
             paged.written == spec.startWritten
@@ -624,8 +626,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
             CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
             s.stagedInputCount = depth
-            s.roots.append(spec.ids)
-            return spec.ids
+            let ids = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
+            s.roots.append(ids)
+            return ids
         }
         for s in states { s.speculation = nil }
         if benchmarkNullDrafts {
@@ -878,7 +881,38 @@ extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
 }
 
 /// Post-verify speculation, ported from kshitij-hash f5330d33 / 082234d4.
-extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
+extension Inkling2DSparkDrafter: CBv2MTPConfidenceDepthRecommending {
+    private static let confidenceDepthEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONFIDENCE_DEPTH"] != "0"
+
+    public var recommendsConfidenceDepth: Bool {
+        Self.confidenceDepthEnabled && Self.postVerifySpeculationEnabled && !benchmarkNullDrafts
+            && head.shortlist != nil
+    }
+
+    /// Width one on a low first margin; otherwise verify the proposed prefix
+    /// only while its next position is confident. Thresholds are gates, not
+    /// acceptance: only exact target verification determines committed IDs.
+    public static func confidenceVerifyWidth(_ margins: [Float]) -> Int {
+        let thresholds: [Float] = [0, 1.25, 2.30, 3.25, 4.0]
+        guard let first = margins.first, first.isFinite, first >= 0.65 else { return 1 }
+        var k = 1
+        for i in 1 ..< min(margins.count, thresholds.count) {
+            guard margins[i].isFinite, margins[i] >= thresholds[i] else { break }
+            k = i + 1
+        }
+        return k
+    }
+
+    public func recommendedVerifyDepth(requestState: any CBv2MTPRequestState) -> Int? {
+        guard recommendsConfidenceDepth, let s = requestState as? State,
+            s.owner == ObjectIdentifier(self), !s.released,
+            let spec = s.speculation, spec.confirmedAccepted != nil,
+            let margins = spec.margins
+        else { return nil }
+        return Self.confidenceVerifyWidth(margins.asArray(Float.self))
+    }
+
     /// `DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC`: unset means on; "0",
     /// "off", "false", "no" means off.
     static let postVerifySpeculationEnabled: Bool = {
@@ -972,19 +1006,29 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         var markov = model.initialMarkovState(batch: 1)
         var previous = seedToken.reshaped(1)
         var proposals: [MLXArray] = []
+        var margins: [MLXArray] = []
         proposals.reserveCapacity(depth)
+        let shortlist = recommendsConfidenceDepth && depth >= 3 ? head.shortlist : nil
         for step in 0 ..< depth {
             let next = model.markovStep(
                 state: markov, previous: previous, context: plan.context[0..., step, 0...])
             markov = next.state
-            previous = model.draftTokens(plan: plan, step: step, latent: next.latent, head: head)
+            if let shortlist, let listed = plan.listedLogits {
+                let result = shortlist.draftWithConfidence(
+                    base: listed[0..., step, 0...], latent: next.latent)
+                previous = result.0
+                margins.append(result.1)
+            } else {
+                previous = model.draftTokens(plan: plan, step: step, latent: next.latent, head: head)
+            }
             proposals.append(previous)
         }
         let ids = stacked(proposals, axis: 1)
+        let gap = margins.isEmpty ? nil : concatenated(margins)
         s.speculation = State.Speculation(
             verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
-            projectedKV: projectedKV)
-        return [ids] + projectedKV.flatMap { [$0.keys, $0.values] }
+            margins: gap, projectedKV: projectedKV)
+        return [ids] + (gap.map { [$0] } ?? []) + projectedKV.flatMap { [$0.keys, $0.values] }
     }
 
     public func confirmSpeculation(

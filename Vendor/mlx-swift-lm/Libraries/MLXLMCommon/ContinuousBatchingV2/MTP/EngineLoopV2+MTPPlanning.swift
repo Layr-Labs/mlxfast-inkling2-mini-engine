@@ -399,6 +399,15 @@ extension EngineLoopV2 {
                 })
             lower(to: adaptive, reason: "adaptive_fixed")
         }
+        if depth > 0, clamp != nil, rows.count == 1, eligibleRows.count == 1,
+            let row = eligibleRows.first, row.request.sampling.temperature == 0,
+            row.request.tokenConstraint == nil, mtp.confidenceDepthDrafter != nil
+        {
+            // Only the actual plan reads the small GPU result, never a preview.
+            let recommendation = mtp.hasValidCarry(for: row)
+                ? mtp.confidenceVerifyDepth(for: row.id) : 2
+            lower(to: recommendation, reason: "draft_confidence")
+        }
         if depth > 0 {
             lower(
                 to: Self.mtpDepthWithinOutputBudget(
