@@ -483,6 +483,7 @@ public final class Inkling2Model: Module, LLMModel {
             }
         }
         model.prepareFusedLayers(dtype: activationDType)
+        if activationDType == .bfloat16 { Inkling2Kernels.prepareRawOutputGateTable() }
         if Inkling2MoEPrefill.active, let first = model.layers.first,
             first.mlp.gateSoftcap.isFinite, first.mlp.gateSoftcap > 0,
             first.mlp.upSoftcap.isFinite, first.mlp.upSoftcap > 0
@@ -491,7 +492,6 @@ public final class Inkling2Model: Module, LLMModel {
                 first.mlp.gateSoftcap, first.mlp.upSoftcap)
         }
         Inkling2BytesProjection.warm(self)
-        Inkling2NVFP4Scales5.warm(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections

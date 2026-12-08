@@ -2510,6 +2510,60 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             """,
         header: rowHeader)
 
+    private static let rawOutputGateLUTEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W3_RAW_GATE_LUT"] != "0"
+    private static let rawOutputGateLUTDevice = Device(.gpu, index: 0)
+
+    private static let rawOutputGateTableKernel = MLXFast.metalKernel(
+        name: "inkling2_raw_output_gate_table",
+        inputNames: [],
+        outputNames: ["factor"],
+        source: """
+            const uint bits = thread_position_in_grid.x;
+            factor[bits] = ink2_sigmoid(float(as_type<T>(ushort(bits))));
+            """,
+        header: rowHeader)
+
+    // Immutable and evaluated before it can be shared across streams on GPU 0.
+    nonisolated(unsafe) private static let rawOutputGateTable: MLXArray = {
+        let table = rawOutputGateTableKernel(
+            [], template: [("T", DType.bfloat16)], grid: (65_536, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[65_536]], outputDTypes: [.float32], stream: .gpu)[0]
+        eval(table)
+        return table
+    }()
+
+    static func prepareRawOutputGateTable() {
+        if rawOutputGateLUTEnabled && !Inkling2BytesProjection.active
+            && Device.defaultDevice() == rawOutputGateLUTDevice
+        {
+            _ = rawOutputGateTable
+        }
+    }
+
+    private static let rawOutputGateLUTKernel = MLXFast.metalKernel(
+        name: "inkling2_raw_output_gate_lut",
+        inputNames: ["att", "p", "factor"],
+        outputNames: ["out"],
+        source: """
+            const uint gid = thread_position_in_grid.x;
+            const int rows = att_shape[0];
+            if (int(gid) >= rows * W) {
+                return;
+            }
+            const int r = int(gid) / W;
+            const int j = int(gid) % W;
+            const T gate = p[size_t(r) * NTOT + GO + j];
+            const T value = att[gid];
+            const ushort gateBits = as_type<ushort>(gate);
+            const ushort valueBits = as_type<ushort>(value);
+            const bool nonfinite = ((gateBits & 0x7F80u) == 0x7F80u)
+                || ((valueBits & 0x7F80u) == 0x7F80u);
+            const float scale = nonfinite ? ink2_sigmoid(float(gate)) : factor[gateBits];
+            out[gid] = static_cast<T>(float(value) * scale);
+            """,
+        header: rowHeader)
+
     /// The expert combine (FP32, ascending expert order) of this token and the
     /// three before it in its row, rounded to T (the post-MLP conv input), the
     /// post-MLP conv over them, the residual add, and the conv state after the
@@ -3313,13 +3367,22 @@ extension Inkling2Kernels {
         let projected: MLXArray
         if let fusedProjected { projected = fusedProjected }
         else {
-            var gateKey = LaunchKey(kernel: 33, dtype: dtype, a: width, b: rows, c: ntot); gateKey.d = go
-            let gated = lc.launch(gateKey) {
-                outputGateKernel.prepare(
+            let useGateTable = rawOutputGateLUTEnabled && b == 1 && l == 3 && capture
+                && dtype == .bfloat16 && !Inkling2BytesProjection.active
+                && engine != nil && Inkling2Diagnostics.section == nil
+                && Device.defaultDevice() == rawOutputGateLUTDevice
+            var gateKey = LaunchKey(kernel: 33, dtype: dtype, a: width, b: rows, c: ntot)
+            gateKey.d = go
+            gateKey.e = useGateTable ? 1 : 0
+            let gateLaunch = lc.launch(gateKey) {
+                (useGateTable ? rawOutputGateLUTKernel : outputGateKernel).prepare(
                     template: [("T", dtype), ("W", width), ("NTOT", ntot), ("GO", go)],
                     grid: ((rows * width + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[rows, width]], outputDTypes: [dtype])
-            }([attended.reshaped(rows, width), products])[0]
+            }
+            var gateInputs = [flatAtt, products]
+            if useGateTable { gateInputs.append(rawOutputGateTable) }
+            let gated = gateLaunch(gateInputs)[0]
             if let woSpec = prep.woSpec {
                 projected = segmentedProduct([gated], prepared: woSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc)
             } else {

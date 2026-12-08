@@ -292,8 +292,7 @@ extension PagedKVPool {
         }
         let prepared = try g.prepareGrowth(
             plan, evaluate: slabEval, admission: memoryAdmission,
-            hostZeroed: config.hostZeroedSegments,
-            stepperParked: nativeModelBinding == nil && memoryAdmission == nil)
+            hostZeroed: config.hostZeroedSegments)
         let actual = otherPhysical + prepared.segments.values.reduce(0) { $0 + $1.allocatedBytes }
         let accepted = segmentGrant.publish(
             expected: grant, physicalBytes: actual, existingPhysicalBytes: bytesMaterialized
