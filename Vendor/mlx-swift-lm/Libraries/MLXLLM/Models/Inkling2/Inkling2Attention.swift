@@ -425,10 +425,11 @@ final class Inkling2Attention: Module {
                 isPrefill: Inkling2PrefillStep.active))
         let gateLogits = products?.gate ?? project(outputGate, x)
         let gated =
-            Inkling2Fused.active
-            ? Inkling2Fused.outputGate(attended, gate: gateLogits)
-            : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
-                .asType(attended.dtype)
+            Inkling2ProjectionFusion.outputGate(attended, gate: gateLogits)
+            ?? (Inkling2Fused.active
+                ? Inkling2Fused.outputGate(attended, gate: gateLogits)
+                : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
+                    .asType(attended.dtype))
         return project(outputProjection, gated)
     }
 

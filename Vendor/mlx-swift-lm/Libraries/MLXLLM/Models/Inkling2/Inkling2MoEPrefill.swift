@@ -25,6 +25,27 @@ enum Inkling2MoEPrefill {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_V2=0` keeps the stock double-buffered GEMM kernel.
+    static let v2Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_V2"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_ASTAGE=0` disables threadgroup A-staging in V2.
+    static let aStageEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_ASTAGE"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_HEAVY_FIRST=0` keeps ascending expert tile order.
+    static let heavyFirstEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_HEAVY_FIRST"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
 
@@ -54,7 +75,16 @@ enum Inkling2MoEPrefill {
                 && depth % 32 == 0 && depth >= 32 && padding % 8 == 0
                 && threads <= 1024 && 2 * columns * (depth + padding) * 2 <= 32 * 1024
         }
+
+        /// Whether single-buffered weight + activation tiles and row map fit in 32 KB TG memory.
+        var aStageFits: Bool {
+            (rows + columns) * (depth + padding) * 2 + rows * 4 <= 32 * 1024
+        }
     }
+
+    /// V2 default tile: 128 threads/TG (2x2 simdgroups, interleaved rows), PAD=8 (18.7 KB TG mem).
+    static let v2DefaultTile = Tile(
+        rows: 64, columns: 64, depth: 64, rowGroups: 2, columnGroups: 2, padding: 8)
 
     /// Bench and test hook: overrides `defaultTile` for the current task.
     @TaskLocal static var tileOverride: Tile? = nil
@@ -72,13 +102,14 @@ enum Inkling2MoEPrefill {
     /// The tuned tile, or `DARKBLOOM_INKLING2_MOE_PREFILL_TILE` =
     /// `rows,columns,depth,rowGroups,columnGroups,padding` when it is valid.
     static let defaultTile: Tile = {
+        let fallback = v2Enabled ? v2DefaultTile : Tile()
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_TILE"]
         let v = raw?.split(separator: ",").compactMap { Int($0) } ?? []
-        guard v.count == 6 else { return Tile() }
+        guard v.count == 6 else { return fallback }
         let tile = Tile(
             rows: v[0], columns: v[1], depth: v[2], rowGroups: v[3], columnGroups: v[4],
             padding: v[5])
-        return tile.valid ? tile : Tile()
+        return tile.valid ? tile : fallback
     }()
 
     /// One expert bank as the kernels read it.
@@ -285,13 +316,19 @@ enum Inkling2MoEPrefill {
         let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32))
             .reshaped(pairs)
 
+        let useV2 = v2Enabled
+        let useHeavyFirst = useV2 && heavyFirstEnabled
         let plan = launches.launch(
             Key(
-                kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows, tile: tile
+                kind: 0, format: useHeavyFirst ? 1 : 0, n: 0, k: 0, experts: experts, topK: topK,
+                rows: rows, tile: tile
             )
         ) {
             planKernel.prepare(
-                template: [("E", experts), ("BM", tile.rows), ("MAXT", maximumTiles)],
+                template: [
+                    ("E", experts), ("BM", tile.rows), ("MAXT", maximumTiles),
+                    ("HEAVY_FIRST", useHeavyFirst),
+                ],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[maximumTiles * 4], [pairs]], outputDTypes: [.int32, .int32])
         }([flatIndices])
@@ -306,11 +343,14 @@ enum Inkling2MoEPrefill {
             downMaxTiles = pairs / dt.rows + min(experts, pairs)
             downPlan = launches.launch(
                 Key(
-                    kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
-                    tile: dt)
+                    kind: 0, format: useHeavyFirst ? 1 : 0, n: 0, k: 0, experts: experts,
+                    topK: topK, rows: rows, tile: dt)
             ) {
                 planKernel.prepare(
-                    template: [("E", experts), ("BM", dt.rows), ("MAXT", downMaxTiles)],
+                    template: [
+                        ("E", experts), ("BM", dt.rows), ("MAXT", downMaxTiles),
+                        ("HEAVY_FIRST", useHeavyFirst),
+                    ],
                     grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                     outputShapes: [[downMaxTiles * 4], [pairs]], outputDTypes: [.int32, .int32])
             }([flatIndices])
@@ -321,6 +361,34 @@ enum Inkling2MoEPrefill {
             maxT: Int
         ) -> MLXArray {
             let (n, k) = (bank.outputs, bank.inputs)
+            if useV2 {
+                let useAStage = aStageEnabled && useTile.aStageFits
+                let gcBits = up ? Int(Int32(bitPattern: gateCap.bitPattern)) : 0
+                let ucBits = up ? Int(Int32(bitPattern: upCap.bitPattern)) : 0
+                let capKey =
+                    up ? (UInt64(gateCap.bitPattern) << 32 | UInt64(upCap.bitPattern)) : 0
+                let key = Key(
+                    kind: up ? 11 : 12, format: bank.formatCode | (useAStage ? 8 : 0), n: n, k: k,
+                    experts: experts, topK: topK, rows: rows, tile: useTile, flags: capKey)
+                let launch = launches.launch(key) {
+                    gemmKernelV2.prepare(
+                        template: [
+                            ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
+                            ("E", experts), ("TOPK", topK), ("BM", useTile.rows),
+                            ("BN", useTile.columns), ("BK", useTile.depth),
+                            ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
+                            ("PAD", useTile.padding), ("RELAX", true), ("UP", up),
+                            ("ASTAGE", useAStage), ("GC_BITS", gcBits), ("UC_BITS", ucBits),
+                        ],
+                        grid: (n / useTile.columns * useTile.threads, maxT, 1),
+                        threadGroup: (useTile.threads, 1, 1),
+                        outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
+                }
+                return launch([
+                    input, usePlan[0], usePlan[1], bank.weight, bank.scales ?? constants.bytes,
+                    bank.globalScale ?? constants.ones,
+                ])[0]
+            }
             let key = Key(
                 kind: up ? 1 : 2, format: bank.formatCode, n: n, k: k, experts: experts,
                 topK: topK, rows: rows, tile: useTile)
@@ -388,6 +456,22 @@ enum Inkling2MoEPrefill {
         let topK: Int
         let rows: Int
         let tile: Tile
+        let flags: UInt64
+
+        init(
+            kind: Int, format: Int, n: Int, k: Int, experts: Int, topK: Int, rows: Int, tile: Tile,
+            flags: UInt64 = 0
+        ) {
+            self.kind = kind
+            self.format = format
+            self.n = n
+            self.k = k
+            self.experts = experts
+            self.topK = topK
+            self.rows = rows
+            self.tile = tile
+            self.flags = flags
+        }
     }
 
     final class Launches: @unchecked Sendable {
@@ -437,12 +521,14 @@ enum Inkling2MoEPrefill {
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
     /// lists the pairs by ascending expert, `tiles` has one (expert, first,
     /// count, 0) row per tile of at most BM pairs, expert -1 past the last.
+    /// When `HEAVY_FIRST` is true, full tiles (`count == BM`) are emitted first,
+    /// then heavy partial tiles (`count > BM/2`), then light partial tiles
+    /// (`count <= BM/2`), preserving `first[]` and `order[]` exactly.
     static let planKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan", inputNames: ["idx"], outputNames: ["tiles", "order"],
         source: #"""
             threadgroup atomic_int counts[E];
             threadgroup int first[E];
-            threadgroup int tile0[E];
             threadgroup int ntiles;
             constexpr int EPL = (E + 31) / 32;
             const int tid = int(thread_index_in_threadgroup);
@@ -456,31 +542,78 @@ enum Inkling2MoEPrefill {
                 const int lane = int(thread_index_in_simdgroup);
                 int tot[EPL];
                 int pairs = 0;
-                int chunks = 0;
+                int c0 = 0;
+                int c1 = 0;
+                int c2 = 0;
                 for (int j = 0; j < EPL; j++) {
                     const int x = lane * EPL + j;
                     tot[j] = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
                     pairs += tot[j];
-                    chunks += (tot[j] + BM - 1) / BM;
+                    if constexpr (HEAVY_FIRST) {
+                        const int full = tot[j] / BM;
+                        const int rem = tot[j] - full * BM;
+                        c0 += full;
+                        c1 += (rem > (BM / 2)) ? 1 : 0;
+                        c2 += (rem > 0 && rem <= (BM / 2)) ? 1 : 0;
+                    } else {
+                        c0 += (tot[j] + BM - 1) / BM;
+                    }
                 }
                 int at = simd_prefix_exclusive_sum(pairs);
-                int item = simd_prefix_exclusive_sum(chunks);
+                int n0 = simd_prefix_exclusive_sum(c0);
+                const int tot0 = simd_sum(c0);
+                int n1 = 0;
+                int n2 = 0;
+                int totalTiles = tot0;
+                if constexpr (HEAVY_FIRST) {
+                    const int o1 = simd_prefix_exclusive_sum(c1);
+                    const int tot1 = simd_sum(c1);
+                    const int o2 = simd_prefix_exclusive_sum(c2);
+                    const int tot2 = simd_sum(c2);
+                    n1 = tot0 + o1;
+                    n2 = tot0 + tot1 + o2;
+                    totalTiles = tot0 + tot1 + tot2;
+                }
                 for (int j = 0; j < EPL; j++) {
                     const int x = lane * EPL + j;
                     if (x < E) {
                         first[x] = at;
-                        tile0[x] = item;
-                        for (int q = 0; q * BM < tot[j]; q++) {
-                            tiles[(item + q) * 4] = x;
-                            tiles[(item + q) * 4 + 1] = at + q * BM;
-                            tiles[(item + q) * 4 + 2] = min(BM, tot[j] - q * BM);
-                            tiles[(item + q) * 4 + 3] = 0;
+                        if constexpr (HEAVY_FIRST) {
+                            const int full = tot[j] / BM;
+                            const int rem = tot[j] - full * BM;
+                            for (int q = 0; q < full; q++) {
+                                tiles[n0 * 4] = x;
+                                tiles[n0 * 4 + 1] = at + q * BM;
+                                tiles[n0 * 4 + 2] = BM;
+                                tiles[n0 * 4 + 3] = 0;
+                                n0++;
+                            }
+                            if (rem > (BM / 2)) {
+                                tiles[n1 * 4] = x;
+                                tiles[n1 * 4 + 1] = at + full * BM;
+                                tiles[n1 * 4 + 2] = rem;
+                                tiles[n1 * 4 + 3] = 0;
+                                n1++;
+                            } else if (rem > 0) {
+                                tiles[n2 * 4] = x;
+                                tiles[n2 * 4 + 1] = at + full * BM;
+                                tiles[n2 * 4 + 2] = rem;
+                                tiles[n2 * 4 + 3] = 0;
+                                n2++;
+                            }
+                        } else {
+                            for (int q = 0; q * BM < tot[j]; q++) {
+                                tiles[n0 * 4] = x;
+                                tiles[n0 * 4 + 1] = at + q * BM;
+                                tiles[n0 * 4 + 2] = min(BM, tot[j] - q * BM);
+                                tiles[n0 * 4 + 3] = 0;
+                                n0++;
+                            }
                         }
                         at += tot[j];
-                        item += (tot[j] + BM - 1) / BM;
                     }
                 }
-                if (lane == 31) ntiles = item;
+                if (lane == 0) ntiles = totalTiles;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (int e = tid; e < E; e += nt) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
@@ -695,6 +828,290 @@ enum Inkling2MoEPrefill {
                             _Pragma("clang loop unroll(full)")
                             for (int j = 0; j < 4; j++) o[j] = static_cast<T>(acc[f][t][i * 4 + j] * inv);
                             *(device vec<T, 4>*)(orow + n) = o;
+                        }
+                    }
+                }
+            }
+            """#,
+        header: header)
+
+    /// Grouped expert product V2 on the neural accelerators (0-ULP bit-identical to `gemmKernel`):
+    /// - Persistent cooperative destination tensors (`tc`) kept in NAX accumulators across all K.
+    /// - Single-buffered `ws` + cooperatively staged `as` (`ASTAGE=true`, coalesced `uint4` loads
+    ///   with register prefetch overlapped against MMA; zero redundant device reads across WN).
+    /// - Interleaved row-fragment assignment (`rBase = (f * WM + sm) * 16`) for 100% SG utilization
+    ///   at both 32 and 64 pairs/expert with `WM=2, WN=2` (128 threads/TG).
+    /// - Compile-time `GC_BITS`/`UC_BITS` softcap constants (no `caps` buffer or lock).
+    static let gemmKernelV2 = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_gemm_v2",
+        inputNames: ["x", "tiles", "order", "w", "sc", "gs"], outputNames: ["out"],
+        source: #"""
+            constexpr int NSG = WM * WN;
+            constexpr int NT = NSG * 32;
+            constexpr int SM = BM / WM;
+            constexpr int SN = BN / WN;
+            constexpr int TM = SM / 16;
+            constexpr int TN = SN / 16;
+            constexpr int TNP = TN / 2;
+            constexpr int LDW = BK + PAD;
+            constexpr int LDA = BK + PAD;
+            constexpr int UPT = (BN * BK / moe::unit_values<FMT>() + NT - 1) / NT;
+            constexpr int A_UPR = BK / 8;
+            constexpr int A_TOTAL = BM * A_UPR;
+            constexpr int A_UPT = (A_TOTAL + NT - 1) / NT;
+            constexpr bool A_PREFETCH = ASTAGE && (A_UPT <= 4);
+            constexpr int KB = K / BK;
+            constexpr int AS_SIZE = ASTAGE ? (BM * LDA) : 1;
+            constexpr int SR_SIZE = (ASTAGE && UP) ? BM : 1;
+            threadgroup T ws[BN * LDW];
+            threadgroup T as[AS_SIZE];
+            threadgroup int srcRow[SR_SIZE];
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = thread_index_in_threadgroup;
+            const int item = int(threadgroup_position_in_grid.y);
+            const int expert = tiles[item * 4];
+            if (expert < 0) return;
+            const int start = tiles[item * 4 + 1];
+            const int count = tiles[item * 4 + 2];
+            const int n0 = int(threadgroup_position_in_grid.x) * BN;
+            const int sm = int(sg) / WN;
+            const int sn = int(sg) % WN;
+            const int remRows = count - sm * 16;
+            const int vf = remRows > 0 ? min(TM, (remRows + WM * 16 - 1) / (WM * 16)) : 0;
+            const short2 fc = moe::coord(lane);
+
+            // Start initial weight fetch early to overlap with source-row table setup.
+            const device uchar* wb = (const device uchar*)w;
+            moe::wunit u[UPT];
+            moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
+
+            if constexpr (ASTAGE && UP) {
+                for (int r = int(tid); r < count; r += NT) {
+                    srcRow[r] = order[start + r] / TOPK;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            // Precompute per-fragment row addresses (TG offsets when ASTAGE, device ptrs otherwise).
+            int aOff[ASTAGE ? (TM * 2) : 1];
+            const device T* arow[ASTAGE ? 1 : (TM * 2)];
+            _Pragma("clang loop unroll(full)")
+            for (int f = 0; f < TM; f++) {
+                const int rBase = (f * WM + sm) * 16;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 2; i++) {
+                    const int r = rBase + fc.y + i * 8;
+                    const int rr = r < count ? r : 0;
+                    if constexpr (ASTAGE) {
+                        aOff[f * 2 + i] = rr * LDA + fc.x;
+                    } else {
+                        const int src = UP ? order[start + rr] / TOPK : start + rr;
+                        arow[f * 2 + i] = x + size_t(src) * K + fc.x;
+                    }
+                }
+            }
+
+            // Persistent cooperative accumulators across the full K reduction (exact 16x32x16 NAX order).
+            // Metal cooperative_tensor is a non-constant-size register type (cannot live in C arrays),
+            // so hot TNP==1 geometries (TM=1, 2, 4) hold individual persistent tc locals directly.
+            constexpr auto mmaDesc = mpp::tensor_ops::matmul2d_descriptor(
+                16, 32, 16, false, true, RELAX,
+                mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+            mpp::tensor_ops::matmul2d<mmaDesc, metal::execution_simdgroup> mmaOp;
+            using TA = decltype(mmaOp.template get_left_input_cooperative_tensor<T, T, float>());
+            using TB = decltype(mmaOp.template get_right_input_cooperative_tensor<T, T, float>());
+
+            uint4 au[A_PREFETCH ? A_UPT : 1];
+            if constexpr (A_PREFETCH) {
+                moe::fetchA<T, UP, K, BM, BK, NT, A_UPT>(au, x, srcRow, start, count, 0, tid);
+            }
+            moe::store<T, FMT, BN, BK, LDW, NT, UPT>(ws, u, tid);
+            if constexpr (A_PREFETCH) {
+                moe::storeA<T, BM, BK, LDA, NT, A_UPT>(as, au, count, tid);
+            } else if constexpr (ASTAGE) {
+                moe::copyA<T, UP, K, BM, BK, LDA, NT, A_UPT>(as, x, srcRow, start, count, 0, tid);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const threadgroup T* wbBase = ws + (sn * SN + fc.y) * LDW + fc.x;
+            const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
+
+            if constexpr (TNP == 1 && (TM == 1 || TM == 2 || TM == 4)) {
+                auto tc0 = mmaOp.template get_destination_cooperative_tensor<
+                    metal::remove_addrspace_t<TA>, metal::remove_addrspace_t<TB>, float>();
+                auto tc1 = mmaOp.template get_destination_cooperative_tensor<
+                    metal::remove_addrspace_t<TA>, metal::remove_addrspace_t<TB>, float>();
+                auto tc2 = mmaOp.template get_destination_cooperative_tensor<
+                    metal::remove_addrspace_t<TA>, metal::remove_addrspace_t<TB>, float>();
+                auto tc3 = mmaOp.template get_destination_cooperative_tensor<
+                    metal::remove_addrspace_t<TA>, metal::remove_addrspace_t<TB>, float>();
+                moe::zero_tc(tc0);
+                if constexpr (TM >= 2) moe::zero_tc(tc1);
+                if constexpr (TM >= 4) { moe::zero_tc(tc2); moe::zero_tc(tc3); }
+
+                for (int kb = 0; kb < KB; kb++) {
+                    const bool more = kb + 1 < KB;
+                    const int kNext = (kb + 1) * BK;
+                    if (more) {
+                        moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, kNext, tid);
+                        if constexpr (A_PREFETCH) {
+                            moe::fetchA<T, UP, K, BM, BK, NT, A_UPT>(au, x, srcRow, start, count, kNext, tid);
+                        }
+                    }
+                    const int k0 = kb * BK;
+                    if (vf == TM) {
+                        _Pragma("clang loop unroll(disable)")
+                        for (int kk = 0; kk < BK; kk += 16) {
+                            auto tb = mmaOp.template get_right_input_cooperative_tensor<T, T, float>();
+                            moe::load_tb<T, LDW>(tb, wbBase + kk);
+                            moe::mma_frag<T, ASTAGE, 0>(mmaOp, tb, tc0, as, aOff, arow, k0, kk);
+                            if constexpr (TM >= 2) {
+                                moe::mma_frag<T, ASTAGE, 1>(mmaOp, tb, tc1, as, aOff, arow, k0, kk);
+                            }
+                            if constexpr (TM >= 4) {
+                                moe::mma_frag<T, ASTAGE, 2>(mmaOp, tb, tc2, as, aOff, arow, k0, kk);
+                                moe::mma_frag<T, ASTAGE, 3>(mmaOp, tb, tc3, as, aOff, arow, k0, kk);
+                            }
+                        }
+                    } else if (vf > 0) {
+                        _Pragma("clang loop unroll(disable)")
+                        for (int kk = 0; kk < BK; kk += 16) {
+                            auto tb = mmaOp.template get_right_input_cooperative_tensor<T, T, float>();
+                            moe::load_tb<T, LDW>(tb, wbBase + kk);
+                            moe::mma_frag<T, ASTAGE, 0>(mmaOp, tb, tc0, as, aOff, arow, k0, kk);
+                            if constexpr (TM >= 2) {
+                                if (vf > 1) moe::mma_frag<T, ASTAGE, 1>(mmaOp, tb, tc1, as, aOff, arow, k0, kk);
+                            }
+                            if constexpr (TM >= 4) {
+                                if (vf > 2) moe::mma_frag<T, ASTAGE, 2>(mmaOp, tb, tc2, as, aOff, arow, k0, kk);
+                                if (vf > 3) moe::mma_frag<T, ASTAGE, 3>(mmaOp, tb, tc3, as, aOff, arow, k0, kk);
+                            }
+                        }
+                    }
+                    if (more) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        moe::store<T, FMT, BN, BK, LDW, NT, UPT>(ws, u, tid);
+                        if constexpr (A_PREFETCH) {
+                            moe::storeA<T, BM, BK, LDA, NT, A_UPT>(as, au, count, tid);
+                        } else if constexpr (ASTAGE) {
+                            moe::copyA<T, UP, K, BM, BK, LDA, NT, A_UPT>(as, x, srcRow, start, count, kNext, tid);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+
+                const int nBase = n0 + sn * SN;
+                if (vf > 0) moe::epilogue_tc<T, UP, N, GC_BITS, UC_BITS>(tc0, out, order, start, count, (0 * WM + sm) * 16, nBase, fc, inv);
+                if constexpr (TM >= 2) {
+                    if (vf > 1) moe::epilogue_tc<T, UP, N, GC_BITS, UC_BITS>(tc1, out, order, start, count, (1 * WM + sm) * 16, nBase, fc, inv);
+                }
+                if constexpr (TM >= 4) {
+                    if (vf > 2) moe::epilogue_tc<T, UP, N, GC_BITS, UC_BITS>(tc2, out, order, start, count, (2 * WM + sm) * 16, nBase, fc, inv);
+                    if (vf > 3) moe::epilogue_tc<T, UP, N, GC_BITS, UC_BITS>(tc3, out, order, start, count, (3 * WM + sm) * 16, nBase, fc, inv);
+                }
+            } else {
+                vec<float, 8> acc[TM][TN];
+                _Pragma("clang loop unroll(full)")
+                for (int f = 0; f < TM; f++) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int t = 0; t < TN; t++) acc[f][t] = 0.0f;
+                }
+                for (int kb = 0; kb < KB; kb++) {
+                    const bool more = kb + 1 < KB;
+                    const int kNext = (kb + 1) * BK;
+                    if (more) {
+                        moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, kNext, tid);
+                        if constexpr (A_PREFETCH) {
+                            moe::fetchA<T, UP, K, BM, BK, NT, A_UPT>(au, x, srcRow, start, count, kNext, tid);
+                        }
+                    }
+                    const int k0 = kb * BK;
+                    if (vf > 0) {
+                        _Pragma("clang loop unroll(disable)")
+                        for (int kk = 0; kk < BK; kk += 16) {
+                            vec<T, 8> a[TM];
+                            _Pragma("clang loop unroll(full)")
+                            for (int f = 0; f < TM; f++) {
+                                if (f < vf) {
+                                    vec<T, 4> v0, v1;
+                                    if constexpr (ASTAGE) {
+                                        v0 = *(const threadgroup vec<T, 4>*)(as + aOff[f * 2 + 0] + kk);
+                                        v1 = *(const threadgroup vec<T, 4>*)(as + aOff[f * 2 + 1] + kk);
+                                    } else {
+                                        v0 = *(const device vec<T, 4>*)(arow[f * 2 + 0] + k0 + kk);
+                                        v1 = *(const device vec<T, 4>*)(arow[f * 2 + 1] + k0 + kk);
+                                    }
+                                    _Pragma("clang loop unroll(full)")
+                                    for (short j = 0; j < 4; j++) { a[f][j] = v0[j]; a[f][4 + j] = v1[j]; }
+                                }
+                            }
+                            _Pragma("clang loop unroll(full)")
+                            for (int t = 0; t < TN; t += 2) {
+                                const threadgroup T* wp0 = wbBase + (t * 16) * LDW + kk;
+                                const threadgroup T* wp1 = wp0 + 16 * LDW;
+                                const vec<T, 4> b00 = *(const threadgroup vec<T, 4>*)(wp0);
+                                const vec<T, 4> b01 = *(const threadgroup vec<T, 4>*)(wp0 + 8 * LDW);
+                                const vec<T, 4> b10 = *(const threadgroup vec<T, 4>*)(wp1);
+                                const vec<T, 4> b11 = *(const threadgroup vec<T, 4>*)(wp1 + 8 * LDW);
+                                vec<T, 8> b0, b1;
+                                _Pragma("clang loop unroll(full)")
+                                for (short j = 0; j < 4; j++) {
+                                    b0[j] = b00[j]; b0[4 + j] = b01[j];
+                                    b1[j] = b10[j]; b1[4 + j] = b11[j];
+                                }
+                                _Pragma("clang loop unroll(full)")
+                                for (int f = 0; f < TM; f++) {
+                                    if (f < vf) moe::mma<T, RELAX>(acc[f][t], acc[f][t + 1], a[f], b0, b1);
+                                }
+                            }
+                        }
+                    }
+                    if (more) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        moe::store<T, FMT, BN, BK, LDW, NT, UPT>(ws, u, tid);
+                        if constexpr (A_PREFETCH) {
+                            moe::storeA<T, BM, BK, LDA, NT, A_UPT>(as, au, count, tid);
+                        } else if constexpr (ASTAGE) {
+                            moe::copyA<T, UP, K, BM, BK, LDA, NT, A_UPT>(as, x, srcRow, start, count, kNext, tid);
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int f = 0; f < TM; f++) {
+                    if (f >= vf) continue;
+                    const int rBase = (f * WM + sm) * 16;
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 2; i++) {
+                        const int r = rBase + fc.y + i * 8;
+                        if (r >= count) continue;
+                        if constexpr (UP) {
+                            device T* orow = out + size_t(start + r) * (N / 2);
+                            const float gc = as_type<float>(uint(GC_BITS));
+                            const float uc = as_type<float>(uint(UC_BITS));
+                            _Pragma("clang loop unroll(full)")
+                            for (int t = 0; t < TN; t++) {
+                                const int n = n0 + sn * SN + t * 16 + fc.x;
+                                const float g0 = float(static_cast<T>(acc[f][t][i * 4 + 0] * inv));
+                                const float u0 = float(static_cast<T>(acc[f][t][i * 4 + 1] * inv));
+                                const float g1 = float(static_cast<T>(acc[f][t][i * 4 + 2] * inv));
+                                const float u1 = float(static_cast<T>(acc[f][t][i * 4 + 3] * inv));
+                                vec<T, 2> o;
+                                o[0] = static_cast<T>(moe::act(g0, u0, gc, uc));
+                                o[1] = static_cast<T>(moe::act(g1, u1, gc, uc));
+                                *(device vec<T, 2>*)(orow + n / 2) = o;
+                            }
+                        } else {
+                            device T* orow = out + size_t(order[start + r]) * N;
+                            _Pragma("clang loop unroll(full)")
+                            for (int t = 0; t < TN; t++) {
+                                const int n = n0 + sn * SN + t * 16 + fc.x;
+                                vec<T, 4> o;
+                                _Pragma("clang loop unroll(full)")
+                                for (int j = 0; j < 4; j++) o[j] = static_cast<T>(acc[f][t][i * 4 + j] * inv);
+                                *(device vec<T, 4>*)(orow + n) = o;
+                            }
                         }
                     }
                 }
@@ -942,12 +1359,14 @@ enum Inkling2MoEPrefill {
             for (short i = 0; i < 8; i++) { c0[i] = tc[i]; c1[i] = tc[8 + i]; }
         }
 
-        // E4M3 byte -> float (exact; no NaN codes in the checkpoint).
+        // E4M3 byte -> float (exact for all 256 byte values; branchless 3-op half decode).
         inline float e4m3(uint b) {
-            const uint e = (b >> 3) & 15u;
-            const uint m = b & 7u;
-            const float v = e != 0u ? as_type<float>(((e + 120u) << 23) | (m << 20)) : float(m) * 0.001953125f;
-            return (b & 0x80u) != 0u ? -v : v;
+            return float(as_type<half>(ushort((b + (b & 0x80u)) << 7))) * 256.0f;
+        }
+
+        // Two E4M3 bytes in low/high 16-bit lanes of u (u & 0x00FF00FFu) -> exact float2.
+        inline float2 e4m3_pair(uint u) {
+            return float2(as_type<half2>((u + (u & 0x00800080u)) << 7)) * 256.0f;
         }
 
         // Two bf16 values (exact products) packed little end first.
@@ -1003,32 +1422,97 @@ enum Inkling2MoEPrefill {
                 const int row = q / UPR;
                 const int c = q % UPR;
                 threadgroup uint4* dst = (threadgroup uint4*)(ws + row * LDW + c * unit_values<FMT>());
-                if (FMT == 1) {
+                if constexpr (FMT == 1) {
                     const float s14 = e4m3(u[j].s) * 16384.0f;
-                    uint p[8];
+                    // 13-op branchless word decode of 8 E2M1 nibbles -> 4 half2 pairs -> exact bf16.
                     _Pragma("clang loop unroll(full)")
-                    for (int b = 0; b < 8; b++) {
-                        const uint byte = ((b < 4 ? u[j].d.x : u[j].d.y) >> ((b & 3) * 8)) & 0xFFu;
-                        const uint h = ((byte * 0x00200200u) & 0x0E000E00u) | ((byte * 0x01001000u) & 0x80008000u);
-                        const float2 v = float2(as_type<half2>(h)) * s14;
-                        p[b] = pack2(v.x, v.y);
+                    for (int w = 0; w < 2; w++) {
+                        const uint t = (w == 0) ? u[j].d.x : u[j].d.y;
+                        const uint xe = t & 0x0F0F0F0Fu;
+                        const uint ge = xe | (xe << 3);
+                        const uint yo = t & 0xF0F0F0F0u;
+                        const uint go = yo | (yo >> 3);
+                        const float2 p0 = float2(as_type<half2>((ge << 9) & 0x8E008E00u)) * s14;
+                        const float2 p1 = float2(as_type<half2>((go << 8) & 0x8E008E00u)) * s14;
+                        const float2 p2 = float2(as_type<half2>((ge << 1) & 0x8E008E00u)) * s14;
+                        const float2 p3 = float2(as_type<half2>(go & 0x8E008E00u)) * s14;
+                        dst[w] = uint4(
+                            pack2(p0.x, p1.x), pack2(p2.x, p3.x),
+                            pack2(p0.y, p1.y), pack2(p2.y, p3.y));
                     }
-                    dst[0] = uint4(p[0], p[1], p[2], p[3]);
-                    dst[1] = uint4(p[4], p[5], p[6], p[7]);
-                } else if (FMT == 2) {
+                } else if constexpr (FMT == 2) {
                     const float s = u[j].s != 0u ? as_type<float>(u[j].s << 23) : 5.877471754111438e-39f;
-                    vec<T, 4> o[4];
+                    threadgroup vec<T, 4>* dv = (threadgroup vec<T, 4>*)dst;
                     _Pragma("clang loop unroll(full)")
                     for (int q4 = 0; q4 < 4; q4++) {
                         const uint word = q4 == 0 ? u[j].d.x : (q4 == 1 ? u[j].d.y : (q4 == 2 ? u[j].d.z : u[j].d.w));
-                        _Pragma("clang loop unroll(full)")
-                        for (int b = 0; b < 4; b++) o[q4][b] = static_cast<T>(e4m3((word >> (8 * b)) & 255u) * s);
+                        const float2 v02 = e4m3_pair(word & 0x00FF00FFu) * s;
+                        const float2 v13 = e4m3_pair((word >> 8) & 0x00FF00FFu) * s;
+                        vec<T, 4> o;
+                        o[0] = static_cast<T>(v02.x);
+                        o[1] = static_cast<T>(v13.x);
+                        o[2] = static_cast<T>(v02.y);
+                        o[3] = static_cast<T>(v13.y);
+                        dv[q4] = o;
                     }
-                    threadgroup vec<T, 4>* dv = (threadgroup vec<T, 4>*)dst;
-                    _Pragma("clang loop unroll(full)")
-                    for (int q4 = 0; q4 < 4; q4++) dv[q4] = o[q4];
                 } else {
                     dst[0] = u[j].d;
+                }
+            }
+        }
+
+        // Cooperative 16-byte activation tile fetch (device -> registers) for r < count.
+        template <typename T, bool UP, int K, int BM, int BK, int NT, int A_UPT>
+        inline void fetchA(thread uint4* au, const device T* x, const threadgroup int* srcRow,
+                           int start, int count, int k0, uint tid) {
+            constexpr int A_UPR = BK / 8;
+            constexpr int A_TOTAL = BM * A_UPR;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < A_UPT; j++) {
+                const int q = int(tid) + j * NT;
+                if (A_TOTAL % NT != 0 && q >= A_TOTAL) break;
+                const int row = q / A_UPR;
+                if (row < count) {
+                    const int c = q % A_UPR;
+                    const int src = UP ? srcRow[row] : (start + row);
+                    au[j] = *(const device uint4*)(x + size_t(src) * K + size_t(k0 + c * 8));
+                }
+            }
+        }
+
+        // Cooperative 16-byte activation tile store (registers -> threadgroup) for r < count.
+        template <typename T, int BM, int BK, int LDA, int NT, int A_UPT>
+        inline void storeA(threadgroup T* as, thread const uint4* au, int count, uint tid) {
+            constexpr int A_UPR = BK / 8;
+            constexpr int A_TOTAL = BM * A_UPR;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < A_UPT; j++) {
+                const int q = int(tid) + j * NT;
+                if (A_TOTAL % NT != 0 && q >= A_TOTAL) break;
+                const int row = q / A_UPR;
+                if (row < count) {
+                    const int c = q % A_UPR;
+                    *(threadgroup uint4*)(as + row * LDA + c * 8) = au[j];
+                }
+            }
+        }
+
+        // Direct cooperative 16-byte activation copy (device -> threadgroup) when A_UPT > 4.
+        template <typename T, bool UP, int K, int BM, int BK, int LDA, int NT, int A_UPT>
+        inline void copyA(threadgroup T* as, const device T* x, const threadgroup int* srcRow,
+                          int start, int count, int k0, uint tid) {
+            constexpr int A_UPR = BK / 8;
+            constexpr int A_TOTAL = BM * A_UPR;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < A_UPT; j++) {
+                const int q = int(tid) + j * NT;
+                if (A_TOTAL % NT != 0 && q >= A_TOTAL) break;
+                const int row = q / A_UPR;
+                if (row < count) {
+                    const int c = q % A_UPR;
+                    const int src = UP ? srcRow[row] : (start + row);
+                    *(threadgroup uint4*)(as + row * LDA + c * 8) =
+                        *(const device uint4*)(x + size_t(src) * K + size_t(k0 + c * 8));
                 }
             }
         }
@@ -1036,6 +1520,87 @@ enum Inkling2MoEPrefill {
         inline float act(float g, float u, float gc, float uc) {
             const float gated = (metal::precise::tanh(g / gc) * gc) * (1.0f / (1.0f + metal::precise::exp(-g)));
             return gated * (metal::precise::tanh(u / uc) * uc);
+        }
+
+        template <typename TC>
+        inline void zero_tc(thread TC& tc) {
+            _Pragma("clang loop unroll(full)")
+            for (short i = 0; i < 16; i++) tc[i] = 0.0f;
+        }
+
+        template <typename T, int LDW, typename TB>
+        inline void load_tb(thread TB& tb, const threadgroup T* wp0) {
+            const threadgroup T* wp1 = wp0 + 16 * LDW;
+            const vec<T, 4> b00 = *(const threadgroup vec<T, 4>*)(wp0);
+            const vec<T, 4> b01 = *(const threadgroup vec<T, 4>*)(wp0 + 8 * LDW);
+            const vec<T, 4> b10 = *(const threadgroup vec<T, 4>*)(wp1);
+            const vec<T, 4> b11 = *(const threadgroup vec<T, 4>*)(wp1 + 8 * LDW);
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 4; j++) {
+                tb[j] = b00[j];
+                tb[4 + j] = b01[j];
+                tb[8 + j] = b10[j];
+                tb[12 + j] = b11[j];
+            }
+        }
+
+        template <typename T, bool ASTAGE, int F, typename Op, typename TB, typename TC>
+        inline void mma_frag(
+            thread Op& mmaOp, thread TB& tb, thread TC& tc,
+            const threadgroup T* as, thread const int* aOff,
+            const device T* const thread* arow, int k0, int kk) {
+            auto ta = mmaOp.template get_left_input_cooperative_tensor<T, T, float>();
+            vec<T, 4> v0, v1;
+            if constexpr (ASTAGE) {
+                v0 = *(const threadgroup vec<T, 4>*)(as + aOff[F * 2 + 0] + kk);
+                v1 = *(const threadgroup vec<T, 4>*)(as + aOff[F * 2 + 1] + kk);
+            } else {
+                v0 = *(const device vec<T, 4>*)(arow[F * 2 + 0] + k0 + kk);
+                v1 = *(const device vec<T, 4>*)(arow[F * 2 + 1] + k0 + kk);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 4; j++) { ta[j] = v0[j]; ta[4 + j] = v1[j]; }
+            mmaOp.run(ta, tb, tc);
+        }
+
+        template <typename T, bool UP, int N, int GC_BITS, int UC_BITS, typename TC>
+        inline void epilogue_tc(
+            thread const TC& tc, device T* out, const device int* order,
+            int start, int count, int rBase, int nBase, short2 fc, float inv) {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 2; i++) {
+                const int r = rBase + fc.y + i * 8;
+                if (r >= count) continue;
+                if constexpr (UP) {
+                    device T* orow = out + size_t(start + r) * (N / 2);
+                    const float gc = as_type<float>(uint(GC_BITS));
+                    const float uc = as_type<float>(uint(UC_BITS));
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < 2; h++) {
+                        const int base = h * 8 + i * 4;
+                        const int n = nBase + h * 16 + fc.x;
+                        const float g0 = float(static_cast<T>(tc[base + 0] * inv));
+                        const float u0 = float(static_cast<T>(tc[base + 1] * inv));
+                        const float g1 = float(static_cast<T>(tc[base + 2] * inv));
+                        const float u1 = float(static_cast<T>(tc[base + 3] * inv));
+                        vec<T, 2> o;
+                        o[0] = static_cast<T>(act(g0, u0, gc, uc));
+                        o[1] = static_cast<T>(act(g1, u1, gc, uc));
+                        *(device vec<T, 2>*)(orow + n / 2) = o;
+                    }
+                } else {
+                    device T* orow = out + size_t(order[start + r]) * N;
+                    _Pragma("clang loop unroll(full)")
+                    for (int h = 0; h < 2; h++) {
+                        const int base = h * 8 + i * 4;
+                        const int n = nBase + h * 16 + fc.x;
+                        vec<T, 4> o;
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < 4; j++) o[j] = static_cast<T>(tc[base + j] * inv);
+                        *(device vec<T, 4>*)(orow + n) = o;
+                    }
+                }
+            }
         }
         }  // namespace moe
 
