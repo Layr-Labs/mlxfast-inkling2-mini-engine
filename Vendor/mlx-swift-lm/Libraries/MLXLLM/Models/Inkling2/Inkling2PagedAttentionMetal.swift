@@ -75,7 +75,9 @@ enum Inkling2PagedAttentionMetal {
                 return segment(min(entry >> 24, N - 1)) + (size_t)(entry & 0xFFFFFF) * page_elements;
             }
             const device T* value_page(int entry) const {
-                return key_page(entry) + voff[min(entry >> 24, N - 1)];
+                const int k = min(entry >> 24, N - 1);
+                return segment(k) + (size_t)(entry & 0xFFFFFF) * page_elements
+                    + (N == 2 ? ((entry >> 24) == 0 ? voff[0] : voff[1]) : voff[k]);
             }
         };
 

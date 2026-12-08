@@ -28,8 +28,8 @@ enum Inkling2ExactFP32 {
             constexpr int BM = 64;
             constexpr int BN = 64;
             constexpr int BK = 16;
-            threadgroup float xs[BK][BM];
-            threadgroup float ws[BK][BN];
+            threadgroup float xs[BK][BM + 1];
+            threadgroup float ws[BK][BN + 1];
             const int M = x_shape[0];
             const int K = x_shape[1];
             const int N = w_shape[0];
@@ -39,50 +39,50 @@ enum Inkling2ExactFP32 {
             const int m0 = threadgroup_position_in_grid.y * BM;
             const int n0 = threadgroup_position_in_grid.x * BN;
             float acc[4][4];
+            _Pragma("clang loop unroll(full)")
             for (int i = 0; i < 4; ++i) {
-                for (int j = 0; j < 4; ++j) {
-                    acc[i][j] = 0.0f;
-                }
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; ++j) { acc[i][j] = 0.0f; }
             }
+            const bool kVec = (K & 3) == 0 && ((reinterpret_cast<ulong>(x) & 15ul) == 0ul)
+                && ((reinterpret_cast<ulong>(w) & (sizeof(vec<WT, 4>) - 1ul)) == 0ul);
             for (int k0 = 0; k0 < K; k0 += BK) {
-                for (int e = tid; e < BM * BK; e += 256) {
-                    const int r = e / BK;
-                    const int c = e % BK;
-                    const int gm = m0 + r;
-                    const int gk = k0 + c;
-                    xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
-                }
-                for (int e = tid; e < BN * BK; e += 256) {
-                    const int r = e / BK;
-                    const int c = e % BK;
-                    const int gn = n0 + r;
-                    const int gk = k0 + c;
-                    ws[c][r] = (gn < N && gk < K) ? static_cast<float>(w[size_t(gn) * K + gk]) : 0.0f;
+                if (kVec && k0 + BK <= K) {
+                    const int r = tid >> 2, c = (tid & 3) << 2;
+                    const int gm = m0 + r, gn = n0 + r;
+                    const float4 vx = gm < M ? *(const device float4*)(x + size_t(gm) * K + k0 + c) : float4(0.0f);
+                    xs[c + 0][r] = vx.x; xs[c + 1][r] = vx.y; xs[c + 2][r] = vx.z; xs[c + 3][r] = vx.w;
+                    const vec<WT, 4> vw = gn < N ? *(const device vec<WT, 4>*)(w + size_t(gn) * K + k0 + c) : vec<WT, 4>(WT(0));
+                    ws[c + 0][r] = static_cast<float>(vw[0]); ws[c + 1][r] = static_cast<float>(vw[1]);
+                    ws[c + 2][r] = static_cast<float>(vw[2]); ws[c + 3][r] = static_cast<float>(vw[3]);
+                } else {
+                    for (int e = tid; e < BM * BK; e += 256) {
+                        const int r = e / BK, c = e % BK, gm = m0 + r, gk = k0 + c;
+                        xs[c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
+                    }
+                    for (int e = tid; e < BN * BK; e += 256) {
+                        const int r = e / BK, c = e % BK, gn = n0 + r, gk = k0 + c;
+                        ws[c][r] = (gn < N && gk < K) ? static_cast<float>(w[size_t(gn) * K + gk]) : 0.0f;
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const int kmax = min(BK, K - k0);
                 for (int kk = 0; kk < kmax; ++kk) {
-                    float a[4];
-                    float b[4];
-                    for (int i = 0; i < 4; ++i) {
-                        a[i] = xs[kk][ty * 4 + i];
-                        b[i] = ws[kk][tx * 4 + i];
-                    }
-                    for (int i = 0; i < 4; ++i) {
-                        for (int j = 0; j < 4; ++j) {
-                            acc[i][j] = fma(a[i], b[j], acc[i][j]);
-                        }
-                    }
+                    float a[4], b[4];
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 4; ++i) { a[i] = xs[kk][ty * 4 + i]; b[i] = ws[kk][tx * 4 + i]; }
+                    _Pragma("clang loop unroll(full)")
+                    for (int i = 0; i < 4; ++i)
+                        _Pragma("clang loop unroll(full)")
+                        for (int j = 0; j < 4; ++j) acc[i][j] = fma(a[i], b[j], acc[i][j]);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (k0 + BK < K) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             for (int i = 0; i < 4; ++i) {
                 const int gm = m0 + ty * 4 + i;
                 for (int j = 0; j < 4; ++j) {
                     const int gn = n0 + tx * 4 + j;
-                    if (gm < M && gn < N) {
-                        y[size_t(gm) * N + gn] = acc[i][j];
-                    }
+                    if (gm < M && gn < N) y[size_t(gm) * N + gn] = acc[i][j];
                 }
             }
             """,
@@ -116,8 +116,9 @@ enum Inkling2ExactFP32 {
         /// product is a few thousand long folds, so eight outputs a thread keep
         /// each thread's chain short and put more threads on the GPU.
         static let wide = Tile(rows: 32, columns: 64, depth: 16, threadRows: 2, threadColumns: 4)
-        /// High-occupancy router tile (64 TGs at M=512, N=128; BK=32 halves barriers).
-        static let routerWide = Tile(rows: 16, columns: 64, depth: 32, threadRows: 2, threadColumns: 4)
+        /// High-occupancy low-GPR router tile (128 TGs x 256 threads at M=512, N=128;
+        /// TX=32 gives unit-stride coalesced ws reads, broadcast xs, and coalesced y stores).
+        static let routerWide = Tile(rows: 16, columns: 32, depth: 64, threadRows: 2, threadColumns: 1)
         /// Many outputs and a short K (message gates).
         static let tall = Tile(rows: 64, columns: 64, depth: 16, threadRows: 8, threadColumns: 4)
 
@@ -168,103 +169,94 @@ enum Inkling2ExactFP32 {
         tileOverride ?? environmentTile ?? (outputs <= 256 ? .routerWide : .tall)
     }
 
-    /// Tiled exact FP32 matmul: padded TG buffers, coalesced thread mapping,
-    /// double-buffered register prefetch when budget allows.
+    /// Tiled exact FP32 matmul: vectorized `float4`/`vec<WT,4>` loads and stores,
+    /// bank-conflict-free TG padding, and zero-register-overhead double buffering
+    /// when TG memory permits (1 barrier per K-tile, <= 30 GPR on `routerWide`).
     private static let tiledKernel = MLXFast.metalKernel(
         name: "inkling2_exact_fp32_matmul_tiled",
         inputNames: ["x", "w"],
         outputNames: ["y"],
         source: """
         constexpr int TX = BN / RN, TY = BM / RM, NT = TX * TY;
-        constexpr int PAD = ((BM + 1 + BN + 1) * BK * 4 <= 32768) ? 1 : 0;
-        constexpr int DBUF = ((BM + PAD + BN + PAD) * BK * 4 * 2 <= 32768) ? 2 : 1;
-        constexpr int RX = (BM * BK + NT - 1) / NT, RW = (BN * BK + NT - 1) / NT;
-        constexpr bool PREF = (DBUF == 2 && RX + RW <= 24);
-        threadgroup float xs[DBUF][BK][BM + PAD], ws[DBUF][BK][BN + PAD];
+        constexpr int XP_RAW = (RM == 2) ? (BM + 2) : (BM + 1);
+        constexpr int WP_RAW = (RN == 4 && (BN % 4 == 0)) ? (BN + 4) : (BN + 1);
+        constexpr bool CAN_PAD = (XP_RAW + WP_RAW) * BK * 4 <= 32768;
+        constexpr int XP = CAN_PAD ? XP_RAW : BM;
+        constexpr int WP = CAN_PAD ? WP_RAW : BN;
+        constexpr int DBUF = ((XP + WP) * BK * 4 * 2 <= 32768) ? 2 : 1;
+        threadgroup float xs[DBUF][BK][XP], ws[DBUF][BK][WP];
         const int M = x_shape[0], K = x_shape[1], N = w_shape[0];
-        const int tx = thread_position_in_threadgroup.x, ty = thread_position_in_threadgroup.y;
-        const int tid = ty * TX + tx, m0 = threadgroup_position_in_grid.y * BM, n0 = threadgroup_position_in_grid.x * BN;
+        const int tx = int(thread_position_in_threadgroup.x), ty = int(thread_position_in_threadgroup.y);
+        const int tid = ty * TX + tx, m0 = int(threadgroup_position_in_grid.y) * BM, n0 = int(threadgroup_position_in_grid.x) * BN;
         float acc[RM][RN];
         _Pragma("clang loop unroll(full)")
         for (int i = 0; i < RM; ++i) _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) acc[i][j] = 0.0f;
-        if (PREF) {
-            if (K > 0) {
-                for (int idx = 0; idx < RX; ++idx) {
-                    const int e = tid + idx * NT;
-                    if (BM * BK % NT == 0 || e < BM * BK) {
-                        const int r = e / BK, c = e % BK, gm = m0 + r;
-                        xs[0][c][r] = (gm < M && c < K) ? x[size_t(gm) * K + c] : 0.0f;
+        const bool kVec = ((K & 3) == 0) && ((BK & 3) == 0)
+            && ((reinterpret_cast<ulong>(x) & 15ul) == 0ul)
+            && ((reinterpret_cast<ulong>(w) & (sizeof(vec<WT, 4>) - 1ul)) == 0ul);
+        for (int kb = 0, k0 = 0; k0 < K; ++kb, k0 += BK) {
+            const int buf = (DBUF == 2) ? (kb & 1) : 0;
+            bool loadedVec = false;
+            if constexpr (BK >= 4 && (BK % 4 == 0)) {
+                if (kVec && k0 + BK <= K) {
+                    constexpr int BK4 = BK / 4;
+                    for (int e = tid; e < BM * BK4; e += NT) {
+                        const int r = e / BK4, c = (e % BK4) << 2, gm = m0 + r;
+                        const float4 vx = gm < M ? *(const device float4*)(x + size_t(gm) * K + k0 + c) : float4(0.0f);
+                        xs[buf][c + 0][r] = vx.x; xs[buf][c + 1][r] = vx.y; xs[buf][c + 2][r] = vx.z; xs[buf][c + 3][r] = vx.w;
                     }
-                }
-                for (int idx = 0; idx < RW; ++idx) {
-                    const int e = tid + idx * NT;
-                    if (BN * BK % NT == 0 || e < BN * BK) {
-                        const int r = e / BK, c = e % BK, gn = n0 + r;
-                        ws[0][c][r] = (gn < N && c < K) ? static_cast<float>(w[size_t(gn) * K + c]) : 0.0f;
+                    for (int e = tid; e < BN * BK4; e += NT) {
+                        const int r = e / BK4, c = (e % BK4) << 2, gn = n0 + r;
+                        const vec<WT, 4> vw = gn < N ? *(const device vec<WT, 4>*)(w + size_t(gn) * K + k0 + c) : vec<WT, 4>(WT(0));
+                        ws[buf][c + 0][r] = static_cast<float>(vw[0]); ws[buf][c + 1][r] = static_cast<float>(vw[1]);
+                        ws[buf][c + 2][r] = static_cast<float>(vw[2]); ws[buf][c + 3][r] = static_cast<float>(vw[3]);
                     }
+                    loadedVec = true;
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            for (int kb = 0, k0 = 0; k0 < K; ++kb, k0 += BK) {
-                const int cur = kb & 1, nxt = cur ^ 1, kn = k0 + BK;
-                float rx[RX]; WT rw[RW];
-                if (kn < K) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int idx = 0; idx < RX; ++idx) {
-                        const int e = tid + idx * NT;
-                        if (BM * BK % NT == 0 || e < BM * BK) {
-                            const int r = e / BK, c = e % BK, gm = m0 + r, gk = kn + c;
-                            rx[idx] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
-                        }
-                    }
-                    _Pragma("clang loop unroll(full)")
-                    for (int idx = 0; idx < RW; ++idx) {
-                        const int e = tid + idx * NT;
-                        if (BN * BK % NT == 0 || e < BN * BK) {
-                            const int r = e / BK, c = e % BK, gn = n0 + r, gk = kn + c;
-                            rw[idx] = (gn < N && gk < K) ? w[size_t(gn) * K + gk] : WT(0);
-                        }
-                    }
+            if (!loadedVec) {
+                for (int e = tid; e < BM * BK; e += NT) {
+                    const int r = e / BK, c = e % BK, gm = m0 + r, gk = k0 + c;
+                    xs[buf][c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f;
                 }
-                const int kmax = min(BK, K - k0);
-                _Pragma("clang loop unroll_count(4)")
-                for (int kk = 0; kk < kmax; ++kk) {
-                    float a[RM], b[RN];
-                    _Pragma("clang loop unroll(full)") for (int i = 0; i < RM; ++i) a[i] = xs[cur][kk][ty + i * TY];
-                    _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) b[j] = ws[cur][kk][tx + j * TX];
+                for (int e = tid; e < BN * BK; e += NT) {
+                    const int r = e / BK, c = e % BK, gn = n0 + r, gk = k0 + c;
+                    ws[buf][c][r] = (gn < N && gk < K) ? static_cast<float>(w[size_t(gn) * K + gk]) : 0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int kmax = min(BK, K - k0);
+            _Pragma("clang loop unroll_count(4)")
+            for (int kk = 0; kk < kmax; ++kk) {
+                float a[RM];
+                _Pragma("clang loop unroll(full)") for (int i = 0; i < RM; ++i) a[i] = xs[buf][kk][ty * RM + i];
+                if constexpr (RN == 4 && (WP % 4 == 0)) {
+                    const float4 bv = *(const threadgroup float4*)(&ws[buf][kk][tx * 4]);
+                    _Pragma("clang loop unroll(full)") for (int i = 0; i < RM; ++i) {
+                        acc[i][0] = fma(a[i], bv.x, acc[i][0]); acc[i][1] = fma(a[i], bv.y, acc[i][1]);
+                        acc[i][2] = fma(a[i], bv.z, acc[i][2]); acc[i][3] = fma(a[i], bv.w, acc[i][3]);
+                    }
+                } else {
+                    float b[RN];
+                    _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) b[j] = ws[buf][kk][tx * RN + j];
                     _Pragma("clang loop unroll(full)") for (int i = 0; i < RM; ++i)
                         _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) acc[i][j] = fma(a[i], b[j], acc[i][j]);
                 }
-                if (kn < K) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int idx = 0; idx < RX; ++idx) { const int e = tid + idx * NT; if (BM * BK % NT == 0 || e < BM * BK) xs[nxt][e % BK][e / BK] = rx[idx]; }
-                    _Pragma("clang loop unroll(full)")
-                    for (int idx = 0; idx < RW; ++idx) { const int e = tid + idx * NT; if (BN * BK % NT == 0 || e < BN * BK) ws[nxt][e % BK][e / BK] = static_cast<float>(rw[idx]); }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
             }
-        } else {
-            for (int k0 = 0; k0 < K; k0 += BK) {
-                for (int e = tid; e < BM * BK; e += NT) { const int r = e / BK, c = e % BK, gm = m0 + r, gk = k0 + c; xs[0][c][r] = (gm < M && gk < K) ? x[size_t(gm) * K + gk] : 0.0f; }
-                for (int e = tid; e < BN * BK; e += NT) { const int r = e / BK, c = e % BK, gn = n0 + r, gk = k0 + c; ws[0][c][r] = (gn < N && gk < K) ? static_cast<float>(w[size_t(gn) * K + gk]) : 0.0f; }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                const int kmax = min(BK, K - k0);
-                _Pragma("clang loop unroll_count(4)")
-                for (int kk = 0; kk < kmax; ++kk) {
-                    float a[RM], b[RN];
-                    _Pragma("clang loop unroll(full)") for (int i = 0; i < RM; ++i) a[i] = xs[0][kk][ty + i * TY];
-                    _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) b[j] = ws[0][kk][tx + j * TX];
-                    _Pragma("clang loop unroll(full)") for (int i = 0; i < RM; ++i)
-                        _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) acc[i][j] = fma(a[i], b[j], acc[i][j]);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+            if (DBUF == 1 && k0 + BK < K) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         _Pragma("clang loop unroll(full)")
         for (int i = 0; i < RM; ++i) {
-            const int gm = m0 + ty + i * TY;
-            if (gm < M) _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) {
-                const int gn = n0 + tx + j * TX;
+            const int gm = m0 + ty * RM + i;
+            if (gm >= M) continue;
+            if constexpr (RN == 4) {
+                if (((N & 3) == 0) && (n0 + tx * 4 + 3 < N) && ((reinterpret_cast<ulong>(y) & 15ul) == 0ul)) {
+                    *(device float4*)(y + size_t(gm) * N + n0 + tx * 4) = float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+                    continue;
+                }
+            }
+            _Pragma("clang loop unroll(full)") for (int j = 0; j < RN; ++j) {
+                const int gn = n0 + tx * RN + j;
                 if (gn < N) y[size_t(gm) * N + gn] = acc[i][j];
             }
         }
