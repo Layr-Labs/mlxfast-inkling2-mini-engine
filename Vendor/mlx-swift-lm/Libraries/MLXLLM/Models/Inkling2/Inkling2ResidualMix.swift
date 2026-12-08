@@ -68,11 +68,12 @@ enum Inkling2ResidualMix {
             }
         }
 
-        func normKernel(states: Int, outputs: Int) -> MLXFast.MLXFastKernel {
-            let tag = states * 8 + outputs
+        func normKernel(states: Int, outputs: Int, channelOwned: Bool) -> MLXFast.MLXFastKernel {
+            let tag = (states * 8 + outputs) * 2 + (channelOwned ? 1 : 0)
             return lock.withLock {
                 if let k = normByKey[tag] { return k }
-                let k = Inkling2ResidualMix.makeNormCast(states: states, outputs: outputs)
+                let k = Inkling2ResidualMix.makeNormCast(
+                    states: states, outputs: outputs, channelOwned: channelOwned)
                 normByKey[tag] = k
                 return k
             }
@@ -233,7 +234,9 @@ enum Inkling2ResidualMix {
 
     /// Fused zero-spill residual mix + exact 128-element-tree weighted RMSNorm + cast
     /// for `outputs` in `{1, 3}` (single-pass for `S <= 5`, 0-ULP bit-identical to `mix` + `rmsNormCast`).
-    private static func makeNormCast(states: Int, outputs: Int) -> MLXFast.MLXFastKernel {
+    private static func makeNormCast(
+        states: Int, outputs: Int, channelOwned: Bool
+    ) -> MLXFast.MLXFastKernel {
         let sNames = (0 ..< states).map { "s\($0)" }
         let wNames = (0 ..< outputs).map { "w\($0)" }
         let oNames = (0 ..< outputs).map { "o\($0)" }
@@ -243,6 +246,64 @@ enum Inkling2ResidualMix {
         if singlePass {
             let wLoads = (0 ..< states).map { "wq\($0)=weights[q*S+\($0)]" }.joined(separator: ", ")
             let fmas = (0 ..< states).map { "acc=fma(wq\($0),v\($0)[j],acc);" }.joined(separator: " ")
+            if channelOwned {
+                return MLXFast.metalKernel(
+                    name: "inkling2_residual_mix_norm_s\(states)_q\(outputs)_channel_owned",
+                    inputNames: sNames + ["queries"] + wNames,
+                    outputNames: oNames,
+                    source: """
+constexpr int NQ=\(outputs), NG=H/128;
+\(pass1)
+static_assert(H == 2304 && T == 256, "channel-owned mix needs complete lane tiles");
+threadgroup float partial4[H/4], sh[32];
+const device W* nws[NQ]={\(wNames.joined(separator: ","))};
+device Y* outs[NQ]={\(oNames.joined(separator: ","))};
+for (int q=0; q<NQ; ++q) {
+const float \(wLoads);
+float mix[PER];
+{
+#pragma clang fp contract(off)
+#pragma unroll
+for (int j=0; j<PER; ++j) {
+    const int h=int(tid)+j*T;
+    float acc=0.0f;
+    \(fmas)
+    mix[j]=acc;
+    // Every SIMD runs the shuffles. Only the first lane of each quartet writes.
+    const float square=acc*acc;
+    const float next1=simd_shuffle_xor(square, ushort(1));
+    const float next2=simd_shuffle_xor(square, ushort(2));
+    const float next3=simd_shuffle_xor(square, ushort(3));
+    if ((lane & 3u)==0u) {
+        float total=0.0f; total=square+total; total=next1+total; total=next2+total; total=next3+total;
+        partial4[h/4]=total;
+    }
+}
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+{
+#pragma clang fp contract(off)
+for (int g=int(simd); g<NG; g+=SIMDS) {
+    const float total=simd_sum(partial4[g*32+int(lane)]);
+    if (lane==0) sh[g]=total;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simd==0) { const float red=simd_sum(int(lane)<NG?sh[lane]:0.0f); if (lane==0) sh[0]=red; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float ninv=metal::precise::rsqrt(sh[0]*as_type<float>(INV_C)+as_type<float>(NORM_EPS));
+const device W* nw=nws[q]; device Y* op=outs[q]+base;
+#pragma unroll
+for (int j=0; j<PER; ++j) {
+    const int h=int(tid)+j*T;
+    op[h]=static_cast<Y>(float(nw[h])*(mix[j]*ninv));
+}
+}
+if (q+1<NQ) threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+""",
+                    ensureRowContiguous: true
+                )
+            }
             mixLine = """
                 const float \(wLoads);
                 for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; if (h<H) { float acc=0.0f; \(fmas) tmp[h]=acc; } }
@@ -402,6 +463,9 @@ if (int(tid)<NQ) {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    private static let channelOwnedMixEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_RMS_CHANNEL_OWNED"] != "0"
+
     private static func mixNormCast(
         queries: MLXArray, states: [MLXArray], norms: [Inkling2RMSNorm], dtype: DType
     ) -> [MLXArray]? {
@@ -420,8 +484,9 @@ if (int(tid)<NQ) {
         guard rows > 0 else { return nil }
         let (epsB, invB) = (Inkling2StageFusion.bits(eps), Inkling2StageFusion.bits(Float(1.0 / Double(hidden))))
         let key = LaunchKey(kind: nq, states: states.count, rows: rows, hidden: hidden, count: nq, outType: dtype, weightType: w0.dtype, epsBits: epsB)
+        let channelOwned = channelOwnedMixEnabled && hidden == 2304 && (2 ... 5).contains(states.count)
         let launch = kernels.launch(key) {
-            kernels.normKernel(states: states.count, outputs: nq).prepare(
+            kernels.normKernel(states: states.count, outputs: nq, channelOwned: channelOwned).prepare(
                 template: [("H", hidden), ("W", w0.dtype), ("Y", dtype), ("INV_C", invB), ("NORM_EPS", epsB)],
                 grid: (threads, rows, 1), threadGroup: (threads, 1, 1),
                 outputShapes: Array(repeating: [rows, hidden], count: nq),
