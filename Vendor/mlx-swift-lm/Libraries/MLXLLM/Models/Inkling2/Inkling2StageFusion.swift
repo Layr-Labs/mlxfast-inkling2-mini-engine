@@ -165,14 +165,18 @@ enum Inkling2StageFusion {
             attended.strides[2] == 1, gate.strides[2] == 1, attended.size > 0
         else { return nil }
         let (b, l, c) = (attended.dim(0), attended.dim(1), attended.dim(2))
-        let key = Key(kind: 2, types: [attended.dtype], values: [b, l, c])
+        let useTable = prefillGateTableEnabled && Inkling2PrefillStep.active
+            && !Inkling2RowExact.active && b == 1 && l > 16 && gate.dtype == .bfloat16
+            && Device.defaultDevice() == prefillGateTableDevice
+        let key = Key(kind: useTable ? 11 : 2, types: [attended.dtype], values: [b, l, c])
         let launch = launches.launch(key) {
-            outputGateKernel.prepare(
+            (useTable ? prefillOutputGateTableKernel : outputGateKernel).prepare(
                 template: [("T", attended.dtype)],
                 grid: (((c + 511) / 512) * 64, ((b * l + 3) / 4) * 4, 1),
                 threadGroup: (64, 4, 1),
                 outputShapes: [[b, l, c]], outputDTypes: [attended.dtype])
         }
+        if useTable { return launch([attended, gate, prefillGateTable])[0] }
         return launch([attended, gate])[0]
     }
 
@@ -701,7 +705,60 @@ if (gm<M) y[size_t(gm)*N+gn]=(1.0f-metal::precise::tanh(af[i]))*h[int64_t(gm)*hs
     /// Vectorized coalesced output gate with exact MLX `Sigmoid` bits for strided `g`.
     static let outputGateKernel = MLXFast.metalKernel(
         name: "inkling2_stage_output_gate", inputNames: ["a", "g"], outputNames: ["y"],
-        source: #"""
+        source: outputGateSource,
+        ensureRowContiguous: false)
+
+    private static let prefillGateTableEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_GATE_TABLE"] != "0"
+    private static let prefillGateTableDevice = Device(.gpu, index: 0)
+
+    private static let gateSigmoidHeader = #"""
+inline float inkling2_gate_sigmoid(float x) {
+    const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    return x < 0.0f ? s : 1.0f - s;
+}
+"""#
+
+    // Publish the immutable universal activation table only after evaluation on GPU 0.
+    nonisolated(unsafe) private static let prefillGateTable: MLXArray = {
+        let kernel = MLXFast.metalKernel(
+            name: "inkling2_prefill_gate_sigmoid_table", inputNames: [], outputNames: ["table"],
+            source: #"""
+const uint bits = thread_position_in_grid.x;
+table[bits] = inkling2_gate_sigmoid(float(as_type<T>(ushort(bits))));
+"""#,
+            header: gateSigmoidHeader + "\n")
+        let values = kernel(
+            [], template: [("T", DType.bfloat16)], grid: (65_536, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[65_536]], outputDTypes: [.float32], stream: .gpu)[0]
+        eval(values)
+        return values
+    }()
+
+    static func preparePrefillGate(dtype: DType) {
+        if prefillGateTableEnabled && active && dtype == .bfloat16
+            && Device.defaultDevice() == prefillGateTableDevice
+        {
+            _ = prefillGateTable
+        }
+    }
+
+    private static let prefillOutputGateTableKernel = MLXFast.metalKernel(
+        name: "inkling2_stage_output_gate_table",
+        inputNames: ["a", "g", "table"], outputNames: ["y"],
+        source: prefillOutputGateTableSource,
+        header: gateSigmoidHeader + "\n" + #"""
+template <typename T>
+inline T inkling2_gate_product(T a, T g, const device float* table) {
+    const ushort ab = as_type<ushort>(a), gb = as_type<ushort>(g);
+    const bool nonfinite = ((ab & 0x7f80u) == 0x7f80u) || ((gb & 0x7f80u) == 0x7f80u);
+    const float s = nonfinite ? inkling2_gate_sigmoid(float(g)) : table[gb];
+    return static_cast<T>(static_cast<float>(a) * s);
+}
+"""# + "\n",
+        ensureRowContiguous: false)
+
+    private static let outputGateSource = #"""
 const int L=a_shape[1], C=a_shape[2], token=int(thread_position_in_grid.y);
 if (token>=a_shape[0]*L) return;
 const int b=token/L, t=token-b*L, c0=int(thread_position_in_grid.x)*8;
@@ -727,8 +784,29 @@ y[yb+c]=static_cast<T>(static_cast<float>(a[ab+c])*(gv<0.0f?s:1.0f-s));
 }
 }
 }
+"""#
+
+    private static let prefillOutputGateTableSource = outputGateSource
+        .replacingOccurrences(
+            of: #"""
+const float gv0=static_cast<float>(g0[i]), s0=1.0f/(1.0f+metal::precise::exp(metal::abs(gv0)));
+o0[i]=static_cast<T>(static_cast<float>(a0[i])*(gv0<0.0f?s0:1.0f-s0));
 """#,
-        ensureRowContiguous: false)
+            with: "o0[i]=inkling2_gate_product(a0[i], g0[i], table);")
+
+        .replacingOccurrences(
+            of: #"""
+const float gv1=static_cast<float>(g1[i]), s1=1.0f/(1.0f+metal::precise::exp(metal::abs(gv1)));
+o1[i]=static_cast<T>(static_cast<float>(a1[i])*(gv1<0.0f?s1:1.0f-s1));
+"""#,
+            with: "o1[i]=inkling2_gate_product(a1[i], g1[i], table);")
+
+        .replacingOccurrences(
+            of: #"""
+const float gv=static_cast<float>(g[gb+c]), s=1.0f/(1.0f+metal::precise::exp(metal::abs(gv)));
+y[yb+c]=static_cast<T>(static_cast<float>(a[ab+c])*(gv<0.0f?s:1.0f-s));
+"""#,
+            with: "y[yb+c]=inkling2_gate_product(a[ab+c], g[gb+c], table);")
 
     /// Fused BF16-g messageGate + 128-element-tree weighted RMSNorm + cast (`BM=4, SIMDS=9`, 0-ULP exact).
     static let messageGateNormKernel = MLXFast.metalKernel(

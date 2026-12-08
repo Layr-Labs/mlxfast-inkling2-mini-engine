@@ -484,10 +484,8 @@ public final class Inkling2DSparkModel: Module {
     static let dsparkDeepMlpBits: Int = parseBitsEnv(
         "INKLING2_DSPARK_DEEP_MLP_BITS", allowed: [4, 5, 6, 8, 16],
         default: dsparkBits == 6 ? 5 : dsparkBits)
-    /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 8).
+    /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
     static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
-    /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 2 for 1TPR shortlist).
-    static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
     /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 6).
     /// `INKLING2_DSPARK_APPROX_BASE=0` maps to 16 (full bf16 unembedding).
     static let dsparkBaseBits: Int = {
@@ -2124,85 +2122,6 @@ public final class Inkling2DSparkModel: Module {
     }
     """, header: metalHeader)
 
-    /// Load-time GPU packer for 1-thread-per-row SWAR shortlist `foldWeight` (`R = 256`, `group_size = 64`,
-    /// `BITS = 2` -> 4.6 MB or `BITS = 4` -> 8.7 MB, 1-step LS FP16 scale, 100% coalesced 32-row block layout).
-    private static let packFold1TPRKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_pack_fold_1tpr",
-        inputNames: ["w"],
-        outputNames: ["foldW", "foldScales"],
-        source: """
-        const uint blk = threadgroup_position_in_grid.x, g = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-        const uint row = (blk << 5) + lane;
-        device uint4* dst = (device uint4*)foldW;
-        if (row >= uint(V)) {
-            if constexpr (BITS == 2) { dst[(size_t(blk) * 4u + g) * 32u + lane] = uint4(0u); }
-            else {
-                dst[(size_t(blk) * 8u + g * 2u) * 32u + lane] = uint4(0u);
-                dst[(size_t(blk) * 8u + g * 2u + 1u) * 32u + lane] = uint4(0u);
-            }
-            foldScales[size_t(row) * 4u + g] = half(0.0h);
-            return;
-        }
-        const device bfloat16_t* wr = w + size_t(row) * 256u + size_t(g) * 64u;
-        float amax = 0.0f;
-        for (uint k = 0u; k < 64u; k++) amax = max(amax, abs(float(wr[k])));
-        if constexpr (BITS == 2) {
-            float sc = 0.0f;
-            if (amax > 0.0f && isfinite(amax)) {
-                const float s0 = max(amax / 3.0f, 1e-7f);
-                float num = 0.0f, den = 0.0f;
-                for (uint k = 0u; k < 64u; k++) {
-                    const float val = float(wr[k]);
-                    const int q = (val < -2.0f * s0) ? 0 : ((val < 0.0f) ? 1 : ((val < 2.0f * s0) ? 2 : 3));
-                    const float lv = float(2 * q - 3);
-                    num = fma(val, lv, num); den = fma(lv, lv, den);
-                }
-                sc = float(half((den > 0.0f && num > 0.0f) ? max(num / den, 1e-7f) : s0));
-            }
-            uint4 packed = uint4(0u);
-            if (sc > 0.0f) {
-                for (uint c = 0u; c < 4u; c++) {
-                    uint u = 0u;
-                    for (uint t = 0u; t < 16u; t++) {
-                        const float val = float(wr[c * 16u + t]);
-                        const uint q = (val < -2.0f * sc) ? 0u : ((val < 0.0f) ? 1u : ((val < 2.0f * sc) ? 2u : 3u));
-                        u |= (q ^ 2u) << ((t & 3u) * 8u + (t >> 2) * 2u);
-                    }
-                    packed[c] = u;
-                }
-            }
-            dst[(size_t(blk) * 4u + g) * 32u + lane] = packed;
-            foldScales[size_t(row) * 4u + g] = half(sc);
-        } else {
-            float sc = 0.0f;
-            if (amax > 0.0f && isfinite(amax)) {
-                const float s0 = max(amax / 7.0f, 1e-7f), inv0 = 1.0f / s0;
-                float num = 0.0f, den = 0.0f;
-                for (uint k = 0u; k < 64u; k++) {
-                    const float val = float(wr[k]);
-                    const float q = float(clamp(int(rint(val * inv0)), -7, 7));
-                    num = fma(val, q, num); den = fma(q, q, den);
-                }
-                sc = float(half((den > 0.0f && num > 0.0f) ? max(num / den, 1e-7f) : s0));
-            }
-            uint4 p0 = uint4(0u), p1 = uint4(0u);
-            if (sc > 0.0f) {
-                const float inv = 1.0f / sc;
-                for (uint c = 0u; c < 8u; c++) {
-                    uint u = 0u;
-                    for (uint t = 0u; t < 8u; t++) {
-                        const int q = clamp(int(rint(float(wr[c * 8u + t]) * inv)), -7, 7);
-                        u |= uint(q & 0xF) << ((t & 3u) * 8u + (t >> 2) * 4u);
-                    }
-                    if (c < 4u) p0[c] = u; else p1[c - 4u] = u;
-                }
-            }
-            dst[(size_t(blk) * 8u + g * 2u) * 32u + lane] = p0;
-            dst[(size_t(blk) * 8u + g * 2u + 1u) * 32u + lane] = p1;
-            foldScales[size_t(row) * 4u + g] = half(sc);
-        }
-        """)
-
     /// Ultra-fast 1-thread-per-row `half4`-FMA SWAR Stage-1 shortlist `foldWeight` screening
     /// (`BITS = 2` -> `16.7 us` M3U / `4.9 MB`; `BITS = 4` -> `17.6 us` M3U / `9.0 MB`; `52-59 GPR`, 0 B spill;
     /// `GATE_STEP > 0` early-returns in `2.2 us` when `prevRowCount[b] <= GATE_STEP`).
@@ -2982,8 +2901,8 @@ public final class Inkling2DSparkModel: Module {
     }
 
     /// Folds `hidden_out` into the unembedding in fp32 chunks (the reference
-    /// folds in fp64; both round once to bf16), and builds in-memory Q4/Q8 `foldWeight`
-    /// for the fused Markov argmax kernel when eligible.
+    /// folds in fp64; both round once to bf16). This fold retains the result in
+    /// the unembedding dtype.
     public func foldHead(unembedding: MLXArray, chunk: Int = 16384) -> Inkling2DSparkFoldedHead {
         let projection = markovHead.hiddenOut.weight.asType(.float32)
         let bias = markovHead.hiddenOut.bias!.asType(.float32)
@@ -3001,44 +2920,8 @@ public final class Inkling2DSparkModel: Module {
         let foldWeight = concatenated(weights, axis: 0)
         let foldBias = concatenated(biases, axis: 0)
         eval(foldWeight, foldBias)
-        let bits = Self.dsparkFoldBits == 2 ? 4 : Self.dsparkFoldBits
-        if unembedding.dtype == .bfloat16, configuration.markovRank >= 64,
-            configuration.markovRank % 64 == 0, bits == 4 || bits == 8
-        {
-            let (wq, scales, qBiases) = MLX.quantized(
-                foldWeight, groupSize: 64, bits: bits, mode: .affine)
-            if let qBiases {
-                eval(wq, scales, qBiases)
-                return Inkling2DSparkFoldedHead(
-                    unembedding: unembedding, foldWeight: foldWeight, foldBias: foldBias,
-                    foldWeightQ: wq, foldScalesQ: scales, foldBiasesQ: qBiases, foldBits: bits)
-            }
-        }
         return Inkling2DSparkFoldedHead(
             unembedding: unembedding, foldWeight: foldWeight, foldBias: foldBias)
-    }
-
-    /// Builds fast 1-thread-per-row SWAR packed shortlist `foldWeight` (`SymQ2` or `SymQ4`) on `head`.
-    func prepareShortlistFold(_ head: inout Inkling2DSparkFoldedHead) {
-        guard Self.fusedKernelsEnabled, configuration.markovRank == 256,
-            let shortlist = head.shortlist, shortlist.count >= 8192,
-            head.foldWeight.dtype == .bfloat16,
-            (Self.dsparkFoldBits == 2 || Self.dsparkFoldBits == 4)
-        else { return }
-        let bits = Self.dsparkFoldBits
-        let v = shortlist.count
-        let blks = (v + 31) / 32
-        let listed = take(head.foldWeight, shortlist.rows, axis: 0)
-        let wUints = blks * (bits == 2 ? 4 : 8) * 32 * 4
-        let packed = Self.packFold1TPRKernel(
-            [listed], template: [("V", v), ("BITS", bits)],
-            grid: (blks * 128, 1, 1), threadGroup: (128, 1, 1),
-            outputShapes: [[wUints], [blks * 32, 4]], outputDTypes: [.uint32, .float16])
-        eval(packed[0], packed[1])
-        head.shortlistFoldW = packed[0]
-        head.shortlistFoldScales = packed[1]
-        head.shortlistFoldBits = bits
-        head.shortlistFoldCount = v
     }
 
     // MARK: Quantized linear helper

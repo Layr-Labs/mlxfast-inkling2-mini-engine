@@ -189,7 +189,6 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     head: folded, vocabularySize: model.configuration.vocabularySize)
             {
                 folded.shortlist = shortlist
-                model.prepareShortlistFold(&folded)
                 // Prewarm listed base-logit, Stage-1 fold, Stage-2 top-K/final, and Markov/block
                 // fused kernels at load so no timed round pays Metal JIT compilation.
                 let c = model.configuration
