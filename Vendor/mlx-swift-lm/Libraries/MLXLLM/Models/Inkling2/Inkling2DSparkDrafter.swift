@@ -274,13 +274,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             let wk = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             let wv = (0 ..< 3).map { _ in MLXArray.zeros([1, c.numKeyValueHeads, 16, c.headDim], dtype: .bfloat16) }
                             eval(wk + wv)
+                            let ep = target.dsparkEmbeddingParameters
                             for kWarm in [2, 3, 4] where kWarm <= c.draftTokens {
                                 let fs = model.fusedSpecPreambleAndContextKV(
                                     targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
                                     drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
                                     features: MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16),
-                                    start: 0, slots: (0, 0, 0), kBufs: wk, vBufs: wv, depth: kWarm)
-                                eval([fs.seedToken, fs.position, fs.markovFeat] + fs.metas)
+                                    start: 0, slots: (0, 0, 0), kBufs: wk, vBufs: wv, depth: kWarm,
+                                    embedParams: ep)
+                                var toEval = [fs.seedToken, fs.position, fs.markovFeat] + fs.metas
+                                if let bi = fs.blockInit { toEval.append(contentsOf: [bi.h, bi.residual]) }
+                                eval(toEval)
                             }
                         }
                     }
@@ -1348,12 +1352,14 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 let kBufs = contiguous.keys, vBufs = contiguous.values
                 let fused = model.fusedSpecPreambleAndContextKV(
                     targets: targets, drafts: drafts, features: features,
-                    start: start, slots: (s0, s1, s2), kBufs: kBufs, vBufs: vBufs, depth: k)
-                let anchor = target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
+                    start: start, slots: (s0, s1, s2), kBufs: kBufs, vBufs: vBufs, depth: k,
+                    embedParams: target.dsparkEmbeddingParameters)
+                let anchor = fused.blockInit?.residual ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
                 let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
                 let rows = model.blockHiddenContiguous(
                     anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
-                    devicePositions: fused.position, contextMetas: fused.metas)
+                    devicePositions: fused.position, contextMetas: fused.metas,
+                    preInit: fused.blockInit)
                 let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,

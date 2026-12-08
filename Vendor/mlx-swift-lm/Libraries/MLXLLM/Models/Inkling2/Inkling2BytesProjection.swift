@@ -916,37 +916,74 @@ if constexpr (NR == 2) {
     const uint xDelta = xo1 - xo0;
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    #pragma clang loop unroll(disable)
-    for (int s = ks; s < NSB; s += SK) {
-        uint2 s0, s1;
-        uint c0, c1;
-        if constexpr (TILE) {
-            const device uint* tp0 = packed + sbBase + uint(s) * 96u;
-            const device uint* tp1 = tp0 + sbDelta;
-            s0 = ((const device uint2*)tp0)[lane];
-            c0 = tp0[64u + lane];
-            s1 = ((const device uint2*)tp1)[lane];
-            c1 = tp1[64u + lane];
-        } else {
+    if constexpr (TILE) {
+        if (ks < NSB) {
+            const device uint* tp0 = packed + sbBase + uint(ks) * 96u;
+            uint2 s0 = ((const device uint2*)tp0)[lane];
+            uint c0 = tp0[64u + lane];
+            uint2 s1 = ((const device uint2*)(tp0 + sbDelta))[lane];
+            uint c1 = (tp0 + sbDelta)[64u + lane];
+            int s = ks;
+            #pragma clang loop unroll(disable)
+            for (; s + SK < NSB; s += SK) {
+                tp0 += uint(SK * 96);
+                const uint2 ns0 = ((const device uint2*)tp0)[lane];
+                const uint nc0 = tp0[64u + lane];
+                const uint2 ns1 = ((const device uint2*)(tp0 + sbDelta))[lane];
+                const uint nc1 = (tp0 + sbDelta)[64u + lane];
+                bfloat4 ub, vb;
+                if constexpr (SHUF) {
+                    const uint4 xw = *((const device uint4*)(xBasePtr + uint(s) * 32u));
+                    const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                    const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
+                    ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
+                    vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
+                } else {
+                    const uint kOff = uint(s) * 32u;
+                    ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + kOff))) >> sh));
+                    vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta + kOff))) >> sh));
+                }
+                bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
+                s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1;
+            }
+            {
+                bfloat4 ub, vb;
+                if constexpr (SHUF) {
+                    const uint4 xw = *((const device uint4*)(xBasePtr + uint(s) * 32u));
+                    const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                    const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
+                    ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
+                    vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
+                } else {
+                    const uint kOff = uint(s) * 32u;
+                    ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + kOff))) >> sh));
+                    vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta + kOff))) >> sh));
+                }
+                bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
+            }
+        }
+    } else {
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
             const uint sb0 = sbBase + uint(s) * 12u;
-            s0 = *((const device uint2*)(packed + sb0));
-            c0 = packed[sb0 + cOff];
-            s1 = *((const device uint2*)(packed + sb0 + sbDelta));
-            c1 = packed[sb0 + sbDelta + cOff];
+            const uint2 s0 = *((const device uint2*)(packed + sb0));
+            const uint c0 = packed[sb0 + cOff];
+            const uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta));
+            const uint c1 = packed[sb0 + sbDelta + cOff];
+            bfloat4 ub, vb;
+            if constexpr (SHUF) {
+                const uint4 xw = *((const device uint4*)(xBasePtr + uint(s) * 32u));
+                const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
+                ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
+                vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
+            } else {
+                const uint kOff = uint(s) * 32u;
+                ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + kOff))) >> sh));
+                vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta + kOff))) >> sh));
+            }
+            bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
         }
-        bfloat4 ub, vb;
-        if constexpr (SHUF) {
-            const uint4 xw = *((const device uint4*)(xBasePtr + uint(s) * 32u));
-            const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
-            const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
-            ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
-            vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
-        } else {
-            const uint kOff = uint(s) * 32u;
-            ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + kOff))) >> sh));
-            vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta + kOff))) >> sh));
-        }
-        bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
     }
     threadgroup float* mine0 = buf + ks * 128;
     simdgroup_store(acc0, mine0, 8); simdgroup_store(acc1, mine0 + 64, 8);

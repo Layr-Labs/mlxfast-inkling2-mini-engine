@@ -104,10 +104,13 @@ public protocol Inkling2DSparkTarget: AnyObject {
     /// exact row product), shared with the target's own certified sampling; nil
     /// when unavailable. The drafter then reads the full unembedding.
     func dsparkCertifiedHead() -> Inkling2CertifiedHead?
+    /// Raw embedding table and `embed_norm` parameters for fused post-verify preamble + block init.
+    var dsparkEmbeddingParameters: (weight: MLXArray, normWeight: MLXArray, eps: Float)? { get }
 }
 
 extension Inkling2DSparkTarget {
     public func dsparkCertifiedHead() -> Inkling2CertifiedHead? { nil }
+    public var dsparkEmbeddingParameters: (weight: MLXArray, normWeight: MLXArray, eps: Float)? { nil }
 }
 
 /// Plain-array target used by tests and drafter-only runs.
@@ -136,6 +139,9 @@ public final class Inkling2DSparkArrayTarget: Inkling2DSparkTarget {
     }
 
     public var dsparkUnembedWeight: MLXArray { unembedding }
+    public var dsparkEmbeddingParameters: (weight: MLXArray, normWeight: MLXArray, eps: Float)? {
+        (embedding, embeddingNorm, eps)
+    }
 }
 
 /// The Markov head folded through the target's unembedding:
@@ -758,41 +764,52 @@ public final class Inkling2DSparkModel: Module {
             const device half2* sbRow = (const device half2*)scales + size_t(row) * (K / 64);
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             const half2 bias0 = half2(-1024.0h), sc1 = half2(0.0625h), bias1 = half2(-64.0h);
-            for (int g = ks; g < K / 64; g += SK) {
-                const half2 sb = sbRow[g];
-                const uint2 u01 = TILED ? wTile2[uint(g) * 32u] : uint2(0u);
-                simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                half2 sx = half2(0.0h);
-                #pragma unroll
-                for (int half_ = 0; half_ < 2; half_++) {
-                    const uint u = TILED ? ((half_ == 0) ? u01.x : u01.y) : wRow[(g * 2 + half_) * 4 + int(q)];
-                    const uint v = u >> 8;
-                    const half2 a0 = as_type<half2>((u & 0x000F000Fu) | 0x64006400u) + bias0;
-                    const half2 a1 = fma(as_type<half2>((u & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-                    const half2 a2 = as_type<half2>((v & 0x000F000Fu) | 0x64006400u) + bias0;
-                    const half2 a3 = fma(as_type<half2>((v & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-                    simdgroup_matrix<half, 8, 8> A0, A1, A2, A3, B0, B1, B2, B3;
-                    A0.thread_elements()[0] = a0.x; A0.thread_elements()[1] = a0.y;
-                    A1.thread_elements()[0] = a1.x; A1.thread_elements()[1] = a1.y;
-                    A2.thread_elements()[0] = a2.x; A2.thread_elements()[1] = a2.y;
-                    A3.thread_elements()[0] = a3.x; A3.thread_elements()[1] = a3.y;
-                    const int kx = (g * 2 + half_) * 32 + (fm / 2) * 8;
-                    const uint4 xu = *((const device uint4*)(x + xo0 + kx)), xv = *((const device uint4*)(x + xo1 + kx));
-                    const half2 b0 = half2(half(as_type<bfloat16_t>(ushort(xu.x >> sh))), half(as_type<bfloat16_t>(ushort(xv.x >> sh))));
-                    const half2 b1 = half2(half(as_type<bfloat16_t>(ushort(xu.y >> sh))), half(as_type<bfloat16_t>(ushort(xv.y >> sh))));
-                    const half2 b2 = half2(half(as_type<bfloat16_t>(ushort(xu.z >> sh))), half(as_type<bfloat16_t>(ushort(xv.z >> sh))));
-                    const half2 b3 = half2(half(as_type<bfloat16_t>(ushort(xu.w >> sh))), half(as_type<bfloat16_t>(ushort(xv.w >> sh))));
-                    sx += (b0 + b1) + (b2 + b3);
-                    B0.thread_elements()[0] = b0.x; B0.thread_elements()[1] = b0.y;
-                    B1.thread_elements()[0] = b1.x; B1.thread_elements()[1] = b1.y;
-                    B2.thread_elements()[0] = b2.x; B2.thread_elements()[1] = b2.y;
-                    B3.thread_elements()[0] = b3.x; B3.thread_elements()[1] = b3.y;
-                    simdgroup_multiply_accumulate(part, A0, B0, part); simdgroup_multiply_accumulate(part, A1, B1, part);
-                    simdgroup_multiply_accumulate(part, A2, B2, part); simdgroup_multiply_accumulate(part, A3, B3, part);
+            constexpr int NG = K / 64;
+            if (ks < NG) {
+                half2 sbCur = sbRow[ks];
+                uint2 uCur = TILED ? wTile2[uint(ks) * 32u] : uint2(0u);
+                #pragma clang loop unroll(disable)
+                for (int g = ks; g < NG; g += SK) {
+                    const half2 sb = sbCur;
+                    const uint2 u01 = uCur;
+                    const int gNext = g + SK;
+                    if (gNext < NG) {
+                        sbCur = sbRow[gNext];
+                        if constexpr (TILED) uCur = wTile2[uint(gNext) * 32u];
+                    }
+                    simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    half2 sx = half2(0.0h);
+                    #pragma unroll
+                    for (int half_ = 0; half_ < 2; half_++) {
+                        const uint u = TILED ? ((half_ == 0) ? u01.x : u01.y) : wRow[(g * 2 + half_) * 4 + int(q)];
+                        const uint v = u >> 8;
+                        const half2 a0 = as_type<half2>((u & 0x000F000Fu) | 0x64006400u) + bias0;
+                        const half2 a1 = fma(as_type<half2>((u & 0x00F000F0u) | 0x64006400u), sc1, bias1);
+                        const half2 a2 = as_type<half2>((v & 0x000F000Fu) | 0x64006400u) + bias0;
+                        const half2 a3 = fma(as_type<half2>((v & 0x00F000F0u) | 0x64006400u), sc1, bias1);
+                        simdgroup_matrix<half, 8, 8> A0, A1, A2, A3, B0, B1, B2, B3;
+                        A0.thread_elements()[0] = a0.x; A0.thread_elements()[1] = a0.y;
+                        A1.thread_elements()[0] = a1.x; A1.thread_elements()[1] = a1.y;
+                        A2.thread_elements()[0] = a2.x; A2.thread_elements()[1] = a2.y;
+                        A3.thread_elements()[0] = a3.x; A3.thread_elements()[1] = a3.y;
+                        const int kx = (g * 2 + half_) * 32 + (fm / 2) * 8;
+                        const uint4 xu = *((const device uint4*)(x + xo0 + kx)), xv = *((const device uint4*)(x + xo1 + kx));
+                        const half2 b0 = half2(half(as_type<bfloat16_t>(ushort(xu.x >> sh))), half(as_type<bfloat16_t>(ushort(xv.x >> sh))));
+                        const half2 b1 = half2(half(as_type<bfloat16_t>(ushort(xu.y >> sh))), half(as_type<bfloat16_t>(ushort(xv.y >> sh))));
+                        const half2 b2 = half2(half(as_type<bfloat16_t>(ushort(xu.z >> sh))), half(as_type<bfloat16_t>(ushort(xv.z >> sh))));
+                        const half2 b3 = half2(half(as_type<bfloat16_t>(ushort(xu.w >> sh))), half(as_type<bfloat16_t>(ushort(xv.w >> sh))));
+                        sx += (b0 + b1) + (b2 + b3);
+                        B0.thread_elements()[0] = b0.x; B0.thread_elements()[1] = b0.y;
+                        B1.thread_elements()[0] = b1.x; B1.thread_elements()[1] = b1.y;
+                        B2.thread_elements()[0] = b2.x; B2.thread_elements()[1] = b2.y;
+                        B3.thread_elements()[0] = b3.x; B3.thread_elements()[1] = b3.y;
+                        simdgroup_multiply_accumulate(part, A0, B0, part); simdgroup_multiply_accumulate(part, A1, B1, part);
+                        simdgroup_multiply_accumulate(part, A2, B2, part); simdgroup_multiply_accumulate(part, A3, B3, part);
+                    }
+                    sx += simd_shuffle_xor(sx, 2); sx += simd_shuffle_xor(sx, 4); sx += simd_shuffle_xor(sx, 16);
+                    acc.thread_elements()[0] = fma(float(sb.y), float(sx.x), fma(float(sb.x), part.thread_elements()[0], acc.thread_elements()[0]));
+                    acc.thread_elements()[1] = fma(float(sb.y), float(sx.y), fma(float(sb.x), part.thread_elements()[1], acc.thread_elements()[1]));
                 }
-                sx += simd_shuffle_xor(sx, 2); sx += simd_shuffle_xor(sx, 4); sx += simd_shuffle_xor(sx, 16);
-                acc.thread_elements()[0] = fma(float(sb.y), float(sx.x), fma(float(sb.x), part.thread_elements()[0], acc.thread_elements()[0]));
-                acc.thread_elements()[1] = fma(float(sb.y), float(sx.y), fma(float(sb.x), part.thread_elements()[1], acc.thread_elements()[1]));
             }
             if constexpr (SK == 1) {
                 const float v0 = acc.thread_elements()[0], v1 = acc.thread_elements()[1];
@@ -840,24 +857,35 @@ public final class Inkling2DSparkModel: Module {
         const half2 bias0 = half2(-1024.0h), sc1 = half2(0.0625h), bias1 = half2(-64.0h);
         float acc0[M_CONST], acc1[M_CONST];
         for (int m = 0; m < M_CONST; m++) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
-        for (int i = int(lane); i < K / 8; i += 32) {
-            const half2 sb0 = s0p[i >> 3], sb1 = s1p[i >> 3];
-            const uint u0 = w0p[i], u1 = w1p[i], v0 = u0 >> 8, v1 = u1 >> 8;
-            const half2 a0 = as_type<half2>((u0 & 0x000F000Fu) | 0x64006400u) + bias0;
-            const half2 a1 = fma(as_type<half2>((u0 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-            const half2 a2 = as_type<half2>((v0 & 0x000F000Fu) | 0x64006400u) + bias0;
-            const half2 a3 = fma(as_type<half2>((v0 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-            const half4 w0lo = half4(a0.x, a0.y, a1.x, a1.y), w0hi = half4(a2.x, a2.y, a3.x, a3.y);
-            const half2 b0 = as_type<half2>((u1 & 0x000F000Fu) | 0x64006400u) + bias0;
-            const half2 b1 = fma(as_type<half2>((u1 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-            const half2 b2 = as_type<half2>((v1 & 0x000F000Fu) | 0x64006400u) + bias0;
-            const half2 b3 = fma(as_type<half2>((v1 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-            const half4 w1lo = half4(b0.x, b0.y, b1.x, b1.y), w1hi = half4(b2.x, b2.y, b3.x, b3.y);
-            for (int m = 0; m < M_CONST; m++) {
-                float4 xlo, xhi; dspark_u4_bf16(x4[size_t(m) * (K / 8) + i], xlo, xhi);
-                const float xs = ((xlo.x + xlo.y) + (xlo.z + xlo.w)) + ((xhi.x + xhi.y) + (xhi.z + xhi.w));
-                acc0[m] = fma(float(sb0.y), xs, fma(float(sb0.x), dot(float4(w0lo), xlo) + dot(float4(w0hi), xhi), acc0[m]));
-                acc1[m] = fma(float(sb1.y), xs, fma(float(sb1.x), dot(float4(w1lo), xlo) + dot(float4(w1hi), xhi), acc1[m]));
+        constexpr int K8 = K / 8;
+        if (int(lane) < K8) {
+            half2 sb0Cur = s0p[lane >> 3], sb1Cur = s1p[lane >> 3];
+            uint u0Cur = w0p[lane], u1Cur = w1p[lane];
+            #pragma clang loop unroll(disable)
+            for (int i = int(lane); i < K8; i += 32) {
+                const half2 sb0 = sb0Cur, sb1 = sb1Cur;
+                const uint u0 = u0Cur, u1 = u1Cur;
+                const int iN = i + 32;
+                if (iN < K8) { sb0Cur = s0p[iN >> 3]; sb1Cur = s1p[iN >> 3]; u0Cur = w0p[iN]; u1Cur = w1p[iN]; }
+                const uint v0 = u0 >> 8, v1 = u1 >> 8;
+                const half2 a0 = as_type<half2>((u0 & 0x000F000Fu) | 0x64006400u) + bias0;
+                const half2 a1 = fma(as_type<half2>((u0 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
+                const half2 a2 = as_type<half2>((v0 & 0x000F000Fu) | 0x64006400u) + bias0;
+                const half2 a3 = fma(as_type<half2>((v0 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
+                const float4 w0lo = float4(half4(a0.x, a0.y, a1.x, a1.y)), w0hi = float4(half4(a2.x, a2.y, a3.x, a3.y));
+                const half2 b0 = as_type<half2>((u1 & 0x000F000Fu) | 0x64006400u) + bias0;
+                const half2 b1 = fma(as_type<half2>((u1 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
+                const half2 b2 = as_type<half2>((v1 & 0x000F000Fu) | 0x64006400u) + bias0;
+                const half2 b3 = fma(as_type<half2>((v1 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
+                const float4 w1lo = float4(half4(b0.x, b0.y, b1.x, b1.y)), w1hi = float4(half4(b2.x, b2.y, b3.x, b3.y));
+                const float s0x = float(sb0.x), s0y = float(sb0.y), s1x = float(sb1.x), s1y = float(sb1.y);
+                #pragma unroll
+                for (int m = 0; m < M_CONST; m++) {
+                    float4 xlo, xhi; dspark_u4_bf16(x4[size_t(m) * K8 + i], xlo, xhi);
+                    const float xs = ((xlo.x + xlo.y) + (xlo.z + xlo.w)) + ((xhi.x + xhi.y) + (xhi.z + xhi.w));
+                    acc0[m] = fma(s0y, xs, fma(s0x, dot(w0lo, xlo) + dot(w0hi, xhi), acc0[m]));
+                    acc1[m] = fma(s1y, xs, fma(s1x, dot(w1lo, xlo) + dot(w1hi, xhi), acc1[m]));
+                }
             }
         }
         const size_t outCols = SILU_MUL ? size_t(N / 2) : size_t(N);
@@ -1184,20 +1212,34 @@ public final class Inkling2DSparkModel: Module {
         const device uint4* x4 = (const device uint4*)x;
         float acc0[M_CONST], acc1[M_CONST];
         for (int m = 0; m < M_CONST; m++) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
-        for (int i = int(lane); i < K / 8; i += 32) {
-            const uint g = uint(i) >> 3, sub = uint(i) & 7u;
-            const float sc0 = float(s0p[g]), sc1 = float(s1p[g]);
-            const uint lo0 = w0p[g * 12u + sub], hi0 = uint(((const device ushort*)(w0p + g * 12u + 8u))[sub]);
-            const uint lo1 = w1p[g * 12u + sub], hi1 = uint(((const device ushort*)(w1p + g * 12u + 8u))[sub]);
-            const half4 w0e = half4(as_type<char4>(((lo0 << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi0 & 0xFFu)));
-            const half4 w0o = half4(as_type<char4>(((lo0 >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi0 >> 8)));
-            const half4 w1e = half4(as_type<char4>(((lo1 << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi1 & 0xFFu)));
-            const half4 w1o = half4(as_type<char4>(((lo1 >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi1 >> 8)));
-            for (int m = 0; m < M_CONST; m++) {
-                float4 x0, x1; dspark_u4_bf16(x4[size_t(m) * (K / 8) + i], x0, x1);
-                const float4 xe = float4(x0.x, x0.z, x1.x, x1.z), xo = float4(x0.y, x0.w, x1.y, x1.w);
-                acc0[m] = fma(sc0, dot(float4(w0e), xe) + dot(float4(w0o), xo), acc0[m]);
-                acc1[m] = fma(sc1, dot(float4(w1e), xe) + dot(float4(w1o), xo), acc1[m]);
+        constexpr int K8 = K / 8;
+        if (int(lane) < K8) {
+            uint gC = lane >> 3, subC = lane & 7u;
+            half sc0C = s0p[gC], sc1C = s1p[gC];
+            uint lo0C = w0p[gC * 12u + subC], hi0C = uint(((const device ushort*)(w0p + gC * 12u + 8u))[subC]);
+            uint lo1C = w1p[gC * 12u + subC], hi1C = uint(((const device ushort*)(w1p + gC * 12u + 8u))[subC]);
+            #pragma clang loop unroll(disable)
+            for (int i = int(lane); i < K8; i += 32) {
+                const float sc0 = float(sc0C), sc1 = float(sc1C);
+                const uint lo0 = lo0C, hi0 = hi0C, lo1 = lo1C, hi1 = hi1C;
+                const int iN = i + 32;
+                if (iN < K8) {
+                    const uint gN = uint(iN) >> 3, subN = uint(iN) & 7u;
+                    sc0C = s0p[gN]; sc1C = s1p[gN];
+                    lo0C = w0p[gN * 12u + subN]; hi0C = uint(((const device ushort*)(w0p + gN * 12u + 8u))[subN]);
+                    lo1C = w1p[gN * 12u + subN]; hi1C = uint(((const device ushort*)(w1p + gN * 12u + 8u))[subN]);
+                }
+                const float4 w0e = float4(as_type<char4>(((lo0 << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi0 & 0xFFu)));
+                const float4 w0o = float4(as_type<char4>(((lo0 >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi0 >> 8)));
+                const float4 w1e = float4(as_type<char4>(((lo1 << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi1 & 0xFFu)));
+                const float4 w1o = float4(as_type<char4>(((lo1 >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi1 >> 8)));
+                #pragma unroll
+                for (int m = 0; m < M_CONST; m++) {
+                    float4 x0, x1; dspark_u4_bf16(x4[size_t(m) * K8 + i], x0, x1);
+                    const float4 xe = float4(x0.x, x0.z, x1.x, x1.z), xo = float4(x0.y, x0.w, x1.y, x1.w);
+                    acc0[m] = fma(sc0, dot(w0e, xe) + dot(w0o, xo), acc0[m]);
+                    acc1[m] = fma(sc1, dot(w1e, xe) + dot(w1o, xo), acc1[m]);
+                }
             }
         }
         const size_t outCols = SILU_MUL ? size_t(N / 2) : size_t(N);
@@ -1308,34 +1350,47 @@ public final class Inkling2DSparkModel: Module {
             const device uint* wTile = wq + (BATCHED ? size_t(layer) * uint(N >> 3) * NG * STRIDE : 0) + size_t(nb >> 3) * NG * STRIDE;
             const device half* sRow = scales + (BATCHED ? size_t(layer) * uint(N) * NG : 0) + size_t(row) * NG;
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (int g = ks; g < int(NG); g += SK) {
-                const float sc = float(sRow[g]);
-                const device uint* gp = wTile + uint(g) * STRIDE;
-                const uint2 lo01 = ((const device uint2*)gp)[tIdx];
-                const uint hi16 = uint(((const device ushort*)(gp + 64u))[tIdx]);
-                simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                #pragma unroll
-                for (int half_ = 0; half_ < 2; half_++) {
-                    const uint lo = (half_ == 0) ? lo01.x : lo01.y;
-                    const uint h = (half_ == 0) ? (hi16 & 0xFFu) : (hi16 >> 8);
-                    const char4 ev = as_type<char4>(((lo << 3) & 0x78787878u) | dspark_q5_hi_expand(h & 0xFu));
-                    const char4 od = as_type<char4>(((lo >> 1) & 0x78787878u) | dspark_q5_hi_expand((h >> 4) & 0xFu));
-                    simdgroup_matrix<bfloat16_t, 8, 8> A0, A1, A2, A3, B0, B1, B2, B3;
-                    A0.thread_elements()[0] = static_cast<bfloat16_t>(ev.x); A0.thread_elements()[1] = static_cast<bfloat16_t>(od.x);
-                    A1.thread_elements()[0] = static_cast<bfloat16_t>(ev.y); A1.thread_elements()[1] = static_cast<bfloat16_t>(od.y);
-                    A2.thread_elements()[0] = static_cast<bfloat16_t>(ev.z); A2.thread_elements()[1] = static_cast<bfloat16_t>(od.z);
-                    A3.thread_elements()[0] = static_cast<bfloat16_t>(ev.w); A3.thread_elements()[1] = static_cast<bfloat16_t>(od.w);
-                    const int kx = (g * 2 + half_) * 32 + (fm / 2) * 8;
-                    const uint4 xu = *((const device uint4*)(xBase + xo0 + kx)), xv = *((const device uint4*)(xBase + xo1 + kx));
-                    B0.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.x >> sh)); B0.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.x >> sh));
-                    B1.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.y >> sh)); B1.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.y >> sh));
-                    B2.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.z >> sh)); B2.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.z >> sh));
-                    B3.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.w >> sh)); B3.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.w >> sh));
-                    simdgroup_multiply_accumulate(part, A0, B0, part); simdgroup_multiply_accumulate(part, A1, B1, part);
-                    simdgroup_multiply_accumulate(part, A2, B2, part); simdgroup_multiply_accumulate(part, A3, B3, part);
+            if (ks < int(NG)) {
+                const device uint* gp0 = wTile + uint(ks) * STRIDE;
+                uint2 loCur = ((const device uint2*)gp0)[tIdx];
+                ushort hiCur = ((const device ushort*)(gp0 + 64u))[tIdx];
+                half scCur = sRow[ks];
+                #pragma clang loop unroll(disable)
+                for (int g = ks; g < int(NG); g += SK) {
+                    const float sc = float(scCur);
+                    const uint2 lo01 = loCur;
+                    const uint hi16 = uint(hiCur);
+                    const int gNext = g + SK;
+                    if (gNext < int(NG)) {
+                        const device uint* gpN = wTile + uint(gNext) * STRIDE;
+                        loCur = ((const device uint2*)gpN)[tIdx];
+                        hiCur = ((const device ushort*)(gpN + 64u))[tIdx];
+                        scCur = sRow[gNext];
+                    }
+                    simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    #pragma unroll
+                    for (int half_ = 0; half_ < 2; half_++) {
+                        const uint lo = (half_ == 0) ? lo01.x : lo01.y;
+                        const uint h = (half_ == 0) ? (hi16 & 0xFFu) : (hi16 >> 8);
+                        const char4 ev = as_type<char4>(((lo << 3) & 0x78787878u) | dspark_q5_hi_expand(h & 0xFu));
+                        const char4 od = as_type<char4>(((lo >> 1) & 0x78787878u) | dspark_q5_hi_expand((h >> 4) & 0xFu));
+                        simdgroup_matrix<bfloat16_t, 8, 8> A0, A1, A2, A3, B0, B1, B2, B3;
+                        A0.thread_elements()[0] = dspark_i8_bf16(ev.x); A0.thread_elements()[1] = dspark_i8_bf16(od.x);
+                        A1.thread_elements()[0] = dspark_i8_bf16(ev.y); A1.thread_elements()[1] = dspark_i8_bf16(od.y);
+                        A2.thread_elements()[0] = dspark_i8_bf16(ev.z); A2.thread_elements()[1] = dspark_i8_bf16(od.z);
+                        A3.thread_elements()[0] = dspark_i8_bf16(ev.w); A3.thread_elements()[1] = dspark_i8_bf16(od.w);
+                        const int kx = (g * 2 + half_) * 32 + (fm / 2) * 8;
+                        const uint4 xu = *((const device uint4*)(xBase + xo0 + kx)), xv = *((const device uint4*)(xBase + xo1 + kx));
+                        B0.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.x >> sh)); B0.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.x >> sh));
+                        B1.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.y >> sh)); B1.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.y >> sh));
+                        B2.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.z >> sh)); B2.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.z >> sh));
+                        B3.thread_elements()[0] = as_type<bfloat16_t>(ushort(xu.w >> sh)); B3.thread_elements()[1] = as_type<bfloat16_t>(ushort(xv.w >> sh));
+                        simdgroup_multiply_accumulate(part, A0, B0, part); simdgroup_multiply_accumulate(part, A1, B1, part);
+                        simdgroup_multiply_accumulate(part, A2, B2, part); simdgroup_multiply_accumulate(part, A3, B3, part);
+                    }
+                    acc.thread_elements()[0] = fma(sc, part.thread_elements()[0], acc.thread_elements()[0]);
+                    acc.thread_elements()[1] = fma(sc, part.thread_elements()[1], acc.thread_elements()[1]);
                 }
-                acc.thread_elements()[0] = fma(sc, part.thread_elements()[0], acc.thread_elements()[0]);
-                acc.thread_elements()[1] = fma(sc, part.thread_elements()[1], acc.thread_elements()[1]);
             }
             if constexpr (SK == 1) {
                 const float v0 = acc.thread_elements()[0], v1 = acc.thread_elements()[1];
@@ -1380,20 +1435,34 @@ public final class Inkling2DSparkModel: Module {
         const device uint4* x4 = (const device uint4*)x;
         float acc0[M_CONST], acc1[M_CONST];
         for (int m = 0; m < M_CONST; m++) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
-        for (int i = int(lane); i < K / 8; i += 32) {
-            const uint g = uint(i) >> 3, sub = uint(i) & 7u;
-            const float sc0 = float(s0p[g]), sc1 = float(s1p[g]);
-            const uint lo0 = w0p[g * 10u + sub], hi0 = uint(((const device uchar*)(w0p + g * 10u + 8u))[sub]);
-            const uint lo1 = w1p[g * 10u + sub], hi1 = uint(((const device uchar*)(w1p + g * 10u + 8u))[sub]);
-            const half4 w0e = half4(as_type<char4>(((lo0 << 3) & 0x78787878u) | dspark_q5_hi_expand(hi0 & 0xFu)));
-            const half4 w0o = half4(as_type<char4>(((lo0 >> 1) & 0x78787878u) | dspark_q5_hi_expand(hi0 >> 4)));
-            const half4 w1e = half4(as_type<char4>(((lo1 << 3) & 0x78787878u) | dspark_q5_hi_expand(hi1 & 0xFu)));
-            const half4 w1o = half4(as_type<char4>(((lo1 >> 1) & 0x78787878u) | dspark_q5_hi_expand(hi1 >> 4)));
-            for (int m = 0; m < M_CONST; m++) {
-                float4 x0, x1; dspark_u4_bf16(x4[size_t(m) * (K / 8) + i], x0, x1);
-                const float4 xe = float4(x0.x, x0.z, x1.x, x1.z), xo = float4(x0.y, x0.w, x1.y, x1.w);
-                acc0[m] = fma(sc0, dot(float4(w0e), xe) + dot(float4(w0o), xo), acc0[m]);
-                acc1[m] = fma(sc1, dot(float4(w1e), xe) + dot(float4(w1o), xo), acc1[m]);
+        constexpr int K8 = K / 8;
+        if (int(lane) < K8) {
+            uint gC = lane >> 3, subC = lane & 7u;
+            half sc0C = s0p[gC], sc1C = s1p[gC];
+            uint lo0C = w0p[gC * 10u + subC], hi0C = uint(((const device uchar*)(w0p + gC * 10u + 8u))[subC]);
+            uint lo1C = w1p[gC * 10u + subC], hi1C = uint(((const device uchar*)(w1p + gC * 10u + 8u))[subC]);
+            #pragma clang loop unroll(disable)
+            for (int i = int(lane); i < K8; i += 32) {
+                const float sc0 = float(sc0C), sc1 = float(sc1C);
+                const uint lo0 = lo0C, hi0 = hi0C, lo1 = lo1C, hi1 = hi1C;
+                const int iN = i + 32;
+                if (iN < K8) {
+                    const uint gN = uint(iN) >> 3, subN = uint(iN) & 7u;
+                    sc0C = s0p[gN]; sc1C = s1p[gN];
+                    lo0C = w0p[gN * 10u + subN]; hi0C = uint(((const device uchar*)(w0p + gN * 10u + 8u))[subN]);
+                    lo1C = w1p[gN * 10u + subN]; hi1C = uint(((const device uchar*)(w1p + gN * 10u + 8u))[subN]);
+                }
+                const float4 w0e = float4(as_type<char4>(((lo0 << 3) & 0x78787878u) | dspark_q5_hi_expand(hi0 & 0xFu)));
+                const float4 w0o = float4(as_type<char4>(((lo0 >> 1) & 0x78787878u) | dspark_q5_hi_expand(hi0 >> 4)));
+                const float4 w1e = float4(as_type<char4>(((lo1 << 3) & 0x78787878u) | dspark_q5_hi_expand(hi1 & 0xFu)));
+                const float4 w1o = float4(as_type<char4>(((lo1 >> 1) & 0x78787878u) | dspark_q5_hi_expand(hi1 >> 4)));
+                #pragma unroll
+                for (int m = 0; m < M_CONST; m++) {
+                    float4 x0, x1; dspark_u4_bf16(x4[size_t(m) * K8 + i], x0, x1);
+                    const float4 xe = float4(x0.x, x0.z, x1.x, x1.z), xo = float4(x0.y, x0.w, x1.y, x1.w);
+                    acc0[m] = fma(sc0, dot(w0e, xe) + dot(w0o, xo), acc0[m]);
+                    acc1[m] = fma(sc1, dot(w1e, xe) + dot(w1o, xo), acc1[m]);
+                }
             }
         }
         const size_t outCols = SILU_MUL ? size_t(N / 2) : size_t(N);
@@ -1948,14 +2017,7 @@ public final class Inkling2DSparkModel: Module {
         ((device uint2*)(out + size_t(tok * uint(QH) + qh) * 128u))[lane] = uint2(dspark_pack2(acc.x, acc.y), dspark_pack2(acc.z, acc.w));
         """, header: metalHeader)
 
-    /// Fused post-verify speculation preamble + 4-way feature mix & RMSNorm (eliminates the
-    /// standalone `specPreambleKernel` dispatch and `accepted` intermediate buffer).
-    private static let specPreambleMixAll4Kernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_spec_preamble_mix_all4",
-        inputNames: ["targets", "drafts", "params", "features", "fuseAlpha", "weightsAll"],
-        outputNames: ["ctxAll", "markovFeat", "seedToken", "position", "meta0", "meta1", "meta2"],
-        source: """
-        constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+    private static let specPreambleMixBody = """
         const bool isM = (tg >= 3u * uint(N));
         uint row;
         if (isM) {
@@ -1975,10 +2037,66 @@ public final class Inkling2DSparkModel: Module {
         float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f); float ss = 0.0f;
         if (tid < D8) { for (int t = 0; t < F; t++) { float4 f0, f1; dspark_u4_bf16(f4[size_t(t) * D8 + tid], f0, f1); const float4 av = float4(al[t]); a0 = fma(f0, av, a0); a1 = fma(f1, av, a1); } ss += dot(a0, a0) + dot(a1, a1); }
         if (tid + 256u < D8) { const uint i1 = tid + 256u; for (int t = 0; t < F; t++) { float4 f0, f1; dspark_u4_bf16(f4[size_t(t) * D8 + i1], f0, f1); const float4 av = float4(al[t]); b0 = fma(f0, av, b0); b1 = fma(f1, av, b1); } ss += dot(b0, b0) + dot(b1, b1); }
-        threadgroup float smem[8]; const float inv = dspark_inv_rms(ss, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, D, as_type<float>(uint(EPS_BITS)), smem);
+        const float inv = dspark_inv_rms(ss, sg, lane, D, as_type<float>(uint(EPS_BITS)), smem);
         if (tid < D8) dspark_write_norm(tid, w4, o4, a0, a1, inv);
         if (tid + 256u < D8) dspark_write_norm(tid + 256u, w4, o4, b0, b1, inv);
-        """, header: metalHeader)
+        """
+
+    /// Fused post-verify speculation preamble + 4-way feature mix & RMSNorm (fallback when embed params absent).
+    private static let specPreambleMixAll4Kernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_spec_preamble_mix_all4",
+        inputNames: ["targets", "drafts", "params", "features", "fuseAlpha", "weightsAll"],
+        outputNames: ["ctxAll", "markovFeat", "seedToken", "position", "meta0", "meta1", "meta2"],
+        source: """
+        constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        threadgroup float smem[8];
+        """ + "\n" + specPreambleMixBody, header: metalHeader)
+
+    /// Fused post-verify speculation preamble + 4-way feature mix & RMSNorm + seed embedding lookup/RMSNorm
+    /// + layer-0 block init (eliminates 3 serial dispatches; separate kernel so embed buffers are always device-space).
+    private static let specPreambleMixAll4EmbedKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_spec_preamble_mix_all4_embed",
+        inputNames: ["targets", "drafts", "params", "features", "fuseAlpha", "weightsAll", "embedWeight", "embedNormW", "maskEmbed", "inputNormW"],
+        outputNames: ["ctxAll", "markovFeat", "seedToken", "position", "meta0", "meta1", "meta2", "blockNormed", "blockResidual"],
+        source: """
+        constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        threadgroup float smem[16];
+        if (tg >= 3u * uint(N) + 1u) {
+            const uint pos = tg - (3u * uint(N) + 1u);
+            device uint4 *r4 = (device uint4*)blockResidual + size_t(pos) * D8, *n4 = (device uint4*)blockNormed + size_t(pos) * D8;
+            const device uint4* inW4 = (const device uint4*)inputNormW;
+            float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f); float ss = 0.0f;
+            if (pos == 0u) {
+                int acc = 0; for (int i = 0; i < K; i++) { if (drafts[i] == targets[i]) acc++; else break; }
+                const int tok = targets[acc] > 0 ? targets[acc] : 0;
+                const device uint4* e4 = (const device uint4*)embedWeight + size_t(tok) * D8;
+                if (tid < D8) { dspark_u4_bf16(e4[tid], a0, a1); ss += dot(a0, a0) + dot(a1, a1); }
+                if (tid + 256u < D8) { dspark_u4_bf16(e4[tid + 256u], b0, b1); ss += dot(b0, b0) + dot(b1, b1); }
+                const float invE = dspark_inv_rms(ss, sg, lane, D, as_type<float>(uint(EMB_EPS_BITS)), smem);
+                float ss2 = 0.0f;
+                if constexpr (EMB_W_F32) {
+                    const device float4* ew4 = (const device float4*)embedNormW;
+                    if (tid < D8) { const uint4 u = dspark_pack8(a0 * invE * ew4[2u * tid], a1 * invE * ew4[2u * tid + 1u]); r4[tid] = u; dspark_u4_bf16(u, a0, a1); ss2 += dot(a0, a0) + dot(a1, a1); }
+                    if (tid + 256u < D8) { const uint i1 = tid + 256u; const uint4 u = dspark_pack8(b0 * invE * ew4[2u * i1], b1 * invE * ew4[2u * i1 + 1u]); r4[i1] = u; dspark_u4_bf16(u, b0, b1); ss2 += dot(b0, b0) + dot(b1, b1); }
+                } else {
+                    const device uint4* ew4 = (const device uint4*)embedNormW;
+                    if (tid < D8) { float4 w0, w1; dspark_u4_bf16(ew4[tid], w0, w1); const uint4 u = dspark_pack8(a0 * invE * w0, a1 * invE * w1); r4[tid] = u; dspark_u4_bf16(u, a0, a1); ss2 += dot(a0, a0) + dot(a1, a1); }
+                    if (tid + 256u < D8) { const uint i1 = tid + 256u; float4 w0, w1; dspark_u4_bf16(ew4[i1], w0, w1); const uint4 u = dspark_pack8(b0 * invE * w0, b1 * invE * w1); r4[i1] = u; dspark_u4_bf16(u, b0, b1); ss2 += dot(b0, b0) + dot(b1, b1); }
+                }
+                ss = ss2;
+            } else {
+                const device uint4* m4 = (const device uint4*)maskEmbed;
+                if (tid < D8) { const uint4 u = m4[tid]; r4[tid] = u; dspark_u4_bf16(u, a0, a1); ss += dot(a0, a0) + dot(a1, a1); }
+                if (tid + 256u < D8) { const uint i1 = tid + 256u; const uint4 u = m4[i1]; r4[i1] = u; dspark_u4_bf16(u, b0, b1); ss += dot(b0, b0) + dot(b1, b1); }
+            }
+            const float invI = dspark_inv_rms(ss, sg, lane, D, as_type<float>(uint(EPS_BITS)), smem + 8);
+            if (tid < D8) dspark_write_norm(tid, inW4, n4, a0, a1, invI);
+            if (tid + 256u < D8) dspark_write_norm(tid + 256u, inW4, n4, b0, b1, invI);
+            return;
+        }
+        """ + "\n" + specPreambleMixBody, header: metalHeader)
 
     private static let ctxKVNormRoPEWrite3Kernel = MLXFast.metalKernel(
         name: "inkling2_dspark_ctx_kv_write3",
@@ -3349,7 +3467,7 @@ public final class Inkling2DSparkModel: Module {
             } else {
                 let sk: Int, nsg: Int
                 if siluMul || q.outFeatures >= 8192 || m >= 32 {
-                    sk = 1; nsg = 4
+                    sk = 1; nsg = 8
                 } else if q.outFeatures >= 4096 {
                     sk = 2; nsg = 2
                 } else if k >= 4096 {
@@ -3814,7 +3932,8 @@ public final class Inkling2DSparkModel: Module {
         anchor: MLXArray, position: Int,
         contexts: [(keys: MLXArray, values: MLXArray, startSlot: Int, ctxLen: Int)],
         activeDepth: Int? = nil, devicePositions: MLXArray? = nil,
-        contextMetas: [MLXArray]? = nil
+        contextMetas: [MLXArray]? = nil,
+        preInit: (h: MLXArray, residual: MLXArray)? = nil
     ) -> MLXArray {
         let c = configuration
         let block = c.blockSize
@@ -3837,7 +3956,7 @@ public final class Inkling2DSparkModel: Module {
             Self.lastLayerTrimEnabled
             ? activeDepth.flatMap { ($0 >= 1 && $0 < block - 1) ? $0 : nil } : nil
         let gqa = c.numAttentionHeads / c.numKeyValueHeads
-        var (h, residual) = initBlockNorm(anchors: anchor)
+        var (h, residual) = preInit ?? initBlockNorm(anchors: anchor)
         var x = residual
         let offsets = devicePositions?.reshaped(1).asType(.int32) ?? MLXArray([Int32(position)])
         for (index, layer) in layers.enumerated() {
@@ -4053,24 +4172,67 @@ public final class Inkling2DSparkModel: Module {
     /// (3 dispatches total for any speculative depth `k`, vs 4 at `d=3` / 8 at `d=4` / 36 unfused).
     func fusedSpecPreambleAndContextKV(
         targets: MLXArray, drafts: MLXArray, features: MLXArray,
-        start: Int, slots: (Int, Int, Int), kBufs: [MLXArray], vBufs: [MLXArray], depth k: Int
-    ) -> (seedToken: MLXArray, position: MLXArray, metas: [MLXArray], markovFeat: MLXArray) {
-        let c = configuration, n = k + 1, eb = Int(eps.bitPattern)
+        start: Int, slots: (Int, Int, Int), kBufs: [MLXArray], vBufs: [MLXArray], depth k: Int,
+        embedParams: (weight: MLXArray, normWeight: MLXArray, eps: Float)? = nil
+    ) -> (
+        seedToken: MLXArray, position: MLXArray, metas: [MLXArray], markovFeat: MLXArray,
+        blockInit: (h: MLXArray, residual: MLXArray)?
+    ) {
+        let c = configuration, n = k + 1, eb = Int(eps.bitPattern), block = c.blockSize
         let params = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
         let locMask = (c.isLocal(layer: 0) ? 1 : 0) | (c.isLocal(layer: 1) ? 2 : 0) | (c.isLocal(layer: 2) ? 4 : 0)
-        let pre = Self.runCached(
-            20, (k << 16) | c.slidingWindowSize, (c.featureCount << 4) | locMask, c.hiddenSize, eb,
-            [targets, drafts, params, features, fuseAlpha!, featureNormAll!]
-        ) {
-            Self.specPreambleMixAll4Kernel.prepare(
-                template: [
-                    ("K", k), ("WIN", c.slidingWindowSize),
-                    ("LOC0", c.isLocal(layer: 0)), ("LOC1", c.isLocal(layer: 1)), ("LOC2", c.isLocal(layer: 2)),
-                    ("F", c.featureCount), ("D", c.hiddenSize), ("N", n), ("EPS_BITS", eb),
-                ],
-                grid: ((3 * n + 1) * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[3, n, c.hiddenSize], [1, c.hiddenSize], [1, 1], [1], [2], [2], [2]],
-                outputDTypes: [.bfloat16, .bfloat16, .int32, .int32, .int32, .int32, .int32])
+        let epValid: (weight: MLXArray, normWeight: MLXArray, eps: Float)? = {
+            guard let ep = embedParams, ep.weight.ndim == 2, ep.weight.dim(1) == c.hiddenSize,
+                ep.weight.dtype == .bfloat16, ep.normWeight.ndim == 1, ep.normWeight.dim(0) == c.hiddenSize,
+                (ep.normWeight.dtype == .bfloat16 || ep.normWeight.dtype == .float32),
+                maskEmbedding.dtype == .bfloat16, layers[0].inputNorm.weight.dtype == .bfloat16
+            else { return nil }
+            return ep
+        }()
+        let pre: [MLXArray]
+        let blockInit: (h: MLXArray, residual: MLXArray)?
+        if let ep = epValid {
+            let embEps = Int(ep.eps.bitPattern), embF32 = (ep.normWeight.dtype == .float32)
+            pre = Self.runCached(
+                35, (k << 16) | c.slidingWindowSize,
+                (c.featureCount << 8) | (block << 4) | (embF32 ? 8 : 0) | locMask,
+                c.hiddenSize, eb ^ (embEps &* 31),
+                [
+                    targets, drafts, params, features, fuseAlpha!, featureNormAll!,
+                    ep.weight, ep.normWeight, maskEmbedding, layers[0].inputNorm.weight,
+                ]
+            ) {
+                Self.specPreambleMixAll4EmbedKernel.prepare(
+                    template: [
+                        ("K", k), ("WIN", c.slidingWindowSize),
+                        ("LOC0", c.isLocal(layer: 0)), ("LOC1", c.isLocal(layer: 1)), ("LOC2", c.isLocal(layer: 2)),
+                        ("F", c.featureCount), ("D", c.hiddenSize), ("N", n), ("EPS_BITS", eb),
+                        ("EMB_EPS_BITS", embEps), ("EMB_W_F32", embF32),
+                    ],
+                    grid: ((3 * n + 1 + block) * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [
+                        [3, n, c.hiddenSize], [1, c.hiddenSize], [1, 1], [1], [2], [2], [2],
+                        [1, block, c.hiddenSize], [1, block, c.hiddenSize],
+                    ],
+                    outputDTypes: [.bfloat16, .bfloat16, .int32, .int32, .int32, .int32, .int32, .bfloat16, .bfloat16])
+            }
+            blockInit = (pre[7], pre[8])
+        } else {
+            pre = Self.runCached(
+                20, (k << 16) | c.slidingWindowSize, (c.featureCount << 4) | locMask, c.hiddenSize, eb,
+                [targets, drafts, params, features, fuseAlpha!, featureNormAll!]
+            ) {
+                Self.specPreambleMixAll4Kernel.prepare(
+                    template: [
+                        ("K", k), ("WIN", c.slidingWindowSize),
+                        ("LOC0", c.isLocal(layer: 0)), ("LOC1", c.isLocal(layer: 1)), ("LOC2", c.isLocal(layer: 2)),
+                        ("F", c.featureCount), ("D", c.hiddenSize), ("N", n), ("EPS_BITS", eb),
+                    ],
+                    grid: ((3 * n + 1) * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[3, n, c.hiddenSize], [1, c.hiddenSize], [1, 1], [1], [2], [2], [2]],
+                    outputDTypes: [.bfloat16, .bfloat16, .int32, .int32, .int32, .int32, .int32])
+            }
+            blockInit = nil
         }
         let kvOutCols = 2 * c.numKeyValueHeads * c.headDim
         let nsg = 2, sk = 2, threads = 32 * sk * nsg
@@ -4111,7 +4273,7 @@ public final class Inkling2DSparkModel: Module {
                 grid: (3 * n * totalH * half, 1, 1), threadGroup: (half, 1, 1),
                 outputShapes: [[2], [2], [2]], outputDTypes: [.int32, .int32, .int32])
         }
-        return (seedToken: pre[2], position: pre[3], metas: mOut, markovFeat: pre[1])
+        return (seedToken: pre[2], position: pre[3], metas: mOut, markovFeat: pre[1], blockInit: blockInit)
     }
 
     /// One recurrence step for every row: returns the new state [B, r] and

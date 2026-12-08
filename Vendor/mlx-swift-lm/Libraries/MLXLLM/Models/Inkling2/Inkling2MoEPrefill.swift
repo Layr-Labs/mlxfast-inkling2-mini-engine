@@ -104,15 +104,67 @@ enum Inkling2MoEPrefill {
     static let c1k64P8Tile = Tile(
         rows: 64, columns: 64, depth: 64, rowGroups: 2, columnGroups: 2, padding: 8,
         singleBuffered: true)
-    /// `DARKBLOOM_INKLING2_MOE_USE_C1K64P8=0` reverts from `c1k64P8Tile` to `adaptiveTile` (default `1`).
+    /// Single-buffered `k128_n32_4x1_p8` tile (`64x32 k128 4x1 pad=8 SB`, `8.7 KiB` TG, 3 TG/core, default UP).
+    static let k128N32P8Tile = Tile(
+        rows: 64, columns: 32, depth: 128, rowGroups: 4, columnGroups: 1, padding: 8,
+        singleBuffered: true)
+    /// Single-buffered `c1k128_p8` tile (`64x64 k128 2x2 pad=8 SB`, `17.4 KiB` TG, `EXACT_W32_2`, default DOWN).
+    static let c1k128P8Tile = Tile(
+        rows: 64, columns: 64, depth: 128, rowGroups: 2, columnGroups: 2, padding: 8,
+        singleBuffered: true)
+    /// `DARKBLOOM_INKLING2_MOE_USE_C1K64P8=0` reverts from `k128` defaults to `adaptiveTile` (default `1`).
     static let useC1k64P8: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_USE_C1K64P8"] != "0"
 
-    /// Selects the tile for a prefill call: honors `tileOverride` and
-    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `c1k64P8Tile` (if requested) or `adaptiveTile`.
+    /// `DARKBLOOM_INKLING2_MOE_WIDE32=0` disables 128-bit `uint4` (32-weight) NVFP4 loads (default `1`).
+    static let wide32Enabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_WIDE32")
+    @TaskLocal static var wide32Override: Bool? = nil
+    static var wide32Active: Bool { wide32Override ?? wide32Enabled }
+
+    /// `DARKBLOOM_INKLING2_MOE_VF1_KK16=1` uses `kk += 16` (`65 GPR`) in `vf == 1` (default `0`).
+    static let vf1KK16Enabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_VF1_KK16"] == "1"
+    @TaskLocal static var vf1KK16Override: Bool? = nil
+    static var vf1KK16Active: Bool { vf1KK16Override ?? vf1KK16Enabled }
+
+    /// Named prefill MoE presets (`DARKBLOOM_INKLING2_MOE_PREFILL_MODE` / `_DOWN_MODE`),
+    /// plus custom `BM,BN,BK,WM,WN,PAD,SB` syntax.
+    static func parseModeTile(_ raw: String?) -> Tile? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !s.isEmpty
+        else { return nil }
+        let t: Tile?
+        switch s {
+        case "base", "c1k64p8":
+            t = c1k64P8Tile
+        case "c1k128p8", "k128_2x2_p8":
+            t = c1k128P8Tile
+        case "k128_2x2_swiz", "c1k128_swiz":
+            t = Tile(rows: 64, columns: 64, depth: 128, rowGroups: 2, columnGroups: 2, padding: 0, singleBuffered: true)
+        case "k128_n32_4x1_p8":
+            t = k128N32P8Tile
+        case "k128_n32_4x1":
+            t = Tile(rows: 64, columns: 32, depth: 128, rowGroups: 4, columnGroups: 1, padding: 0, singleBuffered: true)
+        default:
+            let v = s.split(separator: ",").compactMap { Int($0) }
+            guard v.count == 6 || v.count == 7 else { return nil }
+            t = Tile(
+                rows: v[0], columns: v[1], depth: v[2], rowGroups: v[3], columnGroups: v[4],
+                padding: v[5], singleBuffered: v.count == 7 && v[6] != 0)
+        }
+        guard let tile = t, tile.valid else { return nil }
+        return tile
+    }
+
+    static let envModeTile: Tile? = parseModeTile(
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_MODE"])
+    static let envDownModeTile: Tile? = parseModeTile(
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_DOWN_MODE"])
+
+    /// Selects the tile for a prefill call: honors `tileOverride`, `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`,
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_MODE`, else defaults to `k128N32P8Tile` (with `c1k128P8Tile` for down).
     static func tileFor(rows: Int, topK: Int, experts: Int) -> Tile {
-        if let explicit = tileOverride ?? envTile { return explicit }
-        return useC1k64P8 ? c1k64P8Tile : adaptiveTile
+        if let explicit = tileOverride ?? envTile ?? envModeTile { return explicit }
+        return useC1k64P8 ? k128N32P8Tile : adaptiveTile
     }
 
     /// One expert bank as the kernels read it.
@@ -170,6 +222,21 @@ enum Inkling2MoEPrefill {
         }
     }
 
+    /// Resolves a valid, zero-spill tile depth for a specific projection bank (e.g. stepping
+    /// `BK = 128` down to `BK = 64` when `K % 128 != 0` or on `MXFP8` with `TM >= 2`).
+    static func resolvedBankTile(_ tile: Tile, for bank: Bank) -> Tile? {
+        var t = tile
+        if bank.inputs % t.depth != 0 {
+            guard bank.inputs % 64 == 0 else { return nil }
+            t.depth = 64
+        }
+        let tm = t.rows / (16 * t.rowGroups)
+        if bank.format == .mxfp8 && t.depth >= 128 && tm >= 2 && bank.inputs % 64 == 0 {
+            t.depth = 64
+        }
+        return t.valid ? t : nil
+    }
+
     /// Whether the kernels take `rows` tokens of width `hidden` in `dtype`.
     static func covers(
         rows: Int, hidden: Int, dtype: DType, topK: Int, gateUp: Bank, down: Bank, tile: Tile
@@ -181,8 +248,9 @@ enum Inkling2MoEPrefill {
             && gateUp.format == down.format && gateUp.experts == down.experts
             && gateUp.inputs == hidden && down.outputs == hidden && down.inputs == intermediate
             && gateUp.outputs % 2 == 0 && gateUp.outputs % tile.columns == 0
-            && hidden % tile.columns == 0 && hidden % tile.depth == 0
-            && intermediate % tile.depth == 0 && hidden % 8 == 0
+            && hidden % tile.columns == 0 && hidden % 8 == 0
+            && resolvedBankTile(tile, for: gateUp) != nil
+            && resolvedBankTile(tile, for: down) != nil
             && gateUp.stored(dtype: dtype) && down.stored(dtype: dtype)
     }
 
@@ -310,7 +378,10 @@ enum Inkling2MoEPrefill {
         let experts = gateUp.experts
         let maximumTiles = pairs / tile.rows + min(experts, pairs)
         let downTile: Tile = {
-            if let dt = envDownTile, tileOverride == nil, dt.rows == tile.rows,
+            let explicitDown = envDownTile ?? envDownModeTile
+            let defaultDown: Tile? = (tileOverride == nil && envTile == nil && envModeTile == nil
+                && useC1k64P8 && tile == k128N32P8Tile) ? c1k128P8Tile : nil
+            if let dt = explicitDown ?? defaultDown, tileOverride == nil, dt.rows == tile.rows,
                 covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK, gateUp: gateUp, down: down, tile: dt)
             {
                 return dt
@@ -333,23 +404,28 @@ enum Inkling2MoEPrefill {
         Inkling2Diagnostics.section?("moe-sort", plan)
 
         func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
+            let effTile = resolvedBankTile(useTile, for: bank) ?? useTile
             let (n, k) = (bank.outputs, bank.inputs)
             let table = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
                 && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
+            let useWide32 = wide32Active && bank.format == .nvfp4 && effTile.depth % 32 == 0
+            let useVF1KK16 = vf1KK16Active
+            let baseKind = table ? 5 : (up ? 1 : 2)
+            let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0)
             let key = Key(
-                kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode, n: n, k: k, experts: experts,
-                topK: topK, rows: rows, tile: useTile)
+                kind: baseKind + flags * 8, format: bank.formatCode, n: n, k: k, experts: experts,
+                topK: topK, rows: rows, tile: effTile)
             let launch = launches.launch(key) {
                 gemmKernel.prepare(
                     template: [
                         ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
-                        ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
-                        ("BK", useTile.depth), ("WM", useTile.rowGroups), ("WN", useTile.columnGroups),
-                        ("PAD", useTile.padding), ("SB", useTile.singleBuffered), ("RELAX", true),
-                        ("UP", up), ("TABLE", table),
+                        ("E", experts), ("TOPK", topK), ("BM", effTile.rows), ("BN", effTile.columns),
+                        ("BK", effTile.depth), ("WM", effTile.rowGroups), ("WN", effTile.columnGroups),
+                        ("PAD", effTile.padding), ("SB", effTile.singleBuffered), ("WIDE32", useWide32),
+                        ("VF1_KK16", useVF1KK16), ("RELAX", true), ("UP", up), ("TABLE", table),
                     ],
-                    grid: (n / useTile.columns * useTile.threads, maximumTiles, 1),
-                    threadGroup: (useTile.threads, 1, 1),
+                    grid: (n / effTile.columns * effTile.threads, maximumTiles, 1),
+                    threadGroup: (effTile.threads, 1, 1),
                     outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
             }
             return launch([
@@ -584,8 +660,14 @@ constexpr int LDW = BK + PAD;
 constexpr int UPR = BK / moe::unit_values<FMT>();
 constexpr int UPT = (BN * UPR + NT - 1) / NT;
 constexpr int KB = K / BK;
-constexpr bool EXACT1 = (UPT == 1 && BN * UPR == NT);
-constexpr bool SWIZ = (PAD == 0 && BK == 64 && EXACT1);
+constexpr bool USE_W32 = (WIDE32 && FMT == 1 && (BK % 32 == 0));
+constexpr int WPR = BK / 32;
+constexpr int WPT = USE_W32 ? ((BN * WPR + NT - 1) / NT) : 1;
+constexpr bool EXACT_W32 = (USE_W32 && WPT == 1 && BN * WPR == NT);
+constexpr bool EXACT_W32_2 = (USE_W32 && WPT == 2 && BN * WPR == 2 * NT && (NT % WPR == 0) && ((BN / 2) % 8 == 0));
+constexpr bool EXACT_W32_ANY = EXACT_W32 || EXACT_W32_2;
+constexpr bool EXACT1 = (!USE_W32 && UPT == 1 && BN * UPR == NT);
+constexpr bool SWIZ = (PAD == 0 && (BK % 64 == 0));
 threadgroup T ws[(SB ? 1 : 2) * BN * LDW];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
@@ -606,7 +688,6 @@ const short2 fc = moe::coord(lane);
 // Rows past `count` read the tile's first row; their results are never stored.
 // Empty row simdgroups (vf == 0) skip aoff/acc setup and all NAX MMAs while still
 // participating in cooperative weight dequantization & barriers.
-const device T* xbase = x + fc.x;
 uint aoff[TM * 2];
 vec<float, 8> acc[TM][TN];
 if (vf > 0) {
@@ -618,7 +699,7 @@ if (vf > 0) {
                 const int r = r0 + f * ROW_STRIDE + fc.y + i * 8;
                 const int rr = r < count ? r : 0;
                 const int src = UP ? order[start + rr] / TOPK : start + rr;
-                aoff[f * 2 + i] = uint(src) * uint(K);
+                aoff[f * 2 + i] = uint(src) * uint(K) + uint(fc.x);
             }
             _Pragma("clang loop unroll(full)")
             for (int t = 0; t < TN; t++) acc[f][t] = 0.0f;
@@ -626,18 +707,40 @@ if (vf > 0) {
     }
 }
 const device uchar* wb = (const device uchar*)w;
-moe::wunit_t<FMT> u[UPT];
-const int wrow = EXACT1 ? (int(tid) / UPR) : 0;
-const int wc = EXACT1 ? (int(tid) % UPR) : 0;
+moe::wunit_t<FMT> u[USE_W32 ? 1 : UPT];
+moe::wunit32_t u32[WPT];
+const int wrow = EXACT_W32_ANY ? (int(tid) / WPR) : (EXACT1 ? (int(tid) / UPR) : 0);
+const int wc = EXACT_W32_ANY ? (int(tid) % WPR) : (EXACT1 ? (int(tid) % UPR) : 0);
 const size_t grow1 = size_t(expert) * N + size_t(n0 + wrow);
-const device uchar* wp_base = FMT == 1 ? (wb + grow1 * (K / 2) + size_t(wc * 8))
-    : (FMT == 2 ? (wb + grow1 * K + size_t(wc * 16)) : (wb + (grow1 * K + size_t(wc * 8)) * 2));
-const device uchar* scp_base = FMT == 1 ? (sc + grow1 * (K / 16) + size_t(wc))
-    : (FMT == 2 ? (sc + grow1 * (K / 32) + size_t((wc * 16) / 32)) : sc);
-const int ws_off = SWIZ
-    ? ((wrow << 3) | ((wc * 2) ^ (((wrow & 3) << 1) | ((wrow >> 2) & 1))))
+const device uchar* wp_base = EXACT_W32_ANY ? (wb + grow1 * (K / 2) + size_t(wc * 16))
+    : (FMT == 1 ? (wb + grow1 * (K / 2) + size_t(wc * 8))
+    : (FMT == 2 ? (wb + grow1 * K + size_t(wc * 16)) : (wb + (grow1 * K + size_t(wc * 8)) * 2)));
+const device uchar* scp_base = EXACT_W32_ANY ? (sc + grow1 * (K / 16) + size_t(wc * 2))
+    : (FMT == 1 ? (sc + grow1 * (K / 16) + size_t(wc))
+    : (FMT == 2 ? (sc + grow1 * (K / 32) + size_t((wc * 16) / 32)) : sc));
+constexpr size_t W_HALF_STRIDE = size_t(BN / 2) * size_t(K / 2);
+constexpr size_t SC_HALF_STRIDE = size_t(BN / 2) * size_t(K / 16);
+constexpr int WS_HALF_STRIDE = SWIZ ? ((BN / 2) * (BK / 8)) : ((BN / 2) * LDW);
+const int sw_w = ((wrow & 3) << 1) | ((wrow >> 2) & 1);
+const int ws_off32 = SWIZ ? (wrow * (BK / 8) + ((wc * 4) ^ sw_w)) : (wrow * LDW + wc * 32);
+const int ws_off = (SWIZ && EXACT1)
+    ? (wrow * (BK / 8) + ((wc * 2) ^ sw_w))
     : (wrow * LDW + wc * moe::unit_values<FMT>());
-if constexpr (SWIZ) {
+if constexpr (EXACT_W32) {
+    u32[0].d = *(const device uint4*)(wp_base);
+    u32[0].s = *(const device ushort*)(scp_base);
+    moe::store32_off<T, SWIZ>(ws, ws_off32, u32[0]);
+} else if constexpr (EXACT_W32_2) {
+    u32[0].d = *(const device uint4*)(wp_base);
+    u32[0].s = *(const device ushort*)(scp_base);
+    u32[1].d = *(const device uint4*)(wp_base + W_HALF_STRIDE);
+    u32[1].s = *(const device ushort*)(scp_base + SC_HALF_STRIDE);
+    moe::store32_off<T, SWIZ>(ws, ws_off32, u32[0]);
+    moe::store32_off<T, SWIZ>(ws, ws_off32 + WS_HALF_STRIDE, u32[1]);
+} else if constexpr (USE_W32) {
+    moe::fetch32_at<BN, BK, NT, N, K, WPT>(u32, wb, sc, expert, n0, 0, tid);
+    moe::store32<T, BN, BK, LDW, NT, WPT, SWIZ>(ws, u32, tid);
+} else if constexpr (SWIZ && EXACT1) {
     moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
     threadgroup uint4* ws_u4 = (threadgroup uint4*)ws;
     moe::store_one<T, FMT>(ws_u4 + ws_off, ws_u4 + (ws_off ^ 1), u[0]);
@@ -645,24 +748,44 @@ if constexpr (SWIZ) {
     moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
     threadgroup uint4* dst = (threadgroup uint4*)(ws + ws_off);
     moe::store_one<T, FMT>(dst, dst + 1, u[0]);
+} else if constexpr (SWIZ) {
+    moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
+    moe::store_swiz<T, FMT, BN, BK, NT, UPT>(ws, u, tid);
 } else {
     moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
     moe::store<T, FMT, BN, BK, LDW, NT, UPT>(ws, u, tid);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int wp_sg = SWIZ
-    ? (((sn * SN + int(fc.y)) << 6) | (int(fc.x) ^ (((int(fc.y) & 3) << 4) | (((int(fc.y) >> 2) & 1) << 3))))
-    : ((sn * SN + fc.y) * LDW + fc.x);
+const int wp_row = (sn * SN + int(fc.y)) * LDW;
+const int wp_base_off = SWIZ ? wp_row : (wp_row + int(fc.x));
+const int k_swiz = SWIZ
+    ? (int(fc.x) ^ (((int(fc.y) & 3) << 4) | (((int(fc.y) >> 2) & 1) << 3)))
+    : 0;
 for (int kb = 0; kb < KB; kb++) {
     const threadgroup T* cur = SB ? ws : (ws + (kb & 1) * (BN * LDW));
     threadgroup T* nxt = SB ? ws : (ws + ((kb + 1) & 1) * (BN * LDW));
     const bool more = kb + 1 < KB;
     if (more) {
-        if constexpr (EXACT1) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
-        else moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
+        if constexpr (EXACT_W32) {
+            u32[0].d = *(const device uint4*)(wp_base + size_t((kb + 1) * (BK / 2)));
+            u32[0].s = *(const device ushort*)(scp_base + size_t((kb + 1) * (BK / 16)));
+        } else if constexpr (EXACT_W32_2) {
+            const device uchar* wpk = wp_base + size_t((kb + 1) * (BK / 2));
+            const device uchar* scpk = scp_base + size_t((kb + 1) * (BK / 16));
+            u32[0].d = *(const device uint4*)(wpk);
+            u32[0].s = *(const device ushort*)(scpk);
+            u32[1].d = *(const device uint4*)(wpk + W_HALF_STRIDE);
+            u32[1].s = *(const device ushort*)(scpk + SC_HALF_STRIDE);
+        } else if constexpr (USE_W32) {
+            moe::fetch32_at<BN, BK, NT, N, K, WPT>(u32, wb, sc, expert, n0, kb + 1, tid);
+        } else if constexpr (EXACT1) {
+            moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
+        } else {
+            moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
+        }
     }
     const uint k0 = uint(kb * BK);
-    if (vf == 1 && (BK % 32 == 0)) {
+    if (!VF1_KK16 && vf == 1 && (BK % 32 == 0)) {
         _Pragma("clang loop unroll(disable)")
         for (int kk = 0; kk < BK; kk += 32) {
             vec<T, 8> a[2];
@@ -670,15 +793,15 @@ for (int kb = 0; kb < KB; kb++) {
             for (int h = 0; h < 2; h++) {
                 _Pragma("clang loop unroll(full)")
                 for (int i = 0; i < 2; i++) {
-                    const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[i] + k0 + uint(kk + h * 16));
+                    const vec<T, 4> v = *(const device vec<T, 4>*)(x + (aoff[i] + k0 + uint(kk + h * 16)));
                     _Pragma("clang loop unroll(full)")
                     for (int j = 0; j < 4; j++) a[h][i * 4 + j] = v[j];
                 }
             }
             if constexpr (TN == 2) {
                 vec<T, 8> b[2][2];
-                const threadgroup T* w0 = SWIZ ? (cur + (wp_sg ^ kk)) : (cur + wp_sg + kk);
-                const threadgroup T* w1 = SWIZ ? (cur + (wp_sg ^ (kk + 16))) : (w0 + 16);
+                const threadgroup T* w0 = SWIZ ? (cur + wp_base_off + (kk ^ k_swiz)) : (cur + wp_base_off + kk);
+                const threadgroup T* w1 = SWIZ ? (cur + wp_base_off + ((kk + 16) ^ k_swiz)) : (w0 + 16);
                 _Pragma("clang loop unroll(full)")
                 for (int t = 0; t < 2; t++) {
                     _Pragma("clang loop unroll(full)")
@@ -697,7 +820,8 @@ for (int kb = 0; kb < KB; kb++) {
             } else {
                 _Pragma("clang loop unroll(full)")
                 for (int h = 0; h < 2; h++) {
-                    const threadgroup T* wbase = SWIZ ? (cur + (wp_sg ^ (kk + h * 16))) : (cur + wp_sg + kk + h * 16);
+                    const int kh = kk + h * 16;
+                    const threadgroup T* wbase = SWIZ ? (cur + wp_base_off + (kh ^ k_swiz)) : (cur + wp_base_off + kh);
                     _Pragma("clang loop unroll(full)")
                     for (int t = 0; t < TN; t += 2) {
                         vec<T, 8> b0, b1;
@@ -723,12 +847,12 @@ for (int kb = 0; kb < KB; kb++) {
             for (int f = 0; f < TM; f++) {
                 _Pragma("clang loop unroll(full)")
                 for (int i = 0; i < 2; i++) {
-                    const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0 + uint(kk));
+                    const vec<T, 4> v = *(const device vec<T, 4>*)(x + (aoff[f * 2 + i] + k0 + uint(kk)));
                     _Pragma("clang loop unroll(full)")
                     for (int j = 0; j < 4; j++) a[f][i * 4 + j] = v[j];
                 }
             }
-            const threadgroup T* wbase = SWIZ ? (cur + (wp_sg ^ kk)) : (cur + wp_sg + kk);
+            const threadgroup T* wbase = SWIZ ? (cur + wp_base_off + (kk ^ k_swiz)) : (cur + wp_base_off + kk);
             _Pragma("clang loop unroll(full)")
             for (int t = 0; t < TN; t += 2) {
                 vec<T, 8> b0, b1;
@@ -748,7 +872,7 @@ for (int kb = 0; kb < KB; kb++) {
             }
         }
     } else if (vf > 0) {
-        if constexpr (TM > 2 || (BK % 32 != 0)) {
+        if constexpr (TM > 2 || VF1_KK16 || (BK % 32 != 0)) {
             _Pragma("clang loop unroll(disable)")
             for (int kk = 0; kk < BK; kk += 16) {
                 vec<T, 8> a[TM];
@@ -757,13 +881,13 @@ for (int kb = 0; kb < KB; kb++) {
                     if (f < vf) {
                         _Pragma("clang loop unroll(full)")
                         for (int i = 0; i < 2; i++) {
-                            const vec<T, 4> v = *(const device vec<T, 4>*)(xbase + aoff[f * 2 + i] + k0 + uint(kk));
+                            const vec<T, 4> v = *(const device vec<T, 4>*)(x + (aoff[f * 2 + i] + k0 + uint(kk)));
                             _Pragma("clang loop unroll(full)")
                             for (int j = 0; j < 4; j++) a[f][i * 4 + j] = v[j];
                         }
                     }
                 }
-                const threadgroup T* wbase = SWIZ ? (cur + (wp_sg ^ kk)) : (cur + wp_sg + kk);
+                const threadgroup T* wbase = SWIZ ? (cur + wp_base_off + (kk ^ k_swiz)) : (cur + wp_base_off + kk);
                 _Pragma("clang loop unroll(full)")
                 for (int t = 0; t < TN; t += 2) {
                     vec<T, 8> b0, b1;
@@ -786,12 +910,21 @@ for (int kb = 0; kb < KB; kb++) {
     }
     if (more) {
         if constexpr (SB) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (SWIZ) {
+        if constexpr (EXACT_W32) {
+            moe::store32_off<T, SWIZ>(nxt, ws_off32, u32[0]);
+        } else if constexpr (EXACT_W32_2) {
+            moe::store32_off<T, SWIZ>(nxt, ws_off32, u32[0]);
+            moe::store32_off<T, SWIZ>(nxt, ws_off32 + WS_HALF_STRIDE, u32[1]);
+        } else if constexpr (USE_W32) {
+            moe::store32<T, BN, BK, LDW, NT, WPT, SWIZ>(nxt, u32, tid);
+        } else if constexpr (SWIZ && EXACT1) {
             threadgroup uint4* nxt_u4 = (threadgroup uint4*)nxt;
             moe::store_one<T, FMT>(nxt_u4 + ws_off, nxt_u4 + (ws_off ^ 1), u[0]);
         } else if constexpr (EXACT1) {
             threadgroup uint4* dst = (threadgroup uint4*)(nxt + ws_off);
             moe::store_one<T, FMT>(dst, dst + 1, u[0]);
+        } else if constexpr (SWIZ) {
+            moe::store_swiz<T, FMT, BN, BK, NT, UPT>(nxt, u, tid);
         } else {
             moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
         }
@@ -799,6 +932,7 @@ for (int kb = 0; kb < KB; kb++) {
     }
 }
 if (vf == 0) return;
+const short2 efc = moe::coord(lane);
 const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
 const float gc = UP && !TABLE ? caps[0] : 1.0f;
 const float uc = UP && !TABLE ? caps[1] : 1.0f;
@@ -807,13 +941,13 @@ for (int f = 0; f < TM; f++) {
     if (f >= vf) continue;
     _Pragma("clang loop unroll(disable)")
     for (int i = 0; i < 2; i++) {
-        const int r = r0 + f * ROW_STRIDE + fc.y + i * 8;
+        const int r = r0 + f * ROW_STRIDE + efc.y + i * 8;
         if (r >= count) continue;
         if constexpr (UP) {
             device T* orow = out + size_t(start + r) * (N / 2);
             _Pragma("clang loop unroll(full)")
             for (int t = 0; t < TN; t++) {
-                const int n = n0 + sn * SN + t * 16 + fc.x;
+                const int n = n0 + sn * SN + t * 16 + efc.x;
                 const T g0 = static_cast<T>(acc[f][t][i * 4 + 0] * inv);
                 const T u0 = static_cast<T>(acc[f][t][i * 4 + 1] * inv);
                 const T g1 = static_cast<T>(acc[f][t][i * 4 + 2] * inv);
@@ -832,7 +966,7 @@ for (int f = 0; f < TM; f++) {
             device T* orow = out + size_t(start + r) * N;
             _Pragma("clang loop unroll(full)")
             for (int t = 0; t < TN; t++) {
-                const int n = n0 + sn * SN + t * 16 + fc.x;
+                const int n = n0 + sn * SN + t * 16 + efc.x;
                 vec<T, 4> o;
                 _Pragma("clang loop unroll(full)")
                 for (int j = 0; j < 4; j++) o[j] = static_cast<T>(acc[f][t][i * 4 + j] * inv);
@@ -1070,12 +1204,6 @@ inline float e4m3(uint b) {
     return (b & 0x80u) != 0u ? -v : v;
 }
 
-// Two E2M1 nibbles in the low nibble of each 16-bit half of t, as FP32 pairs times 2^-14 (exact).
-inline float2 e2m1_pair(uint t) {
-    const uint h = ((t & 0x00080008u) << 12) | ((t & 0x00070007u) << 9);
-    return float2(as_type<half2>(h));
-}
-
 // Two E4M3 bytes in the low byte of each 16-bit half of t, as FP32 pairs times 2^-8 (exact; no NaN codes).
 inline float2 e4m3_pair(uint t) {
     const uint h = ((t & 0x007F007Fu) << 7) | ((t & 0x00800080u) << 8);
@@ -1085,6 +1213,15 @@ inline float2 e4m3_pair(uint t) {
 // Two bf16 values (exact products) packed little end first.
 inline uint pack2(float lo, float hi) {
     return (as_type<uint>(hi) & 0xFFFF0000u) | (as_type<uint>(lo) >> 16);
+}
+
+// Dequantize 8 NVFP4 nibbles in `w` scaled by pre-multiplied `s14` into 4 packed bf16 pairs (exact).
+inline uint4 dequant8_nvfp4(uint w, float s14) {
+    const float2 a0 = float2(as_type<half2>(((w & 0x00080008u) << 12) | ((w & 0x00070007u) << 9))) * s14;
+    const float2 a1 = float2(as_type<half2>(((w & 0x00800080u) << 8)  | ((w & 0x00700070u) << 5))) * s14;
+    const float2 a2 = float2(as_type<half2>(((w & 0x08000800u) << 4)  | ((w & 0x07000700u) << 1))) * s14;
+    const float2 a3 = float2(as_type<half2>((w & 0x80008000u)         | ((w & 0x70007000u) >> 3))) * s14;
+    return uint4(pack2(a0.x, a1.x), pack2(a2.x, a3.x), pack2(a0.y, a1.y), pack2(a2.y, a3.y));
 }
 
 // One unit of a weight tile: NVFP4 16 values (8 bytes + E4M3 scale), MXFP8 16 values
@@ -1139,22 +1276,8 @@ inline void store_one(threadgroup uint4* dst0, threadgroup uint4* dst1, thread c
     if constexpr (FMT == 1) {
         const uint sb = u.s;
         const float s14 = float(as_type<half>(ushort(((sb & 0x7Fu) << 7) | ((sb & 0x80u) << 8)))) * 4194304.0f;
-        const uint w0 = u.d.x;
-        {
-            const float2 a0 = e2m1_pair(w0) * s14;
-            const float2 a1 = e2m1_pair(w0 >> 4) * s14;
-            const float2 a2 = e2m1_pair(w0 >> 8) * s14;
-            const float2 a3 = e2m1_pair(w0 >> 12) * s14;
-            *dst0 = uint4(pack2(a0.x, a1.x), pack2(a2.x, a3.x), pack2(a0.y, a1.y), pack2(a2.y, a3.y));
-        }
-        const uint w1 = u.d.y;
-        {
-            const float2 b0 = e2m1_pair(w1) * s14;
-            const float2 b1 = e2m1_pair(w1 >> 4) * s14;
-            const float2 b2 = e2m1_pair(w1 >> 8) * s14;
-            const float2 b3 = e2m1_pair(w1 >> 12) * s14;
-            *dst1 = uint4(pack2(b0.x, b1.x), pack2(b2.x, b3.x), pack2(b0.y, b1.y), pack2(b2.y, b3.y));
-        }
+        *dst0 = dequant8_nvfp4(u.d.x, s14);
+        *dst1 = dequant8_nvfp4(u.d.y, s14);
     } else if constexpr (FMT == 2) {
         const uint sb = u.s;
         const float pre = sb < 247u ? 1.0f : 256.0f;
@@ -1189,6 +1312,86 @@ inline void store(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
         const int c = q % UPR;
         threadgroup uint4* dst = (threadgroup uint4*)(ws + row * LDW + c * unit_values<FMT>());
         store_one<T, FMT>(dst, dst + 1, u[j]);
+    }
+}
+
+// Wide 32-value NVFP4 unit: one coalesced 128-bit uint4 (32 weights) + one 16-bit ushort (2 scales).
+struct wunit32_t { uint4 d; ushort s; };
+
+template <typename T, bool SWIZ>
+inline void store32_off(threadgroup T* ws, int off, thread const wunit32_t& u) {
+    const uint sb2 = uint(u.s & 0xFFu) | (uint(u.s >> 8) << 16);
+    const uint sh2 = ((sb2 & 0x007F007Fu) << 7) | ((sb2 & 0x00800080u) << 8);
+    const float2 s14 = float2(as_type<half2>(sh2)) * 4194304.0f;
+    if constexpr (SWIZ) {
+        threadgroup uint4* ws_u4 = (threadgroup uint4*)ws;
+        ws_u4[off]     = dequant8_nvfp4(u.d.x, s14.x);
+        ws_u4[off ^ 1] = dequant8_nvfp4(u.d.y, s14.x);
+        ws_u4[off ^ 2] = dequant8_nvfp4(u.d.z, s14.y);
+        ws_u4[off ^ 3] = dequant8_nvfp4(u.d.w, s14.y);
+    } else {
+        threadgroup uint4* dst = (threadgroup uint4*)(ws + off);
+        dst[0] = dequant8_nvfp4(u.d.x, s14.x);
+        dst[1] = dequant8_nvfp4(u.d.y, s14.x);
+        dst[2] = dequant8_nvfp4(u.d.z, s14.y);
+        dst[3] = dequant8_nvfp4(u.d.w, s14.y);
+    }
+}
+
+template <int BN, int BK, int NT, int N, int K, int WPT>
+inline void fetch32_at(
+    thread wunit32_t* u, const device uchar* w, const device uchar* sc,
+    int expert, int n0, int kb, uint tid) {
+    constexpr int WPR = BK / 32;
+    const int k0 = kb * BK;
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < WPT; j++) {
+        const int q = int(tid) + j * NT;
+        if ((BN * WPR) % NT != 0 && q >= BN * WPR) break;
+        const int row = q / WPR;
+        const int c = q % WPR;
+        const size_t grow = size_t(expert) * N + size_t(n0 + row);
+        u[j].d = *(const device uint4*)(w + grow * size_t(K / 2) + size_t(k0 / 2 + c * 16));
+        u[j].s = *(const device ushort*)(sc + grow * size_t(K / 16) + size_t(k0 / 16 + c * 2));
+    }
+}
+
+template <typename T, int BN, int BK, int LDW, int NT, int WPT, bool SWIZ>
+inline void store32(threadgroup T* ws, thread const wunit32_t* u, uint tid) {
+    constexpr int WPR = BK / 32;
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < WPT; j++) {
+        const int q = int(tid) + j * NT;
+        if ((BN * WPR) % NT != 0 && q >= BN * WPR) break;
+        const int row = q / WPR;
+        const int c = q % WPR;
+        if constexpr (SWIZ) {
+            const int sw = ((row & 3) << 1) | ((row >> 2) & 1);
+            store32_off<T, true>(ws, row * (BK / 8) + ((c * 4) ^ sw), u[j]);
+        } else {
+            store32_off<T, false>(ws, row * LDW + c * 32, u[j]);
+        }
+    }
+}
+
+template <typename T, int FMT, int BN, int BK, int NT, int UPT>
+inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
+    constexpr int UPR = BK / unit_values<FMT>();
+    threadgroup uint4* ws_u4 = (threadgroup uint4*)ws;
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < UPT; j++) {
+        const int q = int(tid) + j * NT;
+        if ((BN * UPR) % NT != 0 && q >= BN * UPR) break;
+        const int row = q / UPR;
+        const int c = q % UPR;
+        const int sw = ((row & 3) << 1) | ((row >> 2) & 1);
+        const int rBase = row * (BK / 8);
+        if constexpr (FMT == 0) {
+            store_one<T, 0>(ws_u4 + rBase + (c ^ sw), ws_u4 + rBase + (c ^ sw), u[j]);
+        } else {
+            const int c0 = c * 2;
+            store_one<T, FMT>(ws_u4 + rBase + (c0 ^ sw), ws_u4 + rBase + ((c0 ^ sw) ^ 1), u[j]);
+        }
     }
 }
 }  // namespace moe
