@@ -1189,6 +1189,8 @@ public final class Inkling2DSparkModel: Module {
         source: """
         constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
         const bool isM = (tg >= 3u * uint(N)); const uint ai = isM ? 3u : (tg / uint(N)), row = isM ? uint(accepted[0]) : (tg % uint(N));
+        // Rejected rows feed only KV slots the write kernel skips; zeroed so the batched GEMV never reads stale bits.
+        if (!isM && row > uint(accepted[0])) { for (uint j = tid; j < D8; j += 256u) ((device uint4*)ctxAll)[size_t(tg) * D8 + j] = uint4(0u); return; }
         const device uint4 *f4 = (const device uint4*)features + size_t(row) * uint(F) * D8, *w4 = (const device uint4*)weightsAll + size_t(ai) * D8;
         const device float* al = fuseAlpha + size_t(ai) * uint(F);
         device uint4* o4 = isM ? (device uint4*)markovFeat : ((device uint4*)ctxAll + size_t(tg) * D8);
@@ -1202,13 +1204,15 @@ public final class Inkling2DSparkModel: Module {
 
     private static let ctxKVNormRoPEWrite3Kernel = MLXFast.metalKernel(
         name: "inkling2_dspark_ctx_kv_write3",
-        inputNames: ["kvAll", "kNormAll", "freqs", "params", "mIn0", "mIn1", "mIn2", "k0", "v0", "k1", "v1", "k2", "v2"],
+        inputNames: ["kvAll", "kNormAll", "freqs", "params", "mIn0", "mIn1", "mIn2", "k0", "v0", "k1", "v1", "k2", "v2", "accepted"],
         outputNames: ["mOut0", "mOut1", "mOut2"],
         source: """
         constexpr uint HALF = uint(HD / 2), TOTAL_H = uint(2 * KVH);
         const uint N = uint(kvAll_shape[1]), tg = threadgroup_position_in_grid.x, i = thread_index_in_threadgroup;
         if (tg == 0u && i < 2u) { mOut0[i] = mIn0[i]; mOut1[i] = mIn1[i]; mOut2[i] = mIn2[i]; }
         const uint pl = N * TOTAL_H, layer = tg / pl, ltg = tg % pl, head = ltg % TOTAL_H, tok = ltg / TOTAL_H;
+        // Slots past the accepted count lie beyond the context length and are rewritten before any read.
+        if (tok > uint(accepted[0])) return;
         const int startPos = params[0], slot = params[1 + layer];
         const uint cap = uint(layer == 0u ? k0_shape[2] : (layer == 1u ? k1_shape[2] : k2_shape[2]));
         device bfloat16_t *kDst = layer == 0u ? k0 : (layer == 1u ? k1 : k2), *vDst = layer == 0u ? v0 : (layer == 1u ? v1 : v2);
@@ -2401,7 +2405,7 @@ public final class Inkling2DSparkModel: Module {
         let half = c.headDim / 2, totalH = 2 * c.numKeyValueHeads
         let mOut = Self.runCached(22, n, c.numKeyValueHeads, c.headDim, eb, [
             kvAll, kNormCtxAll!, ropeFrequencies!, params, pre[3], pre[4], pre[5],
-            kBufs[0], vBufs[0], kBufs[1], vBufs[1], kBufs[2], vBufs[2],
+            kBufs[0], vBufs[0], kBufs[1], vBufs[1], kBufs[2], vBufs[2], pre[0],
         ]) {
             Self.ctxKVNormRoPEWrite3Kernel.prepare(
                 template: [("KVH", c.numKeyValueHeads), ("HD", c.headDim), ("EPS_BITS", eb)],

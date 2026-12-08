@@ -286,6 +286,21 @@ public enum Inkling2PagedAttention {
                 return (c, w)
             }
         }
+
+        private var live: (base: MLXArray, rows: MLXArray, info: MLXArray)?
+
+        /// `rowInfo` with column 7 set to a batch-1 verify graph's live-row count. Plans
+        /// share a workspace, so the cache matches both arrays by identity (held here so
+        /// a later array cannot reuse either address).
+        func rowInfo(_ rowInfo: MLXArray, liveRows: MLXArray) -> MLXArray {
+            lock.withLock {
+                if let live, live.base === rowInfo, live.rows === liveRows { return live.info }
+                let info = concatenated(
+                    [rowInfo[0..., ..<7], liveRows.reshaped([1, 1]).asType(.int32)], axis: 1)
+                live = (rowInfo, liveRows, info)
+                return info
+            }
+        }
     }
 
     public struct Output {
@@ -406,6 +421,11 @@ public enum Inkling2PagedAttention {
         var splitQPT = queriesPerThreadgroup(
             split: true, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size,
             simdgroupsPerBlock: psub)
+        let liveRows = kernel == .prefill ? nil : Inkling2RowSkip.liveRows(batch: b, rows: l)
+        // The live-row count rides in `rowinfo` column 7: a new buffer would pass Metal's
+        // 31 slots in the bucketed and wide-segment kernels.
+        let rowInfo = liveRows.map { plan.workspace.rowInfo(plan.rowInfo, liveRows: $0) }
+            ?? plan.rowInfo
         if case .segmentBuckets(let buckets) = cache.storage {
             precondition(
                 l <= splitMaximumQueries && kernel != .prefill && kernel != .sequential,
@@ -416,8 +436,9 @@ public enum Inkling2PagedAttention {
                 variant: Variant(
                     dtype: dtype, headDim: headDim, gqa: gqa, qpt: splitQPT, storageBindings: 0,
                     tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
-                    write: write, psub: psub),
-                kvHeads: kvHeads, queryHeads: queryHeads, b: b, l: l, stream: stream)
+                    write: write, psub: psub, rowLimit: liveRows != nil),
+                rowInfo: rowInfo, kvHeads: kvHeads, queryHeads: queryHeads, b: b, l: l,
+                stream: stream)
         }
         var fusedStates =
             b * kvHeads * ((l + splitQPT - 1) / splitQPT) * splitQPT * gqa * plan.maxPartitions
@@ -498,7 +519,7 @@ public enum Inkling2PagedAttention {
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
-            write: write, psub: passPSUB)
+            write: write, psub: passPSUB, rowLimit: liveRows != nil && pass != .prefill)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -516,7 +537,7 @@ public enum Inkling2PagedAttention {
             }
             let outputs = launch(
                 [queries, relativeStates, proj, sinks, newKeys, newValues] + storageInputs + [
-                    cache.tables, plan.rowInfo, cache.writeFence, counters, states,
+                    cache.tables, rowInfo, cache.writeFence, counters, states,
                 ], stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
@@ -539,7 +560,7 @@ public enum Inkling2PagedAttention {
                     contiguous(newKeys, stream: stream),
                     contiguous(newValues, stream: stream),
                 ] + storageInputs + [
-                    cache.tables, plan.rowInfo, cache.writeFence,
+                    cache.tables, rowInfo, cache.writeFence,
                 ], stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
@@ -562,7 +583,7 @@ public enum Inkling2PagedAttention {
                     contiguous(newKeys, stream: stream),
                     contiguous(newValues, stream: stream),
                 ] + storageInputs + [
-                    cache.tables, plan.rowInfo, cache.writeFence,
+                    cache.tables, rowInfo, cache.writeFence,
                 ], stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
@@ -579,7 +600,7 @@ public enum Inkling2PagedAttention {
         }
         let parts = split(
             [queries, relativeStates, proj, newKeys, newValues] + storageInputs + [
-                cache.tables, plan.rowInfo, cache.writeFence,
+                cache.tables, rowInfo, cache.writeFence,
             ], stream: stream)
         let merge = launches.launch(
             .init(
@@ -591,7 +612,7 @@ public enum Inkling2PagedAttention {
                 grid: (queryHeads * 32, l, b), threadGroup: (32, 1, 1),
                 outputShapes: [[b, l, queryHeads * headDim]], outputDTypes: [dtype])
         }
-        let output = merge([parts[0], plan.rowInfo, sinks], stream: stream)
+        let output = merge([parts[0], rowInfo, sinks], stream: stream)
         return Output(output: output[0], writeFence: parts[1])
     }
 
@@ -634,8 +655,8 @@ public enum Inkling2PagedAttention {
     static func attendBuckets(
         _ buckets: [PagedKV.SegmentBucket], queries: MLXArray, relativeStates: MLXArray,
         proj: MLXArray, sinks: MLXArray, newKeys: MLXArray, newValues: MLXArray, cache: PagedKV,
-        plan: Plan, variant base: Variant, kvHeads: Int, queryHeads: Int, b: Int, l: Int,
-        stream: StreamOrDevice
+        plan: Plan, variant base: Variant, rowInfo: MLXArray, kvHeads: Int, queryHeads: Int,
+        b: Int, l: Int, stream: StreamOrDevice
     ) -> Output {
         let dtype = base.dtype
         let headDim = base.headDim
@@ -657,7 +678,8 @@ public enum Inkling2PagedAttention {
             let variant = Variant(
                 dtype: dtype, headDim: headDim, gqa: base.gqa, qpt: base.qpt,
                 storageBindings: bindings, tokenMajor: base.tokenMajor, extent: base.extent,
-                relativeWidth: base.relativeWidth, write: base.write, psub: base.psub)
+                relativeWidth: base.relativeWidth, write: base.write, psub: base.psub,
+                rowLimit: base.rowLimit)
             let pass: Pass = partials == nil ? .splitItemsFirst : .splitItems
             let launch = launches.launch(
                 .init(
@@ -674,7 +696,7 @@ public enum Inkling2PagedAttention {
             }
             let common =
                 [queries, relativeStates, proj, newKeys, newValues] + inputs + [
-                    cache.tables, plan.rowInfo, fence, bucket.items, bucket.ranges,
+                    cache.tables, rowInfo, fence, bucket.items, bucket.ranges,
                 ]
             if let partials {
                 fence = launch(common + [partials], stream: stream)[0]
@@ -694,7 +716,7 @@ public enum Inkling2PagedAttention {
                 grid: (queryHeads * 32, l, b), threadGroup: (32, 1, 1),
                 outputShapes: [[b, l, queryHeads * headDim]], outputDTypes: [dtype])
         }
-        let output = merge([partials!, plan.rowInfo, sinks, fence], stream: stream)
+        let output = merge([partials!, rowInfo, sinks, fence], stream: stream)
         return Output(output: output[0], writeFence: fence)
     }
 
@@ -867,12 +889,15 @@ public enum Inkling2PagedAttention {
         /// Simdgroups per block of the split family: 2 take a partition's two
         /// halves in parallel, 1 takes them in order. Same bits.
         var psub: Int = 1
+        /// Reads a batch-1 verify graph's live-row count (`rowinfo[7]`): later rows are dead.
+        var rowLimit: Bool = false
 
-        /// The merge pass depends on the dtype, head dim and layout only.
+        /// The merge pass depends on the dtype, head dim, layout and row limit only.
         var mergeVariant: Variant {
             Variant(
                 dtype: dtype, headDim: headDim, gqa: 1, qpt: 1, storageBindings: 0,
-                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false)
+                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false,
+                rowLimit: rowLimit)
         }
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
@@ -883,6 +908,7 @@ public enum Inkling2PagedAttention {
             if pass == .merge || pass == .mergeAfter {
                 return [
                     ("T", dtype), ("D", headDim), ("PTOK", partitionTokens), ("TM", tokenMajor),
+                    ("HAS_ROW_LIMIT", rowLimit),
                 ]
             }
             if pass == .prefill {
@@ -896,6 +922,7 @@ public enum Inkling2PagedAttention {
                 ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
                 ("NB", blocks), ("PTOK", partitionTokens), ("REL", extent),
                 ("DREL", relativeWidth), ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
+                ("HAS_ROW_LIMIT", rowLimit),
             ]
             if pass == .fused { template.append(("FUSED_PARTS", fusedMaximumPartitions)) }
             if pass != .sequential { template.append(("PSUB", psub)) }

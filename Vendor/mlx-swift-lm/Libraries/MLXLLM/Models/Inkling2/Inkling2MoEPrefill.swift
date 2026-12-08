@@ -65,6 +65,10 @@ enum Inkling2MoEPrefill {
 
     @TaskLocal static var useActivationFactors = true
 
+    /// Autotuner A/B hook: `true`/`false` forces NVFP4 GEMMs onto or off psc5 scales;
+    /// nil follows each bank's `Inkling2PackedScales.prefill`.
+    @TaskLocal static var packedScalesPrefillOverride: Bool? = nil
+
     static func parseEnvTile(_ name: String) -> Tile? {
         let raw = ProcessInfo.processInfo.environment[name]
         let v = raw?.split(separator: ",").compactMap { Int($0) } ?? []
@@ -109,6 +113,7 @@ enum Inkling2MoEPrefill {
         let weight: MLXArray
         let scales: MLXArray?
         let globalScale: MLXArray?
+        let packedScales: Inkling2PackedScales?
         let experts: Int
         let outputs: Int
         let inputs: Int
@@ -119,11 +124,13 @@ enum Inkling2MoEPrefill {
                 weight = q.weight
                 scales = q.scales
                 globalScale = q.globalScale
+                packedScales = q.packedScales
             } else if let d = bank as? Inkling2DenseExpertBank {
                 format = .dense
                 weight = d.weight
                 scales = nil
                 globalScale = nil
+                packedScales = nil
             } else {
                 return nil
             }
@@ -324,11 +331,12 @@ enum Inkling2MoEPrefill {
             let (n, k) = (bank.outputs, bank.inputs)
             let table = up && input.dtype == .bfloat16 && useActivationFactors && pairs >= 1024
                 && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
+            let psc = packedScales(bank, tile: useTile)
             let key = Key(
-                kind: table ? 5 : (up ? 1 : 2), format: bank.formatCode, n: n, k: k, experts: experts,
-                topK: topK, rows: rows, tile: useTile)
+                kind: (table ? 5 : (up ? 1 : 2)) + (psc != nil ? 10 : 0), format: bank.formatCode,
+                n: n, k: k, experts: experts, topK: topK, rows: rows, tile: useTile)
             let launch = launches.launch(key) {
-                gemmKernel.prepare(
+                (psc != nil ? gemmPackedKernel : gemmKernel).prepare(
                     template: [
                         ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
                         ("E", experts), ("TOPK", topK), ("BM", useTile.rows), ("BN", useTile.columns),
@@ -339,11 +347,13 @@ enum Inkling2MoEPrefill {
                     threadGroup: (useTile.threads, 1, 1),
                     outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
             }
-            return launch([
+            var args = [
                 input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
                 bank.globalScale ?? constants.ones,
                 table ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap),
-            ])[0]
+            ]
+            if let psc { args += [psc.packed, psc.rowBase] }
+            return launch(args)[0]
         }
 
         let activated = product(x, gateUp, up: true, useTile: tile)
@@ -351,6 +361,19 @@ enum Inkling2MoEPrefill {
         let projected = product(activated, down, up: false, useTile: downTile)
         Inkling2Diagnostics.section?("moe-down", [projected])
         return (projected, plan[2])
+    }
+
+    /// The psc5 scales an NVFP4 GEMM of `tile` reads: only the one-unit-per-thread
+    /// (`EXACT1`) weight fetch takes them.
+    static func packedScales(_ bank: Bank, tile: Tile) -> Inkling2PackedScales? {
+        guard bank.formatCode == 1, let psc = bank.packedScales,
+            tile.depth % 32 == 0, tile.columns * (tile.depth / 16) == tile.threads,
+            psc.matches(experts: bank.experts, outputs: bank.outputs, inputs: bank.inputs)
+        else { return nil }
+        let override = packedScalesPrefillOverride
+        let use = override ?? psc.prefill
+        if override != nil { Inkling2PackedScales.dispatchProbe?(use) }
+        return use ? psc : nil
     }
 
     /// The routed experts of `x` `[R, H]` for `indices` `[R, topK]` (distinct
@@ -557,7 +580,10 @@ for (int row = ntiles + tid; row < MAXT; row += nt) {
     static let gemmKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_gemm",
         inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps"], outputNames: ["out"],
-        source: #"""
+        source: gemmSource,
+        header: header + "\n" + activationHeader)
+
+    static let gemmSource = #"""
 constexpr int NSG = WM * WN;
 constexpr int NT = NSG * 32;
 constexpr int SM = BM / WM;
@@ -802,8 +828,61 @@ for (int f = 0; f < TM; f++) {
         }
     }
 }
-"""#,
-        header: header + "\n" + activationHeader)
+"""#
+
+    /// `gemmKernel` for NVFP4 banks with psc5 scales: the `EXACT1` fetch decodes each
+    /// unit's scale byte from its row's 5-bit words (raw bytes for a `0xFF` row base),
+    /// so the weight tiles and every output bit match `gemmKernel`.
+    static let gemmPackedKernel: MLXFast.MLXFastKernel = {
+        var source = gemmSource
+        for (old, new) in [
+            (
+                """
+                const device uchar* scp_base = FMT == 1 ? (sc + grow1 * (K / 16) + size_t(wc))
+                    : (FMT == 2 ? (sc + grow1 * (K / 32) + size_t((wc * 16) / 32)) : sc);
+                """,
+                """
+                static_assert(FMT == 1, "psc5 prefill reads NVFP4 banks only");
+                const device uint* ps_row = psc + grow1 * size_t((K / 32 + 2) / 3);
+                const uint rBase = uint(pscBase[grow1]);
+                """
+            ),
+            (
+                "    moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);",
+                "    ink2_psc::fetch_at<BK, N, K>(u[0], wp_base, ps_row, rBase, sc, expert, n0 + wrow, wc, 0);"
+            ),
+            (
+                "if constexpr (EXACT1) moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);",
+                "if constexpr (EXACT1) ink2_psc::fetch_at<BK, N, K>(u[0], wp_base, ps_row, rBase, sc, expert, n0 + wrow, wc, kb + 1);"
+            ),
+        ] {
+            precondition(source.components(separatedBy: old).count == 2, "Inkling2 prefill GEMM source changed")
+            source = source.replacingOccurrences(of: old, with: new)
+        }
+        return MLXFast.metalKernel(
+            name: "inkling2_moe_prefill_gemm_psc5",
+            inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps", "psc", "pscBase"],
+            outputNames: ["out"], source: source,
+            header: header + "\n" + activationHeader + Inkling2PackedScales.decodeSingleHelper + packedHeader)
+    }()
+
+    static let packedHeader = #"""
+
+namespace ink2_psc {
+// NVFP4 unit `wc` of K block `kb`: scale byte `unit & 1` of superblock `unit >> 1`.
+template <int BK, int N, int K>
+inline void fetch_at(thread moe::wunit_t<1>& u, const device uchar* wp, const device uint* psrow, uint base,
+                     const device uchar* sc, int expert, int row, int wc, int kb) {
+    u.d = *(const device uint2*)(wp + size_t(kb * (BK / 2)));
+    const uint unit = uint(kb * (BK / 16) + wc);
+    if (__builtin_expect(base != 255u, 1)) {
+        u.s = ink2e_decode_packed5_single(psrow, base, unit >> 1, unit & 1u);
+    } else {
+        u.s = sc[(size_t(expert) * N + size_t(row)) * (K / 16) + size_t(unit)];
+    }
+}
+}
+"""#
 
     /// Each token's rows times their route weights, summed in FP32 in ascending
     /// expert order from zero, rounded to T. One threadgroup per token sorts

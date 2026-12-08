@@ -26,6 +26,8 @@ private let cbv2MTPAcceptancePacketKernel = MLXFast.metalKernel(
         """)
 
 /// The impossible proposal is acceptance-only; the actual draft tensor is unchanged.
+/// Drafts at or past `rowLimit - 1` (batch 1) become `-2`, so no dead target row is
+/// ever accepted at any verify width.
 private let cbv2MTPRowLimitedPacketKernel = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_packet",
     inputNames: ["drafts", "targets", "flags", "rowLimit"],
@@ -35,7 +37,8 @@ private let cbv2MTPRowLimitedPacketKernel = MLXFast.metalKernel(
         const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
         const uint t = uint(targets_shape[0]);
         if (i < d) {
-            packet[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
+            const int k = int(drafts_shape[1]);
+            packet[i] = int(i % uint(k)) >= rowLimit[0] - 1 ? -2 : drafts[i];
         } else if (i < d + t) {
             const uint j = i - d;
             packet[i] = flags[j] != 0 ? -1 : targets[j];
@@ -46,7 +49,10 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_drafts", inputNames: ["drafts", "rowLimit"],
     outputNames: ["out"], source: """
         const uint i = thread_position_in_grid.x;
-        out[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
+        const int k = int(drafts_shape[1]);
+        if (i < uint(drafts_shape[0] * k)) {
+            out[i] = int(i % uint(k)) >= rowLimit[0] - 1 ? -2 : drafts[i];
+        }
         """)
 
 struct CBv2MTPRowWork {
@@ -1095,7 +1101,7 @@ extension EngineLoopV2 {
             : ([seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) }))
 
         let rowLimit: MLXArray?
-        if batch == 1, k == 2, mtp.config.acceptance == .exact,
+        if batch == 1, k >= 2, mtp.config.acceptance == .exact,
             let state = rowMetadata[0].assistantState,
             let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider
         {
@@ -1140,16 +1146,24 @@ extension EngineLoopV2 {
                 } ?? target.scores
             let packetDrafts: MLXArray
             if let rowLimit {
+                let drafts = draftIDs.reshaped([batch, -1]).asType(.int32)
+                let count = drafts.size
                 packetDrafts = cbv2MTPRowLimitedDraftsKernel(
-                    [draftIDs, rowLimit], grid: (2, 1, 1), threadGroup: (2, 1, 1),
-                    outputShapes: [[1, 2]], outputDTypes: [.int32])[0]
+                    [drafts, rowLimit], grid: (count, 1, 1), threadGroup: (count, 1, 1),
+                    outputShapes: [drafts.shape], outputDTypes: [.int32])[0]
             } else { packetDrafts = draftIDs }
             var packetParts = [packetDrafts.reshaped([-1]), targetScores.reshaped([-1])]
             if let shortlist = target.shortlist {
                 packetParts.append(shortlist.massScaled.reshaped([-1]))
             }
             if let accept = target.accept {
-                packetParts.append(accept.asType(.int32).reshaped([-1]))
+                var mask = accept.asType(.int32)
+                if let rowLimit {
+                    // The accept walk reads this mask, not the drafts: cap it too.
+                    let column = MLXArray(Int32(0) ..< Int32(mask.dim(-1)))
+                    mask = mask * (column .< (rowLimit - 1)).asType(.int32)
+                }
+                packetParts.append(mask.reshaped([-1]))
             }
             acceptancePacket = concatenated(packetParts, axis: 0)
         }

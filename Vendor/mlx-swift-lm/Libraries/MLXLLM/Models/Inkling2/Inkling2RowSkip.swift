@@ -18,6 +18,14 @@ enum Inkling2RowSkip {
     static var three: MLXArray { constants.three }
     static var rows: MLXArray { CBv2MTPVerificationRowLimit.current?.array ?? three }
 
+    /// The live-row count (int32 `[1]`) of a batch-1 verify graph of `rows >= 2` rows,
+    /// bound only while the engine builds one. Kernels clamp it to `1 ... rows`; rows
+    /// at or past it are dead: they skip their work and write zeros, never NaN.
+    static func liveRows(batch: Int, rows: Int) -> MLXArray? {
+        guard enabled, batch == 1, rows >= 2 else { return nil }
+        return CBv2MTPVerificationRowLimit.current?.array
+    }
+
     static func routingInputs(_ inputs: [MLXArray]) -> [MLXArray] {
         guard enabled else { return inputs }
         var result = inputs

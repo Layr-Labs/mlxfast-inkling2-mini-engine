@@ -463,6 +463,7 @@ public final class Inkling2Model: Module, LLMModel {
         }
         model.prepareFusedLayers(dtype: activationDType)
         Inkling2BytesProjection.warm(self)
+        Inkling2HardwareAutotuner.run(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections

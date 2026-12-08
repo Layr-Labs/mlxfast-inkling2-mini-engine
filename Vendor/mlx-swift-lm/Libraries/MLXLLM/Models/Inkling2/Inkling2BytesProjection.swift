@@ -742,12 +742,14 @@ public final class Inkling2BytesRows: @unchecked Sendable {
     /// bit-identical to `Inkling2Kernels.segmentedKernel` with BF16 operands, reading 75 % of bytes.
     fileprivate static let segmentedKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_segmented_product",
-        inputNames: ["x0", "x1", "x2", "packed", "esc", "offs"],
+        inputNames: ["x0", "x1", "x2", "packed", "esc", "offs", "act"],
         outputNames: ["out"],
         source: """
 constexpr int NSB = K / 32;
 const uint lane = thread_index_in_simdgroup;
 const int ks = int(simdgroup_index_in_threadgroup), count = x0_shape[0];
+// Rows at or past actR are dead: loads clamp to the last live row, stores write zero.
+const int actR = HAS_ACT ? min(count, max(1, int(act[0]))) : count, lastR = actR - 1;
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
 int tile = int(threadgroup_position_in_grid.x), seg = 0, col = 0;
@@ -770,11 +772,11 @@ if constexpr (NR == 2) {
     const uint sbDelta = rowDelta * uint(NSB * 12);
     const uint sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2);
     const uint cOff = 8u - uint(sub);
-    const uint xBase = uint(min(sub, count - 1)) * uint(K) + uint(xoff);
+    const uint xBase = uint(min(sub, lastR)) * uint(K) + uint(xoff);
     const uint baseLane = lane & ~9u;
-    const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, count - 1)))
-        | (uint(bytes_shuf_lane(baseLane, min(fn + 1, count - 1))) << 16);
-    const uint xo0 = uint(min(fn, count - 1) * K), xo1 = uint(min(fn + 1, count - 1) * K);
+    const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, lastR)))
+        | (uint(bytes_shuf_lane(baseLane, min(fn + 1, lastR))) << 16);
+    const uint xo0 = uint(min(fn, lastR) * K), xo1 = uint(min(fn + 1, lastR) * K);
     const bool sameX = (xo1 == xo0);
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -822,6 +824,7 @@ if constexpr (NR == 2) {
         if (c >= countE || nl >= validE || (h == 1 && !has1E)) continue;
         const int first = h == 0 ? first0E : first1E, nb = h == 0 ? nb0E : nb1E, n = nb + nl;
         if (n < first || n >= nsegE) continue;
+        if (c >= actR) { out[size_t(c) * NTOT + colE + n] = static_cast<OT>(0.0f); continue; }
         const int at = h * 64 + nl * 8 + c;
         float v = buf[at]; for (int s = 1; s < SK; s++) v += buf[s * 128 + at];
         out[size_t(c) * NTOT + colE + n] = static_cast<OT>(v);
@@ -830,11 +833,11 @@ if constexpr (NR == 2) {
     const int srcId = sources[seg];
     const uint sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2);
     const uint cOff = 8u - uint(sub);
-    const uint xBase = uint(min(sub, count - 1)) * uint(K) + uint(xoff);
+    const uint xBase = uint(min(sub, lastR)) * uint(K) + uint(xoff);
     const uint baseLane = lane & ~9u;
-    const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, count - 1)))
-        | (uint(bytes_shuf_lane(baseLane, min(fn + 1, count - 1))) << 16);
-    const uint xo0 = uint(min(fn, count - 1) * K), xo1 = uint(min(fn + 1, count - 1) * K);
+    const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, lastR)))
+        | (uint(bytes_shuf_lane(baseLane, min(fn + 1, lastR))) << 16);
+    const uint xo0 = uint(min(fn, lastR) * K), xo1 = uint(min(fn + 1, lastR) * K);
     const bool sameX = (xo1 == xo0);
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     #pragma clang loop unroll(disable)
@@ -865,6 +868,7 @@ if constexpr (NR == 2) {
     for (int e = int(thread_index_in_threadgroup); e < 64; e += int(threads_per_threadgroup.x)) {
         const int nl = e % 8, c = e / 8, n = nb0 + nl;
         if (c >= count || nl >= valid || n < first0 || n >= nseg) continue;
+        if (c >= actR) { out[size_t(c) * NTOT + col + n] = static_cast<OT>(0.0f); continue; }
         const int at = nl * 8 + c;
         float v = buf[at]; for (int s = 1; s < SK; s++) v += buf[s * 64 + at];
         out[size_t(c) * NTOT + col + n] = static_cast<OT>(v);
@@ -877,23 +881,25 @@ if constexpr (NR == 2) {
     /// 43 GPR g17s / 37 GPR g15d, 0 B spill, 4-lane `simd_shuffle`).
     fileprivate static let outputGateSegmentedKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_output_gate_product",
-        inputNames: ["att", "prod", "packed", "esc", "offs"],
+        inputNames: ["att", "prod", "packed", "esc", "offs", "act"],
         outputNames: ["out"],
         source: """
 constexpr int NSB = K / 32;
 constexpr bool EVEN8 = (N % 8 == 0);
 const uint lane = thread_index_in_simdgroup;
 const int ks = int(simdgroup_index_in_threadgroup), count = att_shape[0];
+// Rows at or past actR are dead: loads clamp to the last live row, stores write zero.
+const int actR = HAS_ACT ? min(count, max(1, int(act[0]))) : count, lastR = actR - 1;
 const int first0 = int(threadgroup_position_in_grid.x) * 8;
 const int nb0 = EVEN8 ? first0 : min(first0, N - 8);
 const int qid = int(lane) / 4, fm = (qid & 4) + ((int(lane) / 2) % 4), fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
 const uint sh = (fm & 1) ? 16u : 0u;
 const int sub = fn / 2;
-const uint myR = uint(min(sub, count - 1)), baseLane = lane & ~9u;
+const uint myR = uint(min(sub, lastR)), baseLane = lane & ~9u;
 const uint aBase = myR * uint(K) + uint((fm / 2) * 8);
 const uint pBase = myR * uint(PNTOT) + uint(GO + (fm / 2) * 8);
-const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, count - 1)))
-    | (uint(bytes_shuf_lane(baseLane, min(fn + 1, count - 1))) << 16);
+const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, lastR)))
+    | (uint(bytes_shuf_lane(baseLane, min(fn + 1, lastR))) << 16);
 const uint wrow0 = uint(nb0 + fm);
 const uint sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2);
 const uint cOff = 8u - uint(sub);
@@ -920,6 +926,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 for (int e = int(thread_index_in_threadgroup); e < 64; e += int(threads_per_threadgroup.x)) {
     const int nl = e % 8, c = e / 8, n = nb0 + nl;
     if (c >= count || (!EVEN8 && (n < first0 || n >= N))) continue;
+    if (c >= actR) { out[size_t(c) * N + n] = static_cast<OT>(0.0f); continue; }
     const int at = nl * 8 + c;
     float v = buf[at]; for (int s = 1; s < SK; s++) v += buf[s * 64 + at];
     out[size_t(c) * N + n] = static_cast<OT>(v);
@@ -1344,17 +1351,19 @@ public enum Inkling2BytesProjection {
 
         let nr = total >= 4096 ? 2 : 1
         let shuf = rows <= 4
+        // A row limit is bound only while a batch-1 verify graph is built.
+        let live = Inkling2RowSkip.liveRows(batch: 1, rows: rows)
         let tiles = sizes.map { ($0 + 8 * nr - 1) / (8 * nr) }.reduce(0, +)
         let key = LaunchKey(
             kind: 2, k: k, rows: rows, total: total, base: bank.base, sk: sk,
             sizesHash: sizesHash, sourcesHash: sourcesHash,
             flags: (outType == .float32 ? 1 : 0) + (nr << 1) + (shuf ? 16 : 0)
-                + (segments.count << 12))
+                + (live != nil ? 32 : 0) + (segments.count << 12))
         let launch = launches.launch(key) {
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
                 ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-                ("NR", nr), ("SHUF", shuf),
+                ("NR", nr), ("SHUF", shuf), ("HAS_ACT", live != nil),
             ]
             for i in 0 ..< 8 {
                 template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -1365,7 +1374,7 @@ public enum Inkling2BytesProjection {
                 threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]],
                 outputDTypes: [outType])
         }
-        return launch(xs + bankArrays)[0]
+        return launch(xs + bankArrays + [live ?? Inkling2RowSkip.three])[0]
     }
 
     /// Fused `outputGate` + coded BF16 `oProj` for `2 ... 4` BF16 rows, eliminating the
@@ -1390,19 +1399,25 @@ public enum Inkling2BytesProjection {
         guard opt == .bfloat16, let bank = codedBank([weight]) else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
         let tiles = (n + 7) / 8
+        let live = Inkling2RowSkip.liveRows(batch: 1, rows: rows)
         let key = LaunchKey(
             kind: 4, k: k, rows: rows, total: n, base: bank.base, sk: sk,
-            sizesHash: pntot, sourcesHash: offset, flags: outType == .float32 ? 1 : 0)
+            sizesHash: pntot, sourcesHash: offset,
+            flags: (outType == .float32 ? 1 : 0) + (live != nil ? 2 : 0))
         let launch = launches.launch(key) {
             Inkling2BytesRows.outputGateSegmentedKernel.prepare(
                 template: [
                     ("OT", outType), ("N", n), ("K", k), ("SK", sk),
                     ("BASE", bank.base), ("PNTOT", pntot), ("GO", offset),
+                    ("HAS_ACT", live != nil),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n]], outputDTypes: [outType])
         }
-        return launch([attended, products, bank.packed, bank.escapes, bank.rowOffsets])[0]
+        return launch([
+            attended, products, bank.packed, bank.escapes, bank.rowOffsets,
+            live ?? Inkling2RowSkip.three,
+        ])[0]
     }
 
     /// Coded replacement for `Inkling2Kernels.transformedProduct` (one-row BF16 gate tails /
