@@ -595,14 +595,14 @@ extension Inkling2Kernels {
     nonisolated(unsafe) static var expertGroupBlockRows = expertGroupKnob(
         "DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS", default: 32)
     /// Superblock shift-register prefetch depth for 1-pair NVFP4 Sc5 chains
-    /// (default 1 for both up and down via `DARKBLOOM_INKLING2_EXPERT_NP1_PF`;
+    /// (default 0 for both up and down via `DARKBLOOM_INKLING2_EXPERT_NP1_PF`;
     /// per-projection overrides `DARKBLOOM_INKLING2_NVFP4_SC5_UP_PF` / `_DN_PF`).
     nonisolated(unsafe) static var expertSc5UpPrefetch: Int = {
-        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 1)
+        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 0)
         return expertGroupKnob("DARKBLOOM_INKLING2_NVFP4_SC5_UP_PF", default: fallback)
     }()
     nonisolated(unsafe) static var expertSc5DownPrefetch: Int = {
-        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 1)
+        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 0)
         return expertGroupKnob("DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF", default: fallback)
     }()
 
@@ -806,6 +806,25 @@ extension Inkling2Kernels {
                 } else {
                     return float2(as_type<bfloat2>(w));
                 }
+            }
+
+            // E4M3 byte (low 8 bits, no NaN codes) as an exact FP16 scale, broadcast to
+            // both lanes of a half2 (the 2^-8 factor is exact in half).
+            inline half2 ink2e_e4m3_h2(uint b) {
+                const uint p = ((b & 0x7Fu) << 7) | ((b & 0x80u) << 8);
+                return as_type<half2>(p | (p << 16));
+            }
+
+            // Same placement as ink2e_e2m1_byte but with the (2^-8) E4M3 scale folded in:
+            // every E2M1 * E4M3 product has <= 7 significant bits, so the FP16 product is
+            // exact.  This turns the two per-element FP32 multiplies into one HMUL2 and
+            // lets the 2^22 block scale be applied once per chain instead of per element.
+            template <int J>
+            inline float2 ink2e_e2m1_byte_scaled(uint t, half2 s) {
+                const uint b = (t >> (8 * J)) & 0xFFu;
+                const uint x = b * 0x00200200u;
+                const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
+                return float2(as_type<half2>(h) * s);
             }
 
             // The two E2M1 nibbles of byte J of t (elements 2J and 2J + 1) as
@@ -1166,6 +1185,36 @@ extension Inkling2Kernels {
                 return a;
             }
 
+            // Bit-identical counterpart of ink2e_dot_nvfp4_stream_u4 that carries the block
+            // scale in FP16 and re-applies the exact 2^22 factor once at the end, so the
+            // inner 16 weight pairs cost one HMUL2 each instead of two FMUL.
+            template <typename T, typename WT>
+            __attribute__((always_inline))
+            inline float ink2e_dot_nvfp4_stream_u4_h(
+                ink2e_sb<WT, 1> sb, const device uint4* xp, float a) {
+                const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                const half2 sa = ink2e_e4m3_h2(sb.s & 0xFFu);
+                const half2 sb_ = ink2e_e4m3_h2(sb.s >> 8);
+                const uint q0 = sb.q[0].x, q1 = sb.q[0].y, q2 = sb.q[0].z, q3 = sb.q[0].w;
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<0>(q0, sa), x0.x, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<0>(q1, sa), x1.x, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<0>(q2, sb_), x2.x, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<0>(q3, sb_), x3.x, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<1>(q0, sa), x0.y, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<1>(q1, sa), x1.y, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<1>(q2, sb_), x2.y, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<1>(q3, sb_), x3.y, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<2>(q0, sa), x0.z, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<2>(q1, sa), x1.z, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<2>(q2, sb_), x2.z, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<2>(q3, sb_), x3.z, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<3>(q0, sa), x0.w, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<3>(q1, sa), x1.w, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<3>(q2, sb_), x2.w, a);
+                a = ink2e_fma_f2<T>(ink2e_e2m1_byte_scaled<3>(q3, sb_), x3.w, a);
+                return a;
+            }
+
             template <typename T, typename WT, int K, int SK, int MAXP, int DIV, typename PL>
             __attribute__((always_inline))
             inline void ink2e_group_nvfp4_r1(
@@ -1347,7 +1396,7 @@ extension Inkling2Kernels {
                         for (int s = ks; s < K / 32; s += SK) {
                             const ink2e_sb<WT, 2> cur = ink2e_load<WT, 2>(row, srow, s);
                             const float sc = as_type<float>((cur.s + 8u) << 23);
-                            #pragma clang loop unroll(disable)
+                            #pragma clang loop unroll(enable)
                             for (int j = 0; j < 4; j++) {
                                 const device uint* p0 = x1_0 + s * 16 + j;
                                 const device uint* p1 = x1_1 + s * 16 + j;
@@ -1631,7 +1680,7 @@ extension Inkling2Kernels {
                                 q[PF1].q[0] = wq[ns];
                                 q[PF1].s = ink2e_sc5_s16<MODE>(sc, srow, ns, it + uint(PF1));
                             }
-                            a0 = ink2e_dot_nvfp4_stream_u4<T>(q[0], xp0 + s * 4, a0);
+                            a0 = ink2e_dot_nvfp4_stream_u4_h<T>(q[0], xp0 + s * 4, a0);
                             #pragma unroll
                             for (int p = 0; p < PF1; p++) {
                                 q[p] = q[p + 1];
@@ -1643,10 +1692,10 @@ extension Inkling2Kernels {
                             ink2e_sb<WT, 1> sb0;
                             sb0.q[0] = wq[s];
                             sb0.s = ink2e_sc5_s16<MODE>(sc, srow, s, it);
-                            a0 = ink2e_dot_nvfp4_stream_u4<T>(sb0, xp0 + s * 4, a0);
+                            a0 = ink2e_dot_nvfp4_stream_u4_h<T>(sb0, xp0 + s * 4, a0);
                         }
                     }
-                    acc[0] = a0;
+                    acc[0] = a0 * 4194304.0f;
                     return;
                 }
                 const uint o1 = (uint(list[1]) / uint(DIV)) * uint(K / 8);
@@ -1697,7 +1746,7 @@ extension Inkling2Kernels {
                             const float sa = ink2_e4m3_shifted(s16 & 0xFFu) * 4194304.0f;
                             const float sb_ = ink2_e4m3_shifted(s16 >> 8) * 4194304.0f;
                             const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
-                            #pragma clang loop unroll(disable)
+                            #pragma clang loop unroll(enable)
                             for (int j = 0; j < 4; j++) {
                                 const uint sh = j * 8;
                                 const device uint* p0 = x1_0 + s * 16 + j;
@@ -2508,11 +2557,14 @@ extension Inkling2Kernels {
                 block > 0 && expertGroupTileAt >= 2 && expertGroupTileAt <= rows
                     && expertSK(hidden) == 8 && expertSK(intermediate) == 8
                 ? min(expertGroupTileAt, 99) : 0
-            // 64-thread (2-simdgroup) TGs for zero-TG-memory planned grouped GEMVs pack evenly
-            // at every GPR occupancy tier and eliminate tail-wave quantization across active experts.
-            let groupThreads = (tileAt > 0 || !groupPlanned) ? 256 : 64
-            let upPerTile = groupThreads / expertSK(hidden) / (3 - gru)
-            let downPerTile = groupThreads / expertSK(intermediate)
+            // 64-thread (2-simdgroup) TGs for NVFP4 zero-TG-memory planned grouped GEMVs pack evenly
+            // at every GPR occupancy tier; MXFP8 experts sweep longer contiguous DRAM runs at 1024 threads.
+            let upGroupThreads =
+                (tileAt > 0 || !groupPlanned) ? 256 : (gateUp.format == .mxfp8 ? 1024 : 64)
+            let downGroupThreads =
+                (tileAt > 0 || !groupPlanned) ? 256 : (down.format == .mxfp8 ? 1024 : 64)
+            let upPerTile = upGroupThreads / expertSK(hidden) / (3 - gru)
+            let downPerTile = downGroupThreads / expertSK(intermediate)
             let maxPairs =
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]
@@ -2556,8 +2608,8 @@ extension Inkling2Kernels {
                                 ("MAXP", maxPairs), ("SINGLE", singleBlock),
                                 ("MODE", s5.mode), ("PF1", upPF),
                             ],
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((intermediate + upPerTile - 1) / upPerTile * upGroupThreads, slots, 1),
+                        threadGroup: (upGroupThreads, 1, 1),
                         outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let sc5In = expertRoutingInputs([
@@ -2583,8 +2635,8 @@ extension Inkling2Kernels {
                                 + [("RU", gru), ("MAXP", maxPairs)]
                                 + (block > 0 ? [("SINGLE", singleBlock)] : [])
                                 + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", upPerTile / 4)] : []),
-                            grid: ((intermediate + upPerTile - 1) / upPerTile * groupThreads, slots, 1),
-                            threadGroup: (groupThreads, 1, 1),
+                            grid: ((intermediate + upPerTile - 1) / upPerTile * upGroupThreads, slots, 1),
+                            threadGroup: (upGroupThreads, 1, 1),
                             outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 activated = upLaunch(
@@ -2611,8 +2663,8 @@ extension Inkling2Kernels {
                                 ("MAXP", maxPairs), ("SINGLE", singleBlock),
                                 ("MODE", s5.mode), ("PF1", dnPF),
                             ],
-                        grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((hidden + downPerTile - 1) / downPerTile * downGroupThreads, slots, 1),
+                        threadGroup: (downGroupThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
                 }
                 let sc5In = expertRoutingInputs([
@@ -2637,8 +2689,8 @@ extension Inkling2Kernels {
                             + [("MAXP", maxPairs)]
                             + (block > 0 ? [("SINGLE", singleBlock)] : [])
                             + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", downPerTile / 8)] : []),
-                        grid: ((hidden + downPerTile - 1) / downPerTile * groupThreads, slots, 1),
-                        threadGroup: (groupThreads, 1, 1),
+                        grid: ((hidden + downPerTile - 1) / downPerTile * downGroupThreads, slots, 1),
+                        threadGroup: (downGroupThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
             }
             return downLaunch([activated] + groupRouting + inputs(down))[0]
