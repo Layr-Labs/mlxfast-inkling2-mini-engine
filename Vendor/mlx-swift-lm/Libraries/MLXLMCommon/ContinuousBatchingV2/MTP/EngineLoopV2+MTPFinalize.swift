@@ -96,20 +96,40 @@ extension EngineLoopV2 {
     /// flat/uncertain positions fall back.
     static let mtpShortlistMassThresholdPPM: Int32 = 900_000
 
+    private static func mtpCanSkipEagerCompositionStale(
+        mtp: CBv2MTPRoundDriver, backend: CBv2KVBackend
+    ) -> Bool {
+        // Inkling 2 (`CBv2MTPBatchedBlockDrafter` on `PagedKVBackend`) derives
+        // query positions directly from each row's host `absoluteOffset` (never
+        // `cache.positionOffsets`), so a rejection rollback with unchanged row
+        // membership does not require 48x `setRows` + `positionOffsets` rebuilds.
+        mtp.drafter is any CBv2MTPBatchedBlockDrafter && backend is PagedKVBackend
+    }
+
     /// Runs at the step's existing host-sync boundary after ordinary sampled
     /// rows finalize and before deferred KV releases.
-    func finalizeMTPRound(_ step: CBv2InFlightStep) {
-        guard let mtp, let round = step.mtpRound else { return }
+    /// Returns `true` when non-critical post-finalize bookkeeping was deferred
+    /// into `pendingMTPPostFinalize` (for an active single-stream continuing
+    /// MTP round), letting `finalize` return immediately so the next round's
+    /// `draftBlock` submits with minimal exposed GPU idle time.
+    @discardableResult
+    func finalizeMTPRound(
+        _ step: CBv2InFlightStep, allowDeferPostFinalize: Bool = false
+    ) -> Bool {
+        guard let mtp, let round = step.mtpRound else { return false }
+        var deferredPostFinalize = false
         // Assistant history and carries keep views of these arrays after this
         // finished step; they need not keep its Metal event.
         defer {
-            releaseMTPHistoryEvents(
-                round.committedObservationArrays + [round.seedHidden].compactMap { $0 }
-                    + (round.verify.map { [$0.draftIDs, $0.lastHidden] } ?? []))
+            if !deferredPostFinalize {
+                releaseMTPHistoryEvents(
+                    round.committedObservationArrays + [round.seedHidden].compactMap { $0 }
+                        + (round.verify.map { [$0.draftIDs, $0.lastHidden] } ?? []))
+            }
         }
         var nativeCommitHeld = false
         if let tracking = nativeShutdownState {
-            guard tracking.beginCommit() else { return }
+            guard tracking.beginCommit() else { return false }
             nativeCommitHeld = true
         }
         defer { if nativeCommitHeld { nativeShutdownState?.endCommit() } }
@@ -138,12 +158,14 @@ extension EngineLoopV2 {
             var seedPolicyTopTwo: [Float]?
             guard
                 completedNativeReadback({
-                    seedPolicyTopTwo = round.seedPolicyTopTwoValues?.asArray(Float.self)
+                    if mtp.usesMarginalPolicy {
+                        seedPolicyTopTwo = round.seedPolicyTopTwoValues?.asArray(Float.self)
+                    }
                 })
-            else { return }
+            else { return false }
             if seedPolicyTopTwo != nil { CBv2CoreInstrumentation.recordHostSync() }
             if let tracking = nativeShutdownState {
-                guard tracking.beginCommit() else { return }
+                guard tracking.beginCommit() else { return false }
                 nativeCommitHeld = true
             }
             for (id, decodeIndex) in round.seedRows {
@@ -168,7 +190,9 @@ extension EngineLoopV2 {
         // first token; its last prompt hidden row is that token's carry.
         // Prefill carries never run under native completion tracking.
         if !round.prefillCarries.isEmpty {
-            let prefillTopTwo = round.prefillCarryTopTwoValues?.asArray(Float.self)
+            let prefillTopTwo =
+                mtp.usesMarginalPolicy
+                ? round.prefillCarryTopTwoValues?.asArray(Float.self) : nil
             if prefillTopTwo != nil { CBv2CoreInstrumentation.recordHostSync() }
             for (index, carry) in round.prefillCarries.enumerated() {
                 guard !step.discard.contains(carry.id),
@@ -183,7 +207,7 @@ extension EngineLoopV2 {
             }
         }
 
-        guard let verify = round.verify else { return }
+        guard let verify = round.verify else { return false }
         let k = verify.k
         // Host readbacks of the MTP round, each counted: an MTP-round
         // finalize adds up to three syncs to the step's one (seed policy
@@ -214,7 +238,9 @@ extension EngineLoopV2 {
             completedNativeReadback({
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2CoreInstrumentation.recordHostSync()
-                policyTopTwoHost = verify.policyTopTwoValues?.asArray(Float.self)
+                if mtp.usesMarginalPolicy {
+                    policyTopTwoHost = verify.policyTopTwoValues?.asArray(Float.self)
+                }
                 if let gathered = verify.logprobs {
                     let width = 1 + k
                     let targetStart = verify.rows.count * k
@@ -231,18 +257,241 @@ extension EngineLoopV2 {
                         })
                 }
             })
-        else { return }
+        else { return false }
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
                 "v2.mtp.acceptance.readback", seconds: CFAbsoluteTimeGetCurrent() - acceptanceStart)
         }
         if policyTopTwoHost != nil { CBv2CoreInstrumentation.recordHostSync() }
         if let tracking = nativeShutdownState {
-            guard tracking.beginCommit() else { return }
+            guard tracking.beginCommit() else { return false }
             nativeCommitHeld = true
         }
         let draftCount = verify.rows.count * k
         let targetWidth = 1 + k
+
+        // Fast path for an active single-stream continuing MTP verify round:
+        // scan `host` in-place (zero temporary draft/target arrays), commit
+        // only the essential KV/recurrent/drafter/carry state synchronously so
+        // the next round's `draftBlock` `asyncEval` launches immediately, and
+        // defer audit/detok/cost/history-event/lease bookkeeping until right
+        // after `draftBlock` submits while the GPU is already busy.
+        if allowDeferPostFinalize,
+            mtp.config.fixedDraftTokens != nil,
+            mtp.usesRequestStatefulDrafter,
+            round.committedObservationRows.isEmpty,
+            round.seedHidden == nil,
+            round.prefillCarries.isEmpty,
+            verify.rows.count == 1,
+            verify.constraintLogits == nil,
+            verify.logprobs == nil,
+            verify.diagnostics.isEmpty,
+            !verify.hasAcceptMask,
+            verify.shortlistIDs == nil,
+            policyTopTwoHost == nil
+        {
+            let metadata = verify.rows[0]
+            let id = metadata.id
+            if !step.discard.contains(id),
+                let rec = scheduler.record(for: id),
+                metadata.freeSpan == nil,
+                rec.request.tokenConstraint == nil,
+                rec.request.stopStrings.isEmpty,
+                rec.request.sampling.topLogprobs == 0
+            {
+                var accepted = 0
+                while accepted < k, host[k + accepted] == host[accepted] {
+                    accepted += 1
+                }
+                let remaining = rec.request.maxTokens - rec.generatedTokenCount
+                let confirmed = min(accepted + 1, remaining)
+                var canFastCommit = confirmed > 0 && rec.generatedTokenCount + confirmed < rec.request.maxTokens
+                if canFastCommit {
+                    let invalid = CBv2NonFiniteLogits.invalidTarget
+                    let hasStopTokens = !rec.request.stopTokens.isEmpty
+                    for i in 0 ..< confirmed {
+                        let rawToken = host[k + i]
+                        if rawToken == invalid
+                            || (hasStopTokens && rec.request.stopTokens.contains(Int(rawToken)))
+                        {
+                            canFastCommit = false
+                            break
+                        }
+                    }
+                }
+                if canFastCommit {
+                    var kept: [Int] = []
+                    kept.reserveCapacity(confirmed)
+                    for i in 0 ..< confirmed {
+                        let token = Int(host[k + i])
+                        scheduler.recordSampled(id: id, token: token)
+                        kept.append(token)
+                    }
+                    let rejected = targetWidth - confirmed
+                    if let evaluations = verify.recurrentEvaluations[id] {
+                        if evaluations.count == 1, evaluations[0].isCaptured {
+                            do {
+                                try evaluations[0].commit(keepPositions: confirmed)
+                            } catch {
+                                preconditionFailure(
+                                    "CBv2 captured MTP finalization failed for \(id): \(error)")
+                            }
+                        } else {
+                            precondition(
+                                evaluations.count == targetWidth,
+                                "CBv2 recurrent MTP verification generation count mismatch")
+                            do {
+                                for evaluation in evaluations.suffix(rejected).reversed() {
+                                    try evaluation.rollback()
+                                }
+                                for evaluation in evaluations.prefix(confirmed) {
+                                    try evaluation.commit()
+                                }
+                            } catch {
+                                preconditionFailure(
+                                    "CBv2 recurrent MTP finalization failed for \(id): \(error)")
+                            }
+                        }
+                    }
+                    if rejected > 0 {
+                        for sequence in metadata.storageRows { sequence.rollback(rejected) }
+                    }
+                    for sequence in metadata.storageRows { sequence.commitSpeculativeWrite() }
+                    let committedDraftCount = min(accepted, max(0, confirmed - 1))
+                    if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
+                        let state = metadata.assistantState
+                    {
+                        stateful.finalizeRound(
+                            requestState: state,
+                            confirmedInputTokens: 1 + committedDraftCount,
+                            committedDraftTokens: verify.draftIDs[
+                                0 ..< 1, 0 ..< committedDraftCount],
+                            committedTargetHidden: verify.lastHidden[
+                                0 ..< 1, 0 ..< committedDraftCount, 0...])
+                    }
+                    if rejected > 0 {
+                        scheduler.discardPendingSamples(id: id, count: rejected)
+                        scheduler.rollbackComputed(id: id, tokens: rejected)
+                    }
+                    if residentPrefixBackend != nil {
+                        let launchedEnd = step.computedRanges[id]?.upperBound ?? rec.numComputedTokens
+                        publishFinalizedResidentBlocks(
+                            requestID: id,
+                            safeComputedEnd: min(launchedEnd, rec.numComputedTokens))
+                    }
+
+                    let observedAccepted = min(accepted, confirmed)
+                    rec.recordStepParticipation(step: step, batchRows: step.tokenProducingRows)
+                    rec.recordMTPRound(drafted: k, accepted: observedAccepted)
+                    rec.stampTokenConfirmation(readbackDoneNanos: step.readbackDoneNanos)
+                    step.forwardShapes?.confirmTokens(
+                        row: ObjectIdentifier(rec), firstToken: false,
+                        count: confirmed, nanos: step.readbackDoneNanos)
+                    rec.timing.decodeSteps &+= 1
+                    decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
+
+                    let rejectionObserved = accepted < k && confirmed > accepted
+                    let acceptanceTruncated =
+                        !rejectionObserved && confirmed <= accepted && confirmed < k
+                    mtp.observeFastAdaptiveAcceptance(
+                        id: id,
+                        draftedDepth: k,
+                        acceptedDepth: observedAccepted,
+                        endedByTruncation: acceptanceTruncated)
+
+                    if let state = metadata.assistantState {
+                        mtp.restoreAssistantState(state, for: id)
+                    }
+                    let hiddenColumn = CBv2MTPHiddenIndex.carryColumn(
+                        targetOutputIndex: confirmed - 1, draftDepth: k)
+                    mtp.storeCarry(
+                        id: id, token: kept[confirmed - 1],
+                        hidden: verify.lastHidden[
+                            0 ..< 1, hiddenColumn ..< (hiddenColumn + 1), 0...],
+                        shortlist: nil,
+                        previousTopTwoMargin: nil,
+                        needsHistoryTransition: mtp.tracksPersistentHistory,
+                        tokensCount: rec.tokens.count,
+                        kvOffset: rec.numComputedTokens)
+                    sampler.mtpRoundDidCommit(requestIDs: [id])
+                    if rejected > 0
+                        && !Self.mtpCanSkipEagerCompositionStale(mtp: mtp, backend: backend)
+                    {
+                        eagerCompositionStale = true
+                    }
+
+                    let completedAtNanos = DispatchTime.now().uptimeNanoseconds
+                    let decodeRowBucket = mtp.planDecodeRowBucket
+                    let observedDrafts =
+                        confirmed <= observedAccepted ? confirmed : min(k, observedAccepted + 1)
+                    let streamRef = stream(for: id)
+                    let detokRef = detokenizers[id]
+                    let historyArrays = [verify.draftIDs, verify.lastHidden]
+                    let stepMeasurement = step.mtpMeasurement
+                    let wallStarted = step.wallStartedNanos
+                    let readbackDone = step.readbackDoneNanos
+                    let forwardShapes = step.forwardShapes
+                    let promptTokens = rec.request.promptTokens.count
+                    let confirmedComputed = rec.numComputedTokens
+                    let confirmedGenerated = rec.generatedTokenCount
+                    let naturalAccepted = accepted
+                    let emittedTokens = kept
+
+                    pendingMTPPostFinalize = { [self] in
+                        // Record the round audit strictly BEFORE delta emission so
+                        // `roundJournal()` always covers every token a consumer drains.
+                        mtp.recordRound(
+                            drafted: k, accepted: observedAccepted, emitted: confirmed,
+                            audit: CBv2MTPRoundAuditRecord(
+                                requestID: id.raw, drafted: k,
+                                accepted: naturalAccepted, committed: confirmed))
+                        streamRef?.reserveEmission()
+                        enqueueDetokenization(owner: detokRef) {
+                            let text =
+                                emittedTokens.isEmpty ? "" : (detokRef?.push(emittedTokens) ?? "")
+                            streamRef?.emit(
+                                .delta(text: text, tokens: emittedTokens, logprobs: nil),
+                                consumingReservation: true)
+                        }
+                        let claimedSeedCost = mtp.claimPendingSeedCost(
+                            decodeRowBucket: decodeRowBucket,
+                            finalizedVerifyIDs: [id],
+                            measurement: stepMeasurement)
+                        mtp.recordStepAcceptance(
+                            drafted: k, accepted: observedAccepted,
+                            observedDrafts: observedDrafts,
+                            decodeRowBucket: decodeRowBucket,
+                            measurement: stepMeasurement)
+                        if let stepMeasurement {
+                            let elapsed = completedAtNanos &- wallStarted
+                            mtp.recordStepCost(
+                                stepMeasurement,
+                                wallTimeNanos: elapsed,
+                                finalizedPlainWork: false,
+                                finalizedSeedIDs: [],
+                                finalizedVerification: true,
+                                claimedSeedCostNanos: claimedSeedCost,
+                                completedAtNanos: completedAtNanos,
+                                committedRows: [id],
+                                committedTokenCount: confirmed)
+                        }
+                        forwardShapes?.complete(
+                            wallNanos: readbackDone >= wallStarted
+                                ? readbackDone - wallStarted : nil)
+                        releaseMTPHistoryEvents(historyArrays)
+                        refreshProgressLease(
+                            id: id,
+                            promptTokens: promptTokens,
+                            computedTokens: confirmedComputed,
+                            generatedTokens: confirmedGenerated,
+                            now: config.clock.now())
+                    }
+                    deferredPostFinalize = true
+                    return true
+                }
+            }
+        }
+
         // Typical acceptance appends its [B, k] mask after every other part.
         let acceptBase: Int? =
             verify.hasAcceptMask
@@ -250,6 +499,7 @@ extension EngineLoopV2 {
                 + (verify.shortlistIDs != nil ? verify.rows.count * targetWidth : 0)
             : nil
         var anyRejected = false
+        var membershipChanged = false
 
         struct RowOutcome {
             let batchIndex: Int
@@ -290,6 +540,7 @@ extension EngineLoopV2 {
                 round.deferredAssistantReleases.append(state)
             }
             anyRejected = true
+            membershipChanged = true
         }
 
         for (batchIndex, metadata) in verify.rows.enumerated() {
@@ -386,7 +637,7 @@ extension EngineLoopV2 {
                     draftPacket: Array(host.prefix(draftCount)), depth: k,
                     commonLimit: commonEmitted, independentWidths: perRowWidth, step: step,
                     nativeCommitHeld: &nativeCommitHeld)
-            else { return }
+            else { return false }
             for index in outcomes.indices.reversed() {
                 guard let prefix = prefixes[outcomes[index].metadata.id] else { continue }
                 if prefix.nonFinite {
@@ -407,145 +658,6 @@ extension EngineLoopV2 {
                 outcomes[index].constraintFailure = prefix.failure
             }
             commonEmitted = outcomes.map(\.naturalEmitted).min() ?? 0
-        }
-
-        // Zero-bubble inter-round pipelining: immediately after the accept walk
-        // (before 48-layer recurrent commit, 48-layer KV rollback, detokenization,
-        // metrics, leases, and next-step planning), pre-launch the next round's
-        // `draftBlock` on the GPU when every row is guaranteed to continue with
-        // a known depth and no coupled/constrained/diagnostic/stop-string hooks.
-        var prelaunchedAssistantFinalized = false
-        var adaptiveFixedObserved = false
-        if nativeShutdownState == nil,
-            !outcomes.isEmpty,
-            outcomes.count == verify.rows.count,
-            verify.constraintLogits == nil,
-            verify.logprobs == nil,
-            verify.diagnostics.isEmpty,
-            !verify.includesAssistantPrefill,
-            scheduler.waiting.isEmpty,
-            scheduler.running.count == outcomes.count,
-            let fixedBaseDepth = mtp.config.fixedDraftTokens,
-            fixedBaseDepth > 0,
-            let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter,
-            let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
-            !mtp.config.cohortExceedsDraftLimit(
-                promptTokenCounts: outcomes.map { $0.rec.request.promptTokens.count })
-        {
-            var canPrelaunch = true
-            var nextSeedTokens: [Int32] = []
-            var nextCarryHiddens: [MLXArray] = []
-            var nextStates: [any CBv2MTPRequestState] = []
-            var nextRowIDs: [CBv2RequestID] = []
-            var nextRemaining: [Int] = []
-            var committedDraftCounts: [Int] = []
-            nextSeedTokens.reserveCapacity(outcomes.count)
-            nextCarryHiddens.reserveCapacity(outcomes.count)
-            nextStates.reserveCapacity(outcomes.count)
-            nextRowIDs.reserveCapacity(outcomes.count)
-            nextRemaining.reserveCapacity(outcomes.count)
-            committedDraftCounts.reserveCapacity(outcomes.count)
-
-            for outcome in outcomes {
-                let rec = outcome.rec
-                let emittedCount = perRowWidth ? outcome.naturalEmitted : commonEmitted
-                guard emittedCount > 0,
-                    outcome.constraintFailure == nil,
-                    !outcome.nonFiniteAfterPrefix,
-                    outcome.metadata.freeSpan == nil,
-                    rec.request.tokenConstraint == nil,
-                    rec.request.stopStrings.isEmpty,
-                    rec.request.sampling.topLogprobs == 0,
-                    rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
-                    !rec.isPaused,
-                    !rec.cancelRequested,
-                    let state = outcome.metadata.assistantState
-                else {
-                    canPrelaunch = false
-                    break
-                }
-                let lastToken = outcome.committed[emittedCount - 1]
-                if rec.request.stopTokens.contains(lastToken) {
-                    canPrelaunch = false
-                    break
-                }
-                let rem = rec.request.maxTokens - (rec.generatedTokenCount + emittedCount)
-                guard rem >= 2 else {
-                    canPrelaunch = false
-                    break
-                }
-                nextRowIDs.append(outcome.metadata.id)
-                nextSeedTokens.append(Int32(lastToken))
-                nextRemaining.append(rem)
-                nextStates.append(state)
-                let committedDrafts = min(outcome.accepted, max(0, emittedCount - 1))
-                committedDraftCounts.append(committedDrafts)
-                let hiddenCol = CBv2MTPHiddenIndex.carryColumn(
-                    targetOutputIndex: emittedCount - 1, draftDepth: k)
-                nextCarryHiddens.append(
-                    verify.lastHidden[
-                        outcome.batchIndex ..< (outcome.batchIndex + 1),
-                        hiddenCol ..< (hiddenCol + 1), 0...])
-            }
-
-            if canPrelaunch {
-                // Feed adaptive-fixed acceptance before choosing the next depth
-                // so the pre-launched depth matches what `beginMTPPlan` selects.
-                for outcome in outcomes {
-                    let emittedCount = perRowWidth ? outcome.naturalEmitted : commonEmitted
-                    let observedAccepted = min(outcome.accepted, emittedCount)
-                    let rejectionObserved =
-                        outcome.accepted < k && emittedCount > outcome.accepted
-                    mtp.observeAdaptiveFixedAcceptance(
-                        id: outcome.metadata.id, drafted: k, accepted: observedAccepted,
-                        rejectionObserved: rejectionObserved)
-                }
-                adaptiveFixedObserved = true
-                var nextDepth = min(fixedBaseDepth, mtp.config.maxDraftTokens)
-                if mtp.usesAdaptiveFixedDepth {
-                    nextDepth = mtp.selectAdaptiveFixedDepth(
-                        for: nextRowIDs, offeredDepth: nextDepth, remainingTokens: nextRemaining)
-                }
-                nextDepth = Self.mtpDepthWithinOutputBudget(
-                    offeredDepth: nextDepth, remainingTokens: nextRemaining)
-                let stepTokens = outcomes.count + outcomes.count * nextDepth
-                if nextDepth > 0,
-                    stepTokens <= scheduler.config.maxBatchedTokensPerStep,
-                    mtp.planDepthLimitForTesting == nil
-                {
-                    for (index, outcome) in outcomes.enumerated() {
-                        let committedDrafts = committedDraftCounts[index]
-                        stateful.finalizeRound(
-                            requestState: nextStates[index],
-                            confirmedInputTokens: 1 + committedDrafts,
-                            committedDraftTokens: verify.draftIDs[
-                                outcome.batchIndex ..< outcome.batchIndex + 1,
-                                0 ..< committedDrafts],
-                            committedTargetHidden: verify.lastHidden[
-                                outcome.batchIndex ..< outcome.batchIndex + 1,
-                                0 ..< committedDrafts, 0...])
-                    }
-                    prelaunchedAssistantFinalized = true
-                    let batch = outcomes.count
-                    let seedColumn = MLXArray(nextSeedTokens).reshaped([batch, 1])
-                    let seeds = (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
-                    let ids = blockDrafter.draftBlock(
-                        tokens: seeds, hidden: nextCarryHiddens, requestStates: nextStates,
-                        depth: nextDepth)
-                    let evalTargets =
-                        [ids] + nextStates.flatMap { blockDrafter.evaluationTargets(for: $0) }
-                    withSpeculativeCommandBuffers {
-                        asyncEval(evalTargets)
-                    }
-                    var steps: [MLXArray] = []
-                    steps.reserveCapacity(nextDepth)
-                    for column in 0 ..< nextDepth { steps.append(ids[0..., column]) }
-                    mtp.storePrelaunchedDraft(
-                        CBv2MTPPrelaunchedDraft(
-                            rowIDs: nextRowIDs, seedTokens: nextSeedTokens, k: nextDepth,
-                            draftIDs: ids, draftSteps: steps, evalTargets: evalTargets))
-                }
-            }
         }
 
         round.finalizedVerifyIDs = Set(outcomes.map { $0.metadata.id })
@@ -622,7 +734,7 @@ extension EngineLoopV2 {
                         guard
                             let loan = try? tracking.beginLoan(
                                 owner: detokenizer, duringDrain: true)
-                        else { return }
+                        else { return false }
                         hostLoan = loan
                         if nativeCommitHeld {
                             tracking.endCommit()
@@ -631,7 +743,7 @@ extension EngineLoopV2 {
                     }
                     let text = detokenizer?.push([token]) ?? ""
                     if let tracking = nativeShutdownState {
-                        guard tracking.beginCommit() else { return }
+                        guard tracking.beginCommit() else { return false }
                         nativeCommitHeld = true
                         if let hostLoan { tracking.endLoan(hostLoan) }
                     }
@@ -702,8 +814,7 @@ extension EngineLoopV2 {
             }
             for sequence in metadata.storageRows { sequence.commitSpeculativeWrite() }
             let committedDraftCount = min(accepted, max(0, confirmed - 1))
-            if !prelaunchedAssistantFinalized,
-                confirmed > 0, let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
+            if confirmed > 0, let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 let state = metadata.assistantState
             {
                 // Target KV/recurrent truth is committed first. The assistant
@@ -821,14 +932,14 @@ extension EngineLoopV2 {
                 acceptedDepth: observedAccepted,
                 rejectionObserved: rejectionObserved,
                 endedByTruncation: acceptanceTruncated)
-            if !adaptiveFixedObserved {
-                mtp.observeAdaptiveFixedAcceptance(
-                    id: id, drafted: k, accepted: observedAccepted,
-                    rejectionObserved: rejectionObserved)
-            }
+            mtp.observeFastAdaptiveAcceptance(
+                id: id,
+                draftedDepth: k,
+                acceptedDepth: observedAccepted,
+                endedByTruncation: acceptanceTruncated)
 
             if let finishReason {
-                if prelaunchedAssistantFinalized { mtp.discardPrelaunchedDraft() }
+                membershipChanged = true
                 if let state = metadata.assistantState {
                     mtp.releaseDetachedAssistantState(state)
                 }
@@ -885,8 +996,15 @@ extension EngineLoopV2 {
         }
 
         // Rejected suffixes advanced eager device offsets past host truth.
-        if anyRejected {
+        // Skip forced 48x `setRows` rebinding when active membership did not
+        // change and the model/backend derives positions directly from host
+        // row offsets rather than `cache.positionOffsets`.
+        if anyRejected
+            && (membershipChanged
+                || !Self.mtpCanSkipEagerCompositionStale(mtp: mtp, backend: backend))
+        {
             eagerCompositionStale = true
         }
+        return false
     }
 }
