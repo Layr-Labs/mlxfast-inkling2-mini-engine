@@ -156,7 +156,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         self.target = target
         let rowSkipParameters: MLXArray?
         if Inkling2RowSkip.enabled {
-            let values: [Float] = [model.configuration.finalLogitSoftcapping, Inkling2RowSkip.threshold]
+            let values: [Float] = [
+                model.configuration.finalLogitSoftcapping, Inkling2RowSkip.threshold,
+                Inkling2RowSkip.firstThreshold,
+            ]
             rowSkipParameters = MLXArray(values)
         } else { rowSkipParameters = nil }
         self.rowSkipParameters = rowSkipParameters
@@ -383,20 +386,29 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             self.basePositions = Array(repeating: 0, count: c.numHiddenLayers)
         }
 
+        func initialCapacity(for count: Int) -> Int {
+            let aligned = ((count + 128 + 255) / 256) * 256
+            return max(count, min(maximumSequenceLength, max(1024, aligned)))
+        }
+
+        func installFirstLayer(keys newK: MLXArray, values newV: MLXArray, capacity: Int) {
+            let k = newK.asType(dtype), v = newV.asType(dtype)
+            let tail = capacity - k.dim(2)
+            if tail == 0 {
+                keys.append(k)
+                values.append(v)
+            } else {
+                // Generic projections return just the live rows.
+                let pad = MLXArray.zeros([1, configuration.numKeyValueHeads, tail, configuration.headDim], dtype: dtype)
+                keys.append(concatenated([k, pad], axis: 2))
+                values.append(concatenated([v, pad], axis: 2))
+            }
+        }
+
         func appendLayer(index: Int, keys newK: MLXArray, values newV: MLXArray) {
             let c = configuration
             let n = newK.dim(2)
             guard n > 0 else { return }
-            if keys.isEmpty {
-                let aligned = ((n + 128 + 255) / 256) * 256
-                let cap = max(n, min(maximumSequenceLength, max(1024, aligned)))
-                keys = (0 ..< c.numHiddenLayers).map { _ in
-                    MLXArray.zeros([1, c.numKeyValueHeads, cap, c.headDim], dtype: dtype)
-                }
-                values = (0 ..< c.numHiddenLayers).map { _ in
-                    MLXArray.zeros([1, c.numKeyValueHeads, cap, c.headDim], dtype: dtype)
-                }
-            }
             let slot = written - basePositions[index]
             let oldCap = keys[index].dim(2)
             if slot + n <= oldCap {
@@ -679,10 +691,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     ? rows.reshaped(total, configuration.featureWidth)
                     : rows.squeezed(axis: 0)[start ..< end, 0...]
                 let position = contiguous.written
+                let count = end - start
+                let firstWrite = contiguous.keys.isEmpty
+                let capacity = firstWrite ? contiguous.initialCapacity(for: count) : count
                 for index in 0 ..< configuration.numHiddenLayers {
                     let (keys, values) = model.contextKV(
-                        layer: index, features: features, start: position)
-                    contiguous.appendLayer(index: index, keys: keys, values: values)
+                        layer: index, features: features, start: position, capacity: capacity)
+                    if firstWrite {
+                        contiguous.installFirstLayer(keys: keys, values: values, capacity: capacity)
+                    } else {
+                        contiguous.appendLayer(index: index, keys: keys, values: values)
+                    }
                 }
                 contiguous.advanceWritten(by: end - start)
             }

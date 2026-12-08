@@ -26,6 +26,8 @@ private let cbv2MTPAcceptancePacketKernel = MLXFast.metalKernel(
         """)
 
 /// The impossible proposal is acceptance-only; the actual draft tensor is unchanged.
+/// Draft `i` (verified by row `i + 1`) is dead when `i + 1 >= rowLimit`: limit 2 kills
+/// the second draft, limit 1 both (a forced rejection of the first draft).
 private let cbv2MTPRowLimitedPacketKernel = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_packet",
     inputNames: ["drafts", "targets", "flags", "rowLimit"],
@@ -35,7 +37,7 @@ private let cbv2MTPRowLimitedPacketKernel = MLXFast.metalKernel(
         const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
         const uint t = uint(targets_shape[0]);
         if (i < d) {
-            packet[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
+            packet[i] = int(i) + 1 >= int(rowLimit[0]) ? -2 : drafts[i];
         } else if (i < d + t) {
             const uint j = i - d;
             packet[i] = flags[j] != 0 ? -1 : targets[j];
@@ -46,7 +48,7 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_drafts", inputNames: ["drafts", "rowLimit"],
     outputNames: ["out"], source: """
         const uint i = thread_position_in_grid.x;
-        out[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
+        out[i] = int(i) + 1 >= int(rowLimit[0]) ? -2 : drafts[i];
         """)
 
 struct CBv2MTPRowWork {

@@ -53,23 +53,27 @@ extension Inkling2Kernels {
         var names = inputNames
         if let cap = names.firstIndex(of: "caps") { names.insert("liveRows", at: cap) }
         else { names.append("liveRows") }
+        // Live pairs of a limited 3-row step: the first `liveRows` rows (1 or 2), row-major.
+        let live = "(max(1, int(liveRows[0])) * TOPK)"
         var body = source.replacingOccurrences(
             of: "const int assignments = idx_shape[0] * TOPK;",
-            with: "const int assignments = (idx_shape[0] == 3 && liveRows[0] < 3) ? 2 * TOPK : idx_shape[0] * TOPK;")
+            with: "const int assignments = (idx_shape[0] == 3 && liveRows[0] < 3) ? \(live) : idx_shape[0] * TOPK;")
         body = body.replacingOccurrences(
-            of: "i < PAIRS;", with: "i < ((ROWS == 3 && liveRows[0] < 3) ? 2 * TOPK : PAIRS);")
+            of: "i < PAIRS;", with: "i < ((ROWS == 3 && liveRows[0] < 3) ? \(live) : PAIRS);")
         // The register plan: a skipped row's lanes hold no pair, so no work item counts them.
         body = body.replacingOccurrences(
             of: "const int myE = (lane < PAIRS) ?",
-            with: "const int myE = (lane < ((ROWS == 3 && liveRows[0] < 3) ? 2 * TOPK : PAIRS)) ?")
+            with: "const int myE = (lane < ((ROWS == 3 && liveRows[0] < 3) ? \(live) : PAIRS)) ?")
         if name.contains("_down") {
-            // Exactly one y work item initializes the omitted pair outputs; no other
-            // work item writes them, and no skipped activation is ever read.
+            // Exactly one y work item initializes the omitted pairs' outputs (every pair
+            // of the rows from liveRows to 3); no other work item writes them, and no
+            // skipped activation is ever read.
             let zero = """
                 if (ROWS == 3 && liveRows[0] < 3 && threadgroup_position_in_grid.y == 0) {
-                    for (uint z = thread_position_in_grid.x; z < uint(TOPK * N);
+                    const uint ink2_live_out = uint(\(live)) * uint(N);
+                    for (uint z = ink2_live_out + thread_position_in_grid.x; z < uint(3 * TOPK * N);
                          z += threads_per_grid.x) {
-                        out[uint(2 * TOPK * N) + z] = T(0);
+                        out[z] = T(0);
                     }
                 }
 

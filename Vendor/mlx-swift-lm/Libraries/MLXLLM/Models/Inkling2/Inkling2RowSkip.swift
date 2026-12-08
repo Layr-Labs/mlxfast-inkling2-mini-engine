@@ -14,6 +14,14 @@ enum Inkling2RowSkip {
         let three = MLXArray([Int32(3)])
     }
     private static let constants = Constants()
+    /// Limit 1: a round whose first draft's probability is below this verifies the carry row
+    /// alone (both drafts dead, as if the first were rejected). 0 keeps the two-row floor.
+    /// `DARKBLOOM_INKLING2_ROW_SKIP_FIRST_THRESHOLD`, clamped to [0, 1].
+    static let firstThreshold: Float = {
+        let parsed = Float(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP_FIRST_THRESHOLD"] ?? "")
+        let value = parsed.flatMap { $0.isFinite ? $0 : nil } ?? 0.25
+        return min(max(value, 0), 1)
+    }()
     static var one: MLXArray { constants.one }
     static var three: MLXArray { constants.three }
     static var rows: MLXArray { CBv2MTPVerificationRowLimit.current?.array ?? three }

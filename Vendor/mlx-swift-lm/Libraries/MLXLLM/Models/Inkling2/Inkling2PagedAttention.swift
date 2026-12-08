@@ -294,7 +294,18 @@ public enum Inkling2PagedAttention {
         /// Next fence of the write chain. Later writers and readers of the
         /// slabs must consume it.
         public let writeFence: MLXArray
+        /// `output` already carries the attention output gate (`outputGate:`).
+        public var gated: Bool = false
     }
+
+    /// `DARKBLOOM_INKLING2_PREFILL_ATTN_GATE=0` keeps the output gate a separate
+    /// dispatch after the prefill kernel.
+    public static let prefillOutputGateActive: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ATTN_GATE"]?
+            .lowercased()
+        let on = raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        return on && Inkling2PagedAttentionMetal.prefillGatedBody != nil
+    }()
 
     /// Attend `L` queries per row over the row's paged history plus the call's
     /// own tokens.
@@ -333,6 +344,7 @@ public enum Inkling2PagedAttention {
         layout: Layout = .headMajor,
         kernel: Kernel = .automatic,
         subPartitions: Int? = nil,
+        outputGate: MLXArray? = nil,
         stream: StreamOrDevice = .default
     ) -> Output {
         // One shape read per array: each read copies the shape out of MLX.
@@ -521,11 +533,21 @@ public enum Inkling2PagedAttention {
             return Output(output: outputs[0], writeFence: outputs[1])
         }
         if pass == .prefill {
+            // The output gate joins the epilogue for the record's binding classes
+            // (slabs, few segments: Metal's 31 buffer slots hold the extra input).
+            let gate: MLXArray? = outputGate.flatMap { g in
+                guard prefillOutputGateActive, storageBindings <= fewSegmentBindings, g.ndim == 3,
+                    g.shape == [b, l, queryHeads * headDim], g.dtype == dtype, g.strides[2] == 1
+                else { return nil }
+                return g
+            }
+            var prefillVariant = variant
+            prefillVariant.gate = gate != nil
             let launch = launches.launch(
-                .init(pass: .prefill, variant: variant, b: b, l: l, heads: queryHeads, parts: 0)
+                .init(pass: .prefill, variant: prefillVariant, b: b, l: l, heads: queryHeads, parts: 0)
             ) {
                 $0.prepare(
-                    template: variant.template(pass: .prefill),
+                    template: prefillVariant.template(pass: .prefill),
                     grid: (kvHeads * groups * threads, b, 1), threadGroup: (threads, 1, 1),
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
@@ -540,8 +562,8 @@ public enum Inkling2PagedAttention {
                     contiguous(newValues, stream: stream),
                 ] + storageInputs + [
                     cache.tables, plan.rowInfo, cache.writeFence,
-                ], stream: stream)
-            return Output(output: outputs[0], writeFence: outputs[1])
+                ] + (gate.map { [$0] } ?? []), stream: stream)
+            return Output(output: outputs[0], writeFence: outputs[1], gated: gate != nil)
         }
         if pass == .sequential {
             let launch = launches.launch(
@@ -867,6 +889,8 @@ public enum Inkling2PagedAttention {
         /// Simdgroups per block of the split family: 2 take a partition's two
         /// halves in parallel, 1 takes them in order. Same bits.
         var psub: Int = 1
+        /// Prefill pass only: the output gate runs in the epilogue (`ogate` input).
+        var gate: Bool = false
 
         /// The merge pass depends on the dtype, head dim and layout only.
         var mergeVariant: Variant {
@@ -912,7 +936,7 @@ public enum Inkling2PagedAttention {
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
-                    + (psub > 1 ? "_p\(psub)" : "")
+                    + (psub > 1 ? "_p\(psub)" : "") + (gate ? "_gate" : "")
             }
         }
     }
@@ -981,7 +1005,12 @@ public enum Inkling2PagedAttention {
                     case .split, .splitItemsFirst, .splitItems:
                         body = Inkling2PagedAttentionMetal.splitBody
                     case .fused: body = Inkling2PagedAttentionMetal.fusedBody
-                    case .prefill: body = Inkling2PagedAttentionMetal.prefillBody
+                    case .prefill:
+                        body =
+                            variant.gate
+                            ? (Inkling2PagedAttentionMetal.prefillGatedBody
+                                ?? Inkling2PagedAttentionMetal.prefillBody)
+                            : Inkling2PagedAttentionMetal.prefillBody
                     default: body = Inkling2PagedAttentionMetal.sequentialBody
                     }
                     let pageInputs = binding.names.filter { $0 != "segoff" }
@@ -1014,7 +1043,8 @@ public enum Inkling2PagedAttention {
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: perQuery + binding.names
-                            + ["tables", "rowinfo", "wfence"] + extra,
+                            + ["tables", "rowinfo", "wfence"] + extra
+                            + (pass == .prefill && variant.gate ? ["ogate"] : []),
                         outputNames: outputs,
                         source: body.replacingOccurrences(
                             of: "PAGES_DECL", with: binding.declaration
@@ -1100,4 +1130,35 @@ public enum Inkling2PagedAttention {
     }
 
     static let segmentOffsets = SegmentOffsets()
+}
+
+/// The prefill body variant whose epilogue applies the attention output gate.
+extension Inkling2PagedAttentionMetal {
+    /// `prefillBody` with the attention output gate in its epilogue: each stored
+    /// element is `T(float(T(o)) * sigmoid(g))` with `Inkling2StageFusion.outputGateKernel`'s
+    /// sigmoid, i.e. the bits that kernel writes from the ungated output. `ogate` is the
+    /// `[B, L, QH * D]` gate logits (unit inner stride). Nil when an anchor is missing,
+    /// so the gate then stays a separate dispatch.
+    static let prefillGatedBody: String? = {
+        // Anchors without leading spaces: the literal's indentation is stripped.
+        let rowAnchor = "device T* orow = out + ((size_t)(b * L + ir) * QH + hr) * D;\n"
+        let valueAnchor =
+            "for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));\n"
+        guard prefillBody.components(separatedBy: rowAnchor).count == 2,
+            prefillBody.components(separatedBy: valueAnchor).count == 2
+        else { return nil }
+        let gateRow = rowAnchor
+            + "        const device T* ogate_row = ogate + int64_t(b) * ogate_strides[0]"
+            + " + int64_t(ir) * ogate_strides[1] + int64_t(hr) * D;\n"
+        let gatedValue = [
+            "for (int e = 0; e < 4; e++) {",
+            "                const T oav = T(ink2::finish_value(o[c][r * 4 + e], f));",
+            "                const float ogv = static_cast<float>(ogate_row[c * 16 + fc.x + e]);",
+            "                const float ogs = 1.0f / (1.0f + metal::precise::exp(metal::abs(ogv)));",
+            "                ov[e] = static_cast<T>(static_cast<float>(oav) * (ogv < 0.0f ? ogs : 1.0f - ogs));",
+            "            }",
+        ].joined(separator: "\n") + "\n"
+        return prefillBody.replacingOccurrences(of: rowAnchor, with: gateRow)
+            .replacingOccurrences(of: valueAnchor, with: gatedValue)
+    }()
 }
