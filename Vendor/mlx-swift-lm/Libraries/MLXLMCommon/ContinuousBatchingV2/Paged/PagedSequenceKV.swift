@@ -559,9 +559,15 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         precondition(
             absoluteOffset >= frozenHighWater, "decode write inside the frozen region")
         guardSpeculativeSpan(adding: 1)
-        do { try prepareImmutableWrite(count: 1) } catch {
-            pool.writeValidation.record(error)
+        if released {
+            pool.writeValidation.record(PagedImmutableSnapshotError.ineligible)
             return (0, 0)
+        }
+        if immutableCopyScratch != nil {
+            do { try prepareImmutableWrite(count: 1) } catch {
+                pool.writeValidation.record(error)
+                return (0, 0)
+            }
         }
         let s = pool.config.pageSize
         let page = ensurePage(logicalPage: absoluteOffset / s)
@@ -569,6 +575,44 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         absoluteOffset += 1
         writtenHighWater = max(writtenHighWater, absoluteOffset)
         return (page, slot)
+    }
+
+    /// Batched equivalent of `count` consecutive `prepareDecodeWrite()` calls for
+    /// single-row fused writes (decode/verify windows and fused-write prefill chunks).
+    /// Preserves exact page allocation order, validation, and reservation semantics.
+    @discardableResult
+    func prepareFusedDecodeWrites(count n: Int) -> Bool {
+        guard n > 0 else { return true }
+        if pool.refuseUnplannedAttentionMutation(
+            "cursor-only fused decode writes", dtype: groupKey.dtype)
+        {
+            return false
+        }
+        precondition(
+            absoluteOffset + n <= maxLength,
+            "write past maxLength (\(absoluteOffset) + \(n) > \(maxLength))")
+        precondition(
+            absoluteOffset >= frozenHighWater, "decode write inside the frozen region")
+        guardSpeculativeSpan(adding: n)
+        if released {
+            pool.writeValidation.record(PagedImmutableSnapshotError.ineligible)
+            return false
+        }
+        if immutableCopyScratch != nil {
+            do { try prepareImmutableWrite(count: n) } catch {
+                pool.writeValidation.record(error)
+                return false
+            }
+        }
+        let s = pool.config.pageSize
+        let firstLP = absoluteOffset / s
+        let lastLP = (absoluteOffset + n - 1) / s
+        for lp in firstLP ... lastLP {
+            _ = ensurePage(logicalPage: lp)
+        }
+        absoluteOffset += n
+        writtenHighWater = max(writtenHighWater, absoluteOffset)
+        return true
     }
 
     private func ensurePage(logicalPage lp: Int) -> Int32 {

@@ -3398,7 +3398,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
-        handlePreemptions(plan.preemptions, now: stepNow)
+        if !plan.preemptions.isEmpty {
+            handlePreemptions(plan.preemptions, now: stepNow)
+        }
         guard !plan.assignments.isEmpty else {
             flushPendingMTPPostFinalize()
             publishGauges()
@@ -5553,7 +5555,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         finalizeClockNanos = readbackDoneNanos
         defer { finalizeClockNanos = 0 }
         let tokenProducingRows = step.tokenProducingRows
-        step.nonFiniteFailures = Set(nonFiniteIndices.map { step.sampledRows[$0] })
+        step.nonFiniteFailures =
+            nonFiniteIndices.isEmpty ? [] : Set(nonFiniteIndices.map { step.sampledRows[$0] })
         if !step.sampledRows.isEmpty {
             var tokens = host.map(Int.init)
             var ids = step.sampledRows
@@ -5592,11 +5595,13 @@ public final class EngineLoopV2: @unchecked Sendable {
         // state. Sharing layers and historical copies have consumed them now.
         // Exact offsets protect any already-launched chained successor; staged
         // MTP rows keep their own rollback/commit lifetime instead.
-        for (id, range) in step.computedRanges {
-            let rows = step.deferredReleases.first { $0.id == id }?.state ?? kvStates[id]
-            for row in rows ?? [] {
-                (row as? CBv2WindowedSequenceKV)?
-                    .retireBorrowableChunkViews(afterFencedPosition: range.upperBound)
+        if !(backend is PagedKVBackend) {
+            for (id, range) in step.computedRanges {
+                let rows = step.deferredReleases.first { $0.id == id }?.state ?? kvStates[id]
+                for row in rows ?? [] {
+                    (row as? CBv2WindowedSequenceKV)?
+                        .retireBorrowableChunkViews(afterFencedPosition: range.upperBound)
+                }
             }
         }
 
@@ -5605,19 +5610,26 @@ public final class EngineLoopV2: @unchecked Sendable {
         // so consulting scheduler state would expose in-flight KV. MTP verify
         // rows wait for their accept/reject rollback below; every other row is
         // final after the host sync and recurrent commit above.
-        let mtpVerifyIDs = Set(step.mtpRound?.verify?.rows.map(\.id) ?? [])
-        for (id, range) in step.computedRanges
-        where !step.discard.contains(id) && !mtpVerifyIDs.contains(id)
-            && !step.nonFiniteFailures.contains(id)
+        let verifyRows = step.mtpRound?.verify?.rows
+        if step.computedRanges.count == 1, let vRows = verifyRows, vRows.count == 1,
+            step.computedRanges.first?.key == vRows[0].id
         {
-            // A chained-plan preemption may already have detached this row
-            // from `kvStates`, but the finalized step still owns the exact
-            // state through `deferredReleases`. Publish before that fence
-            // releases the pages so the completed prefix remains reusable.
-            let detachedState = step.deferredReleases.first { $0.id == id }?.state
-            publishFinalizedResidentBlocks(
-                requestID: id, safeComputedEnd: range.upperBound,
-                state: detachedState)
+            // Single-stream continuing MTP verify round: no non-verify row to publish.
+        } else {
+            let mtpVerifyIDs = verifyRows.map { Set($0.map(\.id)) } ?? Set<CBv2RequestID>()
+            for (id, range) in step.computedRanges
+            where !step.discard.contains(id) && !mtpVerifyIDs.contains(id)
+                && !step.nonFiniteFailures.contains(id)
+            {
+                // A chained-plan preemption may already have detached this row
+                // from `kvStates`, but the finalized step still owns the exact
+                // state through `deferredReleases`. Publish before that fence
+                // releases the pages so the completed prefix remains reusable.
+                let detachedState = step.deferredReleases.first { $0.id == id }?.state
+                publishFinalizedResidentBlocks(
+                    requestID: id, safeComputedEnd: range.upperBound,
+                    state: detachedState)
+            }
         }
 
         // Materialize any lazy logprob gathers at this same boundary (they
@@ -5641,7 +5653,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         var finalizedPlainWork = false
         var finalizedPlainRowCount = 0
         var committedPlainRows: [CBv2RequestID] = []
-        let mtpSeedIDs = Set(step.mtpRound?.seedRows.map(\.id) ?? [])
+        let mtpSeedIDs: Set<CBv2RequestID> =
+            (step.sampledRows.isEmpty || step.mtpRound?.seedRows.isEmpty != false)
+            ? [] : Set(step.mtpRound!.seedRows.map(\.id))
         var deferredMTPFinishes: [CBv2RequestID: CBv2FinishReason] = [:]
 
         func finishPlainRow(_ id: CBv2RequestID, reason: CBv2FinishReason) {

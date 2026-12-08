@@ -5,18 +5,36 @@ import MLXLMCommon
 /// A row limit affects expert work and acceptance, never target values in live rows.
 enum Inkling2RowSkip {
     static let enabled = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP"] != "0"
-    static let threshold: Float = {
-        let parsed = Float(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP_THRESHOLD"] ?? "")
-        return parsed.flatMap { $0.isFinite ? $0 : nil } ?? 0.30
-    }()
+
+    private static func parseThreshold(_ name: String) -> Float? {
+        guard let raw = ProcessInfo.processInfo.environment[name],
+            let parsed = Float(raw), parsed.isFinite
+        else { return nil }
+        return parsed
+    }
+
+    static let threshold1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T1") ?? 0.25
+    static let threshold2: Float =
+        parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T2")
+        ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_THRESHOLD") ?? 0.30
+    static let threshold3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T3") ?? 0.30
+    static var threshold: Float { threshold2 }
+
     private final class Constants: @unchecked Sendable {
         let one = MLXArray([Float(1)])
+        let oneRow = MLXArray([Int32(1)])
         let three = MLXArray([Int32(3)])
+        let four = MLXArray([Int32(4)])
+        let unlimited = MLXArray([Int32(1 << 20)])
     }
     private static let constants = Constants()
     static var one: MLXArray { constants.one }
+    static var oneRow: MLXArray { constants.oneRow }
     static var three: MLXArray { constants.three }
-    static var rows: MLXArray { CBv2MTPVerificationRowLimit.current?.array ?? three }
+    static var four: MLXArray { constants.four }
+    static var unlimited: MLXArray { constants.unlimited }
+    static var current: MLXArray? { enabled ? CBv2MTPVerificationRowLimit.current?.array : nil }
+    static var rows: MLXArray { CBv2MTPVerificationRowLimit.current?.array ?? unlimited }
 
     static func routingInputs(_ inputs: [MLXArray]) -> [MLXArray] {
         guard enabled else { return inputs }

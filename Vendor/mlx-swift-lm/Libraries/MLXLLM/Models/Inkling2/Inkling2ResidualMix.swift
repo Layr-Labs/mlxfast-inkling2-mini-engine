@@ -14,6 +14,16 @@ import MLX
 /// load. It is not bit-identical to the plain graph (different reduction
 /// order; prefill == decode bits are not required by the gates); decode and
 /// verify steps keep the plain graph.
+/// Factored loop messages for prefill: `m[r, q, c] = w[r, q, 0] * (s0[r, c] * inv0[r]) + w[r, q, 1] * (s1[r, c] * inv1[r])`,
+/// 0-ULP bit-identical to `Inkling2ResidualMix.mix` without materializing `[1, M, 4, H]` FP32 per loop layer.
+struct Inkling2FactoredMessages {
+    let s0: MLXArray      // [M, H] BF16
+    let s1: MLXArray      // [M, H] BF16
+    let inv0: MLXArray    // [M] FP32
+    let inv1: MLXArray    // [M] FP32
+    let weights: MLXArray // [M, 4, 2] FP32 (contiguous per-layer slice)
+}
+
 enum Inkling2ResidualMix {
     /// `DARKBLOOM_INKLING2_PREFILL_MIX_KERNEL=0` keeps the plain graph in prefill.
     static let enabled: Bool = {
@@ -245,6 +255,80 @@ if (q+1<NQ) threadgroup_barrier(mem_flags::mem_threadgroup);
 """,
             ensureRowContiguous: true
         )
+    }
+
+    /// Single-launch factored loop messages for an entire pass (`1` launch vs `12` `residual_mix_s2`,
+    /// 0-ULP bit-identical to `make(states: 2)` `T=256, SIMDS=8, PER=9`).
+    private static let prepareLoopMsgsKernel = MLXFast.metalKernel(
+        name: "inkling2_prepare_loop_msgs",
+        inputNames: ["s0", "s1", "queries"], outputNames: ["inv0", "inv1", "out_w"],
+        source: #"""
+constexpr int T=256, PER=(H+T-1)/T, SIMDS=T/32;
+constexpr float EPS=1e-6f; const float SCALE=1.0f/sqrt(float(H));
+threadgroup float stat[2*SIMDS], partial[NQ*2*SIMDS];
+const int row=int(threadgroup_position_in_grid.y), M=int(threadgroups_per_grid.y);
+const uint tid=thread_position_in_threadgroup.x;
+const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
+const size_t base=size_t(row)*H;
+float v0[PER], v1[PER]; float ss0=0.0f, ss1=0.0f;
+for (int j=0; j<PER; ++j) {
+    const int h=int(tid)+j*T;
+    const float a=h<H?float(s0[base+h]):0.0f, b=h<H?float(s1[base+h]):0.0f;
+    v0[j]=a; ss0=fma(a,a,ss0); v1[j]=b; ss1=fma(b,b,ss1);
+}
+ss0=simd_sum(ss0); ss1=simd_sum(ss1);
+if (lane==0) { stat[simd]=ss0; stat[SIMDS+simd]=ss1; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float tot0=0.0f, tot1=0.0f;
+for (int g=0; g<SIMDS; ++g) { tot0+=stat[g]; tot1+=stat[SIMDS+g]; }
+const float is0=rsqrt(tot0/float(H)+EPS), is1=rsqrt(tot1/float(H)+EPS);
+if (tid==0) { inv0[row]=is0; inv1[row]=is1; }
+for (int j=0; j<PER; ++j) { v0[j]*=is0; v1[j]*=is1; }
+_Pragma("clang loop unroll(disable)")
+for (int q=0; q<NQ; ++q) {
+    float a0=0.0f, a1=0.0f;
+    for (int j=0; j<PER; ++j) {
+        const int h=int(tid)+j*T; const float qv=h<H?queries[size_t(q)*H+h]:0.0f;
+        a0=fma(v0[j],qv,a0); a1=fma(v1[j],qv,a1);
+    }
+    a0=simd_sum(a0); a1=simd_sum(a1);
+    if (lane==0) { partial[(q*2+0)*SIMDS+simd]=a0; partial[(q*2+1)*SIMDS+simd]=a1; }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (int(tid)<NQ) {
+    float sc0=0.0f, sc1=0.0f;
+    for (int g=0; g<SIMDS; ++g) { sc0+=partial[(tid*2+0)*SIMDS+g]; sc1+=partial[(tid*2+1)*SIMDS+g]; }
+    sc0*=SCALE; sc1*=SCALE; const float top=max(sc0,sc1);
+    sc0=exp(sc0-top); sc1=exp(sc1-top); const float sm=sc0+sc1;
+    const int lay=int(tid)>>2, qq=int(tid)&3;
+    const size_t o=((size_t(lay)*M+row)*4+qq)*2;
+    out_w[o+0]=sc0/sm; out_w[o+1]=sc1/sm;
+}
+"""#,
+        ensureRowContiguous: true
+    )
+
+    static func prepareLoopMessages(
+        queries: MLXArray, s0: MLXArray, s1: MLXArray
+    ) -> (s0: MLXArray, s1: MLXArray, inv0: MLXArray, inv1: MLXArray, weights: MLXArray)? {
+        guard active, queries.ndim == 3, queries.dim(1) == 4, queries.dtype == .float32,
+            s0.ndim == 3, s1.ndim == 3, s0.dim(0) == 1, s0.shape == s1.shape,
+            s0.dtype == .bfloat16, s1.dtype == .bfloat16
+        else { return nil }
+        let loopLayers = queries.dim(0), rows = s0.dim(1), hidden = s0.dim(2)
+        let nq = loopLayers * 4
+        guard hidden == 2304, rows >= 32, nq <= maximumQueries, queries.dim(2) == hidden else { return nil }
+        let s0Flat = s0.squeezed(axis: 0), s1Flat = s1.squeezed(axis: 0)
+        let key = LaunchKey(kind: 20, states: 2, rows: rows, hidden: hidden, count: nq, outType: .float32, weightType: .bfloat16, epsBits: 0)
+        let launch = kernels.launch(key) {
+            prepareLoopMsgsKernel.prepare(
+                template: [("H", hidden), ("NQ", nq)],
+                grid: (threads, rows, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[rows], [rows], [loopLayers, rows, 4, 2]],
+                outputDTypes: [.float32, .float32, .float32])
+        }
+        let out = launch([s0Flat, s1Flat, queries.reshaped(nq, hidden)])
+        return (s0Flat, s1Flat, out[0], out[1], out[2])
     }
 
     /// Whether the kernel covers this mix.
@@ -500,6 +584,147 @@ if (i<H) { op[i]=static_cast<OutT>(xh[j]*ih); op[H+i]=static_cast<OutT>(xm[j]*im
                 outputDTypes: [dtype, dtype, dtype])
         }
         let o = launch([hView, mView])
+        return (o[0].reshaped(1, l, 2 * hidden), o[1].reshaped(1, l, 2 * hidden), o[2].reshaped(1, l, 2 * hidden))
+    }
+
+    /// 0-ULP bit-identical `T=256, SIMDS=8, PER=9` gate input reading factored `(s0, s1, inv0, inv1, mw)` directly
+    /// (4x less message DRAM traffic than reading `[M, 4, H]` FP32, 0 B spill on `g17s` & `g15d`).
+    private static let kernelFactored1 = MLXFast.metalKernel(
+        name: "inkling2_gate_input_fact1",
+        inputNames: ["h", "s0", "s1", "inv0", "inv1", "mw"], outputNames: ["out"],
+        source: #"""
+constexpr int T=256, PER=(H+T-1)/T, SIMDS=T/32;
+threadgroup float stat[2*SIMDS];
+const uint row=threadgroup_position_in_grid.y, tid=thread_position_in_threadgroup.x;
+const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
+const size_t base=size_t(row)*H, ob=size_t(row)*2*H;
+const float i0=inv0[row], i1=inv1[row], w0=mw[(row*4+QIDX)*2+0], w1=mw[(row*4+QIDX)*2+1];
+float xh[PER], xm[PER]; float sh=0.0f, sm=0.0f;
+for (int j=0; j<PER; ++j) {
+    const int i=int(tid)+j*T;
+    const float hv=i<H?h[base+i]:0.0f;
+    float mv=0.0f;
+    if (i<H) {
+        const float v0=float(s0[base+i])*i0, v1=float(s1[base+i])*i1;
+        mv=fma(w0,v0,mv); mv=fma(w1,v1,mv);
+    }
+    xh[j]=hv; xm[j]=mv;
+    sh=fma(hv,hv,sh); sm=fma(mv,mv,sm);
+}
+sh=simd_sum(sh); sm=simd_sum(sm);
+if (lane==0) { stat[simd]=sh; stat[SIMDS+simd]=sm; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float th=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { th+=stat[g]; tm+=stat[SIMDS+g]; }
+const float ih=rsqrt(th/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
+for (int j=0; j<PER; ++j) {
+    const int i=int(tid)+j*T;
+    if (i<H) { out[ob+i]=bfloat(xh[j]*ih); out[ob+H+i]=bfloat(xm[j]*im); }
+}
+"""#,
+        ensureRowContiguous: true
+    )
+
+    private static let kernelFactored3 = MLXFast.metalKernel(
+        name: "inkling2_gate_input_fact3",
+        inputNames: ["h", "s0", "s1", "inv0", "inv1", "mw"], outputNames: ["o0", "o1", "o2"],
+        source: #"""
+constexpr int T=256, PER=(H+T-1)/T, SIMDS=T/32;
+threadgroup float stat[4*SIMDS];
+const uint row=threadgroup_position_in_grid.y, tid=thread_position_in_threadgroup.x;
+const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
+const size_t base=size_t(row)*H, ob=size_t(row)*2*H;
+const float i0=inv0[row], i1=inv1[row];
+float v0[PER], v1[PER];
+for (int j=0; j<PER; ++j) {
+    const int i=int(tid)+j*T;
+    v0[j]=i<H?(float(s0[base+i])*i0):0.0f;
+    v1[j]=i<H?(float(s1[base+i])*i1):0.0f;
+}
+device bfloat* outs[3]={o0,o1,o2};
+if constexpr (SHARED_H) {
+    float xh[PER]; float sh=0.0f;
+    for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; xh[j]=i<H?h[base+i]:0.0f; sh=fma(xh[j],xh[j],sh); }
+    sh=simd_sum(sh); if (lane==0) stat[simd]=sh; threadgroup_barrier(mem_flags::mem_threadgroup);
+    float th=0.0f; for (int g=0; g<SIMDS; ++g) th+=stat[g];
+    const float ih=rsqrt(th/float(H)+1e-6f);
+    bfloat rh[PER]; for (int j=0; j<PER; ++j) rh[j]=bfloat(xh[j]*ih);
+    for (int q=0; q<3; ++q) {
+        const float w0=mw[(row*4+q)*2+0], w1=mw[(row*4+q)*2+1];
+        float xm[PER]; float sm=0.0f;
+        for (int j=0; j<PER; ++j) {
+            float mv=0.0f; mv=fma(w0,v0[j],mv); mv=fma(w1,v1[j],mv);
+            xm[j]=mv; sm=fma(mv,mv,sm);
+        }
+        sm=simd_sum(sm); if (lane==0) stat[(q+1)*SIMDS+simd]=sm; threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tm=0.0f; for (int g=0; g<SIMDS; ++g) tm+=stat[(q+1)*SIMDS+g];
+        const float im=rsqrt(tm/float(H)+1e-6f);
+        device bfloat* op=outs[q]+ob;
+        for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { op[i]=rh[j]; op[H+i]=bfloat(xm[j]*im); } }
+    }
+} else {
+    for (int q=0; q<3; ++q) {
+        const size_t hb=(size_t(row)*3+q)*H;
+        const float w0=mw[(row*4+q)*2+0], w1=mw[(row*4+q)*2+1];
+        float xh[PER], xm[PER]; float sh=0.0f, sm=0.0f;
+        for (int j=0; j<PER; ++j) {
+            const int i=int(tid)+j*T;
+            const float hv=i<H?h[hb+i]:0.0f;
+            float mv=0.0f; mv=fma(w0,v0[j],mv); mv=fma(w1,v1[j],mv);
+            xh[j]=hv; xm[j]=mv;
+            sh=fma(hv,hv,sh); sm=fma(mv,mv,sm);
+        }
+        sh=simd_sum(sh); sm=simd_sum(sm);
+        const int sb=(q&1)*2*SIMDS;
+        if (lane==0) { stat[sb+simd]=sh; stat[sb+SIMDS+simd]=sm; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float th=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { th+=stat[sb+g]; tm+=stat[sb+SIMDS+g]; }
+        const float ih=rsqrt(th/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
+        device bfloat* op=outs[q]+ob;
+        for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { op[i]=bfloat(xh[j]*ih); op[H+i]=bfloat(xm[j]*im); } }
+    }
+}
+"""#,
+        ensureRowContiguous: true
+    )
+
+    static func normalizedFactored(
+        h: MLXArray, messages f: Inkling2FactoredMessages, qIndex: Int, dtype: DType
+    ) -> MLXArray? {
+        guard enabled, dtype == .bfloat16, h.dtype == .float32, h.ndim == 3, h.dim(0) == 1,
+            h.dim(2) == 2304, h.dim(1) == f.s0.dim(0)
+        else { return nil }
+        let l = h.dim(1), hidden = 2304
+        let launch = launches.launch(LaunchKey(kind: 10 + qIndex, rows: l, hidden: hidden, dtype: dtype)) {
+            kernelFactored1.prepare(
+                template: [("H", hidden), ("QIDX", qIndex)],
+                grid: (256, l, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[l, 2 * hidden]], outputDTypes: [.bfloat16])
+        }
+        return launch([h.squeezed(axis: 0), f.s0, f.s1, f.inv0, f.inv1, f.weights])[0].reshaped(1, l, 2 * hidden)
+    }
+
+    static func normalized3Factored(
+        h: MLXArray, sharedH: Bool, messages f: Inkling2FactoredMessages, dtype: DType
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard enabled, dtype == .bfloat16, h.dtype == .float32 else { return nil }
+        let l = f.s0.dim(0), hidden = f.s0.dim(1)
+        guard hidden == 2304, l > 0 else { return nil }
+        let hView: MLXArray
+        if sharedH {
+            guard h.ndim == 3, h.dim(0) == 1, h.dim(1) == l, h.dim(2) == hidden else { return nil }
+            hView = h.squeezed(axis: 0)
+        } else {
+            guard h.ndim == 4, h.dim(0) == 1, h.dim(1) == l, h.dim(2) == 3, h.dim(3) == hidden else { return nil }
+            hView = h.squeezed(axis: 0)
+        }
+        let launch = launches.launch(LaunchKey(kind: sharedH ? 21 : 22, rows: l, hidden: hidden, dtype: dtype)) {
+            kernelFactored3.prepare(
+                template: [("H", hidden), ("SHARED_H", sharedH)],
+                grid: (256, l, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[l, 2 * hidden], [l, 2 * hidden], [l, 2 * hidden]],
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+        }
+        let o = launch([hView, f.s0, f.s1, f.inv0, f.inv1, f.weights])
         return (o[0].reshaped(1, l, 2 * hidden), o[1].reshaped(1, l, 2 * hidden), o[2].reshaped(1, l, 2 * hidden))
     }
 }
