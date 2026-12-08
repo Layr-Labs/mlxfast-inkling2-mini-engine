@@ -1038,8 +1038,8 @@ public final class Inkling2DSparkModel: Module {
         #undef TRIM_OUT
         """)
 
-    /// FlashDecoding Stage 2 merge: combines `SPLIT_K` splits for any `Q_ROWS` (`1 ... 8`)
-    /// and writes `[1, Q_ROWS, QH * D]` directly in post-transpose layout ready for `oProj`.
+    /// FlashDecoding Stage 2 merge: 1 simdgroup (32 threads) per `(tok, qh)` with
+    /// SIMD-shuffle split weights (128x fewer `exp()` calls) and coalesced `float4` loads.
     private static let sdpaMergeKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_sdpa_merge",
         inputNames: ["pOut", "pMax", "pSum"],
@@ -1047,33 +1047,48 @@ public final class Inkling2DSparkModel: Module {
         source: """
             constexpr int D = 128;
             const uint Q_ROWS = uint(pMax_shape[2]);
-            const uint gid = thread_position_in_grid.x;
-            const uint total = Q_ROWS * uint(QH * D);
-            if (gid >= total) {
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint qh = tg % uint(QH);
+            const uint tok = tg / uint(QH);
+            if (tok >= Q_ROWS) {
                 return;
             }
-            const uint d = gid % uint(D);
-            const uint qh = (gid / uint(D)) % uint(QH);
-            const uint tok = gid / uint(QH * D);
-            float mMax = -INFINITY;
-            #pragma unroll
-            for (int sp = 0; sp < SPLIT_K; sp++) {
-                const float m = pMax[size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok];
-                mMax = max(mMax, m);
+            float myM = -INFINITY;
+            float myL = 0.0f;
+            if (lane < uint(SPLIT_K)) {
+                const size_t sIdx = size_t(qh * uint(SPLIT_K) + lane) * Q_ROWS + tok;
+                myM = pMax[sIdx];
+                myL = pSum[sIdx];
             }
+            const float mMax = simd_max(myM);
+            const float myW = (lane < uint(SPLIT_K) && myL > 0.0f) ? exp(myM - mMax) : 0.0f;
             float lTot = 0.0f;
-            float acc = 0.0f;
+            float4 acc = float4(0.0f);
+            const uint d4 = lane * 4u;
             #pragma unroll
             for (int sp = 0; sp < SPLIT_K; sp++) {
-                const size_t sIdx = size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok;
-                const float l = pSum[sIdx];
+                const float l = simd_shuffle(myL, ushort(sp));
+                const float w = simd_shuffle(myW, ushort(sp));
                 if (l > 0.0f) {
-                    const float w = exp(pMax[sIdx] - mMax);
+                    const size_t sIdx = size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok;
                     lTot = fma(l, w, lTot);
-                    acc = fma(pOut[sIdx * uint(D) + d], w, acc);
+                    const float4 v = *((const device float4*)(pOut + sIdx * uint(D) + d4));
+                    acc = fma(v, float4(w), acc);
                 }
             }
-            out[gid] = static_cast<bfloat16_t>(lTot > 0.0f ? (acc / lTot) : 0.0f);
+            const size_t outBase = (size_t(tok) * uint(QH) + qh) * uint(D) + d4;
+            if (lTot > 0.0f) {
+                out[outBase + 0] = static_cast<bfloat16_t>(acc.x / lTot);
+                out[outBase + 1] = static_cast<bfloat16_t>(acc.y / lTot);
+                out[outBase + 2] = static_cast<bfloat16_t>(acc.z / lTot);
+                out[outBase + 3] = static_cast<bfloat16_t>(acc.w / lTot);
+            } else {
+                out[outBase + 0] = static_cast<bfloat16_t>(0.0f);
+                out[outBase + 1] = static_cast<bfloat16_t>(0.0f);
+                out[outBase + 2] = static_cast<bfloat16_t>(0.0f);
+                out[outBase + 3] = static_cast<bfloat16_t>(0.0f);
+            }
             """)
 
     /// Fused native-BF16 Markov context: `bias + feat @ featW^T + rows @ rowW^T` -> `[B, S, C]` fp32.
@@ -1986,11 +2001,10 @@ public final class Inkling2DSparkModel: Module {
                     ],
                     outputDTypes: [.float32, .float32, .float32])
             }
-            let mergeTotal = qRows * c.numAttentionHeads * c.headDim
             let attendedFlat = Self.runCached(9, qRows, c.numAttentionHeads, c.headDim, sk, part) {
                 Self.sdpaMergeKernel.prepare(
                     template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk)],
-                    grid: ((mergeTotal + 127) / 128 * 128, 1, 1), threadGroup: (128, 1, 1),
+                    grid: (qRows * c.numAttentionHeads * 32, 1, 1), threadGroup: (32, 1, 1),
                     outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
                     outputDTypes: [.bfloat16])
             }[0]
