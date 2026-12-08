@@ -437,10 +437,16 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
         let isPrefill = !isRowExact
         return Inkling2RowExact.$active.withValue(isRowExact) {
             Inkling2PrefillStep.$active.withValue(isPrefill) {
-                let hidden = cbv2Hidden(
-                    tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
-                    positionIds: positionIds
-                ).hidden
+                let finalLayer: Int? =
+                    (positionIds == nil && isPrefill && tokens.dim(1) > Self.promptHeadRows
+                        && invariantPrefillBlockRows == nil)
+                    ? configuration.text.hiddenLayers - 1 : nil
+                let hidden = Inkling2PromptTail.$finalLayer.withValue(finalLayer) {
+                    cbv2Hidden(
+                        tokens, inputEmbedding: nil, cache: caches, recurrentState: recurrentState,
+                        positionIds: positionIds
+                    ).hidden
+                }
                 if isPrefill {
                     if invariantPrefillBlockRows != nil, hidden.dim(1) >= Self.promptHeadRows,
                         CBv2CertifiedTokenRequest.current == nil
