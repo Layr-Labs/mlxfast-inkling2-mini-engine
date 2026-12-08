@@ -436,7 +436,10 @@ public final class Inkling2DSparkModel: Module {
 
     // MARK: Custom Metal kernels
 
-    private struct LaunchKey: Hashable { let kind, a, b, c, d: Int }
+    private struct LaunchKey: Hashable {
+        let kind, a, b, c, d: Int
+        var capacity: Int = 0
+    }
 
     private final class LaunchCache: @unchecked Sendable {
         private let lock = NSLock()
@@ -453,9 +456,9 @@ public final class Inkling2DSparkModel: Module {
     private static let launchCache = LaunchCache()
     @inline(__always)
     private static func runCached(
-        _ kind: Int, _ a: Int, _ b: Int, _ c: Int, _ d: Int, _ inputs: [MLXArray],
+        _ kind: Int, _ a: Int, _ b: Int, _ c: Int, _ d: Int, _ inputs: [MLXArray], capacity: Int = 0,
         _ make: () -> MLXFast.MLXFastKernel.Launch
-    ) -> [MLXArray] { launchCache.launch(LaunchKey(kind: kind, a: a, b: b, c: c, d: d), make)(inputs) }
+    ) -> [MLXArray] { launchCache.launch(LaunchKey(kind: kind, a: a, b: b, c: c, d: d, capacity: capacity), make)(inputs) }
 
     private static let metalHeader = """
         #include <metal_simdgroup_matrix>
@@ -1036,7 +1039,7 @@ public final class Inkling2DSparkModel: Module {
         }
         """)
 
-    /// Fused `kNormContext + RoPE + transpose` over `[N, 2 * KVH * HD]` -> `[1, KVH, N, HD]` K & V.
+    /// Writes normalized, rotated keys and the paired values directly in head-major cache order.
     private static let ctxKVNormRoPEKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_ctx_kv_norm_rope",
         inputNames: ["kv", "kNorm", "freqs", "startPos"],
@@ -1047,16 +1050,25 @@ public final class Inkling2DSparkModel: Module {
             const uint N = uint(kv_shape[0]);
             const uint tg = threadgroup_position_in_grid.x;
             const uint i = thread_index_in_threadgroup;
-            const uint head = tg % TOTAL_H;
-            const uint tok = tg / TOTAL_H;
-            const size_t inBase = (size_t(tok) * TOTAL_H + head) * HD;
-            if (head >= uint(KVH)) {
-                const uint vh = head - uint(KVH);
-                const size_t oBase = (size_t(vh) * N + tok) * HD;
-                vOut[oBase + i] = kv[inBase + i];
-                vOut[oBase + i + HALF] = kv[inBase + i + HALF];
+            const uint cap = uint(startPos[1]), liveGroups = N * uint(KVH);
+            if (tg >= liveGroups) {
+                // Each tail thread zeros eight adjacent channels in both output planes.
+                const uint vecsPerRow = uint(HD / 8), tail = cap - N;
+                const uint vec = (tg - liveGroups) * HALF + i;
+                const uint row = vec / vecsPerRow;
+                if (row < uint(KVH) * tail) {
+                    const size_t at = (size_t(row / tail) * cap + N + row % tail) * vecsPerRow + vec % vecsPerRow;
+                    ((device uint4*)kOut)[at] = uint4(0u);
+                    ((device uint4*)vOut)[at] = uint4(0u);
+                }
                 return;
             }
+            const uint head = tg % uint(KVH), tok = tg / uint(KVH);
+            const size_t inBase = (size_t(tok) * TOTAL_H + head) * HD;
+            const size_t oBase = (size_t(head) * cap + tok) * HD;
+            const size_t vBase = inBase + size_t(KVH) * HD;
+            vOut[oBase + i] = kv[vBase + i];
+            vOut[oBase + i + HALF] = kv[vBase + i + HALF];
             const float x1 = float(kv[inBase + i]);
             const float x2 = float(kv[inBase + i + HALF]);
             float ss = fma(x1, x1, x2 * x2);
@@ -1082,7 +1094,6 @@ public final class Inkling2DSparkModel: Module {
             const float theta = pos / freqs[i];
             const float c = metal::fast::cos(theta);
             const float s = metal::fast::sin(theta);
-            const size_t oBase = (size_t(head) * N + tok) * HD;
             kOut[oBase + i] = static_cast<bfloat16_t>(n1 * c - n2 * s);
             kOut[oBase + i + HALF] = static_cast<bfloat16_t>(n1 * s + n2 * c);
             """)
@@ -1938,9 +1949,16 @@ public final class Inkling2DSparkModel: Module {
     public func contextKV(layer index: Int, features: MLXArray, start: Int) -> (
         keys: MLXArray, values: MLXArray
     ) {
+        contextKV(layer: index, features: features, start: start, capacity: features.dim(0))
+    }
+
+    func contextKV(layer index: Int, features: MLXArray, start: Int, capacity: Int) -> (
+        keys: MLXArray, values: MLXArray
+    ) {
         let c = configuration
         let layer = layers[index]
         let n = features.dim(0)
+        precondition(capacity >= n)
         let context = mixFeatures(features, row: index, weight: layer.featureNorm.weight)
         if index < derivedLayers.count, let kvCtxQ = derivedLayers[index].kvContext {
             let kv = quantizedLinear(context, kvCtxQ)
@@ -1948,15 +1966,17 @@ public final class Inkling2DSparkModel: Module {
                 layer.attention.kNormContext.weight.dtype == .bfloat16,
                 c.headDim % 64 == 0, c.headDim <= 256
             {
-                let half = c.headDim / 2, totalHeads = 2 * c.numKeyValueHeads, eb = Int(eps.bitPattern)
-                let out = Self.runCached(6, n, c.numKeyValueHeads, c.headDim, eb, [
-                    kv, layer.attention.kNormContext.weight, ropeFrequencies!, MLXArray([Int32(start)]),
-                ]) {
+                let half = c.headDim / 2, heads = c.numKeyValueHeads, eb = Int(eps.bitPattern)
+                let tailRows = (capacity - n) * heads
+                let groups = n * heads + (tailRows + 3) / 4
+                let shape = [1, heads, capacity, c.headDim]
+                let out = Self.runCached(6, n, heads, c.headDim, eb, [
+                    kv, layer.attention.kNormContext.weight, ropeFrequencies!, MLXArray([Int32(start), Int32(capacity)]),
+                ], capacity: capacity) {
                     Self.ctxKVNormRoPEKernel.prepare(
-                        template: [("KVH", c.numKeyValueHeads), ("HD", c.headDim), ("EPS_BITS", eb)],
-                        grid: (n * totalHeads * half, 1, 1), threadGroup: (half, 1, 1),
-                        outputShapes: [[1, c.numKeyValueHeads, n, c.headDim], [1, c.numKeyValueHeads, n, c.headDim]],
-                        outputDTypes: [.bfloat16, .bfloat16])
+                        template: [("KVH", heads), ("HD", c.headDim), ("EPS_BITS", eb)],
+                        grid: (groups * half, 1, 1), threadGroup: (half, 1, 1),
+                        outputShapes: [shape, shape], outputDTypes: [.bfloat16, .bfloat16])
                 }
                 return (out[0], out[1])
             }
