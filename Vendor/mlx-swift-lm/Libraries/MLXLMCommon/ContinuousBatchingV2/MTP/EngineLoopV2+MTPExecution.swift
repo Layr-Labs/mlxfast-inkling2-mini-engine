@@ -34,11 +34,12 @@ private let cbv2MTPRowLimitedPacketKernel = MLXFast.metalKernel(
         const uint i = thread_position_in_grid.x;
         const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
         const uint t = uint(targets_shape[0]);
+        const int maxAcc = max(0, rowLimit[0] - 1);
         if (i < d) {
-            packet[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
+            packet[i] = int(i) < maxAcc ? drafts[i] : -2;
         } else if (i < d + t) {
             const uint j = i - d;
-            packet[i] = flags[j] != 0 ? -1 : targets[j];
+            packet[i] = (int(j) <= maxAcc && flags[j] == 0) ? targets[j] : -1;
         }
         """)
 
@@ -46,7 +47,8 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_drafts", inputNames: ["drafts", "rowLimit"],
     outputNames: ["out"], source: """
         const uint i = thread_position_in_grid.x;
-        out[i] = rowLimit[0] < 3 && i == 1u ? -2 : drafts[i];
+        const int maxAcc = max(0, rowLimit[0] - 1);
+        out[i] = int(i) < maxAcc ? drafts[i] : -2;
         """)
 
 struct CBv2MTPRowWork {
@@ -1095,7 +1097,7 @@ extension EngineLoopV2 {
             : ([seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) }))
 
         let rowLimit: MLXArray?
-        if batch == 1, k == 2, mtp.config.acceptance == .exact,
+        if batch == 1, k >= 2, mtp.config.acceptance == .exact,
             let state = rowMetadata[0].assistantState,
             let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider
         {
@@ -1141,8 +1143,8 @@ extension EngineLoopV2 {
             let packetDrafts: MLXArray
             if let rowLimit {
                 packetDrafts = cbv2MTPRowLimitedDraftsKernel(
-                    [draftIDs, rowLimit], grid: (2, 1, 1), threadGroup: (2, 1, 1),
-                    outputShapes: [[1, 2]], outputDTypes: [.int32])[0]
+                    [draftIDs, rowLimit], grid: (k, 1, 1), threadGroup: (min(k, 256), 1, 1),
+                    outputShapes: [[1, k]], outputDTypes: [.int32])[0]
             } else { packetDrafts = draftIDs }
             var packetParts = [packetDrafts.reshaped([-1]), targetScores.reshaped([-1])]
             if let shortlist = target.shortlist {
