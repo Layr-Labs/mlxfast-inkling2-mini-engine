@@ -294,7 +294,18 @@ public enum Inkling2PagedAttention {
         /// Next fence of the write chain. Later writers and readers of the
         /// slabs must consume it.
         public let writeFence: MLXArray
+        /// `output` already carries the attention output gate (`outputGate:`).
+        public var gated: Bool = false
     }
+
+    /// `DARKBLOOM_INKLING2_PREFILL_ATTN_GATE=0` keeps the output gate a separate
+    /// dispatch after the prefill kernel.
+    public static let prefillOutputGateActive: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ATTN_GATE"]?
+            .lowercased()
+        let on = raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        return on && Inkling2PagedAttentionMetal.prefillGatedBody != nil
+    }()
 
     /// Attend `L` queries per row over the row's paged history plus the call's
     /// own tokens.
@@ -333,6 +344,7 @@ public enum Inkling2PagedAttention {
         layout: Layout = .headMajor,
         kernel: Kernel = .automatic,
         subPartitions: Int? = nil,
+        outputGate: MLXArray? = nil,
         stream: StreamOrDevice = .default
     ) -> Output {
         // One shape read per array: each read copies the shape out of MLX.
@@ -481,12 +493,21 @@ public enum Inkling2PagedAttention {
                 b * kvHeads * ((l + splitQPT - 1) / splitQPT) * splitQPT * gqa * plan.maxPartitions
                 * (headDim + 2)
         }
+        // A fresh prompt contained in its window reads entirely from the
+        // current chunk. Every 32-key tile must be full to use that path.
+        let useDensePrefill = densePrefillEnabled || cooperativePrefillKVEnabled || wideCooperativePrefillKVEnabled
+        let chunkIsDense = pass == .prefill && useDensePrefill && l % 32 == 0
+            && (plan.window ?? l) >= l
+            && plan.rows.allSatisfy { $0.queryStart == 0 && $0.base == 0 }
+        let cooperativeShape = chunkIsDense
+            && b == 1 && tokenMajor && dtype == .bfloat16 && headDim == 128 && gqa == 3
+        let widePrefill = wideCooperativePrefillKVEnabled && cooperativeShape
         let qpt: Int
         switch pass {
         case .sequential:
             qpt = queriesPerThreadgroup(
                 split: false, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size)
-        case .prefill: qpt = min(l, prefillQueriesPerThreadgroup)
+        case .prefill: qpt = widePrefill ? 32 : min(l, prefillQueriesPerThreadgroup)
         default: qpt = splitQPT
         }
         let blocks = pass == .prefill ? (qpt * gqa + 15) / 16 : (qpt * gqa + 7) / 8
@@ -495,10 +516,14 @@ public enum Inkling2PagedAttention {
         // partition); the sequential and prefill kernels one.
         let passPSUB = pass == .split || pass == .fused ? psub : 1
         let threads = 32 * blocks * passPSUB
+        let densePrefillEligible = chunkIsDense && l % qpt == 0 && (qpt * gqa) % 16 == 0
+        let cooperativeKV = cooperativeShape && densePrefillEligible
+            && (widePrefill || (cooperativePrefillKVEnabled && qpt == 16))
+        let densePrefill = densePrefillEligible && (densePrefillEnabled || cooperativeKV)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
-            write: write, psub: passPSUB)
+            write: write, psub: passPSUB, densePrefill: densePrefill, cooperativeKV: cooperativeKV)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -521,11 +546,21 @@ public enum Inkling2PagedAttention {
             return Output(output: outputs[0], writeFence: outputs[1])
         }
         if pass == .prefill {
+            // The output gate joins the epilogue for the record's binding classes
+            // (slabs, few segments: Metal's 31 buffer slots hold the extra input).
+            let gate: MLXArray? = outputGate.flatMap { g in
+                guard prefillOutputGateActive, storageBindings <= fewSegmentBindings, g.ndim == 3,
+                    g.shape == [b, l, queryHeads * headDim], g.dtype == dtype, g.strides[2] == 1
+                else { return nil }
+                return g
+            }
+            var prefillVariant = variant
+            prefillVariant.gate = gate != nil
             let launch = launches.launch(
-                .init(pass: .prefill, variant: variant, b: b, l: l, heads: queryHeads, parts: 0)
+                .init(pass: .prefill, variant: prefillVariant, b: b, l: l, heads: queryHeads, parts: 0)
             ) {
                 $0.prepare(
-                    template: variant.template(pass: .prefill),
+                    template: prefillVariant.template(pass: .prefill),
                     grid: (kvHeads * groups * threads, b, 1), threadGroup: (threads, 1, 1),
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
@@ -540,8 +575,8 @@ public enum Inkling2PagedAttention {
                     contiguous(newValues, stream: stream),
                 ] + storageInputs + [
                     cache.tables, plan.rowInfo, cache.writeFence,
-                ], stream: stream)
-            return Output(output: outputs[0], writeFence: outputs[1])
+                ] + (gate.map { [$0] } ?? []), stream: stream)
+            return Output(output: outputs[0], writeFence: outputs[1], gated: gate != nil)
         }
         if pass == .sequential {
             let launch = launches.launch(
@@ -852,6 +887,15 @@ public enum Inkling2PagedAttention {
     /// Queries per prefill threadgroup (16 x GQA rows, three simdgroups at GQA 3).
     static let prefillQueriesPerThreadgroup = 16
 
+    static let densePrefillEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] == "1"
+
+    static let cooperativePrefillKVEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_COOPERATIVE_KV"] == "1"
+
+    static let wideCooperativePrefillKVEnabled =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_COOPERATIVE_KV_QPT32"] ?? "1") == "1"
+
     /// Everything a kernel's source and template depend on.
     struct Variant: Hashable {
         let dtype: DType
@@ -867,6 +911,10 @@ public enum Inkling2PagedAttention {
         /// Simdgroups per block of the split family: 2 take a partition's two
         /// halves in parallel, 1 takes them in order. Same bits.
         var psub: Int = 1
+        /// Prefill pass only: the output gate runs in the epilogue (`ogate` input).
+        var gate: Bool = false
+        var densePrefill: Bool = false
+        var cooperativeKV: Bool = false
 
         /// The merge pass depends on the dtype, head dim and layout only.
         var mergeVariant: Variant {
@@ -890,6 +938,7 @@ public enum Inkling2PagedAttention {
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
+                    ("DENSE_PREFILL", densePrefill), ("COOPERATIVE_KV", cooperativeKV),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -912,7 +961,9 @@ public enum Inkling2PagedAttention {
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
-                    + (psub > 1 ? "_p\(psub)" : "")
+                    + (psub > 1 ? "_p\(psub)" : "") + (gate ? "_gate" : "")
+                    + (densePrefill ? "_dense" : "")
+                    + (cooperativeKV ? "_sharedkv" : "")
             }
         }
     }
@@ -981,7 +1032,12 @@ public enum Inkling2PagedAttention {
                     case .split, .splitItemsFirst, .splitItems:
                         body = Inkling2PagedAttentionMetal.splitBody
                     case .fused: body = Inkling2PagedAttentionMetal.fusedBody
-                    case .prefill: body = Inkling2PagedAttentionMetal.prefillBody
+                    case .prefill:
+                        body =
+                            variant.gate
+                            ? (Inkling2PagedAttentionMetal.prefillGatedBody
+                                ?? Inkling2PagedAttentionMetal.prefillBody)
+                            : Inkling2PagedAttentionMetal.prefillBody
                     default: body = Inkling2PagedAttentionMetal.sequentialBody
                     }
                     let pageInputs = binding.names.filter { $0 != "segoff" }
@@ -1014,7 +1070,8 @@ public enum Inkling2PagedAttention {
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: perQuery + binding.names
-                            + ["tables", "rowinfo", "wfence"] + extra,
+                            + ["tables", "rowinfo", "wfence"] + extra
+                            + (pass == .prefill && variant.gate ? ["ogate"] : []),
                         outputNames: outputs,
                         source: body.replacingOccurrences(
                             of: "PAGES_DECL", with: binding.declaration
@@ -1100,4 +1157,35 @@ public enum Inkling2PagedAttention {
     }
 
     static let segmentOffsets = SegmentOffsets()
+}
+
+/// The prefill body variant whose epilogue applies the attention output gate.
+extension Inkling2PagedAttentionMetal {
+    /// `prefillBody` with the attention output gate in its epilogue: each stored
+    /// element is `T(float(T(o)) * sigmoid(g))` with `Inkling2StageFusion.outputGateKernel`'s
+    /// sigmoid, i.e. the bits that kernel writes from the ungated output. `ogate` is the
+    /// `[B, L, QH * D]` gate logits (unit inner stride). Nil when an anchor is missing,
+    /// so the gate then stays a separate dispatch.
+    static let prefillGatedBody: String? = {
+        // Anchors without leading spaces: the literal's indentation is stripped.
+        let rowAnchor = "device T* orow = out + ((size_t)(b * L + ir) * QH + hr) * D;\n"
+        let valueAnchor =
+            "for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));\n"
+        guard prefillBody.components(separatedBy: rowAnchor).count == 2,
+            prefillBody.components(separatedBy: valueAnchor).count == 2
+        else { return nil }
+        let gateRow = rowAnchor
+            + "        const device T* ogate_row = ogate + int64_t(b) * ogate_strides[0]"
+            + " + int64_t(ir) * ogate_strides[1] + int64_t(hr) * D;\n"
+        let gatedValue = [
+            "for (int e = 0; e < 4; e++) {",
+            "                const T oav = T(ink2::finish_value(o[c][r * 4 + e], f));",
+            "                const float ogv = static_cast<float>(ogate_row[c * 16 + fc.x + e]);",
+            "                const float ogs = 1.0f / (1.0f + metal::precise::exp(metal::abs(ogv)));",
+            "                ov[e] = static_cast<T>(static_cast<float>(oav) * (ogv < 0.0f ? ogs : 1.0f - ogs));",
+            "            }",
+        ].joined(separator: "\n") + "\n"
+        return prefillBody.replacingOccurrences(of: rowAnchor, with: gateRow)
+            .replacingOccurrences(of: valueAnchor, with: gatedValue)
+    }()
 }

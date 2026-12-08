@@ -478,6 +478,11 @@ weights[size_t(row)*TOPK+dst]=wt;
         guard m > 0, experts >= 32, experts <= 256, experts % 32 == 0,
             topK > 0, topK <= 32, topK <= experts, router.bias.dim(0) == experts
         else { return nil }
+        let params = exactWeights.routerParams(routeScale: router.routeScale)
+        if let fused = Inkling2PrefillRouter.route(x, router: router, params: params, sortAscending: sortAscending) {
+            Inkling2Diagnostics.routerIndices?(fused.0)
+            return (fused.0, fused.1)
+        }
         let logits = matmul(x, transposedWeight: router.weight)
         let nsg = 4
         let key = LaunchKey(
@@ -493,7 +498,7 @@ weights[size_t(row)*TOPK+dst]=wt;
                 outputShapes: [[m, topK], [m, topK]],
                 outputDTypes: [.uint32, .float32])
         }
-        let out = launch([logits, router.bias, exactWeights.routerParams(routeScale: router.routeScale)])
+        let out = launch([logits, router.bias, params])
         Inkling2Diagnostics.routerIndices?(out[0])
         return (out[0], out[1])
     }
