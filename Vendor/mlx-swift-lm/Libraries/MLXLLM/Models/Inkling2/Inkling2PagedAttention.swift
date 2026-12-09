@@ -637,6 +637,9 @@ public enum Inkling2PagedAttention {
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
             write: write, psub: passPSUB, densePrefill: densePrefill,
+            reusePrefillBias: prefillBiasReuseEnabled && densePrefill && b == 1 && tokenMajor
+                && dtype == .bfloat16 && headDim == 128 && gqa == 3 && qpt == 16
+                && relativeWidth == 16 && extent % 4 == 0 && extent >= l,
             rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1,
             hasGate: fusedGate != nil)
         if pass == .fused {
@@ -1106,6 +1109,8 @@ public enum Inkling2PagedAttention {
     /// `DARKBLOOM_INKLING2_DENSE_PREFILL=0` disables the dense fresh-prompt NAX prefill specialization.
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
+    static let prefillBiasReuseEnabled =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_REUSE_BIAS"] ?? "1") == "1"
 
     struct PrepVariant: Hashable {
         let kvHeads: Int
@@ -1140,6 +1145,7 @@ public enum Inkling2PagedAttention {
         var psub: Int = 1
         /// Prefill pass only: fresh prompt contained in its window with full 32-key tiles.
         var densePrefill: Bool = false
+        var reusePrefillBias: Bool = false
         /// The fused kernel takes a batch-1 verify window's row limit (`deadTile`).
         var rowLimited: Bool = false
         /// Fuse output-gate sigmoid into prefill/sequential epilogue.
@@ -1302,7 +1308,9 @@ public enum Inkling2PagedAttention {
                             variant.psub == 8
                             ? Inkling2PagedAttentionMetal.fused8Body
                             : Inkling2PagedAttentionMetal.fusedBody
-                    case .prefill: body = Inkling2PagedAttentionMetal.prefillBody
+                    case .prefill:
+                        body = (variant.reusePrefillBias ? "#define INK2_REUSE_PREFILL_BIAS\n" : "")
+                            + Inkling2PagedAttentionMetal.prefillBody
                     default:
                         body =
                             variant.psub == 8

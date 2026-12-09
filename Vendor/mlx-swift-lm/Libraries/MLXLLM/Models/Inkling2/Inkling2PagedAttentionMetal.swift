@@ -1316,6 +1316,11 @@ enum Inkling2PagedAttentionMetal {
             float l[2] = {0.0f, 0.0f};
             threadgroup float scratch_all[NS * 16 * 32];
             threadgroup float* scratch = scratch_all + sg * (16 * 32);
+        #if defined(INK2_REUSE_PREFILL_BIAS)
+            static_assert(DENSE_PREFILL && NS == 1 && QPT == 16 && GQA == 3 && DREL == 16
+                          && REL % 4 == 0, "relative bias carry requires dense aligned prefill");
+            threadgroup float bias_carry[16 * 8];
+        #endif
             const device int32_t* table = tables + (size_t)b * maxp;
             const size_t head = (size_t)kvh * S * D;
             const int dense_stride = TM ? KVH * D : D;
@@ -1347,6 +1352,9 @@ enum Inkling2PagedAttentionMetal {
                             rf[4 + e] = (pres1 && t < DREL) ? rel[(size_t)qr1 * DREL + t] : T(0);
                         }
                     }
+        #if defined(INK2_REUSE_PREFILL_BIAS)
+                    vec<float, 8> first_bias;
+        #endif
                     if (dbase + 32 > 0) {
                         vec<float, 8> a0 = 0.0f, a1 = 0.0f;
                         vec<T, 8> p0, p1;
@@ -1359,6 +1367,9 @@ enum Inkling2PagedAttentionMetal {
                             for (int e = 0; e < 4; e++) { p0[r * 4 + e] = v0[e]; p1[r * 4 + e] = v1[e]; }
                         }
                         na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
+        #if defined(INK2_REUSE_PREFILL_BIAS)
+                        first_bias = a0;
+        #endif
                         const int d0 = dbase + fc.x;
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) {
@@ -1372,6 +1383,11 @@ enum Inkling2PagedAttentionMetal {
                     }
                     if (dspan >= 32 && dbase + 32 < REL) {
                         vec<float, 8> a0 = 0.0f, a1 = 0.0f;
+        #if defined(INK2_REUSE_PREFILL_BIAS)
+                        const bool reuse = k0 != k_beg;
+                        const bool save = k0 + BK <= qlast && dbase + 32 > 0;
+                        if (!reuse) {
+        #endif
                         vec<T, 8> p0, p1 = vec<T, 8>(T(0));
                         _Pragma("clang loop unroll(full)")
                         for (int r = 0; r < 2; r++) {
@@ -1381,13 +1397,32 @@ enum Inkling2PagedAttentionMetal {
                             for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
                         }
                         na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
+        #if defined(INK2_REUSE_PREFILL_BIAS)
+                        }
+        #endif
                         const int d0 = dbase + 32 + fc.x;
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) {
                             const int kr0_0 = qpos0 - (d0 + e) - k0;
+        #if !defined(INK2_REUSE_PREFILL_BIAS)
                             if (uint(kr0_0) < 32u) scratch[fc.y * 32 + kr0_0] = a0[e];
+        #endif
                             const int kr0_1 = qpos1 - (d0 + e) - k0;
+        #if defined(INK2_REUSE_PREFILL_BIAS)
+                            // This lane owns each carry slot on both tiles: dbase + k0 is fixed.
+                            _Pragma("clang loop unroll(full)")
+                            for (int r = 0; r < 2; r++) {
+                                const int row = fc.y + r * 8;
+                                const int col = r == 0 ? kr0_0 : kr0_1;
+                                if (uint(col) < 8u) {
+                                    const int slot = row * 8 + col;
+                                    scratch[row * 32 + col] = reuse ? bias_carry[slot] : a0[r * 4 + e];
+                                    if (save) bias_carry[slot] = first_bias[r * 4 + e];
+                                }
+                            }
+        #else
                             if (uint(kr0_1) < 32u) scratch[(fc.y + 8) * 32 + kr0_1] = a0[4 + e];
+        #endif
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
