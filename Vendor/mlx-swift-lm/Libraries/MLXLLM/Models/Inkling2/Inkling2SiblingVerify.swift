@@ -35,6 +35,37 @@ public enum Inkling2SiblingVerify {
         return 0.28
     }()
 
+    /// W=4 Adaptive Hybrid Tree (`[seed, d0_top1, d1, d0_top2]` via `sib=2` vs linear `[seed, d0, d1, d2]`):
+    /// `DARKBLOOM_INKLING2_HYBRID_W4=0/1` (default `1` = enabled; set `0` for A/B).
+    public static let hybridW4Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_HYBRID_W4"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    @TaskLocal public static var hybridW4Override: Bool? = nil
+    public static var hybridW4Active: Bool { hybridW4Override ?? hybridW4Enabled }
+
+    /// Minimum `p(d0_top2)` (`T_sib4`) for a free swap of slot 3 (`sib=2`) when `linKeep4` is true and `p(d0_top2) > P3`.
+    public static let w4MinSecondProb: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIBLING_W4_MIN_P"],
+           let v = Float(raw), v.isFinite
+        {
+            return v
+        }
+        return 0.15
+    }()
+
+    /// Minimum `p(d0_top2)` required to upgrade `rowCount = 3 -> 4` with `[seed, d0_top1, d1, d0_top2]` (`sib=2`)
+    /// when `RowSkip` would otherwise keep `rowCount = 3` (`!linKeep4` or Step-2 early exit).
+    /// Set `>= 2.0` to disable paid `3 -> 4` sibling upgrades while keeping free `linKeep4` swaps.
+    public static let w4UpgradeThreshold: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIBLING_W4_UPGRADE_T3"],
+           let v = Float(raw), v.isFinite
+        {
+            return v
+        }
+        return 0.45
+    }()
+
     public static func withFlag<T>(_ f: MLXArray?, _ body: () throws -> T) rethrows -> T {
         try CBv2MTPSiblingVerifyFlag.$current.withValue(f.map { .init($0) }, operation: body)
     }

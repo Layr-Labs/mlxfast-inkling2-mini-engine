@@ -510,12 +510,17 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     /// True when a confirmed zero-copy speculation already covers `depth` and was
     /// already submitted via `asyncEval`, so `draftBlock` introduces no new lazy ops.
     func hasConfirmedSpeculation(requestState: any CBv2MTPRequestState, depth: Int) -> Bool
+
+    /// True when `speculateNextRound` has an unconfirmed pending speculation attached to `requestState`.
+    func hasPendingSpeculation(requestState: any CBv2MTPRequestState) -> Bool
 }
 
 extension CBv2MTPPostVerifySpeculating {
     public func hasConfirmedSpeculation(
         requestState: any CBv2MTPRequestState, depth: Int
     ) -> Bool { false }
+
+    public func hasPendingSpeculation(requestState: any CBv2MTPRequestState) -> Bool { false }
 }
 
 /// Optional bypass for request-stateful drafters when an external proposal
@@ -526,6 +531,22 @@ public protocol CBv2MTPExternalDraftBypassing: CBv2MTPRequestStatefulDrafter {
     func stageExternalDraftRound(
         seedHidden: MLXArray, depth: Int, requestState: any CBv2MTPRequestState
     ) -> Bool
+
+    /// Optional zero-sync GPU combiner for medium-confidence external proposals when a
+    /// confirmed post-verify speculation is already resident on GPU (`spec.ids`).
+    /// Returns `(draftIDs: [1, depth], siblingFlag: [1])` after staging the round, or `nil`
+    /// to fall back to `stageExternalDraftRound`.
+    func stageExternalHybridForkRound(
+        proposal: [Int32], seedHidden: MLXArray, depth: Int,
+        requestState: any CBv2MTPRequestState
+    ) -> (draftIDs: MLXArray, siblingFlag: MLXArray)?
+}
+
+public extension CBv2MTPExternalDraftBypassing {
+    func stageExternalHybridForkRound(
+        proposal: [Int32], seedHidden: MLXArray, depth: Int,
+        requestState: any CBv2MTPRequestState
+    ) -> (draftIDs: MLXArray, siblingFlag: MLXArray)? { nil }
 }
 
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):

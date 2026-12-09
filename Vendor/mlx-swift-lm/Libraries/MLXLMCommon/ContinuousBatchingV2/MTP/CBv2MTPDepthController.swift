@@ -975,7 +975,7 @@ enum CBv2MTPMarginalDepthPolicy {
 /// certified greedy verification head (`CBv2CertifiedTokenRequest`) and works
 /// cleanly even when a runner supplies `fixedDraftTokens != nil` as its
 /// declared maximum depth.
-enum CBv2MTPFastAdaptiveConfig {
+public enum CBv2MTPFastAdaptiveConfig {
     static let maximumDepth = CBv2MTPRequestAcceptanceState.maximumDepth
 
     /// Compile-time default switch. Kept `false` so fixed-depth A/B sweeps
@@ -983,20 +983,74 @@ enum CBv2MTPFastAdaptiveConfig {
     /// is set or this constant is flipped to `true`.
     static let defaultAdaptiveDepth = false
 
-    /// `INKLING2_ADAPTIVE_DEPTH` environment override (`1/true/yes/on` enables,
-    /// `0/false/no/off` disables, unset uses `defaultAdaptiveDepth`). Read once.
-    static let envAdaptiveDepth: Bool? = {
-        guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_DEPTH"] else {
-            return nil
-        }
+    private static func envBool(_ key: String) -> Bool? {
+        guard let raw = ProcessInfo.processInfo.environment[key] else { return nil }
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if ["1", "true", "yes", "on"].contains(normalized) { return true }
         if ["0", "false", "no", "off"].contains(normalized) { return false }
         return nil
+    }
+
+    private static func envDouble(_ key: String, default fallback: Double) -> Double {
+        guard let raw = ProcessInfo.processInfo.environment[key],
+            let value = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            value.isFinite
+        else { return fallback }
+        return value
+    }
+
+    private static func envInt(_ key: String, default fallback: Int, min lo: Int, max hi: Int) -> Int {
+        guard let raw = ProcessInfo.processInfo.environment[key],
+            let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return fallback }
+        return min(max(value, lo), hi)
+    }
+
+    /// `DARKBLOOM_INKLING2_ADAPTIVE_DEPTH=0/1` (default `0`): zero-sync per-request
+    /// rolling-EMA hysteresis depth controller (`effectiveDepth in {1, 2, 3}`, or
+    /// `{1, 2, 3, 4}` when `DARKBLOOM_INKLING2_W5_MAXP5=1`, starting at neutral
+    /// `depth = 2` for warmup rounds so low-acc prompts pay zero `rows >= 4` tax).
+    static let envEmaAdaptiveDepth: Bool = envBool("DARKBLOOM_INKLING2_ADAPTIVE_DEPTH") ?? false
+    @TaskLocal public static var emaAdaptiveOverride: Bool? = nil
+    /// Process-wide test seam for multi-threaded engine loops (nil in production).
+    public nonisolated(unsafe) static var processEmaAdaptiveOverrideForTesting: Bool? = nil
+    public static var emaAdaptiveActive: Bool {
+        emaAdaptiveOverride ?? processEmaAdaptiveOverrideForTesting ?? envEmaAdaptiveDepth
+    }
+
+    /// Opt-in `W=5` (`d=4`) + `MAXP=5` single-pass MoE + `L=5` fused attention prep
+    /// (`DARKBLOOM_INKLING2_W5_MAXP5=1`, default `0`). Zero code/register impact for `d <= 3`.
+    static let envW5MaxP5: Bool = envBool("DARKBLOOM_INKLING2_W5_MAXP5") ?? false
+    @TaskLocal public static var w5MaxP5Override: Bool? = nil
+    /// Process-wide test seam for multi-threaded engine loops (nil in production).
+    public nonisolated(unsafe) static var processW5MaxP5OverrideForTesting: Bool? = nil
+    public static var w5MaxP5Active: Bool {
+        w5MaxP5Override ?? processW5MaxP5OverrideForTesting ?? envW5MaxP5
+    }
+
+    public static let emaAlpha: Double = {
+        let v = envDouble("DARKBLOOM_INKLING2_AD_ALPHA", default: 0.25)
+        return (v > 0 && v <= 1.0) ? v : 0.25
     }()
+    public static let emaWarmupRounds: Int = envInt(
+        "DARKBLOOM_INKLING2_AD_WARMUP", default: 2, min: 0, max: 16)
+    public static let emaMinDepth: Int = envInt(
+        "DARKBLOOM_INKLING2_AD_MIN_D", default: 1, min: 1, max: 4)
+    public static let emaUp4: Double = envDouble("DARKBLOOM_INKLING2_AD_UP4", default: 1.85)
+    public static let emaDn3: Double = envDouble("DARKBLOOM_INKLING2_AD_DN3", default: 1.40)
+    public static let emaUp3: Double = envDouble("DARKBLOOM_INKLING2_AD_UP3", default: 1.05)
+    public static let emaHit2Up3: Double = envDouble("DARKBLOOM_INKLING2_AD_HIT2_UP3", default: 0.45)
+    public static let emaDn2: Double = envDouble("DARKBLOOM_INKLING2_AD_DN2", default: 0.85)
+    public static let emaDn1: Double = envDouble("DARKBLOOM_INKLING2_AD_DN1", default: 0.28)
+    public static let emaUp2: Double = envDouble("DARKBLOOM_INKLING2_AD_UP2", default: 0.42)
+
+    /// `INKLING2_ADAPTIVE_DEPTH` environment override (`1/true/yes/on` enables,
+    /// `0/false/no/off` disables, unset uses `defaultAdaptiveDepth`). Read once.
+    static let envAdaptiveDepth: Bool? = envBool("INKLING2_ADAPTIVE_DEPTH")
 
     static func effectiveEnabled(maxDraftTokens: Int) -> Bool {
         guard maxDraftTokens >= 2 else { return false }
+        if emaAdaptiveActive { return true }
         return envAdaptiveDepth ?? defaultAdaptiveDepth
     }
 
@@ -1057,6 +1111,13 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
 
     private var alpha: [Double] = [Double](repeating: 0, count: maximumDepth)
     private var beta: [Double] = [Double](repeating: 0, count: maximumDepth)
+    /// Rolling-EMA hysteresis state (`DARKBLOOM_INKLING2_ADAPTIVE_DEPTH=1`):
+    /// cold-starts at neutral `depth = 2` for warmup rounds (`0..<emaWarmupRounds`).
+    private var emaRounds: Int = 0
+    private var emaAcc: Double = 0.0
+    private var emaHit2: Double = 0.0
+    private var emaHit2Count: Int = 0
+    private var emaDepth: Int = 2
 
     /// Update conditional acceptance posteriors from one finalized verify round.
     /// - Parameters:
@@ -1069,6 +1130,53 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
         let k = min(max(drafted, 0), Self.maximumDepth)
         let a = min(max(accepted, 0), k)
         guard k > 0 else { return }
+
+        if CBv2MTPFastAdaptiveConfig.emaAdaptiveActive {
+            guard !endedByTruncation else { return }
+            let w = CBv2MTPFastAdaptiveConfig.emaAlpha
+            let accVal = Double(a)
+            emaAcc = emaRounds == 0 ? accVal : ((1.0 - w) * emaAcc + w * accVal)
+            if k >= 2 {
+                let hit2 = a >= 2 ? 1.0 : 0.0
+                emaHit2 = emaHit2Count == 0 ? hit2 : ((1.0 - w) * emaHit2 + w * hit2)
+                emaHit2Count += 1
+            }
+            emaRounds += 1
+            let warmup = CBv2MTPFastAdaptiveConfig.emaWarmupRounds
+            if emaRounds >= warmup {
+                switch emaDepth {
+                case 4...:
+                    if !CBv2MTPFastAdaptiveConfig.w5MaxP5Active
+                        || emaAcc <= CBv2MTPFastAdaptiveConfig.emaDn3
+                    {
+                        emaDepth = 3
+                    }
+                case 3:
+                    if CBv2MTPFastAdaptiveConfig.w5MaxP5Active
+                        && emaAcc >= CBv2MTPFastAdaptiveConfig.emaUp4
+                    {
+                        emaDepth = 4
+                    } else if emaAcc < CBv2MTPFastAdaptiveConfig.emaDn2 {
+                        emaDepth = 2
+                    }
+                case 2:
+                    if emaAcc >= CBv2MTPFastAdaptiveConfig.emaUp3
+                        || (emaHit2Count >= warmup && emaHit2 >= CBv2MTPFastAdaptiveConfig.emaHit2Up3)
+                    {
+                        emaDepth = 3
+                    } else if CBv2MTPFastAdaptiveConfig.emaMinDepth <= 1
+                        && emaAcc <= CBv2MTPFastAdaptiveConfig.emaDn1
+                    {
+                        emaDepth = 1
+                    }
+                default:
+                    if emaAcc >= CBv2MTPFastAdaptiveConfig.emaUp2 {
+                        emaDepth = 2
+                    }
+                }
+            }
+            return
+        }
 
         for position in 0 ..< a {
             alpha[position] = Self.decay * alpha[position] + 1.0
@@ -1128,6 +1236,11 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
             maximumDepth,
             min(offeredDepth, min(verificationLimit, min(shortestRemaining - 1, costCurve.count))))
         guard upper >= 1 else { return 0 }
+        if CBv2MTPFastAdaptiveConfig.emaAdaptiveActive {
+            let lo = min(max(1, CBv2MTPFastAdaptiveConfig.emaMinDepth), upper)
+            let desired = states.map { $0.emaDepth }.min() ?? 2
+            return min(max(desired, lo), upper)
+        }
         let lower = min(max(1, minDepth), upper)
         if lower == upper { return lower }
 
@@ -1170,6 +1283,10 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
             Self.maximumDepth,
             min(offeredDepth, min(verificationLimit, min(remainingTokens - 1, costCurve.count))))
         guard upper >= 1 else { return 0 }
+        if CBv2MTPFastAdaptiveConfig.emaAdaptiveActive {
+            let lo = min(max(1, CBv2MTPFastAdaptiveConfig.emaMinDepth), upper)
+            return min(max(emaDepth, lo), upper)
+        }
         let lower = min(max(1, minDepth), upper)
         if lower == upper { return lower }
 

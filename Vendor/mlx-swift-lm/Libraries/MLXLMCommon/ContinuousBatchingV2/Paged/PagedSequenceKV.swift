@@ -466,11 +466,19 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// (`absoluteOffset - 2`) in physical KV storage (SWA-wrap and segment-pool safe),
     /// then retreat `absoluteOffset` by 1 via `rollback(1)`.
     public func promoteSiblingBranch2() {
-        let srcPos = absoluteOffset - 1
-        let dstPos = absoluteOffset - 2
+        promoteSiblingBranch(srcOffsetFromEnd: 1, dstOffsetFromEnd: 2, rollbackCount: 1)
+    }
+
+    /// Promote sibling branch at `absoluteOffset - srcOffsetFromEnd` into
+    /// `absoluteOffset - dstOffsetFromEnd`, then retreat `absoluteOffset` by `rollbackCount`.
+    public func promoteSiblingBranch(
+        srcOffsetFromEnd: Int, dstOffsetFromEnd: Int, rollbackCount: Int
+    ) {
+        let srcPos = absoluteOffset - srcOffsetFromEnd
+        let dstPos = absoluteOffset - dstOffsetFromEnd
         precondition(
-            dstPos >= baseOffset && srcPos > dstPos,
-            "[PagedSequenceKV] promoteSiblingBranch2 underflow (\(absoluteOffset))")
+            dstPos >= baseOffset && srcPos > dstPos && rollbackCount >= 1,
+            "[PagedSequenceKV] promoteSiblingBranch underflow (\(absoluteOffset), src=\(srcOffsetFromEnd), dst=\(dstOffsetFromEnd))")
         let (kSrc, vSrc) = gatherRange(start: srcPos, count: 1)
         let s = pool.config.pageSize
         let dstLogical = dstPos / s
@@ -479,7 +487,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         pool.writeTokens(
             group: groupKey, slots: [dstSlot],
             keys: kSrc.squeezed(axis: 0), values: vSrc.squeezed(axis: 0))
-        rollback(1)
+        rollback(rollbackCount)
     }
 
     // MARK: - Writes

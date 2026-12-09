@@ -30,6 +30,14 @@ enum Inkling2RowSkip {
     /// Also gate Markov step >= 1 whenever `previousProbability < threshold[step + 1]` (exact because `cumP <= prevP`).
     static let markovProbGateEnabled: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP_EARLY_EXIT"] != "0"
+    /// Exact Full-64K `Z_64k` partition function piggybacked onto `foldArgmax1TPRKernel`
+    /// (`DARKBLOOM_INKLING2_Z64K=1`, default `0` = untouched truncated top-K softmax).
+    static let z64kEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_Z64K"]?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+    @TaskLocal static var z64kOverride: Bool? = nil
+    static var z64kActive: Bool { z64kOverride ?? z64kEnabled }
     static var threshold: Float { threshold2 }
 
     private final class Constants: @unchecked Sendable {

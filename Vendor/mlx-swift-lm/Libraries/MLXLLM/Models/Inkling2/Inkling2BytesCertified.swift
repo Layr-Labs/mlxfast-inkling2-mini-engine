@@ -20,6 +20,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     let weight: MLXArray
     let codes4: MLXArray
     let scales4: MLXArray
+    let codes4WarpBlk: MLXArray?
+    let scales4WarpBlk: MLXArray?
     let rowScale4: MLXArray
     let bound4: MLXArray
     let rowMeta4: MLXArray
@@ -145,9 +147,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         self.weight = weight
         let bits = weight.view(dtype: .uint16).asArray(UInt16.self)
         let built = bits.withUnsafeBufferPointer {
-            Self.buildProxies($0, rows: weight.dim(0), columns: weight.dim(1))
+            Self.buildProxies(
+                $0, rows: weight.dim(0), columns: weight.dim(1),
+                warpBlock4: Self.lm16WarpBlkActive)
         }
         (codes4, scales4, rowScale4, bound4, rowMeta4) = built.p4
+        codes4WarpBlk = built.wb4?.codes
+        scales4WarpBlk = built.wb4?.scales
         (codes8, scales8, bound8) = built.p8
 
         let envelope = Envelope { softcap($0.asType(.float32)) }
@@ -156,15 +162,51 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         lowerEnvelope = envelope.lower
         upperEnvelope = envelope.upper
         softcapDecreasingSteps = envelope.decreasingSteps
-        eval(codes4, scales4, rowScale4, bound4, rowMeta4, codes8, scales8, bound8, lowerEnvelope, upperEnvelope)
+        var toEval = [codes4, scales4, rowScale4, bound4, rowMeta4, codes8, scales8, bound8, lowerEnvelope, upperEnvelope]
+        if let cwb = codes4WarpBlk, let swb = scales4WarpBlk { toEval.append(cwb); toEval.append(swb) }
+        eval(toEval)
     }
 
     // MARK: Proxies
 
+    private struct WarpBlock4Pass: @unchecked Sendable {
+        let n: Int
+        let cw: Int
+        let ni: Int
+        let nBlks: Int
+        let codes4: UnsafeBufferPointer<UInt32>
+        let scales4: UnsafeBufferPointer<UInt32>
+        let wbCodes: UnsafeMutableBufferPointer<UInt32>
+        let wbScales: UnsafeMutableBufferPointer<UInt32>
+
+        func run(blocksFrom b0: Int, to b1: Int) {
+            let cSrc = codes4.baseAddress!, sSrc = scales4.baseAddress!
+            let cDst = wbCodes.baseAddress!, sDst = wbScales.baseAddress!
+            for blk in b0 ..< b1 {
+                let baseRow = blk * 4
+                let cBlkDst = cDst + blk * (ni * 128)
+                let sBlkDst = sDst + blk * (ni * 4)
+                for i in 0 ..< ni {
+                    let cStepDst = cBlkDst + i * 128
+                    let sStepDst = sBlkDst + i * 4
+                    for t in 0 ..< 4 {
+                        let ri = min(baseRow + t, n - 1)
+                        (cStepDst + t * 32).update(from: cSrc + ri * cw + i * 32, count: 32)
+                        sStepDst[t] = sSrc[ri * ni + i]
+                    }
+                }
+            }
+        }
+    }
+
     /// Stage-1 16-level symmetric Gaussian Lloyd-Max int4 (`G = 32`, packed 4-bit LUT scales + FP32
     /// `rowScale`, `4.125 bpw`) and Stage-2 symmetric int8 (`G = 64`, FP16 scales) with per-row bound constants.
-    static func buildProxies(_ bits: UnsafeBufferPointer<UInt16>, rows n: Int, columns k: Int) -> (
-        p4: (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray), p8: (MLXArray, MLXArray, MLXArray)
+    static func buildProxies(
+        _ bits: UnsafeBufferPointer<UInt16>, rows n: Int, columns k: Int, warpBlock4: Bool = false
+    ) -> (
+        p4: (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray),
+        p8: (MLXArray, MLXArray, MLXArray),
+        wb4: (codes: MLXArray, scales: MLXArray)?
     ) {
         let wordsS4 = k / 256, groups8 = k / group
         var codes4 = [UInt32](repeating: 0, count: n * (k / 8))
@@ -203,12 +245,34 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
             }
         }
+        var wb4: (codes: MLXArray, scales: MLXArray)? = nil
+        if warpBlock4 {
+            let nBlks = (n + 3) / 4
+            var wbCodes = [UInt32](repeating: 0, count: nBlks * wordsS4 * 128)
+            var wbScales = [UInt32](repeating: 0, count: nBlks * wordsS4 * 4)
+            codes4.withUnsafeBufferPointer { c4 in
+                scales4.withUnsafeBufferPointer { s4 in
+                    wbCodes.withUnsafeMutableBufferPointer { dstC in
+                        wbScales.withUnsafeMutableBufferPointer { dstS in
+                            let pack = WarpBlock4Pass(
+                                n: n, cw: k / 8, ni: wordsS4, nBlks: nBlks,
+                                codes4: c4, scales4: s4, wbCodes: dstC, wbScales: dstS)
+                            DispatchQueue.concurrentPerform(iterations: (nBlks + 63) / 64) {
+                                pack.run(blocksFrom: $0 * 64, to: min(nBlks, $0 * 64 + 64))
+                            }
+                        }
+                    }
+                }
+            }
+            wb4 = (MLXArray(wbCodes, [nBlks, wordsS4, 128]), MLXArray(wbScales, [nBlks, wordsS4, 4]))
+        }
         return (
             (
                 MLXArray(codes4, [n, k / 8]), MLXArray(scales4, [n, wordsS4]),
                 MLXArray(rowScale4, [n]), MLXArray(bound4, [n]), MLXArray(rowMeta4, [n, 2])
             ),
-            (MLXArray(codes8, [n, k]), MLXArray(scales8, [n, groups8]), MLXArray(bound8, [n]))
+            (MLXArray(codes8, [n, k]), MLXArray(scales8, [n, groups8]), MLXArray(bound8, [n])),
+            wb4
         )
     }
 
@@ -573,14 +637,71 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                                    INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
             return dot(float4(w0), xv0) + dot(float4(w1), xv1);
         }
-        template <int RC, int TM, int K, int N, int ACC_R, bool P2 = false>
+        template <int RC, int TM, int K, int N, int ACC_R, bool P2 = false, bool WARPBLK = false>
         static inline __attribute__((always_inline)) void ink2_lm16_kloop(
             const device uint* codes, const device uint* scales, const device bfloat* x,
             uint base, uint lane, thread float (&acc)[TM][ACC_R]) {
             constexpr int CW = K / 8, SW4 = K / 256;
             const device uint4* x4 = (const device uint4*)x;
             const uint gShift = (lane >> 2) * 4u;
-            if (base + uint(TM) <= uint(N)) {
+            if constexpr (WARPBLK) {
+                static_assert(TM == 4, "WARPBLK requires TM == 4");
+                const uint blk = base >> 2;
+                const device uint* cBlk = codes + size_t(blk) * (SW4 * 128u) + lane;
+                const device uint4* sBlk = ((const device uint4*)scales) + size_t(blk) * SW4;
+                uint u0 = cBlk[0], u1 = cBlk[32], u2 = cBlk[64], u3 = cBlk[96];
+                uint4 sw = sBlk[0];
+                #pragma clang loop unroll(disable)
+                for (int i = 0; i < SW4; i++) {
+                    uint nu0 = 0u, nu1 = 0u, nu2 = 0u, nu3 = 0u; uint4 nsw = uint4(0u);
+                    if (i + 1 < SW4) {
+                        cBlk += 128u; sBlk += 1;
+                        nu0 = cBlk[0]; nu1 = cBlk[32]; nu2 = cBlk[64]; nu3 = cBlk[96];
+                        nsw = sBlk[0];
+                    }
+                    const uint idx = uint(i) * 32u + lane;
+                    const uint us[4] = {u0, u1, u2, u3};
+                    const uint sws[4] = {sw.x, sw.y, sw.z, sw.w};
+                    if constexpr (RC <= 2 && P2) {
+                        float4 xv0[RC], xv1[RC];
+                        #pragma unroll
+                        for (int r = 0; r < RC; r++) ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0[r], xv1[r]);
+                        #pragma unroll
+                        for (int t = 0; t < 4; t++) {
+                            const uint u = us[t];
+                            const float sc = INK2_S4_LUT[(sws[t] >> gShift) & 15u];
+                            const half4 w0 = half4(as_type<half2>(INK2_LM16_P2[u & 255u]), as_type<half2>(INK2_LM16_P2[(u >> 8) & 255u]));
+                            const half4 w1 = half4(as_type<half2>(INK2_LM16_P2[(u >> 16) & 255u]), as_type<half2>(INK2_LM16_P2[u >> 24]));
+                            #pragma unroll
+                            for (int r = 0; r < RC; r++) {
+                                acc[t][r] = fma(sc, dot(float4(w0), xv0[r]) + dot(float4(w1), xv1[r]), acc[t][r]);
+                            }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int t = 0; t < 4; t++) {
+                            const uint u = us[t];
+                            const float sc = INK2_S4_LUT[(sws[t] >> gShift) & 15u];
+                            half4 w0, w1;
+                            if constexpr (P2) {
+                                w0 = half4(as_type<half2>(INK2_LM16_P2[u & 255u]), as_type<half2>(INK2_LM16_P2[(u >> 8) & 255u]));
+                                w1 = half4(as_type<half2>(INK2_LM16_P2[(u >> 16) & 255u]), as_type<half2>(INK2_LM16_P2[u >> 24]));
+                            } else {
+                                w0 = half4(INK2_LM16_F16[u & 15u], INK2_LM16_F16[(u >> 4) & 15u],
+                                           INK2_LM16_F16[(u >> 8) & 15u], INK2_LM16_F16[(u >> 12) & 15u]);
+                                w1 = half4(INK2_LM16_F16[(u >> 16) & 15u], INK2_LM16_F16[(u >> 20) & 15u],
+                                           INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
+                            }
+                            #pragma unroll
+                            for (int r = 0; r < RC; r++) {
+                                float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0, xv1);
+                                acc[t][r] = fma(sc, dot(float4(w0), xv0) + dot(float4(w1), xv1), acc[t][r]);
+                            }
+                        }
+                    }
+                    u0 = nu0; u1 = nu1; u2 = nu2; u3 = nu3; sw = nsw;
+                }
+            } else if (base + uint(TM) <= uint(N)) {
                 const device uint* cbase = codes + size_t(base) * CW + lane;
                 const device uint* sbase = scales + size_t(base) * SW4;
                 uint us[TM], sws[TM];
@@ -748,11 +869,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         #pragma unroll
         for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
         if (base < uint(N)) {
-            if (!HAS_LIVE_ROWS || lr == R_CONST) { ink2_lm16_kloop<R_CONST, TM, K, N, R_CONST, P2_LM16>(codes, scales, x, base, lane, acc); }
-            else if (R_CONST >= 5 && lr == 4) { ink2_lm16_kloop<(R_CONST >= 4 ? 4 : 1), TM, K, N, R_CONST, P2_LM16>(codes, scales, x, base, lane, acc); }
-            else if (R_CONST >= 4 && lr == 3) { ink2_lm16_kloop<(R_CONST >= 3 ? 3 : 1), TM, K, N, R_CONST, P2_LM16>(codes, scales, x, base, lane, acc); }
-            else if (R_CONST >= 3 && lr == 2) { ink2_lm16_kloop<(R_CONST >= 2 ? 2 : 1), TM, K, N, R_CONST, P2_LM16>(codes, scales, x, base, lane, acc); }
-            else { ink2_lm16_kloop<1, TM, K, N, R_CONST, P2_LM16>(codes, scales, x, base, lane, acc); }
+            if (!HAS_LIVE_ROWS || lr == R_CONST) { ink2_lm16_kloop<R_CONST, TM, K, N, R_CONST, P2_LM16, WARPBLK>(codes, scales, x, base, lane, acc); }
+            else if (R_CONST >= 5 && lr == 4) { ink2_lm16_kloop<(R_CONST >= 4 ? 4 : 1), TM, K, N, R_CONST, P2_LM16, WARPBLK>(codes, scales, x, base, lane, acc); }
+            else if (R_CONST >= 4 && lr == 3) { ink2_lm16_kloop<(R_CONST >= 3 ? 3 : 1), TM, K, N, R_CONST, P2_LM16, WARPBLK>(codes, scales, x, base, lane, acc); }
+            else if (R_CONST >= 3 && lr == 2) { ink2_lm16_kloop<(R_CONST >= 2 ? 2 : 1), TM, K, N, R_CONST, P2_LM16, WARPBLK>(codes, scales, x, base, lane, acc); }
+            else { ink2_lm16_kloop<1, TM, K, N, R_CONST, P2_LM16, WARPBLK>(codes, scales, x, base, lane, acc); }
             #pragma unroll
             for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) if (!HAS_LIVE_ROWS || r < lr) acc[t][r] = simd_sum(acc[t][r]);
         }
@@ -782,6 +903,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             if (TM == 4 && base + 4u <= uint(N)) {
                 *((device ushort4*)(hi + size_t(lane) * N + base)) = ushort4(hOut[0], hOut[1], hOut[2], hOut[3]);
+            } else if (TM == 2 && base + 2u <= uint(N)) {
+                *((device ushort2*)(hi + size_t(lane) * N + base)) = ushort2(hOut[0], hOut[1]);
             } else {
                 #pragma unroll
                 for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) hi[size_t(lane) * N + base + uint(t)] = hOut[t];
@@ -1584,6 +1707,27 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         else { return 8 }
         return v
     }()
+    /// Contiguous `[N/4, K/256, 128]` codes + `[N/4, K/256]` `uint4` scales warp-blocked LM16 layout
+    /// (`DARKBLOOM_INKLING2_LM16_WARPBLK=0/1`, default on; set `0` for A/B; 0-ULP).
+    private static let lm16WarpBlkEnabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LM16_WARPBLK"]
+        else { return true }
+        return !["0", "false", "off", "no"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }()
+    @TaskLocal static var lm16WarpBlkOverride: Bool? = nil
+    static var lm16WarpBlkActive: Bool { lm16WarpBlkOverride ?? lm16WarpBlkEnabled }
+    /// `DARKBLOOM_INKLING2_LM16_R4_OPT` (default `0`): register-reduced `proxyGemvMultiKernel`
+    /// for `R_CONST == 4` (`0`: untouched `TM=4, BM=8` [90 GPR]; `1`: `TM=2, BM=8` [70 GPR, 0 B spill];
+    /// `2`: `TM=2, BM=16` [70 GPR, 0 B spill, same grid groups & half atomic contention]).
+    static let lm16R4Opt: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LM16_R4_OPT"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 2).contains(v)
+        else { return 0 }
+        return v
+    }()
+    @TaskLocal static var lm16R4OptOverride: Int? = nil
+    static var lm16R4OptActive: Int { lm16R4OptOverride ?? lm16R4Opt }
     private static let dsparkBaseQ3GemvKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_base_q3_gemv",
         inputNames: ["codes3", "scales3", "rowScale3", "x"],
@@ -2800,20 +2944,29 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     ) -> MLXArray {
         let r = x.dim(0)
         if bits == 4 && !listed && (1 ... 5).contains(r) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
-            let bm = Self.certifiedBM, tm = 4, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
+            let r4Opt = r == 4 ? Self.lm16R4OptActive : 0
+            let tm = r4Opt > 0 ? 2 : 4
+            let bm = r4Opt == 2 ? 16 : Self.certifiedBM
+            let groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
             let hasLR = liveRows != nil && r > 1
             let p2 = Self.certifiedLm16P2
+            let useWarpBlk = Self.lm16WarpBlkActive && tm == 4 && codes === codes4 && scales === scales4
+                && codes4WarpBlk != nil && scales4WarpBlk != nil
+            let cIn = useWarpBlk ? codes4WarpBlk! : codes
+            let sIn = useWarpBlk ? scales4WarpBlk! : scales
             return Self.launchCache.launch(
-                LaunchKey(kind: 2, a: r, b: columns, c: rows, d: (bm << 2) | (hasLR ? 2 : 0) | (p2 ? 1 : 0))
+                LaunchKey(
+                    kind: 2, a: r, b: columns, c: rows,
+                    d: (tm << 8) | (useWarpBlk ? 128 : 0) | (bm << 2) | (hasLR ? 2 : 0) | (p2 ? 1 : 0))
             ) {
                 Self.proxyGemvMultiKernel.prepare(
                     template: [
                         ("R_CONST", r), ("K", columns), ("N", rows), ("TM", tm), ("BM", bm),
-                        ("HAS_LIVE_ROWS", hasLR), ("P2_LM16", p2),
+                        ("HAS_LIVE_ROWS", hasLR), ("P2_LM16", p2), ("WARPBLK", useWarpBlk),
                     ],
                     grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
                     outputShapes: [[r, rows]], outputDTypes: [.uint16])
-            }([codes, scales, rowMeta4, x, norm, lowerEnvelope, liveRows ?? Self.emptyI32, tauBits])[0]
+            }([cIn, sIn, rowMeta4, x, norm, lowerEnvelope, liveRows ?? Self.emptyI32, tauBits])[0]
         }
         if r == 1 {
             return gemvBounds(

@@ -4,6 +4,7 @@
 import Foundation
 import MLX
 import MLXFast
+import MLXLMCommon
 import os
 
 /// Paged attention for Inkling 2 layers: `eager_attention_forward` of the
@@ -60,6 +61,15 @@ public enum Inkling2PagedAttention {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_ATTN_PREP"] != "0"
     @TaskLocal public static var fusedAttnPrepOverride: Bool? = nil
     public static var fusedAttnPrepActive: Bool { fusedAttnPrepOverride ?? fusedAttnPrepEnabled }
+
+    /// Coalesced `uint4` K/Q in-warp transpose for `fused8Body`/`fused8PrepBody`/`split8Core`
+    /// (`DARKBLOOM_INKLING2_FUSED8_U4_OPT`, default `1` = K/Q `uint4` ON; set `0` for A/B).
+    nonisolated(unsafe) public static var fused8U4Opt: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED8_U4_OPT"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return 1 }
+        return v
+    }()
 
     /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
     public struct FusedPrepInputs {
@@ -247,7 +257,7 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
+                if (queries == 3 || queries == 4), let sib = siblingFlag {
                     self.siblingFlagAnchor = sib
                     let baseInfo = MLXArray(
                         [
@@ -660,7 +670,8 @@ public enum Inkling2PagedAttention {
             rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1,
             hasGate: fusedGate != nil,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
-                && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled)
+                && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
+            u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -894,7 +905,8 @@ public enum Inkling2PagedAttention {
     ) -> FusedPrepOutput? {
         guard fusedAttnPrepActive else { return nil }
         let b = plan.rows.count, l = plan.queries, dtype = cache.dtype
-        guard b >= 1, b <= fusedMaximumBatch, l >= 1, l <= 4,
+        let maxFusedPrepL = CBv2MTPFastAdaptiveConfig.w5MaxP5Active ? 5 : 4
+        guard b >= 1, b <= fusedMaximumBatch, l >= 1, l <= maxFusedPrepL,
             supportedHeadDims.contains(headDim), headDim % 32 == 0,
             kvHeads > 0, queryHeads % kvHeads == 0,
             plan.maxPartitions <= fusedMaximumPartitions,
@@ -935,11 +947,12 @@ public enum Inkling2PagedAttention {
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
             qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
-            gateOffset: prep.gateOffset ?? -1)
+            gateOffset: prep.gateOffset ?? -1,
+            kvSlots: l <= 4 ? 4 : l)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
-            write: write, psub: 8, rowLimited: rowLimited, prep: prepVar)
+            write: write, psub: 8, rowLimited: rowLimited, u4Opt: Self.fused8U4Opt & 1, prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
@@ -1151,6 +1164,8 @@ public enum Inkling2PagedAttention {
         let rScaleDType: DType
         /// Output-gate column offset in `prod` (`OGATE`/`OGO`), or -1 for the ungated store.
         var gateOffset: Int = -1
+        /// Staged new-KV slots in threadgroup SRAM (`4` for `L <= 4` untouched, `5` for `L == 5`).
+        var kvSlots: Int = 4
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1175,6 +1190,7 @@ public enum Inkling2PagedAttention {
         /// Fuse output-gate sigmoid into prefill/sequential epilogue.
         var hasGate: Bool = false
         var combinePrefillValueStages: Bool = false
+        var u4Opt: Int = 0
         var prep: PrepVariant? = nil
 
         /// The merge pass also uses the split8 writer's sibling bounds.
@@ -1212,6 +1228,8 @@ public enum Inkling2PagedAttention {
                     ("NTOT", p.ntot), ("QO", 0), ("RO", p.ro), ("SO", p.so), ("KO", p.ko), ("VO", p.vo),
                     ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
                     ("CAP", p.capture), ("OGATE", p.gateOffset >= 0), ("OGO", max(0, p.gateOffset)),
+                    ("U4_OPT", u4Opt),
+                    ("KV_SLOTS", p.kvSlots),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -1221,6 +1239,9 @@ public enum Inkling2PagedAttention {
             ]
             if pass == .fused { template.append(("FUSED_PARTS", fusedMaximumPartitions)) }
             if pass != .sequential { template.append(("PSUB", psub)) }
+            if psub == 8 && (pass == .fused || pass == .split || pass == .splitItemsFirst || pass == .splitItems) {
+                template.append(("U4_OPT", u4Opt))
+            }
             return template
         }
 
@@ -1239,12 +1260,15 @@ public enum Inkling2PagedAttention {
                     + (rowLimited ? "_lr" : "")
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
+                    + (u4Opt != 0 ? "_u\(u4Opt)" : "")
+                    + (p.kvSlots > 4 ? "_kv\(p.kvSlots)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
                     + (hasGate ? "_og" : "") + (combinePrefillValueStages ? "_pv_stage" : "")
+                    + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             }
         }
     }
