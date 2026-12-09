@@ -3460,6 +3460,11 @@ extension Inkling2Kernels {
         }
         let attended: MLXArray
         let convOut: MLXArray
+        var gatedAttention: MLXArray? = nil
+        let gateOffset = Inkling2PagedAttention.fusedPrepGateEnabled
+            && Inkling2BytesProjection.oProjPostAttnActive && Inkling2BytesProjection.active
+            && narrowOperands && b == 1 && (2 ... 4).contains(l) && dtype == .bfloat16
+            && Inkling2Diagnostics.section == nil ? prep.go : nil
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
@@ -3473,7 +3478,7 @@ extension Inkling2Kernels {
                     valueStatic: prep.valueStatic, convPrev: convSlot.conv, params: prep.attnPrepParams,
                     ntot: ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
                     kdo: prep.kdo, vdo: prep.vdo, isFull: isFull,
-                    referenceRounding: referenceRounding, capture: capture),
+                    referenceRounding: referenceRounding, capture: capture, gateOffset: gateOffset),
                 fallback: {
                     let prepared = runUnfusedPrep()
                     let relativeStates = prepared[3].reshaped(b, l, heads, rel)
@@ -3492,6 +3497,7 @@ extension Inkling2Kernels {
         {
             attended = fusedRes.output
             convOut = fusedRes.convState
+            gatedAttention = fusedRes.gatedOutput
         } else {
             let prepared = runUnfusedPrep()
             if engine == nil {
@@ -3533,7 +3539,8 @@ extension Inkling2Kernels {
                 boundary: layer.isBlockBoundary,
                 capture: capture,
                 referenceRounding: referenceRounding,
-                allowLiveRowsSkip: b == 1 && l > 1)
+                allowLiveRowsSkip: b == 1 && l > 1,
+                gatedAttention: gatedAttention?.reshaped(rows, width))
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState

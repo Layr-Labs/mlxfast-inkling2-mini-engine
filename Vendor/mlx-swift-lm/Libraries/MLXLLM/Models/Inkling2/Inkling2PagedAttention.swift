@@ -61,6 +61,9 @@ public enum Inkling2PagedAttention {
     @TaskLocal public static var fusedAttnPrepOverride: Bool? = nil
     public static var fusedAttnPrepActive: Bool { fusedAttnPrepOverride ?? fusedAttnPrepEnabled }
 
+    static let fusedPrepGateEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_GATE_SIDE_OUTPUT"] != "0"
+
     /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
     public struct FusedPrepInputs {
         public let products: MLXArray
@@ -80,23 +83,26 @@ public enum Inkling2PagedAttention {
         public let isFull: Bool
         public let referenceRounding: Bool
         public let capture: Bool
+        public let gateOffset: Int?
 
         public init(
             products: MLXArray, queryScale: MLXArray, relativeScale: MLXArray,
             keyStatic: MLXArray, valueStatic: MLXArray, convPrev: MLXArray, params: MLXArray,
             ntot: Int, ro: Int, so: Int, ko: Int, vo: Int, kdo: Int, vdo: Int,
-            isFull: Bool, referenceRounding: Bool, capture: Bool
+            isFull: Bool, referenceRounding: Bool, capture: Bool, gateOffset: Int? = nil
         ) {
             self.products = products; self.queryScale = queryScale; self.relativeScale = relativeScale
             self.keyStatic = keyStatic; self.valueStatic = valueStatic; self.convPrev = convPrev
             self.params = params; self.ntot = ntot; self.ro = ro; self.so = so; self.ko = ko
             self.vo = vo; self.kdo = kdo; self.vdo = vdo; self.isFull = isFull
             self.referenceRounding = referenceRounding; self.capture = capture
+            self.gateOffset = gateOffset
         }
     }
 
     public struct FusedPrepOutput {
         public let output: MLXArray
+        public let gatedOutput: MLXArray?
         public let convState: MLXArray
         public let writeFence: MLXArray
     }
@@ -923,11 +929,14 @@ public enum Inkling2PagedAttention {
             return nil
         }
         let rowLimited = liveRows != nil && b == 1 && l > 1
+        let gateOffset = prep.gateOffset.flatMap { offset in
+            dtype == .bfloat16 && offset >= 0 && offset <= prep.ntot - queryHeads * headDim ? offset : nil
+        }
         let prepVar = PrepVariant(
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
-            qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype)
+            qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype, gateOffset: gateOffset)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
@@ -938,15 +947,20 @@ public enum Inkling2PagedAttention {
         let launch = launches.launch(
             .init(pass: .fusedPrep, variant: variant, b: b, l: l, heads: queryHeads, parts: plan.maxPartitions)
         ) {
-            $0.prepare(
+            let attentionShape = [b, l, queryHeads * headDim]
+            var outputShapes = [
+                attentionShape, [1], [prep.capture ? b * l : b, 3, 2 * kvHeads * headDim],
+            ]
+            var outputDTypes = [dtype, .int32, dtype]
+            if gateOffset != nil {
+                outputShapes.append(attentionShape)
+                outputDTypes.append(dtype)
+            }
+            return $0.prepare(
                 template: variant.template(pass: .fusedPrep),
                 grid: (kvHeads * groups * threads, b, plan.maxPartitions),
                 threadGroup: (threads, 1, 1),
-                outputShapes: [
-                    [b, l, queryHeads * headDim], [1],
-                    [prep.capture ? b * l : b, 3, 2 * kvHeads * headDim],
-                ],
-                outputDTypes: [dtype, .int32, dtype])
+                outputShapes: outputShapes, outputDTypes: outputDTypes)
         }
         var args = [MLXArray]()
         args.reserveCapacity(14 + storageInputs.count)
@@ -958,7 +972,9 @@ public enum Inkling2PagedAttention {
         args.append(counters); args.append(states)
         if rowLimited, let liveRows { args.append(liveRows) }
         let outputs = launch(args, stream: stream)
-        return FusedPrepOutput(output: outputs[0], convState: outputs[2], writeFence: outputs[1])
+        return FusedPrepOutput(
+            output: outputs[0], gatedOutput: gateOffset == nil ? nil : outputs[3],
+            convState: outputs[2], writeFence: outputs[1])
     }
 
     /// Convenience form that builds the plan for this call only.
@@ -1136,6 +1152,7 @@ public enum Inkling2PagedAttention {
         let capture: Bool
         let qScaleDType: DType
         let rScaleDType: DType
+        let gateOffset: Int?
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1187,7 +1204,7 @@ public enum Inkling2PagedAttention {
                 ]
             }
             if pass == .fusedPrep, let p = prep {
-                return [
+                var parameters: [(String, any KernelTemplateArg)] = [
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("KVH", p.kvHeads),
                     ("QPT", qpt), ("PTOK", partitionTokens), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("FUSED_PARTS", fusedMaximumPartitions),
@@ -1195,6 +1212,8 @@ public enum Inkling2PagedAttention {
                     ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
                     ("CAP", p.capture),
                 ]
+                if let offset = p.gateOffset { parameters.append(("OGO", offset)) }
+                return parameters
             }
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
@@ -1220,6 +1239,7 @@ public enum Inkling2PagedAttention {
                     + (write ? "_w" : "") + (p.capture ? "_cap" : "") + (p.referenceRounding ? "_rr" : "")
                     + (rowLimited ? "_lr" : "")
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
+                    + (p.gateOffset.map { "_og\($0)" } ?? "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
@@ -1290,12 +1310,15 @@ public enum Inkling2PagedAttention {
                     let binding = storageBinding(variant.storageBindings, mapped: false)
                     let pageInputs = binding.names.filter { $0 != "segoff" }
                     let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
+                    let gated = variant.prep?.gateOffset != nil
+                    let source = gated ? Inkling2PagedAttentionMetal.fused8PrepGatedBody
+                        : Inkling2PagedAttentionMetal.fused8PrepBody
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
-                        outputNames: ["out", "fence", "cn"],
-                        source: Inkling2PagedAttentionMetal.fused8PrepBody
+                        outputNames: ["out", "fence", "cn"] + (gated ? ["gatedOut"] : []),
+                        source: source
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",

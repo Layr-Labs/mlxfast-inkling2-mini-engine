@@ -3042,4 +3042,21 @@ enum Inkling2PagedAttentionMetal {
             }
         """# + "\n" + fused8Epilogue.replacingOccurrences(
             of: "sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]", with: "tg_sk[sg]")
+
+    /// Retain the ordinary output for verification paths that fall back from the coded projection.
+    static let fused8PrepGatedBody = fused8PrepBody.replacingOccurrences(
+        of: "reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;",
+        with: #"""
+        const size_t outputBase = ((size_t)(b * L + sg_qi) * QH + sg_h) * D;
+        reinterpret_cast<device VecT*>(out + outputBase)[lane] = ov;
+        const device T* gates = prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D + lane * E;
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < E; e++) {
+            const float logit = float(gates[e]);
+            const float neg = 1.0f / (1.0f + metal::precise::exp(metal::abs(logit)));
+            const float probability = logit < 0.0f ? neg : 1.0f - neg;
+            ov[e] = T(float(ov[e]) * probability);
+        }
+        reinterpret_cast<device VecT*>(gatedOut + outputBase)[lane] = ov;
+        """#)
 }

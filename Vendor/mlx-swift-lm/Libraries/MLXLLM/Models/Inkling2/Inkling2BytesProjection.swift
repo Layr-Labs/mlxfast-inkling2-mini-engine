@@ -768,7 +768,23 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 }
             };
 
-            template <bool SHUF>
+            inline bfloat4 bytes_apply_og_bf16(bfloat4 a, bfloat4 g) {
+                return bfloat4(
+                    bfloat(float(a.x) * ink2_sigmoid(float(g.x))),
+                    bfloat(float(a.y) * ink2_sigmoid(float(g.y))),
+                    bfloat(float(a.z) * ink2_sigmoid(float(g.z))),
+                    bfloat(float(a.w) * ink2_sigmoid(float(g.w))));
+            }
+
+            template <bool PREGATED>
+            inline bfloat4 bytes_read_og_bf16(const device bfloat* a, const device bfloat* g, uint sh) {
+                const bfloat4 values = as_type<bfloat4>(ushort4((*((const device uint4*)a)) >> sh));
+                if constexpr (PREGATED) return values;
+                const bfloat4 gates = as_type<bfloat4>(ushort4((*((const device uint4*)g)) >> sh));
+                return bytes_apply_og_bf16(values, gates);
+            }
+
+            template <bool SHUF, bool PREGATED>
             inline void bytes_load_og_bf16(
                 const device bfloat* att, const device bfloat* prod,
                 uint aBase, uint pBase, uint a0Base, uint a1Base, uint p0Base, uint p1Base,
@@ -776,34 +792,16 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 thread bfloat4& ub, thread bfloat4& vb) {
                 const uint kOff = uint(s) * 32u;
                 if constexpr (SHUF) {
-                    const bfloat4 ab = as_type<bfloat4>(ushort4((*((const device uint4*)(att + aBase + kOff))) >> sh));
-                    const bfloat4 gb = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + pBase + kOff))) >> sh));
-                    const uint2 g2 = as_type<uint2>(bfloat4(
-                        bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))),
-                        bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
-                        bfloat(float(ab.z) * ink2_sigmoid(float(gb.z))),
-                        bfloat(float(ab.w) * ink2_sigmoid(float(gb.w)))));
+                    const uint2 g2 = as_type<uint2>(bytes_read_og_bf16<PREGATED>(att + aBase + kOff, prod + pBase + kOff, sh));
                     const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
                     ub = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s0L), simd_shuffle(g2.y, s0L)));
                     vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
                 } else {
-                    const bfloat4 a0 = as_type<bfloat4>(ushort4((*((const device uint4*)(att + a0Base + kOff))) >> sh));
-                    const bfloat4 g0 = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + p0Base + kOff))) >> sh));
-                    ub = bfloat4(
-                        bfloat(float(a0.x) * ink2_sigmoid(float(g0.x))),
-                        bfloat(float(a0.y) * ink2_sigmoid(float(g0.y))),
-                        bfloat(float(a0.z) * ink2_sigmoid(float(g0.z))),
-                        bfloat(float(a0.w) * ink2_sigmoid(float(g0.w))));
+                    ub = bytes_read_og_bf16<PREGATED>(att + a0Base + kOff, prod + p0Base + kOff, sh);
                     if (sameR) {
                         vb = ub;
                     } else {
-                        const bfloat4 a1 = as_type<bfloat4>(ushort4((*((const device uint4*)(att + a1Base + kOff))) >> sh));
-                        const bfloat4 g1 = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + p1Base + kOff))) >> sh));
-                        vb = bfloat4(
-                            bfloat(float(a1.x) * ink2_sigmoid(float(g1.x))),
-                            bfloat(float(a1.y) * ink2_sigmoid(float(g1.y))),
-                            bfloat(float(a1.z) * ink2_sigmoid(float(g1.z))),
-                            bfloat(float(a1.w) * ink2_sigmoid(float(g1.w))));
+                        vb = bytes_read_og_bf16<PREGATED>(att + a1Base + kOff, prod + p1Base + kOff, sh);
                     }
                 }
             }
@@ -1570,7 +1568,7 @@ if constexpr (NR == 3) {
         uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
         uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
         bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+        bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
         const int k0 = s * 32 + sub * 8;
         bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
         s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
@@ -1596,7 +1594,7 @@ if constexpr (NR == 3) {
                 ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
             }
             bfloat4 ub, vb;
-            bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+            bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
             bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + 8u, s * 32 + sub * 8, uint(BASE), ub, vb);
             s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1;
         }
@@ -1610,7 +1608,7 @@ if constexpr (NR == 3) {
         const uint sb0 = sbBase + uint(s) * 12u;
         const uint2 s0 = *((const device uint2*)(packed + sb0)); const uint c0 = packed[sb0 + cOff];
         bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+        bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
         bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, s * 32 + sub * 8, uint(BASE), ub, vb);
     }
     simdgroup_store(acc0, buf + ks * 64, 8);
@@ -2274,7 +2272,8 @@ public enum Inkling2BytesProjection {
         capture: Bool,
         referenceRounding: Bool,
         allowLiveRowsSkip: Bool = true,
-        forceNR: Int? = nil
+        forceNR: Int? = nil,
+        gatedAttention: MLXArray? = nil
     ) -> (residual: MLXArray, convState: MLXArray)? {
         guard oProjPostAttnActive, active, Inkling2Kernels.narrowOperands,
             attended.ndim == 2, products.ndim == 2,
@@ -2304,6 +2303,9 @@ public enum Inkling2BytesProjection {
         let shuf = rows <= 4
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
+        let gated = gatedAttention.flatMap { input in
+            input.dtype == .bfloat16 && input.shape == attended.shape ? input : nil
+        }
         let flags =
             nr
             | (shuf ? 4 : 0)
@@ -2312,6 +2314,7 @@ public enum Inkling2BytesProjection {
             | (boundary ? 64 : 0)
             | (capture ? 128 : 0)
             | (tokens << 8)
+            | (gated != nil ? 1 << 20 : 0)
         let key = LaunchKey(
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -2322,14 +2325,14 @@ public enum Inkling2BytesProjection {
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
                     ("LC", lc), ("RR", referenceRounding),
-                    ("BOUNDARY", boundary), ("CAP", capture),
+                    ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", gated != nil),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n], [outStateRows, 3, n]],
                 outputDTypes: [.float32, .bfloat16])
         }
         let res = launch([
-            attended, products, bank.packed, bank.escapes, bank.rowOffsets,
+            gated ?? attended, products, bank.packed, bank.escapes, bank.rowOffsets,
             convState, convWeight, hidden, tokensParams,
             Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
         ])
