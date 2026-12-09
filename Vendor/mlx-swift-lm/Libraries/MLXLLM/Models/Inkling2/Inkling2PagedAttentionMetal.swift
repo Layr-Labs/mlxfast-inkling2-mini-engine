@@ -1229,16 +1229,53 @@ enum Inkling2PagedAttentionMetal {
     /// relative bias by R x proj on the accelerators), so a query's bits depend
     /// only on its own inputs and position: chunk- and batch-invariant, not
     /// bit-equal to the decode/verify kernels.
-    static let prefillBody = #"""
+    static func prefillSource(combineValueStages: Bool, retainValuePair: Bool = false) -> String {
+        precondition(!retainValuePair || combineValueStages)
+        let stagedCount = retainValuePair ? "true ? 2 : " : ""
+        let retainedOffset = retainValuePair ? " + 2" : ""
+        let registerCountAdjustment = retainValuePair ? " - 2" : ""
+        let valueStageGeometry = combineValueStages
+            ? "    static_assert(S_IN_REG && REG_NF == 4 && STAGE_NF == \(retainValuePair ? 2 : 4) && NS == 1);\n" : ""
+        let valueHalvesOuter = combineValueStages ? "false" : "KH_OUTER"
+        let stageParameter = combineValueStages ? ", bool staged" : ""
+        let registerArgument = combineValueStages ? ", false" : ""
+        let stagedArgument = combineValueStages ? ", true" : ""
+        let unrollValueHalves = combineValueStages ? "full" : "disable"
+        let retainedValues = retainValuePair ? "    vec<float, 8> o4 = 0.0f, o5 = 0.0f;\n" : ""
+        let retainedScale = retainValuePair ? "        scale_o(o4); scale_o(o5);\n" : ""
+        let retainedProduct = retainValuePair ? "            pv_pair(4, o4, o5, true);\n" : ""
+        let retainedEpilogue = retainValuePair ? #"""
+                    _Pragma("clang loop unroll(full)")
+                    for (int c = 4; c < 6; c++) {
+                        thread const vec<float, 8>& v = (c == 4) ? o4 : o5;
+                        vec<T, 4> ov = vec<T, 4>(
+                            T(ink2::finish_value(v[r * 4 + 0], f)), T(ink2::finish_value(v[r * 4 + 1], f)),
+                            T(ink2::finish_value(v[r * 4 + 2], f)), T(ink2::finish_value(v[r * 4 + 3], f)));
+                        PREFILL_OGATE_EPILOGUE
+                        *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
+                    }
+        """# + "\n" : ""
+        let probabilityFragment = combineValueStages ? #"""
+                            const vec<float, 8> p_frag = (kh == 0) ? s0 : s1;
+                            if (kh == 1 && staged) {
+                                oc0 *= 1.0f;
+                                oc1 *= 1.0f;
+                            }
+        """# : #"""
+                            const float4 p0 = s_tg[(kh * 2 + 0) * 32 + lane];
+                            const float4 p1 = s_tg[(kh * 2 + 1) * 32 + lane];
+                            const vec<float, 8> p_frag(p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w);
+        """#
+        return #"""
             constexpr int NF = D / 16;          // dim fragments
             constexpr int BK = 32;              // keys per tile
-            constexpr int STAGE_NF = (NF <= 4)
+            constexpr int STAGE_NF = \#(stagedCount)(NF <= 4)
                 ? (DENSE_PREFILL ? 0 : 2)
                 : ((DENSE_PREFILL && GQA <= 3 && NF == 8) ? 4 : (NF - 2));
-            constexpr int REG_NF = NF - STAGE_NF;
+            constexpr int REG_NF = NF - STAGE_NF\#(registerCountAdjustment);
             constexpr bool KH_OUTER = (DENSE_PREFILL && NF == 8);
             constexpr bool S_IN_REG = KH_OUTER;
-            const uint lane = thread_index_in_simdgroup;
+        \#(valueStageGeometry)    const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tid = thread_position_in_threadgroup.x;
             const int L = TM ? q_shape[1] : q_shape[2];
@@ -1333,7 +1370,7 @@ enum Inkling2PagedAttentionMetal {
             threadgroup float4 tg_o_all[STAGE_NF > 0 ? (NS * STAGE_NF * 2 * 32) : 1];
             threadgroup volatile float4* tg_o = tg_o_all + (STAGE_NF > 0 ? sg * (STAGE_NF * 2 * 32) : 0u);
             vec<float, 8> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-            if constexpr (STAGE_NF > 0) {
+        \#(retainedValues)    if constexpr (STAGE_NF > 0) {
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < STAGE_NF; c++) {
                     tg_o[(c * 2 + 0) * 32 + lane] = float4(0.0f);
@@ -1541,8 +1578,8 @@ enum Inkling2PagedAttentionMetal {
                 };
                 if constexpr (REG_NF >= 2) { scale_o(o0); scale_o(o1); }
                 if constexpr (REG_NF >= 4) { scale_o(o2); scale_o(o3); }
-
-                if constexpr (KH_OUTER) {
+        \#(retainedScale)
+                if constexpr (\#(valueHalvesOuter)) {
                     auto pv_one_kh = [&](int kh, thread const vec<float, 8>& p_frag) {
                         const device T* vpg = (kh == 0) ? vpg0 : vpg1;
                         const int pos0 = k0 + kh * 16 + fc.y, pos1 = pos0 + 8;
@@ -1590,12 +1627,10 @@ enum Inkling2PagedAttentionMetal {
                     pv_one_kh(0, s0);
                     pv_one_kh(1, s1);
                 } else {
-                    auto pv_pair = [&](int c, thread vec<float, 8>& oc0, thread vec<float, 8>& oc1) {
-                        _Pragma("clang loop unroll(disable)")
+                    auto pv_pair = [&](int c, thread vec<float, 8>& oc0, thread vec<float, 8>& oc1\#(stageParameter)) {
+                        _Pragma("clang loop unroll(\#(unrollValueHalves))")
                         for (int kh = 0; kh < 2; kh++) {
-                            const float4 p0 = s_tg[(kh * 2 + 0) * 32 + lane];
-                            const float4 p1 = s_tg[(kh * 2 + 1) * 32 + lane];
-                            const vec<float, 8> p_frag(p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w);
+        \#(probabilityFragment)
                             const device T* vpg = (kh == 0) ? vpg0 : vpg1;
                             const int pos0 = k0 + kh * 16 + fc.y, pos1 = pos0 + 8;
                             const bool ok0 = DENSE_PREFILL || uniform_kv || (pos0 >= kmin && pos0 < qstart + L);
@@ -1616,9 +1651,9 @@ enum Inkling2PagedAttentionMetal {
                             na::mma<float, float, T, false>(oc0, oc1, p_frag, va, vb);
                         }
                     };
-                    if constexpr (REG_NF >= 2) pv_pair(0, o0, o1);
-                    if constexpr (REG_NF >= 4) pv_pair(2, o2, o3);
-                    if constexpr (STAGE_NF > 0) {
+                    if constexpr (REG_NF >= 2) pv_pair(0, o0, o1\#(registerArgument));
+                    if constexpr (REG_NF >= 4) pv_pair(2, o2, o3\#(registerArgument));
+        \#(retainedProduct)            if constexpr (STAGE_NF > 0) {
                         _Pragma("clang loop unroll(disable)")
                         for (int sc = 0; sc < STAGE_NF; sc += 2) {
                             const float4 a0 = tg_o[(sc * 2 + 0) * 32 + lane];
@@ -1629,7 +1664,7 @@ enum Inkling2PagedAttentionMetal {
                                               a1.x * corr[1], a1.y * corr[1], a1.z * corr[1], a1.w * corr[1]);
                             vec<float, 8> oc1(b0.x * corr[0], b0.y * corr[0], b0.z * corr[0], b0.w * corr[0],
                                               b1.x * corr[1], b1.y * corr[1], b1.z * corr[1], b1.w * corr[1]);
-                            pv_pair(REG_NF + sc, oc0, oc1);
+                            pv_pair(REG_NF\#(retainedOffset) + sc, oc0, oc1\#(stagedArgument));
                             tg_o[(sc * 2 + 0) * 32 + lane] = float4(oc0[0], oc0[1], oc0[2], oc0[3]);
                             tg_o[(sc * 2 + 1) * 32 + lane] = float4(oc0[4], oc0[5], oc0[6], oc0[7]);
                             tg_o[((sc + 1) * 2 + 0) * 32 + lane] = float4(oc1[0], oc1[1], oc1[2], oc1[3]);
@@ -1670,10 +1705,10 @@ enum Inkling2PagedAttentionMetal {
                             *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                         }
                     }
-                    if constexpr (STAGE_NF > 0) {
+        \#(retainedEpilogue)            if constexpr (STAGE_NF > 0) {
                         _Pragma("clang loop unroll(disable)")
                         for (int sc = 0; sc < STAGE_NF; sc++) {
-                            const int c = REG_NF + sc;
+                            const int c = REG_NF\#(retainedOffset) + sc;
                             const float4 v = tg_o[(sc * 2 + r) * 32 + lane];
                             vec<T, 4> ov = vec<T, 4>(
                                 T(ink2::finish_value(v.x, f)), T(ink2::finish_value(v.y, f)),
@@ -1685,6 +1720,7 @@ enum Inkling2PagedAttentionMetal {
                 }
             }
         """#
+    }
 
     /// Sequential kernel (prefill chunks). One threadgroup per (row, kv head,
     /// query tile of QPT queries); pages are staged once for all its blocks,
