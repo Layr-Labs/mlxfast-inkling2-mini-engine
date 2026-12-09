@@ -768,7 +768,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 }
             };
 
-            template <bool SHUF, bool PG = false>
+            template <bool SHUF>
             inline void bytes_load_og_bf16(
                 const device bfloat* att, const device bfloat* prod,
                 uint aBase, uint pBase, uint a0Base, uint a1Base, uint p0Base, uint p1Base,
@@ -777,13 +777,6 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 const uint kOff = uint(s) * 32u;
                 if constexpr (SHUF) {
                     const bfloat4 ab = as_type<bfloat4>(ushort4((*((const device uint4*)(att + aBase + kOff))) >> sh));
-                    if constexpr (PG) {
-                        const uint2 g2 = as_type<uint2>(ab);
-                        const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
-                        ub = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s0L), simd_shuffle(g2.y, s0L)));
-                        vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
-                        return;
-                    }
                     const bfloat4 gb = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + pBase + kOff))) >> sh));
                     const uint2 g2 = as_type<uint2>(bfloat4(
                         bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))),
@@ -795,11 +788,6 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
                 } else {
                     const bfloat4 a0 = as_type<bfloat4>(ushort4((*((const device uint4*)(att + a0Base + kOff))) >> sh));
-                    if constexpr (PG) {
-                        ub = a0;
-                        vb = sameR ? a0 : as_type<bfloat4>(ushort4((*((const device uint4*)(att + a1Base + kOff))) >> sh));
-                        return;
-                    }
                     const bfloat4 g0 = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + p0Base + kOff))) >> sh));
                     ub = bfloat4(
                         bfloat(float(a0.x) * ink2_sigmoid(float(g0.x))),
@@ -1582,7 +1570,7 @@ if constexpr (NR == 3) {
         uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
         uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
         bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
         const int k0 = s * 32 + sub * 8;
         bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
         s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
@@ -1608,7 +1596,7 @@ if constexpr (NR == 3) {
                 ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
             }
             bfloat4 ub, vb;
-            bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+            bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
             bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + 8u, s * 32 + sub * 8, uint(BASE), ub, vb);
             s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1;
         }
@@ -1622,7 +1610,7 @@ if constexpr (NR == 3) {
         const uint sb0 = sbBase + uint(s) * 12u;
         const uint2 s0 = *((const device uint2*)(packed + sb0)); const uint c0 = packed[sb0 + cOff];
         bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
         bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, s * 32 + sub * 8, uint(BASE), ub, vb);
     }
     simdgroup_store(acc0, buf + ks * 64, 8);
@@ -2269,47 +2257,9 @@ public enum Inkling2BytesProjection {
         ])[0]
     }
 
-    /// `DARKBLOOM_INKLING2_ATTN_PREGATE=0` keeps the output-gate sigmoid in the oProj kernel
-    /// instead of applying it once in the fused-prep attention epilogue (bit-identical either way).
-    static let attnPregateEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_PREGATE"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-
-    /// The coded bank `oProjPostAttnConv` launches with for a BF16 `[rows, k]` attention output,
-    /// or nil when it would decline (shared by the call and the attention pregate predicate).
-    static func oProjPostAttnConvBank(
-        rows: Int, k: Int, products: MLXArray, offset: Int, weight: MLXArray,
-        convState: MLXArray, convWeight: MLXArray, hidden: MLXArray, tokens: Int
-    ) -> Inkling2BytesRows? {
-        guard oProjPostAttnActive, active, Inkling2Kernels.narrowOperands,
-            products.ndim == 2, products.dtype == .bfloat16,
-            weight.ndim == 2, weight.dtype == .bfloat16,
-            convState.ndim == 3, convState.dtype == .bfloat16, convState.dim(1) == 3,
-            convWeight.dtype == .float32,
-            hidden.ndim == 2, hidden.dtype == .bfloat16
-        else { return nil }
-        let n = weight.dim(0)
-        let pntot = products.dim(1)
-        guard (1 ... maxRows).contains(rows), products.dim(0) == rows,
-            tokens >= 1, rows % tokens == 0,
-            convState.dim(0) == rows / tokens, convState.dim(2) == n,
-            convWeight.size == n * 4,
-            hidden.dim(0) == rows, hidden.dim(1) == n,
-            weight.dim(1) == k, k % 32 == 0, k >= 32, n >= 8, n % 8 == 0,
-            offset >= 0, offset % 8 == 0, pntot % 8 == 0, offset + k <= pntot,
-            n * k >= minimumSegmentedElements
-        else { return nil }
-        let opt = Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true)
-        guard opt == .bfloat16 else { return nil }
-        return codedBank([weight])
-    }
-
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`, `liveRows`-aware).
-    /// Returns `(residual, convState)` or `nil` when disabled or unsupported. `pregated`: `attended` already
-    /// holds the gated BF16 values (attention epilogue), so the kernel skips the `prod` gate.
+    /// Returns `(residual, convState)` or `nil` when disabled or unsupported.
     static func oProjPostAttnConv(
         attended: MLXArray,
         products: MLXArray,
@@ -2324,18 +2274,30 @@ public enum Inkling2BytesProjection {
         capture: Bool,
         referenceRounding: Bool,
         allowLiveRowsSkip: Bool = true,
-        forceNR: Int? = nil,
-        pregated: Bool = false
+        forceNR: Int? = nil
     ) -> (residual: MLXArray, convState: MLXArray)? {
-        guard attended.ndim == 2, attended.dtype == .bfloat16,
-            let bank = oProjPostAttnConvBank(
-                rows: attended.dim(0), k: attended.dim(1), products: products, offset: offset,
-                weight: weight, convState: convState, convWeight: convWeight, hidden: hidden,
-                tokens: tokens)
+        guard oProjPostAttnActive, active, Inkling2Kernels.narrowOperands,
+            attended.ndim == 2, products.ndim == 2,
+            attended.dtype == .bfloat16, products.dtype == .bfloat16,
+            weight.ndim == 2, weight.dtype == .bfloat16,
+            convState.ndim == 3, convState.dtype == .bfloat16, convState.dim(1) == 3,
+            convWeight.dtype == .float32,
+            hidden.ndim == 2, hidden.dtype == .bfloat16
         else { return nil }
         let (rows, k) = (attended.dim(0), attended.dim(1))
         let n = weight.dim(0)
         let pntot = products.dim(1)
+        guard (1 ... maxRows).contains(rows), products.dim(0) == rows,
+            tokens >= 1, rows % tokens == 0,
+            convState.dim(0) == rows / tokens, convState.dim(2) == n,
+            convWeight.size == n * 4,
+            hidden.dim(0) == rows, hidden.dim(1) == n,
+            weight.dim(1) == k, k % 32 == 0, k >= 32, n >= 8, n % 8 == 0,
+            offset >= 0, offset % 8 == 0, pntot % 8 == 0, offset + k <= pntot,
+            n * k >= minimumSegmentedElements
+        else { return nil }
+        let opt = Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true)
+        guard opt == .bfloat16, let bank = codedBank([weight]) else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
         let reqNR = forceNR ?? oProjPostAttnNR
         let nr = reqNR == 3 && n % 24 == 0 ? 3 : (reqNR >= 2 && n % 16 == 0 ? 2 : 1)
@@ -2350,7 +2312,6 @@ public enum Inkling2BytesProjection {
             | (boundary ? 64 : 0)
             | (capture ? 128 : 0)
             | (tokens << 8)
-            | (pregated ? 1 << 20 : 0)
         let key = LaunchKey(
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -2361,7 +2322,7 @@ public enum Inkling2BytesProjection {
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
                     ("LC", lc), ("RR", referenceRounding),
-                    ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
+                    ("BOUNDARY", boundary), ("CAP", capture),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n], [outStateRows, 3, n]],

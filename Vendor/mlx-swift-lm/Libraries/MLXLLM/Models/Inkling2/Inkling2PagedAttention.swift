@@ -80,9 +80,6 @@ public enum Inkling2PagedAttention {
         public let isFull: Bool
         public let referenceRounding: Bool
         public let capture: Bool
-        /// Column offset of the output-gate logits in `products`: when set, the epilogue stores
-        /// `bf16(bf16(attn) * sigmoid(gate))` (exactly the oProj kernels' gate) instead of `attn`.
-        public var gateOffset: Int? = nil
 
         public init(
             products: MLXArray, queryScale: MLXArray, relativeScale: MLXArray,
@@ -102,8 +99,6 @@ public enum Inkling2PagedAttention {
         public let output: MLXArray
         public let convState: MLXArray
         public let writeFence: MLXArray
-        /// True when `output` already holds the output-gated values (`prep.gateOffset`).
-        public var outputGateApplied: Bool = false
     }
 
     /// One layer group's paged K/V in either engine layout. Pages are written
@@ -658,9 +653,7 @@ public enum Inkling2PagedAttention {
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
             write: write, psub: passPSUB, densePrefill: densePrefill,
             rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1,
-            hasGate: fusedGate != nil,
-            combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
-                && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled)
+            hasGate: fusedGate != nil)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -934,8 +927,7 @@ public enum Inkling2PagedAttention {
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
-            qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
-            gateOffset: prep.gateOffset ?? -1)
+            qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
@@ -966,9 +958,7 @@ public enum Inkling2PagedAttention {
         args.append(counters); args.append(states)
         if rowLimited, let liveRows { args.append(liveRows) }
         let outputs = launch(args, stream: stream)
-        return FusedPrepOutput(
-            output: outputs[0], convState: outputs[2], writeFence: outputs[1],
-            outputGateApplied: prepVar.gateOffset >= 0)
+        return FusedPrepOutput(output: outputs[0], convState: outputs[2], writeFence: outputs[1])
     }
 
     /// Convenience form that builds the plan for this call only.
@@ -1132,9 +1122,6 @@ public enum Inkling2PagedAttention {
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
 
-    private static let densePrefillValueStagesEnabled =
-        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1") == "1"
-
     struct PrepVariant: Hashable {
         let kvHeads: Int
         let ntot: Int
@@ -1149,8 +1136,6 @@ public enum Inkling2PagedAttention {
         let capture: Bool
         let qScaleDType: DType
         let rScaleDType: DType
-        /// Output-gate column offset in `prod` (`OGATE`/`OGO`), or -1 for the ungated store.
-        var gateOffset: Int = -1
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1174,15 +1159,13 @@ public enum Inkling2PagedAttention {
         var rowLimited: Bool = false
         /// Fuse output-gate sigmoid into prefill/sequential epilogue.
         var hasGate: Bool = false
-        var combinePrefillValueStages: Bool = false
         var prep: PrepVariant? = nil
 
-        /// The merge pass also uses the split8 writer's sibling bounds.
+        /// The merge pass depends on the dtype, head dim and layout only.
         var mergeVariant: Variant {
             Variant(
                 dtype: dtype, headDim: headDim, gqa: 1, qpt: 1, storageBindings: 0,
-                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false,
-                psub: psub == 8 ? 8 : 1)
+                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false)
         }
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
@@ -1193,7 +1176,6 @@ public enum Inkling2PagedAttention {
             if pass == .merge || pass == .mergeAfter {
                 return [
                     ("T", dtype), ("D", headDim), ("PTOK", partitionTokens), ("TM", tokenMajor),
-                    ("SIBLING_TILE", psub == 8),
                 ]
             }
             if pass == .prefill {
@@ -1211,7 +1193,7 @@ public enum Inkling2PagedAttention {
                     ("BIAS", 1), ("HAS_WRITE", write), ("FUSED_PARTS", fusedMaximumPartitions),
                     ("NTOT", p.ntot), ("QO", 0), ("RO", p.ro), ("SO", p.so), ("KO", p.ko), ("VO", p.vo),
                     ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
-                    ("CAP", p.capture), ("OGATE", p.gateOffset >= 0), ("OGO", max(0, p.gateOffset)),
+                    ("CAP", p.capture),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -1230,7 +1212,7 @@ public enum Inkling2PagedAttention {
             switch pass {
             case .merge, .mergeAfter:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_"
-                    + (tokenMajor ? "tm" : "hm") + (psub == 8 ? "_sib" : "")
+                    + (tokenMajor ? "tm" : "hm")
             case .fusedPrep:
                 let p = prep!
                 return "inkling2_paged_fusedprep_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_k\(p.kvHeads)_q\(qpt)_"
@@ -1238,13 +1220,12 @@ public enum Inkling2PagedAttention {
                     + (write ? "_w" : "") + (p.capture ? "_cap" : "") + (p.referenceRounding ? "_rr" : "")
                     + (rowLimited ? "_lr" : "")
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
-                    + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
-                    + (hasGate ? "_og" : "") + (combinePrefillValueStages ? "_pv_stage" : "")
+                    + (hasGate ? "_og" : "")
             }
         }
     }
@@ -1336,9 +1317,7 @@ public enum Inkling2PagedAttention {
                             variant.psub == 8
                             ? Inkling2PagedAttentionMetal.fused8Body
                             : Inkling2PagedAttentionMetal.fusedBody
-                    case .prefill:
-                        body = Inkling2PagedAttentionMetal.prefillSource(
-                            combineValueStages: variant.combinePrefillValueStages)
+                    case .prefill: body = Inkling2PagedAttentionMetal.prefillBody
                     default:
                         body =
                             variant.psub == 8
