@@ -734,7 +734,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         source: "if (threadgroup_position_in_grid.x == 0u && thread_index_in_threadgroup < 192u) tauBits[thread_index_in_threadgroup] = 0u;\n" + upperNormBody,
         header: certifiedHeader)
 
-    /// Coalesced LM16-g32 Stage-1 proxy (`R_CONST = 1...5`, `TM = 4, BM = 8`, double-buffered prefetch,
+    /// Coalesced LM16-g32 Stage-1 proxy (`R_CONST = 1...5`, `TM = 4, BM = 4`, double-buffered prefetch,
     /// packed `float2(rowScale, bound)`, parallel `lane < lr` epilogue, 0 B spill on g17s & g15d).
     private static let proxyGemvMultiKernel = MLXFast.metalKernel(
         name: "inkling2_certified_proxy_gemv_multi",
@@ -1581,7 +1581,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private static let certifiedBM: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED_BM"],
             let v = Int(raw), v == 4 || v == 8
-        else { return 8 }
+        else { return 4 }
         return v
     }()
     private static let dsparkBaseQ3GemvKernel = MLXFast.metalKernel(
