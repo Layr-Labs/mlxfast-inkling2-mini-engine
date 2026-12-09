@@ -165,10 +165,12 @@ extension EngineLoopV2 {
     private func mtpDraftBatchRows(_ rows: [CBv2ScheduledRequest]) -> [CBv2ScheduledRequest] {
         guard let mtp,
             rows.contains(where: {
-                mtp.requiresTargetOnlyMedia($0.request)
-                    || (mtp.supportsRequestScopedMediaFallback
-                        && $0.request.sampling.topLogprobs != 0 && !mtpLogprobRowEligible($0))
-                    || (mtp.ineligibleRowsDecodeBesideSpeculation && !mtpBasicEligible($0))
+                // A hoisted row is basic-eligible, so each test below is false for it.
+                mtpPlanHoistedRec !== $0
+                    && (mtp.requiresTargetOnlyMedia($0.request)
+                        || (mtp.supportsRequestScopedMediaFallback
+                            && $0.request.sampling.topLogprobs != 0 && !mtpLogprobRowEligible($0))
+                        || (mtp.ineligibleRowsDecodeBesideSpeculation && !mtpBasicEligible($0)))
             })
         else {
             return rows
@@ -183,6 +185,32 @@ extension EngineLoopV2 {
     /// and rollback. Kept internal for backend contract tests.
     static func mtpStorageEligible(_ state: [CBv2SequenceKV?]) -> Bool {
         state.allSatisfy { $0?.supportsSpeculativeWrites ?? true }
+    }
+
+    /// Evaluates `id`'s basic eligibility and KV storage eligibility for the next
+    /// plan. Text rows without a token constraint only: their inputs are the request's
+    /// immutable fields, the engine's fixed configuration and the row's KV objects.
+    func mtpStageBoundaryHoist(for id: CBv2RequestID) {
+        guard let rec = scheduler.record(for: id), rec.request.tokenConstraint == nil,
+            rec.request.multimodal == nil, multimodalByID[id] == nil,
+            let state = kvStates[id], mtpBasicEligible(rec)
+        else { return }
+        mtpBoundaryHoist = (rec, state, Self.mtpStorageEligible(state))
+    }
+
+    /// One array buffer. The hoist holds a copy, so a later write to `kvStates` copies first.
+    private static func mtpSameKVArray(_ a: [CBv2SequenceKV?], _ b: [CBv2SequenceKV?]) -> Bool {
+        a.withUnsafeBufferPointer { x in
+            b.withUnsafeBufferPointer { y in x.baseAddress == y.baseAddress && x.count == y.count }
+        }
+    }
+
+    private func mtpPlanBasicEligible(_ rec: CBv2ScheduledRequest) -> Bool {
+        mtpPlanHoistedRec === rec || mtpBasicEligible(rec)
+    }
+
+    private func mtpPlanHistoryEligible(_ rec: CBv2ScheduledRequest) -> Bool {
+        mtpPlanHoistedRec === rec || mtpHistoryEligible(rec)
     }
 
     private enum CBv2MTPPlanAction {
@@ -207,7 +235,7 @@ extension EngineLoopV2 {
         for rec: CBv2ScheduledRequest, recordSkips: Bool
     ) -> CBv2MTPPlanAction {
         guard let mtp else { return .none }
-        guard mtpHistoryEligible(rec) else { return .none }
+        guard mtpPlanHistoryEligible(rec) else { return .none }
         let depth = mtp.planDepth
         guard let state = kvStates[rec.id] else { return .none }
         guard mtpCachedStorageEligible(for: rec.id, state: state) else {
@@ -216,7 +244,7 @@ extension EngineLoopV2 {
         }
 
         let remainingToLength = rec.request.maxTokens - rec.generatedTokenCount
-        if !mtpBasicEligible(rec) {
+        if !mtpPlanBasicEligible(rec) {
             return mtp.tracksPersistentHistory && remainingToLength > 0 ? .seed : .none
         }
         if mtp.forceSeedPlan {
@@ -521,12 +549,23 @@ extension EngineLoopV2 {
         if !mtpPlanStorageEligibleByID.isEmpty {
             mtpPlanStorageEligibleByID.removeAll(keepingCapacity: true)
         }
+        let hoist = mtpBoundaryHoist
+        mtpBoundaryHoist = nil
+        mtpPlanHoistedRec = nil
         guard let mtp else { return }
         let rows = mtpPlanDecodeRows()
         if rows.count == 1 {
             let rec = rows[0]
-            let eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
-            mtpPlanSingleStorageEligible = (rec.id, eligible)
+            // The hoist applies to the same record, still text-only, with the same KV array.
+            if let hoist, hoist.rec === rec, multimodalByID[rec.id] == nil,
+                let state = kvStates[rec.id], Self.mtpSameKVArray(state, hoist.kvState)
+            {
+                mtpPlanSingleStorageEligible = (rec.id, hoist.storageEligible)
+                mtpPlanHoistedRec = rec
+            } else {
+                let eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
+                mtpPlanSingleStorageEligible = (rec.id, eligible)
+            }
         } else if rows.count > 1 {
             for rec in rows {
                 mtpPlanStorageEligibleByID[rec.id] =
@@ -539,7 +578,7 @@ extension EngineLoopV2 {
             withinBatchGate
                 && !batchRows.isEmpty
                 && batchRows.allSatisfy { rec in
-                    guard mtpBasicEligible(rec), let state = kvStates[rec.id] else { return false }
+                    guard mtpPlanBasicEligible(rec), let state = kvStates[rec.id] else { return false }
                     return mtpCachedStorageEligible(for: rec.id, state: state)
                 }
         }
@@ -552,7 +591,7 @@ extension EngineLoopV2 {
             (batchRows.count == rows.count && canSpeculate)
             ? rows
             : rows.filter { rec in
-                guard mtpBasicEligible(rec), let state = kvStates[rec.id] else { return false }
+                guard mtpPlanBasicEligible(rec), let state = kvStates[rec.id] else { return false }
                 return mtpCachedStorageEligible(for: rec.id, state: state)
             }
         _ = mtpClampedPlanDecision(
@@ -573,11 +612,11 @@ extension EngineLoopV2 {
         for rec in rows {
             let storageEligible =
                 kvStates[rec.id].map { mtpCachedStorageEligible(for: rec.id, state: $0) } ?? false
-            let basicEligible = mtpBasicEligible(rec)
+            let basicEligible = mtpPlanBasicEligible(rec)
             if basicEligible, kvStates[rec.id] != nil, !storageEligible {
                 mtp.recordSkip("kv_unsupported")
             }
-            let keepsHistory = mtp.tracksPersistentHistory && mtpHistoryEligible(rec)
+            let keepsHistory = mtp.tracksPersistentHistory && mtpPlanHistoryEligible(rec)
             if (!basicEligible && !keepsHistory) || !storageEligible
                 || (mtp.planDepth == 0 && !mtp.tracksPersistentHistory)
             {
