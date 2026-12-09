@@ -197,6 +197,9 @@ enum Inkling2MoEPrefill {
         return tile
     }
 
+    private static let pairUpTiles =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_PAIR_UP"] != "0"
+
     static let envModeTile: Tile? = parseModeTile(
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_MODE"])
     static let envDownModeTile: Tile? = parseModeTile(
@@ -444,6 +447,7 @@ enum Inkling2MoEPrefill {
         let pairs = rows * topK
         let experts = gateUp.experts
         let maximumTiles = pairs / tile.rows + min(experts, pairs)
+        let pairUp = pairUpTiles && gateUp.format == .nvfp4 && tile == k128N32P8Tile && pairs >= 1024
         let downTile: Tile = {
             let explicitDown = envDownTile ?? envDownModeTile
             let defaultDown: Tile? = (tileOverride == nil && envTile == nil && envModeTile == nil
@@ -458,12 +462,12 @@ enum Inkling2MoEPrefill {
 
         let plan = launches.launch(
             Key(
-                kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
+                kind: pairUp ? -1 : 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
                 tile: Tile(rows: tile.rows, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
             )
         ) {
             planKernel.prepare(
-                template: [("E", experts), ("BM", tile.rows), ("MAXT", maximumTiles)],
+                template: [("E", experts), ("BM", tile.rows), ("MAXT", maximumTiles), ("PAIR_UP", pairUp)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
                 outputDTypes: [.int32, .int32, .int32])
@@ -480,7 +484,8 @@ enum Inkling2MoEPrefill {
             let deqFastFlag = input.dtype == .bfloat16 && deqFast
             let earlyDeqFlag = earlyDeqMode >= (up ? 1 : 2)
             let baseKind = table ? 5 : (up ? 1 : 2)
-            let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0)
+            let paired = up && pairUp
+            let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0) | (paired ? 4 : 0)
             let key = Key(
                 kind: baseKind + flags * 8, format: bank.formatCode, n: n, k: k, experts: experts,
                 topK: topK, rows: rows, tile: effTile)
@@ -488,7 +493,8 @@ enum Inkling2MoEPrefill {
                 gemmKernel.prepare(
                     template: [
                         ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
-                        ("E", experts), ("TOPK", topK), ("BM", effTile.rows), ("BN", effTile.columns),
+                        ("E", experts), ("TOPK", topK), ("BM", paired ? effTile.rows * 2 : effTile.rows),
+                        ("BN", effTile.columns), ("PAIRED", paired),
                         ("BK", effTile.depth), ("WM", effTile.rowGroups), ("WN", effTile.columnGroups),
                         ("PAD", effTile.padding), ("SB", effTile.singleBuffered), ("WIDE32", useWide32),
                         ("VF1_KK16", useVF1KK16), ("RELAX", true), ("UP", up), ("TABLE", table),
@@ -689,8 +695,14 @@ if (simdgroup_index_in_threadgroup == 0) {
         if (x < E) {
             atomic_store_explicit(&counts[x], at, memory_order_relaxed);
             for (int q = 0; q * BM < tot[j]; q++) {
+                const int remaining = tot[j] - q * BM;
+                // Down uses every descriptor. Up can consume both halves from the first.
+                int extension = 0;
+                if constexpr (PAIR_UP) {
+                    extension = (q & 1) ? -1 : min(BM, max(0, remaining - BM));
+                }
                 *reinterpret_cast<device int4*>(tiles + (item + q) * 4) =
-                    int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
+                    int4(x, at + q * BM, min(BM, remaining), extension);
             }
             at += tot[j];
             item += (tot[j] + BM - 1) / BM;
@@ -746,9 +758,9 @@ const uint tid = thread_index_in_threadgroup;
 const int item = int(threadgroup_position_in_grid.y);
 const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
 const int expert = tmeta.x;
-if (expert < 0) return;
+if (expert < 0 || (PAIRED && tmeta.w < 0)) return;
 const int start = tmeta.y;
-const int count = tmeta.z;
+const int count = PAIRED ? tmeta.z + tmeta.w : tmeta.z;
 const int n0 = int(threadgroup_position_in_grid.x) * BN;
 const int sm = int(sg) / WN;
 const int sn = int(sg) % WN;
