@@ -71,7 +71,7 @@ public enum Inkling2Kernels {
     static let prefetchPolicy: String =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH"] ?? "small"
     static let prefetchThreadgroups =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_TG"] ?? "") ?? 64
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_TG"] ?? "") ?? 128
     static let prefetchLarge: Int = {
         let v =
             Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_LARGE"] ?? "") ?? 2

@@ -106,12 +106,26 @@ extension Inkling2Kernels {
             lock.withLock { entries[id] = (w, chosen) }
             return chosen
         }
+
+        func invalidate(weights: [MLXArray]) -> [MLXArray] {
+            guard !weights.isEmpty else { return [] }
+            let evicted = lock.withLock {
+                weights.compactMap { entries.removeValue(forKey: ObjectIdentifier($0))?.copy }
+            }
+            return evicted
+        }
     }
 
     fileprivate static let halfCopies = ExactHalfCopies()
 
     /// The router weight as read by the kernels (BF16 copy when exact).
     static func halfCopiesForRouter(_ w: MLXArray) -> MLXArray { halfCopies.copy(w) }
+
+    /// Evicts cached BF16 half-copies for updated weights, returning the removed copies
+    /// so downstream caches keyed by those copies can also invalidate them.
+    static func invalidateHalfCopies(weights: [MLXArray]) -> [MLXArray] {
+        halfCopies.invalidate(weights: weights)
+    }
 
     /// Row reductions: per-thread partials, the fixed lane ladder, then the
     /// simdgroups in index order. Depends only on the row length.
@@ -3252,6 +3266,8 @@ extension Inkling2Kernels {
         let attnGateDown, mlpGateDown: (downs3: [MLXArray], rank: Int, dtype: DType)?
         let attnGateFG, mlpGateFG: (arrays: [MLXArray], dtype: DType, rank: Int)?
         let projShared, projDistinct, woSpec: PreparedSegments?
+        let projCodedBank, woCodedBank: Inkling2BytesRows?
+        let projSegSizes, projSharedInputIndices, projDistinctInputIndices: [Int]
         let epsParams, mlpEpsParams, zeroParams, attnPrepParams: MLXArray
         private let anchors: (
             wq: MLXArray, wr: MLXArray, ws: MLXArray, wg: MLXArray, wk: MLXArray, wv: MLXArray, wo: MLXArray,
@@ -3331,9 +3347,16 @@ extension Inkling2Kernels {
                 if let dyn { s.append(Segment(input: dist ? 2 : 0, weight: dyn.1)) }
                 return s
             }
-            self.projShared = PreparedSegments(mkSegs(false), k: h, dtype: dtype)
-            self.projDistinct = PreparedSegments(mkSegs(true), k: h, dtype: dtype)
+            let sharedSegs = mkSegs(false)
+            let distinctSegs = mkSegs(true)
+            self.projShared = PreparedSegments(sharedSegs, k: h, dtype: dtype)
+            self.projDistinct = PreparedSegments(distinctSegs, k: h, dtype: dtype)
             self.woSpec = PreparedSegments([Segment(input: 0, weight: wo)], k: a.heads * a.headDim, dtype: dtype)
+            self.projCodedBank = Inkling2BytesProjection.cachedBank(for: sharedSegs.map(\.weight))
+            self.woCodedBank = Inkling2BytesProjection.cachedBank(for: wo)
+            self.projSegSizes = sharedSegs.map { $0.weight.dim(0) }
+            self.projSharedInputIndices = sharedSegs.map(\.input)
+            self.projDistinctInputIndices = distinctSegs.map(\.input)
             let ro = wq.dim(0), so = ro + wr.dim(0), go = so + wsink.dim(0), ko = go + wgate.dim(0)
             let kdo = ko + wk.dim(0), vo = dyn == nil ? kdo : kdo + dyn!.0.dim(0), vdo = vo + wv.dim(0)
             self.ro = ro; self.so = so; self.go = go; self.ko = ko; self.kdo = kdo; self.vo = vo; self.vdo = vdo
@@ -3459,8 +3482,17 @@ extension Inkling2Kernels {
         else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed
             let inputs = distinct ? [plane(viaScale, 0), plane(viaScale, 1), plane(viaScale, 2)] : [plane(viaScale, 0)]
-            guard let projSpec else { preconditionFailure("Inkling2 fused layer: projection shapes changed after the check") }
-            products = segmentedProduct(inputs, prepared: projSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc)
+            if let codedBank = prep.projCodedBank,
+                let coded = Inkling2BytesProjection.segmentedProductPrepared(
+                    bank: codedBank, segments: prep.projSegSizes,
+                    inputIndices: distinct ? prep.projDistinctInputIndices : prep.projSharedInputIndices,
+                    inputs: inputs, outType: dtype)
+            {
+                products = coded
+            } else {
+                guard let projSpec else { preconditionFailure("Inkling2 fused layer: projection shapes changed after the check") }
+                products = segmentedProduct(inputs, prepared: projSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc)
+            }
         }
         let ntot = prep.ntot, engine = step.engine, capture = step.capture, convKernel = prep.convKernel
         let (heads, kvHeads, headDim, rel) = (attention.heads, attention.kvHeads, attention.headDim, prep.rel)
@@ -3492,13 +3524,24 @@ extension Inkling2Kernels {
         var attPregated = false
         let postAttnPrevEarly = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         // Pregate only when the fused oProj below is certain to take it (same predicate).
-        let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && engine != nil
-            && Inkling2Diagnostics.section == nil && convKernel == 4 && dtype == .bfloat16
-            && Inkling2BytesProjection.oProjPostAttnConvBank(
-                rows: rows, k: heads * headDim, products: products, offset: prep.go,
-                weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
-                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l) != nil
-            ? prep.go : nil
+        let woBank: Inkling2BytesRows?
+        if engine != nil, Inkling2Diagnostics.section == nil, convKernel == 4, dtype == .bfloat16 {
+            if let cached = prep.woCodedBank {
+                woBank = Inkling2BytesProjection.supportsOProjPostAttnConv(
+                    rows: rows, k: heads * headDim, products: products, offset: prep.go,
+                    weightRows: cached.rows, weightColumns: cached.columns,
+                    convState: postAttnPrevEarly, convWeight: prep.postAttnConvFlat,
+                    hidden: flat, tokens: l) ? cached : nil
+            } else {
+                woBank = Inkling2BytesProjection.oProjPostAttnConvBank(
+                    rows: rows, k: heads * headDim, products: products, offset: prep.go,
+                    weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
+                    convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l)
+            }
+        } else {
+            woBank = nil
+        }
+        let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && woBank != nil ? prep.go : nil
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
@@ -3520,16 +3563,13 @@ extension Inkling2Kernels {
                 fallback: {
                     let prepared = runUnfusedPrep()
                     let relativeStates = prepared[3].reshaped(b, l, heads, rel)
-                    let relativeLogits = step.needsRelativeLogits
-                        ? Inkling2RowExact.matmul(relativeStates, transposedWeight: relProj.T).transposed(0, 2, 1, 3)
-                        : step.dummyT
-                    let inputs = Inkling2AttentionInputs(
-                        queries: prepared[0].reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
-                        keys: prepared[1].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
-                        values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
-                        relativeLogits: relativeLogits, relativeStates: relativeStates, relativeProjection: relProj,
-                        sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
-                        positions: state.positions, window: attention.window, scale: attention.scale)
+                    let inputs = Inkling2KernelAttentionCore.TokenMajorInputs(
+                        queries: prepared[0].reshaped(b, l, heads, headDim),
+                        keys: prepared[1].reshaped(b, l, kvHeads, headDim),
+                        values: prepared[2].reshaped(b, l, kvHeads, headDim),
+                        relativeStates: relativeStates, relativeProjection: relProj,
+                        sinks: prepared[4].reshaped(b, l, heads),
+                        window: attention.window, scale: attention.scale)
                     return (inputs, prepared[5])
                 })
         {
@@ -3543,16 +3583,30 @@ extension Inkling2Kernels {
                 state.setConvState(slot: slot, .value, prepared[5][.ellipsis, kvWidth...], input: products[0..., prep.vo ..< prep.vo + kvWidth].reshaped(b, l, kvWidth))
             }
             let relativeStates = prepared[3].reshaped(b, l, heads, rel)
-            let relativeLogits = step.needsRelativeLogits ? Inkling2RowExact.matmul(relativeStates, transposedWeight: relProj.T).transposed(0, 2, 1, 3) : step.dummyT
-            attended = state.attend(
-                slot: slot,
-                Inkling2AttentionInputs(
-                    queries: prepared[0].reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
-                    keys: prepared[1].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
-                    values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
-                    relativeLogits: relativeLogits, relativeStates: relativeStates, relativeProjection: relProj,
-                    sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
-                    positions: state.positions, window: attention.window, scale: attention.scale))
+            if let engine,
+                let tokenMajorOut = engine.stepTokenMajor(
+                    slot: slot,
+                    Inkling2KernelAttentionCore.TokenMajorInputs(
+                        queries: prepared[0].reshaped(b, l, heads, headDim),
+                        keys: prepared[1].reshaped(b, l, kvHeads, headDim),
+                        values: prepared[2].reshaped(b, l, kvHeads, headDim),
+                        relativeStates: relativeStates, relativeProjection: relProj,
+                        sinks: prepared[4].reshaped(b, l, heads),
+                        window: attention.window, scale: attention.scale))
+            {
+                attended = tokenMajorOut
+            } else {
+                let relativeLogits = step.needsRelativeLogits ? Inkling2RowExact.matmul(relativeStates, transposedWeight: relProj.T).transposed(0, 2, 1, 3) : step.dummyT
+                attended = state.attend(
+                    slot: slot,
+                    Inkling2AttentionInputs(
+                        queries: prepared[0].reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
+                        keys: prepared[1].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
+                        values: prepared[2].reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
+                        relativeLogits: relativeLogits, relativeStates: relativeStates, relativeProjection: relProj,
+                        sinks: prepared[4].reshaped(b, l, heads).transposed(0, 2, 1),
+                        positions: state.positions, window: attention.window, scale: attention.scale))
+            }
             convOut = prepared[5]
         }
 
@@ -3563,12 +3617,12 @@ extension Inkling2Kernels {
         let residual: MLXArray, postAttnState: MLXArray, mlpInput: MLXArray
         var mlpTail: [MLXArray]?
         var fusedRoute: (indices: MLXArray, weights: MLXArray, selection: MLXArray)?
-        if engine != nil, Inkling2Diagnostics.section == nil, convKernel == 4,
-            let fusedPost = Inkling2BytesProjection.oProjPostAttnConv(
+        if let woBank,
+            let fusedPost = Inkling2BytesProjection.oProjPostAttnConvPrepared(
+                bank: woBank,
                 attended: flatAtt,
                 products: products,
                 offset: go,
-                weight: attention.outputProjection.weight,
                 convState: postAttnPrev,
                 convWeight: prep.postAttnConvFlat,
                 hidden: flat,

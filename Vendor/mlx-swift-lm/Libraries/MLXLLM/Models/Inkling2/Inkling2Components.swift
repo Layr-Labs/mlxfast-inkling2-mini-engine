@@ -200,7 +200,12 @@ final class Inkling2MessageGate: Module {
         _fused.weight = fused
     }
 
-    func invalidateFusedGates() { _fused.weight = nil }
+    func invalidateFusedGates() {
+        if let fused = _fused.weight {
+            Inkling2ExactFP32.invalidateExactWeights([fused])
+        }
+        _fused.weight = nil
+    }
 
     override func update(
         parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],

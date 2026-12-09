@@ -71,6 +71,74 @@ extension Inkling2StepState {
     }
 }
 
+private enum Inkling2FinalVisitAttention {
+    static let enabled = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FINAL_VISIT_ATTN_TAIL"] != "0"
+    private static let combineValueStages =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1") == "1"
+    private static let launches = Inkling2ProjectionFusion.Launches()
+    private static let kernel = MLXFast.metalKernel(
+        name: "inkling2_final_visit_dense_prefill",
+        inputNames: ["q", "rel", "proj", "sinks", "knew", "vnew", "tables", "rowinfo", "wfence"],
+        outputNames: ["out", "fence"],
+        // Keep the full prefill tile's query lanes and absolute 32-key tiles.
+        // Only the Q-side addresses and the dispatch range move to the suffix.
+        source: Inkling2PagedAttentionMetal.prefillSource(combineValueStages: combineValueStages)
+            .replacingOccurrences(of: "PAGES_DECL", with: "ink2::SlabPages<T> pages{knew, vnew, 0};")
+            .replacingOccurrences(of: "PREFILL_OGATE_EPILOGUE", with: "")
+            .replacingOccurrences(
+                of: "const int L = TM ? q_shape[1] : q_shape[2];",
+                with: "const int L = QPT, QL = q_shape[1], prefix = L - QL;")
+            .replacingOccurrences(of: "const int qstart = info[0];", with: """
+                const int qstart = 0;
+                const int queryBase = knew_shape[1] - L;
+                """)
+            .replacingOccurrences(of: "qstart + i0 +", with: "queryBase + i0 +")
+            .replacingOccurrences(
+                of: "const int blk_idx = (NS == 1) ? int(tg - tg_tile * blk_div) : int(sg);",
+                with: "const int blk_idx = int(tg % (blk_div - prefix * GQA / 16)) + prefix * GQA / 16;")
+            .replacingOccurrences(
+                of: "const uint tg_tile = (NS == 1) ? (tg / blk_div) : tg;",
+                with: "const uint tg_tile = tg / (blk_div - prefix * GQA / 16);")
+            .replacingOccurrences(of: "DENSE_PREFILL || pr0 < pairs", with: "pr0 / GQA >= prefix")
+            .replacingOccurrences(of: "DENSE_PREFILL || pr1 < pairs", with: "pr1 / GQA >= prefix")
+            .replacingOccurrences(of: "i0 + pr0 / GQA, QH, L", with: "i0 + pr0 / GQA - prefix, QH, QL")
+            .replacingOccurrences(of: "i0 + pr1 / GQA, QH, L", with: "i0 + pr1 / GQA - prefix, QH, QL")
+            .replacingOccurrences(of: "pres0 ? (queryBase + i0 + pr0 / GQA) : -1", with: "queryBase + i0 + pr0 / GQA")
+            .replacingOccurrences(of: "pres1 ? (queryBase + i0 + pr1 / GQA) : -1", with: "queryBase + i0 + pr1 / GQA")
+            .replacingOccurrences(
+                of: "const int ir = i0 + pair / GQA;",
+                with: "const int ir = i0 + pair / GQA - prefix; if (ir < 0) continue;")
+            .replacingOccurrences(of: "ir, QH, L", with: "ir, QH, QL")
+            .replacingOccurrences(of: "b * L + ir", with: "b * QL + ir"),
+        header: Inkling2PagedAttentionMetal.header + Inkling2PagedAttentionMetal.prefillHeader)
+
+    static func attend(
+        _ queries: MLXArray, keys: MLXArray, values: MLXArray, relative: MLXArray,
+        projection: MLXArray, sinks: MLXArray, scale: Float
+    ) -> MLXArray {
+        let rows = queries.dim(1), heads = queries.dim(2), headDim = queries.dim(3)
+        let kvHeads = keys.dim(2), qpt = Inkling2PagedAttention.prefillQueriesPerThreadgroup
+        let gqa = heads / kvHeads, extent = projection.dim(1), relativeWidth = projection.dim(0)
+        let simdgroups = (qpt * gqa + 15) / 16 - (qpt - rows) * gqa / 16
+        let key = Inkling2ProjectionFusion.Key(
+            kind: 0, types: [queries.dtype], values: [rows, heads, kvHeads, headDim, extent, relativeWidth])
+        let launch = launches.launch(key) {
+            let variant = Inkling2PagedAttention.Variant(
+                dtype: queries.dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: 0,
+                tokenMajor: true, extent: extent, relativeWidth: relativeWidth, write: false,
+                densePrefill: true)
+            return kernel.prepare(
+                template: variant.template(pass: .prefill), grid: (kvHeads * simdgroups * 32, 1, 1),
+                threadGroup: (32, 1, 1), outputShapes: [[1, rows, heads * headDim], [1]],
+                outputDTypes: [queries.dtype, .int32])
+        }
+        let unused = Inkling2ProjectionFusion.constants.ints
+        let scaleBits = Int32(bitPattern: (scale * Float(M_LOG2E)).bitPattern)
+        let rowInfo = MLXArray([Int32(0), 0, 1, 0, scaleBits, 1, 1, 0], [1, 8])
+        return launch([queries, relative, projection, sinks, keys, values, unused, rowInfo, unused])[0]
+    }
+}
+
 public enum Inkling2ReferenceAttention {
     /// `eager_attention_forward` with the relative bias (distance `< extent` only),
     /// the causal/window mask and the sink column, over explicit keys. FP32
@@ -253,6 +321,7 @@ final class Inkling2Attention: Module {
     /// gemv, whose per-column K reduction does not depend on the matrix height
     /// (Inkling2ConcatenatedProjectionTests checks this per device).
     func prepareDecodeProjections() {
+        guard decodeProjections == nil else { return }
         _decodeProjections.clear()
         guard Inkling2Fused.concatenatedProjections else { return }
         let linears = [
@@ -409,23 +478,54 @@ final class Inkling2Attention: Module {
         return y
     }
 
-    /// Inputs are `[B, L, hidden]` in the model dtype. Returns `[B, L, hidden]`.
+    func finalVisitTailCache(
+        _ hidden: MLXArray, rows: Int, slot: Int, state: Inkling2StepState
+    ) -> PagedLayerCache? {
+        guard Inkling2FinalVisitAttention.enabled, Inkling2PrefillStep.active,
+            !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill, isFull,
+            hidden.dim(0) == 1, hidden.dim(1) >= 64, hidden.dim(1) % 32 == 0,
+            (1 ... Inkling2PagedAttention.prefillQueriesPerThreadgroup).contains(rows),
+            hidden.dtype == .bfloat16, headDim == 128, heads == 3 * kvHeads,
+            relativeProjection.proj.dim(0) == 16,
+            Inkling2PagedAttention.densePrefillEnabled, Inkling2StageFusion.active,
+            Inkling2ProjectionFusion.active, Inkling2Fused.concatenationActive,
+            let engine = state as? Inkling2EngineStepState, engine.core is Inkling2KernelAttentionCore,
+            engine.dtype == hidden.dtype, engine.positions.shape == [1, hidden.dim(1)],
+            let cache = engine.caches[slot] as? PagedLayerCache, cache.singleRowAbsoluteOffset == 0,
+            cache.acceptsPromptKVWithoutAttention,
+            let weights = decodeProjections, let query = weights.queryPadded ?? weights.query,
+            weights.key != nil, weights.value != nil,
+            type(of: outputProjection) == Linear.self, outputProjection.bias == nil
+        else { return nil }
+        // Ask the baseline selector on the original geometry. These lazy products
+        // are discarded. The tail must use the same NAX K reduction as the full rows.
+        let outputInput = broadcast(
+            MLXArray.zeros([1], dtype: hidden.dtype), to: [1, hidden.dim(1), heads * headDim])
+        guard Inkling2PrefillGEMM.fastMatmul(hidden, transposedWeight: query) != nil,
+            Inkling2PrefillGEMM.fastMatmul(outputInput, transposedWeight: outputProjection.weight) != nil
+        else { return nil }
+        return cache
+    }
+
+    /// The final prefill visit can have fewer queries than new K/V rows.
     func callAsFunction(
         query x: MLXArray, key keyInput: MLXArray, value valueInput: MLXArray,
-        slot: Int, state: Inkling2StepState
+        slot: Int, state: Inkling2StepState, finalVisitCache: PagedLayerCache? = nil
     ) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
+        let kvLength = keyInput.dim(1)
         let dtype = x.dtype
+        let positions = finalVisitCache == nil ? state.positions : state.positions[0..., (kvLength - l)...]
         let logScale: Inkling2ProjectionFusion.LogScale =
             isFull
-            ? .positions(state.positions, floor: logScalingFloor, alpha: logScalingAlpha)
+            ? .positions(positions, floor: logScalingFloor, alpha: logScalingAlpha)
             : .none
         var cachedTau: MLXArray? = nil
         func logScaled(_ v: MLXArray) -> MLXArray {
             guard isFull else { return v }
             let tau = cachedTau ?? {
                 let computed = Inkling2Math.logScale(
-                    positions: state.positions, floor: logScalingFloor, alpha: logScalingAlpha
+                    positions: positions, floor: logScalingFloor, alpha: logScalingAlpha
                 ).reshaped(-1, l, 1, 1)
                 cachedTau = computed
                 return computed
@@ -442,7 +542,8 @@ final class Inkling2Attention: Module {
             }
             return Inkling2RowExact.linear(layer, inp)
         }
-        let products = concatenatedProducts(query: x, key: keyInput, value: valueInput)
+        let products = concatenatedProducts(
+            query: x, key: keyInput, value: valueInput, tail: finalVisitCache != nil)
         // Prefill: Inkling2ProjectionFusion computes the same bits (unified on fresh prefill).
         let queryProducts = products?.query ?? project(queryProjection, x)
         let relativeProducts = products?.relative ?? project(relativeLinear, x)
@@ -455,7 +556,7 @@ final class Inkling2Attention: Module {
         let sinks: MLXArray
         let keys: MLXArray
         let values: MLXArray
-        if let prepped = Inkling2ProjectionFusion.prepareAll(
+        if finalVisitCache == nil, let prepped = Inkling2ProjectionFusion.prepareAll(
             queryProducts: queryProducts, queryClip: queryClip,
             relativeProducts: relativeProducts, relativeClip: relativeClip,
             sinkProducts: sinkProducts,
@@ -488,7 +589,7 @@ final class Inkling2Attention: Module {
                     convolve(
                         keyConvolution, keyProducts, input: keyInput, slot: slot, kind: .key,
                         state: state, projected: products?.keyDynamic
-                    ).reshaped(b, l, kvHeads, headDim), threshold: qkThreshold
+                    ).reshaped(b, kvLength, kvHeads, headDim), threshold: qkThreshold
                 ).asType(dtype)).transposed(0, 2, 1, 3)
             values =
                 (Inkling2ProjectionFusion.convolution(
@@ -500,7 +601,7 @@ final class Inkling2Attention: Module {
                     convolve(
                         valueConvolution, valueProducts, input: valueInput, slot: slot,
                         kind: .value, state: state, projected: products?.valueDynamic
-                    ).reshaped(b, l, kvHeads, headDim), eps: eps
+                    ).reshaped(b, kvLength, kvHeads, headDim), eps: eps
                 ).asType(dtype)).transposed(0, 2, 1, 3)
         }
         let relativeLogits =
@@ -513,8 +614,8 @@ final class Inkling2Attention: Module {
         let prefillFusedGate: MLXArray?
         let gateApplied: Inkling2GateApplied?
         var cachedGateLogits: MLXArray? = nil
-        if Self.prefillOutputGateFusedEnabled && Inkling2PrefillStep.active && Inkling2StageFusion.active
-            && (dtype == .bfloat16 || dtype == .float16) && headDim % 32 == 0
+        if finalVisitCache == nil, Self.prefillOutputGateFusedEnabled, Inkling2PrefillStep.active,
+            Inkling2StageFusion.active, (dtype == .bfloat16 || dtype == .float16), headDim % 32 == 0
         {
             let gl = products?.gate ?? project(outputGate, x)
             cachedGateLogits = gl
@@ -531,15 +632,27 @@ final class Inkling2Attention: Module {
             prefillFusedGate = nil
             gateApplied = nil
         }
-        let attended = state.attend(
-            slot: slot,
-            Inkling2AttentionInputs(
-                queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
-                relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
-                sinks: sinks, positions: state.positions, window: window, scale: scale,
-                isPrefill: Inkling2PrefillStep.active,
-                outputGate: prefillFusedGate,
-                outputGateApplied: gateApplied))
+        let attended: MLXArray
+        if let cache = finalVisitCache {
+            cache.writePromptKVWithoutAttention(keys: keys, values: values)
+            // Dense prefill reads the exact tensors being written. Root the write
+            // fence in the returned graph so evaluation commits the entire chunk.
+            let q = depends(input: queries.transposed(0, 2, 1, 3), dependencies: cache.innerState())
+            attended = Inkling2FinalVisitAttention.attend(
+                q, keys: keys.transposed(0, 2, 1, 3), values: values.transposed(0, 2, 1, 3),
+                relative: relativeStates, projection: relativeProjection.proj,
+                sinks: sinks.transposed(0, 2, 1), scale: scale)
+        } else {
+            attended = state.attend(
+                slot: slot,
+                Inkling2AttentionInputs(
+                    queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
+                    relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
+                    sinks: sinks, positions: positions, window: window, scale: scale,
+                    isPrefill: Inkling2PrefillStep.active,
+                    outputGate: prefillFusedGate,
+                    outputGateApplied: gateApplied))
+        }
         let gated: MLXArray
         if gateApplied?.value == true {
             gated = attended
@@ -551,6 +664,9 @@ final class Inkling2Attention: Module {
                     ? Inkling2Fused.outputGate(attended, gate: gateLogits)
                     : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
                         .asType(attended.dtype))
+        }
+        if finalVisitCache != nil {
+            return Inkling2PrefillGEMM.matmul(gated, transposedWeight: outputProjection.weight)!
         }
         return project(outputProjection, gated)
     }
@@ -572,9 +688,9 @@ final class Inkling2Attention: Module {
     /// Prefill: a row's result is the same at any chunk length and row
     /// company, as with the separate products (probed per device;
     /// Inkling2ConcatenatedProjectionTests), though not their bits.
-    private func concatenatedProducts(query x: MLXArray, key: MLXArray, value: MLXArray)
-        -> ConcatenatedProducts?
-    {
+    private func concatenatedProducts(
+        query x: MLXArray, key: MLXArray, value: MLXArray, tail: Bool
+    ) -> ConcatenatedProducts? {
         guard Inkling2Fused.concatenationActive, let buffers = decodeProjections,
             let queryWeight = buffers.query
         else { return nil }
@@ -607,9 +723,10 @@ final class Inkling2Attention: Module {
                 query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
                 key: parts[4], value: parts[5])
         }
-        let q = split(
-            matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded),
-            querySizes)
+        let queryProduct = tail
+            ? Inkling2PrefillGEMM.matmul(x, transposedWeight: buffers.queryPadded ?? queryWeight)!
+            : matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded)
+        let q = split(queryProduct, querySizes)
         var products = ConcatenatedProducts(query: q[0], relative: q[1], sink: q[2], gate: q[3])
         if let keyWeight = buffers.key, let valueWeight = buffers.value {
             let kvRows = keyProjection.weight.dim(0), kTotal = keyWeight.dim(0)

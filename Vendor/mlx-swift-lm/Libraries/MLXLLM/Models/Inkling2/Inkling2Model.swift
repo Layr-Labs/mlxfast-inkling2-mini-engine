@@ -258,7 +258,8 @@ public final class Inkling2TextModel: Module {
                     next = Inkling2PromptTail.$dropPrefix.withValue(true) {
                         decoder(
                             hidden, blocks: blocks, messages: full,
-                            factoredMessages: factoredMessages, slot: slot, state: state)
+                            factoredMessages: factoredMessages, slot: slot, state: state,
+                            allowAttentionTail: decoder.isFull && hidden.dim(1) >= 64)
                     }
                 } else {
                     next = decoder(
@@ -362,7 +363,7 @@ public final class Inkling2Model: Module, LLMModel {
     /// `Inkling2GatheredAttentionCore` is the plain-MLX reference.
     public var pagedAttentionCore: any Inkling2PagedAttentionCore = Inkling2KernelAttentionCore()
     /// Certified greedy unembedding, built on first use (`Inkling2BytesCertified.swift`).
-    let certifiedHead = Inkling2CertifiedHeadCell()
+    private(set) var certifiedHead = Inkling2CertifiedHeadCell()
 
     public var vocabularySize: Int { configuration.text.unpaddedVocabularySize }
     public var loraLayers: [Module] { model.layers }
@@ -501,7 +502,6 @@ public final class Inkling2Model: Module, LLMModel {
                 _ = Inkling2ExactFP32.exactWeight(gate.gain)
             }
         }
-        model.prepareFusedLayers(dtype: activationDType)
         if Inkling2MoEPrefill.active, let first = model.layers.first,
             first.mlp.gateSoftcap.isFinite, first.mlp.gateSoftcap > 0,
             first.mlp.upSoftcap.isFinite, first.mlp.upSoftcap > 0
@@ -511,6 +511,7 @@ public final class Inkling2Model: Module, LLMModel {
         }
         Inkling2BytesProjection.warm(self)
         Inkling2NVFP4Scales5.warm(self)
+        model.prepareFusedLayers(dtype: activationDType)
     }
 
     /// A parameter update anywhere below drops the concatenated projections
@@ -519,6 +520,8 @@ public final class Inkling2Model: Module, LLMModel {
         parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
+        certifiedHead.invalidate()
+        Inkling2BytesProjection.invalidate(weights: [lmHead.weight])
         model.invalidateDecodeProjections()
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)
