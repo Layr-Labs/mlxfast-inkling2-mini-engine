@@ -930,6 +930,8 @@ public enum Inkling2PagedAttention {
             return nil
         }
         let rowLimited = liveRows != nil && b == 1 && l > 1
+        let paired = pairedFusedPrepEnabled && rowLimited && l == 3 && prep.capture && write
+            && dtype == .bfloat16 && headDim == 128 && gqa == 3 && proj.dim(0) == 16
         let prepVar = PrepVariant(
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
@@ -939,7 +941,7 @@ public enum Inkling2PagedAttention {
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
-            write: write, psub: 8, rowLimited: rowLimited, prep: prepVar)
+            write: write, psub: 8, rowLimited: rowLimited, pairedFusedPrep: paired, prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
@@ -948,7 +950,7 @@ public enum Inkling2PagedAttention {
         ) {
             $0.prepare(
                 template: variant.template(pass: .fusedPrep),
-                grid: (kvHeads * groups * threads, b, plan.maxPartitions),
+                grid: (kvHeads * (paired ? 1 : groups) * threads, b, plan.maxPartitions),
                 threadGroup: (threads, 1, 1),
                 outputShapes: [
                     [b, l, queryHeads * headDim], [1],
@@ -1135,6 +1137,9 @@ public enum Inkling2PagedAttention {
     private static let densePrefillValueStagesEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1") == "1"
 
+    private static let pairedFusedPrepEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PAIRED_FUSED_PREP"] != "0"
+
     struct PrepVariant: Hashable {
         let kvHeads: Int
         let ntot: Int
@@ -1175,6 +1180,7 @@ public enum Inkling2PagedAttention {
         /// Fuse output-gate sigmoid into prefill/sequential epilogue.
         var hasGate: Bool = false
         var combinePrefillValueStages: Bool = false
+        var pairedFusedPrep: Bool = false
         var prep: PrepVariant? = nil
 
         /// The merge pass also uses the split8 writer's sibling bounds.
@@ -1237,6 +1243,7 @@ public enum Inkling2PagedAttention {
                     + "\(storage)_\(p.isFull ? "full" : "swa")_n\(p.ntot)"
                     + (write ? "_w" : "") + (p.capture ? "_cap" : "") + (p.referenceRounding ? "_rr" : "")
                     + (rowLimited ? "_lr" : "")
+                    + (pairedFusedPrep ? "_paired" : "")
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
@@ -1314,12 +1321,14 @@ public enum Inkling2PagedAttention {
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
                         outputNames: ["out", "fence", "cn"],
-                        source: Inkling2PagedAttentionMetal.fused8PrepBody
+                        source: (variant.pairedFusedPrep
+                            ? Inkling2PagedAttentionMetal.pairedFusedPrepBody : Inkling2PagedAttentionMetal.fused8PrepBody)
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
                                 with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)"),
-                        header: Inkling2PagedAttentionMetal.header + Inkling2PagedAttentionMetal.fusedPrepHeader,
+                        header: Inkling2PagedAttentionMetal.header + Inkling2PagedAttentionMetal.fusedPrepHeader
+                            + (variant.pairedFusedPrep ? Inkling2PagedAttentionMetal.pairedFusedPrepHeader : ""),
                         mutableInputs: (variant.write ? pageInputs : []) + ["counters", "work"])
                 case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                     let items = pass == .splitItemsFirst || pass == .splitItems
