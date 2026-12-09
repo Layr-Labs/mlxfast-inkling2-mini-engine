@@ -505,6 +505,9 @@ public final class Inkling2DSparkModel: Module {
         }
         return explicitDsparkBits == nil ? 4 : nil
     }()
+    /// Selects which private MLP banks use three bits per weight. Gate/up is bit 0 and down is bit 1.
+    private static let mlpQ3Banks = parseBitsEnv(
+        "INKLING2_DSPARK_MLP_Q3_BANKS", allowed: [0, 1, 2, 3], default: 3)
     /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
     static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
     /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
@@ -692,8 +695,8 @@ public final class Inkling2DSparkModel: Module {
         }
         """ + "\n"
 
-    /// Load-time GPU packer: 2-step LS affine int4 (`0...15`, interleaved `half2(scale, bias)`)
-    /// in half2-bit-trick layout, optional 8-row `TILED` coalesced 256B `uint2` MMA burst layout.
+    /// Packs each group using a two-step affine fit. The scale and offset share a half2.
+    /// Tiled weights group eight output rows for the matrix kernel.
     private static let packAffQ4Kernel = MLXFast.metalKernel(
         name: "inkling2_dspark_pack_aff_q4",
         inputNames: ["w"],
@@ -705,16 +708,17 @@ public final class Inkling2DSparkModel: Module {
         const uint lane = thread_index_in_simdgroup;
         const size_t wBase = size_t(gIdx) * 64u + size_t(lane) * 2u;
         const float w0 = float(w[wBase]), w1 = float(w[wBase + 1u]);
+        constexpr int maxCode = THREE ? 7 : 15;
         const float mn = simd_min(min(w0, w1)), mx = simd_max(max(w0, w1));
-        float sc = float(half(max((mx - mn) / 15.0f, 1e-7f))), bi = float(half(mn));
+        float sc = float(half(max((mx - mn) / float(maxCode), 1e-7f))), bi = float(half(mn));
         const float wm = simd_sum(w0 + w1) * (1.0f / 64.0f);
         uint q0 = 0u, q1 = 0u;
         if (mx > mn) {
             #pragma unroll
             for (int it = 0; it < 2; it++) {
                 const float inv = 1.0f / sc;
-                const float c0 = clamp(rint((w0 - bi) * inv), 0.0f, 15.0f);
-                const float c1 = clamp(rint((w1 - bi) * inv), 0.0f, 15.0f);
+                const float c0 = clamp(rint((w0 - bi) * inv), 0.0f, float(maxCode));
+                const float c1 = clamp(rint((w1 - bi) * inv), 0.0f, float(maxCode));
                 const float qm = simd_sum(c0 + c1) * (1.0f / 64.0f);
                 const float d0 = c0 - qm, d1 = c1 - qm;
                 const float den = simd_sum(fma(d0, d0, d1 * d1));
@@ -726,26 +730,104 @@ public final class Inkling2DSparkModel: Module {
                 }
             }
             const float inv = 1.0f / sc;
-            q0 = uint(clamp(int(rint((w0 - bi) * inv)), 0, 15));
-            q1 = uint(clamp(int(rint((w1 - bi) * inv)), 0, 15));
+            q0 = uint(clamp(int(rint((w0 - bi) * inv)), 0, maxCode));
+            q1 = uint(clamp(int(rint((w1 - bi) * inv)), 0, maxCode));
         } else { sc = 0.0f; bi = mn; }
-        const uint k = lane & 3u;
-        uint part = (q0 << (4u * k)) | (q1 << (16u + 4u * k));
-        part |= simd_shuffle_xor(part, 1); part |= simd_shuffle_xor(part, 2);
-        if constexpr (TILED) {
-            const uint other = simd_shuffle_xor(part, 16);
-            if (lane < 16u && k == 0u) {
-                const uint row = gIdx / NG, g = gIdx % NG, tile = row >> 3, fm = row & 7u;
-                ((device uint2*)wq)[(size_t(tile) * NG + g) * 32u + fm * 4u + (lane >> 2)] = uint2(part, other);
+        if constexpr (THREE) {
+            const uint sub = lane & 3u, chunk = lane >> 2;
+            uint word = (q0 << (3u * sub)) | (q1 << (12u + 3u * sub));
+            word |= simd_shuffle_xor(word, 1);
+            word |= simd_shuffle_xor(word, 2);
+            if constexpr (TILED) {
+                const uint other = simd_shuffle_xor(word, 16);
+                const uint low = (word & 0xffffu) | ((other & 0xffffu) << 16);
+                const uint high = (word >> 16) | ((other >> 16) << 8);
+                const uint peer = simd_shuffle_xor(high, 4);
+                if (lane < 16u && sub == 0u) {
+                    const uint row = gIdx / NG, g = gIdx % NG;
+                    const uint column = (row & 7u) * 4u + chunk;
+                    const size_t base = (size_t(row >> 3) * NG + g) * 48u;
+                    wq[base + column] = low;
+                    if ((column & 1u) == 0u) wq[base + 32u + (column >> 1)] = high | (peer << 16);
+                }
+            } else {
+                const uint peer = simd_shuffle_xor(word, 4);
+                uint high = (word >> 16) << ((chunk & 3u) * 8u);
+                high |= simd_shuffle_xor(high, 4);
+                high |= simd_shuffle_xor(high, 8);
+                if (sub == 0u) {
+                    const size_t base = size_t(gIdx) * 6u;
+                    if ((chunk & 1u) == 0u) wq[base + (chunk >> 1)] = (word & 0xffffu) | (peer << 16);
+                    if ((chunk & 3u) == 0u) wq[base + 4u + (chunk >> 2)] = high;
+                }
             }
-        } else if (k == 0u) {
-            wq[size_t(gIdx) * 8u + (lane >> 2)] = part;
+        } else {
+            const uint k = lane & 3u;
+            uint part = (q0 << (4u * k)) | (q1 << (16u + 4u * k));
+            part |= simd_shuffle_xor(part, 1); part |= simd_shuffle_xor(part, 2);
+            if constexpr (TILED) {
+                const uint other = simd_shuffle_xor(part, 16);
+                if (lane < 16u && k == 0u) {
+                    const uint row = gIdx / NG, g = gIdx % NG, tile = row >> 3, fm = row & 7u;
+                    ((device uint2*)wq)[(size_t(tile) * NG + g) * 32u + fm * 4u + (lane >> 2)] = uint2(part, other);
+                }
+            } else if (k == 0u) {
+                wq[size_t(gIdx) * 8u + (lane >> 2)] = part;
+            }
         }
         if (lane == 0u) ((device half2*)scales)[gIdx] = half2(half(sc), half(bi));
         """)
 
-    /// Zero-shuffle `half2` bit-trick (`0x64006400u`) affine int4 GEMM with 8-row `TILED` coalesced
-    /// 256B `uint2` bursts (`NSG = 4`, 44-50 GPR, 0 B spill, any M via tgid.y).
+    private static let affineHeader = metalHeader + """
+
+        template <bool THREE> static inline uint dspark_aff_word(
+            const device uint* row, uint groupWord) {
+            if constexpr (THREE) {
+                const device uint* group = row + (groupWord >> 3) * 6u;
+                const uint c = groupWord & 7u;
+                return uint(((const device ushort*)group)[c])
+                    | (uint(((const device uchar*)(group + 4))[c]) << 16);
+            } else {
+                return row[groupWord];
+            }
+        }
+
+        template <bool THREE> static inline uint2 dspark_aff_tile(
+            const device uint* weights, size_t group, uint column) {
+            if constexpr (THREE) {
+                const device uint* base = weights + group * 48u;
+                const uint low = base[column];
+                const uint high = uint(((const device ushort*)(base + 32))[column]);
+                return uint2{(low & 0xffffu) | ((high & 255u) << 16),
+                             (low >> 16) | ((high >> 8) << 16)};
+            } else {
+                return ((const device uint2*)weights)[group * 32u + column];
+            }
+        }
+
+        template <bool THREE> static inline void dspark_aff_codes(
+            uint u, thread half2& a, thread half2& b, thread half2& c, thread half2& d) {
+            constexpr uint magic = 0x64006400u;
+            const half2 bias = half2(-1024.0f);
+            if constexpr (THREE) {
+                const uint halves = (u & 0xfffu) | ((u >> 12) << 16);
+                constexpr uint mask = 0x00070007u;
+                a = as_type<half2>((halves & mask) | magic) + bias;
+                b = as_type<half2>(((halves >> 3) & mask) | magic) + bias;
+                c = as_type<half2>(((halves >> 6) & mask) | magic) + bias;
+                d = as_type<half2>(((halves >> 9) & mask) | magic) + bias;
+            } else {
+                const half2 mul = half2(0.0625f), add = half2(-64.0f);
+                const uint v = u >> 8;
+                a = as_type<half2>((u & 0x000f000fu) | magic) + bias;
+                b = fma(as_type<half2>((u & 0x00f000f0u) | magic), mul, add);
+                c = as_type<half2>((v & 0x000f000fu) | magic) + bias;
+                d = fma(as_type<half2>((v & 0x00f000f0u) | magic), mul, add);
+            }
+        }
+        """
+
+    /// Projects eight rows at a time from the tiled affine bank.
     private static let affQ4GemmKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_aff_q4_gemm",
         inputNames: ["x", "wq", "scales"],
@@ -762,15 +844,15 @@ public final class Inkling2DSparkModel: Module {
         const uint xo0 = uint(m0 + min(fn, mRem - 1)) * uint(K), xo1 = uint(m0 + min(fn + 1, mRem - 1)) * uint(K);
         if (valid > 0) {
             const int row = nb + min(fm, valid - 1);
-            const device uint* wRow = wq + size_t(row) * (K / 8);
-            const device uint2* wTile2 = (const device uint2*)wq + size_t(nb >> 3) * (K / 64) * 32u + uint(fm) * 4u + q;
+            const device uint* wRow = wq + size_t(row) * (K / 64) * (THREE ? 6u : 8u);
+            const size_t tileGroup = size_t(nb >> 3) * (K / 64);
+            const uint column = uint(fm) * 4u + q;
             const device half2* sbRow = (const device half2*)scales + size_t(row) * (K / 64);
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            const half2 bias0 = half2(-1024.0h), sc1 = half2(0.0625h), bias1 = half2(-64.0h);
             constexpr int NG = K / 64;
             if (ks < NG) {
                 half2 sbCur = sbRow[ks];
-                uint2 uCur = TILED ? wTile2[uint(ks) * 32u] : uint2(0u);
+                uint2 uCur = TILED ? dspark_aff_tile<THREE>(wq, tileGroup + ks, column) : uint2(0u);
                 #pragma clang loop unroll(disable)
                 for (int g = ks; g < NG; g += SK) {
                     const half2 sb = sbCur;
@@ -778,18 +860,15 @@ public final class Inkling2DSparkModel: Module {
                     const int gNext = g + SK;
                     if (gNext < NG) {
                         sbCur = sbRow[gNext];
-                        if constexpr (TILED) uCur = wTile2[uint(gNext) * 32u];
+                        if constexpr (TILED) uCur = dspark_aff_tile<THREE>(wq, tileGroup + gNext, column);
                     }
                     simdgroup_float8x8 part = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                     half2 sx = half2(0.0h);
                     #pragma unroll
                     for (int half_ = 0; half_ < 2; half_++) {
-                        const uint u = TILED ? ((half_ == 0) ? u01.x : u01.y) : wRow[(g * 2 + half_) * 4 + int(q)];
-                        const uint v = u >> 8;
-                        const half2 a0 = as_type<half2>((u & 0x000F000Fu) | 0x64006400u) + bias0;
-                        const half2 a1 = fma(as_type<half2>((u & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-                        const half2 a2 = as_type<half2>((v & 0x000F000Fu) | 0x64006400u) + bias0;
-                        const half2 a3 = fma(as_type<half2>((v & 0x00F000F0u) | 0x64006400u), sc1, bias1);
+                        const uint u = TILED ? ((half_ == 0) ? u01.x : u01.y) : dspark_aff_word<THREE>(wRow, uint((g * 2 + half_) * 4) + q);
+                        half2 a0, a1, a2, a3;
+                        dspark_aff_codes<THREE>(u, a0, a1, a2, a3);
                         simdgroup_matrix<half, 8, 8> A0, A1, A2, A3, B0, B1, B2, B3;
                         A0.thread_elements()[0] = a0.x; A0.thread_elements()[1] = a0.y;
                         A1.thread_elements()[0] = a1.x; A1.thread_elements()[1] = a1.y;
@@ -842,7 +921,7 @@ public final class Inkling2DSparkModel: Module {
             }
         }
         """,
-        header: metalHeader)
+        header: affineHeader)
 
     /// Coalesced `uint` 128B-burst affine int4 GEMV (`M = 1...4`, hoisted `half4` unpack, 0 B TG/spill).
     private static let affQ4GemvKernel = MLXFast.metalKernel(
@@ -854,32 +933,26 @@ public final class Inkling2DSparkModel: Module {
         if (rBase >= N) return;
         const uint lane = thread_index_in_simdgroup;
         const int r0 = rBase, r1 = min(rBase + 1, N - 1);
-        const device uint *w0p = wq + size_t(r0) * (K / 8), *w1p = wq + size_t(r1) * (K / 8);
+        const device uint *w0p = wq + size_t(r0) * (K / 64) * (THREE ? 6u : 8u), *w1p = wq + size_t(r1) * (K / 64) * (THREE ? 6u : 8u);
         const device half2 *s0p = (const device half2*)scales + size_t(r0) * (K / 64), *s1p = (const device half2*)scales + size_t(r1) * (K / 64);
         const device uint4* x4 = (const device uint4*)x;
-        const half2 bias0 = half2(-1024.0h), sc1 = half2(0.0625h), bias1 = half2(-64.0h);
         float acc0[M_CONST], acc1[M_CONST];
         for (int m = 0; m < M_CONST; m++) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
         constexpr int K8 = K / 8;
         if (int(lane) < K8) {
             half2 sb0Cur = s0p[lane >> 3], sb1Cur = s1p[lane >> 3];
-            uint u0Cur = w0p[lane], u1Cur = w1p[lane];
+            uint u0Cur = dspark_aff_word<THREE>(w0p, lane), u1Cur = dspark_aff_word<THREE>(w1p, lane);
             #pragma clang loop unroll(disable)
             for (int i = int(lane); i < K8; i += 32) {
                 const half2 sb0 = sb0Cur, sb1 = sb1Cur;
                 const uint u0 = u0Cur, u1 = u1Cur;
                 const int iN = i + 32;
-                if (iN < K8) { sb0Cur = s0p[iN >> 3]; sb1Cur = s1p[iN >> 3]; u0Cur = w0p[iN]; u1Cur = w1p[iN]; }
-                const uint v0 = u0 >> 8, v1 = u1 >> 8;
-                const half2 a0 = as_type<half2>((u0 & 0x000F000Fu) | 0x64006400u) + bias0;
-                const half2 a1 = fma(as_type<half2>((u0 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-                const half2 a2 = as_type<half2>((v0 & 0x000F000Fu) | 0x64006400u) + bias0;
-                const half2 a3 = fma(as_type<half2>((v0 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
+                if (iN < K8) { sb0Cur = s0p[iN >> 3]; sb1Cur = s1p[iN >> 3]; u0Cur = dspark_aff_word<THREE>(w0p, iN); u1Cur = dspark_aff_word<THREE>(w1p, iN); }
+                half2 a0, a1, a2, a3;
+                dspark_aff_codes<THREE>(u0, a0, a1, a2, a3);
                 const float4 w0lo = float4(half4(a0.x, a0.y, a1.x, a1.y)), w0hi = float4(half4(a2.x, a2.y, a3.x, a3.y));
-                const half2 b0 = as_type<half2>((u1 & 0x000F000Fu) | 0x64006400u) + bias0;
-                const half2 b1 = fma(as_type<half2>((u1 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-                const half2 b2 = as_type<half2>((v1 & 0x000F000Fu) | 0x64006400u) + bias0;
-                const half2 b3 = fma(as_type<half2>((v1 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
+                half2 b0, b1, b2, b3;
+                dspark_aff_codes<THREE>(u1, b0, b1, b2, b3);
                 const float4 w1lo = float4(half4(b0.x, b0.y, b1.x, b1.y)), w1hi = float4(half4(b2.x, b2.y, b3.x, b3.y));
                 const float s0x = float(sb0.x), s0y = float(sb0.y), s1x = float(sb1.x), s1y = float(sb1.y);
                 #pragma unroll
@@ -900,7 +973,7 @@ public final class Inkling2DSparkModel: Module {
             }
         }
         """,
-        header: metalHeader)
+        header: affineHeader)
 
     /// Load-time GPU packer: symmetric int8 (`-127...127`, `group_size = 64`, FP16 scale) in either
     /// row-major (`TILED == false`) or 8-row MMA tile-contiguous (`TILED == true`, 100% coalesced 256B bursts) layout.
@@ -3413,18 +3486,18 @@ public final class Inkling2DSparkModel: Module {
     var dtype: DType { maskEmbedding.dtype }
 
     private static func quantizeWeight(_ w: MLXArray, bits: Int, tiled: Bool = false) -> QuantizedLinearWeights? {
-        guard bits == 4 || bits == 5 || bits == 6 || bits == 8, w.ndim == 2, w.dtype == .bfloat16, w.dim(1) % 64 == 0
+        guard bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8, w.ndim == 2, w.dtype == .bfloat16, w.dim(1) % 64 == 0
         else { return nil }
         let n = w.dim(0), k = w.dim(1)
-        if Self.fusedKernelsEnabled, bits == 4, n % 8 == 0 {
+        if Self.fusedKernelsEnabled, bits == 3 || bits == 4, n % 8 == 0 {
             let totalG = n * (k / 64), tgs = (totalG + 3) / 4
             let packed = Self.packAffQ4Kernel(
-                [w], template: [("K", k), ("N", n), ("TILED", tiled)],
+                [w], template: [("K", k), ("N", n), ("TILED", tiled), ("THREE", bits == 3)],
                 grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[n, k / 8], [n, (k / 64) * 2]], outputDTypes: [.uint32, .float16])
+                outputShapes: [[n, (k / 64) * (bits == 3 ? 6 : 8)], [n, (k / 64) * 2]], outputDTypes: [.uint32, .float16])
             return QuantizedLinearWeights(
                 weight: packed[0], scales: packed[1], biases: packed[1],
-                outFeatures: n, inFeatures: k, bits: 4, fastKind: tiled ? 3 : 4)
+                outFeatures: n, inFeatures: k, bits: bits, fastKind: tiled ? 3 : 4)
         }
         if Self.fusedKernelsEnabled, bits == 8, n % 8 == 0 {
             let totalG = n * (k / 64), tgs = (totalG + 3) / 4
@@ -3529,7 +3602,14 @@ public final class Inkling2DSparkModel: Module {
                 let attn = layer.attention
                 let isLast = (index == layers.count - 1)
                 let mlpBits = (index == 0) ? Self.dsparkBits : Self.dsparkDeepMlpBits
-                let guBits = Self.dsparkGateUpBits ?? mlpBits
+                let baseGateBits = Self.dsparkGateUpBits ?? mlpBits
+                let useQ3 = Self.explicitDsparkBits == nil && Self.fusedKernelsEnabled
+                let gateQ3 = useQ3 && (Self.mlpQ3Banks & 1) != 0 && baseGateBits == 4
+                    && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_GU4"] == nil
+                let downQ3 = useQ3 && (Self.mlpQ3Banks & 2) != 0 && mlpBits == 5
+                    && (index == 0 || ProcessInfo.processInfo.environment["INKLING2_DSPARK_DEEP_MLP_BITS"] == nil)
+                let guBits = gateQ3 ? 3 : baseGateBits
+                let downBits = downQ3 ? 3 : mlpBits
                 let qkvW = concatenated(
                     [attn.qProj.weight, attn.kProj.weight, attn.vProj.weight], axis: 0)
                 let qkvQ = Self.quantizeWeight(qkvW, bits: attnBits, tiled: true)
@@ -3546,7 +3626,7 @@ public final class Inkling2DSparkModel: Module {
                 let guW = stacked([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 1)
                     .reshaped(2 * c.intermediateSize, c.hiddenSize)
                 let guQ = Self.quantizeWeight(guW, bits: guBits, tiled: !isLast)
-                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: true)
+                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: downBits, tiled: true)
                 for q in [qkvQ, qOnlyQ, kvOnlyQ, oQ, guQ, downQ, kvCtxQ].compactMap({ $0 }) {
                     toEval += [q.weight, q.scales, q.biases]
                 }
@@ -3662,6 +3742,7 @@ public final class Inkling2DSparkModel: Module {
         let outFlat: MLXArray
         if (q.fastKind == 3 || q.fastKind == 4), flat.dtype == .bfloat16 {
             let tiled = (q.fastKind == 3)
+            let threeBit = q.bits == 3
             if !tiled {
                 let tgs = (q.outFeatures + 7) / 8
                 var parts: [MLXArray] = []
@@ -3669,10 +3750,10 @@ public final class Inkling2DSparkModel: Module {
                 while row < m {
                     let chunk = min(4, m - row)
                     let sub = (row == 0 && chunk == m) ? flat : flat[row ..< (row + chunk), 0...]
-                    let flags = (chunk << 1) | (siluMul ? 1 : 0)
+                    let flags = (chunk << 1) | (siluMul ? 1 : 0) | (threeBit ? 256 : 0)
                     parts.append(Self.runCached(15, chunk, k, q.outFeatures, flags, [sub, q.weight, q.scales]) {
                         Self.affQ4GemvKernel.prepare(
-                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul)],
+                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("THREE", threeBit), ("SILU_MUL", siluMul)],
                             grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
                             outputShapes: [[chunk, outCols]], outputDTypes: [.bfloat16])
                     }[0])
@@ -3692,12 +3773,12 @@ public final class Inkling2DSparkModel: Module {
                 }
                 let groups = (q.outFeatures + 8 * nsg - 1) / (8 * nsg), threads = 32 * sk * nsg
                 let mTiles = (m + 7) / 8
-                let flags = (nsg << 6) | (sk << 2) | (siluMul ? 2 : 0) | 1
+                let flags = (nsg << 6) | (sk << 2) | (siluMul ? 2 : 0) | 1 | (threeBit ? 4096 : 0)
                 outFlat = Self.runCached(16, m, k, q.outFeatures, flags, [flat, q.weight, q.scales]) {
                     Self.affQ4GemmKernel.prepare(
                         template: [
                             ("K", k), ("N", q.outFeatures), ("NSG", nsg), ("SK", sk),
-                            ("SILU_MUL", siluMul), ("TILED", true),
+                            ("THREE", threeBit), ("SILU_MUL", siluMul), ("TILED", true),
                         ],
                         grid: (groups * threads, mTiles, 1), threadGroup: (threads, 1, 1),
                         outputShapes: [[m, outCols]], outputDTypes: [.bfloat16])
