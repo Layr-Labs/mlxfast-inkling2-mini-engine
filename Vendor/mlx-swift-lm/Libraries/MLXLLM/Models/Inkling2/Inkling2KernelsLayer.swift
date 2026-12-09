@@ -1965,9 +1965,36 @@ for (int r = 0; r < ROWS; r++) {
         }
         """
 
+    // Two tiles keep eight K splits each and publish through the same first
+    // SIMD group before the threadgroup takes its single router ticket.
+    private static let pairedFusedRouterTail: String = {
+        var tail = replacingOnce(
+            fusedRouterTail, "const bool isMMA = (sgi < SK);", "const bool isMMA = (sgi < 2 * SK);")
+        tail = replacingOnce(
+            tail, "const int ks = sgi, nb0 = grp * 8;",
+            "const int ks = sgi % SK, nb0 = grp * 16, expertBase = nb0 + (sgi / SK) * 8;")
+        tail = replacingOnce(tail, "(nb0 + fm)", "(expertBase + fm)")
+        tail = replacingOnce(tail, "mma_buf + ks * 64", "mma_buf + sgi * 64")
+        return replacingOnce(
+            tail,
+            """
+            if (tid < 8) {
+                float xv = mma_buf[tid * 8];
+                #pragma unroll
+                for (int s = 1; s < SK; s++) xv += mma_buf[s * 64 + tid * 8];
+            """,
+            """
+            if (tid < 16) {
+                const int base = (tid / 8) * SK * 64 + (tid % 8) * 8;
+                float xv = mma_buf[base];
+                #pragma unroll
+                for (int s = 1; s < SK; s++) xv += mma_buf[base + s * 64];
+            """)
+    }()
+
     /// Fused (post-attention conv or given residual) + block-residual mix + MLP RMSNorm +
     /// multi-row router + expert plan for non-gate visits (`ROWS = 2..8`, `E = 128`, `SK = 8`).
-    private static func mixNormRouterKernel(convolved: Bool) -> MLXFast.MLXFastKernel {
+    private static func mixNormRouterKernel(convolved: Bool, pairedExperts: Bool = false) -> MLXFast.MLXFastKernel {
         let partialSrc: String
         if convolved {
             var conv = replacingOnce(
@@ -1979,7 +2006,7 @@ for (int r = 0; r < ROWS; r++) {
         } else {
             partialSrc = mixPartialGiven
         }
-        let head = """
+        var head = """
             constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
             constexpr int RSTR = NSGP + 1, G = E / 8, PAIRS = ROWS * TOPK;
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
@@ -2099,16 +2126,22 @@ for (int r = 0; r < ROWS; r++) {
             }
             """
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
+        if pairedExperts {
+            head = replacingOnce(head, "G = E / 8", "G = E / 16")
+            head = replacingOnce(head, "mma_buf[SK * 64]", "mma_buf[2 * SK * 64]")
+        }
         let middleInputs = ["b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "prm"]
             + (convolved ? ["lp", "liveRows"] : ["liveRows"])
             + ["rw", "rbias", "rparams", "counters"]
         let outputs = ["mlpOut"] + (convolved ? ["res", "an"] : [])
             + ["indices", "weights", "selection", "logits", "items", "order"]
         return MLXFast.metalKernel(
-            name: convolved ? "inkling2_mix_conv_norm_router" : "inkling2_mix_given_norm_router",
+            name: convolved ? "inkling2_mix_conv_norm_router" :
+                pairedExperts ? "inkling2_mix_given_norm_router_paired" : "inkling2_mix_given_norm_router",
             inputNames: partialInputs + middleInputs,
             outputNames: outputs,
-            source: head + "\n" + partialSrc + "\n" + body + "\n" + fusedRouterTail,
+            source: head + "\n" + partialSrc + "\n" + body + "\n"
+                + (pairedExperts ? pairedFusedRouterTail : fusedRouterTail),
             header: fusedMlpRouterHeader,
             ensureRowContiguous: !convolved,
             mutableInputs: ["counters"])
@@ -2116,6 +2149,9 @@ for (int r = 0; r < ROWS; r++) {
 
     private static let mixConvNormRouterKernel = mixNormRouterKernel(convolved: true)
     private static let mixGivenNormRouterKernel = mixNormRouterKernel(convolved: false)
+    private static let mixGivenNormRouterPairedKernel = mixNormRouterKernel(convolved: false, pairedExperts: true)
+    private static let pairedGivenRouterEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PAIRED_GIVEN_ROUTER"] != "0"
 
     /// Fused `gate_tail_scale_reduce` + multi-row router + expert plan for MLP message-gate visits
     /// (`ROWS = 2..8`, `E = 128`, `SK = 8`): eliminates the standalone `gate_tail_scale_reduce`
@@ -3032,7 +3068,8 @@ extension Inkling2Kernels {
     private static func rowMixGivenNormRouter(
         partial: MLXArray, blocks: [MLXArray], queries: MLXArray?, norm: MLXArray,
         router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
-        dtype: DType, rows: Int, hidden: Int, epsParams: MLXArray, launchCache: LocalLaunchCache
+        dtype: DType, rows: Int, hidden: Int, epsParams: MLXArray, launchCache: LocalLaunchCache,
+        capturedSingleBatch: Bool
     ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
     {
         guard fusedMlpRouterEnabled, fusedRouter, fusedRouterMultiRow, narrowOperands,
@@ -3051,13 +3088,18 @@ extension Inkling2Kernels {
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = slot
         key.e = experts
+        let paired = pairedGivenRouterEnabled && capturedSingleBatch && dtype == .bfloat16
+            && (2 ... 4).contains(rows) && hidden == 2304 && topK == 8 && nq == 1
+        key.f = paired ? 1 : 0
         let launch = launchCache.launch(key) {
-            mixGivenNormRouterKernel.prepare(
+            let kernel = paired ? mixGivenNormRouterPairedKernel : mixGivenNormRouterKernel
+            return kernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
                 ],
-                grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
+                grid: (rowThreads * (experts / (paired ? 16 : 8)), rows, 1),
+                threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],
                 ],
@@ -3619,7 +3661,8 @@ extension Inkling2Kernels {
             } else if let fr = rowMixGivenNormRouter(
                 partial: residual, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norm: prep.mlpNorms[0],
                 router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
-                dtype: dtype, rows: rows, hidden: h, epsParams: prep.mlpEpsParams, launchCache: lc)
+                dtype: dtype, rows: rows, hidden: h, epsParams: prep.mlpEpsParams, launchCache: lc,
+                capturedSingleBatch: b == 1 && capture)
             {
                 mlpInput = fr.mlpInput
                 fusedRoute = (fr.indices, fr.weights, fr.selection)
