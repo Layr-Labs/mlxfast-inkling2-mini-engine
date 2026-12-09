@@ -26,6 +26,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     let codes8: MLXArray
     let scales8: MLXArray
     let bound8: MLXArray
+    private let certQ3: (codes3: MLXArray, scales3: MLXArray, rowMeta3: MLXArray)?
+    private static let stage1Bits: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_STAGE1_BITS"],
+            let parsed = Int(raw), parsed == 3 || parsed == 4
+        else { return 3 }
+        return parsed
+    }()
     private struct ShortlistQ4 {
         let list: MLXArray
         let codes4: MLXArray
@@ -149,6 +156,23 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }
         (codes4, scales4, rowScale4, bound4, rowMeta4) = built.p4
         (codes8, scales8, bound8) = built.p8
+        if Self.stage1Bits == 3 {
+            let blks = (rows + 3) / 4, ni = columns / 256
+            let groups = (blks + 3) / 4
+            let terms = Double(columns + 64)
+            let gammaExact = Float(terms * 0x1p-22 / (1 - terms * 0x1p-22))
+            let gammaProxyF16: Float = 0.004
+            let prm = MLXArray([gammaProxyF16, gammaExact], [2])
+            let q3Out = Self.packCertifiedQ3Kernel(
+                [weight, prm], template: [("N", rows), ("K", columns)],
+                grid: (groups * 128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[blks, ni * 96], [blks, ni, 4], [rows, 2]],
+                outputDTypes: [.uint32, .uint32, .float32])
+            eval(q3Out[0], q3Out[1], q3Out[2])
+            certQ3 = (q3Out[0], q3Out[1], q3Out[2])
+        } else {
+            certQ3 = nil
+        }
 
         let envelope = Envelope { softcap($0.asType(.float32)) }
         softcapEnvelope = envelope
@@ -527,6 +551,62 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                                    INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
             return dot(float4(w0), xv0) + dot(float4(w1), xv1);
         }
+        template <int RC, int K, int N, int ACC_R, typename NP>
+        static inline __attribute__((always_inline)) void ink2_lm8_kloop(
+            const device uint* codes3, const device uint* scales3, const device bfloat* x,
+            NP norm, uint blk, uint lane, thread float (&acc)[4][ACC_R]) {
+            constexpr int CW = K / 8, NI = K / 256;
+            const device uint* cBlk = codes3 + size_t(blk) * (NI * 96u) + lane;
+            const device uint4* sBlk = ((const device uint4*)scales3) + size_t(blk) * NI;
+            const device uint4* x4 = (const device uint4*)x;
+            const uint gShift = (lane >> 2) * 4u;
+            float invN[RC];
+            #pragma unroll
+            for (int r = 0; r < RC; r++) {
+                const float hn = norm[r];
+                invN[r] = (hn > 0.0f && isfinite(hn)) ? (16.0f / hn) : 0.0f;
+            }
+            uint w0 = cBlk[0], w1 = cBlk[32], w2 = cBlk[64];
+            uint4 sw = sBlk[0];
+            #pragma clang loop unroll(disable)
+            for (int i = 0; i < NI; i++) {
+                uint nw0 = 0u, nw1 = 0u, nw2 = 0u; uint4 nsw = uint4(0u);
+                if (i + 1 < NI) {
+                    const device uint* cn = cBlk + uint(i + 1) * 96u;
+                    nw0 = cn[0]; nw1 = cn[32]; nw2 = cn[64]; nsw = sBlk[i + 1];
+                }
+                const uint idx = uint(i) * 32u + lane;
+                half4 x0[RC], x1[RC];
+                #pragma unroll
+                for (int r = 0; r < RC; r++) {
+                    float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0, xv1);
+                    x0[r] = half4(xv0 * invN[r]);
+                    x1[r] = half4(xv1 * invN[r]);
+                }
+                const float sc[4] = {
+                    INK2_S4_LUT[(sw.x >> gShift) & 15u], INK2_S4_LUT[(sw.y >> gShift) & 15u],
+                    INK2_S4_LUT[(sw.z >> gShift) & 15u], INK2_S4_LUT[(sw.w >> gShift) & 15u]
+                };
+                const uint cs[4] = {
+                    w0 & 0xFFFFFFu, w1 & 0xFFFFFFu, w2 & 0xFFFFFFu,
+                    (w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u)
+                };
+                #pragma unroll
+                for (int t = 0; t < 4; t++) {
+                    const uint c = cs[t];
+                    const half4 h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
+                                           INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                    const half4 h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
+                                           INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+                    #pragma unroll
+                    for (int r = 0; r < RC; r++) {
+                        half4 p = fma(h0, x0[r], h1 * x1[r]);
+                        acc[t][r] = fma(sc[t], float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
+                    }
+                }
+                w0 = nw0; w1 = nw1; w2 = nw2; sw = nsw;
+            }
+        }
         template <int RC, int TM, int K, int N, int ACC_R>
         static inline __attribute__((always_inline)) void ink2_lm16_kloop(
             const device uint* codes, const device uint* scales, const device bfloat* x,
@@ -710,6 +790,195 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             } else {
                 #pragma unroll
                 for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) hi[size_t(lane) * N + base + uint(t)] = hOut[t];
+            }
+            tgLbOrd[sg * uint(R_CONST) + lane] = bestLb;
+            tgBest[sg * uint(R_CONST) + lane] = bestPair;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(tid) < lr) {
+            uint mxLb = tgLbOrd[tid]; ulong bp = tgBest[tid];
+            for (int s = 1; s < BM; s++) { mxLb = max(mxLb, tgLbOrd[s * R_CONST + tid]); bp = max(bp, tgBest[s * R_CONST + tid]); }
+            const uint mx = mxLb != 0u ? ink2_float_to_ord(lower[ink2_ord_to_bf16(mxLb)]) : 0u;
+            device atomic_uint* tauA = reinterpret_cast<device atomic_uint*>(tauBits);
+            if (mx > atomic_load_explicit(&tauA[tid], memory_order_relaxed)) atomic_fetch_max_explicit(&tauA[tid], mx, memory_order_relaxed);
+            if (bp > reinterpret_cast<const device ulong*>(tauBits + 64)[tid]) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);
+        }
+        """, header: certifiedHeader, mutableInputs: ["tauBits"])
+
+    /// Load-time GPU packer for full-vocab certified 3-bit LM8-g32-s4 (`3.125 bpw`, `180.1 MB`,
+    /// coalesced 4-row 96-uint/chunk + exact conservative Cauchy-Schwarz row bound in `meta3`).
+    private static let packCertifiedQ3Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_pack_q3",
+        inputNames: ["w", "prm"],
+        outputNames: ["codes3", "scales3", "meta3"],
+        source: """
+        constexpr uint NG = uint(K / 32), NI = uint(K / 256);
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint blk = threadgroup_position_in_grid.x * 4u + sg, base = blk * 4u;
+        if (base >= uint(N)) return;
+        threadgroup float tgGs[4][4 * (K / 32)];
+        threadgroup float* gsAll = tgGs[sg];
+        float rsc4[4], wn4[4];
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            const uint ri = base + uint(t);
+            const bool valid = (ri < uint(N));
+            float maxS = 0.0f, wn = 0.0f;
+            if (valid) {
+                const device bfloat* wr = w + size_t(ri) * uint(K);
+                for (uint g = 0u; g < NG; g++) {
+                    const float v = float(wr[g * 32u + lane]), av = fabs(v);
+                    const float amax = simd_max(av), ss = simd_sum(v * v);
+                    wn += ss;
+                    float bestS = 0.0f, bestE = INFINITY;
+                    if (amax > 0.0f && isfinite(amax)) {
+                        for (int initIdx = 0; initIdx < 2; initIdx++) {
+                            float s = (initIdx == 0) ? amax : (sqrt(ss * (1.0f / 32.0f)) * 2.1520f);
+                            if (!(s > 0.0f) || !isfinite(s)) continue;
+                            for (int it = 0; it < 2; it++) {
+                                const float lv = float(INK2_LM8_F16[ink2_lm8_idx(av / s)]);
+                                const float num = simd_sum(av * lv), den = simd_sum(lv * lv);
+                                if (den > 0.0f && num > 0.0f) { const float ns = num / den; if (isfinite(ns)) s = ns; }
+                            }
+                            const float df = av - float(INK2_LM8_F16[ink2_lm8_idx(av / s)]) * s;
+                            const float e = simd_sum(df * df);
+                            if (e < bestE) { bestE = e; bestS = s; }
+                        }
+                    }
+                    if (lane == 0u) gsAll[uint(t) * NG + g] = bestS;
+                    maxS = max(maxS, bestS);
+                }
+            } else {
+                for (uint g = lane; g < NG; g += 32u) gsAll[uint(t) * NG + g] = 0.0f;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float rsc = (maxS > 0.0f && isfinite(maxS)) ? maxS : 0.0f;
+            if (rsc > 0.0f) {
+                const float invMax = 1.0f / maxS;
+                float numR = 0.0f, denR = 0.0f;
+                for (uint g = lane; g < NG; g += 32u) {
+                    const float gval = gsAll[uint(t) * NG + g];
+                    const float lv = INK2_S4_LUT[ink2_s4_idx(gval * invMax)];
+                    numR = fma(gval, lv, numR); denR = fma(lv, lv, denR);
+                }
+                numR = simd_sum(numR); denR = simd_sum(denR);
+                if (denR > 0.0f && numR > 0.0f) { const float opt = numR / denR; if (opt > 0.0f && isfinite(opt)) rsc = opt; }
+            }
+            rsc4[t] = rsc;
+            wn4[t] = wn;
+        }
+        device uint* cBlk = codes3 + size_t(blk) * (NI * 96u) + lane;
+        device uint4* sBlk = (device uint4*)scales3 + size_t(blk) * NI;
+        const uint gShift = (lane >> 2) * 4u;
+        float err4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float qn4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint i = 0u; i < NI; i++) {
+            uint c24[4] = {0u, 0u, 0u, 0u}, sw[4] = {0u, 0u, 0u, 0u};
+            const uint g = i * 8u + (lane >> 2);
+            #pragma unroll
+            for (int t = 0; t < 4; t++) {
+                const uint ri = base + uint(t);
+                const bool valid = (ri < uint(N));
+                const float rsc = rsc4[t];
+                const uint qi = (rsc > 0.0f && valid) ? ink2_s4_idx(gsAll[uint(t) * NG + g] / rsc) : 0u;
+                sw[t] = simd_or(((lane & 3u) == 0u) ? (qi << gShift) : 0u);
+                const float sc = INK2_S4_LUT[qi] * rsc;
+                if (valid) {
+                    const uint4 u = ((const device uint4*)(w + size_t(ri) * uint(K)))[i * 32u + lane];
+                    float4 v0, v1; ink2_u4_bf16(u, v0, v1);
+                    const float vs[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                    if (sc > 0.0f) {
+                        const float inv = 1.0f / sc;
+                        uint word = 0u;
+                        #pragma unroll
+                        for (uint b = 0u; b < 8u; b++) {
+                            const float val = vs[b];
+                            const uint code = ink2_lm8_idx(fabs(val) * inv) | (val < 0.0f ? 4u : 0u);
+                            word |= code << (3u * b);
+                            const float d = float(INK2_LM8_F16[code]) * sc;
+                            const float df = val - d;
+                            err4[t] = fma(df, df, err4[t]);
+                            qn4[t] = fma(d, d, qn4[t]);
+                        }
+                        c24[t] = word;
+                    } else {
+                        #pragma unroll
+                        for (uint b = 0u; b < 8u; b++) err4[t] = fma(vs[b], vs[b], err4[t]);
+                    }
+                }
+            }
+            device uint* cd = cBlk + i * 96u;
+            cd[0]  = c24[0] | ((c24[3] & 0xFFu) << 24);
+            cd[32] = c24[1] | (((c24[3] >> 8) & 0xFFu) << 24);
+            cd[64] = c24[2] | (((c24[3] >> 16) & 0xFFu) << 24);
+            if (lane == 0u) sBlk[i] = uint4(sw[0], sw[1], sw[2], sw[3]);
+        }
+        const float gp = prm[0], ge = prm[1];
+        device float2* m2 = (device float2*)meta3;
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            const uint ri = base + uint(t);
+            const float eSum = simd_sum(err4[t]);
+            const float qSum = simd_sum(qn4[t]);
+            if (lane == 0u && ri < uint(N)) {
+                const float c = (sqrt(eSum) + gp * sqrt(qSum) + ge * sqrt(wn4[t])) * 1.0005f;
+                m2[ri] = float2(rsc4[t], isfinite(c) ? c : INFINITY);
+            }
+        }
+        """, header: certifiedHeader)
+
+    /// Coalesced 3-bit LM8-g32-s4 Stage-1 certified proxy (`R_CONST = 1...5`, `BM = 8`, `TM = 4`,
+    /// 96-uint/chunk double-buffered prefetch, compile-time `RC` + hoisted `uint4 xu[RC]`, FP32 FMA, `-57.6 MB/round`).
+    private static let proxyGemvMultiQ3Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_gemv_multi_q3",
+        inputNames: ["codes3", "scales3", "meta3", "x", "norm", "lower", "liveRows", "tauBits"],
+        outputNames: ["hi"],
+        source: """
+        const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint blk = threadgroup_position_in_grid.x * uint(BM) + sg, base = blk * 4u;
+        const int lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_CONST) : R_CONST;
+        float acc[4][R_CONST];
+        #pragma unroll
+        for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
+        if (base < uint(N)) {
+            if (!HAS_LIVE_ROWS || lr == R_CONST) { ink2_lm8_kloop<R_CONST, K, N>(codes3, scales3, x, norm, blk, lane, acc); }
+            else if (R_CONST >= 5 && lr == 4) { ink2_lm8_kloop<(R_CONST >= 4 ? 4 : 1), K, N>(codes3, scales3, x, norm, blk, lane, acc); }
+            else if (R_CONST >= 4 && lr == 3) { ink2_lm8_kloop<(R_CONST >= 3 ? 3 : 1), K, N>(codes3, scales3, x, norm, blk, lane, acc); }
+            else if (R_CONST >= 3 && lr == 2) { ink2_lm8_kloop<(R_CONST >= 2 ? 2 : 1), K, N>(codes3, scales3, x, norm, blk, lane, acc); }
+            else { ink2_lm8_kloop<1, K, N>(codes3, scales3, x, norm, blk, lane, acc); }
+            #pragma unroll
+            for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) if (!HAS_LIVE_ROWS || r < lr) acc[t][r] = simd_sum(acc[t][r]);
+        }
+        threadgroup uint tgLbOrd[BM * R_CONST]; threadgroup ulong tgBest[BM * R_CONST];
+        if (int(lane) < lr) {
+            uint bestLb = 0u; ulong bestPair = 0ull;
+            const float hn = norm[lane];
+            const float unscale = (hn > 0.0f && isfinite(hn)) ? (hn * (1.0f / 16.0f)) : 0.0f;
+            const device float2* meta2 = (const device float2*)meta3;
+            ushort hOut[4];
+            #pragma unroll
+            for (int t = 0; t < 4; t++) {
+                const uint ri = base + uint(t);
+                if (ri < uint(N)) {
+                    const float2 mb = meta2[ri];
+                    float aSel = acc[t][0];
+                    if constexpr (R_CONST >= 2) if (lane == 1u) aSel = acc[t][1];
+                    if constexpr (R_CONST >= 3) if (lane == 2u) aSel = acc[t][2];
+                    if constexpr (R_CONST >= 4) if (lane == 3u) aSel = acc[t][3];
+                    if constexpr (R_CONST >= 5) if (lane == 4u) aSel = acc[t][4];
+                    const float ai = aSel * (unscale * mb.x);
+                    uint lb, hb; ink2_bound_bits(ai, mb.y, hn, lb, hb);
+                    bestLb = max(bestLb, ink2_bf16_to_ord(lb));
+                    const uint oa = ink2_float_to_ord(ai);
+                    if (oa != 0u) bestPair = max(bestPair, (ulong(oa) << 32) | ulong(ri));
+                    hOut[t] = ushort(ink2_bf16_to_ord(hb));
+                } else { hOut[t] = 0u; }
+            }
+            if (base + 4u <= uint(N)) {
+                *((device ushort4*)(hi + size_t(lane) * N + base)) = ushort4(hOut[0], hOut[1], hOut[2], hOut[3]);
+            } else {
+                #pragma unroll
+                for (int t = 0; t < 4; t++) if (base + uint(t) < uint(N)) hi[size_t(lane) * N + base + uint(t)] = hOut[t];
             }
             tgLbOrd[sg * uint(R_CONST) + lane] = bestLb;
             tgBest[sg * uint(R_CONST) + lane] = bestPair;
@@ -2693,6 +2962,19 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         if bits == 4 && !listed && (1 ... 5).contains(r) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
             let bm = 8, tm = 4, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
             let hasLR = liveRows != nil && r > 1
+            if let q3 = certQ3 {
+                return Self.launchCache.launch(
+                    LaunchKey(kind: 12, a: r, b: columns, c: rows, d: (bm << 1) | (hasLR ? 1 : 0))
+                ) {
+                    Self.proxyGemvMultiQ3Kernel.prepare(
+                        template: [
+                            ("R_CONST", r), ("K", columns), ("N", rows), ("BM", bm),
+                            ("HAS_LIVE_ROWS", hasLR),
+                        ],
+                        grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+                        outputShapes: [[r, rows]], outputDTypes: [.uint16])
+                }([q3.codes3, q3.scales3, q3.rowMeta3, x, norm, lowerEnvelope, liveRows ?? Self.emptyI32, tauBits])[0]
+            }
             return Self.launchCache.launch(
                 LaunchKey(kind: 2, a: r, b: columns, c: rows, d: (bm << 1) | (hasLR ? 1 : 0))
             ) {
