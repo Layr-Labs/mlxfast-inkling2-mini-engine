@@ -288,16 +288,33 @@ extension Inkling2Kernels {
     /// The work item of a planned grouped GEMV: one (expert, first pair, count)
     /// row of `items`; `ink2_list` lists the expert's pairs in ascending order
     /// (`auto`: MLX binds a pair list of fewer than eight entries as `constant`).
-    private static let plannedGroupPreamble = """
+    private static let plannedGroupPreamble = plannedGroupItem("int(threadgroup_position_in_grid.y)")
+
+    private static func plannedGroupItem(_ item: String) -> String {
+        """
         const uint tid = thread_index_in_threadgroup;
         const uint nt = threads_per_threadgroup.x;
-        const int expert = items[int(threadgroup_position_in_grid.y) * 3];
+        const int expert = items[\(item) * 3];
         if (expert < 0) {
             return;
         }
-        const auto ink2_list = order + items[int(threadgroup_position_in_grid.y) * 3 + 1];
-        const int pairs = items[int(threadgroup_position_in_grid.y) * 3 + 2];
+        const auto ink2_list = order + items[\(item) * 3 + 1];
+        const int pairs = items[\(item) * 3 + 2];
         """
+    }
+
+    /// Each physical group visits the plan entries at its y coordinate and stride.
+    /// The plan stores all live entries ahead of its first negative expert.
+    private static func packedGroupSource(_ body: String) -> String {
+        """
+        int ink2_item = int(threadgroup_position_in_grid.y);
+        do {
+            \(plannedGroupItem("ink2_item"))\(body)
+            if constexpr (ITEM_GROUPS == ITEM_SLOTS) { break; }
+            ink2_item += ITEM_GROUPS;
+        } while (ink2_item < ITEM_SLOTS);
+        """
+    }
 
     /// One simdgroup's MMA product of a work item's tile with RB blocks of
     /// eight pair columns, guarded by `if constexpr (MAXRB ...)` so small row
@@ -624,6 +641,8 @@ extension Inkling2Kernels {
     /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
     nonisolated(unsafe) static var expertMxfp8MultiPairOpt: Int = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_MXFP8_OPT", default: 2)
+    private static let compactExpertGrid = expertGroupKnob(
+        "DARKBLOOM_INKLING2_MOE_COMPACT_GRID", default: 1) != 0
     /// Threadgroup size for zero-TG-memory planned grouped MoE GEMVs
     /// (`DARKBLOOM_INKLING2_MOE_GROUP_TG`, per-proj `_UP_TG`/`_DN_TG`: 32 (default), 64, 128).
     nonisolated(unsafe) static var expertGroupUpThreads: Int = {
@@ -2519,7 +2538,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
         name: "inkling2_experts_gate_up_group_blocks_sc5",
         inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
         outputNames: ["out"],
-        source: plannedGroupPreamble + """
+        source: packedGroupSource("""
 
             const int sub = int(tid) % SK;
             const int local = int(tid) / SK;
@@ -2563,7 +2582,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
                     }
                 }
             }
-            """,
+            """),
         header: expertsGemvHeader)
 
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
@@ -2571,7 +2590,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
         name: "inkling2_experts_down_group_blocks_sc5",
         inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs"],
         outputNames: ["out"],
-        source: plannedGroupPreamble + """
+        source: packedGroupSource("""
 
             const int sub = int(tid) % SK;
             const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
@@ -2600,7 +2619,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
                     }
                 }
             }
-            """,
+            """),
         header: expertsGemvHeader)
 
     /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
@@ -2608,7 +2627,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
         name: "inkling2_experts_gate_up_group_blocks_mxsc3",
         inputNames: ["x", "items", "order", "w", "sc3", "sc", "caps"],
         outputNames: ["out"],
-        source: plannedGroupPreamble + """
+        source: packedGroupSource("""
 
 const int sub = int(tid) % SK, local = int(tid) / SK, hsel = local % 2, perTile = int(nt) / SK / 2;
 const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
@@ -2639,7 +2658,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         }
     }
 }
-""",
+"""),
         header: expertsGemvHeader)
 
     /// MXFP8 planned grouped down using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
@@ -2647,7 +2666,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         name: "inkling2_experts_down_group_blocks_mxsc3",
         inputNames: ["x", "items", "order", "w", "sc3", "sc"],
         outputNames: ["out"],
-        source: plannedGroupPreamble + """
+        source: packedGroupSource("""
 
 const int sub = int(tid) % SK, n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
 const bool valid = n < N;
@@ -2668,7 +2687,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         if (valid && sub == 0) out[size_t(ink2_list[first + p]) * N + n] = static_cast<T>(v);
     }
 }
-""",
+"""),
         header: expertsGemvHeader)
 
     /// Work items of TILEAT pairs or more of the blocked grouped GEMVs run as
@@ -3171,6 +3190,9 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 }
             }
             let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
+            let compact = compactExpertGrid && singleBlock && rows == 3 && topK == 8
+                && slots == 24 && x.dtype == .bfloat16 && upThreads == 32 && downThreads == 32
+            let itemGroups = compact ? 20 : slots
             func packedScaleBank(_ bank: Inkling2ExpertWeights, n: Int, k: Int, needGru1: Bool)
                 -> Inkling2NVFP4Scales5Bank?
             {
@@ -3194,16 +3216,17 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
                         + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads,
-                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
+                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: compact ? -rows : rows)
                 let upLaunch = launches.launch(upKey) {
                     let extra: [(String, any KernelTemplateArg)] =
-                        [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
+                        [("ITEM_GROUPS", itemGroups), ("ITEM_SLOTS", slots),
+                         ("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
                          ("ACT_TABLE", actTable)]
                         + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
                     return (isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel).prepare(
                         template: template(
                             gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
+                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, itemGroups, 1),
                         threadGroup: (upThreads, 1, 1),
                         outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
@@ -3249,15 +3272,16 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
                         + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + 1_000_000 * downThreads,
-                    b: hidden, c: intermediate, d: experts, e: topK, f: rows)
+                    b: hidden, c: intermediate, d: experts, e: topK, f: compact ? -rows : rows)
                 let downLaunch = launches.launch(downKey) {
                     let extra: [(String, any KernelTemplateArg)] =
-                        [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit)]
+                        [("ITEM_GROUPS", itemGroups), ("ITEM_SLOTS", slots),
+                         ("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit)]
                         + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
                     return (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel).prepare(
                         template: template(
                             down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
-                        grid: ((hidden + downPerTile - 1) / downPerTile * downThreads, slots, 1),
+                        grid: ((hidden + downPerTile - 1) / downPerTile * downThreads, itemGroups, 1),
                         threadGroup: (downThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
                 }
