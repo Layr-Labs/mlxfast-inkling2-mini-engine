@@ -779,7 +779,7 @@ extension EngineLoopV2 {
         {
             return max(0, legacy)
         }
-        return 8
+        return 4
     }()
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
@@ -791,7 +791,7 @@ extension EngineLoopV2 {
         {
             return max(mtpLookupMinN, legacy)
         }
-        return max(mtpLookupMinN, 16)
+        return max(mtpLookupMinN, 32)
     }()
     /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`, default `0` = base depth).
     static let mtpLookupExtendK: Int = {
