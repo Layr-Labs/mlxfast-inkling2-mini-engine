@@ -2603,6 +2603,131 @@ inline void ink2e_group_mxfp8_sc3_r1(
             """,
         header: expertsGemvHeader)
 
+    // Four SIMD groups process distinct experts for the same four output channels.
+    // All products used by the ordered expert sum belong to this threadgroup.
+    private static let cooperativeDownPostKernel = MLXFast.metalKernel(
+        name: "inkling2_expert_down_post_capture",
+        inputNames: [
+            "x", "items", "order", "w", "sc5", "sc", "gs", "idx", "wts", "mp",
+            "cw", "res", "an", "liveRows", "sibFlag",
+        ],
+        outputNames: ["out", "rt", "sn"],
+        source: """
+            constexpr int H = N, STRIPE = 4;
+            const int tid = int(thread_index_in_threadgroup);
+            const int lane = int(thread_index_in_simdgroup);
+            const int sg = int(simdgroup_index_in_threadgroup), sub = lane % SK;
+            const int stripe = int(threadgroup_position_in_grid.x) * STRIPE;
+            const int live = min(3, max(1, liveRows[0]));
+            const bool sib = sibFlag[0] != 0;
+            threadgroup T values[3 * TOPK * STRIPE];
+            threadgroup int sorted[3 * TOPK];
+            threadgroup int work[3 * TOPK];
+            if (sg == 0) {
+                const int size = lane < 3 * TOPK ? items[3 * lane + 2] : 0;
+                const uint triples = uint(simd_vote::vote_t(simd_ballot(size == 3)));
+                const uint doubles = uint(simd_vote::vote_t(simd_ballot(size == 2)));
+                const uint singles = uint(simd_vote::vote_t(simd_ballot(size == 1)));
+                if (lane < 3 * TOPK) {
+                    const uint before = (1u << lane) - 1u;
+                    const uint own = size == 3 ? triples : size == 2 ? doubles : size == 1 ? singles : ~(triples | doubles | singles);
+                    const int preceding = size == 3 ? 0 : size == 2 ? popcount(triples)
+                        : size == 1 ? popcount(triples | doubles) : popcount(triples | doubles | singles);
+                    work[preceding + popcount(own & before)] = lane;
+                }
+            }
+            if (tid < live * TOPK) {
+                const int row = tid / TOPK, slot = tid % TOPK;
+                const uint mine = idx[tid];
+                int rank = 0;
+                #pragma unroll
+                for (int u = 0; u < TOPK; u++) {
+                    const uint other = idx[row * TOPK + u];
+                    rank += (other < mine || (other == mine && u < slot)) ? 1 : 0;
+                }
+                sorted[row * TOPK + rank] = tid;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint n = uint(stripe + lane / SK);
+            for (int first = 0; first < 3 * TOPK; first += 4) {
+                const int item = work[first + ((first & 4) != 0 ? 3 - sg : sg)];
+                const int expert = items[item * 3];
+                if (expert < 0) break;
+                const auto ids = order + items[item * 3 + 1];
+                const int count = items[item * 3 + 2];
+                const size_t r0 = size_t(expert) * uint(N) + n;
+                constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+                const device uint* tile = sc5
+                    + (size_t(expert) * uint(N / 4) + (n >> 2)) * TILE_STRIDE;
+                const ink2e_sc5_regs scales = ink2e_sc5_preload<MODE>(tile, n & 3u, uint(sub));
+                float acc[3];
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 3, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
+                    x, ids, count, w + r0 * ink2_row_stride<1, K>(),
+                    sc + r0 * ink2_scale_stride<1, K>(), scales, sub, acc, 1);
+                const float inv = gs[expert] / 2688.0f;
+                #pragma unroll
+                for (int j = 0; j < 3; j++) {
+                    if (j >= count) break;
+                    const float v = ink2e_chain_total<SK>(acc[j]);
+                    if (sub == 0) values[ids[j] * STRIPE + lane / SK] = static_cast<T>(v * inv);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid >= STRIPE) return;
+            const int channel = tid, e = stripe + channel;
+            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const float4 c4 = ((const device float4*)cw)[e];
+            const float norm = 1.0f / metal::precise::sqrt(float(5));
+            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+            T sh0 = h0, sh1 = h1, sh2 = h2;
+            for (int t = 0; t < live; t++) {
+                if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < TOPK; k++) {
+                    const int selected = sorted[t * TOPK + k];
+                    sum += float(values[selected * 4 + channel]) * wts[selected];
+                }
+                const T h3 = static_cast<T>(sum);
+                float acc = fma(float(h0), c4.x, 0.0f);
+                acc = fma(float(h1), c4.y, acc);
+                acc = fma(float(h2), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) yv = float(static_cast<T>(yv));
+                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                const size_t base = size_t(t) * 3;
+                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                h0 = h1; h1 = h2; h2 = h3;
+                if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+            }
+            """,
+        header: expertsGemvHeader,
+        ensureRowContiguous: false)
+
+    struct CooperativeDownBank {
+        let weight, scales, global: MLXArray
+    }
+
+    struct ExpertPostCapture {
+        let bank: CooperativeDownBank
+        let weights, previous, convolution, residual, postAttention: MLXArray
+        let writeIntermediate: Bool
+    }
+
+    enum ExpertResult {
+        case pairs(MLXArray)
+        case capture([MLXArray])
+    }
+
+    static let cooperativeExpertPostEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_COOPERATIVE_EXPERT_POST"] != "0"
+
+
     /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksMxSc3Kernel = rowLimitedKernel(
         name: "inkling2_experts_gate_up_group_blocks_mxsc3",
@@ -2992,6 +3117,16 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
         down: Inkling2ExpertWeights, gateCap: Float, upCap: Float
     ) -> MLXArray? {
+        guard case let .pairs(projected)? = expertResult(
+            x, indices: indices, gateUp: gateUp, down: down, gateCap: gateCap, upCap: upCap, post: nil
+        ) else { return nil }
+        return projected
+    }
+
+    static func expertResult(
+        _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights, down: Inkling2ExpertWeights,
+        gateCap: Float, upCap: Float, post: ExpertPostCapture?
+    ) -> ExpertResult? {
         guard active, x.ndim == 2, indices.ndim == 2, indices.dim(0) == x.dim(0),
             covers(
                 rows: x.dim(0), topK: indices.dim(1), hidden: x.dim(1), dtype: x.dtype,
@@ -3244,6 +3379,33 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let isMx = ps.mode >= 4
                 let pf = isMx ? expertMxSc3DownPrefetch : expertSc5DownPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
+                if let post, !isMx, singleBlock, rows == 3, topK == 8, slots == 24,
+                    hidden % 4 == 0, x.dtype == .bfloat16, down.weight.ndim >= 2
+                {
+                    let key = LaunchKey(
+                        kernel: 89 + flags, dtype: x.dtype, weightType: down.weight.dtype,
+                        a: ps.mode + 10 * pf + 100 * mpOpt + (ps.allFit ? 1_000 : 0)
+                            + (expertSc5Split ? 2_000 : 0) + (post.writeIntermediate ? 4_000 : 0)
+                            + (referenceRounding ? 8_000 : 0),
+                        b: hidden, c: intermediate, d: experts, e: topK, f: rows)
+                    let launch = launches.launch(key) {
+                        let extra: [(String, any KernelTemplateArg)] = [
+                            ("MODE", ps.mode), ("PF1", pf), ("MPOPT", mpOpt),
+                            ("ALL_FIT", ps.allFit), ("SPLIT", expertSc5Split),
+                            ("RR", referenceRounding), ("WRITE_RT", post.writeIntermediate),
+                        ]
+                        return cooperativeDownPostKernel.prepare(
+                            template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
+                            grid: (hidden / 4 * 128, 1, 1), threadGroup: (128, 1, 1),
+                            outputShapes: [[rows, hidden], post.writeIntermediate ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
+                            outputDTypes: [x.dtype, x.dtype, x.dtype])
+                    }
+                    let args = [activated] + groupRouting
+                        + [post.bank.weight, ps.packed, post.bank.scales, post.bank.global]
+                        + [indices, post.weights, post.previous, post.convolution, post.residual,
+                            post.postAttention, liveRowsScalar(), Inkling2SiblingVerify.current ?? Inkling2SiblingVerify.zero]
+                    return .capture(launch(args))
+                }
                 let downKey = LaunchKey(
                     kernel: (isMx ? 81 : 79) + flags, dtype: x.dtype, weightType: down.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
@@ -3264,7 +3426,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let pIn = expertRoutingInputs(
                     isMx ? [down.weight, ps.packed, down.scales!]
                         : [down.weight, ps.packed, down.scales!, down.globalScale ?? constants.one])
-                return downLaunch([activated] + groupRouting + pIn)[0]
+                return .pairs(downLaunch([activated] + groupRouting + pIn)[0])
             }
             let downForm = sharedForm(for: down)
             let downKey = LaunchKey(
@@ -3287,7 +3449,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                         threadGroup: (downThreads, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
             }
-            return downLaunch([activated] + groupRouting + inputs(down))[0]
+            return .pairs(downLaunch([activated] + groupRouting + inputs(down))[0])
         }
 
         // Small steps find their work items inside each threadgroup; larger ones
@@ -3341,11 +3503,11 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
         }
         if gemvDown, !planned {
-            return gemvDownProjection(activated)
+            return .pairs(gemvDownProjection(activated))
         }
         let projected = downLaunch([activated] + routing + inputs(down))[0]
 
-        return projected
+        return .pairs(projected)
     }
 
     /// The stored arrays of an `Inkling2ExpertBank`.

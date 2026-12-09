@@ -3245,6 +3245,7 @@ extension Inkling2Kernels {
         let dtype, queryClipScaleDType: DType
         let hidden, rel, convKernel, ro, so, go, ko, kdo, vo, vdo, ntot, prepKeyDBase, prepKeyE, prepKeyF: Int
         let gateUp, downBank: Inkling2ExpertWeights
+        let cooperativeDownBank: CooperativeDownBank?
         let keyStatic, valueStatic, postAttnConvFlat, postMLPConvFlat, mlpQueryFP32, routerHalfWeight: MLXArray
         let attnQueryFP32: MLXArray?
         let inputNorms, tailNorms, mixNorms, mlpNorms, preparedViewsToEval: [MLXArray]
@@ -3303,6 +3304,16 @@ extension Inkling2Kernels {
             if mqFP32 !== mqSrc { views.append(mqFP32) }
             self.dtype = dtype; self.hidden = h; self.convKernel = ks; self.rel = wr.dim(0) / a.heads
             self.gateUp = gateUp; self.downBank = downBank
+            if Inkling2Kernels.cooperativeExpertPostEnabled, downBank.format == .nvfp4,
+                let scales = downBank.scales, let global = downBank.globalScale, global.size >= downBank.experts
+            {
+                // The fused kernel accepts strided convolution history. Make the constant
+                // projection banks contiguous once, as the standalone down kernel requires.
+                self.cooperativeDownBank = CooperativeDownBank(
+                    weight: downBank.weight.contiguous(), scales: scales.contiguous(), global: global.contiguous())
+            } else {
+                self.cooperativeDownBank = nil
+            }
             self.keyStatic = keyStatic; self.valueStatic = valueStatic; self.postAttnConvFlat = paFlat; self.postMLPConvFlat = pmFlat
             self.attnQueryFP32 = aqFP32; self.mlpQueryFP32 = mqFP32
             let inNorms = isFull ? [layer.queryNorm!.weight, layer.keyNorm!.weight, layer.valueNorm!.weight] : [layer.inputNorm!.weight]
@@ -3738,35 +3749,49 @@ extension Inkling2Kernels {
         }
         Inkling2Diagnostics.routerIndices?(indices); Inkling2Diagnostics.routerSelection?(selection)
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
-        guard let expertOutputs = expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
-        else { preconditionFailure("Inkling2 fused layer: experts not covered") }
-
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil
-        let finished: [MLXArray]
-        if b == 1, (!capture || l == 1), convKernel == 4, (1 ... 8).contains(l) {
-            let tg = l == 1 ? 128 : 32
-            var postKey = LaunchKey(kernel: 63, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
-            finished = lc.launch(postKey) {
-                postMLPSlidingKernel.prepare(
-                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding), ("TG", tg), ("WRITE_RT", writeRT)],
-                    grid: ((h + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
-                    outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
-            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
-        } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
-            finished = postMLPCapture(
-                expertOutputs: expertOutputs, indices: indices, routeWeights: routeWeights,
-                postMLPPrev: postMLPPrev, convFlat: prep.postMLPConvFlat, residual: residual,
-                postAttnState: postAttnState, liveRows: liveRowsScalar(allowSkip: true),
-                dtype: dtype, hidden: h, rows: l, topK: topK, writeRT: writeRT, launchCache: lc)
+        let post: ExpertPostCapture?
+        if b == 1, capture, l == 3, convKernel == 4, postMLPCapture1DActive,
+            let bank = prep.cooperativeDownBank
+        {
+            post = ExpertPostCapture(bank: bank, weights: routeWeights, previous: postMLPPrev,
+                convolution: prep.postMLPConvFlat, residual: residual, postAttention: postAttnState, writeIntermediate: writeRT)
         } else {
-            var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
-            finished = lc.launch(postKey) {
-                postMLPKernel.prepare(
-                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("KS", convKernel), ("LC", l == 1 ? 1 : 0), ("RR", referenceRounding), ("CAP", capture)],
-                    grid: ((h + 255) / 256 * 256 * rows, 1, 1), threadGroup: (postMLPThreadgroup, 1, 1),
-                    outputShapes: [[rows, h], [rows, h], [capture ? rows : b, convKernel - 1, 2 * h]], outputDTypes: [dtype, dtype, dtype])
-            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])
+            post = nil
+        }
+        guard let expert = expertResult(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank,
+            gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap, post: post)
+        else { preconditionFailure("Inkling2 fused layer: experts not covered") }
+        let finished: [MLXArray]
+        switch expert {
+        case .capture(let outputs):
+            finished = outputs
+        case .pairs(let expertOutputs):
+            if b == 1, (!capture || l == 1), convKernel == 4, (1 ... 8).contains(l) {
+                let tg = l == 1 ? 128 : 32
+                var postKey = LaunchKey(kernel: 63, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
+                finished = lc.launch(postKey) {
+                    postMLPSlidingKernel.prepare(
+                        template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding), ("TG", tg), ("WRITE_RT", writeRT)],
+                        grid: ((h + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
+                        outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
+                }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
+            } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
+                finished = postMLPCapture(
+                    expertOutputs: expertOutputs, indices: indices, routeWeights: routeWeights,
+                    postMLPPrev: postMLPPrev, convFlat: prep.postMLPConvFlat, residual: residual,
+                    postAttnState: postAttnState, liveRows: liveRowsScalar(allowSkip: true),
+                    dtype: dtype, hidden: h, rows: l, topK: topK, writeRT: writeRT, launchCache: lc)
+            } else {
+                var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
+                finished = lc.launch(postKey) {
+                    postMLPKernel.prepare(
+                        template: [("T", dtype), ("H", h), ("TOPK", topK), ("KS", convKernel), ("LC", l == 1 ? 1 : 0), ("RR", referenceRounding), ("CAP", capture)],
+                        grid: ((h + 255) / 256 * 256 * rows, 1, 1), threadGroup: (postMLPThreadgroup, 1, 1),
+                        outputShapes: [[rows, h], [rows, h], [capture ? rows : b, convKernel - 1, 2 * h]], outputDTypes: [dtype, dtype, dtype])
+                }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])
+            }
         }
         Inkling2Diagnostics.section?("experts", [finished[1]])
         if let engine { engine.stagePackedConvStates(slot: slot, conv: convOut, ssm: finished[2], length: l) }
