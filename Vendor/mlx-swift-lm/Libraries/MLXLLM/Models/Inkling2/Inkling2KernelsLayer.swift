@@ -33,6 +33,15 @@ extension Inkling2Kernels {
     /// `DARKBLOOM_INKLING2_GATE_TAIL_COALESCED=0` keeps the partial+scale path.
     static let gateTailCoalescedEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_COALESCED"] != "0"
+    static let gateTailFusedReduceEnvSet =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_FUSED_REDUCE"] != nil
+    /// `DARKBLOOM_INKLING2_GATE_TAIL_FUSED_REDUCE=0` keeps separate `gateTailFlat` + `gateTailScaleReduce`.
+    static let gateTailFusedReduceEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_FUSED_REDUCE"] != "0"
+    nonisolated(unsafe) static var gateTailFusedReduceTuned: Bool? = nil
+    static var gateTailFusedReduceActive: Bool {
+        gateTailFusedReduceEnvSet ? gateTailFusedReduceEnabled : (gateTailFusedReduceTuned ?? gateTailFusedReduceEnabled)
+    }
     static let gateTailFlatThreads = 128
 
     fileprivate final class LayerConstants: @unchecked Sendable {
@@ -1151,6 +1160,7 @@ extension Inkling2Kernels {
                 constexpr int MRED = (S > 2 ? S : 2) * RSTR + (S > 2 ? S : 2);
                 threadgroup uint4 xs4[(KP * sizeof(PO) + 15) / 16];
                 threadgroup float red[MMA_DOWN ? MRED : (RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1))];
+                threadgroup float redB[MMA_DOWN ? MRED : 1];
                 threadgroup float mma_out[MMA_DOWN ? OUTS * 64 : 1];
                 threadgroup atomic_uint done_cnt[MMA_DOWN ? 4 : 1];
                 threadgroup PO* xs = (threadgroup PO*)xs4;
@@ -1204,30 +1214,31 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
             if (lane == 0) red[s * RSTR + sgi] = a;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < S) {
+        float mySc = 0.0f;
+        if (lane < S) {
             float t = 0.0f;
             #pragma unroll
-            for (int s = 0; s < NSGP; s++) t += red[tid * RSTR + s];
-            red[S * RSTR + tid] = metal::precise::rsqrt(t * rinv + 1e-6f);
+            for (int s = 0; s < NSGP; s++) t += red[lane * RSTR + s];
+            mySc = metal::precise::rsqrt(t * rinv + 1e-6f);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         float qv[EPT];
         #pragma unroll
         for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; qv[i] = e < H ? qy[qsel * H + e] : 0.0f; }
         #pragma unroll
         for (int s = 0; s < S; s++) {
-            const float scale = red[S * RSTR + s];
+            const float scale = simd_shuffle(mySc, ushort(s));
             float d = 0.0f;
             #pragma unroll
             for (int i = 0; i < EPT; i++) { st[s][i] *= scale; d = fma(st[s][i], qv[i], d); }
             d = ink2_simd_total(d);
-            if (lane == 0) red[s * RSTR + sgi] = d;
+            if (lane == 0) redB[s * RSTR + sgi] = d;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sgi == 0 && lane < S) {
+        float myW = 0.0f;
+        if (lane < S) {
             float t = 0.0f;
             #pragma unroll
-            for (int s = 0; s < NSGP; s++) t += red[lane * RSTR + s];
+            for (int s = 0; s < NSGP; s++) t += redB[lane * RSTR + s];
             t *= metal::precise::rsqrt(float(H));
             float mx = t;
             #pragma unroll
@@ -1236,12 +1247,11 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
             float tot = 0.0f;
             #pragma unroll
             for (int k = 0; k < S; k++) tot += simd_shuffle(ex, ushort(k));
-            red[S * RSTR + lane] = ex / tot;
+            myW = ex / tot;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         float ws[S];
         #pragma unroll
-        for (int s = 0; s < S; s++) ws[s] = red[S * RSTR + s];
+        for (int s = 0; s < S; s++) ws[s] = simd_shuffle(myW, ushort(s));
         #pragma unroll
         for (int i = 0; i < EPT; i++) {
             float v = 0.0f;
@@ -1265,14 +1275,14 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
     const float t0 = ink2_simd_total(g0), t1 = ink2_simd_total(g1);
     if (lane == 0) { red[0 * RSTR + sgi] = t0; red[1 * RSTR + sgi] = t1; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 2) {
+    float myHm = 0.0f;
+    if (lane < 2) {
         float t = 0.0f;
         #pragma unroll
-        for (int s = 0; s < NSGP; s++) t += red[tid * RSTR + s];
-        red[2 * RSTR + tid] = metal::precise::rsqrt(t * rinv + 1e-6f);
+        for (int s = 0; s < NSGP; s++) t += red[lane * RSTR + s];
+        myHm = metal::precise::rsqrt(t * rinv + 1e-6f);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float hs = red[2 * RSTR], ms = red[2 * RSTR + 1];
+    const float hs = simd_shuffle(myHm, 0), ms = simd_shuffle(myHm, 1);
     #pragma unroll
     for (int i = 0; i < EPT; i++) {
         const int e = tid + NT * i;
@@ -1874,7 +1884,7 @@ for (int r = 0; r < ROWS; r++) {
             atomic_store_explicit(&scOut[size_t(r) * E + e], sc, memory_order_relaxed);
             atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);
         }
-        if (sgi == 0) simdgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
         const uint totalTGs = uint(G * lr);
         if (tid == 0) {
@@ -1975,6 +1985,7 @@ for (int r = 0; r < ROWS; r++) {
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
             threadgroup float red[S * RSTR + S + 4];
+            threadgroup float redB[S * RSTR + 4];
             threadgroup float mma_buf[SK * 64];
             threadgroup uint dev_arr[1];
             threadgroup atomic_uint mlo[E];
@@ -2018,30 +2029,31 @@ for (int r = 0; r < ROWS; r++) {
                     if (lane == 0) red[s * RSTR + sgi] = a;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (tid < S) {
+                float mySc = 0.0f;
+                if (lane < S) {
                     float t = 0.0f;
                     #pragma unroll
-                    for (int s = 0; s < NSGP; s++) t += red[tid * RSTR + s];
-                    red[S * RSTR + tid] = metal::precise::rsqrt(t * rinv + 1e-6f);
+                    for (int s = 0; s < NSGP; s++) t += red[lane * RSTR + s];
+                    mySc = metal::precise::rsqrt(t * rinv + 1e-6f);
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
                 float qv[EPT];
                 #pragma unroll
                 for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; qv[i] = e < H ? qy[e] : 0.0f; }
                 #pragma unroll
                 for (int s = 0; s < S; s++) {
-                    const float scale = red[S * RSTR + s];
+                    const float scale = simd_shuffle(mySc, ushort(s));
                     float d = 0.0f;
                     #pragma unroll
                     for (int i = 0; i < EPT; i++) { st[s][i] *= scale; d = fma(st[s][i], qv[i], d); }
                     d = ink2_simd_total(d);
-                    if (lane == 0) red[s * RSTR + sgi] = d;
+                    if (lane == 0) redB[s * RSTR + sgi] = d;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sgi == 0 && lane < S) {
+                float myW = 0.0f;
+                if (lane < S) {
                     float t = 0.0f;
                     #pragma unroll
-                    for (int s = 0; s < NSGP; s++) t += red[lane * RSTR + s];
+                    for (int s = 0; s < NSGP; s++) t += redB[lane * RSTR + s];
                     t *= metal::precise::rsqrt(float(H));
                     float mx = t;
                     #pragma unroll
@@ -2050,12 +2062,11 @@ for (int r = 0; r < ROWS; r++) {
                     float tot = 0.0f;
                     #pragma unroll
                     for (int k = 0; k < S; k++) tot += simd_shuffle(ex, ushort(k));
-                    red[S * RSTR + lane] = ex / tot;
+                    myW = ex / tot;
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
                 float ws[S];
                 #pragma unroll
-                for (int s = 0; s < S; s++) ws[s] = red[S * RSTR + s];
+                for (int s = 0; s < S; s++) ws[s] = simd_shuffle(myW, ushort(s));
                 #pragma unroll
                 for (int i = 0; i < EPT; i++) {
                     float v = 0.0f;
@@ -2070,14 +2081,14 @@ for (int r = 0; r < ROWS; r++) {
             ns = ink2_simd_total(ns);
             if (lane == 0) red[sgi] = ns;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0) {
+            float nscale = 0.0f;
+            if (lane == 0) {
                 float t = 0.0f;
                 #pragma unroll
                 for (int s = 0; s < NSGP; s++) t += red[s];
-                red[NSGP] = metal::precise::rsqrt(t * rinv + eps);
+                nscale = metal::precise::rsqrt(t * rinv + eps);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float nscale = red[NSGP];
+            nscale = simd_broadcast_first(nscale);
             #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
@@ -2144,14 +2155,14 @@ for (int r = 0; r < ROWS; r++) {
             ss = ink2_simd_total(ss);
             if (lane == 0) red[sgi] = ss;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0) {
+            float scale = 0.0f;
+            if (lane == 0) {
                 float t = 0.0f;
                 #pragma unroll
                 for (int s = 0; s < NSGP; s++) t += red[s];
-                red[NSGP] = metal::precise::rsqrt(t / float(H) + prm[0]);
+                scale = metal::precise::rsqrt(t / float(H) + prm[0]);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float scale = red[NSGP];
+            scale = simd_broadcast_first(scale);
             #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
@@ -2164,6 +2175,108 @@ for (int r = 0; r < ROWS; r++) {
             """ + "\n" + fusedRouterTail,
         header: fusedMlpRouterHeader,
         mutableInputs: ["counters"])
+
+    /// Fused `gateTailFlat` + `gateTailScaleReduce` in 1 launch (`grid = (1024, nn, 1)`):
+    /// reads `f_g, g_g` ONCE across all `lr` rows, eliminates `vals` FP32 DRAM round-trip
+    /// and saves 24 decode dispatches/round (0-ULP bit-identical to separate launches).
+    private static let gateTailFusedScaleReduceKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_fused_scale_reduce",
+        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "nw0", "nw1", "nw2", "prm", "liveRows"],
+        outputNames: ["out"],
+        source: """
+constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
+alignas(16) threadgroup float dv[ROWS * RANK];
+threadgroup float red[ROWS * NSGP + ROWS];
+const int tid = int(thread_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup), sgi = int(simdgroup_index_in_threadgroup);
+const int g = int(threadgroup_position_in_grid.y);
+const int lr = min(ROWS, max(1, liveRows[0]));
+const device GWT* wf = (g == 0 ? f0 : g == 1 ? f1 : f2);
+const device GWT* wg = (g == 0 ? g0 : g == 1 ? g1 : g2);
+const device NWT* nw = (g == 0 ? nw0 : g == 1 ? nw1 : nw2);
+for (int idx = tid; idx < lr * RANK; idx += NT) {
+    dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+float vs[ROWS][EPT];
+float ss[ROWS];
+#pragma unroll
+for (int r = 0; r < ROWS; r++) ss[r] = 0.0f;
+#pragma unroll
+for (int i = 0; i < EPT; i++) {
+    const int e = tid + NT * i;
+    if (e < H) {
+        float fa[ROWS], ga[ROWS];
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) { fa[r] = 0.0f; ga[r] = 0.0f; }
+        const device uint4* wfp = (const device uint4*)(wf + size_t(e) * RANK);
+        const device uint4* wgp = (const device uint4*)(wg + size_t(e) * RANK);
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wfu = wfp[c];
+            const float2 fp0 = ink2_unpack_pair16<GWT>(wfu.x), fp1 = ink2_unpack_pair16<GWT>(wfu.y);
+            const float2 fp2 = ink2_unpack_pair16<GWT>(wfu.z), fp3 = ink2_unpack_pair16<GWT>(wfu.w);
+            const uint4 wgu = wgp[c];
+            const float2 gp0 = ink2_unpack_pair16<GWT>(wgu.x), gp1 = ink2_unpack_pair16<GWT>(wgu.y);
+            const float2 gp2 = ink2_unpack_pair16<GWT>(wgu.z), gp3 = ink2_unpack_pair16<GWT>(wgu.w);
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                if (r < lr) {
+                    const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0];
+                    const float4 d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                    float af = fa[r];
+                    af = fma(d0.x, fp0.x, af); af = fma(d0.y, fp0.y, af);
+                    af = fma(d0.z, fp1.x, af); af = fma(d0.w, fp1.y, af);
+                    af = fma(d1.x, fp2.x, af); af = fma(d1.y, fp2.y, af);
+                    af = fma(d1.z, fp3.x, af); af = fma(d1.w, fp3.y, af);
+                    fa[r] = af;
+                    float ag = ga[r];
+                    ag = fma(d0.x, gp0.x, ag); ag = fma(d0.y, gp0.y, ag);
+                    ag = fma(d0.z, gp1.x, ag); ag = fma(d0.w, gp1.y, ag);
+                    ag = fma(d1.x, gp2.x, ag); ag = fma(d1.y, gp2.y, ag);
+                    ag = fma(d1.z, gp3.x, ag); ag = fma(d1.w, gp3.y, ag);
+                    ga[r] = ag;
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+            if (r < lr) {
+                const float tf = metal::precise::tanh(fa[r]);
+                const float tg = metal::precise::tanh(ga[r]);
+                const size_t base = (size_t(g) * ROWS + r) * H;
+                const float v = (1.0f - tf) * hg[base + e] + tg * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                vs[r][i] = v;
+                ss[r] = fma(v, v, ss[r]);
+            } else {
+                vs[r][i] = 0.0f;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) vs[r][i] = 0.0f;
+    }
+}
+ink2_row_sums<ROWS, NSGP, false>(ss, red, lane, sgi);
+float sc[ROWS];
+#pragma unroll
+for (int r = 0; r < ROWS; r++) sc[r] = metal::precise::rsqrt(ss[r] / float(H) + prm[0]);
+#pragma unroll
+for (int i = 0; i < EPT; i++) {
+    const int e = tid + NT * i;
+    if (e < H) {
+        const float nwe = float(nw[e]);
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+            if (r < lr) {
+                out[(size_t(g) * ROWS + r) * H + e] = static_cast<T>(nwe * (vs[r][i] * sc[r]));
+            }
+        }
+    }
+}
+""",
+        header: rowHeader)
 
     private static let gateTailScaleReduceKernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_scale_reduce",
@@ -2944,7 +3057,7 @@ extension Inkling2Kernels {
         }(args)
     }
 
-    private static func messageGatesFlatAndScale(
+    static func messageGatesFlatAndScale(
         _ gates: [Inkling2MessageGate], pre: MLXArray?, down precomputed: MLXArray? = nil,
         hg: MLXArray, messages: MLXArray, msg0: Int, norms: [MLXArray], eps: Float,
         dtype: DType, rows: Int, hidden: Int,
@@ -2971,13 +3084,31 @@ extension Inkling2Kernels {
         key.c = nn * 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta
         let lrScalar = liveRowsScalar(allowSkip: rows > 1)
+        let ln = nn - 1
+        if gateTailFusedReduceActive, rows <= 4, rank % 8 == 0,
+            (gateType == .bfloat16 || gateType == .float16)
+        {
+            var fkey = LaunchKey(kernel: 69, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
+            fkey.c = nn * 100 + msg0; fkey.d = rank
+            fkey.e = (gateType == .float16 ? 1 : 0) + (norms[0].dtype == .float32 ? 2 : norms[0].dtype == .float16 ? 4 : 0)
+            fkey.f = mf
+            return lc.launch(fkey) {
+                gateTailFusedScaleReduceKernel.prepare(
+                    template: [
+                        ("T", dtype), ("GWT", gateType), ("NWT", norms[0].dtype),
+                        ("H", hidden), ("RANK", rank), ("NDT", nn * rank),
+                        ("MSG0", msg0), ("MT", messages.dtype), ("ROWS", rows),
+                    ],
+                    grid: (rowThreads, nn, 1), threadGroup: (rowThreads, 1, 1),
+                    outputShapes: [[nn, rows, hidden]], outputDTypes: [dtype])
+            }([down, hg, messages] + fg + [norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), lrScalar])[0]
+        }
         let vals = lc.launch(key) {
             gateTailFlatKernel.prepare(
                 template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows)],
                 grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
-        let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
         return lc.launch(skey) {
             gateTailScaleReduceKernel.prepare(

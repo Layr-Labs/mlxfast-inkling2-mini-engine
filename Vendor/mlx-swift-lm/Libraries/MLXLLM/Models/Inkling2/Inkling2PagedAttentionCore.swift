@@ -131,9 +131,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 // Bound (unlimited outside row-limited rounds) for every batch-1 window, so
                 // one pipeline serves both.
                 liveRows: Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
-                    && !inputs.isPrefill ? Inkling2RowSkip.rows : nil,
-                outputGate: inputs.outputGate)
-            inputs.outputGateApplied?.value = result.outputGateApplied
+                    && !inputs.isPrefill ? Inkling2RowSkip.rows : nil)
             return (result.output, result.writeFence)
         }
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
