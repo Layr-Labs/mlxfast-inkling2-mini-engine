@@ -1534,6 +1534,8 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`; `liveRows`-aware; 0 B spill
     /// on `applegpu_g17s`, zero-copy strided `ap`, zero `coherent`/atomics/`seq_cst`).
+    // NR4 accumulation loop adapted from GordoAR's b535658d-b015-40c5-b843-b0ece5163077
+    // (95534437d2233949b7c3a4aa2e44a38261852f97, Apache-2.0).
     fileprivate static let oProjPostAttnConvKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_oproj_post_attn_conv",
         inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows"],
@@ -1560,7 +1562,30 @@ const uint src01 = uint(bytes_shuf_lane(baseLane, int(r0)))
 const uint wrow0 = uint(first0 + fm);
 const uint sbDelta = uint(8 * NSB * 12), sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2), cOff = 8u - uint(sub);
 threadgroup float buf[SK * 64 * NR];
-if constexpr (NR == 3) {
+if constexpr (NR == 4) {
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    #pragma clang loop unroll(disable)
+    for (int s = ks; s < NSB; s += SK) {
+        const uint sb0 = sbBase + uint(s) * 12u;
+        uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
+        uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
+        bfloat4 ub, vb;
+        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+        const int k0 = s * 32 + sub * 8;
+        bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
+        s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
+        bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
+        s1 = *((const device uint2*)(packed + sb0 + 3u * sbDelta)); c1 = packed[sb0 + 3u * sbDelta + cOff];
+        bytes_decode_mma_4x_bf16(acc2, s0, c0, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
+        bytes_decode_mma_4x_bf16(acc3, s1, c1, esc, offs, wrow0 + 24u, k0, uint(BASE), ub, vb);
+    }
+    threadgroup float* mine = buf + ks * 256;
+    simdgroup_store(acc0, mine, 8); simdgroup_store(acc1, mine + 64, 8);
+    simdgroup_store(acc2, mine + 128, 8); simdgroup_store(acc3, mine + 192, 8);
+} else if constexpr (NR == 3) {
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -1850,11 +1875,11 @@ public enum Inkling2BytesProjection {
     static var oProjPostAttnActive: Bool { oProjPostAttnOverride ?? oProjPostAttnEnabled }
 
     /// Tile output-group multiplier for `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR`:
-    /// `1`, `2`, or `3` (default)).
+    /// `4` (default) selects W3 for supported shapes. Set `3` to use the previous layout.
     static let oProjPostAttnNR: Int = {
         guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR"] ?? ""),
-            (1 ... 3).contains(v)
-        else { return 3 }
+            (1 ... 4).contains(v)
+        else { return 4 }
         return v
     }()
 
@@ -2295,13 +2320,18 @@ public enum Inkling2BytesProjection {
         guard opt == .bfloat16, let bank = codedBank([weight]) else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
         let reqNR = forceNR ?? oProjPostAttnNR
-        let nr = reqNR == 3 && n % 24 == 0 ? 3 : (reqNR >= 2 && n % 16 == 0 ? 2 : 1)
+        let fallbackNR = reqNR == 4 ? 3 : reqNR
+        let diagnosticNR4 = reqNR == 4 && rows == 3 && tokens == 3 && n == 2304 && k == 3072 && sk == 8
+        let nr = diagnosticNR4 ? 4
+            : (fallbackNR == 3 && n % 24 == 0 ? 3 : (fallbackNR >= 2 && n % 16 == 0 ? 2 : 1))
         let shuf = rows <= 4
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
+        // Keep existing NR1–3 keys. NR4 uses its own bit for SHUF.
+        let shufFlag = nr == 4 ? 8 : 4
         let flags =
             nr
-            | (shuf ? 4 : 0)
+            | (shuf ? shufFlag : 0)
             | (lc == 1 ? 16 : 0)
             | (referenceRounding ? 32 : 0)
             | (boundary ? 64 : 0)
