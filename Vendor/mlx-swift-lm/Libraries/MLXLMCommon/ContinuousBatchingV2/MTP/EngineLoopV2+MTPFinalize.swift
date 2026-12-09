@@ -1044,6 +1044,33 @@ extension EngineLoopV2 {
 
             // Correct KV and scheduler state before any terminal release.
             let confirmed = kept.count
+            let observedAccepted = min(accepted, confirmed)
+            let wantsLogprobs = rec.request.sampling.topLogprobs > 0
+            let emittedFinalEarly =
+                Self.mtpFinalEmitFirstEnabled
+                && finishReason != nil
+                && !hasStopStrings
+                && !wantsLogprobs
+                && outcome.constraintFailure == nil
+                && nativeShutdownState == nil
+            if emittedFinalEarly {
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+                let endsWithStopToken = finishReason == .stop
+                let allTokens = kept
+                let pushTokens = endsWithStopToken ? Array(allTokens.dropLast()) : allTokens
+                let stream = stream(for: id)
+                stream?.reserveEmission()
+                enqueueDetokenization(owner: detokenizer) {
+                    let text = pushTokens.isEmpty ? "" : (detokenizer?.push(pushTokens) ?? "")
+                    stream?.emit(
+                        .delta(text: text, tokens: allTokens, logprobs: nil),
+                        consumingReservation: true)
+                }
+            }
             round.committedVerifyTokenCount +=
                 kept.filter {
                     !rec.request.stopTokens.contains($0)
@@ -1134,7 +1161,6 @@ extension EngineLoopV2 {
             // gather does not cover them (unreachable under the admission
             // gate), the tokens are withheld and the request ends with an
             // error, counted as `logprob_gather_mismatch`.
-            let wantsLogprobs = rec.request.sampling.topLogprobs > 0
             func emittedLogprobs(_ tokens: [Int]) -> (ok: Bool, value: [CBv2TokenLogprob]?) {
                 guard wantsLogprobs, !tokens.isEmpty else { return (true, nil) }
                 let base = batchIndex * (1 + k)
@@ -1151,7 +1177,9 @@ extension EngineLoopV2 {
                 }
                 return (true, entries)
             }
-            if hasStopStrings {
+            if emittedFinalEarly {
+                // Already recorded round audit and enqueued delta emission above.
+            } else if hasStopStrings {
                 // A grammar-failing token is never emitted (ordinary decode
                 // finishes with the error before emitting it).
                 let visibleTokens = keptFailingToken ? Array(kept.dropLast()) : kept
@@ -1188,7 +1216,6 @@ extension EngineLoopV2 {
                 }
             }
 
-            let observedAccepted = min(accepted, confirmed)
             // Per-request timing: this verify row confirmed at the step's
             // readback-done instant (already read by `finalize`).
             rec.recordStepParticipation(step: step, batchRows: step.tokenProducingRows)
@@ -1202,11 +1229,13 @@ extension EngineLoopV2 {
                 decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
             }
             // engine-local: per-round audit record (benchmark free-run audit)
-            mtp.recordRound(
-                drafted: k, accepted: observedAccepted, emitted: confirmed,
-                audit: CBv2MTPRoundAuditRecord(
-                    requestID: id.raw, drafted: k,
-                    accepted: accepted, committed: confirmed))
+            if !emittedFinalEarly {
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+            }
             let rejectionObserved = accepted < k && confirmed > accepted
             let acceptanceTruncated =
                 !rejectionObserved && confirmed <= accepted && confirmed < k
