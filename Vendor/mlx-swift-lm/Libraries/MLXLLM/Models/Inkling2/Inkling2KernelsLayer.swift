@@ -2755,7 +2755,11 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                     wl_ord[ltid][rank] = wts[ltid * TOPK + s];
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (threads_per_threadgroup.x <= 32) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
             if (e >= H) return;
             const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
             const device T* ye = y + e;
@@ -2827,7 +2831,7 @@ extension Inkling2Kernels {
         launchCache: LocalLaunchCache? = nil
     ) -> [MLXArray] {
         let use1D = postMLPCapture1DActive
-        let tg = use1D ? 64 : 128
+        let tg = use1D ? 32 : 128
         var postKey = LaunchKey(kernel: use1D ? 69 : 64, dtype: dtype, a: h, b: l, c: topK)
         postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0)
         let makeLaunch: () -> MLXFast.MLXFastKernel.Launch = {

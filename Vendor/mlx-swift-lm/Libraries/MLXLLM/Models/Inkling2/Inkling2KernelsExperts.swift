@@ -602,7 +602,7 @@ extension Inkling2Kernels {
         return expertGroupKnob("DARKBLOOM_INKLING2_NVFP4_SC5_UP_PF", default: fallback)
     }()
     nonisolated(unsafe) static var expertSc5DownPrefetch: Int = {
-        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 1)
+        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 2)
         return expertGroupKnob("DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF", default: fallback)
     }()
     /// Multi-pair (`np == 2, 3`) direct-`float2` contiguous `uint4` optimization
@@ -627,11 +627,11 @@ extension Inkling2Kernels {
         let val = expertGroupKnob("DARKBLOOM_INKLING2_MOE_DN_TG", default: raw)
         return [32, 64, 128].contains(val) ? val : 32
     }()
-    /// Superblock prefetch depth for 1-pair MXFP8 Sc3 chains (gateUp default 1; down default 0).
+    /// Superblock prefetch depth for 1-pair MXFP8 Sc3 chains (gateUp default 1; down default 1).
     nonisolated(unsafe) static var expertMxSc3UpPrefetch = expertGroupKnob(
         "DARKBLOOM_INKLING2_MXFP8_SC3_UP_PF", default: 1)
     nonisolated(unsafe) static var expertMxSc3DownPrefetch = expertGroupKnob(
-        "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: 0)
+        "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: 1)
 
     /// Values the grouped GEMVs' row and pair knobs take: gate/up rows per
     /// lane, the tile threshold (at most a work item's pairs), and the step
@@ -3823,7 +3823,9 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                         const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
                         score[j] = xv < 0.0f ? y : 1.0f - y;
                         const float sv = score[j] + bias[e];
-                        selection[size_t(row) * E + e] = sv;
+                        if constexpr (SEL_OUT) {
+                            selection[size_t(row) * E + e] = sv;
+                        }
                         sel[j] = metal::isnan(sv) ? -INFINITY : sv;
                     } else {
                         score[j] = 0.0f;
@@ -4157,16 +4159,19 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             && niter >= 1 && niter <= 9 && topK <= 32 && exact
         {
             let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+            let selOut = Inkling2Diagnostics.routerSelection != nil
             var key = LaunchKey(
                 kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
             key.d = 1 + 16 + 100 * slot
             key.e = 1
+            key.f = selOut ? 1 : 0
             let launch = launches.launch(key) {
                 routerFusedMultiKernel.prepare(
                     template: [
                         ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
                         ("TOPK", topK), ("OPG", 8), ("NT", 256), ("SLOT", slot), ("ROWS", 1),
                         ("ITEMS", 1), ("PLAN_ON", false), ("MMA_BURST", true),
+                        ("SEL_OUT", selOut),
                     ],
                     grid: (experts / 8 * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[1, topK], [1, topK], [1, experts], [1, experts], [1], [1]],
@@ -4233,16 +4238,19 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         let pairs = rows * topK
         let planOn = pairs <= pairsPerChunk
         let slots = expertSlots(experts: experts, pairs: pairs)
+        let selOut = Inkling2Diagnostics.routerSelection != nil
         var key = LaunchKey(
             kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
         key.d = (mmaBurst ? 1 : 0) + 2 * opg + 100 * slot
         key.e = rows
+        key.f = selOut ? 1 : 0
         let launch = launches.launch(key) {
             routerFusedMultiKernel.prepare(
                 template: [
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
                     ("TOPK", topK), ("OPG", opg), ("NT", threads), ("SLOT", slot), ("ROWS", rows),
                     ("ITEMS", slots), ("PLAN_ON", planOn), ("MMA_BURST", mmaBurst),
+                    ("SEL_OUT", selOut),
                 ],
                 grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [

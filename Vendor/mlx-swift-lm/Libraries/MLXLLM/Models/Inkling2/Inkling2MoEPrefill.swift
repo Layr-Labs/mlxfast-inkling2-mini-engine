@@ -108,10 +108,17 @@ enum Inkling2MoEPrefill {
     static let k128N32P8Tile = Tile(
         rows: 64, columns: 32, depth: 128, rowGroups: 4, columnGroups: 1, padding: 8,
         singleBuffered: true)
-    /// Single-buffered `c1k128_p8` tile (`64x64 k128 2x2 pad=8 SB`, `17.4 KiB` TG, `EXACT_W32_2`, default DOWN).
+    /// Single-buffered `c1k128_p8` tile (`64x64 k128 2x2 pad=8 SB`, `17.4 KiB` TG, `EXACT_W32_2`).
     static let c1k128P8Tile = Tile(
         rows: 64, columns: 64, depth: 128, rowGroups: 2, columnGroups: 2, padding: 8,
         singleBuffered: true)
+    /// Single-buffered `c1k128_swiz` tile (`64x64 k128 2x2 pad=0 SB`, `16,384 B` TG, 2 TG/core, `EXACT_W32_2`, default DOWN).
+    static let c1k128SwizTile = Tile(
+        rows: 64, columns: 64, depth: 128, rowGroups: 2, columnGroups: 2, padding: 0,
+        singleBuffered: true)
+    /// `DARKBLOOM_INKLING2_MOE_DOWN_SWIZ=0` reverts DOWN from `c1k128SwizTile` to `c1k128P8Tile` (default `1`).
+    static let downSwizEnabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_DOWN_SWIZ"] != "0"
     /// `DARKBLOOM_INKLING2_MOE_USE_C1K64P8=0` reverts from `k128` defaults to `adaptiveTile` (default `1`).
     static let useC1k64P8: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_USE_C1K64P8"] != "0"
@@ -139,7 +146,7 @@ enum Inkling2MoEPrefill {
         case "c1k128p8", "k128_2x2_p8":
             t = c1k128P8Tile
         case "k128_2x2_swiz", "c1k128_swiz":
-            t = Tile(rows: 64, columns: 64, depth: 128, rowGroups: 2, columnGroups: 2, padding: 0, singleBuffered: true)
+            t = c1k128SwizTile
         case "k128_n32_4x1_p8":
             t = k128N32P8Tile
         case "k128_n32_4x1":
@@ -161,7 +168,7 @@ enum Inkling2MoEPrefill {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_DOWN_MODE"])
 
     /// Selects the tile for a prefill call: honors `tileOverride`, `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`,
-    /// `DARKBLOOM_INKLING2_MOE_PREFILL_MODE`, else defaults to `k128N32P8Tile` (with `c1k128P8Tile` for down).
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_MODE`, else defaults to `k128N32P8Tile` (with `c1k128SwizTile` for down).
     static func tileFor(rows: Int, topK: Int, experts: Int) -> Tile {
         if let explicit = tileOverride ?? envTile ?? envModeTile { return explicit }
         return useC1k64P8 ? k128N32P8Tile : adaptiveTile
@@ -380,7 +387,8 @@ enum Inkling2MoEPrefill {
         let downTile: Tile = {
             let explicitDown = envDownTile ?? envDownModeTile
             let defaultDown: Tile? = (tileOverride == nil && envTile == nil && envModeTile == nil
-                && useC1k64P8 && tile == k128N32P8Tile) ? c1k128P8Tile : nil
+                && useC1k64P8 && tile == k128N32P8Tile)
+                ? (downSwizEnabled ? c1k128SwizTile : c1k128P8Tile) : nil
             if let dt = explicitDown ?? defaultDown, tileOverride == nil, dt.rows == tile.rows,
                 covers(rows: rows, hidden: x.dim(1), dtype: x.dtype, topK: topK, gateUp: gateUp, down: down, tile: dt)
             {
