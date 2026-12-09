@@ -45,12 +45,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_DSPARK_Q4"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// Shortlist draft base-logit bit-width (`INKLING2_CERTIFIED_DSPARK_BITS`: 3 or 4, default 3;
-    /// 3-bit LM8-g32-s4 cuts shortlist DRAM 76.7 -> 58.2 MB with 100% top-16 exact-refinement recall).
+    /// Shortlist draft base-logit bit-width (`INKLING2_CERTIFIED_DSPARK_BITS`: 3 or 4, default 4;
+    /// 3-bit LM8-g32-s4 cuts shortlist DRAM 76.7 -> 58.2 MB; 4-bit LM16-g32 maximizes draft acceptance).
     private static let dsparkShortlistBits: Int = {
         guard let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_DSPARK_BITS"],
             let parsed = Int(raw), parsed == 3 || parsed == 4
-        else { return 3 }
+        else { return 4 }
         return parsed
     }()
     /// The engine's softcap of every bf16 logit, and its monotone envelopes.
