@@ -767,7 +767,7 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `3...4`).
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `3...16`).
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
             return max(0, v)
@@ -789,7 +789,7 @@ extension EngineLoopV2 {
         {
             return max(mtpLookupMinN, legacy)
         }
-        return max(mtpLookupMinN, 4)
+        return max(mtpLookupMinN, 16)
     }()
     /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`, default `0` = base depth).
     static let mtpLookupExtendK: Int = {
@@ -801,6 +801,17 @@ extension EngineLoopV2 {
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
+
+    /// One-pass longest match (`DARKBLOOM_INKLING2_PL_SINGLE_PASS`, default on). `mtpPromptLookup` returns the
+    /// cascade's proposal (the largest `n` in `minN...maxN` with an earlier occurrence, its newest occurrence)
+    /// from one newest-first scan: at each earlier position holding the history's last token it extends the
+    /// match backwards up to `maxN`, keeping the first (newest) position of the longest match, and stops as soon
+    /// as a match reaches the cap. The cascade scans the history once per `n`; this scans it once. `0` runs the
+    /// cascade loop.
+    static let mtpLookupSinglePass: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SINGLE_PASS"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     /// Multi-N recency-first prompt-lookup over `confirmed + carry` (zero-copy):
     /// cascades `n` from `maxN` down to `minN`, searching newest-first for an earlier
@@ -825,6 +836,38 @@ extension EngineLoopV2 {
                 i < confirmedCount ? buf[i] : carry
             }
             let lastTok = tokenAt(end - 1)
+            if mtpLookupSinglePass {
+                // An occurrence ending at `p` matches the history's last `m` tokens; the cascade's level `n`
+                // takes the newest `p` with `m >= n`, so its answer is the newest `p` of the largest `m`
+                // (capped at `hiN`). `p <= end - minK - 1` leaves at least `minK` tokens after it, as the
+                // cascade's `start = end - n - minK` does.
+                var bestN = 0
+                var bestP = -1
+                var p = end - minK - 1
+                while p >= 0 {
+                    if tokenAt(p) == lastTok {
+                        var m = 1
+                        while m < hiN && m <= p && tokenAt(p - m) == tokenAt(end - 1 - m) {
+                            m += 1
+                        }
+                        if m > bestN {
+                            bestN = m
+                            bestP = p
+                            if m == hiN { break }
+                        }
+                    }
+                    p -= 1
+                }
+                guard bestN >= minN else { return nil }
+                let avail = end - (bestP + 1)
+                let take = (bestN >= 3 && maxK > minK && avail >= maxK) ? maxK : minK
+                var out: [Int] = []
+                out.reserveCapacity(take)
+                for i in 0 ..< take {
+                    out.append(tokenAt(bestP + 1 + i))
+                }
+                return out
+            }
             for n in stride(from: hiN, through: minN, by: -1) {
                 let firstTok = tokenAt(end - n)
                 var start = end - n - minK
@@ -861,6 +904,93 @@ extension EngineLoopV2 {
 
     static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
         mtpPromptLookup(confirmed, carry: carry, minK: k, maxK: k)
+    }
+
+    /// Length of the match `mtpPromptLookup(minK: k, maxK: k)` uses (0 when there is none): the same newest-first
+    /// longest match, from one scan of the history.
+    static func mtpPromptLookupMatchLength(_ confirmed: [Int], carry: Int, k: Int) -> Int {
+        let minN = mtpLookupMinN, maxN = mtpLookupMaxN
+        guard mtpPromptLookupEnabled, k > 0, minN > 0, maxN >= minN else { return 0 }
+        let confirmedCount = confirmed.count
+        let end = confirmedCount + (confirmed.last != carry ? 1 : 0)
+        @inline(__always)
+        func tokenAt(_ i: Int) -> Int {
+            i < confirmedCount ? confirmed[i] : carry
+        }
+        let hiN = min(maxN, end - k - 1)
+        guard hiN >= minN else { return 0 }
+        let lastTok = tokenAt(end - 1)
+        var bestN = 0
+        var p = end - k - 1
+        while p >= 0 {
+            if tokenAt(p) == lastTok {
+                var m = 1
+                while m < hiN && m <= p && tokenAt(p - m) == tokenAt(end - 1 - m) {
+                    m += 1
+                }
+                if m > bestN {
+                    bestN = m
+                    if m == hiN { break }
+                }
+            }
+            p -= 1
+        }
+        return bestN >= minN ? bestN : 0
+    }
+    /// Shadow-gated prompt lookup (`DARKBLOOM_INKLING2_LOOKUP_GATE`, default on). The proposal is the cascade's
+    /// (`mtpPromptLookup`, longest `n` first). Every round's proposal is checked against the tokens the round then
+    /// commits, used or not (a shadow check), and the number of its leading tokens that were committed is kept.
+    /// A proposal from a match of `mtpLookupMinN + 1` tokens is used when the last checked proposal had its first
+    /// token committed; a proposal from a match of any other length (`mtpLookupMinN`, or `mtpLookupMinN + 2` and
+    /// longer) is used only when the last checked proposal was committed in full. Otherwise the round verifies the
+    /// drafter's block. `0` keeps the plain rule (always used). The target verifies every proposed token either way.
+    static let mtpLookupGate: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_GATE"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// The gated lookup's last proposal (batch-1 rows): its request, the history length it was made at, its
+    /// tokens, and how many leading tokens of the last checked proposal were committed (1 before any check).
+    /// Read and written only on the engine loop's thread.
+    private struct LookupShadow {
+        var request: ObjectIdentifier? = nil
+        var length = 0
+        var proposal: [Int] = []
+        var lastAccepted = 1
+    }
+    nonisolated(unsafe) private static var lookupShadow = LookupShadow()
+
+    static func mtpGatedPromptLookup(
+        _ confirmed: [Int], carry: Int, k: Int, request: ObjectIdentifier
+    ) -> [Int]? {
+        let proposal = mtpPromptLookup(confirmed, carry: carry, minK: k, maxK: k)
+        guard mtpLookupGate else { return proposal }
+        let count = confirmed.count
+        let end = count + (confirmed.last != carry ? 1 : 0)
+        var shadow = lookupShadow
+        // A new request (or a reused object address after a finish) never continues a longer history.
+        if shadow.request != request || shadow.length > end { shadow = LookupShadow(request: request) }
+        if !shadow.proposal.isEmpty, shadow.length < end {
+            var accepted = 0
+            while accepted < shadow.proposal.count, shadow.length + accepted < end,
+                (shadow.length + accepted < count ? confirmed[shadow.length + accepted] : carry)
+                    == shadow.proposal[accepted]
+            {
+                accepted += 1
+            }
+            shadow.lastAccepted = accepted
+            shadow.proposal = []
+        }
+        guard let proposal else {
+            lookupShadow = shadow
+            return nil
+        }
+        // The proposal's match length: the same newest-first longest match the cascade used.
+        let n = mtpPromptLookupMatchLength(confirmed, carry: carry, k: k)
+        let use = n == mtpLookupMinN + 1 ? shadow.lastAccepted > 0 : shadow.lastAccepted >= k
+        shadow.length = end
+        shadow.proposal = proposal
+        lookupShadow = shadow
+        return use ? proposal : nil
     }
 
     /// Whether a row's block proposals may be coupled: a sampled row outside
@@ -1067,8 +1197,9 @@ extension EngineLoopV2 {
                 mtp.takePlannedLookup(
                     id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
                     carryToken: carry.token, k: k)
-                ?? Self.mtpPromptLookup(
-                    verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k)
+                ?? Self.mtpGatedPromptLookup(
+                    verifyRows[0].rec.tokens, carry: carry.token, k: k,
+                    request: ObjectIdentifier(verifyRows[0].rec))
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
