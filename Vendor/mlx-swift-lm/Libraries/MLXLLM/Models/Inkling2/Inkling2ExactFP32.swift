@@ -169,6 +169,24 @@ enum Inkling2ExactFP32 {
         tileOverride ?? environmentTile ?? (outputs <= 256 ? .routerWide : .tall)
     }
 
+    /// `DARKBLOOM_INKLING2_PREFILL_ROUTER_DBUF=1` turns on #368's double-buffered `uint4` staging
+    /// for BF16 tiles with `BK > 64` (`routerWide`: 25.6 KB TG). Default off = 1017714's 12.8 KB
+    /// single-buffered staging. Same bits.
+    static let routerDbufEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ROUTER_DBUF"]?
+            .lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+    private static let routerDbufGuard = routerDbufEnabled ? "" : "&&(!U4||BK<=64)"
+    /// `DARKBLOOM_INKLING2_PREFILL_ROUTER_F4=1` turns on #368's `float4` `routerSelect` lane mapping
+    /// (`e = 4 lane + j`). Default off = 1017714's strided `e = lane + 32 j` scalar loads. Same bits.
+    static let routerSelectF4Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ROUTER_F4"]?
+            .lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+    private static let routerSelectF4Expr = routerSelectF4Enabled ? "(EPL==4)" : "false"
+
     /// Tiled exact FP32 matmul supporting both BF16 and FP32 `x`/`w` (`XT`, `WT`):
     /// `routerWide` (`RN==1, BK==128, RM==2`) uses double-buffered overlapped `uint4` TG
     /// staging with native `bfloat4` inline FMAs (halves barriers, 0 B spill, 0-ULP exact).
@@ -186,7 +204,7 @@ constexpr bool U4=(metal::is_same<XT,bfloat>::value&&metal::is_same<WT,bfloat>::
 constexpr int WSTR_R1=U4?(BK+8):(((BK/4)%2==0)?(BK+4):BK);
 constexpr int TG_R1=BM*BK*int(sizeof(XT))+BN*WSTR_R1*int(sizeof(WT));
 if constexpr (RN==1 && BK>=4 && (BK%4==0) && TG_R1<=32768) {
-constexpr int DBUF=(TG_R1*2<=32768)?2:1;
+constexpr int DBUF=(TG_R1*2<=32768\#(routerDbufGuard))?2:1;
 const bool kVec=U4
     ? (((K&7)==0)&&((reinterpret_cast<ulong>(x)&15ul)==0ul)&&((reinterpret_cast<ulong>(w)&15ul)==0ul))
     : (((K&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<XT,4>)-1ul))==0ul)&&((reinterpret_cast<ulong>(w)&(sizeof(vec<WT,4>)-1ul))==0ul));
@@ -343,7 +361,7 @@ _Pragma("clang loop unroll(full)") for (int j=0; j<RN; ++j) { const int gn=n0+tx
         outputNames: ["indices", "weights"],
         source: #"""
 constexpr int EPL=E/32;
-constexpr bool F4=(EPL==4);
+constexpr bool F4=\#(routerSelectF4Expr);
 const int row=int(threadgroup_position_in_grid.x)*NSG+int(simdgroup_index_in_threadgroup);
 if (row>=logits_shape[0]) return;
 const int lane=int(thread_index_in_simdgroup);

@@ -26,13 +26,36 @@ enum Inkling2StageFusion {
     static let convPrefillStreamEnabled: Bool = envFlag("DARKBLOOM_INKLING2_CONV_PREFILL_STREAM")
     static let convPrefillTile = {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_BT"]
-            .flatMap(Int.init) ?? 32
-        return (1 ... 32).contains(value) ? value : 32
+            .flatMap(Int.init) ?? 8
+        return (1 ... 32).contains(value) ? value : 8
     }()
+    /// `DARKBLOOM_INKLING2_CONV_PREFILL_TG` (32, 64, ..., 1024): prompt conv threadgroup width.
+    /// Default 64 = 1017714; #368 used 32. Same bits either way.
+    static let convPrefillThreads: Int = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_TG"]
+            .flatMap(Int.init) ?? 64
+        return (32 ... 1024).contains(value) && value % 32 == 0 ? value : 64
+    }()
+    /// `DARKBLOOM_INKLING2_CONV_PREFILL_PAIR=1` turns on #368's paired-lane `uint4` BF16 conv
+    /// loads and stores. Default off = 1017714's per-lane `vec4` access. Same bits.
+    static let convPrefillPairEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_PAIR"]?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+    private static let convPrefillPairExpr = convPrefillPairEnabled ? "true" : "false"
     /// `DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE=0` keeps `norm(x).asType(dtype)`.
     static let rmsNormCastFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE")
     /// `DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE=0` keeps separate `messageGate` + `rmsNormCast`.
     static let messageGateNormFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE")
+    /// `DARKBLOOM_INKLING2_RMSNORM_SIMDS18=1` uses #368's 18-simdgroup `rmsNormCast` /
+    /// `rmsNormCast3` threadgroups in prompt steps too. Default: prompt steps
+    /// (`Inkling2PrefillStep.active`) take 1017714's 9 simdgroups, and decode / verify keeps #368's 18.
+    /// Same bits either way.
+    static let rmsNormSimds18Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_RMSNORM_SIMDS18"]?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+    static var rmsNormSimds18: Bool { rmsNormSimds18Enabled || !Inkling2PrefillStep.active }
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -94,7 +117,7 @@ enum Inkling2StageFusion {
         ]
         if convPrefillStreamEnabled, l >= 16, c >= 8, c % 4 == 0, kernel <= 8 {
             let bt = convPrefillTile
-            let threads = 32
+            let threads = convPrefillThreads
             let chunks = (l + bt - 1) / bt
             let key = Key(
                 kind: 3, types: [x.dtype, module.weight.dtype, other.dtype, outputType],
@@ -141,7 +164,7 @@ enum Inkling2StageFusion {
             let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
             if b * l > 0, c > 1024, c <= 4096, c % 128 == 0, w.dim(0) == c {
                 let ng = c / 128
-                let simds = (ng <= 18) ? ng : ((ng % 9 == 0 && ng <= 36) ? 9 : 8)
+                let simds = (rmsNormSimds18 && ng <= 18) ? ng : ((ng % 9 == 0 && ng <= 36) ? 9 : (ng <= 8 ? ng : 8))
                 let tg = simds * 32
                 let (epsB, invB) = (bits(norm.eps), bits(Float(1.0 / Double(c))))
                 let key = Key(kind: 4, types: [x.dtype, w.dtype, dtype], values: [b, l, c, epsB, simds])
@@ -304,7 +327,7 @@ enum Inkling2StageFusion {
         let rows = messages.dim(1), hidden = messages.dim(3)
         guard rows >= 32, hidden > 1024, hidden <= 4096, hidden % 128 == 0 else { return nil }
         let ng = hidden / 128
-        let simds = (ng <= 18) ? ng : ((ng % 9 == 0 && ng <= 36) ? 9 : 8)
+        let simds = (rmsNormSimds18 && ng <= 18) ? ng : ((ng % 9 == 0 && ng <= 36) ? 9 : (ng <= 8 ? ng : 8))
         guard ng % simds == 0 else { return nil }
         let hView: MLXArray
         if sharedH {
@@ -453,7 +476,7 @@ enum Inkling2StageFusion {
         }
         let tmp = s1Launch([gv0, gv1, gv2, wf0, wg0, wf1, wg1, wf2, wg2, hView, f.s0, f.s1, f.inv0, f.inv1, f.weights])
         let (epsB, invB) = (bits(eps), bits(Float(1.0 / Double(hidden))))
-        let simds = 18
+        let simds = rmsNormSimds18 ? 18 : 9
         let s2Key = Key(kind: 8, types: [w0.dtype, dtype], values: [rows, hidden, epsB, simds])
         let s2Launch = launches.launch(s2Key) {
             rmsNormCast3Kernel.prepare(
@@ -586,8 +609,8 @@ if (b>=B) return;
 const int t0=chunk*BT, tEnd=min(L,t0+BT); constexpr int HM=K-1; const float div=as_type<float>(DIV);
 // Four channels per lane. A multiple of eight keeps both lanes of each pair active.
 const bool first=(thread_index_in_simdgroup & 1u)==0;
-const bool pairX=metal::is_same_v<T,bfloat> && (C & 7)==0 && (reinterpret_cast<ulong>(x)&15ul)==0ul;
-const bool pairY=metal::is_same_v<Y,bfloat> && (C & 7)==0 && (reinterpret_cast<ulong>(y)&15ul)==0ul;
+const bool pairX=\#(convPrefillPairExpr) && metal::is_same_v<T,bfloat> && (C & 7)==0 && (reinterpret_cast<ulong>(x)&15ul)==0ul;
+const bool pairY=\#(convPrefillPairExpr) && metal::is_same_v<Y,bfloat> && (C & 7)==0 && (reinterpret_cast<ulong>(y)&15ul)==0ul;
 float4 tap[K];
 if (K==4 && ((reinterpret_cast<ulong>(taps)&(sizeof(vec<TW,4>)-1ul))==0ul)) {
 const vec<TW,4> t0v=*(const device vec<TW,4>*)(taps+(c0+0)*4), t1v=*(const device vec<TW,4>*)(taps+(c0+1)*4);
