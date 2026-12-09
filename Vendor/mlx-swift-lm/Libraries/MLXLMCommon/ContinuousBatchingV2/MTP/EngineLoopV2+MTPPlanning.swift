@@ -1,3 +1,4 @@
+// Derived from submission d56c4615-c593-432f-b60b-52882bb930c8's EngineLoopV2+MTPPlanning.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // EngineLoopV2+MTPPlanning.swift
 //
 // MTP row eligibility and step-global scheduler planning.
@@ -234,7 +235,7 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
-            let extK = Self.mtpLookupExtendK
+            let extK = Self.mtpEffectiveLookupExtendK(driver: mtp)
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
@@ -254,13 +255,13 @@ extension EngineLoopV2 {
                 capacity?.hasHeadroom(
                     additionalTokens: rec.capacityTokensForChunk(
                         start: rec.numComputedTokens, count: 1 + extK)) ?? true,
-                let proposal = Self.mtpPromptLookup(
-                    rec.tokens, carry: carry.token, minK: depth, maxK: extK,
-                    requestID: rec.id.raw)
+                let proposal = Self.mtpGuardedPromptLookup(
+                    id: rec.id, confirmed: rec.tokens, carry: carry.token, minK: depth, maxK: extK,
+                    driver: mtp)
             {
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
-                    proposal: proposal)
+                    proposal: proposal, isExtended: proposal.count > depth)
                 return .round(k: proposal.count)
             }
             return .round(k: depth)
@@ -449,6 +450,11 @@ extension EngineLoopV2 {
                     verificationLimit: verificationLimit)
             }
             lower(to: adaptiveDepth, reason: "fast_adaptive")
+        }
+        if depth > 0, !decision.isExploration {
+            lower(
+                to: Self.mtpDecoupledDSparkDepth(driver: mtp, offered: depth),
+                reason: "dspark_max_depth")
         }
         if depth > 0 {
             let tailDepth: Int

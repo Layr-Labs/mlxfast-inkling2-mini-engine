@@ -1,3 +1,4 @@
+// Derived from submission d56c4615-c593-432f-b60b-52882bb930c8's CBv2MTPRoundDriver.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // CBv2MTPRoundDriver.swift
 //
 // ContinuousBatchingV2 — MTP (speculative decoding) round state.
@@ -179,6 +180,8 @@ final class CBv2MTPRoundInFlight {
         var logprobs: CBv2Logprobs.Gathered? = nil
         /// True when prompt lookup bypassed the drafter forward for this round.
         var skippedDrafter = false
+        /// True when prompt lookup extended this round past the active plan depth.
+        var isExtendedLookup = false
         /// True when the acceptance packet ends with 1 trailing int32 sibling-root-fork flag.
         var hasSiblingFlag = false
 
@@ -348,14 +351,32 @@ final class CBv2MTPRoundDriver {
     /// Qwen acceptance is request-owned; raw nonchained wall cost is shared
     /// only within a compatible decode-row bucket.
     private var requestAcceptance: [CBv2RequestID: CBv2MTPRequestAcceptanceState] = [:]
+    /// Per-request zero-sync Prompt-Lookup acceptance guard & diagnostic state.
+    struct PromptLookupRequestState {
+        var hits: Int = 0
+        var baseHits: Int = 0
+        var extHits: Int = 0
+        var drafted: Int = 0
+        var accepted: Int = 0
+        var extDrafted: Int = 0
+        var extAccepted: Int = 0
+        var zeroAccepts: Int = 0
+        var consecutiveZeros: Int = 0
+        var cooldownRemaining: Int = 0
+        var dsparkRounds: Int = 0
+    }
+
     /// Per-request zero-sync fast-adapting Beta-EWMA state (`usesFastAdaptiveDepth`).
     private var fastAdaptiveStates: [CBv2RequestID: CBv2MTPFastAdaptiveRequestState] = [:]
+    private var promptLookupStates: [CBv2RequestID: PromptLookupRequestState] = [:]
     private var rawCostEstimators: [Int: CBv2MTPRawCostEstimator] = [:]
 
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
     private(set) var roundMarks: [CBv2RequestID: Int] = [:]
     /// Plan-scoped cached prompt-lookup proposal chosen at planning time (when `EXTEND_K` is active).
-    private var plannedLookup: (id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int])?
+    private var plannedLookup: (
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int], isExtended: Bool
+    )?
     /// Plan-scoped: eligible rows without a valid carry — their decode step
     /// this plan is a SEED step (eager forwardWithHidden, hidden captured).
     private(set) var seedMarks: Set<CBv2RequestID> = []
@@ -730,16 +751,79 @@ final class CBv2MTPRoundDriver {
         guard !targetOnlyMediaRequests.contains(id) else { return }
         roundMarks[id] = k
     }
-    func storePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int]) {
-        plannedLookup = (id, tokensCount, carryToken, proposal)
+    func storePlannedLookup(
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int],
+        isExtended: Bool = false
+    ) {
+        plannedLookup = (id, tokensCount, carryToken, proposal, isExtended)
     }
-    func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> [Int]? {
+    func takePlannedLookup(
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int
+    ) -> (proposal: [Int], isExtended: Bool)? {
         guard let cached = plannedLookup,
             cached.id == id, cached.tokensCount == tokensCount,
             cached.carryToken == carryToken, cached.proposal.count == k
         else { return nil }
         plannedLookup = nil
-        return cached.proposal
+        return (cached.proposal, cached.isExtended)
+    }
+    func promptLookupState(for id: CBv2RequestID) -> PromptLookupRequestState {
+        promptLookupStates[id] ?? PromptLookupRequestState()
+    }
+    func observePromptLookupRound(
+        id: CBv2RequestID, drafted: Int, accepted: Int, skippedDrafter: Bool, isExtended: Bool
+    ) {
+        let guardMode = EngineLoopV2.mtpPromptLookupEnabled ? EngineLoopV2.mtpLookupGuardMode : 0
+        let trackDiag = EngineLoopV2.mtpLookupDiagEnabled
+        guard guardMode > 0 || trackDiag else { return }
+        var st = promptLookupStates[id] ?? PromptLookupRequestState()
+        if skippedDrafter {
+            st.hits += 1
+            st.drafted += drafted
+            st.accepted += accepted
+            if isExtended {
+                st.extHits += 1
+                st.extDrafted += drafted
+                st.extAccepted += accepted
+            } else {
+                st.baseHits += 1
+            }
+            if accepted == 0 {
+                st.zeroAccepts += 1
+                st.consecutiveZeros += 1
+                if guardMode == 1
+                    && (st.consecutiveZeros >= 2
+                        || (st.hits >= 2 && st.accepted * 10 < st.drafted * 3))
+                {
+                    st.cooldownRemaining = 32
+                }
+            } else {
+                st.consecutiveZeros = 0
+                if guardMode == 1 && st.hits >= 3 && st.accepted * 10 < st.drafted * 3 {
+                    st.cooldownRemaining = 24
+                }
+            }
+        } else {
+            st.dsparkRounds += 1
+            if st.cooldownRemaining > 0 {
+                st.cooldownRemaining -= 1
+            }
+        }
+        promptLookupStates[id] = st
+    }
+    private func emitPromptLookupDiagIfNeeded(_ st: PromptLookupRequestState) {
+        guard EngineLoopV2.mtpLookupDiagEnabled, (st.hits > 0 || st.dsparkRounds > 0) else { return }
+        let pct = st.drafted > 0 ? (100.0 * Double(st.accepted) / Double(st.drafted)) : 0.0
+        let extPct = st.extDrafted > 0 ? (100.0 * Double(st.extAccepted) / Double(st.extDrafted)) : 0.0
+        let line = String(
+            format: "[PL guard=%d minN=%d..%d extMinN=%d extK=%d] dspark=%d plHits=%d(base=%d ext=%d) plAcc=%d/%d(%.1f%%) extAcc=%d/%d(%.1f%%) zero=%d\n",
+            EngineLoopV2.mtpLookupGuardMode,
+            EngineLoopV2.mtpLookupMinN, EngineLoopV2.mtpLookupMaxN,
+            EngineLoopV2.mtpLookupExtendMinN,
+            EngineLoopV2.mtpEffectiveLookupExtendK(driver: self),
+            st.dsparkRounds, st.hits, st.baseHits, st.extHits,
+            st.accepted, st.drafted, pct, st.extAccepted, st.extDrafted, extPct, st.zeroAccepts)
+        FileHandle.standardError.write(Data(line.utf8))
     }
     func markSeed(_ id: CBv2RequestID) {
         guard !targetOnlyMediaRequests.contains(id) else { return }
@@ -1290,6 +1374,7 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
         fastAdaptiveStates.removeValue(forKey: id)
+        promptLookupStates.removeValue(forKey: id)
     }
 
     /// The request left the engine for good — ids are legally reusable, so
@@ -1305,6 +1390,10 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
         fastAdaptiveStates.removeValue(forKey: id)
+        if let st = promptLookupStates.removeValue(forKey: id) {
+            emitPromptLookupDiagIfNeeded(st)
+        }
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
     }
 
     /// Invalidate only adaptive stateless learning. Other live rows retain
@@ -1353,11 +1442,14 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.removeAll()
         requestAcceptance.removeAll(keepingCapacity: false)
         fastAdaptiveStates.removeAll(keepingCapacity: false)
+        for (_, st) in promptLookupStates { emitPromptLookupDiagIfNeeded(st) }
+        promptLookupStates.removeAll(keepingCapacity: false)
+        CBv2PromptSuffixStore.shared.removeAll()
     }
 
     var requestStateCountForTesting: Int {
         carries.count + assistantStates.count + requestAcceptance.count
-            + fastAdaptiveStates.count
+            + fastAdaptiveStates.count + promptLookupStates.count
             + roundMarks.count + seedMarks.count + pendingSeedCosts.count
             + (prelaunchedDraft != nil ? 1 : 0)
     }

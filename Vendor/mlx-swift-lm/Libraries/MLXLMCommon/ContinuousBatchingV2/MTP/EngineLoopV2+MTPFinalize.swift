@@ -1,3 +1,4 @@
+// Derived from submission d56c4615-c593-432f-b60b-52882bb930c8's EngineLoopV2+MTPFinalize.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // EngineLoopV2+MTPFinalize.swift
 //
 // Finalize-time target-authoritative acceptance, streaming, and KV rollback.
@@ -130,7 +131,7 @@ extension EngineLoopV2 {
             let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter
         else { return false }
         let limit = mtp.maximumAutomaticDepth(plannedDecodeRows: batch)
-        var nextDepth = min(fixedBaseDepth, limit)
+        var nextDepth = Self.mtpDecoupledDSparkDepth(driver: mtp, offered: min(fixedBaseDepth, limit))
         if mtp.usesFastAdaptiveDepth {
             nextDepth =
                 batch == 1
@@ -415,6 +416,9 @@ extension EngineLoopV2 {
                     mtp.observeFastAdaptiveAcceptance(
                         id: id, draftedDepth: k, acceptedDepth: observedAccepted,
                         endedByTruncation: acceptanceTruncated)
+                    mtp.observePromptLookupRound(
+                        id: id, drafted: k, accepted: observedAccepted,
+                        skippedDrafter: verify.skippedDrafter, isExtended: verify.isExtendedLookup)
                     let committedDraftCount = min(accepted, max(0, confirmed - 1))
                     let hiddenColumn =
                         (siblingBranch2 && confirmed == 2)
@@ -1202,6 +1206,9 @@ extension EngineLoopV2 {
                     acceptedDepth: observedAccepted,
                     endedByTruncation: acceptanceTruncated)
             }
+            mtp.observePromptLookupRound(
+                id: id, drafted: k, accepted: observedAccepted,
+                skippedDrafter: verify.skippedDrafter, isExtended: verify.isExtendedLookup)
 
             if let finishReason {
                 membershipChanged = true
@@ -1326,7 +1333,8 @@ extension EngineLoopV2 {
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
-        let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let nextDraftDepth = Self.mtpDecoupledDSparkDepth(driver: mtp, offered: baseDepth)
         guard nextDraftDepth > 0 else { return }
         let roots = speculator.speculateNextRound(
             targetTokens: targetTokens,
