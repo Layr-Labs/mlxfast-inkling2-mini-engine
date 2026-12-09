@@ -507,6 +507,9 @@ public final class Inkling2DSparkModel: Module {
     }()
     /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
     static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
+    /// Quantization bit-width for the DSpark q/k/v projections alone (`DARKBLOOM_INKLING2_DSPARK_QKV_BITS`: 4, 6, 8, or 16;
+    /// default 4). The output projection and the context k/v keep `dsparkAttnBits`. `6` restores the previous record's q/k/v.
+    static let dsparkQkvBits: Int = parseBitsEnv("DARKBLOOM_INKLING2_DSPARK_QKV_BITS", allowed: [4, 6, 8, 16], default: 4)
     /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
     static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
     /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 6).
@@ -3532,7 +3535,7 @@ public final class Inkling2DSparkModel: Module {
                 let guBits = Self.dsparkGateUpBits ?? mlpBits
                 let qkvW = concatenated(
                     [attn.qProj.weight, attn.kProj.weight, attn.vProj.weight], axis: 0)
-                let qkvQ = Self.quantizeWeight(qkvW, bits: attnBits, tiled: true)
+                let qkvQ = Self.quantizeWeight(qkvW, bits: Self.dsparkQkvBits, tiled: true)
                 let qOnlyQ: QuantizedLinearWeights? = nil
                 let kvOnlyQ: QuantizedLinearWeights? = nil
                 let oQ = Self.quantizeWeight(attn.oProj.weight, bits: attnBits, tiled: !isLast)
