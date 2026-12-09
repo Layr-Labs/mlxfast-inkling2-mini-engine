@@ -3837,6 +3837,7 @@ extension Inkling2Kernels {
         }
         Inkling2Diagnostics.routerIndices?(indices); Inkling2Diagnostics.routerSelection?(selection)
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
+        let postMLPGated = b == 1 && capture && convKernel == 4 && (2 ... 8).contains(l)
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil
         // Capture verify visits: let the NVFP4 down launch fold in the 1D capture post-MLP.
@@ -3851,7 +3852,7 @@ extension Inkling2Kernels {
                 rows: l, writeRT: writeRT, referenceRounding: referenceRounding)
             : nil
         guard let expertOutputs = Self.$fusedPostRequest.withValue(fusedPost, operation: {
-            expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
+            expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap, skipDeadZero: postMLPGated)
         })
         else { preconditionFailure("Inkling2 fused layer: experts not covered") }
 
