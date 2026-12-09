@@ -1112,7 +1112,10 @@ enum Inkling2PagedAttentionMetal {
             const int base = info[1];
             const int window = info[3];
             const int qpos = qstart + i;
-            const int lo = ink2::lowest_key(qpos, base, window);
+            // The sibling's window starts at its logical position, but its own
+            // key is written at its physical position.
+            const int logical_qpos = qpos - int(SIBLING_TILE && L == 3 && i == 2 && info[7] != 0);
+            const int lo = ink2::lowest_key(logical_qpos, base, window);
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             float m = -FLT_MAX;
             float l = 0.0f;
@@ -2151,7 +2154,7 @@ enum Inkling2PagedAttentionMetal {
             if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 
             if ((int)sg < pairs) {
-                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos / PTOK - sg_lo / PTOK + 1;
+                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos_hi / PTOK - sg_lo / PTOK + 1;
                 const size_t s0 = (size_t)sg * maxparts + pbeg;
                 const int own_k = z - pbeg;
                 const float sink_val = float(sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]);
@@ -2400,7 +2403,7 @@ enum Inkling2PagedAttentionMetal {
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (h_idx == 0 && present && lo_row <= (p + 1) * PTOK - 1 && qpos_row >= p * PTOK) {
+                if (h_idx == 0 && present && lo_row <= (p + 1) * PTOK - 1 && qstart + qi_row >= p * PTOK) {
                     threadgroup const float* src = tg_pf + fc.y * (D + 2);
                     threadgroup float* rop = tg_ro + fc.y * D;
                     float ha, hb;
@@ -3042,4 +3045,23 @@ enum Inkling2PagedAttentionMetal {
             }
         """# + "\n" + fused8Epilogue.replacingOccurrences(
             of: "sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]", with: "tg_sk[sg]")
+            .replacingOccurrences(of: fused8OutStore, with: fusedPrepGatedOutStore)
+
+    private static let fused8OutStore =
+        "reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;"
+
+    /// `OGATE`: the oProj output gate applied once here, bit-exactly as `bytes_load_og_bf16`
+    /// (`bf16(float(bf16 attn) * ink2_sigmoid(float(gate)))`, gate = `prod[row, OGO + h * D + d]`).
+    private static let fusedPrepGatedOutStore = #"""
+                    if constexpr (OGATE) {
+                        const device T* gp = prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D + lane * E;
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < E; e++) {
+                            const float gv = float(gp[e]);
+                            const float gy = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
+                            ov[e] = T(float(ov[e]) * (gv < 0.0f ? gy : 1.0f - gy));
+                        }
+                    }
+
+        """# + fused8OutStore
 }

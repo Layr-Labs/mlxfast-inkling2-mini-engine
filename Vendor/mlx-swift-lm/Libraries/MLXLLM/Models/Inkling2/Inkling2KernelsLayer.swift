@@ -3460,6 +3460,16 @@ extension Inkling2Kernels {
         }
         let attended: MLXArray
         let convOut: MLXArray
+        var attPregated = false
+        let postAttnPrevEarly = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
+        // Pregate only when the fused oProj below is certain to take it (same predicate).
+        let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && engine != nil
+            && Inkling2Diagnostics.section == nil && convKernel == 4 && dtype == .bfloat16
+            && Inkling2BytesProjection.oProjPostAttnConvBank(
+                rows: rows, k: heads * headDim, products: products, offset: prep.go,
+                weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
+                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l) != nil
+            ? prep.go : nil
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
@@ -3467,13 +3477,17 @@ extension Inkling2Kernels {
             let fusedRes = engine.attendFusedPrep(
                 slot: slot, batch: b, queries: l, queryHeads: heads, kvHeads: kvHeads, headDim: headDim,
                 window: attention.window, scale: attention.scale, relativeProjection: relProj,
-                prep: Inkling2PagedAttention.FusedPrepInputs(
-                    products: products, queryScale: attention.queryClip.scale,
-                    relativeScale: attention.relativeClip.scale, keyStatic: prep.keyStatic,
-                    valueStatic: prep.valueStatic, convPrev: convSlot.conv, params: prep.attnPrepParams,
-                    ntot: ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
-                    kdo: prep.kdo, vdo: prep.vdo, isFull: isFull,
-                    referenceRounding: referenceRounding, capture: capture),
+                prep: {
+                    var fp = Inkling2PagedAttention.FusedPrepInputs(
+                        products: products, queryScale: attention.queryClip.scale,
+                        relativeScale: attention.relativeClip.scale, keyStatic: prep.keyStatic,
+                        valueStatic: prep.valueStatic, convPrev: convSlot.conv, params: prep.attnPrepParams,
+                        ntot: ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
+                        kdo: prep.kdo, vdo: prep.vdo, isFull: isFull,
+                        referenceRounding: referenceRounding, capture: capture)
+                    fp.gateOffset = pregateGO
+                    return fp
+                }(),
                 fallback: {
                     let prepared = runUnfusedPrep()
                     let relativeStates = prepared[3].reshaped(b, l, heads, rel)
@@ -3492,6 +3506,7 @@ extension Inkling2Kernels {
         {
             attended = fusedRes.output
             convOut = fusedRes.convState
+            attPregated = fusedRes.gated
         } else {
             let prepared = runUnfusedPrep()
             if engine == nil {
@@ -3514,7 +3529,7 @@ extension Inkling2Kernels {
 
         let width = heads * headDim, go = prep.go
         let flatAtt = attended.reshaped(rows, width)
-        let postAttnPrev = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
+        let postAttnPrev = postAttnPrevEarly
         let mlpGate = layer.controllers?.mlp, mlpEps = layer.mlpNorm.eps, router = layer.mlp.router
         let residual: MLXArray, postAttnState: MLXArray, mlpInput: MLXArray
         var mlpTail: [MLXArray]?
@@ -3533,7 +3548,8 @@ extension Inkling2Kernels {
                 boundary: layer.isBlockBoundary,
                 capture: capture,
                 referenceRounding: referenceRounding,
-                allowLiveRowsSkip: b == 1 && l > 1)
+                allowLiveRowsSkip: b == 1 && l > 1,
+                pregated: attPregated)
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
@@ -3586,6 +3602,7 @@ extension Inkling2Kernels {
                 mlpInput = plane(post[0], 0)
             }
         } else {
+            precondition(!attPregated, "Inkling2 fused layer: pregated attention without the fused oProj")
             let fusedProjected = rows == 1
                 ? prep.woSpec.flatMap {
                     transformedProduct(.outputGate(attended: flatAtt, products: products, offset: go),
