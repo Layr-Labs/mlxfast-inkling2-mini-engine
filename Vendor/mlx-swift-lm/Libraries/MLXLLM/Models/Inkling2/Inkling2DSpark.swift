@@ -2093,7 +2093,7 @@ public final class Inkling2DSparkModel: Module {
         """, header: metalHeader)
 
     private static let specPreambleMixBody = """
-        const bool sib = (K == 2) && (params_shape[0] > 4) && (params[4] != 0);
+        const bool sib = (K == 2) && (sibFlag[0] != 0);
         const bool isM = (tg >= 3u * uint(N));
         uint row;
         if (isM) {
@@ -2133,7 +2133,7 @@ public final class Inkling2DSparkModel: Module {
     /// Fused post-verify speculation preamble + 4-way feature mix & RMSNorm (fallback when embed params absent).
     private static let specPreambleMixAll4Kernel = MLXFast.metalKernel(
         name: "inkling2_dspark_spec_preamble_mix_all4",
-        inputNames: ["targets", "drafts", "params", "features", "fuseAlpha", "weightsAll"],
+        inputNames: ["targets", "drafts", "params", "sibFlag", "features", "fuseAlpha", "weightsAll"],
         outputNames: ["ctxAll", "markovFeat", "seedToken", "position", "meta0", "meta1", "meta2"],
         source: """
         constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
@@ -2145,7 +2145,7 @@ public final class Inkling2DSparkModel: Module {
     /// + layer-0 block init (eliminates 3 serial dispatches; separate kernel so embed buffers are always device-space).
     private static let specPreambleMixAll4EmbedKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_spec_preamble_mix_all4_embed",
-        inputNames: ["targets", "drafts", "params", "features", "fuseAlpha", "weightsAll", "embedWeight", "embedNormW", "maskEmbed", "inputNormW"],
+        inputNames: ["targets", "drafts", "params", "sibFlag", "features", "fuseAlpha", "weightsAll", "embedWeight", "embedNormW", "maskEmbed", "inputNormW"],
         outputNames: ["ctxAll", "markovFeat", "seedToken", "position", "meta0", "meta1", "meta2", "blockNormed", "blockResidual"],
         source: """
         constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
@@ -2157,7 +2157,7 @@ public final class Inkling2DSparkModel: Module {
             const device uint4* inW4 = (const device uint4*)inputNormW;
             float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f); float ss = 0.0f;
             if (pos == 0u) {
-                const bool sib = (K == 2) && (params_shape[0] > 4) && (params[4] != 0);
+                const bool sib = (K == 2) && (sibFlag[0] != 0);
                 int col = 0;
                 if (sib) {
                     if (drafts[0] == targets[0]) col = 1;
@@ -4449,11 +4449,8 @@ public final class Inkling2DSparkModel: Module {
         blockInit: (h: MLXArray, residual: MLXArray)?
     ) {
         let c = configuration, n = k + 1, eb = Int(eps.bitPattern), block = c.blockSize
-        let baseParams = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
-        let params: MLXArray =
-            (k == 2 && siblingFlag != nil)
-            ? concatenated([baseParams, siblingFlag!.asType(.int32).reshaped([1])], axis: 0)
-            : MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2), 0], [5])
+        let params = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
+        let sibBuf: MLXArray = (k == 2 && siblingFlag != nil) ? siblingFlag!.asType(.int32).reshaped([1]) : Self.dummyI32
         let locMask = (c.isLocal(layer: 0) ? 1 : 0) | (c.isLocal(layer: 1) ? 2 : 0) | (c.isLocal(layer: 2) ? 4 : 0)
         let epValid: (weight: MLXArray, normWeight: MLXArray, eps: Float)? = {
             guard let ep = embedParams, ep.weight.ndim == 2, ep.weight.dim(1) == c.hiddenSize,
@@ -4472,7 +4469,7 @@ public final class Inkling2DSparkModel: Module {
                 (c.featureCount << 8) | (block << 4) | (embF32 ? 8 : 0) | locMask,
                 c.hiddenSize, eb ^ (embEps &* 31),
                 [
-                    targets, drafts, params, features, fuseAlpha!, featureNormAll!,
+                    targets, drafts, params, sibBuf, features, fuseAlpha!, featureNormAll!,
                     ep.weight, ep.normWeight, maskEmbedding, layers[0].inputNorm.weight,
                 ]
             ) {
@@ -4494,7 +4491,7 @@ public final class Inkling2DSparkModel: Module {
         } else {
             pre = Self.runCached(
                 20, (k << 16) | c.slidingWindowSize, (c.featureCount << 4) | locMask, c.hiddenSize, eb,
-                [targets, drafts, params, features, fuseAlpha!, featureNormAll!]
+                [targets, drafts, params, sibBuf, features, fuseAlpha!, featureNormAll!]
             ) {
                 Self.specPreambleMixAll4Kernel.prepare(
                     template: [

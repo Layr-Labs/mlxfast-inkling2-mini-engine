@@ -56,6 +56,10 @@ final class Inkling2DecoderLayer: Module {
     /// projections and message gates.
     func prepareForInference() {
         attention.prepareDecodeProjections()
+        if let controllers {
+            Inkling2PrefillGEMM.warmBatchedDown3(
+                w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down)
+        }
         for gate in controllers?.gates ?? [] { gate.prepareFusedGates() }
     }
 
@@ -201,16 +205,35 @@ final class Inkling2DecoderLayer: Module {
                     let mixedFull, Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
                     let gi3 = Inkling2GateInput.normalized3Factored(
                         h: mixedFull, sharedH: false, messages: factoredMessages,
-                        dtype: controllers.query.down.dtype),
-                    let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
-                        Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
-                        Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
-                        Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down),
+                        dtype: controllers.query.down.dtype)
+                {
+                    let (g0, g1, g2): (MLXArray, MLXArray, MLXArray) =
+                        (!Inkling2RowExact.invariantPrefill
+                            ? Inkling2PrefillGEMM.batchedDown3(
+                                gi3.0, gi3.1, gi3.2,
+                                w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down)
+                            : nil)
+                        ?? (
+                            Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
+                            Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
+                            Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down)
+                        )
+                    if let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
+                        g0, g1, g2,
                         gates: (controllers.query, controllers.key, controllers.value),
                         h: mixedFull, sharedH: false, messages: factoredMessages,
                         norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
-                {
-                    (queryInput, keyInput, valueInput) = fused3
+                    {
+                        (queryInput, keyInput, valueInput) = fused3
+                    } else if let mq = message(0), let mk = message(1), let mv = message(2) {
+                        queryInput = runGateNorm(controllers.query, queryNorm!, h: q, m: mq, precomputedG: g0)
+                        keyInput = runGateNorm(controllers.key, keyNorm!, h: k, m: mk, precomputedG: g1)
+                        valueInput = runGateNorm(controllers.value, valueNorm!, h: v, m: mv, precomputedG: g2)
+                    } else {
+                        queryInput = Inkling2StageFusion.rmsNormCast(queryNorm!, q, dtype: dtype)
+                        keyInput = Inkling2StageFusion.rmsNormCast(keyNorm!, k, dtype: dtype)
+                        valueInput = Inkling2StageFusion.rmsNormCast(valueNorm!, v, dtype: dtype)
+                    }
                 } else if let controllers, let messages = fullMessages() {
                     let gi3: (MLXArray, MLXArray, MLXArray)? =
                         (!Inkling2RowExact.active && mixedFull != nil)
@@ -221,9 +244,17 @@ final class Inkling2DecoderLayer: Module {
                     if let gi3, let mixedFull, Inkling2StageFusion.active,
                         Inkling2StageFusion.messageGateNormFuseEnabled
                     {
-                        let g0 = Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down)
-                        let g1 = Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down)
-                        let g2 = Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down)
+                        let (g0, g1, g2): (MLXArray, MLXArray, MLXArray) =
+                            (!Inkling2RowExact.invariantPrefill
+                                ? Inkling2PrefillGEMM.batchedDown3(
+                                    gi3.0, gi3.1, gi3.2,
+                                    w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down)
+                                : nil)
+                            ?? (
+                                Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
+                                Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
+                                Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down)
+                            )
                         if let fused3 = Inkling2StageFusion.messageGateNormCast3(
                             g0, g1, g2,
                             gates: (controllers.query, controllers.key, controllers.value),
@@ -268,16 +299,35 @@ final class Inkling2DecoderLayer: Module {
                 x.dtype == .float32, Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
                 let gi3 = Inkling2GateInput.normalized3Factored(
                     h: x, sharedH: true, messages: factoredMessages,
-                    dtype: controllers.query.down.dtype),
-                let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
-                    Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
-                    Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
-                    Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down),
+                    dtype: controllers.query.down.dtype)
+            {
+                let (g0, g1, g2): (MLXArray, MLXArray, MLXArray) =
+                    (!Inkling2RowExact.invariantPrefill
+                        ? Inkling2PrefillGEMM.batchedDown3(
+                            gi3.0, gi3.1, gi3.2,
+                            w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down)
+                        : nil)
+                    ?? (
+                        Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
+                        Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
+                        Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down)
+                    )
+                if let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
+                    g0, g1, g2,
                     gates: (controllers.query, controllers.key, controllers.value),
                     h: x, sharedH: true, messages: factoredMessages,
                     norms: (norm, norm, norm), dtype: dtype)
-            {
-                (queryInput, keyInput, valueInput) = fused3
+                {
+                    (queryInput, keyInput, valueInput) = fused3
+                } else if let mq = message(0), let mk = message(1), let mv = message(2) {
+                    queryInput = runGateNorm(controllers.query, norm, h: x, m: mq, precomputedG: g0)
+                    keyInput = runGateNorm(controllers.key, norm, h: x, m: mk, precomputedG: g1)
+                    valueInput = runGateNorm(controllers.value, norm, h: x, m: mv, precomputedG: g2)
+                } else {
+                    queryInput = Inkling2StageFusion.rmsNormCast(norm, x, dtype: dtype)
+                    keyInput = queryInput
+                    valueInput = queryInput
+                }
             } else if let controllers, let messages = fullMessages() {
                 let gi3: (MLXArray, MLXArray, MLXArray)? =
                     (!Inkling2RowExact.active && x.dtype == .float32)
@@ -286,9 +336,17 @@ final class Inkling2DecoderLayer: Module {
                         dtype: controllers.query.down.dtype)
                     : nil
                 if let gi3, Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled {
-                    let g0 = Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down)
-                    let g1 = Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down)
-                    let g2 = Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down)
+                    let (g0, g1, g2): (MLXArray, MLXArray, MLXArray) =
+                        (!Inkling2RowExact.invariantPrefill
+                            ? Inkling2PrefillGEMM.batchedDown3(
+                                gi3.0, gi3.1, gi3.2,
+                                w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down)
+                            : nil)
+                        ?? (
+                            Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
+                            Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
+                            Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down)
+                        )
                     if let fused3 = Inkling2StageFusion.messageGateNormCast3(
                         g0, g1, g2,
                         gates: (controllers.query, controllers.key, controllers.value),

@@ -677,6 +677,22 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                                 acc[t][r] = fma(sc, dot(float4(w0), xv0[r]) + dot(float4(w1), xv1[r]), acc[t][r]);
                             }
                         }
+                    } else if constexpr (RC == 3 && P2) {
+                        const uint4 xu0 = x4[idx], xu1 = x4[size_t(CW) + idx], xu2 = x4[size_t(2 * CW) + idx];
+                        #pragma unroll
+                        for (int t = 0; t < 4; t++) {
+                            const uint u = us[t];
+                            const float sc = INK2_S4_LUT[(sws[t] >> gShift) & 15u];
+                            const half4 w0 = half4(as_type<half2>(INK2_LM16_P2[u & 255u]), as_type<half2>(INK2_LM16_P2[(u >> 8) & 255u]));
+                            const half4 w1 = half4(as_type<half2>(INK2_LM16_P2[(u >> 16) & 255u]), as_type<half2>(INK2_LM16_P2[u >> 24]));
+                            float4 xv0, xv1;
+                            ink2_u4_bf16(xu0, xv0, xv1);
+                            acc[t][0] = fma(sc, dot(float4(w0), xv0) + dot(float4(w1), xv1), acc[t][0]);
+                            ink2_u4_bf16(xu1, xv0, xv1);
+                            acc[t][1] = fma(sc, dot(float4(w0), xv0) + dot(float4(w1), xv1), acc[t][1]);
+                            ink2_u4_bf16(xu2, xv0, xv1);
+                            acc[t][2] = fma(sc, dot(float4(w0), xv0) + dot(float4(w1), xv1), acc[t][2]);
+                        }
                     } else {
                         #pragma unroll
                         for (int t = 0; t < 4; t++) {
