@@ -76,28 +76,50 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             preconditionFailure("Inkling2 slot \(slot): the paged kernel needs a PagedLayerCache")
         }
         let (b, l) = (inputs.queries.dim(0), inputs.queries.dim(2))
+        let kvL = inputs.keys.dim(2)
+        let tailOnly = l < kvL
         let width = inputs.queries.dim(1) * inputs.queries.dim(3)
+        let attendKeysHead: MLXArray
+        let attendValuesHead: MLXArray
+        if tailOnly {
+            let prefixL = kvL - l
+            let kPrefix = inputs.keys[0..., 0..., 0 ..< prefixL, 0...]
+            let vPrefix = inputs.values[0..., 0..., 0 ..< prefixL, 0...]
+            guard paged.attendWithModelKernel(
+                keys: kPrefix, values: vPrefix, fusedWriteTokens: 0, bucketing: nil
+            ) { pages in
+                (MLXArray(Int32(0)), pages.writeFence)
+            } != nil else {
+                return MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+            }
+            attendKeysHead = inputs.keys[0..., 0..., prefixL..., 0...]
+            attendValuesHead = inputs.values[0..., 0..., prefixL..., 0...]
+        } else {
+            attendKeysHead = inputs.keys
+            attendValuesHead = inputs.values
+        }
         // The call site builds head-major views of token-major tensors;
         // transposing back gives the original buffers, with no copy.
         let queries = inputs.queries.transposed(0, 2, 1, 3)
-        let keys = inputs.keys.transposed(0, 2, 1, 3)
-        let values = inputs.values.transposed(0, 2, 1, 3)
+        let keys = attendKeysHead.transposed(0, 2, 1, 3)
+        let values = attendValuesHead.transposed(0, 2, 1, 3)
         let sinks = inputs.sinks.transposed(0, 2, 1)
+        let effectivePrefill = inputs.isPrefill && !tailOnly
         // A prompt chunk writes through the cache, so its kernel is known here.
         let prefillKernel =
             Self.kernel(
-                queries: l, prefill: inputs.isPrefill, writes: false, dtype: keys.dtype,
+                queries: l, prefill: effectivePrefill, writes: false, dtype: keys.dtype,
                 headDim: keys.dim(3), relativeWidth: inputs.relativeProjection.dim(0),
                 window: inputs.window) == .prefill
         let bucketing = bucketing
         let engine = paged.poolIdentity
         let output = paged.attendWithModelKernel(
-            keys: inputs.keys, values: inputs.values,
+            keys: attendKeysHead, values: attendValuesHead,
             // Prompt chunks keep the cache's write path so any chunk length can
             // take the prefill kernel (which reads only). Calls on the prefill
             // kernel (one threadgroup reads a row's pages) take no buckets: past
             // the binding limit they read a gathered copy.
-            fusedWriteTokens: inputs.isPrefill ? l : Inkling2PagedAttention.splitMaximumQueries,
+            fusedWriteTokens: effectivePrefill ? l : Inkling2PagedAttention.splitMaximumQueries,
             bucketing: prefillKernel ? nil : bucketing
         ) { pages in
             precondition(pages.window == inputs.window, "Inkling2 slot \(slot): window mismatch")
@@ -126,14 +148,14 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 sinks: sinks, cache: cache, plan: plan, write: pages.writesTokens,
                 layout: .tokenMajor,
                 kernel: Self.kernel(
-                    queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
+                    queries: l, prefill: effectivePrefill, writes: pages.writesTokens,
                     dtype: keys.dtype, headDim: keys.dim(3),
                     relativeWidth: inputs.relativeProjection.dim(0), window: pages.window),
                 // Bound (unlimited outside row-limited rounds) for every batch-1 window, so
                 // one pipeline serves both.
                 liveRows: Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
-                    && !inputs.isPrefill ? Inkling2RowSkip.rows : nil,
-                outputGate: inputs.outputGate)
+                    && !inputs.isPrefill && !tailOnly ? Inkling2RowSkip.rows : nil,
+                outputGate: tailOnly ? nil : inputs.outputGate)
             inputs.outputGateApplied?.value = result.outputGateApplied
             return (result.output, result.writeFence)
         }
