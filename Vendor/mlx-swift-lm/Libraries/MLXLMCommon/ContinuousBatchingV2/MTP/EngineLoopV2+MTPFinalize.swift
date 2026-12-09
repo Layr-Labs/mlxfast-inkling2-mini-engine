@@ -580,7 +580,7 @@ extension EngineLoopV2 {
                     let naturalAccepted = accepted
                     let emittedTokens = kept
 
-                    pendingMTPPostFinalize = { [self] in
+                    let commitRound = { [self] in
                         // Record the round audit strictly BEFORE delta emission so
                         // `roundJournal()` always covers every token a consumer drains.
                         mtp.recordRound(
@@ -618,6 +618,12 @@ extension EngineLoopV2 {
                                 committedRows: [id],
                                 committedTokenCount: confirmed)
                         }
+                    }
+                    if Self.mtpEarlyEmitEnabled {
+                        // Hand the committed tokens to the stream now; only bookkeeping
+                        // that no consumer reads waits for the next round's build.
+                        commitRound()
+                        pendingMTPPostFinalize = { [self] in
                         forwardShapes?.complete(
                             wallNanos: readbackDone >= wallStarted
                                 ? readbackDone - wallStarted : nil)
@@ -628,6 +634,21 @@ extension EngineLoopV2 {
                             computedTokens: confirmedComputed,
                             generatedTokens: confirmedGenerated,
                             now: config.clock.now())
+                        }
+                    } else {
+                        pendingMTPPostFinalize = { [self] in
+                            commitRound()
+                        forwardShapes?.complete(
+                            wallNanos: readbackDone >= wallStarted
+                                ? readbackDone - wallStarted : nil)
+                        releaseMTPHistoryEvents(historyArrays)
+                        refreshProgressLease(
+                            id: id,
+                            promptTokens: promptTokens,
+                            computedTokens: confirmedComputed,
+                            generatedTokens: confirmedGenerated,
+                            now: config.clock.now())
+                        }
                     }
                     deferredPostFinalize = true
                     return true
