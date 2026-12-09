@@ -567,7 +567,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         deinit { release() }
     }
 
-    final class State: CBv2MTPRequestState {
+    final class State: CBv2MTPVerificationCacheProviding {
         let owner: ObjectIdentifier
         /// Next round's draft built behind the in-flight verify (`speculateNextRound`);
         /// usable once `confirmedAccepted` is set.
@@ -595,7 +595,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var stagedInputCount = 0
         var released = false
         /// Feature rows [1, n, featureWidth] queued for the context, in order.
-        var pending: [MLXArray] = []
+        private var pending: [MLXArray] = []
+        private var pendingPrefix: (hidden: MLXArray, batchIndex: Int, count: Int)?
         /// The newest observed row; a round seed carries the same position.
         var frontier: MLXArray?
         var plan: Inkling2DSparkMarkovPlan?
@@ -617,9 +618,44 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var promptOnly = true
         var observedTokens: [MLXArray] = []
 
+        let verificationCache = CBv2MTPVerificationCache()
+
         init(owner: ObjectIdentifier) { self.owner = owner }
 
-        var pendingRows: Int { pending.reduce(0) { $0 + $1.dim(1) } }
+        var pendingRows: Int { pending.reduce(pendingPrefix?.count ?? 0) { $0 + $1.dim(1) } }
+        var hasPendingRows: Bool { pendingPrefix != nil || !pending.isEmpty }
+
+        func appendPending(_ hidden: MLXArray) { pending.append(hidden) }
+
+        func appendPendingPrefix(_ hidden: MLXArray, batchIndex: Int, count: Int) {
+            precondition(!hasPendingRows)
+            pendingPrefix = (hidden, batchIndex, count)
+        }
+
+        func popLastPending() {
+            if pending.popLast() == nil { pendingPrefix = nil }
+        }
+
+        func clearPending() {
+            pending.removeAll(keepingCapacity: true)
+            pendingPrefix = nil
+        }
+
+        func takePending() -> MLXArray? {
+            guard let rows = pendingConcatenated() else { return nil }
+            clearPending()
+            return rows
+        }
+
+        func pendingConcatenated() -> MLXArray? {
+            guard hasPendingRows else { return nil }
+            if let prefix = pendingPrefix {
+                let first = prefix.hidden[prefix.batchIndex ..< prefix.batchIndex + 1, 0 ..< prefix.count, 0...]
+                return pending.isEmpty ? first : concatenated([first] + pending, axis: 1)
+            }
+            return pending.count == 1 ? pending[0] : concatenated(pending, axis: 1)
+        }
+
         var hasPendingPrefillForCostAccounting: Bool {
             (paged == nil && contiguous == nil) || pendingRows > 8
         }
@@ -627,7 +663,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             var out: [MLXArray] = []
             if let p = paged { for c in p.caches { out.append(contentsOf: c.innerState()) } }
             if let c = contiguous { out.append(contentsOf: c.evalTargets) }
-            if !pending.isEmpty { out.append(contentsOf: pending) }
+            if let pendingPrefix { out.append(pendingPrefix.hidden) }
+            out.append(contentsOf: pending)
             if let f = frontier { out.append(f) }
             if let m = markovState { out.append(m) }
             if let h = blockHidden { out.append(h) }
@@ -739,8 +776,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             rows = rows[0..., 1..., 0...]
         }
         let count = rows.dim(1)
-        if let frontier = s.frontier { s.pending.append(frontier) }
-        if count > 1 { s.pending.append(rows[0..., 0 ..< (count - 1), 0...]) }
+        if let frontier = s.frontier { s.appendPending(frontier) }
+        if count > 1 { s.appendPending(rows[0..., 0 ..< (count - 1), 0...]) }
         s.frontier = rows[0..., (count - 1) ..< count, 0...]
         // Flush prompt context rows during prefill observation (> 8 rows) so Round 1 of timed
         // decode only projects the 1-row seed and does not disable zero-bubble draft pre-launch.
@@ -757,9 +794,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     @discardableResult
     private func flushContext(_ s: State) -> Bool {
         if let contiguous = s.contiguous {
-            guard !s.pending.isEmpty else { return false }
-            let rows = s.pending.count == 1 ? s.pending[0] : concatenated(s.pending, axis: 1)
-            s.pending.removeAll(keepingCapacity: true)
+            guard let rows = s.takePending() else { return false }
             let total = rows.dim(1)
             if contiguous.keys.isEmpty, contiguous.written == 0, total >= 32,
                 rows.dtype == .bfloat16, model.canUseFusedPrefillCtx3
@@ -793,9 +828,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             writeRestored(restored, into: s)
             s.restored = nil
         }
-        guard !s.pending.isEmpty else { return false }
-        let rows = s.pending.count == 1 ? s.pending[0] : concatenated(s.pending, axis: 1)
-        s.pending.removeAll(keepingCapacity: true)
+        guard let rows = s.takePending() else { return false }
         let total = rows.dim(1)
         for start in stride(from: 0, to: total, by: Self.contextChunk) {
             let end = min(start + Self.contextChunk, total)
@@ -829,7 +862,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if s.seedWritten {
             s.seedWritten = false
         } else {
-            s.pending.append(hidden)
+            s.appendPending(hidden)
         }
         ensureStorage(s)
         return flushContext(s)
@@ -974,7 +1007,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.prefixMayInstall = false
                 if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
                 s.frontier = nil
-                s.pending.removeAll(keepingCapacity: true)
+                s.clearPending()
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
                 let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
                 s.stagedInputCount = depth
@@ -1219,7 +1252,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 && committedTargetHidden.dim(2) == configuration.featureWidth)
         // Rows 0 ..< n are the anchor and accepted drafts; the next seed
         // carries row n.
-        if n > 0 { s.pending.append(committedTargetHidden) }
+        if n > 0 { s.appendPending(committedTargetHidden) }
         s.committedInputCount += confirmedInputTokens
         clearRound(s)
     }
@@ -1233,7 +1266,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.siblingFlag = nil
         guard s.stagedInputCount > 0 else { return }
         if s.stagedSeedPending {
-            _ = s.pending.popLast()
+            s.popLastPending()
         } else {
             s.seedWritten = true
         }
@@ -1261,7 +1294,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.contiguous?.release()
         s.contiguous = nil
         s.configuredBound = 0
-        s.pending = []
+        s.verificationCache.clear()
+        s.clearPending()
         s.frontier = nil
         s.restored = nil
         s.observedTokens = []
@@ -1316,7 +1350,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         guard Self.postVerifySpeculationEnabled, !benchmarkNullDrafts,
             let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
             s.speculation == nil, s.stagedInputCount >= k, k > 0,
-            s.pending.isEmpty, s.restored == nil, !s.seedWritten
+            !s.hasPendingRows, s.restored == nil, !s.seedWritten
         else { return [] }
         let c = configuration
         let n = k + 1
@@ -1541,6 +1575,39 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 }
 
 
+extension Inkling2DSparkDrafter: CBv2MTPHiddenPrefixFinalizing {
+    package func finalizeRoundWithHiddenPrefix(
+        requestState: any CBv2MTPRequestState, confirmedInputTokens: Int,
+        committedDraftTokens: MLXArray, targetHidden: MLXArray, batchIndex: Int
+    ) {
+        let s = state(requestState)
+        let count = committedDraftTokens.dim(1)
+        precondition(
+            s.stagedInputCount > 0 && count <= s.stagedInputCount
+                && confirmedInputTokens == 1 + count
+                && targetHidden.ndim == 3 && (0 ..< targetHidden.dim(0)).contains(batchIndex)
+                && targetHidden.dim(1) >= count && targetHidden.dim(2) == configuration.featureWidth)
+        if count > 0 {
+            if s.speculation?.confirmedAccepted == count, !s.hasPendingRows {
+                s.appendPendingPrefix(targetHidden, batchIndex: batchIndex, count: count)
+            } else {
+                s.appendPending(targetHidden[batchIndex ..< batchIndex + 1, 0 ..< count, 0...])
+            }
+        }
+        s.committedInputCount += confirmedInputTokens
+        clearRound(s)
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPNativePagedTargetProviding {
+    package var nativePagedVerificationTarget: (any CBv2RecurrentCaptureMTPForwardable)? {
+        guard let target = target as? Inkling2Model,
+            target.pagedAttentionCore is Inkling2KernelAttentionCore
+        else { return nil }
+        return target
+    }
+}
+
 extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
         guard Inkling2RowSkip.enabled else { return nil }
@@ -1586,7 +1653,7 @@ extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
             s.prefixMayInstall = false
             if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
             s.frontier = nil
-            s.pending.removeAll(keepingCapacity: true)
+            s.clearPending()
             s.stagedInputCount = depth
             s.stagedSeedPending = false
             return true
@@ -1602,7 +1669,7 @@ extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
             s.seedWritten = false
             s.stagedSeedPending = false
         } else {
-            s.pending.append(seedHidden)
+            s.appendPending(seedHidden)
             s.stagedSeedPending = true
         }
         s.stagedInputCount = depth

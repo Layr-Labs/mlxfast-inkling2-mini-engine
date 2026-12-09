@@ -52,6 +52,13 @@ enum Inkling2NVFP4Scales5 {
         return (bank.mode >= 4 ? mxSc3Enabled : enabled) ? bank : nil
     }
 
+    static func invalidate(scales: [MLXArray]) {
+        guard !scales.isEmpty else { return }
+        lock.withLock {
+            for scale in scales { banks.removeValue(forKey: ObjectIdentifier(scale)) }
+        }
+    }
+
     /// Encodes, verifies and registers one bank's scales outside `warm(_:)`
     /// (expert-kernel tests and benchmarks on synthetic banks).
     @discardableResult

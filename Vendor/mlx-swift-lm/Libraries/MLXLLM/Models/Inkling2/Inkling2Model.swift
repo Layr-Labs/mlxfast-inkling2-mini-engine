@@ -94,7 +94,47 @@ public final class Inkling2TextModel: Module {
     func prepareFusedLayers(dtype: DType) { _prepared.prepare(for: self, dtype: dtype) }
     func invalidateDecodeProjections() {
         _prepared.invalidate()
-        for layer in layers { layer.invalidatePreparedState() }
+        var weights: [MLXArray] = []
+        var halfWeights: [MLXArray] = []
+        var scales: [MLXArray] = []
+        weights.reserveCapacity(layers.count * 12)
+        halfWeights.reserveCapacity(layers.count * 9)
+        scales.reserveCapacity(layers.count * 2)
+        for layer in layers {
+            let a = layer.attention
+            weights.append(contentsOf: [
+                a.queryProjection.weight, a.relativeLinear.weight, a.sinkProjection.weight,
+                a.outputGate.weight, a.keyProjection.weight, a.valueProjection.weight,
+                a.outputProjection.weight,
+            ])
+            if let kc = a.keyConvolution as? Inkling2DynamicShortConvolution {
+                weights.append(kc.weightProjection)
+            }
+            if let vc = a.valueConvolution as? Inkling2DynamicShortConvolution {
+                weights.append(vc.weightProjection)
+            }
+            let rw = layer.mlp.router.weight
+            weights.append(rw)
+            halfWeights.append(rw)
+            if let c = layer.controllers {
+                weights.append(contentsOf: [c.query.down, c.key.down, c.value.down, c.mlp.down])
+                halfWeights.append(contentsOf: [
+                    c.query.forget, c.query.gain, c.key.forget, c.key.gain,
+                    c.value.forget, c.value.gain, c.mlp.forget, c.mlp.gain,
+                ])
+            }
+            if let q = layer.mlp.experts.gateUp as? Inkling2QuantizedExpertBank {
+                scales.append(q.scales)
+            }
+            if let q = layer.mlp.experts.down as? Inkling2QuantizedExpertBank {
+                scales.append(q.scales)
+            }
+            layer.invalidatePreparedState()
+        }
+        let evictedHalf = Inkling2Kernels.invalidateHalfCopies(weights: halfWeights)
+        Inkling2ExactFP32.invalidateExactWeights(halfWeights)
+        Inkling2BytesProjection.invalidate(weights: weights + evictedHalf)
+        Inkling2NVFP4Scales5.invalidate(scales: scales)
     }
 
     public override func update(
@@ -501,7 +541,6 @@ public final class Inkling2Model: Module, LLMModel {
                 _ = Inkling2ExactFP32.exactWeight(gate.gain)
             }
         }
-        model.prepareFusedLayers(dtype: activationDType)
         if Inkling2MoEPrefill.active, let first = model.layers.first,
             first.mlp.gateSoftcap.isFinite, first.mlp.gateSoftcap > 0,
             first.mlp.upSoftcap.isFinite, first.mlp.upSoftcap > 0
@@ -511,6 +550,7 @@ public final class Inkling2Model: Module, LLMModel {
         }
         Inkling2BytesProjection.warm(self)
         Inkling2NVFP4Scales5.warm(self)
+        model.prepareFusedLayers(dtype: activationDType)
     }
 
     /// A parameter update anywhere below drops the concatenated projections
@@ -519,6 +559,8 @@ public final class Inkling2Model: Module, LLMModel {
         parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
+        certifiedHead.invalidate()
+        Inkling2BytesProjection.invalidate(weights: [lmHead.weight])
         model.invalidateDecodeProjections()
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)

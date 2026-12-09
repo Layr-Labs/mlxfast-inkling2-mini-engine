@@ -451,6 +451,13 @@ weights[size_t(row)*TOPK+dst]=wt;
             return chosen
         }
 
+        func invalidate(_ weights: [MLXArray]) {
+            guard !weights.isEmpty else { return }
+            lock.withLock {
+                for w in weights { entries.removeValue(forKey: ObjectIdentifier(w)) }
+            }
+        }
+
         // Eight floats: keeps buffer in device address space (never constant).
         func routerParams(routeScale: Float) -> MLXArray {
             let bits = routeScale.bitPattern
@@ -465,6 +472,10 @@ weights[size_t(row)*TOPK+dst]=wt;
     }
 
     private static let exactWeights = ExactWeightCache()
+
+    static func invalidateExactWeights(_ weights: [MLXArray]) {
+        exactWeights.invalidate(weights)
+    }
 
     /// Returns a BF16 copy of `w` when `w` is an evaluated FP32 array whose
     /// values are exact in BF16; returns `w` unchanged otherwise (including

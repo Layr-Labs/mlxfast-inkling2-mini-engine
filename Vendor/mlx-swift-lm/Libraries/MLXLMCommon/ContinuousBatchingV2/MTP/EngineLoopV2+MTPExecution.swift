@@ -78,6 +78,74 @@ private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 }()
 
+package protocol CBv2MTPNativePagedTargetProviding: CBv2MTPDrafter {
+    var nativePagedVerificationTarget: (any CBv2RecurrentCaptureMTPForwardable)? { get }
+}
+
+package protocol CBv2MTPVerificationCacheProviding: CBv2MTPRequestState {
+    var verificationCache: CBv2MTPVerificationCache { get }
+}
+
+/// Cached views have the assistant state's lifetime and reuse the engine's
+/// own cache and row objects.
+package final class CBv2MTPVerificationCache {
+    private var sourceRows: [CBv2SequenceKV?] = []
+    private var storageRows: [CBv2SequenceKV] = []
+    private weak var bank: CBv2LayerCacheBank?
+    private var layerCaches: CBv2MTPVerificationLayerCaches?
+
+    package init() {}
+
+    func verificationStorageRows(_ source: [CBv2SequenceKV?]) -> [CBv2SequenceKV] {
+        if !cbv2SameArrayStorage(sourceRows, source) {
+            sourceRows = source
+            storageRows = source.compactMap { $0 }
+        }
+        return storageRows
+    }
+
+    func verificationLayerCaches(
+        bank: CBv2LayerCacheBank, attending: [any CBv2AttendingLayerCache]
+    ) -> CBv2MTPVerificationLayerCaches? {
+        if self.bank === bank { return layerCaches }
+        self.bank = bank
+        layerCaches = CBv2MTPVerificationLayerCaches(bank: bank, attending: attending)
+        return layerCaches
+    }
+
+    package func clear() {
+        sourceRows = []
+        storageRows = []
+        bank = nil
+        layerCaches = nil
+    }
+}
+
+package final class CBv2MTPVerificationLayerCaches: @unchecked Sendable {
+    @TaskLocal package static var current: CBv2MTPVerificationLayerCaches?
+
+    package let attending: [any CBv2AttendingLayerCache]
+    package let kv: [any KVCache]
+    package let paged: [PagedLayerCache]
+
+    init?(bank: CBv2LayerCacheBank, attending: [any CBv2AttendingLayerCache]) {
+        guard let kv = bank.kvCaches, kv.count == attending.count,
+            let paged = attending as? [PagedLayerCache], !paged.isEmpty
+        else { return nil }
+        self.attending = attending
+        self.kv = kv
+        self.paged = paged
+    }
+
+    package func matches(_ cache: [any KVCache]) -> Bool { cbv2SameArrayStorage(kv, cache) }
+}
+
+private func cbv2SameArrayStorage<Element>(_ lhs: [Element], _ rhs: [Element]) -> Bool {
+    lhs.count == rhs.count && lhs.withUnsafeBufferPointer { left in
+        rhs.withUnsafeBufferPointer { right in left.baseAddress == right.baseAddress }
+    }
+}
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -785,6 +853,13 @@ extension EngineLoopV2 {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EARLY_EMIT"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// Emit general-path committed tokens (e.g. final round) before KV/recurrent rollback
+    /// when no stop strings or logprobs are requested (`DARKBLOOM_INKLING2_FINAL_EMIT_FIRST`, default on).
+    static let mtpFinalEmitFirstEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FINAL_EMIT_FIRST"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     static let mtpLookupSkipDSparkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SKIP_DSPARK"]?
@@ -851,7 +926,7 @@ extension EngineLoopV2 {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
-        if mtpSAMLookupEnabled, minN >= 8, let rid = requestID {
+        if mtpSAMLookupEnabled, minN >= 4, let rid = requestID {
             return CBv2PromptSuffixStore.shared.lookup(
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
@@ -1038,10 +1113,13 @@ extension EngineLoopV2 {
             captured.reserveCapacity(2 * batch)
         }
 
-        for row in verifyRows {
-            let state = kvStates[row.rec.id]!
+        let verificationStorageRows = verifyRows.map { kvStates[$0.rec.id]! }
+        for (row, state) in zip(verifyRows, verificationStorageRows) {
             let carry = row.carry!
-            let storageRows = state.compactMap { $0 }
+            let assistantState = mtp.usesRequestStatefulDrafter
+                ? mtp.takeAssistantState(for: row.rec.id) : nil
+            let storageRows = (assistantState as? any CBv2MTPVerificationCacheProviding)?
+                .verificationCache.verificationStorageRows(state) ?? state.compactMap { $0 }
             if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
@@ -1071,9 +1149,7 @@ extension EngineLoopV2 {
             rowMetadata.append(
                 CBv2MTPRoundInFlight.VerifyRow(
                     id: row.rec.id, storageRows: storageRows,
-                    assistantState:
-                        mtp.usesRequestStatefulDrafter
-                        ? mtp.takeAssistantState(for: row.rec.id) : nil,
+                    assistantState: assistantState,
                     freeSpan: mtpFreeSpan(row.rec)))
             if let assistantState = rowMetadata.last?.assistantState,
                 mtp.drafter is any CBv2MTPRequestStatefulDrafter
@@ -1343,7 +1419,10 @@ extension EngineLoopV2 {
         let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
             try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                 try mtpBuildTargetVerification(
-                    columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+                    columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows,
+                    storageRows: verificationStorageRows,
+                    verificationCache: (rowMetadata.first?.assistantState as? any CBv2MTPVerificationCacheProviding)?
+                        .verificationCache, driver: mtp)
             }
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
@@ -1464,7 +1543,12 @@ extension EngineLoopV2 {
             }
             for row in storageRows { row.beginSpeculativeWrite() }
             let caches = eagerCaches(rowStates: [seqState])
-            let serializing = caches.compactMap { $0 as? CBv2MTPRectangularSerializing }
+            let nativeTarget = mtpNativePagedVerificationTarget(mtp)
+            let typedCaches = (cacheProvider as? CBv2LayerCacheBank).flatMap {
+                nativeTarget != nil ? CBv2MTPVerificationLayerCaches(bank: $0, attending: caches) : nil
+            }
+            let serializing = typedCaches == nil
+                ? caches.compactMap { $0 as? CBv2MTPRectangularSerializing } : []
             for c in serializing {
                 c.mtpSerializesRectangularAttention = true
                 c.mtpBatchesRectangularAttention = mtp.drafter.prefersBatchedRectangularAttention
@@ -1484,7 +1568,8 @@ extension EngineLoopV2 {
                 (depth == 2 || depth == 3 || depth == 4) ? Self.mtpLookupRowLimit : nil
             let output = CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                 CBv2CertifiedTokenRequest.$current.withValue(certified) {
-                    recurrentModel.forwardWithHiddenCaptured(
+                    mtpForwardCaptured(
+                        recurrentModel, nativeTarget: nativeTarget, verificationCaches: typedCaches,
                         tokens: tokens, caches: caches, recurrentState: [ev], positionIds: nil)
                 }
             }

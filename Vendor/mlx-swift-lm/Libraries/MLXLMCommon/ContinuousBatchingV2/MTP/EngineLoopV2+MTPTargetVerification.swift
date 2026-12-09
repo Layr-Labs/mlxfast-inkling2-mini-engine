@@ -6,6 +6,35 @@ import MLX
 
 extension EngineLoopV2 {
 
+    func mtpNativePagedVerificationTarget(_ mtp: CBv2MTPRoundDriver)
+        -> (any CBv2RecurrentCaptureMTPForwardable)?
+    {
+        guard mtp.model is CBv2SteppableLanguageModelAdapter,
+            let provider = mtp.drafter as? any CBv2MTPNativePagedTargetProviding,
+            let target = provider.nativePagedVerificationTarget,
+            mtp.model.mtpTargetIdentity == target.cbv2MTPTargetIdentity
+        else { return nil }
+        return target
+    }
+
+    func mtpForwardCaptured(
+        _ model: any CBv2RecurrentMTPSteppableModel,
+        nativeTarget: (any CBv2RecurrentCaptureMTPForwardable)?,
+        verificationCaches: CBv2MTPVerificationLayerCaches?,
+        tokens: MLXArray, caches: [any CBv2AttendingLayerCache],
+        recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?
+    ) -> (logits: MLXArray, lastHidden: MLXArray) {
+        if let nativeTarget, let verificationCaches {
+            return CBv2MTPVerificationLayerCaches.$current.withValue(verificationCaches) {
+                nativeTarget.cbv2ForwardWithHiddenCaptured(
+                    tokens, caches: verificationCaches.kv, recurrentState: recurrentState,
+                    positionIds: positionIds)
+            }
+        }
+        return model.forwardWithHiddenCaptured(
+            tokens: tokens, caches: caches, recurrentState: recurrentState, positionIds: positionIds)
+    }
+
     /// Serial mode is the chip-independent authority path: every column
     /// executes the same `[B, 1]` eager forward used by ordinary decode,
     /// while one surrounding speculative KV transaction defers commit until
@@ -38,6 +67,7 @@ extension EngineLoopV2 {
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
         columns: [MLXArray], draftBlock: MLXArray? = nil, rows: [CBv2MTPRowWork],
+        storageRows: [[CBv2SequenceKV?]], verificationCache: CBv2MTPVerificationCache?,
         driver mtp: CBv2MTPRoundDriver
     ) throws -> (
         scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
@@ -51,7 +81,18 @@ extension EngineLoopV2 {
     ) {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
         let verifyWidth = draftBlock.map { 1 + $0.dim(1) } ?? columns.count
-        let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
+        let caches = eagerCaches(rowStates: storageRows)
+        let nativeTarget = mtpNativePagedVerificationTarget(mtp)
+        let verificationLayerCaches: CBv2MTPVerificationLayerCaches? =
+            if nativeTarget != nil, let bank = cacheProvider as? CBv2LayerCacheBank {
+                if let verificationCache {
+                    verificationCache.verificationLayerCaches(bank: bank, attending: caches)
+                } else {
+                    CBv2MTPVerificationLayerCaches(bank: bank, attending: caches)
+                }
+            } else {
+                nil
+            }
         // Raw logits are retained only for grammar-verified rows; rows in an
         // opted-in free span are scored on the masked window below.
         let hasConstraints = rows.contains {
@@ -76,9 +117,7 @@ extension EngineLoopV2 {
         let diagnosticOffsets =
             logitDiagnostic == nil
             ? nil
-            : rows.map {
-                Self.positionOffset(kvStates[$0.rec.id]!)
-            }
+            : storageRows.map(Self.positionOffset)
 
         let recurrentModel =
             (mtp.model as? any CBv2RecurrentMTPSteppableModel).flatMap { model in
@@ -236,25 +275,10 @@ extension EngineLoopV2 {
             useRectangular = false
         }
 
-        // Rectangular verification obliges every layer cache in the bank to
-        // serialise its attention one query position at a time for the
-        // duration of the round. That capability is the opt-in marker
-        // `CBv2MTPRectangularSerializing` (Paged/PagedSeamContract.swift),
-        // NOT a concrete type: `CBv2LayerCache` conforms by extension, and a
-        // paged bank conforms only once `PagedLayerCache.updateAndAttend`
-        // grows the per-column loop (WS-3.4).
-        //
-        // This was `as? CBv2LayerCache` behind a `preconditionFailure`.
-        // `CBv2LayerCache` is `final` and `PagedLayerCache` is a SIBLING
-        // conformer of `CBv2AttendingLayerCache`, never a subclass, so that
-        // cast could not succeed for a paged bank — and `preconditionFailure`
-        // is a `fatalError`: daemon death, every co-resident model's
-        // in-flight requests lost, and not one line of telemetry. A bank that
-        // cannot serialise MUST degrade to the serial oracle above and MUST
-        // NOT trap (PagedSeamContract: "Callers MUST degrade to serial
-        // verification for a cache that does not conform, and MUST NOT trap").
+        // Generic cache attention needs per-column serialization on a rectangular
+        // call. A native paged target performs its own exact window attention.
         var serializingCaches: [CBv2MTPRectangularSerializing] = []
-        if useRectangular {
+        if useRectangular, verificationLayerCaches == nil {
             if let bank = cacheProvider as? CBv2LayerCacheBank,
                 let cached = bank.serializingCaches, cached.count == caches.count
             {
@@ -304,12 +328,19 @@ extension EngineLoopV2 {
                     }
                     let positionIds = CBv2PositionState.decodePositionIds(
                         states: rows.map(\.rec.request.positionState),
-                        cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) })
+                        cacheOffsets: storageRows.map(Self.positionOffset))
                     output = try withQwen4PositionScope(
                         ids: rows.map(\.rec.id), positionIds: positionIds
                     ) {
                         try checkedModelForward(phase: .mtpVerification) {
-                            recurrentModel.forwardWithHidden(
+                            if let nativeTarget, let verificationLayerCaches {
+                                return CBv2MTPVerificationLayerCaches.$current.withValue(verificationLayerCaches) {
+                                    nativeTarget.cbv2ForwardWithHidden(
+                                        column, caches: verificationLayerCaches.kv,
+                                        recurrentState: evaluations, positionIds: positionIds)
+                                }
+                            }
+                            return recurrentModel.forwardWithHidden(
                                 tokens: column, caches: caches, recurrentState: evaluations,
                                 positionIds: positionIds)
                         }
@@ -429,16 +460,17 @@ extension EngineLoopV2 {
                 }
                 let positionIds = CBv2PositionState.decodePositionIds(
                     states: rows.map(\.rec.request.positionState),
-                    cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
+                    cacheOffsets: storageRows.map(Self.positionOffset),
                     length: tokens.dim(1))
                 output = try withQwen4PositionScope(
                     ids: rows.map(\.rec.id), positionIds: positionIds
                 ) {
                     try CBv2CertifiedTokenRequest.$current.withValue(certified) {
                         try checkedModelForward(phase: .mtpVerification) {
-                            recurrentModel.forwardWithHiddenCaptured(
-                                tokens: tokens, caches: caches, recurrentState: evaluations,
-                                positionIds: positionIds)
+                            mtpForwardCaptured(
+                                recurrentModel, nativeTarget: nativeTarget,
+                                verificationCaches: verificationLayerCaches, tokens: tokens,
+                                caches: caches, recurrentState: evaluations, positionIds: positionIds)
                         }
                     }
                 }

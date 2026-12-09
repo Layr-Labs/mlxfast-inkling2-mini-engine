@@ -253,6 +253,7 @@ final class Inkling2Attention: Module {
     /// gemv, whose per-column K reduction does not depend on the matrix height
     /// (Inkling2ConcatenatedProjectionTests checks this per device).
     func prepareDecodeProjections() {
+        if Inkling2Fused.concatenatedProjections, decodeProjections != nil { return }
         _decodeProjections.clear()
         guard Inkling2Fused.concatenatedProjections else { return }
         let linears = [
