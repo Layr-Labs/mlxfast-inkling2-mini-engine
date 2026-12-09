@@ -18,6 +18,25 @@ import MLX
 /// on its own token row and expert, so outputs do not change with chunking or
 /// with the other tokens of the call. Not bit-equal to the sorted
 /// `gather_qmm` route, which folds the global scale into BF16 weights.
+/// `DARKBLOOM_INKLING2_PREFILL_OPT` (default `24`): 8=attnReg8, 16=attnOgateLut.
+/// `DARKBLOOM_INKLING2_PREFILL_FUSE` (default `1`): 1=postAttn+mlpMix.
+enum Inkling2PrefillOpt {
+    static let envMask: Int =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_OPT"]
+            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 24
+    @TaskLocal static var override: Int? = nil
+    static var mask: Int { override ?? envMask }
+    static var prefillAttnReg8: Bool { (mask & 8) != 0 }
+    static var prefillAttnOgateLut: Bool { (mask & 16) != 0 }
+
+    static let fuseEnvMask: Int =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_FUSE"]
+            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 1
+    @TaskLocal static var fuseOverride: Int? = nil
+    static var fuseMask: Int { fuseOverride ?? fuseEnvMask }
+    static var fusePostAttnMlp: Bool { (fuseMask & 1) != 0 }
+}
+
 enum Inkling2MoEPrefill {
     static func envFlag(_ name: String) -> Bool {
         let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
@@ -31,8 +50,11 @@ enum Inkling2MoEPrefill {
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
     static let packedSSMEnabled = (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_SSM"] ?? "1") == "1"
 
-    /// `DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX=0` falls back to TG-staged `gemmKernel`.
-    static let regNaxEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX")
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX=0` (or `DARKBLOOM_INKLING2_MOE_PREFILL_REG_NAX=0`)
+    /// falls back to TG-staged `gemmKernel`.
+    static let regNaxEnabled: Bool =
+        envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX")
+        && envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_REG_NAX")
     @TaskLocal static var regNaxOverride: Bool? = nil
     static var regNaxActive: Bool {
         active && (regNaxOverride ?? regNaxEnabled) && tileOverride == nil && envTile == nil && envDownTile == nil
@@ -2055,11 +2077,12 @@ using namespace mpp::tensor_ops;
 
 template <typename T> using strip_as_t = metal::remove_addrspace_t<T>;
 
-constant bfloat E2M1_BF[16] = {
+__attribute__((unused)) constant bfloat E2M1_BF[16] = {
     0.0bf, 0.5bf, 1.0bf, 1.5bf, 2.0bf, 3.0bf, 4.0bf, 6.0bf,
    -0.0bf,-0.5bf,-1.0bf,-1.5bf,-2.0bf,-3.0bf,-4.0bf,-6.0bf
 };
 
+__attribute__((always_inline))
 inline vec<bfloat, 4> hw_e4m3x4_bf(uchar4 c) {
 #if defined(__HAVE_PACKED_NUMERIC__) && defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 410)
     return unpack<bfloat>(packed_metal_fp8_e4m3<4>(as_type<packed_vec<uchar, 4>>(c)));
@@ -2074,6 +2097,7 @@ inline vec<bfloat, 4> hw_e4m3x4_bf(uchar4 c) {
 #endif
 }
 
+__attribute__((always_inline))
 inline void hw_e4m3x8_bf(uint2 v, thread vec<bfloat, 4>& lo, thread vec<bfloat, 4>& hi) {
 #if defined(__HAVE_PACKED_NUMERIC__) && defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 410)
     vec<bfloat, 8> u = unpack<bfloat>(packed_metal_fp8_e4m3<8>(as_type<packed_vec<uchar, 8>>(v)));
@@ -2086,6 +2110,7 @@ inline void hw_e4m3x8_bf(uint2 v, thread vec<bfloat, 4>& lo, thread vec<bfloat, 
 }
 
 template <int LMODE, int SGN, int N>
+__attribute__((always_inline))
 inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
                         thread uint& nt, thread uint& m_off, thread uint& m_rem) {
     constexpr uint N_TILES = uint(N >> 5);
@@ -2107,6 +2132,7 @@ inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
 }
 
 template <typename WCT>
+__attribute__((always_inline))
 inline void dec_w_bf(uint s, uint p0, uint p1, ushort b,
                      threadgroup const vec<bfloat, 2>* tg_lut, thread WCT& wCT) {
     const vec<bfloat, 4> sc = hw_e4m3x4_bf(as_type<uchar4>(s));
@@ -2121,6 +2147,7 @@ inline void dec_w_bf(uint s, uint p0, uint p1, ushort b,
 }
 
 template <bool UP, bool TABLE, bool USE_INV, int N, typename CT, typename CapsPtr>
+__attribute__((always_inline))
 inline void store_ct(
     thread CT& cT, uint base_row, uint r_lo, uint r_hi, uint m_blk, uint nt, float inv,
     CapsPtr caps, device bfloat* out
@@ -2380,30 +2407,36 @@ auto run_shape = [&](auto tag_m0) {
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
 
+    ulong ch_off = nt_ch_base * 416ul;
+    uint4 sc_cur = chunk_buf[ch_off + lane];
+    uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
+    uint4 w1_cur = chunk_buf[ch_off + 32ul + lane * 2u + 1u];
+
     for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
-        const ulong ch_off = (nt_ch_base + ch) * 416ul;
-        uint4 sc_cur = chunk_buf[ch_off + lane];
         const uint bp = ((sc_cur.x >> 30u) << sh_b) | (((sc_cur.y >> 30u) << sh_b) << 8u) |
                         (((sc_cur.z >> 30u) << sh_b) << 16u) | (((sc_cur.w >> 30u) << sh_b) << 24u);
         uint bases = bp | simd_shuffle_xor(bp, 1u);
         bases |= simd_shuffle_xor(bases, 8u);
         const uchar4 b_u4 = as_type<uchar4>(bases);
         const bool any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
-        uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
-        uint4 w1_cur = chunk_buf[ch_off + 32ul + lane * 2u + 1u];
 
         #pragma clang loop unroll(disable)
         for (uint r = 0u; r < 6u; ++r) {
             const uint kt = ch * 6u + r;
             const uint4 w0 = w0_cur, w1 = w1_cur;
+            uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u),
+                                        uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
+            sc_cur >>= 5u;
             if (r + 1u < 6u) {
                 const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
                 w0_cur = chunk_buf[wbn + lane * 2u + 0u];
                 w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+            } else if (ch + 1u < N_CHUNKS) {
+                const ulong nco = ch_off + 416ul;
+                sc_cur = chunk_buf[nco + lane];
+                w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
+                w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
             }
-            uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u),
-                                        uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
-            sc_cur >>= 5u;
             if constexpr (!ALL_FIT) {
                 if (__builtin_expect(any_raw, 0)) {
                     const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
@@ -2432,6 +2465,7 @@ auto run_shape = [&](auto tag_m0) {
             auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
             op0.run(s0, wCT, cT0);
         }
+        ch_off += 416ul;
     }
     rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
 };
@@ -2483,24 +2517,30 @@ auto run_shape = [&](auto tag_m0) {
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
 
+    ulong ch_off = nt_ch_base * 584ul;
+    uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
+    uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
+    uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+
     for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
-        const ulong ch_off = (nt_ch_base + ch) * 584ul;
-        uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
         const uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
-        uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
-        uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
 
         #pragma clang loop unroll(disable)
         for (uint r = 0u; r < 9u; ++r) {
             const uint kt = ch * 9u + r;
             const uint4 w0 = w0_cur, w1 = w1_cur;
+            uint e_u8 = sbase + (sc_cur & 7u);
+            sc_cur >>= 3u;
             if (r + 1u < 9u) {
                 const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
                 w0_cur = chunk_buf[wbn + lane * 2u + 0u];
                 w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+            } else if (ch + 1u < N_CHUNKS) {
+                const ulong nco = ch_off + 584ul;
+                sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
+                w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
+                w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
             }
-            uint e_u8 = sbase + (sc_cur & 7u);
-            sc_cur >>= 3u;
             if constexpr (!ALL_FIT) {
                 if (__builtin_expect(bcode >= 31u, 0)) {
                     const uint row_idx = UP
@@ -2528,6 +2568,7 @@ auto run_shape = [&](auto tag_m0) {
             auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
             op0.run(s0, wCT, cT0);
         }
+        ch_off += 584ul;
     }
     rnax::store_ct<UP, TABLE, false, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, 1.0f, caps, out);
 };

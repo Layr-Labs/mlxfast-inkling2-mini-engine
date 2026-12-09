@@ -157,7 +157,8 @@ final class CBv2PromptSuffixIndex {
     /// Exact 100% recall for every `minN >= 4`.
     func lookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
-        minN: Int, maxN: Int, extendMinN: Int
+        minN: Int, maxN: Int, extendMinN: Int,
+        agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
     ) -> [Int]? {
         let needsCarry = confirmed.last != carry
         let confirmedCount = confirmed.count
@@ -174,8 +175,13 @@ final class CBv2PromptSuffixIndex {
 
             let maxAllowedEndPos = end - 1 - minK
             let capN = min(maxN, end - minK - 1)
+            let agreeFilter = agreeMode > 0
+            let agreeCheck2 = agreeMode >= 2 && minK >= 2
             var bestEndPos = -1
             var bestLen = 0
+            var bestNext0 = -1
+            var bestNext1 = -1
+            var bestAmbiguous = false
 
             if use8 {
                 let q0 = tokenAt(end - 8)
@@ -207,7 +213,18 @@ final class CBv2PromptSuffixIndex {
                             if matchLen > bestLen {
                                 bestLen = matchLen
                                 bestEndPos = endPos
-                                if bestLen >= capN { break }
+                                if agreeFilter {
+                                    bestNext0 = tokenAt(endPos + 1)
+                                    bestNext1 = agreeCheck2 ? tokenAt(endPos + 2) : -1
+                                    bestAmbiguous = false
+                                }
+                                if bestLen >= capN && (!agreeFilter || bestLen >= agreeMinUncheckedN) { break }
+                            } else if agreeFilter && matchLen == bestLen && bestLen < agreeMinUncheckedN {
+                                if tokenAt(endPos + 1) != bestNext0
+                                    || (agreeCheck2 && tokenAt(endPos + 2) != bestNext1)
+                                {
+                                    bestAmbiguous = true
+                                }
                             }
                         }
                     }
@@ -237,7 +254,18 @@ final class CBv2PromptSuffixIndex {
                             if matchLen > bestLen {
                                 bestLen = matchLen
                                 bestEndPos = endPos
-                                if bestLen >= capN { break }
+                                if agreeFilter {
+                                    bestNext0 = tokenAt(endPos + 1)
+                                    bestNext1 = agreeCheck2 ? tokenAt(endPos + 2) : -1
+                                    bestAmbiguous = false
+                                }
+                                if bestLen >= capN && (!agreeFilter || bestLen >= agreeMinUncheckedN) { break }
+                            } else if agreeFilter && matchLen == bestLen && bestLen < agreeMinUncheckedN {
+                                if tokenAt(endPos + 1) != bestNext0
+                                    || (agreeCheck2 && tokenAt(endPos + 2) != bestNext1)
+                                {
+                                    bestAmbiguous = true
+                                }
                             }
                         }
                     }
@@ -246,6 +274,7 @@ final class CBv2PromptSuffixIndex {
             }
 
             guard bestEndPos >= (use8 ? 7 : 3), bestLen >= minN else { return nil }
+            if agreeFilter && bestLen < agreeMinUncheckedN && bestAmbiguous { return nil }
             let avail = end - (bestEndPos + 1)
             guard avail >= minK else { return nil }
             let take = (bestLen >= extendMinN && maxK > minK && avail >= maxK) ? maxK : minK
@@ -268,7 +297,8 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
 
     func lookup(
         requestID: UInt64, confirmed: [Int], carry: Int, minK: Int, maxK: Int,
-        minN: Int, maxN: Int, extendMinN: Int
+        minN: Int, maxN: Int, extendMinN: Int,
+        agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
     ) -> [Int]? {
         lock.withLock {
             let idx: CBv2PromptSuffixIndex
@@ -285,7 +315,8 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
             }
             return idx.lookup(
                 confirmed, carry: carry, minK: minK, maxK: maxK,
-                minN: minN, maxN: maxN, extendMinN: extendMinN)
+                minN: minN, maxN: maxN, extendMinN: extendMinN,
+                agreeMode: agreeMode, agreeMinUncheckedN: agreeMinUncheckedN)
         }
     }
 }
