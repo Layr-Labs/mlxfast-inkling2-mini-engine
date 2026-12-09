@@ -74,7 +74,7 @@ public enum Inkling2Kernels {
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_TG"] ?? "") ?? 64
     static let prefetchLarge: Int = {
         let v =
-            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_LARGE"] ?? "") ?? 2
+            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_LARGE"] ?? "") ?? 4
         return [1, 2, 4].contains(v) ? v : 2
     }()
     /// Largest MMA row block (8-column tiles) a launch over `rows` input rows
