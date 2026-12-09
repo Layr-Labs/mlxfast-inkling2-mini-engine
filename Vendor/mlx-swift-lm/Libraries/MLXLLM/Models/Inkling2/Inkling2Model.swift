@@ -207,6 +207,7 @@ public final class Inkling2TextModel: Module {
         var visit = 0
         var hidden = inputs
         var blocks: [MLXArray] = []
+        var blockRMS: MLXArray? = nil
 
         let rowExact = Inkling2RowExact.active
         let isLongPrefill = !rowExact && inputs.dim(1) > 16 && Inkling2Diagnostics.section == nil
@@ -249,7 +250,8 @@ public final class Inkling2TextModel: Module {
             if let step = stepCtx, let prep,
                 let y = Inkling2Kernels.decoderLayer(
                     decoder, prepared: prep, hidden, blocks: blocks,
-                    flatMessages: flatMessages, messages: messages, slot: slot, state: state, step: step)
+                    flatMessages: flatMessages, messages: messages, slot: slot, state: state, step: step,
+                    blockRMS: blockRMS)
             {
                 next = y
             } else {
@@ -266,7 +268,12 @@ public final class Inkling2TextModel: Module {
                         factoredMessages: factoredMessages, slot: slot, state: state)
                 }
             }
-            if decoder.isBlockBoundary { blocks.append(hidden) }
+            if decoder.isBlockBoundary {
+                if let step = stepCtx {
+                    blockRMS = Inkling2Kernels.appendBlockRMS(hidden, previous: blockRMS, count: blocks.count, step: step)
+                }
+                blocks.append(hidden)
+            }
             hidden = next
             visitOutput?(visit, next)
             visit += 1
@@ -284,6 +291,7 @@ public final class Inkling2TextModel: Module {
         for layer in 0 ..< c.loop.coreStart { run(layer, pass: 0, messages: nil) }
         let preLoopHidden = hidden
         let preLoopBlocks = blocks
+        let preLoopBlockRMS = blockRMS
         for layer in c.loop.coreStart ..< c.loop.coreEnd { run(layer, pass: 0, messages: nil) }
         for pass in 1 ..< max(c.loop.passes, 1) {
             // The first loop block is the pre-loop partial state; skip it.
@@ -291,6 +299,7 @@ public final class Inkling2TextModel: Module {
             let previousHidden = hidden
             hidden = preLoopHidden
             blocks = preLoopBlocks
+            blockRMS = preLoopBlockRMS
             let precomputedFlat: MLXArray? = stepCtx.flatMap { step in
                 snap.flatMap {
                     Inkling2Kernels.loopMessagesFlat(

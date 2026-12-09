@@ -1142,7 +1142,7 @@ extension Inkling2Kernels {
     /// the row mix for `r`, keeps `gsel`'s gate input in threadgroup memory,
     /// and computes `OUTS` down outputs with `SK` lanes each (exact split-GEMV
     /// bits). Threadgroup `grid.x == 0` writes `hg` (and `res`/`an`).
-    private static func mixDownKernel(convolved: Bool) -> MLXFast.MLXFastKernel {
+    private static func mixDownKernel(convolved: Bool, cachedBlockRMS: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = ["hg", "dn"] + (convolved ? ["res", "an"] : [])
         var head = replacingOnce(
@@ -1169,7 +1169,7 @@ extension Inkling2Kernels {
             "if (writer) {\n                res[size_t(r) * H + e] = v;\n            }")
         conv = replacingOnce(
             conv, "if (CAP || t == L - 1) {", "if (writer && (CAP || t == L - 1)) {")
-        let mmaFastPath = """
+        var mmaFastPath = """
 if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>) {
     constexpr int TILES = OUTS / 8, NITER = MMA_DOWN ? ((KD / 32) / SK) : 1;
     constexpr int PF = (OUTS == 8 && NITER >= 6) ? 6 : (NITER < 3 ? NITER : 3);
@@ -1387,12 +1387,23 @@ if (tid < OUTS * SK) {
                 }
             }
             """
+        if cachedBlockRMS {
+            mmaFastPath = replacingOnce(
+                mmaFastPath,
+                "for (int s = 0; s < S; s++) {\n            float a = 0.0f;",
+                "for (int s = CACHE_BLOCKS; s < S; s++) {\n            float a = 0.0f;")
+            mmaFastPath = replacingOnce(
+                mmaFastPath, "if (tid < S) {", "if (tid >= CACHE_BLOCKS && tid < S) {")
+            mmaFastPath = replacingOnce(
+                mmaFastPath, "const float scale = red[S * RSTR + s];",
+                "const float scale = s < CACHE_BLOCKS ? blockRMS[r * CACHE_BLOCKS + s] : red[S * RSTR + s];")
+        }
         return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")",
+            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")" + (cachedBlockRMS ? "_cached" : ""),
             inputNames: partialInputs + [
                 "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
                 "dw0", "dw1", "dw2",
-            ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
+            ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]) + (cachedBlockRMS ? ["blockRMS"] : []),
             outputNames: outputs,
             source: head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mmaFastPath + "\n" + mixBody + "\n" + body,
             header: rowHeader + stagedLoaderHeader + mmaHelper,
@@ -1402,6 +1413,65 @@ if (tid < OUTS * SK) {
     private static let mixDownKernels = [
         mixDownKernel(convolved: false), mixDownKernel(convolved: true),
     ]
+    private static let mixDownCachedKernel = mixDownKernel(convolved: false, cachedBlockRMS: true)
+
+    private static let blockRMSCacheEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BLOCK_RMS_CACHE"] != "0"
+
+    private static let appendBlockRMSKernel = MLXFast.metalKernel(
+        name: "inkling2_append_block_rms",
+        inputNames: ["block", "previous", "liveRows"],
+        outputNames: ["out"],
+        source: """
+        constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
+        const int r = int(threadgroup_position_in_grid.x);
+        const int tid = int(thread_index_in_threadgroup);
+        const int lane = int(thread_index_in_simdgroup);
+        const int sgi = int(simdgroup_index_in_threadgroup);
+        const int outBase = r * (COUNT + 1);
+        if (r >= max(1, liveRows[0])) {
+            if (tid <= COUNT) out[outBase + tid] = 0.0f;
+            return;
+        }
+        if (tid < COUNT) out[outBase + tid] = previous[r * COUNT + tid];
+        threadgroup float red[NSGP];
+        float total = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < EPT; ++i) {
+            const int e = tid + NT * i;
+            const float v = e < H ? float(block[size_t(r) * H + e]) : 0.0f;
+            total = fma(v, v, total);
+        }
+        total = ink2_simd_total(total);
+        if (lane == 0) red[sgi] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < NSGP; ++i) sum += red[i];
+            const float rinv = 1.0f / float(H);
+            out[outBase + COUNT] = metal::precise::rsqrt(sum * rinv + 1e-6f);
+        }
+        """, header: rowHeader)
+
+    static func appendBlockRMS(
+        _ block: MLXArray, previous: MLXArray?, count: Int, step: StepContext
+    ) -> MLXArray? {
+        guard blockRMSCacheEnabled, step.engine != nil, step.b == 1, (2 ... 4).contains(step.l),
+            step.dtype == .bfloat16, block.dtype == .bfloat16, block.size == step.rows * step.h,
+            (0 ..< 6).contains(count),
+            (count == 0 ? previous == nil : previous?.dtype == .float32 && previous?.shape == [step.rows, count])
+        else { return nil }
+        var key = LaunchKey(kernel: 69, dtype: step.dtype, weightType: .float32, a: step.h, b: step.rows)
+        key.c = count
+        let launch = step.launchCache.launch(key) {
+            appendBlockRMSKernel.prepare(
+                template: [("H", step.h), ("COUNT", count)], grid: (step.rows * rowThreads, 1, 1),
+                threadGroup: (rowThreads, 1, 1), outputShapes: [[step.rows, count + 1]], outputDTypes: [.float32])
+        }
+        return launch([block.reshaped(step.rows, step.h),
+            previous ?? layerConstants.dummy(.float32), liveRowsScalar()])[0]
+    }
 
     /// Down-projection outputs per threadgroup of the fused mix + down
     /// (`DARKBLOOM_INKLING2_MIXDOWN_OUTS`: 4, 8, 16 or 32; default adaptive
@@ -1427,7 +1497,8 @@ if (tid < OUTS * SK) {
         messages: MLXArray, msg0: Int, eps: Float, dtype: DType, rows: Int, hidden: Int,
         capture: Bool = false, flatWeight: MLXArray? = nil, convKernel: Int? = nil,
         preValidatedDown: (downs3: [MLXArray], rank: Int, dtype: DType)? = nil,
-        epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil
+        epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
+        blockRMS: MLXArray? = nil
     ) -> [MLXArray]? {
         let nn = norms.count, maxRows = mixDownMultiRowEnabled ? 8 : 1
         guard mixDownEnabled, rows >= 1, rows <= maxRows, (mixDownMultiRowEnabled || !capture), gates.count == nn, nn <= 3 else { return nil }
@@ -1449,6 +1520,11 @@ if (tid < OUTS * SK) {
         let preferredOuts = mixDownOutputsOverride ?? (mmaCapable && rank % 8 == 0 ? 8 : 8)
         let outs = rank % preferredOuts == 0 ? preferredOuts : rank
         let mmaDown = mmaCapable && (outs == 8 || outs == 16)
+        let cachedRMS = blockRMS.flatMap { cache in
+            convolved == nil && mmaDown && nq > 0 && cache.ndim == 2 && cache.dtype == .float32 && cache.dim(0) == rows
+                && cache.dim(1) >= 1 && cache.dim(1) <= blocks.count ? cache : nil
+        }
+        let cachedCount = cachedRMS?.dim(1) ?? 0
         guard rank % outs == 0, (outs * sk) % 32 == 0, outs * sk <= rowThreads,
             gemvSplitCovers(rows: 1, outputs: nn * rank, inputs: k, operand: opt)
         else { return nil }
@@ -1461,8 +1537,8 @@ if (tid < OUTS * SK) {
             + (partialType == .float32 ? 8 : 0) + (normType == .float32 ? 16 : 0)
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
-        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0)
-        let kernel = mixDownKernels[convolved == nil ? 0 : 1]
+        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0) + 1_000_000 * cachedCount
+        let kernel = cachedRMS == nil ? mixDownKernels[convolved == nil ? 0 : 1] : mixDownCachedKernel
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
@@ -1470,6 +1546,7 @@ if (tid < OUTS * SK) {
                 ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt), ("DOT", downType),
                 ("MMA_DOWN", mmaDown),
             ]
+            if cachedCount > 0 { t.append(("CACHE_BLOCKS", cachedCount)) }
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
             let outShapes = [[nn, rows, hidden], [rows, nn * rank]] + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
@@ -1485,6 +1562,7 @@ if (tid < OUTS * SK) {
         inp += preValidatedDown?.downs3 ?? [gates[0].down, gates[min(1, ln)].down, gates[min(2, ln)].down]
         if let c = convolved { inp.append(tokensParams ?? layerConstants.tokenCount(c.tokens)) }
         inp.append(liveRowsScalar(allowSkip: rows > 1))
+        if let cachedRMS { inp.append(cachedRMS) }
         return launch(inp)
     }
 
@@ -3456,7 +3534,7 @@ extension Inkling2Kernels {
     static func decoderLayer(
         _ layer: Inkling2DecoderLayer, prepared prep: PreparedLayer, _ hidden: MLXArray,
         blocks: [MLXArray], flatMessages: MLXArray?, messages: MLXArray?, slot: Int,
-        state: Inkling2StepState, step: StepContext
+        state: Inkling2StepState, step: StepContext, blockRMS: MLXArray? = nil
     ) -> MLXArray? {
         guard fusedLayerActive else { return nil }
         let (b, l, h, rows, dtype) = (step.b, step.l, step.h, step.rows, step.dtype)
@@ -3476,7 +3554,8 @@ extension Inkling2Kernels {
             let fusedDown = rowMixDown(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: gateModules, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
-                preValidatedDown: prep.attnGateDown, epsParams: prep.epsParams, launchCache: lc)
+                preValidatedDown: prep.attnGateDown, epsParams: prep.epsParams, launchCache: lc,
+                blockRMS: blockRMS)
             let prepOut = fusedDown ?? rowMix(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: true, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
@@ -3629,7 +3708,8 @@ extension Inkling2Kernels {
                 let postDown = rowMixDown(
                     partial: residual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: [mlpGate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
-                    preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, launchCache: lc)
+                    preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, launchCache: lc,
+                    blockRMS: blockRMS)
                 let post = postDown ?? rowMix(
                     partial: residual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: true, messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
