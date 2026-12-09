@@ -1414,7 +1414,7 @@ if (tid < OUTS * SK) {
         else { return nil }
         return v
     }()
-    static let mixDownOutputs: Int = mixDownOutputsOverride ?? 8
+    static let mixDownOutputs: Int = mixDownOutputsOverride ?? 16
     /// Threadgroups of 1024 threads that one wave of the ranked machine (40-core M5 Max) holds
     /// (`DARKBLOOM_INKLING2_ONE_WAVE_TGS`).
     static let oneWaveThreadgroups: Int =
