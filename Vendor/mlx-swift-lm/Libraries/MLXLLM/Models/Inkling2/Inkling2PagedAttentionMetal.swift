@@ -19,6 +19,8 @@
 // registers. Both are bit-identical for every query, whatever the batch, the
 // number of query rows, or the chunking.
 
+import Foundation
+
 enum Inkling2PagedAttentionMetal {
 
     static let header = #"""
@@ -2132,7 +2134,65 @@ enum Inkling2PagedAttentionMetal {
     /// 8-simdgroup split-phase fused decode/verify kernel (`PSUB == 8`).
     static let fused8Body = split8Core + "\n" + fused8Epilogue
 
-    private static let fused8Epilogue = #"""
+    /// `DARKBLOOM_INKLING2_ATTN_MERGE_PREFETCH` (default 1; 0 = the record's loop): the last
+    /// partition's merge reads up to eight partition states before merging them (one L2 wait
+    /// per eight partitions instead of one per two); same values, same merge order.
+    static let attnMergePrefetch =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_MERGE_PREFETCH"] == "1"
+
+    private static let fused8MergeLoopRecord = #"""
+                for (int k0 = 0; k0 < limit; k0 += 2) {
+                    const VecF pv0 = (k0 == own_k)
+                        ? my_merged
+                        : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 0)) * D)[lane];
+                    const VecF pv1 = (k0 + 1 < limit)
+                        ? ((k0 + 1 == own_k)
+                            ? my_merged
+                            : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 1)) * D)[lane])
+                        : VecF(0.0f);
+                    float a, w;
+                    ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0)), simd_shuffle(pl, ushort(k0)), a, w);
+                    acc = fma(pv0, w, acc * a);
+                    if (k0 + 1 < limit) {
+                        ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0 + 1)), simd_shuffle(pl, ushort(k0 + 1)), a, w);
+                        acc = fma(pv1, w, acc * a);
+                    }
+                }
+        """#
+
+    private static let fused8MergeLoopPrefetch = #"""
+                for (int k0 = 0; k0 < limit; k0 += 8) {
+                    VecF pvq[8];
+                    _Pragma("clang loop unroll(full)")
+                    for (int u = 0; u < 8; u++) {
+                        const int k = k0 + u;
+                        pvq[u] = (k < limit)
+                            ? ((k == own_k)
+                                ? my_merged
+                                : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)k) * D)[lane])
+                            : VecF(0.0f);
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int u = 0; u < 8; u++) {
+                        const int k = k0 + u;
+                        if (k < limit) {
+                            float a, w;
+                            ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k)), simd_shuffle(pl, ushort(k)), a, w);
+                            acc = fma(pvq[u], w, acc * a);
+                        }
+                    }
+                }
+        """#
+
+    private static let fused8Epilogue: String = {
+        guard attnMergePrefetch else { return fused8EpilogueRecord }
+        let made = fused8EpilogueRecord.replacingOccurrences(
+            of: fused8MergeLoopRecord, with: fused8MergeLoopPrefetch)
+        precondition(made != fused8EpilogueRecord, "merge prefetch: record loop not found")
+        return made
+    }()
+
+    private static let fused8EpilogueRecord = #"""
             (void)nrows;
             const int total_groups = (int)threadgroups_per_grid.y * (int)threadgroups_per_grid.x;
             const int gid = b * (int)threadgroups_per_grid.x + (int)threadgroup_position_in_grid.x;
@@ -2452,7 +2512,64 @@ enum Inkling2PagedAttentionMetal {
         """#
 
     /// Helpers for `fused8PrepBody`: exact 0-ULP simd reduction + TG-sourced Q/rel/K QK^T.
-    static let fusedPrepHeader = #"""
+    /// `DARKBLOOM_INKLING2_ATTN_SLOWPAGE_PREFETCH` (default 1; 0 = the record): the QK product
+    /// of a page holding new or masked keys read each key column block right before its
+    /// multiply, sixteen device-load waits in a row; it now reads eight blocks, then multiplies
+    /// them in the same order (two waits). Same values, same multiply-add order.
+    static let attnSlowPagePrefetch =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_SLOWPAGE_PREFETCH"] == "1"
+
+    private static let slowPageQKRecord = #"""
+                #pragma clang loop unroll(disable)
+                for (int c = 0; c < NF; c++) {
+                    const vec<T, 2> qv = *reinterpret_cast<const threadgroup vec<T, 2>*>(qptr + c * 8);
+                    frag qc, kt0, kt1;
+                    set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                    const float v00 = ok00 ? float(p00 >= qstart ? kn_tg[(p00 - qstart) * D + fc.y + c * 8] : kpage[(size_t)fc.x * D + fc.y + c * 8]) : 0.0f;
+                    const float v01 = ok01 ? float(p01 >= qstart ? kn_tg[(p01 - qstart) * D + fc.y + c * 8] : kpage[(size_t)(fc.x + 1) * D + fc.y + c * 8]) : 0.0f;
+                    const float v10 = ok10 ? float(p10 >= qstart ? kn_tg[(p10 - qstart) * D + fc.y + c * 8] : kpage[(size_t)(fc.x + 8) * D + fc.y + c * 8]) : 0.0f;
+                    const float v11 = ok11 ? float(p11 >= qstart ? kn_tg[(p11 - qstart) * D + fc.y + c * 8] : kpage[(size_t)(fc.x + 9) * D + fc.y + c * 8]) : 0.0f;
+                    set_frag(kt0, v00, v01);
+                    simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                    set_frag(kt1, v10, v11);
+                    simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                }
+        """#
+
+    private static let slowPageQKPrefetch = #"""
+                static_assert(NF % 8 == 0, "slow-page prefetch takes 8 column blocks at a time");
+                #pragma clang loop unroll(disable)
+                for (int c0 = 0; c0 < NF; c0 += 8) {
+                    float w00[8], w01[8], w10[8], w11[8];
+                    _Pragma("clang loop unroll(full)")
+                    for (int ci = 0; ci < 8; ci++) {
+                        const int c = c0 + ci;
+                        w00[ci] = ok00 ? float(p00 >= qstart ? kn_tg[(p00 - qstart) * D + fc.y + c * 8] : kpage[(size_t)fc.x * D + fc.y + c * 8]) : 0.0f;
+                        w01[ci] = ok01 ? float(p01 >= qstart ? kn_tg[(p01 - qstart) * D + fc.y + c * 8] : kpage[(size_t)(fc.x + 1) * D + fc.y + c * 8]) : 0.0f;
+                        w10[ci] = ok10 ? float(p10 >= qstart ? kn_tg[(p10 - qstart) * D + fc.y + c * 8] : kpage[(size_t)(fc.x + 8) * D + fc.y + c * 8]) : 0.0f;
+                        w11[ci] = ok11 ? float(p11 >= qstart ? kn_tg[(p11 - qstart) * D + fc.y + c * 8] : kpage[(size_t)(fc.x + 9) * D + fc.y + c * 8]) : 0.0f;
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int ci = 0; ci < 8; ci++) {
+                        const int c = c0 + ci;
+                        const vec<T, 2> qv = *reinterpret_cast<const threadgroup vec<T, 2>*>(qptr + c * 8);
+                        frag qc, kt0, kt1;
+                        set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                        set_frag(kt0, w00[ci], w01[ci]);
+                        simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                        set_frag(kt1, w10[ci], w11[ci]);
+                        simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                    }
+                }
+        """#
+
+    static let fusedPrepHeader: String = {
+        guard attnSlowPagePrefetch else { return fusedPrepHeaderRecord }
+        precondition(fusedPrepHeaderRecord.components(separatedBy: slowPageQKRecord).count == 2)
+        return fusedPrepHeaderRecord.replacingOccurrences(of: slowPageQKRecord, with: slowPageQKPrefetch)
+    }()
+
+    static let fusedPrepHeaderRecord = #"""
         namespace ink2 {
         inline float prep_simd_total(float v) {
             v += simd_shuffle_down(v, 16);
@@ -2631,7 +2748,291 @@ enum Inkling2PagedAttentionMetal {
     /// Eliminates `attentionPrepKernel` dispatch and all intermediate Q/K/V/rel/sink DRAM round-trips;
     /// stages prepared Q/rel/sinks/new-KV in TG SRAM (`< 15 KB`, `63-68 GPRs`, `0 B` spill on `g17s`),
     /// writes new K/V directly to pages and updated conv states to `cn` on `z == 0`. 0-ULP exact.
-    static let fused8PrepBody = #"""
+    /// `DARKBLOOM_INKLING2_ATTN_V_PREFETCH` (default 1; 0 = the record's loop): each simdgroup
+    /// reads the V values of all its fast pages before the first PV multiply (one device-load
+    /// wait instead of up to four in a row); same values, same multiply-add order.
+    static let attnVPrefetch =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_V_PREFETCH"] == "1"
+
+    private static let pvLoopRecordHead = #"""
+            if (part_active) {
+                for (int j = 0; j < 4; j++) {
+                    const int pg_slot = h_idx * 4 + j;
+        """#
+
+    private static let pvLoopPrefetchHead = #"""
+            if (part_active) {
+                vec<T, 2> pfa[4][C_PER_SG], pfb[4][C_PER_SG];
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; j++) {
+                    const int pg_slot = h_idx * 4 + j;
+                    if (tg_page_act[pg_slot] == 1) {
+                        const device T* vq0 = pages.value_page(tg_page_id[pg_slot]) + head
+                            + (size_t)fc.y * D + c_base * 8 + fc.x;
+                        const device T* vq1 = vq0 + 8 * D;
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < C_PER_SG; ci++) {
+                            pfa[j][ci] = *reinterpret_cast<const device vec<T, 2>*>(vq0 + ci * 8);
+                            pfb[j][ci] = *reinterpret_cast<const device vec<T, 2>*>(vq1 + ci * 8);
+                        }
+                    }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; j++) {
+                    const int pg_slot = h_idx * 4 + j;
+        """#
+
+    private static let pvLoadsRecord = #"""
+                        const device T* vp0 = vpage + (size_t)fc.y * D + c_base * 8 + fc.x;
+                        const device T* vp1 = vp0 + 8 * D;
+                        float2 va[C_PER_SG], vb[C_PER_SG];
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < C_PER_SG; ci++) {
+                            va[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));
+                            vb[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));
+                        }
+        """#
+
+    private static let pvLoadsPrefetch = #"""
+                        float2 va[C_PER_SG], vb[C_PER_SG];
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < C_PER_SG; ci++) {
+                            va[ci] = float2(pfa[j][ci]);
+                            vb[ci] = float2(pfb[j][ci]);
+                        }
+        """#
+
+    /// `DARKBLOOM_INKLING2_ATTN_PAGE_HOIST` (default 1; 0 = the record): each simdgroup reads
+    /// its Phase-1 page-table entry before the prep preamble instead of after it, so the table
+    /// load waits under the preamble's work rather than in front of the key loads; same entry.
+    static let attnPageHoist =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_PAGE_HOIST"] == "1"
+
+    private static let preambleMarkRecord = #"""
+            // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
+        """#
+
+    private static let pageHoistBlock = #"""
+            int hoisted_pg_entry = 0;
+            {
+                const int hp_first = ink2::lowest_key(qstart, base, window) / PTOK;
+                const int hp_p = hp_first + z;
+                const int hp_q0 = qstart + ((sib && i0 == 2) ? 1 : i0), hp_qmax = qstart + i1;
+                const int hp_lomin = ink2::lowest_key(hp_q0, base, window);
+                const int hp_klo = max(hp_p * PTOK, hp_lomin), hp_khi = min((hp_p + 1) * PTOK - 1, hp_qmax);
+                if (hp_klo <= hp_khi) {
+                    const int hp_h = (int)(sg >> 2);
+                    const int hp_kp0 = hp_p * PTOK + (int)sg * S;
+                    const int hlo = max(hp_klo, hp_p * PTOK + hp_h * HALF);
+                    const int hhi = min(hp_khi, hp_p * PTOK + (hp_h + 1) * HALF - 1);
+                    const int kp_beg = (hlo / S) * S, kp_end = (hhi / S) * S;
+                    const bool act = (hlo <= hhi) && (hp_kp0 >= kp_beg) && (hp_kp0 <= kp_end);
+                    const int fast_beg = max(kp_beg, ((base + S - 1) / S) * S);
+                    const int fast_end = min(kp_end, (qstart / S - 1) * S);
+                    const bool fast = act && (hp_kp0 >= fast_beg) && (hp_kp0 <= fast_end);
+                    hoisted_pg_entry = act
+                        ? (fast ? table[(hp_kp0 / S) % tlen] : ink2::page_of(table, hp_kp0, S, tlen, qstart, base))
+                        : 0;
+                }
+            }
+        """#
+
+    private static let pageEntryRecord = #"""
+                int pg_entry = my_page_active
+                    ? (is_fast ? table[(my_kp0 / S) % tlen] : ink2::page_of(table, my_kp0, S, tlen, qstart, base))
+                    : 0;
+        """#
+
+    private static let pageEntryHoisted = #"""
+                int pg_entry = hoisted_pg_entry;
+        """#
+
+    /// `DARKBLOOM_INKLING2_ATTN_Q_PREFETCH` (default 1; 0 = the record): a simdgroup that preps
+    /// both a key/value row and a query reads the query's inputs (q, q scale, rel, rel scale,
+    /// sink) before the key/value work instead of after it, so the two device-load waits
+    /// overlap; same values, same arithmetic.
+    static let attnQPrefetch =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_Q_PREFETCH"] == "1"
+
+    private static let qPrefetchEdits: [(String, String)] = [
+        (
+            #"""
+                const int p_est = ink2::lowest_key(qstart, base, window) / PTOK + z;
+        """#,
+            #"""
+                float qpre[DPL], qspre[DPL];
+                float rpre = 0.0f, rspre = 0.0f;
+                T skpre = T(0);
+                {
+                    const int qt = i0 + (QPT > 1 ? ((int)sg / GQA) : 0);
+                    const int qh = kvh * GQA + (QPT > 1 ? ((int)sg % GQA) : (int)sg);
+                    const int qr = b * L + qt;
+                    if ((int)sg < pairs && qr < live_cap) {
+                        const device T* qpr = prod + size_t(qr) * NTOT;
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < DPL; i++) {
+                            const int d = (int)lane + 32 * i;
+                            qpre[i] = float(qpr[QO + qh * D + d]);
+                            qspre[i] = float(qs[qh * D + d]);
+                        }
+                        if ((int)lane < DREL) {
+                            rpre = float(qpr[RO + qh * DREL + lane]);
+                            rspre = float(rsc[qh * DREL + lane]);
+                        }
+                        if (lane == 0) skpre = qpr[SO + qh];
+                    }
+                }
+                const int p_est = ink2::lowest_key(qstart, base, window) / PTOK + z;
+        """#
+        ),
+        (
+            #"""
+                            qv[i] = float(pq[d]) * float(pqs[d]);
+        """#,
+            #"""
+                            qv[i] = qpre[i] * qspre[i];
+        """#
+        ),
+        (
+            #"""
+                        const float rv = ((int)lane < DREL) ? float(pr[RO + h * DREL + lane]) * float(rsc[h * DREL + lane]) : 0.0f;
+        """#,
+            #"""
+                        const float rv = ((int)lane < DREL) ? rpre * rspre : 0.0f;
+        """#
+        ),
+        (
+            #"""
+                        if (lane == 0) tg_sk[sg] = pr[SO + h];
+        """#,
+            #"""
+                        if (lane == 0) tg_sk[sg] = skpre;
+        """#
+        ),
+    ]
+
+    /// `DARKBLOOM_INKLING2_ATTN_QK_UNROLL` (default 8 = the record): key columns per unrolled
+    /// block of the fast-page QK product; 16 reads the whole key page before the first multiply
+    /// (one device-load wait instead of two in a row); same multiply-add order.
+    static let attnQKUnroll: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_QK_UNROLL"] ?? "") ?? 8
+        return v == 16 ? 16 : 8
+    }()
+
+    private static let qkCallRecord = "ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8>("
+
+    /// `DARKBLOOM_INKLING2_ATTN_KV_PREFETCH` (default 1; 0 = the record): the key/value conv
+    /// loop stored each element's conv-state capture (`cn`) before reading the next element's
+    /// inputs, and the compiler cannot move device loads across those stores: four device-load
+    /// waits in a row per key/value simdgroup. All inputs are now read first (one wait); same
+    /// values, same arithmetic, same stores.
+    static let attnKVPrefetch =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_KV_PREFETCH"] == "1"
+
+    private static let kvPrefetchEdits: [(String, String)] = [
+        (
+            #"""
+                                const device float* cw3 = cw + 3 * C + c0;
+        """#,
+            #"""
+                                const device float* cw3 = cw + 3 * C + c0;
+                                T pn[DPL], pa[DPL], pb[DPL], pc[DPL];
+                                float pw0[DPL], pw1[DPL], pw2[DPL], pw3[DPL];
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < DPL; i++) {
+                                    const int d = (int)lane + 32 * i;
+                                    pn[i] = pNow[d]; pa[i] = s1[d]; pb[i] = s2[d]; pc[i] = s3[d];
+                                    pw0[i] = cw0[d]; pw1[i] = cw1[d]; pw2[i] = cw2[d]; pw3[i] = cw3[d];
+                                }
+        """#
+        ),
+        (
+            #"""
+                                    const T now_t = pNow[d], h1 = s1[d], h2 = s2[d], h3 = s3[d];
+        """#,
+            #"""
+                                    const T now_t = pn[i], h1 = pa[i], h2 = pb[i], h3 = pc[i];
+        """#
+        ),
+        (
+            #"""
+                                    float acc = fma(now, cw0[d] + dt0, 0.0f);
+                                    acc = fma(float(h1), cw1[d] + dt1, acc);
+                                    acc = fma(float(h2), cw2[d] + dt2, acc);
+                                    acc = fma(float(h3), cw3[d] + dt3, acc);
+        """#,
+            #"""
+                                    float acc = fma(now, pw0[i] + dt0, 0.0f);
+                                    acc = fma(float(h1), pw1[i] + dt1, acc);
+                                    acc = fma(float(h2), pw2[i] + dt2, acc);
+                                    acc = fma(float(h3), pw3[i] + dt3, acc);
+        """#
+        ),
+        (
+            #"""
+                                const device float4* cw4 = ((const device float4*)cw) + c0;
+        """#,
+            #"""
+                                const device float4* cw4 = ((const device float4*)cw) + c0;
+                                T pn[DPL], pa[DPL], pb[DPL], pc[DPL];
+                                float4 pw4[DPL];
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < DPL; i++) {
+                                    const int d = (int)lane + 32 * i;
+                                    pw4[i] = cw4[d]; pn[i] = pNow[d]; pa[i] = s1[d]; pb[i] = s2[d]; pc[i] = s3[d];
+                                }
+        """#
+        ),
+        (
+            #"""
+                                    const float4 c4 = cw4[d];
+                                    const T now_t = pNow[d], h0 = s3[d], h1 = s2[d], h2 = s1[d];
+        """#,
+            #"""
+                                    const float4 c4 = pw4[i];
+                                    const T now_t = pn[i], h0 = pc[i], h1 = pb[i], h2 = pa[i];
+        """#
+        ),
+    ]
+
+    static let fused8PrepBody: String = {
+        var body = fused8PrepBodyRecord
+        if attnVPrefetch {
+            precondition(body.components(separatedBy: pvLoopRecordHead).count == 2)
+            precondition(body.components(separatedBy: pvLoadsRecord).count == 2)
+            body = body
+                .replacingOccurrences(of: pvLoopRecordHead, with: pvLoopPrefetchHead)
+                .replacingOccurrences(of: pvLoadsRecord, with: pvLoadsPrefetch)
+        }
+        if attnPageHoist {
+            precondition(body.components(separatedBy: preambleMarkRecord).count == 2)
+            precondition(body.components(separatedBy: pageEntryRecord).count == 2)
+            body = body
+                .replacingOccurrences(of: preambleMarkRecord, with: pageHoistBlock + "\n" + preambleMarkRecord)
+                .replacingOccurrences(of: pageEntryRecord, with: pageEntryHoisted)
+        }
+        if attnQKUnroll != 8 {
+            precondition(body.components(separatedBy: qkCallRecord).count == 2)
+            body = body.replacingOccurrences(
+                of: qkCallRecord,
+                with: "ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, \(attnQKUnroll)>(")
+        }
+        if attnKVPrefetch {
+            for (from, to) in kvPrefetchEdits {
+                precondition(body.components(separatedBy: from).count == 2, "KV prefetch anchor")
+                body = body.replacingOccurrences(of: from, with: to)
+            }
+        }
+        if attnQPrefetch {
+            for (from, to) in qPrefetchEdits {
+                precondition(body.components(separatedBy: from).count == 2, "Q prefetch anchor")
+                body = body.replacingOccurrences(of: from, with: to)
+            }
+        }
+        return body
+    }()
+
+    static let fused8PrepBodyRecord = #"""
             constexpr int NF = D / 8;
             constexpr int C_PER_SG = NF / 4;
             constexpr int E = D / 32;

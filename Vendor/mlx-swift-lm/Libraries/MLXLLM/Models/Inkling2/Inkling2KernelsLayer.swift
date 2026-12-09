@@ -34,6 +34,29 @@ extension Inkling2Kernels {
     static let gateTailCoalescedEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_COALESCED"] != "0"
     static let gateTailFlatThreads = 128
+    /// inkling2_gate_tail_flat (with the preload): each thread's gate weights (RANK <= 64) and its
+    /// rows' hg/m are loaded right after the d loads, before the barrier, instead of after it
+    /// (`DARKBLOOM_INKLING2_GATE_TAIL_ENTRY`, default 1; 0 = record). Same values: same bits.
+    static let gateTailEntry =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_ENTRY"] != "0"
+    /// Fused mix-down, mix/gate-tail + norm + router and gate-tail scale kernels: issue the
+    /// independent per-element loads (query, message, norm weights, eps) at entry with the row's
+    /// state/value loads, instead of after reduction barriers or the hg store where each was a
+    /// separate device round trip (`DARKBLOOM_INKLING2_HOIST_LOADS`, default 1; 0 = record).
+    static let hoistLoads =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_HOIST_LOADS"] != "0"
+    /// Fused router tail (last threadgroup): each row's 128 expert scores are loaded together
+    /// with the selections and kept in threadgroup memory, so the eight picked scores are read
+    /// there instead of by a device load after the top-k (`DARKBLOOM_INKLING2_ROUTER_PICKS_EARLY`,
+    /// default 1; 0 = record). Same scores, same sum order: same bits.
+    static let routerPicksEarly =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_PICKS_EARLY"] != "0"
+    /// `inkling2_gate_tail_flat`: issue each thread's strided `d` loads (2-3 per thread at
+    /// 3 rows x rank 64) before storing them to threadgroup memory, so the preamble before the
+    /// first barrier waits one device latency instead of one per step. Same values, same slots.
+    /// `DARKBLOOM_INKLING2_GATE_TAIL_PRELOAD=0` = the record loop.
+    static let gateTailPreload =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_PRELOAD"] != "0"
 
     fileprivate final class LayerConstants: @unchecked Sendable {
         private let lock = NSLock()
@@ -150,6 +173,38 @@ extension Inkling2Kernels {
                 }
                 if constexpr (SYNC_OUT) {
                     threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+
+            // ink2_row_sums whose finishing thread k also takes precise::rsqrt(sum * mul + add):
+            // the same value every thread would compute from the shared sum, computed once.
+            template <int NV, int NSG>
+            inline void ink2_row_rsqrt(
+                thread float* v, threadgroup float* red, int lane, int sgi, float mul, float add) {
+                #pragma unroll
+                for (int k = 0; k < NV; k++) {
+                    v[k] = ink2_simd_total(v[k]);
+                }
+                if (lane == 0) {
+                    #pragma unroll
+                    for (int k = 0; k < NV; k++) {
+                        red[k * NSG + sgi] = v[k];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const int tid = sgi * 32 + lane;
+                if (tid < NV) {
+                    float t = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < NSG; s++) {
+                        t += red[tid * NSG + s];
+                    }
+                    red[NV * NSG + tid] = metal::precise::rsqrt(t * mul + add);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (int k = 0; k < NV; k++) {
+                    v[k] = red[NV * NSG + k];
                 }
             }
 
@@ -980,6 +1035,111 @@ extension Inkling2Kernels {
         }
         """
 
+    /// `DARKBLOOM_INKLING2_MIX_ONCE=1` (default off): in the generic mix (`inkling2_layer_mix_*`,
+    /// `inkling2_loop_messages`) the per-state RMS scales, the softmax over states and the output
+    /// norm scales are computed once per threadgroup by the thread that finishes each sum (the
+    /// mix-down fast path already does this) instead of identically by all 1024 threads. Same
+    /// expressions on the same values: same bits. Off by default: that thread's extra work runs
+    /// while the rest of the threadgroup waits at the barrier.
+    static let mixOnceEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIX_ONCE"] == "1"
+
+    private static let mixBodyOnce: String = {
+        var s = replacingOnce(mixBody, """
+            ink2_row_sums<S, NSGP, false>(ss, red, lane, sgi);
+            #pragma unroll
+            for (int s = 0; s < S; s++) {
+                const float scale = metal::precise::rsqrt(ss[s] * rinv + 1e-6f);
+""", """
+            ink2_row_rsqrt<S, NSGP>(ss, red, lane, sgi, rinv, 1e-6f);
+            #pragma unroll
+            for (int s = 0; s < S; s++) {
+                const float scale = ss[s];
+""")
+        s = replacingOnce(s, """
+            ink2_row_sums<MQ * S, NSGP, false>(sc, red + RED_OFF, lane, sgi);
+            const float qscale = metal::precise::rsqrt(float(H));
+            #pragma unroll
+            for (int q = 0; q < MQ; q++) {
+                float mx = -INFINITY;
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    sc[q * S + s] *= qscale;
+                    mx = max(mx, sc[q * S + s]);
+                }
+                float total = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    sc[q * S + s] = metal::precise::exp(sc[q * S + s] - mx);
+                    total += sc[q * S + s];
+                }
+                float ws[S];
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    ws[s] = sc[q * S + s] / total;
+                }
+""", """
+            // The finishing lanes of simdgroup 0 (one per (q, s), MQ * S <= 24) take the scores,
+            // the max, the exps, the in-order total and the weights; all threads read the weights.
+            static_assert(MQ * S <= 32, "mix once: one lane per score");
+            {
+                threadgroup float* rr = red + RED_OFF;
+                #pragma unroll
+                for (int k = 0; k < MQ * S; k++) {
+                    sc[k] = ink2_simd_total(sc[k]);
+                }
+                if (lane == 0) {
+                    #pragma unroll
+                    for (int k = 0; k < MQ * S; k++) {
+                        rr[k * NSGP + sgi] = sc[k];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < MQ * S) {
+                    float t = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < NSGP; s++) {
+                        t += rr[tid * NSGP + s];
+                    }
+                    const float qscale = metal::precise::rsqrt(float(H));
+                    const int q0 = (tid / S) * S;
+                    t *= qscale;
+                    float mx = -INFINITY;
+                    #pragma unroll
+                    for (int s = 0; s < S; s++) {
+                        mx = max(mx, simd_shuffle(t, ushort(q0 + s)));
+                    }
+                    const float ex = metal::precise::exp(t - mx);
+                    float total = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < S; s++) {
+                        total += simd_shuffle(ex, ushort(q0 + s));
+                    }
+                    rr[MQ * S * NSGP + tid] = ex / total;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            #pragma unroll
+            for (int q = 0; q < MQ; q++) {
+                float ws[S];
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    ws[s] = red[RED_OFF + MQ * S * NSGP + q * S + s];
+                }
+""")
+        return s
+    }()
+
+    private static let mixNormsOnce: String = {
+        var s = replacingOnce(mixNorms, """
+        ink2_row_sums<NN, NSGP, false>(nss, red, lane, sgi);
+""", """
+        ink2_row_rsqrt<NN, NSGP>(nss, red, lane, sgi, rinv, eps);
+""")
+        s = replacingOnce(s, "const float scale = metal::precise::rsqrt(nss[n] * rinv + eps);", "const float scale = nss[n];")
+        return s
+    }()
+
     /// NN weighted RMS norms (weights nw0..2) of the mix outputs, in T.
     private static let mixNorms = """
         float nss[NN];
@@ -1051,7 +1211,7 @@ extension Inkling2Kernels {
         source: mixPartial + mixPartialGiven + """
             const int layer = int(threadgroup_position_in_grid.y);
             const device float* qy = qall + size_t(layer) * NQ * H;
-            """ + mixBody + """
+            """ + (mixOnceEnabled ? mixBodyOnce : mixBody) + """
                 for (int q = 0; q < NQ; q++) {
                     for (int i = 0; i < EPT; i++) {
                         const int e = tid + NT * i;
@@ -1098,8 +1258,8 @@ extension Inkling2Kernels {
     private static func mixKernel(convolved: Bool, gates: Bool) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = (gates ? ["pre", "hg"] : ["out"]) + (convolved ? ["res", "an"] : [])
-        var body = mixBody
-        var tail = gates ? mixGatePrep : mixNorms
+        var body = mixOnceEnabled ? mixBodyOnce : mixBody
+        var tail = gates ? mixGatePrep : (mixOnceEnabled ? mixNormsOnce : mixNorms)
         if !convolved && !gates {
             body = replacingOnce(
                 body, "qy[q * H + e]",
@@ -1153,7 +1313,7 @@ extension Inkling2Kernels {
                 constexpr int MRED = (S > 2 ? S : 2) * RSTR + (S > 2 ? S : 2);
                 threadgroup uint4 xs4[(KP * sizeof(PO) + 15) / 16];
                 threadgroup float red[MMA_DOWN ? MRED : (RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1))];
-                threadgroup float mma_out[MMA_DOWN ? OUTS * 64 : 1];
+                threadgroup float mma_out[MMA_DOWN ? (PAIRT ? 2 : 1) * OUTS * 64 : 1];
                 threadgroup atomic_uint done_cnt[MMA_DOWN ? 4 : 1];
                 threadgroup PO* xs = (threadgroup PO*)xs4;
             """)
@@ -1164,6 +1324,17 @@ extension Inkling2Kernels {
             head, "const int rowsTotal = int(threadgroups_per_grid.x);",
             "const int rowsTotal = int(threadgroups_per_grid.y);\n    const bool writer = threadgroup_position_in_grid.x == 0;"
         )
+        // PAIRT: when the live rows need more threadgroups than one wave holds, each even
+        // threadgroup also runs its odd neighbour's eight outputs (second MMA tile on simdgroups
+        // SK..2SK-1) and the odd one returns here, before its copy of the row mix.
+        head = replacingOnce(
+            head, "const float eps = prm[0];",
+            """
+            const bool DBL = PAIRT && (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>)
+                    && min(rowsTotal, max(1, liveRows[0])) * int(threadgroups_per_grid.x) > WAVE;
+                if (DBL && (threadgroup_position_in_grid.x & 1u)) return;
+                const float eps = prm[0];
+            """)
         var conv = replacingOnce(
             mixPartialConvolved, "res[size_t(r) * H + e] = v;",
             "if (writer) {\n                res[size_t(r) * H + e] = v;\n            }")
@@ -1175,14 +1346,26 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
     constexpr int PF = (OUTS == 8 && NITER >= 6) ? 6 : (NITER < 3 ? NITER : 3);
     const int tgi = int(threadgroup_position_in_grid.x), nb0 = tgi * OUTS;
     const int gsel = nb0 / RANK, nbLocal = nb0 % RANK, qsel = NQ == 3 ? gsel : 0;
-    if (tid < TILES) atomic_store_explicit(&done_cnt[tid], 0u, memory_order_relaxed);
-    const bool isMMA = sgi < OUTS;
+    if (tid < (DBL ? 2 : 1) * TILES) atomic_store_explicit(&done_cnt[tid], 0u, memory_order_relaxed);
+    const bool isMMA = sgi < (DBL ? 2 : 1) * OUTS;
     const int tileI = sgi / SK, ks = sgi % SK;
     const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
     const uint sh = (fm & 1) ? 16u : 0u;
     const int sub = fn / 2, xoff = (fm / 2) * 8;
     const device DWT* dw = gsel == 0 ? dw0 : gsel == 1 ? dw1 : dw2;
     const device uint4* wp = isMMA ? (const device uint4*)(dw + size_t(nbLocal + tileI * 8 + fm) * KD + sub * 8) : nullptr;
+    // HOIST: the query and message loads go out with the state loads at entry, instead of after
+    // a barrier (query) and after the hg store (message), where each was a separate round trip.
+    float qvH[EPT], mvH[EPT];
+    if constexpr (HOIST) {
+        const int64_t mBaseH = r * m_strides[0] + (MSG0 + gsel) * m_strides[1], ms2H = m_strides[2];
+        #pragma unroll
+        for (int i = 0; i < EPT; i++) {
+            const int e = tid + NT * i;
+            mvH[i] = e < H ? float(m[mBaseH + e * ms2H]) : 0.0f;
+            if constexpr (NQ != 0) qvH[i] = e < H ? qy[qsel * H + e] : 0.0f;
+        }
+    }
     #pragma unroll
     for (int s = 0; s < S - 1; s++) {
         const device T* bs = s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3 : s == 4 ? b4 : b5;
@@ -1215,7 +1398,7 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float qv[EPT];
         #pragma unroll
-        for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; qv[i] = e < H ? qy[qsel * H + e] : 0.0f; }
+        for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; qv[i] = HOIST ? qvH[i] : (e < H ? qy[qsel * H + e] : 0.0f); }
         #pragma unroll
         for (int s = 0; s < S; s++) {
             const float scale = red[S * RSTR + s];
@@ -1261,7 +1444,7 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
     #pragma unroll
     for (int i = 0; i < EPT; i++) {
         const int e = tid + NT * i;
-        mv[i] = e < H ? float(m[mBase + e * ms2]) : 0.0f;
+        mv[i] = HOIST ? mvH[i] : (e < H ? float(m[mBase + e * ms2]) : 0.0f);
         g0 = fma(mix_q[i], mix_q[i], g0); g1 = fma(mv[i], mv[i], g1);
     }
     const float t0 = ink2_simd_total(g0), t1 = ink2_simd_total(g1);
@@ -1415,8 +1598,19 @@ if (tid < OUTS * SK) {
         return v
     }()
     static let mixDownOutputs: Int = mixDownOutputsOverride ?? 8
+    /// Fused mix + down with eight outputs per threadgroup: when the live rows need more
+    /// 1024-thread threadgroups than one wave of the ranked machine holds (40-core M5 Max; the
+    /// 3-gate attention visits: 24 per row, so 2 or 3 live rows), each even threadgroup also runs
+    /// its odd neighbour's eight outputs and the odd one returns at entry. Decided on the GPU from
+    /// `liveRows`; 1-live-row verifies and the 1-gate MLP visits keep eight outputs per
+    /// threadgroup and the full prefetch depth (PF = 6), unlike the static 16-output rule below.
+    /// Same chains and tile sums per output: same bits.
+    /// `DARKBLOOM_INKLING2_MIXDOWN_PAIR=0` = the record (static 16-output rule).
+    static let mixDownPairEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_PAIR"] != "0"
     /// Threadgroups of 1024 threads that one wave of the ranked machine (40-core M5 Max) holds
-    /// (`DARKBLOOM_INKLING2_ONE_WAVE_TGS`).
+    /// (`DARKBLOOM_INKLING2_ONE_WAVE_TGS`; 0 pairs at every live-row count). Also used by the
+    /// router tiles.
     static let oneWaveThreadgroups: Int =
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ONE_WAVE_TGS"] ?? "") ?? 40
     static let mixDownEnabled =
@@ -1453,10 +1647,14 @@ if (tid < OUTS * SK) {
         // Unset: 16 outputs per threadgroup when 8 would need more than one wave of the ranked
         // machine (3-gate visits of a 3-row verify: 72 -> 36 threadgroups); each threadgroup
         // repeats the row mix, so this also halves that work. Each output's chain is unchanged.
+        // With MIXDOWN_PAIR (default) the pairing is decided on the GPU, so the host keeps 8.
         let preferredOuts = mixDownOutputsOverride
-            ?? (mmaCapable && rank % 16 == 0 && (nn * rank / 8) * rows > oneWaveThreadgroups ? 16 : 8)
+            ?? (!mixDownPairEnabled && mmaCapable && rank % 16 == 0
+                && (nn * rank / 8) * rows > oneWaveThreadgroups ? 16 : 8)
         let outs = rank % preferredOuts == 0 ? preferredOuts : rank
         let mmaDown = mmaCapable && (outs == 8 || outs == 16)
+        let pairT = mixDownPairEnabled && mmaDown && outs == 8 && rank % 16 == 0
+            && (nn * rank / 8) * rows > oneWaveThreadgroups
         guard rank % outs == 0, (outs * sk) % 32 == 0, outs * sk <= rowThreads,
             gemvSplitCovers(rows: 1, outputs: nn * rank, inputs: k, operand: opt)
         else { return nil }
@@ -1469,14 +1667,14 @@ if (tid < OUTS * SK) {
             + (partialType == .float32 ? 8 : 0) + (normType == .float32 ? 16 : 0)
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
-        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0)
+        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0) + (pairT ? 200_000 : 0) + (hoistLoads ? 400_000 : 0)
         let kernel = mixDownKernels[convolved == nil ? 0 : 1]
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
                 ("MSG0", msg0), ("MT", messages.dtype), ("PO", gateInputType), ("DWT", dwType),
                 ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt), ("DOT", downType),
-                ("MMA_DOWN", mmaDown),
+                ("MMA_DOWN", mmaDown), ("PAIRT", pairT), ("WAVE", oneWaveThreadgroups), ("HOIST", hoistLoads),
             ]
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
@@ -1668,8 +1866,47 @@ const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in
 const int e = gid >> 1, isG = gid & 1, g = int(threadgroup_position_in_grid.y);
 const int lr = min(ROWS, max(1, liveRows[0]));
 const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
-for (int idx = local; idx < lr * RANK; idx += TA)
-    dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+constexpr bool ENTW = ENTRY && PRELOAD && RANK % 8 == 0 && sizeof(GWT) == 2 && RANK <= 64 && ROWS < 5;
+constexpr int WE = ENTW ? RANK / 8 : 1, RW = ENTW ? ROWS : 1;
+uint4 wuE[WE];
+float hvE[RW], mvE[RW];
+if constexpr (PRELOAD) {
+    // All of a thread's d loads are issued before any store (one device latency before the
+    // barrier instead of one per strided step); the same elements land in the same dv slots.
+    constexpr int DVN = (ROWS * RANK + TA - 1) / TA;
+    const int lim = lr * RANK;
+    float dvt[DVN];
+    #pragma unroll
+    for (int k = 0; k < DVN; k++) {
+        const int idx = local + k * TA;
+        dvt[k] = idx < lim ? float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]) : 0.0f;
+    }
+    if constexpr (ENTW) {
+        // ENTW: this thread's gate weights and (value threads) every row's hg/m go out right after
+        // the d loads, before the barrier; they depend on neither d nor liveRows.
+        if (e < H) {
+            const device uint4* wpE = (const device uint4*)(w + size_t(e) * RANK);
+            #pragma unroll
+            for (int c = 0; c < WE; c++) wuE[c] = wpE[c];
+            if (!isG) {
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    const size_t base = (size_t(g) * ROWS + r) * H;
+                    hvE[r] = hg[base + e];
+                    mvE[r] = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < DVN; k++) {
+        const int idx = local + k * TA;
+        if (idx < lim) dv[idx] = dvt[k];
+    }
+} else {
+    for (int idx = local; idx < lr * RANK; idx += TA)
+        dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+}
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (e >= H) return;
 float acc[ROWS];
@@ -1682,7 +1919,7 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
         if constexpr (ROWS >= 5) {
             #pragma clang loop unroll(disable)
             for (int c = 0; c < RANK / 8; c++) {
-                const uint4 wu = wp[c];
+                const uint4 wu = ENTW ? wuE[c] : wp[c];
                 const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
                 const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
                 #pragma unroll
@@ -1699,7 +1936,7 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
         } else {
             #pragma unroll
             for (int c = 0; c < RANK / 8; c++) {
-                const uint4 wu = wp[c];
+                const uint4 wu = ENTW ? wuE[c] : wp[c];
                 const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
                 const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
                 #pragma unroll
@@ -1718,7 +1955,7 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
         float a0 = 0.0f;
         #pragma unroll
         for (int c = 0; c < RANK / 8; c++) {
-            const uint4 wu = wp[c];
+            const uint4 wu = ENTW ? wuE[c] : wp[c];
             const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
             const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
             const float4 d0 = dv4[c * 2 + 0], d1 = dv4[c * 2 + 1];
@@ -1732,7 +1969,7 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
         float a0 = 0.0f, a1 = 0.0f;
         #pragma unroll
         for (int c = 0; c < RANK / 8; c++) {
-            const uint4 wu = wp[c];
+            const uint4 wu = ENTW ? wuE[c] : wp[c];
             const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
             const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
             const float4 d00 = dv4[c * 2 + 0], d01 = dv4[c * 2 + 1];
@@ -1750,7 +1987,7 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
     } else {
         #pragma unroll
         for (int c = 0; c < RANK / 8; c++) {
-            const uint4 wu = wp[c];
+            const uint4 wu = ENTW ? wuE[c] : wp[c];
             const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
             const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
             #pragma unroll
@@ -1786,17 +2023,56 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
         for (int r = 0; r < ROWS; r++) if (r < lr) acc[r] = fma(dv[r * RANK + j], wv, acc[r]);
     }
 }
-#pragma unroll
-for (int r = 0; r < ROWS; r++) {
-    if (r >= lr) break;
-    const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, ushort(1));
-    if (!isG) {
-        const size_t base = (size_t(g) * ROWS + r) * H;
-        vals[base + e] = (1.0f - tv) * hg[base + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+if constexpr (PRELOAD) {
+    // The live rows' hg/m loads go out before the first vals store (the record loop's store
+    // kept the next row's loads waiting: one device round trip per row). Same values.
+    float hv[ROWS], mvv[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        if (r < lr && !isG) {
+            const size_t base = (size_t(g) * ROWS + r) * H;
+            hv[r] = ENTW ? hvE[r] : hg[base + e];
+            mvv[r] = ENTW ? mvE[r] : float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        if (r >= lr) break;
+        const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, ushort(1));
+        if (!isG) {
+            const size_t base = (size_t(g) * ROWS + r) * H;
+            vals[base + e] = (1.0f - tv) * hv[r] + other * mvv[r];
+        }
+    }
+} else {
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        if (r >= lr) break;
+        const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, ushort(1));
+        if (!isG) {
+            const size_t base = (size_t(g) * ROWS + r) * H;
+            vals[base + e] = (1.0f - tv) * hg[base + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+        }
     }
 }
 """,
         header: rowHeader)
+
+    /// Fused (mix or gate tail) + norm + router kernels: when the live rows need more 1024-thread
+    /// threadgroups (eight experts each) than one wave of the ranked machine holds (40-core M5 Max:
+    /// 3 live rows x 16 = 48 > 40), each even threadgroup also runs its odd neighbour's eight
+    /// experts and the odd one returns at entry: 24 working threadgroups, one wave, and the row's
+    /// mix/gate tail and RMS norm computed by half as many threadgroups. Decided on the GPU from
+    /// `liveRows`, so 1- and 2-live-row verifies keep the record's threadgroups. Every expert's MMA
+    /// chain, split-K partial order and sigmoid are unchanged: same bits.
+    /// `DARKBLOOM_INKLING2_ROUTER_TILES=1` = the record kernels.
+    static let routerTilesEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_TILES"] != "1"
+    // `oneWaveThreadgroups`: defined with the mix-down pairing above.
+    static func routerTiles(rows: Int, experts: Int) -> Int {
+        routerTilesEnabled && experts % 16 == 0 && rowThreads >= 2 * 8 * 32
+            && (experts / 8) * rows > oneWaveThreadgroups ? 2 : 1
+    }
 
     /// `DARKBLOOM_INKLING2_FUSED_MLP_ROUTER=0` keeps separate `mix_conv_norms`/`gate_tail_scale` + `router`.
     static let fusedMlpRouterEnabled =
@@ -1842,8 +2118,11 @@ for (int r = 0; r < ROWS; r++) {
             atomic_store_explicit(&mlo[tid], 0u, memory_order_relaxed);
             if constexpr (PAIRS > 32) atomic_store_explicit(&mhi[tid], 0u, memory_order_relaxed);
         }
-        const bool isMMA = (sgi < SK);
-        const int ks = sgi, nb0 = grp * 8;
+        // DBL (RTL = 2 and more live-row threadgroups than one wave holds): each even threadgroup
+        // runs the eight-expert tiles of itself and of its odd neighbour (which returned at entry),
+        // on simdgroups 0..2*SK-1; every expert's chain and partial order are those of RTL = 1.
+        const bool isMMA = (sgi < (DBL ? 2 : 1) * SK);
+        const int ks = sgi % SK, nb0 = grp * 8 + (sgi / SK) * 8;
         const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
         const uint sh = (fm & 1) ? 16u : 0u;
         const int sub = fn / 2, xoff = (fm / 2) * 8;
@@ -1869,24 +2148,25 @@ for (int r = 0; r < ROWS; r++) {
                     }
                 }
             }
-            simdgroup_store(acc, mma_buf + ks * 64, 8);
+            simdgroup_store(acc, mma_buf + sgi * 64, 8);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         device atomic_float* scOut = reinterpret_cast<device atomic_float*>(logits);
         device atomic_float* selOut = reinterpret_cast<device atomic_float*>(selection);
-        if (tid < 8) {
-            float xv = mma_buf[tid * 8];
+        if (tid < (DBL ? 16 : 8)) {
+            const threadgroup float* tb = mma_buf + (tid / 8) * (SK * 64) + (tid % 8) * 8;
+            float xv = tb[0];
             #pragma unroll
-            for (int s = 1; s < SK; s++) xv += mma_buf[s * 64 + tid * 8];
+            for (int s = 1; s < SK; s++) xv += tb[s * 64];
             const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
             const float sc = xv < 0.0f ? y : 1.0f - y;
-            const int e = nb0 + tid;
+            const int e = grp * 8 + tid;
             atomic_store_explicit(&scOut[size_t(r) * E + e], sc, memory_order_relaxed);
             atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);
         }
         if (sgi == 0) simdgroup_barrier(mem_flags::mem_device);
         device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
-        const uint totalTGs = uint(G * lr);
+        const uint totalTGs = uint((DBL ? G / 2 : G) * lr);
         if (tid == 0) {
             atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
             const uint arr = atomic_fetch_add_explicit(&both[SLOT], 1u, memory_order_relaxed);
@@ -1908,6 +2188,19 @@ for (int r = 0; r < ROWS; r++) {
             const float sv1 = atomic_load_explicit(&selOut[base + e1], memory_order_relaxed);
             const float sv2 = atomic_load_explicit(&selOut[base + e2], memory_order_relaxed);
             const float sv3 = atomic_load_explicit(&selOut[base + e3], memory_order_relaxed);
+            // PKE: the four scores go out with the four selections and are parked in this row's
+            // slice of mma_buf (free after the MMA phase), so the picked scores are a threadgroup
+            // read after the top-k instead of a device round trip on the last threadgroup's path.
+            constexpr bool PK_TG = PKE && ROWS * E <= RTL * SK * 64 && E == 128;
+            threadgroup float* pkT = mma_buf + row * E;
+            if constexpr (PK_TG) {
+                const float pk0 = atomic_load_explicit(&scOut[base + e0], memory_order_relaxed);
+                const float pk1 = atomic_load_explicit(&scOut[base + e1], memory_order_relaxed);
+                const float pk2 = atomic_load_explicit(&scOut[base + e2], memory_order_relaxed);
+                const float pk3 = atomic_load_explicit(&scOut[base + e3], memory_order_relaxed);
+                pkT[e0] = pk0; pkT[e1] = pk1; pkT[e2] = pk2; pkT[e3] = pk3;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
             float s0 = metal::isnan(sv0) ? -INFINITY : sv0, s1 = metal::isnan(sv1) ? -INFINITY : sv1;
             float s2 = metal::isnan(sv2) ? -INFINITY : sv2, s3 = metal::isnan(sv3) ? -INFINITY : sv3;
             ink2_fr_cswap(s0, s2, e0, e2); ink2_fr_cswap(s1, s3, e1, e3);
@@ -1920,7 +2213,8 @@ for (int r = 0; r < ROWS; r++) {
                 if (lane == k) myWin = winner;
                 if (e0 == winner) { s0 = s1; e0 = e1; s1 = s2; e1 = e2; s2 = s3; e2 = e3; s3 = -INFINITY; e3 = E; }
             }
-            const float myPk = (lane < TOPK) ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
+            const float myPk = (lane < TOPK)
+                ? (PK_TG ? pkT[myWin] : atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed)) : 0.0f;
             float total = simd_shuffle(myPk, 0);
             #pragma unroll
             for (int k = 1; k < TOPK; k++) total += simd_shuffle(myPk, ushort(k));
@@ -1985,7 +2279,7 @@ for (int r = 0; r < ROWS; r++) {
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
             threadgroup float red[S * RSTR + S + 4];
-            threadgroup float mma_buf[SK * 64];
+            threadgroup float mma_buf[RTL * SK * 64];
             threadgroup uint dev_arr[1];
             threadgroup atomic_uint mlo[E];
             threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
@@ -1998,12 +2292,24 @@ for (int r = 0; r < ROWS; r++) {
             const int r = int(threadgroup_position_in_grid.y);
             const int lr = min(ROWS, max(1, liveRows[0]));
             if (r >= lr) return;
+            const bool DBL = RTL == 2 && G * lr > WAVE;
+            if (DBL && (grp & 1)) return;
             const bool writer = (grp == 0);
             const float eps = prm[0], rinv = 1.0f / float(H);
             const size_t rH = size_t(r) * H;
             float st[S][EPT];
             """
         let body = """
+            // HOIST: query and norm-weight loads at entry (they were issued after barriers).
+            float qvH[EPT], nwH[EPT];
+            if constexpr (HOIST) {
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) {
+                    const int e = tid + NT * i;
+                    nwH[i] = e < H ? float(nw0[e]) : 0.0f;
+                    if constexpr (NQ != 0) qvH[i] = e < H ? qy[e] : 0.0f;
+                }
+            }
             #pragma unroll
             for (int s = 0; s < S - 1; s++) {
                 const device T* bs = (s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3
@@ -2037,7 +2343,7 @@ for (int r = 0; r < ROWS; r++) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 float qv[EPT];
                 #pragma unroll
-                for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; qv[i] = e < H ? qy[e] : 0.0f; }
+                for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; qv[i] = HOIST ? qvH[i] : (e < H ? qy[e] : 0.0f); }
                 #pragma unroll
                 for (int s = 0; s < S; s++) {
                     const float scale = red[S * RSTR + s];
@@ -2092,7 +2398,7 @@ for (int r = 0; r < ROWS; r++) {
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
                 if (e < H) {
-                    const T xv = static_cast<T>(float(nw0[e]) * (mv[i] * nscale));
+                    const T xv = static_cast<T>((HOIST ? nwH[i] : float(nw0[e])) * (mv[i] * nscale));
                     xs[e] = xv;
                     if (writer) mlpOut[rH + e] = xv;
                 }
@@ -2130,7 +2436,7 @@ for (int r = 0; r < ROWS; r++) {
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
             threadgroup float red[NSGP + 1];
-            threadgroup float mma_buf[SK * 64];
+            threadgroup float mma_buf[RTL * SK * 64];
             threadgroup uint dev_arr[1];
             threadgroup atomic_uint mlo[E];
             threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
@@ -2143,9 +2449,19 @@ for (int r = 0; r < ROWS; r++) {
             const int r = int(threadgroup_position_in_grid.y);
             const int lr = min(ROWS, max(1, liveRows[0]));
             if (r >= lr) return;
+            const bool DBL = RTL == 2 && G * lr > WAVE;
+            if (DBL && (grp & 1)) return;
             const bool writer = (grp == 0);
             const size_t rH = size_t(r) * H;
             float vs[EPT], ss = 0.0f;
+            // HOIST: norm weights and eps load with the values at entry (they were issued after
+            // the reduction barriers, each a separate round trip).
+            float nwH[EPT], epsH = 0.0f;
+            if constexpr (HOIST) {
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; nwH[i] = e < H ? float(nw[e]) : 0.0f; }
+                epsH = prm[0];
+            }
             #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
@@ -2158,7 +2474,7 @@ for (int r = 0; r < ROWS; r++) {
                 float t = 0.0f;
                 #pragma unroll
                 for (int s = 0; s < NSGP; s++) t += red[s];
-                red[NSGP] = metal::precise::rsqrt(t / float(H) + prm[0]);
+                red[NSGP] = metal::precise::rsqrt(t / float(H) + (HOIST ? epsH : prm[0]));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const float scale = red[NSGP];
@@ -2166,7 +2482,7 @@ for (int r = 0; r < ROWS; r++) {
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
                 if (e < H) {
-                    const T xv = static_cast<T>(float(nw[e]) * (vs[i] * scale));
+                    const T xv = static_cast<T>((HOIST ? nwH[i] : float(nw[e])) * (vs[i] * scale));
                     xs[e] = xv;
                     if (writer) mlpOut[rH + e] = xv;
                 }
@@ -2189,17 +2505,24 @@ if (r >= min(rowsTotal, max(1, liveRows[0]))) return;
 const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
 const size_t row = size_t(g) * rowsTotal + r;
 float vs[EPT], ss[1] = {0.0f};
+// HOIST: norm weights and eps load with the values at entry (not after the row reduction).
+float nwH[EPT], epsH = 0.0f;
+if constexpr (HOIST) {
+    #pragma unroll
+    for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; nwH[i] = e < H ? float(nw[e]) : 0.0f; }
+    epsH = prm[0];
+}
 #pragma unroll
 for (int i = 0; i < EPT; i++) {
     const int e = tid + NT * i;
     if (e < H) { const float v = vals[row * H + e]; vs[i] = v; ss[0] = fma(v, v, ss[0]); } else vs[i] = 0.0f;
 }
 ink2_row_sums<1, NSGP, false>(ss, red, lane, sgi);
-const float scale = metal::precise::rsqrt(ss[0] / float(H) + prm[0]);
+const float scale = metal::precise::rsqrt(ss[0] / float(H) + (HOIST ? epsH : prm[0]));
 #pragma unroll
 for (int i = 0; i < EPT; i++) {
     const int e = tid + NT * i;
-    if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vs[i] * scale));
+    if (e < H) out[row * H + e] = static_cast<T>((HOIST ? nwH[i] : float(nw[e])) * (vs[i] * scale));
 }
 """,
         header: rowHeader)
@@ -2762,6 +3085,29 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
             threadgroup int order[ROWS][TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
+            // ENT_LD: every row's slot values, residual, conv states, mp and cw are loaded at entry,
+            // independent of liveRows and of the rank, so their latency overlaps the idx loads,
+            // the rank and the barrier; the rank then picks the slot values in registers.
+            constexpr int RE = ENT_LD ? ROWS : 1, KE = ENT_LD ? TOPK : 1;
+            T yE[RE][KE], anE[RE][3], h0E = T(0), h1E = T(0), h2E = T(0);
+            float rvE[RE];
+            float4 c4E = float4(0.0f);
+            if constexpr (ENT_LD) {
+                if (e < H) {
+                    #pragma unroll
+                    for (int t = 0; t < ROWS; t++) {
+                        #pragma unroll
+                        for (int s = 0; s < TOPK; s++) yE[t][s] = y[size_t(t * TOPK + s) * H + e];
+                        rvE[t] = res[size_t(t) * H + e];
+                        anE[t][0] = an[(size_t(t) * 3 + 0) * H + e];
+                        anE[t][1] = an[(size_t(t) * 3 + 1) * H + e];
+                        anE[t][2] = an[(size_t(t) * 3 + 2) * H + e];
+                    }
+                    const int mps1E = int(mp_strides[1]), mpeE = e * int(mp_strides[2]);
+                    h0E = mp[mpeE]; h1E = mp[mps1E + mpeE]; h2E = mp[2 * mps1E + mpeE];
+                    c4E = ((const device float4*)cw)[e];
+                }
+            }
             if constexpr (PAR_RANK) {
                 // One thread per (row, slot): the same rank of the same ids, placed in parallel
                 // instead of one thread ranking a row's TOPK slots one after another.
@@ -2790,31 +3136,90 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             if (e >= H) return;
             const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
             const device T* ye = y + e;
-            const float4 c4 = ((const device float4*)cw)[e];
+            const float4 c4 = ENT_LD ? c4E : ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
-            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+            T h0 = ENT_LD ? h0E : mp[mpe], h1 = ENT_LD ? h1E : mp[mps1 + mpe], h2 = ENT_LD ? h2E : mp[2 * mps1 + mpe];
             T sh0 = h0, sh1 = h1, sh2 = h2;
-            for (int t = 0; t < live; t++) {
-                if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
-                float sum = 0.0f;
+            if constexpr (PRE_LD) {
+                // Every live row's loads (8 expert values, residual, 3 conv-state values) are
+                // issued before the first store: in the record loop the stores to out/rt/sn kept
+                // the next row's loads waiting, one device round trip per row (and per an load).
+                // Same values, same arithmetic, same stores.
+                float sumA[ROWS], rvA[ROWS];
+                T anA[ROWS][3];
                 #pragma unroll
-                for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
-                const T h3 = static_cast<T>(sum);
-                float acc = fma(float(h0), c4.x, 0.0f);
-                acc = fma(float(h1), c4.y, acc);
-                acc = fma(float(h2), c4.z, acc);
-                const float now = float(h3);
-                acc = fma(now, c4.w, acc);
-                float yv = (acc + now) * norm;
-                if (RR) yv = float(static_cast<T>(yv));
-                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
-                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
-                const size_t base = size_t(t) * 3;
-                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
-                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
-                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
-                h0 = h1; h1 = h2; h2 = h3;
-                if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+                for (int t = 0; t < ROWS; t++) {
+                    if (t < live) {
+                        float sum = 0.0f;
+                        if constexpr (ENT_LD) {
+                            #pragma unroll
+                            for (int k = 0; k < TOPK; k++) {
+                                const int sl = order[t][k] - t * TOPK;
+                                T v = yE[t][0];
+                                #pragma unroll
+                                for (int u = 1; u < TOPK; u++) v = sl == u ? yE[t][u] : v;
+                                sum += float(v) * wl_ord[t][k];
+                            }
+                            sumA[t] = sum;
+                            rvA[t] = rvE[t];
+                            anA[t][0] = anE[t][0]; anA[t][1] = anE[t][1]; anA[t][2] = anE[t][2];
+                        } else {
+                        #pragma unroll
+                        for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
+                        sumA[t] = sum;
+                        rvA[t] = res[size_t(t) * H + e];
+                        const size_t base = size_t(t) * 3;
+                        anA[t][0] = an[(base + 0) * H + e];
+                        anA[t][1] = an[(base + 1) * H + e];
+                        anA[t][2] = an[(base + 2) * H + e];
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int t = 0; t < ROWS; t++) {
+                    if (t < live) {
+                        if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                        const T h3 = static_cast<T>(sumA[t]);
+                        float acc = fma(float(h0), c4.x, 0.0f);
+                        acc = fma(float(h1), c4.y, acc);
+                        acc = fma(float(h2), c4.z, acc);
+                        const float now = float(h3);
+                        acc = fma(now, c4.w, acc);
+                        float yv = (acc + now) * norm;
+                        if (RR) yv = float(static_cast<T>(yv));
+                        out[size_t(t) * H + e] = static_cast<T>(rvA[t] + yv);
+                        if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                        const size_t base = size_t(t) * 3;
+                        sn[(base + 0) * (2 * H) + e] = anA[t][0]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                        sn[(base + 1) * (2 * H) + e] = anA[t][1]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                        sn[(base + 2) * (2 * H) + e] = anA[t][2]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                        h0 = h1; h1 = h2; h2 = h3;
+                        if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+                    }
+                }
+            } else {
+                for (int t = 0; t < live; t++) {
+                    if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
+                    const T h3 = static_cast<T>(sum);
+                    float acc = fma(float(h0), c4.x, 0.0f);
+                    acc = fma(float(h1), c4.y, acc);
+                    acc = fma(float(h2), c4.z, acc);
+                    const float now = float(h3);
+                    acc = fma(now, c4.w, acc);
+                    float yv = (acc + now) * norm;
+                    if (RR) yv = float(static_cast<T>(yv));
+                    out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                    if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                    const size_t base = size_t(t) * 3;
+                    sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                    sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                    sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    h0 = h1; h1 = h2; h2 = h3;
+                    if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+                }
             }
             """,
         header: rowHeader,
@@ -2856,6 +3261,16 @@ extension Inkling2Kernels {
     static let postMLPParallelRank =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POSTMLP_PAR_RANK"] != "0"
     static var postMLPCapture1DActive: Bool { postMLPCapture1DOverride ?? postMLPCapture1DEnabled }
+    /// `inkling2_post_mlp_cap1d` (up to 4 rows): load every live row's expert values, residual
+    /// and conv state before the first store (`DARKBLOOM_INKLING2_POSTMLP_PRELOAD`, default 1;
+    /// 0 = the record's load/store interleaved row loop). Same bits.
+    static let postMLPPreload =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POSTMLP_PRELOAD"] != "0"
+    /// With the preload: issue all those loads (and mp, cw) at kernel entry, before the rank
+    /// and its barrier, and pick the ranked slot values in registers
+    /// (`DARKBLOOM_INKLING2_POSTMLP_ENTRY`, default 1; 0 = after the barrier). Same bits.
+    static let postMLPEntryLoads =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POSTMLP_ENTRY"] != "0"
 
     /// Single-batch verify capture `postMLP` (`KS = 4`, `ROWS in 2...8`): dispatches either
     /// 1D single-pass (`tg = 64`, default) or 2D-parallel (`tg = 128`).
@@ -2869,14 +3284,16 @@ extension Inkling2Kernels {
         let use1D = postMLPCapture1DActive
         let tg = use1D ? 64 : 128
         let parRank = use1D && postMLPParallelRank && l * topK <= tg
+        let preLd = use1D && postMLPPreload && l <= 4
+        let entLd = preLd && postMLPEntryLoads
         var postKey = LaunchKey(kernel: use1D ? 69 : 64, dtype: dtype, a: h, b: l, c: topK)
-        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0) | (parRank ? 4 : 0)
+        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0) | (parRank ? 4 : 0) | (preLd ? 8 : 0) | (entLd ? 16 : 0)
         let makeLaunch: () -> MLXFast.MLXFastKernel.Launch = {
             (use1D ? postMLPCapture1DKernel : postMLPCapture2DKernel).prepare(
                 template: [
                     ("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l),
                     ("RR", rr), ("WRITE_RT", writeRT),
-                ] + (use1D ? [("PAR_RANK", parRank)] as [(String, any KernelTemplateArg)] : []),
+                ] + (use1D ? [("PAR_RANK", parRank), ("PRE_LD", preLd), ("ENT_LD", entLd)] as [(String, any KernelTemplateArg)] : []),
                 grid: ((h + tg - 1) / tg * tg, use1D ? 1 : l, 1),
                 threadGroup: (tg, 1, 1),
                 outputShapes: [[l, h], writeRT ? [l, h] : [1], [l, 3, 2 * h]],
@@ -3011,19 +3428,20 @@ extension Inkling2Kernels {
         let ta = nn == 1 ? 64 : gateTailFlatThreads
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = nn * 100 + msg0; key.d = rank
-        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta
+        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailPreload ? 100_000 : 0) + (gateTailEntry ? 200_000 : 0)
         let lrScalar = liveRowsScalar(allowSkip: rows > 1)
         let vals = lc.launch(key) {
             gateTailFlatKernel.prepare(
-                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows)],
+                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("PRELOAD", gateTailPreload), ("ENTRY", gateTailEntry)],
                 grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
         let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
+        skey.d = hoistLoads ? 1 : 0
         return lc.launch(skey) {
             gateTailScaleReduceKernel.prepare(
-                template: [("T", dtype), ("NWT", norms[0].dtype), ("H", hidden)],
+                template: [("T", dtype), ("NWT", norms[0].dtype), ("H", hidden), ("HOIST", hoistLoads)],
                 grid: (rowThreads * rows, nn, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [dtype])
         }([vals, norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), lrScalar])[0]
@@ -3048,14 +3466,16 @@ extension Inkling2Kernels {
         guard nq == 0 || nq == 1 else { return nil }
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
+        let rtl = routerTiles(rows: rows, experts: experts)
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
-        key.d = slot
+        key.d = slot + 1000 * rtl + (hoistLoads ? 1 << 24 : 0) + (routerPicksEarly ? 1 << 25 : 0)
         key.e = experts
         let launch = launchCache.launch(key) {
             mixGivenNormRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                    ("RTL", rtl), ("WAVE", oneWaveThreadgroups), ("HOIST", hoistLoads), ("PKE", routerPicksEarly),
                 ],
                 grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3099,9 +3519,11 @@ extension Inkling2Kernels {
         guard nq == 0 || nq == 1 else { return nil }
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
+        let rtl = routerTiles(rows: rows, experts: experts)
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
-            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot
+            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + 100_000 * rtl + (hoistLoads ? 1 << 24 : 0)
+            + (routerPicksEarly ? 1 << 25 : 0)
         key.e = ks + 100 * experts
         let launch = launchCache.launch(key) {
             mixConvNormRouterKernel.prepare(
@@ -3110,6 +3532,7 @@ extension Inkling2Kernels {
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
                     ("BOUNDARY", convolved.boundary), ("CAP", capture),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                    ("RTL", rtl), ("WAVE", oneWaveThreadgroups), ("HOIST", hoistLoads), ("PKE", routerPicksEarly),
                 ],
                 grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3167,23 +3590,25 @@ extension Inkling2Kernels {
         let ta = 64
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = 100 + msg0; key.d = rank
-        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta
+        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailPreload ? 100_000 : 0) + (gateTailEntry ? 200_000 : 0)
         let lrScalar = liveRowsScalar(allowSkip: true)
         let vals = launchCache.launch(key) {
             gateTailFlatKernel.prepare(
-                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows)],
+                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("PRELOAD", gateTailPreload), ("ENTRY", gateTailEntry)],
                 grid: (((2 * hidden + ta - 1) / ta) * ta, 1, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[1, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
+        let rtl = routerTiles(rows: rows, experts: experts)
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot
+        rkey.d = slot + 1000 * rtl + (hoistLoads ? 1 << 24 : 0) + (routerPicksEarly ? 1 << 25 : 0)
         let launch = launchCache.launch(rkey) {
             gateTailScaleRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                    ("RTL", rtl), ("WAVE", oneWaveThreadgroups), ("HOIST", hoistLoads), ("PKE", routerPicksEarly),
                 ],
                 grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [

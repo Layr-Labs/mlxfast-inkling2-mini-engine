@@ -2075,9 +2075,14 @@ public final class Inkling2DSparkModel: Module {
         """)
 
     /// Cooperative 1-SG-per-`(tok, qh)` `float4` FlashDecoding merge (`19-20 GPR`, 0 B TG, 0 B spill).
-    private static let sdpaMergeKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_sdpa_merge", inputNames: ["pOut", "pMax", "pSum"], outputNames: ["out"],
-        source: """
+    /// `DARKBLOOM_INKLING2_DSPARK_MERGE_PREFETCH` (default 1; 0 = the record's loop): the split
+    /// merge reads eight split partials before adding them (one load wait per eight splits
+    /// instead of one per split); same partials, same multiply-add order.
+    static let sdpaMergePrefetch: Bool = {
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_MERGE_PREFETCH"] == "1"
+    }()
+
+    private static let sdpaMergeSourceRecord = """
         const uint Q_ROWS = uint(pMax_shape[2]), idx = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
         if (idx >= Q_ROWS * uint(QH)) return;
         const uint lane = thread_index_in_simdgroup, qh = idx % uint(QH), tok = idx / uint(QH);
@@ -2090,7 +2095,40 @@ public final class Inkling2DSparkModel: Module {
             if (wsp != 0.0f) acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)), float4(wsp), acc);
         }
         ((device uint2*)(out + size_t(tok * uint(QH) + qh) * 128u))[lane] = uint2(dspark_pack2(acc.x, acc.y), dspark_pack2(acc.z, acc.w));
-        """, header: metalHeader)
+        """
+
+    private static let sdpaMergeKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_sdpa_merge", inputNames: ["pOut", "pMax", "pSum"], outputNames: ["out"],
+        source: sdpaMergePrefetch
+            ? sdpaMergeSourceRecord.replacingOccurrences(of: sdpaMergeLoopRecord, with: sdpaMergeLoopPrefetch)
+            : sdpaMergeSourceRecord,
+        header: metalHeader)
+
+    private static let sdpaMergeLoopRecord = """
+        for (int sp = 0; sp < SPLIT_K; sp++) {
+            const float wsp = simd_shuffle(myW, ushort(sp));
+            if (wsp != 0.0f) acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)), float4(wsp), acc);
+        }
+        """
+
+    private static let sdpaMergeLoopPrefetch = """
+        for (int s0 = 0; s0 < SPLIT_K; s0 += 8) {
+            float4 pv[8];
+            #pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const int sp = s0 + u;
+                pv[u] = (sp < SPLIT_K) ? *((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)) : float4(0.0f);
+            }
+            #pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const int sp = s0 + u;
+                if (sp < SPLIT_K) {
+                    const float wsp = simd_shuffle(myW, ushort(sp));
+                    if (wsp != 0.0f) acc = fma(pv[u], float4(wsp), acc);
+                }
+            }
+        }
+        """
 
     private static let specPreambleMixBody = """
         const bool sib = (K == 2) && (params_shape[0] > 4) && (params[4] != 0);

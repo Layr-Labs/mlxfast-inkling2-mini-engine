@@ -1576,6 +1576,35 @@ if constexpr (NR == 3) {
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    if constexpr (PF3) {
+        // PF3: the three rows' packed words of step s + SK are loaded while step s decodes (the
+        // record loads each step's words at its top and waits a device round trip per step).
+        // Same words into the same decodes in the same order: same bits.
+        if (ks < NSB) {
+            const uint sbInit = sbBase + uint(ks) * 12u;
+            uint2 s0 = *((const device uint2*)(packed + sbInit)); uint c0 = packed[sbInit + cOff];
+            uint2 s1 = *((const device uint2*)(packed + sbInit + sbDelta)); uint c1 = packed[sbInit + sbDelta + cOff];
+            uint2 s2 = *((const device uint2*)(packed + sbInit + 2u * sbDelta)); uint c2 = packed[sbInit + 2u * sbDelta + cOff];
+            #pragma clang loop unroll(disable)
+            for (int s = ks; s < NSB; s += SK) {
+                uint2 ns0 = uint2(0u), ns1 = uint2(0u), ns2 = uint2(0u); uint nc0 = 0u, nc1 = 0u, nc2 = 0u;
+                const int sn = s + SK;
+                if (sn < NSB) {
+                    const uint sbn = sbBase + uint(sn) * 12u;
+                    ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
+                    ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
+                    ns2 = *((const device uint2*)(packed + sbn + 2u * sbDelta)); nc2 = packed[sbn + 2u * sbDelta + cOff];
+                }
+                bfloat4 ub, vb;
+                bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+                const int k0 = s * 32 + sub * 8;
+                bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
+                bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
+                bytes_decode_mma_4x_bf16(acc2, s2, c2, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
+                s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1; s2 = ns2; c2 = nc2;
+            }
+        }
+    } else {
     #pragma clang loop unroll(disable)
     for (int s = ks; s < NSB; s += SK) {
         const uint sb0 = sbBase + uint(s) * 12u;
@@ -1588,6 +1617,7 @@ if constexpr (NR == 3) {
         s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
         bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
         bytes_decode_mma_4x_bf16(acc2, s0, c0, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
+    }
     }
     threadgroup float* mine = buf + ks * 192;
     simdgroup_store(acc0, mine, 8); simdgroup_store(acc1, mine + 64, 8); simdgroup_store(acc2, mine + 128, 8);
@@ -1639,6 +1669,16 @@ if (tid < 8 * NR) {
     const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
     bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
+    // PREHID: the live rows' residual inputs are loaded before the first res/an store (the
+    // record loop's stores kept each next row's hid load waiting one device round trip).
+    const bool preHid = PREHID && !BOUNDARY && lr <= 4;
+    float hv0 = 0.0f, hv1 = 0.0f, hv2 = 0.0f, hv3 = 0.0f;
+    if (preHid) {
+        hv0 = float(hid[n]);
+        if (lr > 1) hv1 = float(hid[size_t(N) + n]);
+        if (lr > 2) hv2 = float(hid[size_t(2) * N + n]);
+        if (lr > 3) hv3 = float(hid[size_t(3) * N + n]);
+    }
     for (int r = 0; r < lr; r++) {
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
@@ -1659,7 +1699,7 @@ if (tid < 8 * NR) {
         acc = fma(now, c4.w, acc);
         float y = (acc + now) * norm;
         if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
-        res[size_t(r) * N + n] = BOUNDARY ? y : float(hid[size_t(r) * N + n]) + y;
+        res[size_t(r) * N + n] = BOUNDARY ? y : (preHid ? (r == 0 ? hv0 : r == 1 ? hv1 : r == 2 ? hv2 : hv3) : float(hid[size_t(r) * N + n])) + y;
         if (CAP || t == L - 1) {
             const size_t base = size_t(CAP ? r : b) * 3;
             an[(base + 0) * N + n] = h1;
@@ -1866,6 +1906,16 @@ public enum Inkling2BytesProjection {
     @TaskLocal static var oProjPostAttnOverride: Bool? = nil
     static var oProjPostAttnActive: Bool { oProjPostAttnOverride ?? oProjPostAttnEnabled }
 
+    /// `inkling2_bytes_oproj_post_attn_conv` epilogue: load the live rows' residual inputs (up to
+    /// 4) before the first res/an store (`DARKBLOOM_INKLING2_OPROJ_PREHID`, default 1; 0 = the
+    /// record row loop). Same values, same stores.
+    static let oProjPreloadHidden =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PREHID"] != "0"
+    /// `oProjPostAttnConv` with NR = 3: prefetch the next K step's packed words of the three rows
+    /// while the current step decodes, as the NR = 2 path does
+    /// (`DARKBLOOM_INKLING2_OPROJ_NR3_PREFETCH`, default 1; 0 = record). Same bits.
+    static let oProjNR3Prefetch =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_NR3_PREFETCH"] != "0"
     /// Tile output-group multiplier for `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR`:
     /// `1`, `2`, or `3` (default)).
     static let oProjPostAttnNR: Int = {
@@ -2351,6 +2401,8 @@ public enum Inkling2BytesProjection {
             | (capture ? 128 : 0)
             | (tokens << 8)
             | (pregated ? 1 << 20 : 0)
+            | (oProjPreloadHidden ? 1 << 21 : 0)
+            | (oProjNR3Prefetch ? 1 << 22 : 0)
         let key = LaunchKey(
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -2360,7 +2412,7 @@ public enum Inkling2BytesProjection {
                 template: [
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
-                    ("LC", lc), ("RR", referenceRounding),
+                    ("LC", lc), ("RR", referenceRounding), ("PREHID", oProjPreloadHidden), ("PF3", oProjNR3Prefetch),
                     ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
