@@ -129,6 +129,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
     let recurrentState: [CBv2RecurrentStateEvaluation]
     let rowOffsets: [Int]
     let core: Inkling2PagedAttentionCore
+    private let kernelCore: Inkling2KernelAttentionCore?
+    private let attentionStep: Inkling2KernelAttentionCore.Step?
     let configuration: Inkling2TextConfiguration
     let dtype: DType
     let capturesPositions: Bool
@@ -159,6 +161,9 @@ final class Inkling2EngineStepState: Inkling2StepState {
         )
         self.configuration = configuration; self.caches = caches; self.recurrentState = recurrentState
         self.core = core; self.dtype = dtype; self.capturesPositions = capturesPositions
+        let kernelCore = core as? Inkling2KernelAttentionCore
+        self.kernelCore = kernelCore
+        self.attentionStep = kernelCore.map(Inkling2KernelAttentionCore.Step.init)
         self.isLongPrefill = !Inkling2RowExact.active && length > 16
         self.kvCaches = kvCaches
         self.pagedCaches = pagedCaches
@@ -342,7 +347,17 @@ final class Inkling2EngineStepState: Inkling2StepState {
 
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray {
         pendingFlushSlots.append(slot)
+        if let kernelCore, let attentionStep, let pagedCaches {
+            return kernelCore.attend(slot: slot, cache: pagedCaches[slot], step: attentionStep, inputs)
+        }
         return core.attend(slot: slot, cache: caches[slot], rowOffsets: rowOffsets, inputs)
+    }
+
+    func stepTokenMajor(slot: Int, _ inputs: Inkling2KernelAttentionCore.TokenMajorInputs) -> MLXArray? {
+        guard let kernelCore, let attentionStep, let pagedCaches else { return nil }
+        pendingFlushSlots.append(slot)
+        return kernelCore.attendTokenMajor(
+            slot: slot, cache: pagedCaches[slot], step: attentionStep, inputs)
     }
 
     func attendFusedPrep(
@@ -351,12 +366,46 @@ final class Inkling2EngineStepState: Inkling2StepState {
         prep: Inkling2PagedAttention.FusedPrepInputs,
         fallback: () -> (inputs: Inkling2AttentionInputs, convState: MLXArray)
     ) -> (output: MLXArray, convState: MLXArray, gated: Bool)? {
-        guard !hasCustomPositionIds, let kernelCore = core as? Inkling2KernelAttentionCore else {
+        attendKernelFusedPrep(
+            slot: slot, batch: batch, queries: queries, queryHeads: queryHeads,
+            kvHeads: kvHeads, headDim: headDim, window: window, scale: scale,
+            relativeProjection: relativeProjection, prep: prep
+        ) {
+            let (inputs, convState) = fallback()
+            return .init(
+                inputs: .init(headMajor: inputs), convState: convState,
+                headMajorKV: (inputs.keys, inputs.values))
+        }
+    }
+
+    func attendFusedPrep(
+        slot: Int, batch: Int, queries: Int, queryHeads: Int, kvHeads: Int, headDim: Int,
+        window: Int?, scale: Float, relativeProjection: MLXArray,
+        prep: Inkling2PagedAttention.FusedPrepInputs,
+        fallback: () -> (inputs: Inkling2KernelAttentionCore.TokenMajorInputs, convState: MLXArray)
+    ) -> (output: MLXArray, convState: MLXArray, gated: Bool)? {
+        attendKernelFusedPrep(
+            slot: slot, batch: batch, queries: queries, queryHeads: queryHeads,
+            kvHeads: kvHeads, headDim: headDim, window: window, scale: scale,
+            relativeProjection: relativeProjection, prep: prep
+        ) {
+            let (inputs, convState) = fallback()
+            return .init(inputs: inputs, convState: convState, headMajorKV: nil)
+        }
+    }
+
+    private func attendKernelFusedPrep(
+        slot: Int, batch: Int, queries: Int, queryHeads: Int, kvHeads: Int, headDim: Int,
+        window: Int?, scale: Float, relativeProjection: MLXArray,
+        prep: Inkling2PagedAttention.FusedPrepInputs,
+        fallback: () -> Inkling2KernelAttentionCore.FusedPrepFallback
+    ) -> (output: MLXArray, convState: MLXArray, gated: Bool)? {
+        guard !hasCustomPositionIds, let kernelCore, let attentionStep, let pagedCaches else {
             return nil
         }
         pendingFlushSlots.append(slot)
         return kernelCore.attendFusedPrep(
-            slot: slot, cache: caches[slot], batch: batch, queries: queries,
+            slot: slot, cache: pagedCaches[slot], step: attentionStep, batch: batch, queries: queries,
             queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim, dtype: dtype,
             window: window, scale: scale, relativeProjection: relativeProjection,
             prep: prep, fallback: fallback)
@@ -439,6 +488,9 @@ extension Inkling2Model {
 
     func resolveCaches(_ cache: [KVCache]?) -> ([any CBv2AttendingLayerCache], [any KVCache], [PagedLayerCache]?) {
         let kvs = cache ?? []
+        if let verification = CBv2MTPVerificationLayerCaches.current, verification.matches(kvs) {
+            return (verification.attending, verification.kv, verification.paged)
+        }
         var att: [any CBv2AttendingLayerCache] = []; att.reserveCapacity(kvs.count)
         var paged: [PagedLayerCache]? = kvs.isEmpty ? nil : []; paged?.reserveCapacity(kvs.count)
         for item in kvs {
@@ -694,7 +746,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
     static let mtpCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 80 }
+        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 48 }
         return v > 0 ? v : nil
     }()
 

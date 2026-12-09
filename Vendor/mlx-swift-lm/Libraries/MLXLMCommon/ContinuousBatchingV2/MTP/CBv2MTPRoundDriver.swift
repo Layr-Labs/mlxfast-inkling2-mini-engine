@@ -1290,6 +1290,7 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
         fastAdaptiveStates.removeValue(forKey: id)
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
     }
 
     /// The request left the engine for good — ids are legally reusable, so
@@ -1305,6 +1306,7 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
         fastAdaptiveStates.removeValue(forKey: id)
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
     }
 
     /// Invalidate only adaptive stateless learning. Other live rows retain

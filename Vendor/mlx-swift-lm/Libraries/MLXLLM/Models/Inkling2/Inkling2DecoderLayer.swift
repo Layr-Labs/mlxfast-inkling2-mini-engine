@@ -60,6 +60,33 @@ final class Inkling2DecoderLayer: Module {
     }
 
     func invalidatePreparedState() {
+        var weights: [MLXArray] = [
+            attention.queryProjection.weight, attention.relativeLinear.weight,
+            attention.sinkProjection.weight, attention.outputGate.weight,
+            attention.keyProjection.weight, attention.valueProjection.weight,
+            attention.outputProjection.weight, mlp.router.weight,
+        ]
+        var halfWeights: [MLXArray] = [mlp.router.weight]
+        var scales: [MLXArray] = []
+        if let kc = attention.keyConvolution as? Inkling2DynamicShortConvolution {
+            weights.append(kc.weightProjection)
+        }
+        if let vc = attention.valueConvolution as? Inkling2DynamicShortConvolution {
+            weights.append(vc.weightProjection)
+        }
+        if let c = controllers {
+            weights.append(contentsOf: [c.query.down, c.key.down, c.value.down, c.mlp.down])
+            halfWeights.append(contentsOf: [
+                c.query.forget, c.query.gain, c.key.forget, c.key.gain,
+                c.value.forget, c.value.gain, c.mlp.forget, c.mlp.gain,
+            ])
+        }
+        if let q = mlp.experts.gateUp as? Inkling2QuantizedExpertBank { scales.append(q.scales) }
+        if let q = mlp.experts.down as? Inkling2QuantizedExpertBank { scales.append(q.scales) }
+        let evictedHalf = Inkling2Kernels.invalidateHalfCopies(weights: halfWeights)
+        Inkling2ExactFP32.invalidateExactWeights(halfWeights)
+        Inkling2BytesProjection.invalidate(weights: weights + evictedHalf)
+        Inkling2NVFP4Scales5.invalidate(scales: scales)
         attention.invalidateDecodeProjections()
         for gate in controllers?.gates ?? [] { gate.invalidateFusedGates() }
     }

@@ -3524,6 +3524,13 @@ final class Inkling2CertifiedHeadCell: @unchecked Sendable {
             return head
         }
     }
+
+    func invalidate() {
+        lock.withLock {
+            head = nil
+            failed = false
+        }
+    }
 }
 
 extension Inkling2Model: CBv2CertifiedTokenModel {

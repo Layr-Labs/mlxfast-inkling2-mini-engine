@@ -61,6 +61,10 @@ public enum Inkling2PagedAttention {
     @TaskLocal public static var fusedAttnPrepOverride: Bool? = nil
     public static var fusedAttnPrepActive: Bool { fusedAttnPrepOverride ?? fusedAttnPrepEnabled }
 
+    /// Share historical K/V between the two query blocks in three-row verify.
+    private static let fusedPrepSharedKVEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_SHARE_KV"] != "0"
+
     /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
     public struct FusedPrepInputs {
         public let products: MLXArray
@@ -374,7 +378,13 @@ public enum Inkling2PagedAttention {
         private var counters: MLXArray?
         private var states: MLXArray?
 
-        func buffers(counters needCounters: Int, states needStates: Int) -> (MLXArray, MLXArray) {
+        func buffers(counters: Int, states: Int) -> (MLXArray, MLXArray) {
+            LocalCache.current.workspace(self, counters: counters, states: states)
+        }
+
+        fileprivate func sharedBuffers(counters needCounters: Int, states needStates: Int)
+            -> (MLXArray, MLXArray)
+        {
             lock.withLockUnchecked {
                 if let c = counters, c.size >= needCounters, let w = states, w.size >= needStates {
                     return (c, w)
@@ -780,7 +790,7 @@ public enum Inkling2PagedAttention {
                 preconditionFailure("1 segments exceed one dispatch")
             }
             let off = Int64(seg.dim(1) * kvHeads * pageSize * headDim)
-            let offArr = segmentOffsets.singleArray(off, bindings: bindings)
+            let offArr = LocalCache.current.segmentOffset(.single(off, bindings))
             if bindings == 2 { return ([seg, seg, offArr], 2) }
             var padded = [MLXArray](repeating: seg, count: bindings + 1)
             padded[bindings] = offArr
@@ -801,7 +811,7 @@ public enum Inkling2PagedAttention {
         let padded = segments + Array(repeating: segments[0], count: bindings - segments.count)
         offsets += Array(repeating: offsets[0], count: bindings - segments.count)
         offsets += Array(repeating: 0, count: max(0, 8 - offsets.count))
-        return (padded + [segmentOffsets.array(offsets)], bindings)
+        return (padded + [LocalCache.current.segmentOffset(.multiple(offsets))], bindings)
     }
 
     /// A bucketed call: one split dispatch per bucket (each (row, partition)
@@ -909,8 +919,12 @@ public enum Inkling2PagedAttention {
         let gqa = queryHeads / kvHeads
         guard gqa <= 8 else { return nil }
         let qpt = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
-        let groups = (l + qpt - 1) / qpt
-        let fusedStates = b * kvHeads * groups * qpt * gqa * plan.maxPartitions * (headDim + 2)
+        let shareKV =
+            fusedPrepSharedKVEnabled && l == 3 && gqa == 3
+            && (dtype == .bfloat16 || dtype == .float16)
+        let groups = shareKV ? 1 : (l + qpt - 1) / qpt
+        let pairsPerGroup = (shareKV ? l : qpt) * gqa
+        let fusedStates = b * kvHeads * groups * pairsPerGroup * plan.maxPartitions * (headDim + 2)
         guard fusedStates * 4 <= fusedWorkspaceLimit else { return nil }
         if (qpt * gqa + 7) / 8 > 1, let cap = fusedMultiBlockCap, plan.maxPartitions > cap {
             return nil
@@ -935,7 +949,7 @@ public enum Inkling2PagedAttention {
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
             qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
-            gateOffset: prep.gateOffset ?? -1)
+            gateOffset: prep.gateOffset ?? -1, shareKV: shareKV)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
@@ -1151,6 +1165,7 @@ public enum Inkling2PagedAttention {
         let rScaleDType: DType
         /// Output-gate column offset in `prod` (`OGATE`/`OGO`), or -1 for the ungated store.
         var gateOffset: Int = -1
+        var shareKV: Bool = false
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1239,6 +1254,7 @@ public enum Inkling2PagedAttention {
                     + (rowLimited ? "_lr" : "")
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
+                    + (p.shareKV ? "_share_kv" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
@@ -1307,6 +1323,10 @@ public enum Inkling2PagedAttention {
                 switch pass {
                 case .fusedPrep:
                     let binding = storageBinding(variant.storageBindings, mapped: false)
+                    let body =
+                        variant.prep?.shareKV == true
+                        ? Inkling2PagedAttentionMetal.fused8SharedKVPrepBody
+                        : Inkling2PagedAttentionMetal.fused8PrepBody
                     let pageInputs = binding.names.filter { $0 != "segoff" }
                     let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
                     made = MLXFast.metalKernel(
@@ -1314,7 +1334,7 @@ public enum Inkling2PagedAttention {
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
                         outputNames: ["out", "fence", "cn"],
-                        source: Inkling2PagedAttentionMetal.fused8PrepBody
+                        source: body
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
@@ -1464,30 +1484,85 @@ public enum Inkling2PagedAttention {
 
     /// Prepared launches: the template, grid and outputs of a call shape are
     /// bound once, so a call only passes its inputs.
-    final class LaunchCache: @unchecked Sendable {
-        private let lock = OSAllocatedUnfairLock()
+    private final class LocalCache {
+        enum OffsetKey: Hashable {
+            case single(Int64, Int)
+            case multiple([Int64])
+        }
+
+        private final class WeakOffset {
+            weak var value: MLXArray?
+            init(_ value: MLXArray) { self.value = value }
+        }
+
+        private final class Workspace {
+            weak var owner: FusedWorkspace?
+            weak var counters: MLXArray?
+            weak var states: MLXArray?
+
+            init(owner: FusedWorkspace, counters: MLXArray, states: MLXArray) {
+                self.owner = owner
+                self.counters = counters
+                self.states = states
+            }
+        }
+
+        private static let threadKey = "darkbloom.inkling2.pagedAttention"
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
-        /// Shapes grow with batch composition and context; start over rather
-        /// than keep every one.
-        static let capacity = 4096
+        private var offsets: [OffsetKey: WeakOffset] = [:]
+        private var workspaces: [ObjectIdentifier: Workspace] = [:]
+
+        static var current: LocalCache {
+            let dictionary = Thread.current.threadDictionary
+            if let cache = dictionary[threadKey] as? LocalCache { return cache }
+            let cache = LocalCache()
+            dictionary[threadKey] = cache
+            return cache
+        }
 
         func launch(
             _ key: LaunchKey,
             _ prepare: (MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch
         ) -> MLXFast.MLXFastKernel.Launch {
-            if let made = lock.withLock({ launches[key] }) {
-                return made
-            }
+            if let made = launches[key] { return made }
+            if launches.count >= 4096 { launches.removeAll(keepingCapacity: true) }
             let made = prepare(kernels.kernel(key.pass, key.variant))
-            lock.withLock {
-                if launches.count >= Self.capacity { launches.removeAll(keepingCapacity: true) }
-                launches[key] = made
-            }
+            launches[key] = made
             return made
+        }
+
+        func segmentOffset(_ key: OffsetKey) -> MLXArray {
+            if let hit = offsets[key]?.value { return hit }
+            let array: MLXArray
+            switch key {
+            case .single(let offset, let bindings):
+                array = segmentOffsets.singleArray(offset, bindings: bindings)
+            case .multiple(let values):
+                array = segmentOffsets.array(values)
+            }
+            if offsets.count >= 128 { offsets.removeAll(keepingCapacity: true) }
+            offsets[key] = WeakOffset(array)
+            return array
+        }
+
+        func workspace(
+            _ owner: FusedWorkspace, counters neededCounters: Int, states neededStates: Int
+        ) -> (MLXArray, MLXArray) {
+            let id = ObjectIdentifier(owner)
+            if let cached = workspaces[id], cached.owner === owner,
+                let counters = cached.counters, counters.size >= neededCounters,
+                let states = cached.states, states.size >= neededStates
+            {
+                return (counters, states)
+            }
+            let (counters, states) = owner.sharedBuffers(counters: neededCounters, states: neededStates)
+            if workspaces.count >= 32 { workspaces.removeAll(keepingCapacity: true) }
+            workspaces[id] = Workspace(owner: owner, counters: counters, states: states)
+            return (counters, states)
         }
     }
 
-    static let launches = LaunchCache()
+    private static var launches: LocalCache { LocalCache.current }
 
     /// Device copies of segment value offsets: a pool's segments keep their
     /// sizes, so calls reuse a handful of these.

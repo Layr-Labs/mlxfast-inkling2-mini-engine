@@ -5,6 +5,12 @@
 import Foundation
 import MLX
 
+package protocol CBv2MTPHiddenPrefixFinalizing: CBv2MTPRequestStatefulDrafter {
+    func finalizeRoundWithHiddenPrefix(
+        requestState: any CBv2MTPRequestState, confirmedInputTokens: Int,
+        committedDraftTokens: MLXArray, targetHidden: MLXArray, batchIndex: Int)
+}
+
 extension EngineLoopV2 {
     /// Runs before ordinary token finalization and any deferred request frees.
     /// Sample-token readback alone need not fence independent assistant roots
@@ -118,6 +124,22 @@ extension EngineLoopV2 {
         state: any CBv2MTPRequestState, committedDrafts: Int, remaining: Int
     )
 
+    private func mtpFinalizeAssistant(
+        _ drafter: any CBv2MTPRequestStatefulDrafter, state: any CBv2MTPRequestState,
+        drafts: MLXArray, hidden: MLXArray, batchIndex: Int
+    ) {
+        let count = drafts.dim(1)
+        if let prefixFinalizer = drafter as? any CBv2MTPHiddenPrefixFinalizing {
+            prefixFinalizer.finalizeRoundWithHiddenPrefix(
+                requestState: state, confirmedInputTokens: 1 + count, committedDraftTokens: drafts,
+                targetHidden: hidden, batchIndex: batchIndex)
+        } else {
+            drafter.finalizeRound(
+                requestState: state, confirmedInputTokens: 1 + count, committedDraftTokens: drafts,
+                committedTargetHidden: hidden[batchIndex ..< batchIndex + 1, 0 ..< count, 0...])
+        }
+    }
+
     private func mtpTryPrelaunchNextDraft(
         driver mtp: CBv2MTPRoundDriver, verify: CBv2MTPRoundInFlight.Verify,
         rows: [MTPPrelaunchRow]
@@ -150,10 +172,9 @@ extension EngineLoopV2 {
         else { return false }
         for row in rows {
             let b = row.batchIndex, n = row.committedDrafts
-            blockDrafter.finalizeRound(
-                requestState: row.state, confirmedInputTokens: 1 + n,
-                committedDraftTokens: verify.draftIDs[b ..< (b + 1), 0 ..< n],
-                committedTargetHidden: verify.lastHidden[b ..< (b + 1), 0 ..< n, 0...])
+            mtpFinalizeAssistant(
+                blockDrafter, state: row.state, drafts: verify.draftIDs[b ..< (b + 1), 0 ..< n],
+                hidden: verify.lastHidden, batchIndex: b)
         }
         let seedTokens = batch == 1 ? [rows[0].seed] : rows.map(\.seed)
         let seedCol = MLXArray(seedTokens, [batch, 1])
@@ -518,12 +539,9 @@ extension EngineLoopV2 {
                             (siblingBranch2 && committedDraftCount == 1)
                             ? verify.draftIDs[0 ..< 1, 1 ..< 2]
                             : verify.draftIDs[0 ..< 1, 0 ..< committedDraftCount]
-                        stateful.finalizeRound(
-                            requestState: state,
-                            confirmedInputTokens: 1 + committedDraftCount,
-                            committedDraftTokens: draftSlice,
-                            committedTargetHidden: verify.lastHidden[
-                                0 ..< 1, 0 ..< committedDraftCount, 0...])
+                        mtpFinalizeAssistant(
+                            stateful, state: state, drafts: draftSlice, hidden: verify.lastHidden,
+                            batchIndex: 0)
                     }
                     if rejected > 0 {
                         scheduler.discardPendingSamples(id: id, count: rejected)
@@ -1044,6 +1062,39 @@ extension EngineLoopV2 {
 
             // Correct KV and scheduler state before any terminal release.
             let confirmed = kept.count
+            let observedAccepted = min(accepted, confirmed)
+            let wantsLogprobs = rec.request.sampling.topLogprobs > 0
+            var emittedGeneralEarly = false
+            if Self.mtpFinalEmitFirstEnabled, outcomes.count == 1, !hasStopStrings, !wantsLogprobs {
+                // Record the round audit strictly BEFORE delta emission so
+                // `roundJournal()` always covers every token a consumer drains.
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+                let endsWithStopToken = finishReason == .stop
+                let visibleTokens = outcome.constraintFailure == nil ? kept : Array(kept.dropLast())
+                let pushTokens = endsWithStopToken ? Array(visibleTokens.dropLast()) : visibleTokens
+                let allTokens = visibleTokens
+                let stream = stream(for: id)
+                stream?.reserveEmission()
+                let trackedLoop = nativeShutdownState == nil ? nil : self
+                enqueueDetokenization(owner: detokenizer) {
+                    let text = pushTokens.isEmpty ? "" : (detokenizer?.push(pushTokens) ?? "")
+                    let publish: () -> Void = {
+                        stream?.emit(
+                            .delta(text: text, tokens: allTokens, logprobs: nil),
+                            consumingReservation: true)
+                    }
+                    if let trackedLoop {
+                        _ = trackedLoop.nativeCommit(publish)
+                    } else {
+                        publish()
+                    }
+                }
+                emittedGeneralEarly = true
+            }
             round.committedVerifyTokenCount +=
                 kept.filter {
                     !rec.request.stopTokens.contains($0)
@@ -1106,14 +1157,9 @@ extension EngineLoopV2 {
                     (outcome.siblingBranch2 && committedDraftCount == 1)
                     ? verify.draftIDs[batchIndex ..< batchIndex + 1, 1 ..< 2]
                     : verify.draftIDs[batchIndex ..< batchIndex + 1, 0 ..< committedDraftCount]
-                stateful.finalizeRound(
-                    requestState: state,
-                    confirmedInputTokens: 1 + committedDraftCount,
-                    committedDraftTokens: draftSlice,
-                    committedTargetHidden: verify.lastHidden[
-                        batchIndex ..< batchIndex + 1,
-                        0 ..< committedDraftCount,
-                        0...])
+                mtpFinalizeAssistant(
+                    stateful, state: state, drafts: draftSlice, hidden: verify.lastHidden,
+                    batchIndex: batchIndex)
             }
             if rejected > 0 {
                 scheduler.discardPendingSamples(id: id, count: rejected)
@@ -1134,7 +1180,6 @@ extension EngineLoopV2 {
             // gather does not cover them (unreachable under the admission
             // gate), the tokens are withheld and the request ends with an
             // error, counted as `logprob_gather_mismatch`.
-            let wantsLogprobs = rec.request.sampling.topLogprobs > 0
             func emittedLogprobs(_ tokens: [Int]) -> (ok: Bool, value: [CBv2TokenLogprob]?) {
                 guard wantsLogprobs, !tokens.isEmpty else { return (true, nil) }
                 let base = batchIndex * (1 + k)
@@ -1151,44 +1196,45 @@ extension EngineLoopV2 {
                 }
                 return (true, entries)
             }
-            if hasStopStrings {
-                // A grammar-failing token is never emitted (ordinary decode
-                // finishes with the error before emitting it).
-                let visibleTokens = keptFailingToken ? Array(kept.dropLast()) : kept
-                let logprobs = emittedLogprobs(visibleTokens)
-                if logprobs.ok {
-                    stream(for: id)?.emit(
-                        .delta(
-                            text: textPieces.joined(), tokens: visibleTokens,
-                            logprobs: logprobs.value))
-                }
-            } else {
-                let endsWithStopToken = finishReason == .stop
-                let visibleTokens = outcome.constraintFailure == nil ? kept : Array(kept.dropLast())
-                let pushTokens = endsWithStopToken ? Array(visibleTokens.dropLast()) : visibleTokens
-                let allTokens = visibleTokens
-                let logprobs = emittedLogprobs(allTokens)
-                if logprobs.ok {
-                    let stream = stream(for: id)
-                    stream?.reserveEmission()
-                    let trackedLoop = nativeShutdownState == nil ? nil : self
-                    enqueueDetokenization(owner: detokenizer) {
-                        let text = pushTokens.isEmpty ? "" : (detokenizer?.push(pushTokens) ?? "")
-                        let publish: () -> Void = {
-                            stream?.emit(
-                                .delta(text: text, tokens: allTokens, logprobs: logprobs.value),
-                                consumingReservation: true)
-                        }
-                        if let trackedLoop {
-                            _ = trackedLoop.nativeCommit(publish)
-                        } else {
-                            publish()
+            if !emittedGeneralEarly {
+                if hasStopStrings {
+                    // A grammar-failing token is never emitted (ordinary decode
+                    // finishes with the error before emitting it).
+                    let visibleTokens = keptFailingToken ? Array(kept.dropLast()) : kept
+                    let logprobs = emittedLogprobs(visibleTokens)
+                    if logprobs.ok {
+                        stream(for: id)?.emit(
+                            .delta(
+                                text: textPieces.joined(), tokens: visibleTokens,
+                                logprobs: logprobs.value))
+                    }
+                } else {
+                    let endsWithStopToken = finishReason == .stop
+                    let visibleTokens = outcome.constraintFailure == nil ? kept : Array(kept.dropLast())
+                    let pushTokens = endsWithStopToken ? Array(visibleTokens.dropLast()) : visibleTokens
+                    let allTokens = visibleTokens
+                    let logprobs = emittedLogprobs(allTokens)
+                    if logprobs.ok {
+                        let stream = stream(for: id)
+                        stream?.reserveEmission()
+                        let trackedLoop = nativeShutdownState == nil ? nil : self
+                        enqueueDetokenization(owner: detokenizer) {
+                            let text = pushTokens.isEmpty ? "" : (detokenizer?.push(pushTokens) ?? "")
+                            let publish: () -> Void = {
+                                stream?.emit(
+                                    .delta(text: text, tokens: allTokens, logprobs: logprobs.value),
+                                    consumingReservation: true)
+                            }
+                            if let trackedLoop {
+                                _ = trackedLoop.nativeCommit(publish)
+                            } else {
+                                publish()
+                            }
                         }
                     }
                 }
             }
 
-            let observedAccepted = min(accepted, confirmed)
             // Per-request timing: this verify row confirmed at the step's
             // readback-done instant (already read by `finalize`).
             rec.recordStepParticipation(step: step, batchRows: step.tokenProducingRows)
@@ -1201,12 +1247,14 @@ extension EngineLoopV2 {
                 rec.timing.decodeSteps &+= 1
                 decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
             }
-            // engine-local: per-round audit record (benchmark free-run audit)
-            mtp.recordRound(
-                drafted: k, accepted: observedAccepted, emitted: confirmed,
-                audit: CBv2MTPRoundAuditRecord(
-                    requestID: id.raw, drafted: k,
-                    accepted: accepted, committed: confirmed))
+            if !emittedGeneralEarly {
+                // engine-local: per-round audit record (benchmark free-run audit)
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+            }
             let rejectionObserved = accepted < k && confirmed > accepted
             let acceptanceTruncated =
                 !rejectionObserved && confirmed <= accepted && confirmed < k
@@ -1237,6 +1285,7 @@ extension EngineLoopV2 {
                         requestState: state)
                     mtp.releaseDetachedAssistantState(state)
                 }
+                CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
                 finishRequest(id, reason: finishReason)
             } else {
                 if let state = metadata.assistantState {
