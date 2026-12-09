@@ -68,12 +68,53 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
 
     public init() {}
 
+    /// Packed prompt K/V per (engine, slot) (`DARKBLOOM_INKLING2_KV_PACK`). Dropped by any
+    /// call that goes through `attend` (prompt chunks: a new request rewrites the pages) and
+    /// by a decode call below the packed end. Guarded by `lock`.
+    private struct PackKey: Hashable {
+        let engine: ObjectIdentifier
+        let slot: Int
+    }
+    private var packedPrompts: [PackKey: Inkling2PagedAttention.PackedPrompt] = [:]
+
+    private func packedPrompt(
+        engine: ObjectIdentifier, slot: Int, plan: Inkling2PagedAttention.Plan,
+        cache: Inkling2PagedAttention.PagedKV, kvHeads: Int, headDim: Int
+    ) -> Inkling2PagedAttention.PackedPrompt? {
+        guard Inkling2PagedAttention.kvPackEnabled else { return nil }
+        let key = PackKey(engine: engine, slot: slot)
+        guard plan.rows.count == 1, plan.rows[0].base == 0 else {
+            lock.withLockUnchecked { packedPrompts[key] = nil }
+            return nil
+        }
+        let qstart = plan.rows[0].queryStart
+        let held: Inkling2PagedAttention.PackedPrompt? = lock.withLockUnchecked {
+            guard let p = packedPrompts[key] else { return nil }
+            if p.endPosition <= qstart { return p }
+            packedPrompts[key] = nil
+            return nil
+        }
+        if let held { return held }
+        guard
+            let made = Inkling2PagedAttention.packPrompt(
+                cache: cache, plan: plan, kvHeads: kvHeads, headDim: headDim)
+        else { return nil }
+        lock.withLockUnchecked {
+            packedPrompts = packedPrompts.filter { $0.key.engine == engine }
+            packedPrompts[key] = made
+        }
+        return made
+    }
+
     public func attend(
         slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
         _ inputs: Inkling2AttentionInputs
     ) -> MLXArray {
         guard let paged = cache as? PagedLayerCache else {
             preconditionFailure("Inkling2 slot \(slot): the paged kernel needs a PagedLayerCache")
+        }
+        lock.withLockUnchecked {
+            _ = packedPrompts.removeValue(forKey: PackKey(engine: paged.poolIdentity, slot: slot))
         }
         let (b, l) = (inputs.queries.dim(0), inputs.queries.dim(2))
         let width = inputs.queries.dim(1) * inputs.queries.dim(3)
@@ -192,7 +233,10 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             if pages.writesTokens, !gatheredWrite,
                 let fused = Inkling2PagedAttention.attendFusedPrep(
                     prep: prep, proj: relativeProjection, queryHeads: queryHeads, kvHeads: kvHeads,
-                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr)
+                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr,
+                    packed: self.packedPrompt(
+                        engine: engine, slot: slot, plan: plan, cache: pagedKV,
+                        kvHeads: kvHeads, headDim: headDim))
             {
                 convResult = fused.convState
                 gated = fused.outputGateApplied

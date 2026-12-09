@@ -2451,6 +2451,22 @@ enum Inkling2PagedAttentionMetal {
     /// Helpers for `fused8PrepBody`: exact 0-ULP simd reduction + TG-sourced Q/rel/K QK^T.
     static let fusedPrepHeader = #"""
         namespace ink2 {
+        // One packed prompt page (`kv_pack`), 16 rows of D values: sign|mantissa bytes
+        // [16][D], 4-bit exponent codes [16][D/2] (low nibble = even column), then one
+        // exponent base per row (0xFF: the row stays raw and is read from the page).
+        template <int D>
+        inline float pk_load(const device uint8_t* pg, const device bfloat* raw, int r, int c) {
+            const uint bs = pg[16 * D + 8 * D + r];
+            if (bs == 0xFFu) return float(raw[(size_t)r * D + c]);
+            const uint sm = pg[r * D + c];
+            const uint cb = pg[16 * D + r * (D / 2) + (c >> 1)];
+            const uint e = bs + ((c & 1) ? (cb >> 4) : (cb & 15u));
+            return float(as_type<bfloat>(ushort(((sm & 0x80u) << 8) | (e << 7) | (sm & 0x7Fu))));
+        }
+        template <int D, typename T>
+        inline float pk_load(const device uint8_t* pg, const device T* raw, int r, int c) {
+            return float(raw[(size_t)r * D + c]);
+        }
         inline float prep_simd_total(float v) {
             v += simd_shuffle_down(v, 16);
             v += simd_shuffle_down(v, 8);
@@ -2467,12 +2483,26 @@ enum Inkling2PagedAttentionMetal {
             const threadgroup T* qptr, float sc_l2e,
             int q0, bool has_second, int qpos, int lo, int qstart, int base, int L,
             const threadgroup T* rel_ptr, bool present, const device PT* proj, uint lane,
-            int sib_skip_k = -1, int sib_self_k = -1)
+            int sib_skip_k = -1, int sib_self_k = -1,
+            const device uint8_t* kpk = nullptr)
         {
             const short2 fc = frag_coord(lane);
             s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            if (is_fast) {
+            if (is_fast && kpk != nullptr) {
+                // Packed prompt page (`kv_pack`): the stored BF16 values, so the same products.
+                #pragma clang loop unroll(disable)
+                for (int c = 0; c < NF; c++) {
+                    const vec<T, 2> qv = *reinterpret_cast<const threadgroup vec<T, 2>*>(qptr + c * 8);
+                    frag qc, kt0, kt1;
+                    set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                    const int col = c * 8 + fc.y;
+                    set_frag(kt0, pk_load<D>(kpk, kpage, fc.x, col), pk_load<D>(kpk, kpage, fc.x + 1, col));
+                    simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                    set_frag(kt1, pk_load<D>(kpk, kpage, fc.x + 8, col), pk_load<D>(kpk, kpage, fc.x + 9, col));
+                    simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                }
+            } else if (is_fast) {
                 const device T* kp0_ptr = kpage + (size_t)fc.x * D + fc.y;
                 const device T* kp1_ptr = kp0_ptr + (size_t)8 * D;
                 constexpr int U = (NF >= QK_U && NF % QK_U == 0) ? QK_U : NF;
@@ -2628,6 +2658,39 @@ enum Inkling2PagedAttentionMetal {
     /// Eliminates `attentionPrepKernel` dispatch and all intermediate Q/K/V/rel/sink DRAM round-trips;
     /// stages prepared Q/rel/sinks/new-KV in TG SRAM (`< 15 KB`, `63-68 GPRs`, `0 B` spill on `g17s`),
     /// writes new K/V directly to pages and updated conv states to `cn` on `z == 0`. 0-ULP exact.
+    /// Packs prompt pages `[0, prm[1])` of row 0 for `fused8PrepBody` (`kv_pack`): one thread per
+    /// (page, K or V, kv head, row). A row whose exponents span more than 15 binades keeps base
+    /// 0xFF and is read raw from its page. Lossless: the decode rebuilds the stored BF16 bits.
+    static let kvPackBody = #"""
+            const uint gid = thread_position_in_grid.x;
+            const int r = (int)(gid % (uint)S);
+            uint t = gid / (uint)S;
+            const int kvh = (int)(t % (uint)KVH); t /= (uint)KVH;
+            const int kv = (int)(t % 2u);
+            const int lp = (int)(t / 2u);
+            (void)wfence;  // orders the pack behind the group's earlier page writes
+            if (lp >= prm[1]) return;
+            PAGES_DECL
+            const int entry = tables[lp % prm[0]];
+            const device T* src = (kv == 0 ? pages.key_page(entry) : pages.value_page(entry))
+                + (size_t)kvh * S * D + (size_t)r * D;
+            device uint8_t* pg = out + ((size_t)(lp * 2 + kv) * KVH + kvh) * ((size_t)24 * D + 16);
+            uint mn = 255u, mx = 0u;
+            for (int c = 0; c < D; c++) {
+                const uint e = (uint(as_type<ushort>(src[c])) >> 7) & 0xFFu;
+                mn = min(mn, e); mx = max(mx, e);
+            }
+            const bool ok = (mx - mn <= 14u) && (mn < 255u);
+            for (int c = 0; c < D; c += 2) {
+                const uint w0 = uint(as_type<ushort>(src[c])), w1 = uint(as_type<ushort>(src[c + 1]));
+                pg[r * D + c] = uint8_t(((w0 >> 8) & 0x80u) | (w0 & 0x7Fu));
+                pg[r * D + c + 1] = uint8_t(((w1 >> 8) & 0x80u) | (w1 & 0x7Fu));
+                const uint c0 = ok ? (((w0 >> 7) & 0xFFu) - mn) : 0u, c1 = ok ? (((w1 >> 7) & 0xFFu) - mn) : 0u;
+                pg[16 * D + r * (D / 2) + (c >> 1)] = uint8_t(c0 | (c1 << 4));
+            }
+            pg[24 * D + r] = uint8_t(ok ? mn : 255u);
+        """#
+
     static let fused8PrepBody = #"""
             constexpr int NF = D / 8;
             constexpr int C_PER_SG = NF / 4;
@@ -2908,6 +2971,8 @@ enum Inkling2PagedAttentionMetal {
             const int h_idx = (int)(sg >> 2);
             const int pk = (int)(sg & 3u);
             const size_t head = (size_t)kvh * S * D;
+            const int pk_end = (nrows == 1) ? kvpn[0] : 0;
+            constexpr size_t PGB = (size_t)24 * D + 16;
 
             ink2::frag s0, s1;
             bool my_page_active = false;
@@ -2933,7 +2998,9 @@ enum Inkling2PagedAttentionMetal {
                     const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8>(
                         s0, s1, my_kp0, is_fast, pages.key_page(pg_entry) + head, tg_kn,
                         qptr, sc_l2e, q0, has_second, qpos_row, lo_row, qstart, base, i1 + 1, rel_ptr, present, proj, lane,
-                        sib_skip_k, sib_self_k);
+                        sib_skip_k, sib_self_k,
+                        (is_fast && my_kp0 + S <= pk_end)
+                            ? kvpk + ((size_t)((my_kp0 / S) * 2) * KVH + kvh) * PGB : nullptr);
                     if (fc.x == 0) tg_tmax[sg * 8 + fc.y] = tmax;
                 } else if (fc.x == 0) {
                     tg_tmax[sg * 8 + fc.y] = -FLT_MAX;
@@ -2986,7 +3053,19 @@ enum Inkling2PagedAttentionMetal {
                         o[ci].thread_elements()[0] *= corr;
                         o[ci].thread_elements()[1] *= corr;
                     }
-                    if (act == 1) {
+                    const int kp0_pk = p * PTOK + pg_slot * S;
+                    if (act == 1 && kp0_pk + S <= pk_end) {
+                        const device uint8_t* vpk = kvpk + ((size_t)((kp0_pk / S) * 2 + 1) * KVH + kvh) * PGB;
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < C_PER_SG; ci++) {
+                            const int col = (c_base + ci) * 8 + fc.x;
+                            ink2::frag vf0, vf1;
+                            ink2::set_frag(vf0, ink2::pk_load<D>(vpk, vpage, fc.y, col), ink2::pk_load<D>(vpk, vpage, fc.y, col + 1));
+                            simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                            ink2::set_frag(vf1, ink2::pk_load<D>(vpk, vpage, fc.y + 8, col), ink2::pk_load<D>(vpk, vpage, fc.y + 8, col + 1));
+                            simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                        }
+                    } else if (act == 1) {
                         const device T* vp0 = vpage + (size_t)fc.y * D + c_base * 8 + fc.x;
                         const device T* vp1 = vp0 + 8 * D;
                         float2 va[C_PER_SG], vb[C_PER_SG];

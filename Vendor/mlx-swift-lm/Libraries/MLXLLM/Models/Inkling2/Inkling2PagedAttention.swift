@@ -890,6 +890,7 @@ public enum Inkling2PagedAttention {
         plan: Plan,
         write: Bool = true,
         liveRows: MLXArray? = nil,
+        packed: PackedPrompt? = nil,
         stream: StreamOrDevice = .default
     ) -> FusedPrepOutput? {
         guard fusedAttnPrepActive else { return nil }
@@ -965,10 +966,85 @@ public enum Inkling2PagedAttention {
         args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
         args.append(counters); args.append(states)
         if rowLimited, let liveRows { args.append(liveRows) }
+        let usePacked = packed != nil && b == 1 && dtype == .bfloat16
+        args.append(usePacked ? packed!.pages : PackedPrompt.nonePages)
+        args.append(usePacked ? packed!.end : PackedPrompt.noneEnd)
         let outputs = launch(args, stream: stream)
         return FusedPrepOutput(
             output: outputs[0], convState: outputs[2], writeFence: outputs[1],
             outputGateApplied: prepVar.gateOffset >= 0)
+    }
+
+    /// Prompt pages of one row in the lossless 12-bit form `fused8PrepBody` reads
+    /// (`Inkling2PagedAttentionMetal.kvPackBody`): positions `[0, endPosition)`.
+    public final class PackedPrompt: @unchecked Sendable {
+        public let pages: MLXArray
+        public let end: MLXArray
+        public let endPosition: Int
+        init(pages: MLXArray, endPosition: Int) {
+            self.pages = pages
+            self.endPosition = endPosition
+            self.end = MLXArray([Int32(endPosition)])
+        }
+        nonisolated(unsafe) static let nonePages = MLXArray([UInt8](repeating: 0, count: 16))
+        nonisolated(unsafe) static let noneEnd = MLXArray([Int32(0)])
+    }
+
+    public static let kvPackEnabled =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_KV_PACK"] ?? "1") == "1"
+    static let kvPackLog = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_KV_PACK_LOG"] == "1"
+    private static let packLock = NSLock()
+    nonisolated(unsafe) private static var packKernels: [String: MLXFast.MLXFastKernel] = [:]
+
+    /// Packs row 0's whole pages below `queryStart` (bf16 slabs or segments, one row, base 0).
+    public static func packPrompt(
+        cache: PagedKV, plan: Plan, kvHeads: Int, headDim: Int, stream: StreamOrDevice = .default
+    ) -> PackedPrompt? {
+        guard kvPackEnabled, plan.rows.count == 1, plan.rows[0].base == 0,
+            cache.dtype == .bfloat16, headDim % 2 == 0, pageSize == 16
+        else { return nil }
+        let row = plan.rows[0]
+        let pagesCount = row.queryStart / pageSize
+        guard pagesCount >= 1, pagesCount <= row.tableLength else { return nil }
+        let storageInputs: [MLXArray]
+        let storageBindings: Int
+        switch cache.storage {
+        case .slab(let keys, let values):
+            (storageInputs, storageBindings) = ([keys, values], 0)
+        case .segments(let segments):
+            guard segments.count <= fusedMaximumSegmentBindings else { return nil }
+            (storageInputs, storageBindings) = segmentInputs(
+                segments, classes: [fewSegmentBindings, fusedMaximumSegmentBindings],
+                dtype: .bfloat16, kvHeads: kvHeads, headDim: headDim)
+        case .segmentBuckets:
+            return nil
+        }
+        let binding = storageBinding(storageBindings, mapped: false)
+        let name = "inkling2_kv_pack_\(storageBindings)"
+        let kernel: MLXFast.MLXFastKernel = packLock.withLock {
+            if let k = packKernels[name] { return k }
+            let k = MLXFast.metalKernel(
+                name: name,
+                inputNames: binding.names + ["tables", "prm", "wfence"],
+                outputNames: ["out"],
+                source: Inkling2PagedAttentionMetal.kvPackBody
+                    .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration),
+                header: Inkling2PagedAttentionMetal.header)
+            packKernels[name] = k
+            return k
+        }
+        let threads = pagesCount * 2 * kvHeads * pageSize
+        let bytes = pagesCount * 2 * kvHeads * (24 * headDim + 16)
+        let launch = kernel.prepare(
+            template: [("T", DType.bfloat16), ("D", headDim), ("S", pageSize), ("KVH", kvHeads)],
+            grid: (((threads + 255) / 256) * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[bytes]], outputDTypes: [.uint8])
+        let prm = MLXArray([Int32(row.tableLength), Int32(pagesCount)])
+        let out = launch(storageInputs + [cache.tables, prm, cache.writeFence], stream: stream)
+        if kvPackLog {
+            FileHandle.standardError.write(Data("KVPACK pages=\(pagesCount) end=\(pagesCount * pageSize)\n".utf8))
+        }
+        return PackedPrompt(pages: out[0], endPosition: pagesCount * pageSize)
     }
 
     /// Convenience form that builds the plan for this call only.
@@ -1312,7 +1388,7 @@ public enum Inkling2PagedAttention {
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
-                            + binding.names + ["tables", "rowinfo", "wfence"] + extra,
+                            + binding.names + ["tables", "rowinfo", "wfence"] + extra + ["kvpk", "kvpn"],
                         outputNames: ["out", "fence", "cn"],
                         source: Inkling2PagedAttentionMetal.fused8PrepBody
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
