@@ -18,7 +18,7 @@ enum Inkling2ProjectionFusion {
     }()
     static let prepAllTile = {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREPARE_ALL_BT"]
-            .flatMap(Int.init) ?? 8
+            .flatMap(Int.init) ?? 32
         // Q, relative state and sink work shares one token per lane.
         return (1 ... 32).contains(value) ? value : 8
     }()

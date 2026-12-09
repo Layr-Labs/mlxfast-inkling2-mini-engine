@@ -28,21 +28,21 @@ enum Inkling2StageFusion {
     static let convPrefillStreamEnabled: Bool = envFlag("DARKBLOOM_INKLING2_CONV_PREFILL_STREAM")
     static let convPrefillTile = {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_BT"]
-            .flatMap(Int.init) ?? 8
+            .flatMap(Int.init) ?? 32
         return (1 ... 32).contains(value) ? value : 8
     }()
     /// `DARKBLOOM_INKLING2_CONV_PREFILL_TG` (32, 64, ..., 1024): prompt conv threadgroup width.
     /// Default 64 = 1017714; #368 used 32. Same bits either way.
     static let convPrefillThreads: Int = {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_TG"]
-            .flatMap(Int.init) ?? 64
+            .flatMap(Int.init) ?? 32
         return (32 ... 1024).contains(value) && value % 32 == 0 ? value : 64
     }()
     /// `DARKBLOOM_INKLING2_CONV_PREFILL_PAIR=1` turns on #368's paired-lane `uint4` BF16 conv
     /// loads and stores. Default off = 1017714's per-lane `vec4` access. Same bits.
     static let convPrefillPairEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_PAIR"]?.lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? true
     }()
     private static let convPrefillPairExpr = convPrefillPairEnabled ? "true" : "false"
     /// `DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE=0` keeps `norm(x).asType(dtype)`.
@@ -55,7 +55,7 @@ enum Inkling2StageFusion {
     /// Same bits either way.
     static let rmsNormSimds18Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_RMSNORM_SIMDS18"]?.lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? true
     }()
     static var rmsNormSimds18: Bool { rmsNormSimds18Enabled || !Inkling2PrefillStep.active }
 

@@ -175,7 +175,7 @@ enum Inkling2ExactFP32 {
     static let routerDbufEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ROUTER_DBUF"]?
             .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? true
     }()
     private static let routerDbufGuard = routerDbufEnabled ? "" : "&&(!U4||BK<=64)"
     /// `DARKBLOOM_INKLING2_PREFILL_ROUTER_F4=1` turns on #368's `float4` `routerSelect` lane mapping
@@ -183,7 +183,7 @@ enum Inkling2ExactFP32 {
     static let routerSelectF4Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ROUTER_F4"]?
             .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? true
     }()
     private static let routerSelectF4Expr = routerSelectF4Enabled ? "(EPL==4)" : "false"
 

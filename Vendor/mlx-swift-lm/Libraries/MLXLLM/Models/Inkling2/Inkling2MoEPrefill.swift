@@ -1269,12 +1269,12 @@ for (int n = tid * 8; n < N; n += nt * 8) {
     /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG` (32, 64, ..., 1024, default 32). Same bits either way.
     static let combineTile: Int = {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT"]
-            .flatMap(Int.init) ?? 16
+            .flatMap(Int.init) ?? 32
         return (1 ... 32).contains(value) ? value : 16
     }()
     static let combineThreads: Int = {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"]
-            .flatMap(Int.init) ?? 64
+            .flatMap(Int.init) ?? 32
         return (32 ... 1024).contains(value) && value % 32 == 0 ? value : 64
     }()
 
