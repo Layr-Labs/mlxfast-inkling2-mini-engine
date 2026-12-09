@@ -39,7 +39,8 @@ enum Inkling2RowSkip {
         let four = MLXArray([Int32(4)])
         let five = MLXArray([Int32(5)])
         let unlimited = MLXArray([Int32(1 << 20)])
-        init() { eval(one, oneRow, three, four, five, unlimited) }
+        let emptySibling = MLXArray([Int32(-1), Int32(0)])
+        init() { eval(one, oneRow, three, four, five, unlimited, emptySibling) }
     }
     private static let constants = Constants()
     static var one: MLXArray { constants.one }
@@ -48,6 +49,7 @@ enum Inkling2RowSkip {
     static var four: MLXArray { constants.four }
     static var five: MLXArray { constants.five }
     static var unlimited: MLXArray { constants.unlimited }
+    static var emptySibling: MLXArray { constants.emptySibling }
     static var current: MLXArray? { enabled ? CBv2MTPVerificationRowLimit.current?.array : nil }
     static var rows: MLXArray { CBv2MTPVerificationRowLimit.current?.array ?? unlimited }
 
@@ -63,4 +65,5 @@ struct Inkling2DSparkRowSelection {
     let ids: MLXArray
     let probability: MLXArray
     let rowCount: MLXArray
+    let siblingState: MLXArray?
 }
