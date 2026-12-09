@@ -587,7 +587,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let nextContiguousKeys: [MLXArray]?
             let nextContiguousValues: [MLXArray]?
             var confirmedAccepted: Int? = nil
+            /// The roots split in two: the context K/V part and the block part
+            /// (`ids`, row count, sibling flag). Nil when the path has no split.
+            var splitRoots: (context: [MLXArray], draft: [MLXArray])? = nil
+            /// True while the block part has not been submitted for evaluation.
+            var draftDeferred = false
         }
+        /// The staged round's draft ids exactly as `draftBlock` returned them
+        /// (the engine submits that array before the verify graph).
+        var roundDraftIDs: MLXArray?
         var paged: PagedState?
         var contiguous: ContiguousState?
         var configuredBound = 0
@@ -978,6 +986,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
                 let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
                 s.stagedInputCount = depth
+                s.roundDraftIDs = spec.blockDepth == depth ? drafted : nil
                 s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
                 s.siblingFlag = (spec.blockDepth == 2 && depth == 2) ? spec.siblingFlag : nil
                 s.roots.append(drafted)
@@ -1163,6 +1172,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             s.rowCount = rowCount
             s.siblingFlag = siblingFlag
             s.stagedInputCount = depth
+            s.roundDraftIDs = result
             s.roots.append(result)
         } else {
             for s in states {
@@ -1243,6 +1253,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     private func clearRound(_ s: State) {
         s.stagedInputCount = 0
         s.stagedSeedPending = false
+        s.roundDraftIDs = nil
         s.plan = nil
         s.markovState = nil
         s.blockHidden = nil
@@ -1419,6 +1430,11 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
                 if let nextSiblingFlag { roots.append(nextSiblingFlag) }
+                // The K/V write kernel's outputs are `metas`; everything else is the block.
+                s.speculation?.splitRoots = (
+                    context: fused.metas,
+                    draft: [ids] + [nextRowCount, nextSiblingFlag].compactMap { $0 }
+                )
                 return roots
             }
             let (accepted, seedToken, anchor) = fallbackPreamble()
@@ -1523,6 +1539,38 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         s.speculation = nil
         s.rowCount = nil
         s.siblingFlag = nil
+    }
+
+    public func speculationRootSplit(
+        requestState: any CBv2MTPRequestState
+    ) -> (context: [MLXArray], roundDraftIDs: MLXArray)? {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            let split = s.speculation?.splitRoots, let roundDraftIDs = s.roundDraftIDs
+        else { return nil }
+        return (split.context, roundDraftIDs)
+    }
+
+    public func deferSpeculationDraft(requestState: any CBv2MTPRequestState) {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            s.speculation?.splitRoots != nil
+        else { return }
+        s.speculation?.draftDeferred = true
+    }
+
+    public func hasDeferredSpeculationDraft(requestState: any CBv2MTPRequestState) -> Bool {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released
+        else { return false }
+        return s.speculation?.draftDeferred == true
+    }
+
+    public func takeDeferredSpeculationDraft(
+        requestState: any CBv2MTPRequestState
+    ) -> [MLXArray] {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            let spec = s.speculation, spec.draftDeferred, let split = spec.splitRoots
+        else { return [] }
+        s.speculation?.draftDeferred = false
+        return split.draft
     }
 
     public func hasConfirmedSpeculation(

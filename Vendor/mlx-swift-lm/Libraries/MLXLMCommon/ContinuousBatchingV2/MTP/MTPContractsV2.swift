@@ -510,9 +510,36 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     /// True when a confirmed zero-copy speculation already covers `depth` and was
     /// already submitted via `asyncEval`, so `draftBlock` introduces no new lazy ops.
     func hasConfirmedSpeculation(requestState: any CBv2MTPRequestState, depth: Int) -> Bool
+
+    /// For the speculation `speculateNextRound` just built: the roots of its
+    /// context K/V part alone, and the in-flight round's draft ids (an array
+    /// already submitted on its own, so a host read waits for the drafter
+    /// only). Nil when the roots cannot be split.
+    func speculationRootSplit(
+        requestState: any CBv2MTPRequestState
+    ) -> (context: [MLXArray], roundDraftIDs: MLXArray)?
+
+    /// Marks the block part of the speculation (draft ids and what is derived
+    /// with them) as not submitted; the caller submitted the context part only.
+    func deferSpeculationDraft(requestState: any CBv2MTPRequestState)
+
+    func hasDeferredSpeculationDraft(requestState: any CBv2MTPRequestState) -> Bool
+
+    /// The deferred block roots to submit now (empty when nothing is deferred).
+    func takeDeferredSpeculationDraft(requestState: any CBv2MTPRequestState) -> [MLXArray]
 }
 
 extension CBv2MTPPostVerifySpeculating {
+    public func speculationRootSplit(
+        requestState: any CBv2MTPRequestState
+    ) -> (context: [MLXArray], roundDraftIDs: MLXArray)? { nil }
+    public func deferSpeculationDraft(requestState: any CBv2MTPRequestState) {}
+    public func hasDeferredSpeculationDraft(requestState: any CBv2MTPRequestState) -> Bool {
+        false
+    }
+    public func takeDeferredSpeculationDraft(
+        requestState: any CBv2MTPRequestState
+    ) -> [MLXArray] { [] }
     public func hasConfirmedSpeculation(
         requestState: any CBv2MTPRequestState, depth: Int
     ) -> Bool { false }
