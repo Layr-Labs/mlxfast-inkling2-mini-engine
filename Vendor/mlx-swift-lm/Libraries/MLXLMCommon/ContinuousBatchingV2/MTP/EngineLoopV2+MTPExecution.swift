@@ -791,6 +791,25 @@ extension EngineLoopV2 {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// `DARKBLOOM_INKLING2_SKIP_DISCARDED_DRAFT=0` always submits the speculated drafter block
+    /// with its context K/V (default on: the block of a round that a lookup takes is never run).
+    static let mtpSkipDiscardedDraftEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SKIP_DISCARDED_DRAFT"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_SKIP_DRAFT_LOG=1` prints the deferred-block counters to stderr.
+    static let mtpSkipDraftLogEnabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SKIP_DRAFT_LOG"] == "1"
+    /// Speculated blocks deferred, never run (a lookup took the round), and submitted late
+    /// at the next round's build.
+    nonisolated(unsafe) static var mtpSkipDraftCounts = (deferred: 0, skipped: 0, late: 0)
+    static func mtpSkipDraftLog(_ event: String) {
+        guard mtpSkipDraftLogEnabled else { return }
+        let c = mtpSkipDraftCounts
+        FileHandle.standardError.write(
+            Data("skip-draft \(event): deferred=\(c.deferred) skipped=\(c.skipped) late=\(c.late)\n".utf8))
+    }
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
@@ -830,6 +849,12 @@ extension EngineLoopV2 {
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
     /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `8`).
+    /// A lookup match of at most this many tokens is not used when an earlier occurrence of the
+    /// same suffix is followed by a different token (`DARKBLOOM_INKLING2_PL_ABSTAIN_MAX_N`, 0 = off).
+    static let mtpLookupAbstainMaxN: Int = {
+        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_ABSTAIN_MAX_N"].flatMap(Int.init) ?? 7
+        return max(0, v)
+    }()
     static let mtpLookupExtendMinN: Int = {
         let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
         return max(3, v)
@@ -867,6 +892,16 @@ extension EngineLoopV2 {
             func tokenAt(_ i: Int) -> Int {
                 i < confirmedCount ? buf[i] : carry
             }
+            func matches(_ start: Int, _ n: Int, _ firstTok: Int, _ lastTok: Int) -> Bool {
+                guard tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok else { return false }
+                var j = 1
+                while j < n - 1 {
+                    if tokenAt(start + j) != tokenAt(end - n + j) { return false }
+                    j += 1
+                }
+                return true
+            }
+            let abstainMaxN = mtpLookupAbstainMaxN
             let lastTok = tokenAt(end - 1)
             for n in stride(from: hiN, through: minN, by: -1) {
                 let firstTok = tokenAt(end - n)
@@ -882,6 +917,16 @@ extension EngineLoopV2 {
                                     break
                                 }
                                 j += 1
+                            }
+                        }
+                        if ok && n <= abstainMaxN {
+                            let next = tokenAt(start + n)
+                            var s2 = start - 1
+                            while s2 >= 0 {
+                                if matches(s2, n, firstTok, lastTok) && tokenAt(s2 + n) != next {
+                                    return nil
+                                }
+                                s2 -= 1
                             }
                         }
                         if ok {
@@ -900,6 +945,42 @@ extension EngineLoopV2 {
             }
             return nil
         }
+    }
+
+    /// Necessary condition for `mtpPromptLookup(tokens + tail + [carry], carry:, minK:, maxK:)`
+    /// to hit for some carry: a match of `minN` or more tokens ending in the carry needs the
+    /// `minN - 1` tokens before the carry to occur earlier, ending at least `minK` tokens
+    /// before the end. Holds for the linear scan only (not the suffix store).
+    static func mtpLookupPossible(_ tokens: [Int], tail: ArraySlice<Int>, minK: Int) -> Bool {
+        let g = mtpLookupMinN - 1
+        guard g >= 1 else { return true }
+        let base = tokens.count, len = base + tail.count
+        return tokens.withUnsafeBufferPointer { buf in
+            @inline(__always)
+            func tokenAt(_ i: Int) -> Int { i < base ? buf[i] : tail[tail.startIndex + i - base] }
+            guard len >= g else { return false }
+            let lastTok = tokenAt(len - 1)
+            var e = len - 1 - minK
+            while e >= g - 1 {
+                if tokenAt(e) == lastTok {
+                    var j = 1
+                    while j < g, tokenAt(e - j) == tokenAt(len - 1 - j) { j += 1 }
+                    if j == g { return true }
+                }
+                e -= 1
+            }
+            return false
+        }
+    }
+
+    /// Submits a speculated drafter block that `mtpSpeculateAfterVerify` left lazy.
+    func mtpSubmitDeferredSpeculationDraft(
+        _ speculator: any CBv2MTPPostVerifySpeculating, requestState: any CBv2MTPRequestState
+    ) -> Bool {
+        let roots = speculator.takeDeferredSpeculationDraft(requestState: requestState)
+        guard !roots.isEmpty else { return false }
+        asyncEval(roots)
+        return true
     }
 
     static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
@@ -1110,6 +1191,11 @@ extension EngineLoopV2 {
                 mtp.takePlannedLookup(
                     id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
                     carryToken: carry.token, k: k)
+                ?? (Self.mtpLookupSkipDSparkEnabled
+                    ? rowMetadata[0].assistantState.flatMap { state in
+                        (mtp.drafter as? any CBv2MTPDraftReusing)?.reusableDrafts(
+                            seedToken: carry.token, depth: k, requestState: state)
+                    } : nil)
                 ?? Self.mtpPromptLookup(
                     verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
                     requestID: verifyRows[0].rec.id.raw)
@@ -1145,6 +1231,13 @@ extension EngineLoopV2 {
                 }
             }
             if !skippedDrafter {
+            // No lookup took this round after all: the block left lazy at finalize runs now.
+            if batch == 1, let speculator = blockDrafter as? any CBv2MTPPostVerifySpeculating,
+                mtpSubmitDeferredSpeculationDraft(speculator, requestState: states[0])
+            {
+                Self.mtpSkipDraftCounts.late += 1
+                Self.mtpSkipDraftLog("late")
+            }
             if let prelaunched = mtp.takePrelaunchedDraft(
                 rowIDs: rowIDs, seedTokens: seedTokens, k: k, detachedStates: detached)
             {

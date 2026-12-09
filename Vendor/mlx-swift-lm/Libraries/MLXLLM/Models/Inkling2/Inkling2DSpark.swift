@@ -526,6 +526,17 @@ public final class Inkling2DSparkModel: Module {
         guard let v = Int(raw) else { return 16 }
         return max(0, min(v, 64))
     }()
+    /// Draft reuse gate (`DARKBLOOM_INKLING2_DRAFT_REUSE_GATE`, default 0.7; 0 or "off" disables): a depth-2
+    /// round also drafts positions 3...5 of its block; when the probability product of drafts 1...5
+    /// reaches the gate, the next round's drafter pass is skipped and drafts 4, 5 are proposed instead.
+    static let draftReuseGate: Float = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DRAFT_REUSE_GATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return 0.7 }
+        if ["off", "false", "no"].contains(raw) { return 0 }
+        guard let v = Float(raw), v.isFinite else { return 0.7 }
+        return max(0, min(v, 1))
+    }()
     /// Enable custom fused Metal kernels for DSpark (`INKLING2_DSPARK_FUSED_KERNELS`, default ON).
     static let fusedKernelsEnabled: Bool = boolEnvDefaultOn("INKLING2_DSPARK_FUSED_KERNELS")
     /// Trim final-layer Q, SDPA, O, MLP, and final norm to `1 ... activeDepth` (`DARKBLOOM_INKLING2_DSPARK_LAST_TRIM`, default ON).
@@ -2521,6 +2532,28 @@ public final class Inkling2DSparkModel: Module {
         const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2), v3 = baseVal + simd_sum(a3);
         if (lane == 0u) { const size_t ob = size_t(b) * 4u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; out[ob + 3u * uint(C)] = v3; }
+    } else if (S == 5u) {
+        float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+        for (uint i = lane; i < H8; i += 32u) {
+            const uint g = i >> 3, sub = i & 7u;
+            const float fsc = float(fs[g]), rsc = float(rs[g]);
+            const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
+            const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
+            float4 x0, x1;
+            dspark_u4_bf16(f4[i], x0, x1);
+            fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                          + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+            const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+            const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+            dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+            dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
+            dspark_u4_bf16(r4[3u * H8 + i], x0, x1); a3 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a3);
+            dspark_u4_bf16(r4[4u * H8 + i], x0, x1); a4 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a4);
+        }
+        const float baseVal = bias[c] + simd_sum(fAcc);
+        const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2), v3 = baseVal + simd_sum(a3), v4 = baseVal + simd_sum(a4);
+        if (lane == 0u) { const size_t ob = size_t(b) * 5u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; out[ob + 3u * uint(C)] = v3; out[ob + 4u * uint(C)] = v4; }
     } else {
         float fAcc = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
@@ -3660,6 +3693,8 @@ public final class Inkling2DSparkModel: Module {
         let flat = x.reshaped(m, k)
         let outCols = siluMul ? q.outFeatures / 2 : q.outFeatures
         let outFlat: MLXArray
+        // Draft reuse trims the last layer to 5 rows: one row-major GEMV launch reads the weight once.
+        let gemvRows = (m == 5 && Self.draftReuseGate > 0) ? 5 : 4
         if (q.fastKind == 3 || q.fastKind == 4), flat.dtype == .bfloat16 {
             let tiled = (q.fastKind == 3)
             if !tiled {
@@ -3667,7 +3702,7 @@ public final class Inkling2DSparkModel: Module {
                 var parts: [MLXArray] = []
                 var row = 0
                 while row < m {
-                    let chunk = min(4, m - row)
+                    let chunk = min(gemvRows, m - row)
                     let sub = (row == 0 && chunk == m) ? flat : flat[row ..< (row + chunk), 0...]
                     let flags = (chunk << 1) | (siluMul ? 1 : 0)
                     parts.append(Self.runCached(15, chunk, k, q.outFeatures, flags, [sub, q.weight, q.scales]) {
@@ -3709,7 +3744,7 @@ public final class Inkling2DSparkModel: Module {
                 var parts: [MLXArray] = []
                 var row = 0
                 while row < m {
-                    let chunk = min(4, m - row)
+                    let chunk = min(gemvRows, m - row)
                     let sub = (row == 0 && chunk == m) ? flat : flat[row ..< (row + chunk), 0...]
                     let flags = (chunk << 1) | (siluMul ? 1 : 0)
                     parts.append(Self.runCached(28, chunk, k, q.outFeatures, flags, [sub, q.weight, q.scales]) {
@@ -3751,7 +3786,7 @@ public final class Inkling2DSparkModel: Module {
                 var parts: [MLXArray] = []
                 var row = 0
                 while row < m {
-                    let chunk = min(4, m - row)
+                    let chunk = min(gemvRows, m - row)
                     let sub = (row == 0 && chunk == m) ? flat : flat[row ..< (row + chunk), 0...]
                     let flags = (chunk << 1) | (siluMul ? 1 : 0)
                     parts.append(Self.runCached(25, chunk, k, q.outFeatures, flags, [sub, q.weight, q.scales]) {
@@ -4858,9 +4893,9 @@ public final class Inkling2DSparkModel: Module {
         plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
         head: Inkling2DSparkFoldedHead, previousProbability: MLXArray, previousRowCount: MLXArray,
         parameters: MLXArray, appendPrev: [MLXArray] = [], gateStep: Int = 0,
-        previousSiblingState: MLXArray? = nil
+        previousSiblingState: MLXArray? = nil, planStep: Int? = nil
     ) -> Inkling2DSparkRowSelection {
-        let stepRange = step ..< (step + 1)
+        let stepRange = (planStep ?? step) ..< ((planStep ?? step) + 1)
         if let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
             let rows = plan.rows, (0 ... 3).contains(step)
         {

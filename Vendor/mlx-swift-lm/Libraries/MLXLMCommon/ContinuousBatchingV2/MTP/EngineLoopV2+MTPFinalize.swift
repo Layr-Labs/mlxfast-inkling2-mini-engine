@@ -148,6 +148,13 @@ extension EngineLoopV2 {
                 offeredDepth: nextDepth, remainingTokens: rows.map(\.remaining))
         guard nextDepth > 0, batch + batch * nextDepth <= scheduler.config.maxBatchedTokensPerStep
         else { return false }
+        // Draft reuse supplies the next round's proposals: no drafter pass to prelaunch.
+        if batch == 1, Self.mtpLookupSkipDSparkEnabled,
+            (mtp.drafter as? any CBv2MTPDraftReusing)?.reusableDrafts(
+                seedToken: Int(rows[0].seed), depth: nextDepth, requestState: rows[0].state) != nil
+        {
+            return false
+        }
         for row in rows {
             let b = row.batchIndex, n = row.committedDrafts
             blockDrafter.finalizeRound(
@@ -476,6 +483,11 @@ extension EngineLoopV2 {
                         let token = Int(host[k + ((siblingBranch2 && i == 1) ? 2 : i)])
                         scheduler.recordSampled(id: id, token: token)
                         kept.append(token)
+                    }
+                    if speculationConfirmed, let state = metadata.assistantState {
+                        mtpResolveDeferredSpeculationDraft(
+                            driver: mtp, requestState: state, rec: rec,
+                            carryToken: kept[confirmed - 1])
                     }
                     let rejected = targetWidth - confirmed
                     if let evaluations = verify.recurrentEvaluations[id] {
@@ -1329,6 +1341,29 @@ extension EngineLoopV2 {
         return false
     }
 
+    /// Called at finalize once the round's tokens and carry are recorded: runs the lookup
+    /// the next round will run; on a miss the deferred drafter block is submitted now, on a
+    /// hit it is never evaluated (the next round's lookup path adopts the K/V and drops it).
+    func mtpResolveDeferredSpeculationDraft(
+        driver mtp: CBv2MTPRoundDriver, requestState: any CBv2MTPRequestState,
+        rec: CBv2ScheduledRequest, carryToken: Int
+    ) {
+        guard let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
+            speculator.hasDeferredSpeculationDraft(requestState: requestState)
+        else { return }
+        let nextK = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        if Self.mtpPromptLookup(
+            rec.tokens, carry: carryToken, minK: nextK, maxK: nextK, requestID: rec.id.raw) != nil
+        {
+            Self.mtpSkipDraftCounts.skipped += 1
+            Self.mtpSkipDraftLog("skipped")
+            return
+        }
+        withSpeculativeCommandBuffers {
+            _ = mtpSubmitDeferredSpeculationDraft(speculator, requestState: requestState)
+        }
+    }
+
     func mtpSpeculateAfterVerify(
         _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver
     ) {
@@ -1357,12 +1392,42 @@ extension EngineLoopV2 {
             draftDepth: nextDraftDepth,
             requestState: state)
         guard !roots.isEmpty else { return }
+        // A lookup that takes the next round adopts the context K/V and drops the block.
+        // When the tokens so far allow such a lookup, submit the K/V part alone and leave
+        // the block lazy until finalize knows (`mtpResolveDeferredSpeculationDraft`).
+        var submitted = roots
+        var deferDraft = false
+        if Self.mtpSkipDiscardedDraftEnabled, Self.mtpPromptLookupEnabled,
+            Self.mtpLookupSkipDSparkEnabled, Self.mtpLookupExtendK == 0,
+            !(Self.mtpSAMLookupEnabled && Self.mtpLookupMinN >= 8),
+            mtp.config.acceptance == .exact, mtp.drafter is any CBv2MTPExternalDraftBypassing,
+            let rec = scheduler.record(for: verify.rows[0].id),
+            rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            let split = speculator.speculationRootSplit(requestState: state)
+        {
+            // Waits for this round's drafter only; the GPU still has the verify to run.
+            let drafts = split.roundDraftIDs.asArray(Int32.self).map(Int.init)
+            if drafts.count == k {
+                deferDraft = (0 ... k).contains {
+                    Self.mtpLookupPossible(rec.tokens, tail: drafts[0 ..< $0], minK: nextDraftDepth)
+                }
+                if !deferDraft, k == 2, verify.hasSiblingFlag {
+                    deferDraft = Self.mtpLookupPossible(
+                        rec.tokens, tail: drafts[1 ..< 2], minK: nextDraftDepth)
+                }
+            }
+            if deferDraft { submitted = split.context }
+        }
         do {
             try withSpeculativeCommandBuffers {
                 try withError { fault in
-                    asyncEval(roots)
+                    asyncEval(submitted)
                     try fault.check()
                 }
+            }
+            if deferDraft {
+                speculator.deferSpeculationDraft(requestState: state)
+                Self.mtpSkipDraftCounts.deferred += 1
             }
         } catch {
             speculator.dropSpeculation(requestState: state)
