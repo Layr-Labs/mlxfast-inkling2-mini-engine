@@ -3020,25 +3020,43 @@ inline void ink2e_mxp6_dot_r1(
                 const bool valid = n < N;
                 const uint row = valid ? uint(n) : 0u;
                 const size_t r0 = size_t(expert) * uint(N) + row;
-                const float inv = gs[expert] / 2688.0f;
-                constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
-                const device uint* tileBase = sc5
-                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
-                const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
-                for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
-                    const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
-                    float acc[MAXP];
-                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
-                        x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
-                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
-                    #pragma unroll
-                    for (int p = 0; p < MAXP; p++) {
-                        if (p >= nb) {
-                            break;
+                if constexpr (MODE >= 4) {
+                    const auto tileBase = sc5 + (size_t(expert) * uint(N / 4) + (row >> 2)) * 32u;
+                    const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, uint(sub));
+                    for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
+                        const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+                        float acc[MAXP];
+                        ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT, MX_U4>(
+                            x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
+                            sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+                        #pragma unroll
+                        for (int p = 0; p < MAXP; p++) {
+                            if (p >= nb) break;
+                            const float v = ink2e_chain_total<SK>(acc[p]);
+                            if (valid && sub == 0) ysh[ink2_list[first + p]][nl] = static_cast<T>(v);
                         }
-                        const float v = ink2e_chain_total<SK>(acc[p]);
-                        if (valid && sub == 0) {
-                            ysh[ink2_list[first + p]][nl] = static_cast<T>(v * inv);
+                    }
+                } else {
+                    const float inv = gs[expert] / 2688.0f;
+                    constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+                    const device uint* tileBase = reinterpret_cast<const device uint*>(sc5)
+                        + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                    const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+                    for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
+                        const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+                        float acc[MAXP];
+                        ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
+                            x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
+                            sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                        #pragma unroll
+                        for (int p = 0; p < MAXP; p++) {
+                            if (p >= nb) {
+                                break;
+                            }
+                            const float v = ink2e_chain_total<SK>(acc[p]);
+                            if (valid && sub == 0) {
+                                ysh[ink2_list[first + p]][nl] = static_cast<T>(v * inv);
+                            }
                         }
                     }
                 }
@@ -3098,6 +3116,8 @@ inline void ink2e_mxp6_dot_r1(
     }
     @TaskLocal static var fusedPostRequest: FusedPostRequest? = nil
     /// `DARKBLOOM_INKLING2_FUSED_DOWN_POST=0` keeps the separate down and capture post-MLP launches.
+    static let fusedMxDownPostEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_MX_DOWN_POST"] != "0"
     static let fusedDownPostEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST"] != "0"
 
@@ -3925,7 +3945,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let pIn = expertRoutingInputs(
                     p6.map { [down.weight, ps.packed, down.scales!, $0.packed, $0.warpOff, $0.escapes, $0.lut32] }
                         ?? (isMx ? [down.weight, ps.packed, down.scales!] : [down.weight, ps.packed, down.scales!, down.globalScale ?? constants.one]))
-                if !isMx, fusedDownPostEnabled, Inkling2RowSkip.enabled, let req = fusedPostRequest,
+                if (!isMx || (fusedMxDownPostEnabled && p6 == nil)), fusedDownPostEnabled,
+                    Inkling2RowSkip.enabled, let req = fusedPostRequest,
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
@@ -3937,6 +3958,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf),
                              ("ALL_FIT", ps.allFit), ("MPOPT", mpOpt), ("SPLIT", expertSc5Split),
+                             ("MXOPT", mpOpt), ("MX_U4", moeBit4),
                              ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT)]
                         return fusedDownPostSc5Kernel.prepare(
@@ -3946,8 +3968,12 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
                             outputDTypes: [x.dtype, x.dtype, x.dtype])
                     }
+                    // The MX specialization reads no global scale. Keep liveRows in the same input slot.
+                    let fusedInputs = isMx
+                        ? expertRoutingInputs([down.weight, ps.packed, down.scales!, constants.one])
+                        : pIn
                     let outs = fusedLaunch(
-                        [activated] + groupRouting + pIn
+                        [activated] + groupRouting + fusedInputs
                             + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
                                req.postAttnState, req.sibling])
                     req.result = outs

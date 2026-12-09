@@ -1952,6 +1952,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             chunks: packed, allFit: st[1] == 0)
     }
 
+    private static let stripGateUpTiles = envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_STRIP_GATE_UP")
+
     private static var regNaxUsesAdapt: Bool { regNaxMode == 0 }
 
     private static func regNaxConfig(up: Bool) -> (lmode: Int, sgN: Int, gridXY: Bool) {
@@ -1984,21 +1986,23 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let effSgN = (effLmode == 1) ? 2 : ((nTiles % cfg.sgN == 0) ? cfg.sgN : 2)
         let effThreads = 2 * effSgN * 32
         let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
+        // Adjacent groups share two routed input tiles while advancing across output columns.
+        let strip = stripGateUpTiles && up && effLmode == 1 && maxTiles.isMultiple(of: 2)
         let allFit = allFitOverride ?? pack.allFit
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0) + (cfg.gridXY ? 64 : 0)
         let key = Key(
-            kind: kind, format: effLmode * 32 + effSgN * 4,
+            kind: kind, format: effLmode * 32 + effSgN * 4 + (strip ? 1 : 0),
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
             tile: Tile(rows: 64, columns: 32, depth: isMx ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0))
-        let gx = cfg.gridXY ? (nGroups * effThreads) : (maxTiles * effThreads)
-        let gy = cfg.gridXY ? maxTiles : nGroups
+        let gx = (strip ? nGroups * 2 : (cfg.gridXY ? nGroups : maxTiles)) * effThreads
+        let gy = strip ? maxTiles / 2 : (cfg.gridXY ? maxTiles : nGroups)
         let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
         let launch = launches.launch(key) {
             (isMx ? regNaxMXFP8Kernel : regNaxNVFP4Kernel).prepare(
                 template: [
                     ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                     ("LMODE", effLmode), ("SGN", effSgN),
-                    ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
+                    ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY), ("STRIP_GATE_UP", strip),
                 ],
                 grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                 outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -2363,7 +2367,8 @@ if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory
         inputNames: ["x", "tiles", "chunks", "raw_s", "gs", "caps"],
         outputNames: ["out"],
         source: #"""
-const int item = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
+const uint grid_x = threadgroup_position_in_grid.x, grid_y = threadgroup_position_in_grid.y;
+const int item = int(STRIP_GATE_UP ? ((grid_y << 1u) | (grid_x & 1u)) : (GRIDXY ? grid_y : grid_x));
 const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
 const int expert = tmeta.x;
 if (expert < 0) return;
@@ -2376,7 +2381,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 
 const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 if (cnt == 0u) return;
-const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
+const uint xblk = STRIP_GATE_UP ? (grid_x >> 1u) : (GRIDXY ? grid_x : grid_y);
 uint nt, m_off, m_rem;
 if (!rnax::assign_tile<LMODE, SGN, N>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
 
@@ -2480,14 +2485,15 @@ else              run_shape(metal::integral_constant<int, 32>{});
         inputNames: ["x", "tiles", "chunks", "raw_s", "caps"],
         outputNames: ["out"],
         source: #"""
-const int item = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
+const uint grid_x = threadgroup_position_in_grid.x, grid_y = threadgroup_position_in_grid.y;
+const int item = int(STRIP_GATE_UP ? ((grid_y << 1u) | (grid_x & 1u)) : (GRIDXY ? grid_y : grid_x));
 const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
 const int expert = tmeta.x;
 if (expert < 0) return;
 
 const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 if (cnt == 0u) return;
-const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
+const uint xblk = STRIP_GATE_UP ? (grid_x >> 1u) : (GRIDXY ? grid_x : grid_y);
 uint nt, m_off, m_rem;
 if (!rnax::assign_tile<LMODE, SGN, N>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
 
