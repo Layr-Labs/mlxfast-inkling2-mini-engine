@@ -1717,13 +1717,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         uint baseOrd = tauBits[r] | ink2_dep_zero(dep[0]);
         const uint jstar = tauBits[64u + 2u * r], ordA = tauBits[64u + 2u * r + 1u];
         const bool doMMA = isfinite(norm[r]) && ordA != 0u && jstar < uint(N);
-        threadgroup float buf[SK * 64];
+        threadgroup float tgAcc[SK];
         threadgroup float tgTau[1];
         threadgroup uint tgMin[8];
         if (doMMA) {
             if (int(sg) < SK) {
                 const int ks = int(sg);
-                threadgroup float* mine = buf + ks * 64;
                 const int qid = int(lane) / 4, fm = (qid & 4) + ((int(lane) / 2) % 4), fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
                 const uint sh = uint(fm & 1) * 16u;
                 const device T* wrow = w + size_t(jstar) * K;
@@ -1759,13 +1758,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     A3.thread_elements()[0] = as_type<T>(ushort(aw.w)); A3.thread_elements()[1] = as_type<T>(ushort(aw.w >> 16));
                     ink2_mma_b4(acc, A0, A1, A2, A3, ux, ux, sh);
                 }
-                simdgroup_store(acc, mine, 8);
+                if (lane == 0u) tgAcc[ks] = acc.thread_elements()[0];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0u) {
-                float v = buf[0];
+                float v = tgAcc[0];
                 #pragma unroll
-                for (int s = 1; s < SK; s++) v += buf[s * 64];
+                for (int s = 1; s < SK; s++) v += tgAcc[s];
                 const float f = table[as_type<ushort>(static_cast<T>(v))];
                 if (!isnan(f)) baseOrd = max(baseOrd, ink2_float_to_ord(f));
                 tauOut[r] = baseOrd;

@@ -945,7 +945,10 @@ if (lane == 0u) {
     /// bit-identical to `Inkling2Kernels.segmentedKernel` with BF16 operands, reading 75 % of bytes.
     fileprivate static let segmentedKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_segmented_product",
-        inputNames: ["x0", "x1", "x2", "packed", "esc", "offs", "liveRows"],
+        inputNames: [
+            "x0", "x1", "x2", "parts", "nw0", "nw1", "nw2", "prm",
+            "packed", "esc", "offs", "liveRows",
+        ],
         outputNames: ["out"],
         source: """
 constexpr int NSB = K / 32;
@@ -970,7 +973,7 @@ if constexpr (NR == 2) {
     const int first1 = first0 + 8;
     const int nb1 = first1 < nseg ? (nseg >= 8 ? min(first1, nseg - 8) : 0) : nb0;
     const int srcId = sources[seg];
-    const device T* xsel = srcId == 0 ? x0 : srcId == 1 ? x1 : x2;
+    const device T* xsel = (const device T*)(srcId == 0 ? x0 : srcId == 1 ? x1 : x2);
     const uint rowDelta = uint(nb1 - nb0);
     const uint sbDelta = TILE
         ? ((uint(col + nb1) >> 3) - (uint(col + nb0) >> 3)) * uint(NSB * 96)
@@ -979,14 +982,44 @@ if constexpr (NR == 2) {
         ? (uint(col + nb0) >> 3) * uint(NSB * 96)
         : (wrow0 * uint(NSB * 12) + uint(sub * 2));
     const uint cOff = 8u - uint(sub);
-    const uint xBase = uint(min(sub, lr - 1)) * uint(K) + uint(xoff);
+    const int myR = min(sub, lr - 1);
+    const uint xBase = uint(myR) * uint(K) + uint(xoff);
     const device T* xBasePtr = xsel + xBase;
+    const device float* xVals = nullptr;
+    const device NWT* xNw = nullptr;
+    float xScale = 0.0f;
+    if constexpr (XMODE == 1 && SHUF) {
+        xVals = (const device float*)(srcId == 0 ? x0 : srcId == 1 ? x1 : x2) + size_t(myR) * uint(K);
+        xNw = srcId == 0 ? nw0 : srcId == 1 ? nw1 : nw2;
+        const device float* pr = parts + (size_t(srcId) * count + uint(myR)) * 32u;
+        float pt = 0.0f;
+        for (int sp = 0; sp < 32; sp++) pt += pr[sp];
+        xScale = metal::precise::rsqrt(pt / float(K) + prm[0]);
+    }
     const uint baseLane = lane & ~9u;
     const uint src01 = uint(bytes_shuf_lane(baseLane, min(fn, lr - 1)))
         | (uint(bytes_shuf_lane(baseLane, min(fn + 1, lr - 1))) << 16);
-    const uint xo0 = uint(min(fn, lr - 1) * K), xo1 = uint(min(fn + 1, lr - 1) * K);
+    const int r0 = min(fn, lr - 1), r1 = min(fn + 1, lr - 1);
+    const uint xo0 = uint(r0 * K), xo1 = uint(r1 * K);
     const device T* xp0 = xsel + xo0 + uint(xoff);
     const uint xDelta = xo1 - xo0;
+    const device float *xv0 = nullptr, *xv1 = nullptr;
+    float xs0 = 0.0f, xs1 = 0.0f;
+    if constexpr (XMODE == 1 && !SHUF) {
+        const device float* vp = (const device float*)(srcId == 0 ? x0 : srcId == 1 ? x1 : x2);
+        xNw = srcId == 0 ? nw0 : srcId == 1 ? nw1 : nw2;
+        xv0 = vp + size_t(r0) * uint(K);
+        xv1 = vp + size_t(r1) * uint(K);
+        const device float* p0 = parts + (size_t(srcId) * count + uint(r0)) * 32u;
+        float t0 = 0.0f; for (int sp = 0; sp < 32; sp++) t0 += p0[sp];
+        xs0 = metal::precise::rsqrt(t0 / float(K) + prm[0]);
+        if (r1 == r0) { xs1 = xs0; }
+        else {
+            const device float* p1 = parts + (size_t(srcId) * count + uint(r1)) * 32u;
+            float t1 = 0.0f; for (int sp = 0; sp < 32; sp++) t1 += p1[sp];
+            xs1 = metal::precise::rsqrt(t1 / float(K) + prm[0]);
+        }
+    }
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     if constexpr (TILE) {
@@ -1006,15 +1039,27 @@ if constexpr (NR == 2) {
                 const uint nc1 = (tp0 + sbDelta)[64u + lane];
                 bfloat4 ub, vb;
                 if constexpr (SHUF) {
-                    const uint4 xw = *((const device uint4*)(xBasePtr + uint(s) * 32u));
+                    const uint4 xw = (XMODE == 1)
+                        ? bytes_xl_tail<T, NWT>{xVals, xNw, xScale}.load8_u4(s * 32 + xoff)
+                        : *((const device uint4*)(xBasePtr + uint(s) * 32u));
                     const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
                     const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
                     ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
                     vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
                 } else {
                     const uint kOff = uint(s) * 32u;
-                    ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + kOff))) >> sh));
-                    vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta + kOff))) >> sh));
+                    if constexpr (XMODE == 1) {
+                        const uint4 xw0 = bytes_xl_tail<T, NWT>{xv0, xNw, xs0}.load8_u4(int(kOff) + xoff);
+                        ub = as_type<bfloat4>(ushort4(xw0 >> sh));
+                        if (xDelta == 0u) { vb = ub; }
+                        else {
+                            const uint4 xw1 = bytes_xl_tail<T, NWT>{xv1, xNw, xs1}.load8_u4(int(kOff) + xoff);
+                            vb = as_type<bfloat4>(ushort4(xw1 >> sh));
+                        }
+                    } else {
+                        ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + kOff))) >> sh));
+                        vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta + kOff))) >> sh));
+                    }
                 }
                 bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
                 s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1;
@@ -1022,15 +1067,27 @@ if constexpr (NR == 2) {
             {
                 bfloat4 ub, vb;
                 if constexpr (SHUF) {
-                    const uint4 xw = *((const device uint4*)(xBasePtr + uint(s) * 32u));
+                    const uint4 xw = (XMODE == 1)
+                        ? bytes_xl_tail<T, NWT>{xVals, xNw, xScale}.load8_u4(s * 32 + xoff)
+                        : *((const device uint4*)(xBasePtr + uint(s) * 32u));
                     const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
                     const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
                     ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
                     vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
                 } else {
                     const uint kOff = uint(s) * 32u;
-                    ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + kOff))) >> sh));
-                    vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta + kOff))) >> sh));
+                    if constexpr (XMODE == 1) {
+                        const uint4 xw0 = bytes_xl_tail<T, NWT>{xv0, xNw, xs0}.load8_u4(int(kOff) + xoff);
+                        ub = as_type<bfloat4>(ushort4(xw0 >> sh));
+                        if (xDelta == 0u) { vb = ub; }
+                        else {
+                            const uint4 xw1 = bytes_xl_tail<T, NWT>{xv1, xNw, xs1}.load8_u4(int(kOff) + xoff);
+                            vb = as_type<bfloat4>(ushort4(xw1 >> sh));
+                        }
+                    } else {
+                        ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + kOff))) >> sh));
+                        vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta + kOff))) >> sh));
+                    }
                 }
                 bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
             }
@@ -1045,15 +1102,27 @@ if constexpr (NR == 2) {
             const uint c1 = packed[sb0 + sbDelta + cOff];
             bfloat4 ub, vb;
             if constexpr (SHUF) {
-                const uint4 xw = *((const device uint4*)(xBasePtr + uint(s) * 32u));
+                const uint4 xw = (XMODE == 1)
+                    ? bytes_xl_tail<T, NWT>{xVals, xNw, xScale}.load8_u4(s * 32 + xoff)
+                    : *((const device uint4*)(xBasePtr + uint(s) * 32u));
                 const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
                 const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
                 ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L)));
                 vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L)));
             } else {
                 const uint kOff = uint(s) * 32u;
-                ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + kOff))) >> sh));
-                vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta + kOff))) >> sh));
+                if constexpr (XMODE == 1) {
+                    const uint4 xw0 = bytes_xl_tail<T, NWT>{xv0, xNw, xs0}.load8_u4(int(kOff) + xoff);
+                    ub = as_type<bfloat4>(ushort4(xw0 >> sh));
+                    if (xDelta == 0u) { vb = ub; }
+                    else {
+                        const uint4 xw1 = bytes_xl_tail<T, NWT>{xv1, xNw, xs1}.load8_u4(int(kOff) + xoff);
+                        vb = as_type<bfloat4>(ushort4(xw1 >> sh));
+                    }
+                } else {
+                    ub = as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + kOff))) >> sh));
+                    vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta + kOff))) >> sh));
+                }
             }
             bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
         }
@@ -1083,7 +1152,7 @@ if constexpr (NR == 2) {
     }
 } else {
     const int srcId = sources[seg];
-    const device T* xsel = srcId == 0 ? x0 : srcId == 1 ? x1 : x2;
+    const device T* xsel = (const device T*)(srcId == 0 ? x0 : srcId == 1 ? x1 : x2);
     const uint sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2);
     const uint cOff = 8u - uint(sub);
     const uint xBase = uint(min(sub, lr - 1)) * uint(K) + uint(xoff);
@@ -1125,7 +1194,7 @@ if constexpr (NR == 2) {
     }
 }
 """,
-        header: header)
+        header: transformedHeader)
 
     /// Fused `outputGate` + coded BF16 `oProj` for `1 ... 8` rows (`NR = 2, PF = 2`, 144 TGs for N=2304;
     /// `SHUF = true` for `1...4` rows at 56 GPR g17s / 50 GPR g15d, direct for `5...8` rows at 57 GPR, 0 B spill).
@@ -1530,6 +1599,11 @@ public enum Inkling2BytesProjection {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    static let gateTailXModeEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_XMODE"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     /// `DARKBLOOM_INKLING2_PREFILL_UNEMBED=0` disables 0-ULP lossless `k4` prefill `lm_head` GEMV.
     static let prefillUnembedEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_UNEMBED"]?
@@ -1857,11 +1931,14 @@ public enum Inkling2BytesProjection {
             sizesHash: sizesHash, sourcesHash: sourcesHash,
             flags: (outType == .float32 ? 1 : 0) + (nr << 1) + (shuf ? 16 : 0)
                 + (useTile ? 32 : 0) + (segments.count << 12))
+        let dummyF = constants.dummy(.float32)
+        let dummyT = constants.dummy(.bfloat16)
         let launch = launches.launch(key) {
             var template: [(String, any KernelTemplateArg)] = [
-                ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
+                ("T", DType.bfloat16), ("XT", DType.bfloat16), ("NWT", DType.bfloat16),
+                ("OT", outType), ("K", k), ("SK", sk),
                 ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-                ("NR", nr), ("SHUF", shuf), ("TILE", useTile),
+                ("NR", nr), ("SHUF", shuf), ("TILE", useTile), ("XMODE", 0),
             ]
             for i in 0 ..< 8 {
                 template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -1873,7 +1950,73 @@ public enum Inkling2BytesProjection {
                 outputDTypes: [outType])
         }
         let segBankArrays = [useTile ? bank.packedTile! : bank.packed, bank.escapes, bank.rowOffsets]
-        return launch(xs + segBankArrays + [Inkling2Kernels.liveRowsScalar()])[0]
+        return launch(
+            xs + [dummyF, dummyT, dummyT, dummyT, dummyF] + segBankArrays
+                + [Inkling2Kernels.liveRowsScalar()])[0]
+    }
+
+    static func segmentedProductGateTails(
+        vals: MLXArray, parts: MLXArray, norms: [MLXArray], epsParams: MLXArray,
+        _ segments: [Inkling2Kernels.Segment], outType: DType
+    ) -> MLXArray? {
+        guard gateTailXModeEnabled, active, Inkling2Kernels.narrowOperands,
+            vals.ndim == 3, vals.dtype == .float32,
+            parts.ndim == 3, parts.dtype == .float32, parts.dim(2) == 32,
+            !norms.isEmpty, !segments.isEmpty, segments.count <= 8
+        else { return nil }
+        let (nn, rows, k) = (vals.dim(0), vals.dim(1), vals.dim(2))
+        let normType = norms[0].dtype
+        guard (2 ... maxRows).contains(rows), nn == 3, parts.dim(0) == nn, parts.dim(1) == rows,
+            k % 32 == 0, k >= 32,
+            norms.allSatisfy({ $0.dtype == normType && $0.size == k }),
+            segments.allSatisfy({
+                $0.weight.ndim == 2 && $0.weight.dim(1) == k && $0.weight.dtype == .bfloat16
+                    && $0.input < nn && $0.weight.dim(0) > 0
+            })
+        else { return nil }
+        let sizes = segments.map { $0.weight.dim(0) }
+        let total = sizes.reduce(0, +)
+        guard total >= 4096, total * k >= minimumSegmentedElements else { return nil }
+        let weights = segments.map(\.weight)
+        guard let bank = codedBank(weights) else { return nil }
+        let sk = Inkling2Kernels.segmentedSplitK(k, outputs: total)
+        let opt = Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true)
+        guard opt == .bfloat16 else { return nil }
+        let nr = 2
+        let shuf = rows <= 4
+        let useTile =
+            tileEnabled && bank.packedTile != nil
+            && sizes.allSatisfy({ $0 >= 8 && $0 % 8 == 0 })
+        let tiles = sizes.map { ($0 + 8 * nr - 1) / (8 * nr) }.reduce(0, +)
+        let sizesHash = sizes.enumerated().reduce(0) { $0 &* 131 &+ $1.element &* 7 &+ $1.offset }
+        let sourcesHash = segments.reduce(0) { $0 * 4 + $1.input }
+        let key = LaunchKey(
+            kind: 2, k: k, rows: rows, total: total, base: bank.base, sk: sk,
+            sizesHash: sizesHash, sourcesHash: sourcesHash,
+            flags: (outType == .float32 ? 1 : 0) + (nr << 1) + (shuf ? 16 : 0)
+                + (useTile ? 32 : 0) + 64 + (normType == .float32 ? 128 : 0)
+                + (segments.count << 12))
+        let launch = launches.launch(key) {
+            var template: [(String, any KernelTemplateArg)] = [
+                ("T", DType.bfloat16), ("XT", DType.float32), ("NWT", normType),
+                ("OT", outType), ("K", k), ("SK", sk),
+                ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
+                ("NR", nr), ("SHUF", shuf), ("TILE", useTile), ("XMODE", 1),
+            ]
+            for i in 0 ..< 8 {
+                template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
+                template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
+            }
+            return Inkling2BytesRows.segmentedKernel.prepare(
+                template: template, grid: (tiles * 32 * sk, 1, 1),
+                threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]],
+                outputDTypes: [outType])
+        }
+        let vs = [Inkling2Kernels.plane(vals, 0), Inkling2Kernels.plane(vals, 1), Inkling2Kernels.plane(vals, 2)]
+        let ns = (0 ..< 3).map { norms[min($0, norms.count - 1)] }
+        let segBankArrays = [useTile ? bank.packedTile! : bank.packed, bank.escapes, bank.rowOffsets]
+        return launch(
+            vs + [parts] + ns + [epsParams] + segBankArrays + [Inkling2Kernels.liveRowsScalar()])[0]
     }
 
     /// Fused `outputGate` + coded BF16 `oProj` for `1 ... 8` BF16 rows, eliminating the
