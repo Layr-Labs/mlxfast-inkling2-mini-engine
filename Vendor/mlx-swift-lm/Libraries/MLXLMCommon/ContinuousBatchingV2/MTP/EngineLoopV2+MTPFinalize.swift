@@ -113,6 +113,21 @@ extension EngineLoopV2 {
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }()
 
+    /// Stage the next plan's row eligibility before the acceptance readback
+    /// (`DARKBLOOM_INKLING2_BOUNDARY_HOIST`, default on; `0` keeps the record's order).
+    static let mtpBoundaryHoistEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BOUNDARY_HOIST"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// A fast-committed round's finished step and its verify window's input states are released
+    /// after the next launch instead of before it (`DARKBLOOM_INKLING2_BOUNDARY_DEFER`, default on;
+    /// `0` keeps the record's order). Object lifetime only.
+    static let mtpBoundaryDeferEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BOUNDARY_DEFER"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     private typealias MTPPrelaunchRow = (
         id: CBv2RequestID, batchIndex: Int, seed: Int32, hidden: MLXArray,
         state: any CBv2MTPRequestState, committedDrafts: Int, remaining: Int
@@ -295,6 +310,14 @@ extension EngineLoopV2 {
         if nativeCommitHeld {
             nativeShutdownState?.endCommit()
             nativeCommitHeld = false
+        }
+        // Stage the next plan's row eligibility while the window still runs; only a fast commit keeps it.
+        var keepsBoundaryHoist = false
+        defer { if !keepsBoundaryHoist { mtpBoundaryHoist = nil } }
+        if Self.mtpBoundaryHoistEnabled, allowDeferPostFinalize, verify.rows.count == 1,
+            !step.discard.contains(verify.rows[0].id)
+        {
+            mtpStageBoundaryHoist(for: verify.rows[0].id)
         }
         var host: [Int32] = []
         var policyTopTwoHost: [Float]?
@@ -482,7 +505,8 @@ extension EngineLoopV2 {
                         if evaluations.count == 1, evaluations[0].isCaptured {
                             do {
                                 let keepPos = (siblingBranch2 && confirmed == 2) ? 3 : confirmed
-                                try evaluations[0].commit(keepPositions: keepPos)
+                                try evaluations[0].commit(
+                                    keepPositions: keepPos, retainingStates: Self.mtpBoundaryDeferEnabled)
                             } catch {
                                 preconditionFailure(
                                     "CBv2 captured MTP finalization failed for \(id): \(error)")
@@ -579,6 +603,8 @@ extension EngineLoopV2 {
                     let confirmedGenerated = rec.generatedTokenCount
                     let naturalAccepted = accepted
                     let emittedTokens = kept
+                    // The closure below holds the finished step until the flush after the next launch.
+                    let retiredStep = Self.mtpBoundaryDeferEnabled ? step : nil
 
                     let commitRound = { [self] in
                         // Record the round audit strictly BEFORE delta emission so
@@ -634,6 +660,7 @@ extension EngineLoopV2 {
                             computedTokens: confirmedComputed,
                             generatedTokens: confirmedGenerated,
                             now: config.clock.now())
+                        withExtendedLifetime(retiredStep) {}
                         }
                     } else {
                         pendingMTPPostFinalize = { [self] in
@@ -648,8 +675,10 @@ extension EngineLoopV2 {
                             computedTokens: confirmedComputed,
                             generatedTokens: confirmedGenerated,
                             now: config.clock.now())
+                        withExtendedLifetime(retiredStep) {}
                         }
                     }
+                    keepsBoundaryHoist = true
                     deferredPostFinalize = true
                     return true
                 }
