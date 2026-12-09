@@ -1828,6 +1828,9 @@ for (int r = 0; r < ROWS; r++) {
     /// `DARKBLOOM_INKLING2_FUSED_MLP_ROUTER=0` keeps separate `mix_conv_norms`/`gate_tail_scale` + `router`.
     static let fusedMlpRouterEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_MLP_ROUTER"] != "0"
+    /// `DARKBLOOM_INKLING2_ROUTER_NT256=0` keeps `NT = 1024` (24 idle SGs) instead of lean `NT = 256` (0 idle SGs).
+    static let fusedMlpRouterNT256 =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_NT256"] != "0"
 
     private static let fusedMlpRouterHeader =
         rowHeader + """
@@ -2007,7 +2010,7 @@ for (int r = 0; r < ROWS; r++) {
             partialSrc = mixPartialGiven
         }
         let head = """
-            constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
+            constexpr int NSGP = NT / 32, EPT = (H + NT - 1) / NT;
             constexpr int RSTR = NSGP + 1, G = E / 8, PAIRS = ROWS * TOPK;
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
@@ -2152,11 +2155,11 @@ for (int r = 0; r < ROWS; r++) {
         inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters"],
         outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
         source: """
-            constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
+            constexpr int NSGP = NT / 32, VNT = 1024, VNSGP = 32, VSTEP = VNT / NT, VEPT = (H + VNT - 1) / VNT;
             constexpr int G = E / 8, PAIRS = ROWS * TOPK;
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
-            threadgroup float red[NSGP + 1];
+            threadgroup float red[VNSGP + 1];
             threadgroup float mma_buf[SK * 64];
             threadgroup uint dev_arr[1];
             threadgroup atomic_uint mlo[E];
@@ -2172,30 +2175,41 @@ for (int r = 0; r < ROWS; r++) {
             if (r >= lr) return;
             const bool writer = (grp == 0);
             const size_t rH = size_t(r) * H;
-            float vs[EPT], ss = 0.0f;
+            float vs[VSTEP][VEPT];
             #pragma unroll
-            for (int i = 0; i < EPT; i++) {
-                const int e = tid + NT * i;
-                if (e < H) { const float v = vals[rH + e]; vs[i] = v; ss = fma(v, v, ss); } else vs[i] = 0.0f;
+            for (int v = 0; v < VSTEP; v++) {
+                const int vsgi = sgi * VSTEP + v;
+                const int vtid = vsgi * 32 + lane;
+                float ss = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < VEPT; i++) {
+                    const int e = vtid + VNT * i;
+                    if (e < H) { const float val = vals[rH + e]; vs[v][i] = val; ss = fma(val, val, ss); }
+                    else vs[v][i] = 0.0f;
+                }
+                ss = ink2_simd_total(ss);
+                if (lane == 0) red[vsgi] = ss;
             }
-            ss = ink2_simd_total(ss);
-            if (lane == 0) red[sgi] = ss;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0) {
                 float t = 0.0f;
                 #pragma unroll
-                for (int s = 0; s < NSGP; s++) t += red[s];
-                red[NSGP] = metal::precise::rsqrt(t / float(H) + prm[0]);
+                for (int s = 0; s < VNSGP; s++) t += red[s];
+                red[VNSGP] = metal::precise::rsqrt(t / float(H) + prm[0]);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float scale = red[NSGP];
+            const float scale = red[VNSGP];
             #pragma unroll
-            for (int i = 0; i < EPT; i++) {
-                const int e = tid + NT * i;
-                if (e < H) {
-                    const T xv = static_cast<T>(float(nw[e]) * (vs[i] * scale));
-                    xs[e] = xv;
-                    if (writer) mlpOut[rH + e] = xv;
+            for (int v = 0; v < VSTEP; v++) {
+                const int vtid = (sgi * VSTEP + v) * 32 + lane;
+                #pragma unroll
+                for (int i = 0; i < VEPT; i++) {
+                    const int e = vtid + VNT * i;
+                    if (e < H) {
+                        const T xv = static_cast<T>(float(nw[e]) * (vs[v][i] * scale));
+                        xs[e] = xv;
+                        if (writer) mlpOut[rH + e] = xv;
+                    }
                 }
             }
             """ + "\n" + fusedRouterTail,
@@ -3097,6 +3111,7 @@ extension Inkling2Kernels {
         guard nq == 0 || nq == 1 else { return nil }
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
+        let nt = rowThreads
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = slot
         key.e = experts
@@ -3104,9 +3119,9 @@ extension Inkling2Kernels {
             mixGivenNormRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
-                    ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                    ("NT", nt), ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
                 ],
-                grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
+                grid: (nt * (experts / 8), rows, 1), threadGroup: (nt, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],
                 ],
@@ -3148,6 +3163,7 @@ extension Inkling2Kernels {
         guard nq == 0 || nq == 1 else { return nil }
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
+        let nt = rowThreads
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
             + (convolved.tokens == 1 ? 8 : 0) + 16 * slot
@@ -3157,10 +3173,10 @@ extension Inkling2Kernels {
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
-                    ("BOUNDARY", convolved.boundary), ("CAP", capture),
+                    ("BOUNDARY", convolved.boundary), ("CAP", capture), ("NT", nt),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
                 ],
-                grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
+                grid: (nt * (experts / 8), rows, 1), threadGroup: (nt, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, hidden], [capture ? rows : rows / convolved.tokens, convolved.state.dim(1), hidden],
                     [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],
@@ -3226,15 +3242,16 @@ extension Inkling2Kernels {
         }([down, hg, messages] + fg + [lrScalar])[0]
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
+        let nt = fusedMlpRouterNT256 ? 256 : rowThreads
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot
+        rkey.d = slot + (nt == 256 ? 16 : 0)
         let launch = launchCache.launch(rkey) {
             gateTailScaleRouterKernel.prepare(
                 template: [
-                    ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
+                    ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("NT", nt),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
                 ],
-                grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
+                grid: (nt * (experts / 8), rows, 1), threadGroup: (nt, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],
                 ],
@@ -3795,11 +3812,24 @@ extension Inkling2Kernels {
         }
         Inkling2Diagnostics.routerIndices?(indices); Inkling2Diagnostics.routerSelection?(selection)
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
-        guard let expertOutputs = expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
-        else { preconditionFailure("Inkling2 fused layer: experts not covered") }
-
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil
+        // Capture verify visits: let the NVFP4 down launch fold in the 1D capture post-MLP.
+        let fusedPost: FusedPostRequest? =
+            fusedDownPostEnabled && b == 1 && capture && convKernel == 4 && (2 ... 8).contains(l)
+                && postMLPCapture1DActive
+            ? FusedPostRequest(
+                indices: indices, routeWeights: routeWeights, postMLPPrev: postMLPPrev,
+                convFlat: prep.postMLPConvFlat, residual: residual, postAttnState: postAttnState,
+                liveRows: liveRowsScalar(allowSkip: true),
+                sibling: (l == 3 ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero,
+                rows: l, writeRT: writeRT, referenceRounding: referenceRounding)
+            : nil
+        guard let expertOutputs = Self.$fusedPostRequest.withValue(fusedPost, operation: {
+            expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
+        })
+        else { preconditionFailure("Inkling2 fused layer: experts not covered") }
+
         let finished: [MLXArray]
         if b == 1, (!capture || l == 1), convKernel == 4, (1 ... 8).contains(l) {
             let tg = l == 1 ? 128 : 32
@@ -3810,6 +3840,8 @@ extension Inkling2Kernels {
                     grid: ((h + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
                     outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
             }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
+        } else if let fused = fusedPost?.result {
+            finished = fused
         } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
             finished = postMLPCapture(
                 expertOutputs: expertOutputs, indices: indices, routeWeights: routeWeights,

@@ -61,6 +61,32 @@ public enum Inkling2PagedAttention {
     @TaskLocal public static var fusedAttnPrepOverride: Bool? = nil
     public static var fusedAttnPrepActive: Bool { fusedAttnPrepOverride ?? fusedAttnPrepEnabled }
 
+    /// Exact BF16->FP32 sigmoid LUT for prefill/sequential fused output gate (`DARKBLOOM_INKLING2_PREFILL_GATE_LUT=0` disables).
+    public static let prefillGateLutEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_GATE_LUT"] != "0"
+
+    private static let bf16SigmoidLutKernel = MLXFast.metalKernel(
+        name: "inkling2_paged_bf16_sigmoid_lut",
+        inputNames: ["dummy"],
+        outputNames: ["lut"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= 65536u) return;
+            const float gv = static_cast<float>(as_type<bfloat>(ushort(i)));
+            const float sg = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
+            lut[i] = (gv < 0.0f ? sg : 1.0f - sg);
+            """)
+
+    nonisolated(unsafe) static let bf16SigmoidLut: MLXArray = {
+        let dummy = MLXArray([UInt32(0)], [1])
+        let out = bf16SigmoidLutKernel(
+            [dummy],
+            grid: (65536, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[65536]], outputDTypes: [.float32])[0]
+        eval(out)
+        return out
+    }()
+
     /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
     public struct FusedPrepInputs {
         public let products: MLXArray
@@ -653,12 +679,14 @@ public enum Inkling2PagedAttention {
         } else {
             fusedGate = nil
         }
+        let useGateLut = fusedGate != nil && dtype == .bfloat16 && prefillGateLutEnabled
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
             write: write, psub: passPSUB, densePrefill: densePrefill,
             rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1,
             hasGate: fusedGate != nil,
+            useGateLut: useGateLut,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
                 && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled)
         if pass == .fused {
@@ -703,7 +731,10 @@ public enum Inkling2PagedAttention {
             args.append(sinks); args.append(newKeys); args.append(newValues)
             args.append(contentsOf: storageInputs)
             args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
-            if let fusedGate { args.append(fusedGate) }
+            if let fusedGate {
+                args.append(fusedGate)
+                if variant.useGateLut { args.append(Self.bf16SigmoidLut) }
+            }
             let outputs = launch(args, stream: stream)
             return Output(
                 output: outputs[0], writeFence: outputs[1], outputGateApplied: fusedGate != nil)
@@ -719,12 +750,15 @@ public enum Inkling2PagedAttention {
                     outputDTypes: [dtype, .int32])
             }
             var args = [MLXArray]()
-            args.reserveCapacity(10 + storageInputs.count)
+            args.reserveCapacity(11 + storageInputs.count)
             args.append(queries); args.append(relativeStates); args.append(proj)
             args.append(sinks); args.append(newKeys); args.append(newValues)
             args.append(contentsOf: storageInputs)
             args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
-            if let fusedGate { args.append(fusedGate) }
+            if let fusedGate {
+                args.append(fusedGate)
+                if variant.useGateLut { args.append(Self.bf16SigmoidLut) }
+            }
             let outputs = launch(args, stream: stream)
             return Output(
                 output: outputs[0], writeFence: outputs[1], outputGateApplied: fusedGate != nil)
@@ -1174,6 +1208,8 @@ public enum Inkling2PagedAttention {
         var rowLimited: Bool = false
         /// Fuse output-gate sigmoid into prefill/sequential epilogue.
         var hasGate: Bool = false
+        /// Use exact 65536-entry BF16->FP32 GPU-built sigmoid LUT for prefill/sequential output gate.
+        var useGateLut: Bool = false
         var combinePrefillValueStages: Bool = false
         var prep: PrepVariant? = nil
 
@@ -1244,7 +1280,7 @@ public enum Inkling2PagedAttention {
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
-                    + (hasGate ? "_og" : "") + (combinePrefillValueStages ? "_pv_stage" : "")
+                    + (hasGate ? (useGateLut ? "_oglut" : "_og") : "") + (combinePrefillValueStages ? "_pv_stage" : "")
             }
         }
     }
@@ -1375,11 +1411,30 @@ public enum Inkling2PagedAttention {
                         : ["q", "rel", "proj", "sinks", "knew", "vnew"]
                     let extraGate =
                         (variant.hasGate && (pass == .prefill || pass == .sequential))
-                        ? ["ogate"] : []
+                        ? (variant.useGateLut ? ["ogate", "ogate_lut"] : ["ogate"]) : []
                     let prefillGateCode: String
                     let seqGateCode: String
                     let seq8GateCode: String
-                    if variant.hasGate {
+                    if variant.hasGate && variant.useGateLut {
+                        prefillGateCode = """
+                            const ushort4 gb = *reinterpret_cast<const device ushort4*>(ogate + int64_t(b) * ogate_strides[0] + int64_t(ir) * ogate_strides[1] + hr * D + c * 16 + fc.x);
+                            ov[0] = static_cast<T>(static_cast<float>(ov[0]) * ogate_lut[gb.x]);
+                            ov[1] = static_cast<T>(static_cast<float>(ov[1]) * ogate_lut[gb.y]);
+                            ov[2] = static_cast<T>(static_cast<float>(ov[2]) * ogate_lut[gb.z]);
+                            ov[3] = static_cast<T>(static_cast<float>(ov[3]) * ogate_lut[gb.w]);
+                            """
+                        seqGateCode = """
+                            const ushort2 gb = *reinterpret_cast<const device ushort2*>(ogate + int64_t(b) * ogate_strides[0] + int64_t(i) * ogate_strides[1] + h * D + c * 8 + fc.x);
+                            orow[c * 8 + fc.x] = static_cast<T>(static_cast<float>(static_cast<T>(ink2::finish_value(ro[c * 2], f))) * ogate_lut[gb.x]);
+                            orow[c * 8 + fc.x + 1] = static_cast<T>(static_cast<float>(static_cast<T>(ink2::finish_value(ro[c * 2 + 1], f))) * ogate_lut[gb.y]);
+                            """
+                        seq8GateCode = """
+                            const ushort2 gb = *reinterpret_cast<const device ushort2*>(ogate + int64_t(b) * ogate_strides[0] + int64_t(qi_row) * ogate_strides[1] + qh_row * D + (c_base + ci) * 8 + fc.x);
+                            *reinterpret_cast<device vec<T, 2>*>(orow + (c_base + ci) * 8 + fc.x) = vec<T, 2>(
+                                static_cast<T>(static_cast<float>(static_cast<T>(ink2::finish_value(rv.x, f))) * ogate_lut[gb.x]),
+                                static_cast<T>(static_cast<float>(static_cast<T>(ink2::finish_value(rv.y, f))) * ogate_lut[gb.y]));
+                            """
+                    } else if variant.hasGate {
                         prefillGateCode = """
                             const device T* gptr = ogate + int64_t(b) * ogate_strides[0] + int64_t(ir) * ogate_strides[1] + hr * D + c * 16 + fc.x;
                             _Pragma("clang loop unroll(full)")

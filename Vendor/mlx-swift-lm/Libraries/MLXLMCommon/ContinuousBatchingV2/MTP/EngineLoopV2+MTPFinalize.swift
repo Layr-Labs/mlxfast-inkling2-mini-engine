@@ -1373,6 +1373,11 @@ extension EngineLoopV2 {
             let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
             let state = verify.rows[0].assistantState
         else { return }
+        if let rec = scheduler.record(for: verify.rows[0].id),
+            (rec.request.maxTokens - rec.generatedTokenCount) <= 2
+        {
+            return
+        }
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
