@@ -1874,7 +1874,7 @@ for (int r = 0; r < ROWS; r++) {
             atomic_store_explicit(&scOut[size_t(r) * E + e], sc, memory_order_relaxed);
             atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);
         }
-        if (sgi == 0) simdgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         device atomic_uint* both = reinterpret_cast<device atomic_uint*>(counters);
         const uint totalTGs = uint(G * lr);
         if (tid == 0) {

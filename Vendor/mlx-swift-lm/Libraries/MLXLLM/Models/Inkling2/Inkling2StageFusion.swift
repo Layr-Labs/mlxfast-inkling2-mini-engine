@@ -24,11 +24,6 @@ enum Inkling2StageFusion {
     static let enabled: Bool = envFlag("DARKBLOOM_INKLING2_STAGE_FUSION")
     /// `DARKBLOOM_INKLING2_CONV_PREFILL_STREAM=0` keeps `convolutionKernel`.
     static let convPrefillStreamEnabled: Bool = envFlag("DARKBLOOM_INKLING2_CONV_PREFILL_STREAM")
-    static let convPrefillTile = {
-        let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_BT"]
-            .flatMap(Int.init) ?? 32
-        return (1 ... 32).contains(value) ? value : 32
-    }()
     /// `DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE=0` keeps `norm(x).asType(dtype)`.
     static let rmsNormCastFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE")
     /// `DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE=0` keeps separate `messageGate` + `rmsNormCast`.
@@ -93,17 +88,15 @@ enum Inkling2StageFusion {
             ("DIV", bits(sqrt(Float(kernel + 1)))),
         ]
         if convPrefillStreamEnabled, l >= 16, c >= 8, c % 4 == 0, kernel <= 8 {
-            let bt = convPrefillTile
-            let threads = 32
+            let bt = 8
             let chunks = (l + bt - 1) / bt
             let key = Key(
                 kind: 3, types: [x.dtype, module.weight.dtype, other.dtype, outputType],
-                values: [kernel, b, l, c, tailCode, hasPrev ? 1 : 0, bt])
+                values: [kernel, b, l, c, tailCode, hasPrev ? 1 : 0])
             let launch = launches.launch(key) {
                 convolutionPrefillKernel.prepare(
                     template: baseTpl + [("BT", bt)],
-                    grid: ((c / 4 + threads - 1) / threads * threads, chunks * b, 1),
-                    threadGroup: (threads, 1, 1),
+                    grid: (((c / 4) + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
                     outputShapes: [[b, l, c], [b, kernel - 1, c]], outputDTypes: [outputType, x.dtype])
             }
             let out = launch([x, previous, module.weight, other])
@@ -141,7 +134,7 @@ enum Inkling2StageFusion {
             let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
             if b * l > 0, c > 1024, c <= 4096, c % 128 == 0, w.dim(0) == c {
                 let ng = c / 128
-                let simds = (ng <= 18) ? ng : ((ng % 9 == 0 && ng <= 36) ? 9 : 8)
+                let simds = (ng % 9 == 0 && ng <= 36) ? 9 : (ng <= 8 ? ng : 8)
                 let tg = simds * 32
                 let (epsB, invB) = (bits(norm.eps), bits(Float(1.0 / Double(c))))
                 let key = Key(kind: 4, types: [x.dtype, w.dtype, dtype], values: [b, l, c, epsB, simds])
@@ -304,7 +297,7 @@ enum Inkling2StageFusion {
         let rows = messages.dim(1), hidden = messages.dim(3)
         guard rows >= 32, hidden > 1024, hidden <= 4096, hidden % 128 == 0 else { return nil }
         let ng = hidden / 128
-        let simds = (ng <= 18) ? ng : ((ng % 9 == 0 && ng <= 36) ? 9 : 8)
+        let simds = (ng % 9 == 0 && ng <= 36) ? 9 : (ng <= 8 ? ng : 8)
         guard ng % simds == 0 else { return nil }
         let hView: MLXArray
         if sharedH {
@@ -453,7 +446,7 @@ enum Inkling2StageFusion {
         }
         let tmp = s1Launch([gv0, gv1, gv2, wf0, wg0, wf1, wg1, wf2, wg2, hView, f.s0, f.s1, f.inv0, f.inv1, f.weights])
         let (epsB, invB) = (bits(eps), bits(Float(1.0 / Double(hidden))))
-        let simds = 18
+        let simds = 9
         let s2Key = Key(kind: 8, types: [w0.dtype, dtype], values: [rows, hidden, epsB, simds])
         let s2Launch = launches.launch(s2Key) {
             rmsNormCast3Kernel.prepare(
@@ -584,10 +577,6 @@ if (c0>=C) return;
 const int chunks=(L+BT-1)/BT, cy=int(threadgroup_position_in_grid.y), b=cy/chunks, chunk=cy-b*chunks;
 if (b>=B) return;
 const int t0=chunk*BT, tEnd=min(L,t0+BT); constexpr int HM=K-1; const float div=as_type<float>(DIV);
-// Four channels per lane. A multiple of eight keeps both lanes of each pair active.
-const bool first=(thread_index_in_simdgroup & 1u)==0;
-const bool pairX=metal::is_same_v<T,bfloat> && (C & 7)==0 && (reinterpret_cast<ulong>(x)&15ul)==0ul;
-const bool pairY=metal::is_same_v<Y,bfloat> && (C & 7)==0 && (reinterpret_cast<ulong>(y)&15ul)==0ul;
 float4 tap[K];
 if (K==4 && ((reinterpret_cast<ulong>(taps)&(sizeof(vec<TW,4>)-1ul))==0ul)) {
 const vec<TW,4> t0v=*(const device vec<TW,4>*)(taps+(c0+0)*4), t1v=*(const device vec<TW,4>*)(taps+(c0+1)*4);
@@ -602,11 +591,11 @@ _Pragma("clang loop unroll(full)") for (int j=0; j<K; ++j) tap[j]=float4(float(t
 vec<T,4> win[HM];
 _Pragma("clang loop unroll(full)") for (int h=0; h<HM; ++h) {
 const int r=t0+h;
-win[h]=r<HM?(HAS_PREV?*(const device vec<T,4>*)(prev+size_t(b*HM+r)*C+c0):vec<T,4>(T(0))):conv_prefill_x4(x+size_t(b*L+(r-HM))*C+c0, pairX, first);
+win[h]=r<HM?(HAS_PREV?*(const device vec<T,4>*)(prev+size_t(b*HM+r)*C+c0):vec<T,4>(T(0))):*(const device vec<T,4>*)(x+size_t(b*L+(r-HM))*C+c0);
 }
 for (int t=t0; t<tEnd; ++t) {
 const size_t off=size_t(b*L+t)*C+c0;
-const vec<T,4> xv=conv_prefill_x4(x+off, pairX, first);
+const vec<T,4> xv=*(const device vec<T,4>*)(x+off);
 const float4 cur=float4(float(xv[0]),float(xv[1]),float(xv[2]),float(xv[3]));
 const vec<T,4> w0v=win[0];
 float4 acc=float4(float(w0v[0]),float(w0v[1]),float(w0v[2]),float(w0v[3]))*tap[0];
@@ -621,39 +610,11 @@ if constexpr (TAIL!=0) {
 const vec<O,4> ov=*(const device vec<O,4>*)(other+off);
 val=float4(float(ov[0]),float(ov[1]),float(ov[2]),float(ov[3]))+val;
 }
-const vec<Y,4> out=vec<Y,4>(static_cast<Y>(val.x),static_cast<Y>(val.y),static_cast<Y>(val.z),static_cast<Y>(val.w));
-conv_prefill_y4(y+off, out, pairY, first);
+*(device vec<Y,4>*)(y+off)=vec<Y,4>(static_cast<Y>(val.x),static_cast<Y>(val.y),static_cast<Y>(val.z),static_cast<Y>(val.w));
 _Pragma("clang loop unroll(full)") for (int j=0; j<HM-1; ++j) win[j]=win[j+1];
 win[HM-1]=xv;
 }
 if (tEnd==L) { _Pragma("clang loop unroll(full)") for (int r=0; r<HM; ++r) *(device vec<T,4>*)(next+size_t(b*HM+r)*C+c0)=win[r]; }
-"""#,
-        header: #"""
-template <typename T>
-inline vec<T,4> conv_prefill_x4(const device T* p, bool paired, bool first) {
-    if constexpr (metal::is_same_v<T,bfloat>) {
-        if (paired) {
-            const uint4 words=first ? *reinterpret_cast<const device uint4*>(p) : uint4(0);
-            const uint2 high=simd_shuffle_xor(words.zw, ushort(1));
-            return as_type<vec<T,4>>(first ? words.xy : high);
-        }
-        if ((reinterpret_cast<ulong>(p) & 7ul)!=0ul) return vec<T,4>(p[0],p[1],p[2],p[3]);
-    }
-    return *reinterpret_cast<const device vec<T,4>*>(p);
-}
-
-template <typename T>
-inline void conv_prefill_y4(device T* p, vec<T,4> v, bool paired, bool first) {
-    if constexpr (metal::is_same_v<T,bfloat>) {
-        if (paired) {
-            const uint2 low=as_type<uint2>(v);
-            const uint2 high=simd_shuffle_xor(low, ushort(1));
-            if (first) *reinterpret_cast<device uint4*>(p)=uint4(low, high);
-            return;
-        }
-    }
-    *reinterpret_cast<device vec<T,4>*>(p)=v;
-}
 """#,
         ensureRowContiguous: true)
 
