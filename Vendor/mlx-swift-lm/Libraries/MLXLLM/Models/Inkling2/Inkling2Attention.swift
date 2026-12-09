@@ -513,7 +513,8 @@ final class Inkling2Attention: Module {
         let prefillFusedGate: MLXArray?
         let gateApplied: Inkling2GateApplied?
         var cachedGateLogits: MLXArray? = nil
-        if Self.prefillOutputGateFusedEnabled && Inkling2PrefillStep.active && Inkling2StageFusion.active
+        if (Self.prefillOutputGateFusedEnabled || Inkling2PrefillOpt.prefillAttnOgateLut)
+            && Inkling2PrefillStep.active && Inkling2StageFusion.active
             && (dtype == .bfloat16 || dtype == .float16) && headDim % 32 == 0
         {
             let gl = products?.gate ?? project(outputGate, x)

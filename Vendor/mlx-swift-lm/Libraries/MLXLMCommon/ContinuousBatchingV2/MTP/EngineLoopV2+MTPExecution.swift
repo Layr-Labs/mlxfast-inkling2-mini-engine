@@ -834,6 +834,26 @@ extension EngineLoopV2 {
         let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
         return max(3, v)
     }()
+    /// Confidence-tiered prompt-lookup depth (`DARKBLOOM_INKLING2_PL_TIERED=0/1`, default `1`, capped `K=3`).
+    static let mtpLookupTieredEnabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_TIERED"]
+        else { return true }
+        return !["0", "false", "off", "no"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }()
+    @TaskLocal public static var mtpLookupTieredOverride: Bool? = nil
+    public static var mtpLookupTieredActive: Bool { mtpLookupTieredOverride ?? mtpLookupTieredEnabled }
+    static let mtpLookupTier1N: Int = max(
+        4, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_TIER1_N"].flatMap(Int.init) ?? 6)
+    static let mtpLookupTier1K: Int = min(
+        max(2, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_TIER1_K"].flatMap(Int.init) ?? 3),
+        min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
+    static let mtpLookupTier2N: Int = max(
+        mtpLookupTier1N,
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_TIER2_N"].flatMap(Int.init) ?? 10)
+    static let mtpLookupTier2K: Int = min(
+        max(mtpLookupTier1K, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_TIER2_K"].flatMap(Int.init) ?? 3),
+        min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     /// `DARKBLOOM_INKLING2_SAM_LOOKUP=0` falls back to linear scan (default on: O(1) suffix index).
     static let mtpSAMLookupEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_LOOKUP"]?.lowercased()
@@ -842,20 +862,35 @@ extension EngineLoopV2 {
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
     /// O(1) recency-indexed suffix lookup (`CBv2PromptSuffixStore`, up to 16-gram longest match)
-    /// with fallback to multi-N recency-first scan when `SAM_LOOKUP=0` or `minN < 3`.
+    /// with fallback to multi-N recency-first scan when `SAM_LOOKUP=0` or `minN < 4`.
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
         requestID: UInt64? = nil
     ) -> [Int]? {
+        mtpPromptLookupDetailed(
+            confirmed, carry: carry, minK: minK, maxK: maxK,
+            minN: minN, maxN: maxN, requestID: requestID)?.proposal
+    }
+
+    static func mtpPromptLookupDetailed(
+        _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
+        minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
+        requestID: UInt64? = nil
+    ) -> CBv2PromptLookupMatch? {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
-        if mtpSAMLookupEnabled, minN >= 8, let rid = requestID {
-            return CBv2PromptSuffixStore.shared.lookup(
+        let tiered = mtpLookupTieredActive
+        if mtpSAMLookupEnabled, minN >= 4, let rid = requestID {
+            return CBv2PromptSuffixStore.shared.lookupDetailed(
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
-                extendMinN: mtpLookupExtendMinN)
+                extendMinN: mtpLookupExtendMinN,
+                tier1N: tiered ? mtpLookupTier1N : 0,
+                tier1K: tiered ? mtpLookupTier1K : 0,
+                tier2N: tiered ? mtpLookupTier2N : 0,
+                tier2K: tiered ? mtpLookupTier2K : 0)
         }
         let confirmedCount = confirmed.count
         let needsCarry = confirmed.last != carry
@@ -886,13 +921,24 @@ extension EngineLoopV2 {
                         }
                         if ok {
                             let avail = end - (start + n)
-                            let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                            let take: Int
+                            if tiered {
+                                if n >= mtpLookupTier2N && mtpLookupTier2K > minK && maxK >= mtpLookupTier2K && avail >= mtpLookupTier2K {
+                                    take = mtpLookupTier2K
+                                } else if n >= mtpLookupTier1N && mtpLookupTier1K > minK && maxK >= mtpLookupTier1K && avail >= mtpLookupTier1K {
+                                    take = mtpLookupTier1K
+                                } else {
+                                    take = minK
+                                }
+                            } else {
+                                take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                            }
                             var out: [Int] = []
                             out.reserveCapacity(take)
                             for i in 0 ..< take {
                                 out.append(tokenAt(start + n + i))
                             }
-                            return out
+                            return CBv2PromptLookupMatch(proposal: out, matchLen: n, remainingAfterMatch: avail - take)
                         }
                     }
                     start -= 1
@@ -1431,18 +1477,37 @@ extension EngineLoopV2 {
     /// trigger cold Metal JIT inside timed decode. Zero overhead (`0 ms`) when `EXTEND_K == 0`.
     func warmExtendKVerifyWidthIfNeeded() {
         let extK = Self.mtpLookupExtendK
-        guard extK > 0, Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
-            nativeShutdownState == nil,
+        let wantExtend = extK > 0 && Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled
+        let wantTiered = Self.mtpLookupTieredActive && Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled
+        guard wantExtend || wantTiered, nativeShutdownState == nil,
             let mtp, mtp.drafter is any CBv2MTPExternalDraftBypassing
         else { return }
         let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
-        guard extK > baseDepth, baseDepth > 0,
+        guard baseDepth > 0,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
             recurrentModel.supportsCapturedVerifyWindow,
             let recSpec = recurrentModel.recurrentStateSpec
         else { return }
+        let maxWarmDepth = min(
+            min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1),
+            scheduler.config.maxBatchedTokensPerStep - 1)
+        var candidateDepths: [Int] = []
+        func addCandidate(_ d: Int) {
+            guard d > 0 && d <= maxWarmDepth && !candidateDepths.contains(d) else { return }
+            candidateDepths.append(d)
+        }
+        if wantTiered {
+            addCandidate(baseDepth)
+            addCandidate(Self.mtpLookupTier1K)
+            addCandidate(Self.mtpLookupTier2K)
+        }
+        if wantExtend, extK > baseDepth {
+            addCandidate(baseDepth)
+            addCandidate(extK)
+        }
+        guard !candidateDepths.isEmpty else { return }
         let targetID = mtp.model.mtpTargetIdentity ?? ObjectIdentifier(mtp.model)
-        let depthsToWarm = [baseDepth, extK].filter { depth in
+        let depthsToWarm = candidateDepths.filter { depth in
             let warmKey = "\(targetID):\(depth)"
             return Self.mtpExtendKWarmLock.withLock {
                 Self.mtpExtendKWarmed.insert(warmKey).inserted

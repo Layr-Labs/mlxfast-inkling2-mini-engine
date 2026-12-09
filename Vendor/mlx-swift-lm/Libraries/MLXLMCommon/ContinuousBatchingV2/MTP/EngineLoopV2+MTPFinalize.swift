@@ -81,6 +81,7 @@ extension EngineLoopV2 {
                     Stream.gpu.synchronize()
                     Stream.cpu.synchronize()
                 }
+                CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
                 step.discard.insert(id)
                 finishRequest(id, reason: .error("assistant evaluation ownership: \(error)"))
             }
@@ -117,6 +118,57 @@ extension EngineLoopV2 {
         id: CBv2RequestID, batchIndex: Int, seed: Int32, hidden: MLXArray,
         state: any CBv2MTPRequestState, committedDrafts: Int, remaining: Int
     )
+
+    /// Peek-gated prelaunch after a prompt-lookup round (`DARKBLOOM_INKLING2_PEEK_PRELAUNCH=0/1`,
+    /// default on; set `0` for A/B). Queries the request's O(1) `CBv2PromptSAM` index on the
+    /// updated `rec.tokens` with the next round's `(minK: depth, maxK: extK)` and allows
+    /// prelaunching DSpark only when the next round will miss prompt lookup.
+    static let mtpPeekPrelaunchEnabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PEEK_PRELAUNCH"]
+        else { return true }
+        return !["0", "false", "off", "no"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }()
+
+    private func mtpPeekPrelaunchAllows(
+        driver mtp: CBv2MTPRoundDriver, rec: CBv2ScheduledRequest, carry: Int, nextRemaining: Int,
+        appendedTokens: [Int]? = nil
+    ) -> Bool {
+        guard Self.mtpPeekPrelaunchEnabled, Self.mtpPromptLookupEnabled,
+            let fixedBaseDepth = mtp.config.fixedDraftTokens, fixedBaseDepth > 0,
+            mtp.speculativeRoundsSuppression == nil, mtp.planDepthLimitForTesting == nil
+        else { return false }
+        let limit = mtp.maximumAutomaticDepth(plannedDecodeRows: 1)
+        var depth = min(fixedBaseDepth, limit)
+        if mtp.usesFastAdaptiveDepth {
+            depth = mtp.fastAdaptiveDepth(
+                singleRowID: rec.id, remainingTokens: nextRemaining,
+                offeredDepth: depth, verificationLimit: limit)
+        }
+        depth = min(depth, nextRemaining - 1)
+        guard depth > 0 else { return false }
+        let extK = Self.mtpLookupExtendK
+        let desiredMaxK: Int
+        if Self.mtpLookupTieredActive {
+            desiredMaxK = max(depth, Self.mtpLookupTier1K, Self.mtpLookupTier2K)
+        } else if extK > depth {
+            desiredMaxK = extK
+        } else {
+            desiredMaxK = depth
+        }
+        let maxK = min(desiredMaxK, nextRemaining - 1, scheduler.config.maxBatchedTokensPerStep - 1)
+        guard maxK >= depth else { return true }
+        let tokens = appendedTokens.map { rec.tokens + $0 } ?? rec.tokens
+        if let match = Self.mtpPromptLookupDetailed(
+            tokens, carry: carry, minK: depth, maxK: maxK, requestID: rec.id.raw)
+        {
+            mtp.storePlannedLookup(
+                id: rec.id, tokensCount: tokens.count, carryToken: carry,
+                proposal: match.proposal, matchLen: match.matchLen)
+            return false
+        }
+        return true
+    }
 
     private func mtpTryPrelaunchNextDraft(
         driver mtp: CBv2MTPRoundDriver, verify: CBv2MTPRoundInFlight.Verify,
@@ -450,26 +502,6 @@ extension EngineLoopV2 {
                             speculator.dropSpeculation(requestState: state)
                         }
                     }
-                    let prelaunchedAssistantFinalized =
-                        !speculationConfirmed
-                        && !siblingBranch2
-                        && !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled)
-                        && !verify.includesAssistantPrefill && nextRemaining >= 2
-                        && rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
-                        && !rec.isPaused && !rec.cancelRequested
-                        && !(mtp.config.maxDraftPromptTokens.map {
-                            $0 > 0 && rec.request.promptTokens.count > $0
-                        } ?? false)
-                        && metadata.assistantState != nil
-                        && mtpTryPrelaunchNextDraft(
-                            driver: mtp, verify: verify,
-                            rows: [(
-                                id: id, batchIndex: 0,
-                                seed: host[k + ((siblingBranch2 && confirmed == 2) ? 2 : confirmed - 1)],
-                                hidden: nextCarryHidden, state: metadata.assistantState!,
-                                committedDrafts: committedDraftCount, remaining: nextRemaining
-                            )])
-
                     var kept: [Int] = []
                     kept.reserveCapacity(confirmed)
                     for i in 0 ..< confirmed {
@@ -477,6 +509,28 @@ extension EngineLoopV2 {
                         scheduler.recordSampled(id: id, token: token)
                         kept.append(token)
                     }
+                    let prelaunchedAssistantFinalized =
+                        !speculationConfirmed
+                        && !siblingBranch2
+                        && !verify.includesAssistantPrefill && nextRemaining >= 2
+                        && rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
+                        && !rec.isPaused && !rec.cancelRequested
+                        && !(mtp.config.maxDraftPromptTokens.map {
+                            $0 > 0 && rec.request.promptTokens.count > $0
+                        } ?? false)
+                        && metadata.assistantState != nil
+                        && (!verify.skippedDrafter || !Self.mtpLookupSkipDSparkEnabled
+                            || mtpPeekPrelaunchAllows(
+                                driver: mtp, rec: rec, carry: kept[confirmed - 1],
+                                nextRemaining: nextRemaining))
+                        && mtpTryPrelaunchNextDraft(
+                            driver: mtp, verify: verify,
+                            rows: [(
+                                id: id, batchIndex: 0,
+                                seed: Int32(kept[confirmed - 1]),
+                                hidden: nextCarryHidden, state: metadata.assistantState!,
+                                committedDrafts: committedDraftCount, remaining: nextRemaining
+                            )])
                     let rejected = targetWidth - confirmed
                     if let evaluations = verify.recurrentEvaluations[id] {
                         if evaluations.count == 1, evaluations[0].isCaptured {
@@ -706,6 +760,7 @@ extension EngineLoopV2 {
                     requestState: state)
                 round.deferredAssistantReleases.append(state)
             }
+            CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
             anyRejected = true
             membershipChanged = true
         }
@@ -853,7 +908,8 @@ extension EngineLoopV2 {
         var speculationHandledEarly = false
         var fastAdaptiveObserved = false
         if CBv2MTPPrelaunchedDraft.enabled, nativeShutdownState == nil,
-            !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled),
+            (!(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled)
+                || (Self.mtpPeekPrelaunchEnabled && outcomes.count == 1)),
             !outcomes.isEmpty, outcomes.count == verify.rows.count,
             verify.constraintLogits == nil, verify.logprobs == nil,
             verify.diagnostics.isEmpty, !verify.includesAssistantPrefill,
@@ -896,7 +952,7 @@ extension EngineLoopV2 {
                     remaining: rem))
             }
             if prelaunchRows.count == outcomes.count {
-                if let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating {
+                if !verify.skippedDrafter, let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating {
                     for (outcome, row) in zip(outcomes, prelaunchRows) {
                         let emittedCount = perRowWidth ? outcome.naturalEmitted : commonEmitted
                         let acc = outcome.accepted
@@ -924,7 +980,7 @@ extension EngineLoopV2 {
                     }
                     speculationHandledEarly = true
                 }
-                if mtp.usesFastAdaptiveDepth {
+                if mtp.usesFastAdaptiveDepth, !verify.skippedDrafter {
                     for outcome in outcomes {
                         let emittedCount = perRowWidth ? outcome.naturalEmitted : commonEmitted
                         let obs = min(outcome.accepted, emittedCount)
@@ -935,8 +991,25 @@ extension EngineLoopV2 {
                     }
                     fastAdaptiveObserved = true
                 }
-                prelaunchedAssistantFinalized = mtpTryPrelaunchNextDraft(
-                    driver: mtp, verify: verify, rows: prelaunchRows)
+                let peekAllowed: Bool
+                if verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled {
+                    if outcomes.count == 1 {
+                        let o = outcomes[0]
+                        let emittedCount = perRowWidth ? o.naturalEmitted : commonEmitted
+                        peekAllowed = mtpPeekPrelaunchAllows(
+                            driver: mtp, rec: o.rec, carry: Int(prelaunchRows[0].seed),
+                            nextRemaining: prelaunchRows[0].remaining,
+                            appendedTokens: Array(o.committed.prefix(emittedCount)))
+                    } else {
+                        peekAllowed = false
+                    }
+                } else {
+                    peekAllowed = true
+                }
+                if peekAllowed {
+                    prelaunchedAssistantFinalized = mtpTryPrelaunchNextDraft(
+                        driver: mtp, verify: verify, rows: prelaunchRows)
+                }
             }
         }
 
@@ -1237,6 +1310,7 @@ extension EngineLoopV2 {
                         requestState: state)
                     mtp.releaseDetachedAssistantState(state)
                 }
+                CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
                 finishRequest(id, reason: finishReason)
             } else {
                 if let state = metadata.assistantState {

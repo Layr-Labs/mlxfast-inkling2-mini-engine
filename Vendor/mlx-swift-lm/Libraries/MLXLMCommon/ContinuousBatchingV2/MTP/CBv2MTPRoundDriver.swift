@@ -354,8 +354,10 @@ final class CBv2MTPRoundDriver {
 
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
     private(set) var roundMarks: [CBv2RequestID: Int] = [:]
-    /// Plan-scoped cached prompt-lookup proposal chosen at planning time (when `EXTEND_K` is active).
-    private var plannedLookup: (id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int])?
+    /// Plan-scoped cached prompt-lookup proposal chosen at planning or peek-prelaunch time.
+    private var plannedLookup: (
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int], matchLen: Int
+    )?
     /// Plan-scoped: eligible rows without a valid carry — their decode step
     /// this plan is a SEED step (eager forwardWithHidden, hidden captured).
     private(set) var seedMarks: Set<CBv2RequestID> = []
@@ -559,7 +561,7 @@ final class CBv2MTPRoundDriver {
         }
         if !roundMarks.isEmpty { roundMarks = [:] }
         if !seedMarks.isEmpty { seedMarks = [] }
-        plannedLookup = nil
+        if !canSpeculate { plannedLookup = nil }
         forceSeedPlan = false
         controllerMeasurementEligible = canSpeculate
         controllerDecision = depthController.select(
@@ -730,16 +732,34 @@ final class CBv2MTPRoundDriver {
         guard !targetOnlyMediaRequests.contains(id) else { return }
         roundMarks[id] = k
     }
-    func storePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int]) {
-        plannedLookup = (id, tokensCount, carryToken, proposal)
+    func storePlannedLookup(
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int], matchLen: Int = 0
+    ) {
+        plannedLookup = (id, tokensCount, carryToken, proposal, matchLen)
     }
-    func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> [Int]? {
+    func peekPlannedLookup(
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int
+    ) -> CBv2PromptLookupMatch? {
+        guard let cached = plannedLookup,
+            cached.id == id, cached.tokensCount == tokensCount, cached.carryToken == carryToken
+        else { return nil }
+        return CBv2PromptLookupMatch(
+            proposal: cached.proposal, matchLen: cached.matchLen, remainingAfterMatch: 0)
+    }
+    func takePlannedLookupDetailed(
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int
+    ) -> CBv2PromptLookupMatch? {
         guard let cached = plannedLookup,
             cached.id == id, cached.tokensCount == tokensCount,
             cached.carryToken == carryToken, cached.proposal.count == k
         else { return nil }
         plannedLookup = nil
-        return cached.proposal
+        return CBv2PromptLookupMatch(
+            proposal: cached.proposal, matchLen: cached.matchLen, remainingAfterMatch: 0)
+    }
+    func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> [Int]? {
+        takePlannedLookupDetailed(id: id, tokensCount: tokensCount, carryToken: carryToken, k: k)?
+            .proposal
     }
     func markSeed(_ id: CBv2RequestID) {
         guard !targetOnlyMediaRequests.contains(id) else { return }
@@ -1290,6 +1310,8 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
         fastAdaptiveStates.removeValue(forKey: id)
+        if plannedLookup?.id == id { plannedLookup = nil }
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
     }
 
     /// The request left the engine for good — ids are legally reusable, so
@@ -1305,6 +1327,8 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
         fastAdaptiveStates.removeValue(forKey: id)
+        if plannedLookup?.id == id { plannedLookup = nil }
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
     }
 
     /// Invalidate only adaptive stateless learning. Other live rows retain
@@ -1353,6 +1377,7 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.removeAll()
         requestAcceptance.removeAll(keepingCapacity: false)
         fastAdaptiveStates.removeAll(keepingCapacity: false)
+        CBv2PromptSuffixStore.shared.removeAll()
     }
 
     var requestStateCountForTesting: Int {
