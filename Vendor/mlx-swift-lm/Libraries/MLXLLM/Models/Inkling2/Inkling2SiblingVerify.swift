@@ -43,6 +43,26 @@ public enum Inkling2SiblingVerify {
         CBv2MTPSiblingVerifyFlag.current?.array
     }
 
+    /// `DARKBLOOM_INKLING2_SIBLING_ATTN_LOG=1` (diagnostic): one stderr line per target attention
+    /// call made while a sibling flag is bound, naming the prep path and the attention body.
+    static let attnLogEnabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIBLING_ATTN_LOG"] == "1"
+
+    static var attnLogActive: Bool { attnLogEnabled && current != nil }
+
+    static func attnLog(_ message: @autoclosure () -> String) {
+        guard attnLogActive else { return }
+        FileHandle.standardError.write(Data(("[SIBATTN] " + message() + "\n").utf8))
+    }
+
+    static func storageTag(_ cache: Inkling2PagedAttention.PagedKV) -> String {
+        switch cache.storage {
+        case .slab: return "slab"
+        case .segments(let segments): return "segments(\(segments.count))"
+        case .segmentBuckets(let buckets): return "buckets(\(buckets.count))"
+        }
+    }
+
     private final class Constants: @unchecked Sendable {
         let zero = MLXArray([Int32(0)])
         init() { eval(zero) }

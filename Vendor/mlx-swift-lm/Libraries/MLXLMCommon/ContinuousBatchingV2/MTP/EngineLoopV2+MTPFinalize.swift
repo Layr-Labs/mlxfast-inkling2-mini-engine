@@ -313,6 +313,8 @@ extension EngineLoopV2 {
             completedNativeReadback({
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2CoreInstrumentation.recordHostSync()
+                if CBv2MTPP1.observesReadback { mtpP1ObserveReadback(verify, host: host) }
+                if Self.mtpLookupGateMode == 2 { mtpAD8ObserveReadback(verify, host: host) }
                 if mtp.usesMarginalPolicy {
                     policyTopTwoHost = verify.policyTopTwoValues?.asArray(Float.self)
                 }

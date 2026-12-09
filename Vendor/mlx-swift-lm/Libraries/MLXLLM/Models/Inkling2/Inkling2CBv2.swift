@@ -326,15 +326,27 @@ final class Inkling2EngineStepState: Inkling2StepState {
         let pos = conv.dim(1) - keep
         let convStrideT = conv.dim(2), ssmStrideT = ssm.dim(2)
         let convStrideB = conv.dim(1) * convStrideT, ssmStrideB = ssm.dim(1) * ssmStrideT
+        // Sibling root-fork verify window [carry, d0_top1, d0_top2] (flag on the device): a branch-2 win commits
+        // [carry, d0_top2], so the window kept at position 3 must skip row 1 — the last `keep` of
+        // [prev..., in0, in2] — when the flag is set. Selected on the device (no host read); finalize keeps 3.
+        let forkFlag = (pos == 3 && keep >= 2 && recurrentState.count == 1) ? Inkling2SiblingVerify.current : nil
         for (row, ev) in recurrentState.enumerated() {
-            let c = asStrided(
+            var c = asStrided(
                 conv, [pos, keep, convStrideT],
                 strides: [convStrideT, convStrideT, 1],
                 offset: row * convStrideB + convStrideT)
-            let s = asStrided(
+            var s = asStrided(
                 ssm, [pos, keep, ssmStrideT],
                 strides: [ssmStrideT, ssmStrideT, 1],
                 offset: row * ssmStrideB + ssmStrideT)
+            if let flag = forkFlag {
+                func forkWindow(_ x: MLXArray) -> MLXArray {
+                    concatenated([x[0, 2 ..< keep], x[0, keep ..< keep + 1], x[0, keep + 2 ..< keep + 3]], axis: 0)
+                }
+                let isFork = (flag.asType(.int32) .!= Int32(0)).reshaped([1, 1])
+                c = concatenated([c[0 ..< 2], which(isFork, forkWindow(conv), c[2]).expandedDimensions(axis: 0)], axis: 0)
+                s = concatenated([s[0 ..< 2], which(isFork, forkWindow(ssm), s[2]).expandedDimensions(axis: 0)], axis: 0)
+            }
             stagedRoots.append(c); stagedRoots.append(s)
             try ev.stageCaptured(modelLayerIndex: slot, conv: c, ssm: s, positions: pos)
         }

@@ -557,8 +557,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         /// Next round's draft built behind the in-flight verify (`speculateNextRound`);
         /// usable once `confirmedAccepted` is set.
         var speculation: Speculation?
-        var rowCount: MLXArray?
+        var rowCount: MLXArray? { didSet { if rowCount == nil { probabilities = [] } } }
         var siblingFlag: MLXArray?
+        /// P1 (`CBv2MTPP1.keepsDraftProbabilities`): the step-0 probability and the running probability after
+        /// step 1 of the round staged last; set and cleared with `rowCount`.
+        var probabilities: [MLXArray] = []
 
         struct Speculation {
             let verifyDepth: Int
@@ -572,6 +575,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let nextContiguousKeys: [MLXArray]?
             let nextContiguousValues: [MLXArray]?
             var confirmedAccepted: Int? = nil
+            var probabilities: [MLXArray] = []
         }
         var paged: PagedState?
         var contiguous: ContiguousState?
@@ -965,6 +969,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.stagedInputCount = depth
                 s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
                 s.siblingFlag = (spec.blockDepth == 2 && depth == 2) ? spec.siblingFlag : nil
+                if s.rowCount != nil { s.probabilities = spec.probabilities }
                 s.roots.append(drafted)
                 return drafted
             }
@@ -1065,6 +1070,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         }
         var rowCount: MLXArray?
         var siblingFlag: MLXArray?
+        var stepProbabilities: [MLXArray] = []
         let result: MLXArray
         if let selection {
             // Full draft logits per step: the certified/shortlist plan keeps no
@@ -1133,6 +1139,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     if depth == 2 && step == 1, let st = sibState {
                         siblingFlag = st[0 ..< 1]
                     }
+                    if CBv2MTPP1.keepsDraftProbabilities, step < 2 { stepProbabilities.append(selected.probability) }
                     if isFinalAppend { fusedResult = previous } else { drafts.append(previous) }
                 } else {
                     previous = model.draftTokens(
@@ -1146,6 +1153,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if let s = singleState {
             s.rowCount = rowCount
             s.siblingFlag = siblingFlag
+            if rowCount != nil, !stepProbabilities.isEmpty {
+                s.probabilities = stepProbabilities
+                s.roots.append(contentsOf: stepProbabilities)
+            }
             s.stagedInputCount = depth
             s.roots.append(result)
         } else {
@@ -1318,6 +1329,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 
         var nextRowCount: MLXArray?
         var nextSiblingFlag: MLXArray?
+        var stepProbabilities: [MLXArray] = []
         func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
             let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head)
             var markov: MLXArray? = nil
@@ -1351,6 +1363,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                     if depth == 2 && step == 1, let st = sibState {
                         nextSiblingFlag = st[0 ..< 1]
                     }
+                    if CBv2MTPP1.keepsDraftProbabilities, step < 2 { stepProbabilities.append(selected.probability) }
                     if isFinalAppend { return previous }
                 } else {
                     previous = model.draftTokens(
@@ -1397,11 +1410,13 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
-                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs,
+                    probabilities: stepProbabilities)
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
                 if let nextSiblingFlag { roots.append(nextSiblingFlag) }
+                roots.append(contentsOf: stepProbabilities)
                 return roots
             }
             let (accepted, seedToken, anchor) = fallbackPreamble()
@@ -1432,12 +1447,14 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             s.speculation = State.Speculation(
                 verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount,
                 siblingFlag: nextSiblingFlag, sibAware: false,
-                projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
+                projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues,
+                probabilities: stepProbabilities)
             var roots: [MLXArray] = [ids]
             roots.append(contentsOf: nextKeys)
             roots.append(contentsOf: nextValues)
             if let nextRowCount { roots.append(nextRowCount) }
             if let nextSiblingFlag { roots.append(nextSiblingFlag) }
+            roots.append(contentsOf: stepProbabilities)
             return roots
         }
 
@@ -1478,11 +1495,13 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         s.speculation = State.Speculation(
             verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount,
             siblingFlag: nextSiblingFlag, sibAware: false,
-            projectedKV: projectedKV, nextContiguousKeys: nil, nextContiguousValues: nil)
+            projectedKV: projectedKV, nextContiguousKeys: nil, nextContiguousValues: nil,
+            probabilities: stepProbabilities)
         var roots: [MLXArray] = [ids]
         for kv in projectedKV { roots.append(contentsOf: [kv.keys, kv.values]) }
         if let nextRowCount { roots.append(nextRowCount) }
         if let nextSiblingFlag { roots.append(nextSiblingFlag) }
+        roots.append(contentsOf: stepProbabilities)
         return roots
     }
 
@@ -1539,6 +1558,22 @@ extension Inkling2DSparkDrafter: CBv2MTPSiblingFlagProvider {
 
     public func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool {
         state(requestState).speculation?.sibAware == true
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPDraftConfidenceProvider {
+    public func draftProbabilities(for requestState: any CBv2MTPRequestState) -> [MLXArray] {
+        guard Inkling2RowSkip.enabled else { return [] }
+        return state(requestState).probabilities
+    }
+
+    public func confirmedDraftCarriesConfidence(
+        for requestState: any CBv2MTPRequestState, depth: Int, probabilities: Bool
+    ) -> Bool {
+        guard Inkling2RowSkip.enabled, hasConfirmedSpeculation(requestState: requestState, depth: depth),
+            let spec = (requestState as? State)?.speculation, spec.rowCount != nil
+        else { return false }
+        return !probabilities || !spec.probabilities.isEmpty
     }
 }
 

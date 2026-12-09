@@ -78,6 +78,16 @@ private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 }()
 
+/// A batch-1 drafter round's P1 inputs (`CBv2MTPP1`): the lookup proposal it arbitrated against (nil when it
+/// did not), whether the lookup replaced the draft outright, and the drafter's own outputs for the census.
+struct CBv2MTPP1Round {
+    var arbitratedLookup: [Int]? = nil
+    var lookupReplaced = false
+    var drafterIDs: MLXArray? = nil
+    var rowCount: MLXArray? = nil
+    var probabilities: [MLXArray] = []
+}
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -787,8 +797,7 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `8...16`).
-    /// The longest match wins. Shorter matches propose worse tokens than the drafter they replace.
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `4...16`).
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
             return max(0, v)
@@ -834,6 +843,17 @@ extension EngineLoopV2 {
     }()
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
+    /// One-pass longest match (`DARKBLOOM_INKLING2_PL_SINGLE_PASS`, default on). `mtpPromptLookup` returns the
+    /// cascade's proposal (the largest `n` in `minN...maxN` with an earlier occurrence, its newest occurrence)
+    /// from one newest-first scan: at each earlier position holding the history's last token it extends the
+    /// match backwards up to `maxN`, keeping the first (newest) position of the longest match, and stops as soon
+    /// as a match reaches the cap. The cascade scans the history once per `n`; this scans it once. `0` runs the
+    /// cascade loop.
+    static let mtpLookupSinglePass: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SINGLE_PASS"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     /// O(1) recency-indexed suffix lookup (`CBv2PromptSuffixStore`, up to 16-gram longest match)
     /// with fallback to multi-N recency-first scan when `SAM_LOOKUP=0` or `minN < 3`.
     static func mtpPromptLookup(
@@ -861,6 +881,38 @@ extension EngineLoopV2 {
                 i < confirmedCount ? buf[i] : carry
             }
             let lastTok = tokenAt(end - 1)
+            if mtpLookupSinglePass {
+                // An occurrence ending at `p` matches the history's last `m` tokens; the cascade's level `n`
+                // takes the newest `p` with `m >= n`, so its answer is the newest `p` of the largest `m`
+                // (capped at `hiN`). `p <= end - minK - 1` leaves at least `minK` tokens after it, as the
+                // cascade's `start = end - n - minK` does.
+                var bestN = 0
+                var bestP = -1
+                var p = end - minK - 1
+                while p >= 0 {
+                    if tokenAt(p) == lastTok {
+                        var m = 1
+                        while m < hiN && m <= p && tokenAt(p - m) == tokenAt(end - 1 - m) {
+                            m += 1
+                        }
+                        if m > bestN {
+                            bestN = m
+                            bestP = p
+                            if m == hiN { break }
+                        }
+                    }
+                    p -= 1
+                }
+                guard bestN >= minN else { return nil }
+                let avail = end - (bestP + 1)
+                let take = (bestN >= 3 && maxK > minK && avail >= maxK) ? maxK : minK
+                var out: [Int] = []
+                out.reserveCapacity(take)
+                for i in 0 ..< take {
+                    out.append(tokenAt(bestP + 1 + i))
+                }
+                return out
+            }
             for n in stride(from: hiN, through: minN, by: -1) {
                 let firstTok = tokenAt(end - n)
                 var start = end - n - minK
@@ -897,6 +949,286 @@ extension EngineLoopV2 {
 
     static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
         mtpPromptLookup(confirmed, carry: carry, minK: k, maxK: k)
+    }
+
+    /// Length of the match `mtpPromptLookup(minK: k, maxK: k)` uses (0 when there is none): the same newest-first
+    /// longest match, from one scan of the history.
+    static func mtpPromptLookupMatchLength(_ confirmed: [Int], carry: Int, k: Int) -> Int {
+        let minN = mtpLookupMinN, maxN = mtpLookupMaxN
+        guard mtpPromptLookupEnabled, k > 0, minN > 0, maxN >= minN else { return 0 }
+        let confirmedCount = confirmed.count
+        let end = confirmedCount + (confirmed.last != carry ? 1 : 0)
+        @inline(__always)
+        func tokenAt(_ i: Int) -> Int {
+            i < confirmedCount ? confirmed[i] : carry
+        }
+        let hiN = min(maxN, end - k - 1)
+        guard hiN >= minN else { return 0 }
+        let lastTok = tokenAt(end - 1)
+        var bestN = 0
+        var p = end - k - 1
+        while p >= 0 {
+            if tokenAt(p) == lastTok {
+                var m = 1
+                while m < hiN && m <= p && tokenAt(p - m) == tokenAt(end - 1 - m) {
+                    m += 1
+                }
+                if m > bestN {
+                    bestN = m
+                    if m == hiN { break }
+                }
+            }
+            p -= 1
+        }
+        return bestN >= minN ? bestN : 0
+    }
+    /// Shadow-gated prompt lookup (`DARKBLOOM_INKLING2_LOOKUP_GATE`, default `1`). The proposal is the cascade's
+    /// (`mtpPromptLookup`, longest `n` first). Every round's proposal is checked against the tokens the round then
+    /// commits, used or not (a shadow check), and the number of its leading tokens that were committed is kept.
+    /// `1`: a proposal from a match of `mtpLookupMinN + 1` tokens is used when the last checked proposal had its
+    /// first token committed; a proposal from a match of any other length (`mtpLookupMinN`, or `mtpLookupMinN + 2`
+    /// and longer) is used only when the last checked proposal was committed in full.
+    /// `2`: the request keeps discounted estimates (factor 0.95) of the tokens committed per round: for the lookup
+    /// per match class (`n <= 3`, `4`, `5...7`, `>= 8`; every checked proposal, used or not) and for the drafter's
+    /// own block (rounds that verified it). A proposal is used when its match is 8 tokens or longer, or when its
+    /// class's estimate exceeds the drafter's by more than 0.2 tokens.
+    /// Otherwise the round verifies the drafter's block. `0` keeps the plain rule (always used). The target
+    /// verifies every proposed token either way.
+    static let mtpLookupGateMode: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_GATE"]?.lowercased() else {
+            return 0
+        }
+        if ["0", "false", "off", "no"].contains(raw) { return 0 }
+        return raw == "2" ? 2 : 1
+    }()
+    static let mtpLookupGate: Bool = mtpLookupGateMode != 0
+    /// The gated lookup's last proposal (batch-1 rows): its request, the history length it was made at, its
+    /// tokens, and how many leading tokens of the last checked proposal were committed (1 before any check).
+    /// Read and written only on the engine loop's thread.
+    private struct LookupShadow {
+        var request: ObjectIdentifier? = nil
+        var length = 0
+        var proposal: [Int] = []
+        var lastAccepted = 1
+        /// Gate mode 2: the request's id (for the readback update), the pending proposal's match class and whether
+        /// it was used, and the discounted sums and weights (prior: two rounds at the class's or the drafter's mean).
+        var requestID: CBv2RequestID? = nil
+        var proposalClass = 0
+        var proposalUsed = false
+        var lookupSum: [Double] = [2 * 1.05, 2 * 1.15, 2 * 1.30, 2 * 1.64]
+        var lookupWeight: [Double] = [2, 2, 2, 2]
+        var drafterSum = 2 * 1.25
+        var drafterWeight = 2.0
+    }
+    nonisolated(unsafe) private static var lookupShadow = LookupShadow()
+
+    /// `drafterCold` (P1 mode 4): the request's last drafter round committed no draft, so a match shorter than
+    /// 8 tokens is also used.
+    static func mtpGatedPromptLookup(
+        _ confirmed: [Int], carry: Int, k: Int, request: ObjectIdentifier, drafterCold: Bool = false,
+        requestID: CBv2RequestID? = nil
+    ) -> [Int]? {
+        let proposal = mtpPromptLookup(confirmed, carry: carry, minK: k, maxK: k, requestID: requestID?.raw)
+        guard mtpLookupGate else { return proposal }
+        let count = confirmed.count
+        let end = count + (confirmed.last != carry ? 1 : 0)
+        var shadow = lookupShadow
+        // A new request (or a reused object address after a finish) never continues a longer history.
+        if shadow.request != request || shadow.length > end { shadow = LookupShadow(request: request) }
+        shadow.requestID = requestID
+        if !shadow.proposal.isEmpty, shadow.length < end {
+            var accepted = 0
+            while accepted < shadow.proposal.count, shadow.length + accepted < end,
+                (shadow.length + accepted < count ? confirmed[shadow.length + accepted] : carry)
+                    == shadow.proposal[accepted]
+            {
+                accepted += 1
+            }
+            shadow.lastAccepted = accepted
+            if mtpLookupGateMode == 2 {
+                let c = shadow.proposalClass
+                shadow.lookupSum[c] = 0.95 * shadow.lookupSum[c] + Double(accepted)
+                shadow.lookupWeight[c] = 0.95 * shadow.lookupWeight[c] + 1
+            }
+            shadow.proposal = []
+            shadow.proposalUsed = false
+        }
+        guard let proposal else {
+            lookupShadow = shadow
+            return nil
+        }
+        // The proposal's match length: the same newest-first longest match the cascade used.
+        let n = mtpPromptLookupMatchLength(confirmed, carry: carry, k: k)
+        let use: Bool
+        if mtpLookupGateMode == 2 {
+            let c = n <= 3 ? 0 : (n == 4 ? 1 : (n <= 7 ? 2 : 3))
+            use = n >= 8
+                || shadow.lookupSum[c] / shadow.lookupWeight[c] > shadow.drafterSum / shadow.drafterWeight + 0.2
+            shadow.proposalClass = c
+        } else {
+            let ff5 = n == mtpLookupMinN + 1 ? shadow.lastAccepted > 0 : shadow.lastAccepted >= k
+            use = ff5 || (drafterCold && n < 8)
+            if use && !ff5 { CBv2StepProfiler.record("v2.mtp.p1.cold_lookup", seconds: 0) }
+        }
+        shadow.length = end
+        shadow.proposal = proposal
+        shadow.proposalUsed = use
+        lookupShadow = shadow
+        return use ? proposal : nil
+    }
+
+    /// Gate mode 2 at a batch-1 round's readback (`host` is its acceptance packet): a round that verified the
+    /// drafter's own block (no lookup bypass, no lookup replacement, no P1 pick of the lookup) adds its accepted
+    /// draft count to the request's drafter estimate. Host values only; engine-loop thread.
+    func mtpAD8ObserveReadback(_ verify: CBv2MTPRoundInFlight.Verify, host: [Int32]) {
+        let k = verify.k
+        guard verify.rows.count == 1, k > 0, !verify.hasAcceptMask, host.count >= 2 * k + 1, !verify.skippedDrafter,
+            Self.lookupShadow.requestID == verify.rows[0].id
+        else { return }
+        func isBlock(_ tokens: [Int]) -> Bool {
+            tokens.count == k && (0 ..< k).allSatisfy { host[$0] == Int32(tokens[$0]) }
+        }
+        if let round = verify.p1 {
+            if round.lookupReplaced { return }
+            if let lookup = round.arbitratedLookup, isBlock(lookup) { return }
+        } else if Self.lookupShadow.proposalUsed, isBlock(Self.lookupShadow.proposal) {
+            return
+        }
+        var accepted = 0
+        if verify.hasSiblingFlag, k == 2, host.count > 2 * k + 1, host[2 * k + 1] != 0 {
+            // A sibling root-fork round: host[0] and host[1] are alternative roots; at most one is accepted.
+            accepted = (host[k] == host[0] || host[k] == host[1]) ? 1 : 0
+        } else {
+            while accepted < k, host[k + accepted] == host[accepted] { accepted += 1 }
+        }
+        Self.lookupShadow.drafterSum = 0.95 * Self.lookupShadow.drafterSum + Double(accepted)
+        Self.lookupShadow.drafterWeight = 0.95 * Self.lookupShadow.drafterWeight + 1
+    }
+
+    /// P1 exit: a request whose last round arbitrated, took the lookup and committed all of it. Its next round
+    /// with a lookup match takes the record's bypass. Engine-loop thread only, as are the trackers below.
+    nonisolated(unsafe) static var p1ExitRequest: CBv2RequestID?
+    /// P1 mode 4: the last batch-1 round that ran the drafter, and how many drafted tokens it committed.
+    nonisolated(unsafe) static var p1LastDrafterRound: (id: CBv2RequestID, committed: Int)?
+    nonisolated(unsafe) private static var p1CensusRounds: [CBv2RequestID: Int] = [:]
+    nonisolated(unsafe) private static var p1CensusFile: FileHandle?
+    nonisolated(unsafe) private static var p1CensusOpened = false
+
+    static func p1DrafterCold(_ id: CBv2RequestID) -> Bool {
+        CBv2MTPP1.mode == 4 && p1LastDrafterRound.map { $0.id == id && $0.committed == 0 } == true
+    }
+
+    /// The device pick between a confirmed chained draft `[1, k]` and a lookup proposal (P1 modes 1-3, 5-6): the
+    /// block's ids `[1, k]` and its row limit `[1]`, both int32 as the packet kernels take them. A lookup block
+    /// gets the lookup row limit; a drafter block keeps the drafter's. Nil when the mode's signal is missing.
+    static func p1Pick(
+        drafted: MLXArray, drafterLimit: MLXArray, lookup: [Int], probabilities: [MLXArray], k: Int
+    ) -> (ids: MLXArray, rowLimit: MLXArray, useLookup: MLXArray)? {
+        let lookupIDs = MLXArray(lookup.map(Int32.init), [1, k])
+        let useLookup: MLXArray
+        if !CBv2MTPP1.usesProbability {
+            useLookup = drafterLimit .< Int32(3)
+        } else {
+            guard let p1 = probabilities.first else { return nil }
+            useLookup = p1 .< CBv2MTPP1.theta
+            if CBv2MTPP1.mode == 3, k == 2 {
+                // Per position: the first token is the lookup's when p1 < θ; the second is the lookup's when the
+                // chosen first equals the lookup's and the drafter limited the round to two rows. Lookup
+                // positions are live; a draft position keeps the drafter's limit.
+                let l1 = lookupIDs[0..., 0], l2 = lookupIDs[0..., 1]
+                let first = which(useLookup, l1, drafted[0..., 0])
+                let lookupSecond = (first .== l1) .&& (drafterLimit .== Int32(2))
+                let second = which(lookupSecond, l2, drafted[0..., 1])
+                let rowLimit = which(
+                    lookupSecond, mtpLookupRowLimit,
+                    which(useLookup, maximum(drafterLimit, Int32(2)), drafterLimit))
+                return (stacked([first, second], axis: 1), rowLimit, useLookup .|| lookupSecond)
+            }
+        }
+        return (
+            which(useLookup, lookupIDs, drafted), which(useLookup, mtpLookupRowLimit, drafterLimit), useLookup
+        )
+    }
+
+    /// P1 bookkeeping at a batch-1 round's readback; `host` is its acceptance packet. Host values only, except
+    /// the census, which reads the drafter's few device scalars (already evaluated with the round).
+    func mtpP1ObserveReadback(_ verify: CBv2MTPRoundInFlight.Verify, host: [Int32]) {
+        let k = verify.k
+        guard verify.rows.count == 1, k > 0, !verify.hasAcceptMask, host.count >= 2 * k + 1 else { return }
+        let id = verify.rows[0].id
+        var accepted = 0
+        while accepted < k, host[k + accepted] == host[accepted] { accepted += 1 }
+        if !verify.skippedDrafter { Self.p1LastDrafterRound = (id, accepted) }
+        var censusRound = 0
+        if CBv2MTPP1.censusPath != nil {
+            censusRound = Self.p1CensusRounds[id, default: 0]
+            Self.p1CensusRounds[id] = censusRound + 1
+        }
+        guard let round = verify.p1 else {
+            // A bypass round: the lookup block alone, no drafter outputs.
+            if CBv2MTPP1.censusPath != nil, verify.skippedDrafter {
+                Self.p1CensusWrite(
+                    p1CensusLine(
+                        id: id, round: censusRound, k: k, drafts: [], probabilities: [], rows: "null",
+                        source: "bypass", accepted: accepted))
+            }
+            return
+        }
+        var source = round.lookupReplaced ? "lookup" : "drafter"
+        if let lookup = round.arbitratedLookup, lookup.count == k {
+            if (0 ..< k).allSatisfy({ host[$0] == Int32(lookup[$0]) }) {
+                source = "lookup"
+                CBv2StepProfiler.record("v2.mtp.p1.lookup", seconds: 0)
+                if accepted == k {
+                    Self.p1ExitRequest = id
+                    CBv2StepProfiler.record("v2.mtp.p1.exit_armed", seconds: 0)
+                }
+            } else {
+                CBv2StepProfiler.record("v2.mtp.p1.drafter", seconds: 0)
+            }
+        }
+        guard CBv2MTPP1.censusPath != nil, let drafterIDs = round.drafterIDs else { return }
+        let drafts = drafterIDs.asArray(Int32.self)
+        if source == "drafter", let lookup = round.arbitratedLookup, lookup.count == k, host[0] == Int32(lookup[0]),
+            drafts.first != host[0]
+        {
+            source = "mixed"
+        }
+        func real(_ value: Float) -> String { value.isFinite ? "\(value)" : "null" }
+        let probabilities = round.probabilities.map { $0.asArray(Float.self).first.map(real) ?? "null" }
+        let rows = round.rowCount.flatMap { $0.asArray(Int32.self).first }.map { "\($0)" } ?? "null"
+        Self.p1CensusWrite(
+            p1CensusLine(
+                id: id, round: censusRound, k: k, drafts: drafts, probabilities: probabilities, rows: rows,
+                source: source, accepted: accepted))
+    }
+
+    private func p1CensusLine(
+        id: CBv2RequestID, round: Int, k: Int, drafts: [Int32], probabilities: [String], rows: String,
+        source: String, accepted: Int
+    ) -> String {
+        let rec = scheduler.record(for: id)
+        return "{\"req\":\(id.raw),\"round\":\(round),\"pos\":\(rec?.generatedTokenCount ?? -1)"
+            + ",\"plen\":\(rec?.request.promptTokens.count ?? -1),\"k\":\(k)"
+            + ",\"d\":[\(drafts.map { "\($0)" }.joined(separator: ","))]"
+            + ",\"p\":[\(probabilities.joined(separator: ","))],\"rows\":\(rows)"
+            + ",\"src\":\"\(source)\",\"acc\":\(accepted)}\n"
+    }
+
+    private static func p1CensusWrite(_ line: String) {
+        if !p1CensusOpened, let path = CBv2MTPP1.censusPath {
+            p1CensusOpened = true
+            if !FileManager.default.fileExists(atPath: path) {
+                _ = FileManager.default.createFile(atPath: path, contents: nil)
+            }
+            p1CensusFile = FileHandle(forWritingAtPath: path)
+            _ = try? p1CensusFile?.seekToEnd()
+            if p1CensusFile == nil {
+                FileHandle.standardError.write(Data("P1 census: cannot open \(path)\n".utf8))
+            }
+        }
+        // One unbuffered write per line.
+        try? p1CensusFile?.write(contentsOf: Data(line.utf8))
     }
 
     /// Whether a row's block proposals may be coupled: a sampled row outside
@@ -1103,10 +1435,13 @@ extension EngineLoopV2 {
                 mtp.takePlannedLookup(
                     id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
                     carryToken: carry.token, k: k)
-                ?? Self.mtpPromptLookup(
-                    verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
-                    requestID: verifyRows[0].rec.id.raw)
+                ?? Self.mtpGatedPromptLookup(
+                    verifyRows[0].rec.tokens, carry: carry.token, k: k,
+                    request: ObjectIdentifier(verifyRows[0].rec),
+                    drafterCold: Self.p1DrafterCold(verifyRows[0].rec.id),
+                    requestID: verifyRows[0].rec.id)
         }
+        var p1Arbitrates = false
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
                 batch == 1
@@ -1122,7 +1457,38 @@ extension EngineLoopV2 {
                 batch == 1
                 ? [(rowMetadata[0].id, states[0])]
                 : zip(rowMetadata, states).map { ($0.id, $1) }
-            if Self.mtpLookupSkipDSparkEnabled, let proposal = lookupProposal,
+            // P1: a lookup proposal beside a confirmed chained draft is picked on the device below instead of
+            // bypassing the drafter, unless this request's last round took the whole lookup (exit to the bypass).
+            if CBv2MTPP1.arbitrates, batch == 1 {
+                let exitArmed = Self.p1ExitRequest == rowIDs[0]
+                if exitArmed { Self.p1ExitRequest = nil }
+                if lookupProposal != nil || CBv2MTPP1.hybrid, Self.mtpLookupSkipDSparkEnabled,
+                    blockDrafter is any CBv2MTPExternalDraftBypassing,
+                    k == 2 || k == 3 || k == 4, logitDiagnostic == nil,
+                    verifyRows[0].rec.request.sampling.topLogprobs == 0,
+                    mtp.drafter is any CBv2MTPVerificationRowLimitProvider,
+                    (blockDrafter as? any CBv2MTPDraftConfidenceProvider)?.confirmedDraftCarriesConfidence(
+                        for: states[0], depth: k, probabilities: CBv2MTPP1.usesProbability) == true
+                {
+                    // Modes 5-6: beside a chained draft, the raw cascade proposal is arbitrated whether FF5 used it
+                    // or not. FF5's gate and shadow already ran above, unchanged.
+                    if CBv2MTPP1.hybrid, lookupProposal == nil, mtp.config.acceptance == .exact,
+                        verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+                        let carry = verifyRows[0].carry
+                    {
+                        lookupProposal = Self.mtpPromptLookup(
+                            verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k)
+                    }
+                    if lookupProposal != nil {
+                        if exitArmed {
+                            CBv2StepProfiler.record("v2.mtp.p1.exit_bypass", seconds: 0)
+                        } else {
+                            p1Arbitrates = true
+                        }
+                    }
+                }
+            }
+            if !p1Arbitrates, Self.mtpLookupSkipDSparkEnabled, let proposal = lookupProposal,
                 let bypassing = blockDrafter as? any CBv2MTPExternalDraftBypassing
             {
                 mtp.discardPrelaunchedDraft(detachedStates: detached)
@@ -1285,11 +1651,43 @@ extension EngineLoopV2 {
                 draftHidden = nextHidden
             }
         }
+        // P1 (`CBv2MTPP1`): keep the drafter's outputs for the census, and on an arbitrated round pick the block
+        // and its row limit on the device. Lazy ops only; nothing is read back here.
+        var p1Round: CBv2MTPP1Round?
+        var p1RowLimit: MLXArray?
+        var p1UseLookup: MLXArray?
+        if CBv2MTPP1.arbitrates || CBv2MTPP1.censusPath != nil, batch == 1, !skippedDrafter,
+            let drafted = blockDraftIDs, let state = rowMetadata[0].assistantState
+        {
+            let drafterLimit = (mtp.drafter as? any CBv2MTPVerificationRowLimitProvider)?
+                .verificationRowLimit(for: state)
+            let probabilities =
+                (mtp.drafter as? any CBv2MTPDraftConfidenceProvider)?.draftProbabilities(for: state) ?? []
+            var round = CBv2MTPP1Round(
+                drafterIDs: drafted, rowCount: drafterLimit, probabilities: probabilities)
+            if p1Arbitrates, let proposal = lookupProposal, let drafterLimit, drafted.shape == [1, k],
+                let pick = Self.p1Pick(
+                    drafted: drafted, drafterLimit: drafterLimit, lookup: proposal,
+                    probabilities: probabilities, k: k)
+            {
+                blockDraftIDs = pick.ids
+                p1RowLimit = pick.rowLimit
+                p1UseLookup = pick.useLookup
+                round.arbitratedLookup = proposal
+                CBv2StepProfiler.record("v2.mtp.p1.arbitrated", seconds: 0)
+            } else if p1Arbitrates {
+                CBv2StepProfiler.record("v2.mtp.p1.no_signal", seconds: 0)
+            }
+            p1Round = round
+        }
         // Prompt lookup fallback when `PL_SKIP_DSPARK=0` (or non-bypassing block drafter):
         // replace the drafter's block with the lookup proposal; target still verifies every token.
-        if !lookupHit, !externalBypassRefused, blockDraftIDs != nil, let proposal = lookupProposal {
+        if !lookupHit, !externalBypassRefused, p1RowLimit == nil, blockDraftIDs != nil,
+            let proposal = lookupProposal
+        {
             blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
             lookupHit = true
+            p1Round?.lookupReplaced = true
         }
         let draftIDs = blockDraftIDs ?? stacked(draftSteps, axis: 1)
         if CBv2StepProfiler.enabled {
@@ -1317,11 +1715,11 @@ extension EngineLoopV2 {
         {
             let drafterLimit = provider.verificationRowLimit(for: state)
             // The drafter's confidence says nothing about a lookup proposal.
-            rowLimit = lookupHit ? Self.mtpLookupRowLimit : drafterLimit
+            rowLimit = p1RowLimit ?? (lookupHit ? Self.mtpLookupRowLimit : drafterLimit)
         } else {
             rowLimit = nil
         }
-        let siblingFlag: MLXArray?
+        var siblingFlag: MLXArray?
         if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
@@ -1332,6 +1730,11 @@ extension EngineLoopV2 {
             siblingFlag = sibProvider.verificationSiblingFlag(for: state)
         } else {
             siblingFlag = nil
+        }
+        // P1 picked on the device between the drafter's block and a lookup block: a picked lookup block is a token
+        // sequence, not two alternative roots, so that round never forks (lazy select, no host read).
+        if let flag = siblingFlag, let useLookup = p1UseLookup {
+            siblingFlag = which(useLookup, zeros(like: flag), flag)
         }
         let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
             try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
@@ -1412,6 +1815,7 @@ extension EngineLoopV2 {
         result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
         result.skippedDrafter = skippedDrafter
         result.hasSiblingFlag = hasSiblingFlag
+        result.p1 = p1Round
         return result
     }
 
