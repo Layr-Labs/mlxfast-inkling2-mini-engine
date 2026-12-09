@@ -58,6 +58,10 @@ public enum Inkling2PagedAttention {
     /// Fused `attentionPrep` + `fused8Body` toggle (`DARKBLOOM_INKLING2_FUSED_ATTN_PREP=0` disables).
     public static let fusedAttnPrepEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_ATTN_PREP"] != "0"
+    /// Decode/verify PV loop: only the d_blk 0 simdgroup folds half_m/half_l
+    /// (`DARKBLOOM_INKLING2_DECATTN_ZS=0` restores the old path).
+    static let decAttnZS =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DECATTN_ZS"] != "0"
     @TaskLocal public static var fusedAttnPrepOverride: Bool? = nil
     public static var fusedAttnPrepActive: Bool { fusedAttnPrepOverride ?? fusedAttnPrepEnabled }
 
@@ -1297,6 +1301,7 @@ public enum Inkling2PagedAttention {
                         outputNames: ["out", "fence", "cn"],
                         source: Inkling2PagedAttentionMetal.fused8PrepBody
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
+                            .replacingOccurrences(of: "DECATTN_ZS", with: decAttnZS ? "1" : "0")
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
                                 with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)"),
@@ -1396,6 +1401,7 @@ public enum Inkling2PagedAttention {
                     }
                     let kernelSource = body
                         .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
+                        .replacingOccurrences(of: "DECATTN_ZS", with: decAttnZS ? "1" : "0")
                         .replacingOccurrences(of: "ITEM_DECL", with: items ? bucketItems : gridItems)
                         .replacingOccurrences(
                             of: "DEAD_TILE",
