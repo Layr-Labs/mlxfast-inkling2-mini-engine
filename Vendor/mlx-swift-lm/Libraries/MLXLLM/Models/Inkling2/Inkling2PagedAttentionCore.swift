@@ -1,3 +1,4 @@
+// Derived from submission f7b121e9-87dd-4fb4-a495-43332292dde8's Inkling2PagedAttentionCore.swift (Apache 2.0). Changed for: none in this file; the entry declares depth 2 (the record's value) instead of the source's 3.
 // Copyright © 2026 Eigen Labs.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -263,7 +264,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let wsKey = WorkspaceKey(engine: engine, isFull: isFull)
         if rows.count == 1 {
             let r0 = rows[0]
-            let sib = queries == 3 ? Inkling2SiblingVerify.current : nil
+            let sib = (queries == 3 || queries == 4) ? Inkling2SiblingVerify.current : nil
             let sKey = SinglePlanKey(
                 engine: engine, queryStart: r0.queryStart, base: r0.base,
                 tableLength: r0.tableLength, queries: queries, window: window, scale: scale,

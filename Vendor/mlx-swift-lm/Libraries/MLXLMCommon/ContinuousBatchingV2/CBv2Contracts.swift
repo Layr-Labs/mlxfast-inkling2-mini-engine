@@ -1,3 +1,4 @@
+// Derived from submission f7b121e9-87dd-4fb4-a495-43332292dde8's CBv2Contracts.swift (Apache 2.0). Changed for: none in this file; the entry declares depth 2 (the record's value) instead of the source's 3.
 // CBv2Contracts.swift
 //
 // FROZEN INTEGRATION CONTRACT for the ContinuousBatchingV2 engine.
@@ -481,6 +482,9 @@ public protocol CBv2SequenceKV: AnyObject {
     /// Promote W=3 sibling branch 2 (physical slot `offset - 1`) into `offset - 2`
     /// and retreat cursor by 1, preserving exact KV history when branch 2 wins.
     func promoteSiblingBranch2()
+    /// Generalized sibling branch promotion: copy physical slot `offset - srcOffsetFromEnd`
+    /// into `offset - dstOffsetFromEnd` and retreat cursor by `rollbackCount`.
+    func promoteSiblingBranch(srcOffsetFromEnd: Int, dstOffsetFromEnd: Int, rollbackCount: Int)
 
     // MARK: Speculative (MTP) writes
 
@@ -536,6 +540,9 @@ extension CBv2SequenceKV {
     /// Default: no-op (rows whose plain rollback is already value-exact).
     public func beginSpeculativeWrite() {}
     public func promoteSiblingBranch2() { rollback(1) }
+    public func promoteSiblingBranch(srcOffsetFromEnd: Int, dstOffsetFromEnd: Int, rollbackCount: Int) {
+        rollback(rollbackCount)
+    }
     /// Default: no-op.
     public func commitSpeculativeWrite() {}
 }

@@ -1,3 +1,4 @@
+// Derived from submission f7b121e9-87dd-4fb4-a495-43332292dde8's Inkling2CBv2.swift (Apache 2.0). Changed for: none in this file; the entry declares depth 2 (the record's value) instead of the source's 3.
 // Inkling 2 on the CBv2 paged engine. Each sequence owns 48 slots (pass 1 of
 // every stored layer, then passes 2 and 3 of the loop layers): 8 full and 40
 // sliding-window paged K/V layers, and per slot four short-convolution states
@@ -122,7 +123,54 @@ enum Inkling2EarlySubmit {
 }
 
 final class Inkling2EngineStepState: Inkling2StepState {
-    struct PackedConvSlot { let conv, key, value, postAttention, postMLP: MLXArray }
+    /// Lazy `PackedConvSlot` split + deduped `stagedRoots` (`DARKBLOOM_INKLING2_LAYER_LOOP_OPT`,
+    /// default `1` = ON; set `0` for A/B).
+    private static let layerLoopOpt: Int =
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LAYER_LOOP_OPT"] ?? "") ?? 1
+
+    final class PackedConvSlot {
+        let conv: MLXArray
+        private let ssm: MLXArray?
+        private var kvSplit: (key: MLXArray, value: MLXArray)?
+        private var ssmSplit: (postAttention: MLXArray, postMLP: MLXArray)?
+
+        init(conv: MLXArray, ssm: MLXArray) {
+            self.conv = conv; self.ssm = ssm
+        }
+
+        init(conv: MLXArray, key: MLXArray, value: MLXArray, postAttention: MLXArray, postMLP: MLXArray) {
+            self.conv = conv; self.ssm = nil
+            self.kvSplit = (key, value); self.ssmSplit = (postAttention, postMLP)
+        }
+
+        var key: MLXArray {
+            if let s = kvSplit { return s.key }
+            let (k, v) = split(conv, axis: -1)
+            kvSplit = (k, v)
+            return k
+        }
+
+        var value: MLXArray {
+            if let s = kvSplit { return s.value }
+            let (k, v) = split(conv, axis: -1)
+            kvSplit = (k, v)
+            return v
+        }
+
+        var postAttention: MLXArray {
+            if let s = ssmSplit { return s.postAttention }
+            let (pa, pm) = split(ssm!, axis: -1)
+            ssmSplit = (pa, pm)
+            return pa
+        }
+
+        var postMLP: MLXArray {
+            if let s = ssmSplit { return s.postMLP }
+            let (pa, pm) = split(ssm!, axis: -1)
+            ssmSplit = (pa, pm)
+            return pm
+        }
+    }
     let positions: MLXArray
     let hasCustomPositionIds: Bool
     let caches: [any CBv2AttendingLayerCache]
@@ -228,8 +276,13 @@ final class Inkling2EngineStepState: Inkling2StepState {
             let p = Inkling2Kernels.gatherRowStates(conv: cr, ssm: sr)
             conv = p?[0] ?? concatenated(cr, axis: 0); ssm = p?[1] ?? concatenated(sr, axis: 0)
         }
-        let (ks, vs) = split(conv, axis: -1), (pas, pms) = split(ssm, axis: -1)
-        let res = PackedConvSlot(conv: conv, key: ks, value: vs, postAttention: pas, postMLP: pms)
+        let res: PackedConvSlot
+        if (Self.layerLoopOpt & 1) != 0 {
+            res = PackedConvSlot(conv: conv, ssm: ssm)
+        } else {
+            let (ks, vs) = split(conv, axis: -1), (pas, pms) = split(ssm, axis: -1)
+            res = PackedConvSlot(conv: conv, key: ks, value: vs, postAttention: pas, postMLP: pms)
+        }
         gatheredSlots[slot] = res
         return res
     }
@@ -248,12 +301,17 @@ final class Inkling2EngineStepState: Inkling2StepState {
         precondition(outputs[slot] == nil, "Inkling2 CBv2: slot \(slot) mixes packed and per-kind stages")
         do {
             let single = recurrentState.count == 1
+            let dedupRoots = (Self.layerLoopOpt & 1) != 0 && !isLongPrefill
             for (row, ev) in recurrentState.enumerated() {
                 let n = capturesPositions ? length : 1
                 let r = capturesPositions ? ((row * length) ..< ((row + 1) * length)) : (row ..< row + 1)
-                let c = single && conv.dim(0) == n ? conv : conv[r]
-                let s = single && ssm.dim(0) == n ? ssm : ssm[r]
-                stagedRoots.append(c); stagedRoots.append(s)
+                let directC = single && conv.dim(0) == n
+                let directS = single && ssm.dim(0) == n
+                let c = directC ? conv : conv[r]
+                let s = directS ? ssm : ssm[r]
+                if !(dedupRoots && directC && directS) {
+                    stagedRoots.append(c); stagedRoots.append(s)
+                }
                 if capturesPositions { try ev.stageCaptured(modelLayerIndex: slot, conv: c, ssm: s, positions: length) }
                 else { try ev.stage(modelLayerIndex: slot, conv: c, ssm: s) }
             }
@@ -694,7 +752,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
     static let mtpCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 80 }
+        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 48 }
         return v > 0 ? v : nil
     }()
 

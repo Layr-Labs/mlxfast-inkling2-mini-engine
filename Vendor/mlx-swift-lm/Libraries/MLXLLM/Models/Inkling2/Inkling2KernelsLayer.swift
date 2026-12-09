@@ -1,3 +1,4 @@
+// Derived from submission f7b121e9-87dd-4fb4-a495-43332292dde8's Inkling2KernelsLayer.swift (Apache 2.0). Changed for: none in this file; the entry declares depth 2 (the record's value) instead of the source's 3.
 // Fused decode/verify layer application for Inkling 2: the block-residual
 // mixes, message gates, norms, clips, short convolutions, output gate and
 // expert combine of one layer application in a handful of row-exact kernels.
@@ -816,8 +817,10 @@ extension Inkling2Kernels {
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = LC == 1 ? r : r / L;
             const int t = LC == 1 ? 0 : r % L;
-            const bool sib = (LC != 1 && L == 3 && lp[1] != 0.0f);
-            const int te = (sib && t == 2) ? 1 : t;
+            const int sibSlot = (LC != 1 && (L == 3 || L == 4))
+                ? ((L == 3) ? (lp[1] != 0.0f ? 2 : -1) : (lp[1] == 1.0f ? 2 : (lp[1] == 2.0f ? 3 : -1)))
+                : -1;
+            const int te = (t == sibSlot) ? 1 : t;
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
             const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
             const size_t rH = size_t(r) * H;
@@ -1747,6 +1750,30 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
             a1 = fma(d11.z, p3.x, a1); a1 = fma(d11.w, p3.y, a1);
         }
         acc[0] = a0; acc[1] = a1;
+    } else if (lr == 3 && ROWS > 3) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wp[c];
+            const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+            const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+            const float4 d00 = dv4[c * 2 + 0], d01 = dv4[c * 2 + 1];
+            a0 = fma(d00.x, p0.x, a0); a0 = fma(d00.y, p0.y, a0);
+            a0 = fma(d00.z, p1.x, a0); a0 = fma(d00.w, p1.y, a0);
+            a0 = fma(d01.x, p2.x, a0); a0 = fma(d01.y, p2.y, a0);
+            a0 = fma(d01.z, p3.x, a0); a0 = fma(d01.w, p3.y, a0);
+            const float4 d10 = dv4[(RANK / 4) + c * 2 + 0], d11 = dv4[(RANK / 4) + c * 2 + 1];
+            a1 = fma(d10.x, p0.x, a1); a1 = fma(d10.y, p0.y, a1);
+            a1 = fma(d10.z, p1.x, a1); a1 = fma(d10.w, p1.y, a1);
+            a1 = fma(d11.x, p2.x, a1); a1 = fma(d11.y, p2.y, a1);
+            a1 = fma(d11.z, p3.x, a1); a1 = fma(d11.w, p3.y, a1);
+            const float4 d20 = dv4[2 * (RANK / 4) + c * 2 + 0], d21 = dv4[2 * (RANK / 4) + c * 2 + 1];
+            a2 = fma(d20.x, p0.x, a2); a2 = fma(d20.y, p0.y, a2);
+            a2 = fma(d20.z, p1.x, a2); a2 = fma(d20.w, p1.y, a2);
+            a2 = fma(d21.x, p2.x, a2); a2 = fma(d21.y, p2.y, a2);
+            a2 = fma(d21.z, p3.x, a2); a2 = fma(d21.w, p3.y, a2);
+        }
+        acc[0] = a0; acc[1] = a1; acc[2] = a2;
     } else {
         #pragma unroll
         for (int c = 0; c < RANK / 8; c++) {
@@ -2279,8 +2306,10 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = LC == 1 ? r : r / L;
             const int t = LC == 1 ? 0 : r % L;
-            const bool sib = (LC != 1 && L == 3 && lp[1] != 0.0f);
-            const int te = (sib && t == 2) ? 1 : t;
+            const int sibSlot = (LC != 1 && (L == 3 || L == 4))
+                ? ((L == 3) ? (lp[1] != 0.0f ? 2 : -1) : (lp[1] == 1.0f ? 2 : (lp[1] == 2.0f ? 3 : -1)))
+                : -1;
+            const int te = (t == sibSlot) ? 1 : t;
             const device T* pr = p + size_t(r) * NTOT;
             if (u < HEADS) {
                 const int h = u;
@@ -2552,8 +2581,10 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = r / L;
             const int t = r % L;
-            const bool sib = (LC != 1 && L == 3 && lp[1] != 0.0f);
-            const int te = (sib && t == 2) ? 1 : t;
+            const int sibSlot = (LC != 1 && (L == 3 || L == 4))
+                ? ((L == 3) ? (lp[1] != 0.0f ? 2 : -1) : (lp[1] == 1.0f ? 2 : (lp[1] == 2.0f ? 3 : -1)))
+                : -1;
+            const int te = (t == sibSlot) ? 1 : t;
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
             threadgroup int order[KS][TOPK];
             threadgroup bool live[KS];
@@ -2694,7 +2725,9 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int e = int(thread_position_in_grid.x);
             const int t = int(threadgroup_position_in_grid.y);
             if (t >= min(ROWS, max(1, liveRows[0]))) return;
-            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            const int sibSlot = (ROWS == 3)
+                ? (sibFlag[0] != 0 ? 2 : -1)
+                : ((ROWS == 4) ? (sibFlag[0] == 1 ? 2 : (sibFlag[0] == 2 ? 3 : -1)) : -1);
             const int ltid = int(thread_index_in_threadgroup);
             const int startRow = (ROWS <= 4) ? 0 : max(0, t - 3);
             const int nLive = (ROWS <= 4) ? (t + 1) : (t - startRow + 1);
@@ -2725,7 +2758,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             T h0, h1, h2, h3;
             if (t == 0) { h0 = mp[mpe]; h1 = mp[mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
             else if (ROWS == 2 || t == 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
-            else if (sib && t == 2) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(2); }
+            else if (t == sibSlot) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(t); }
             else if (ROWS == 3 || t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
             else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }
             const float4 c4 = ((const device float4*)cw)[e];
@@ -2759,7 +2792,9 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int e = int(thread_position_in_grid.x);
             const int ltid = int(thread_index_in_threadgroup);
             const int live = min(ROWS, max(1, liveRows[0]));
-            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            const int sibSlot = (ROWS == 3)
+                ? (sibFlag[0] != 0 ? 2 : -1)
+                : ((ROWS == 4) ? (sibFlag[0] == 1 ? 2 : (sibFlag[0] == 2 ? 3 : -1)) : -1);
             threadgroup int order[ROWS][TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
             if constexpr (PAR_RANK) {
@@ -2795,7 +2830,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
             T sh0 = h0, sh1 = h1, sh2 = h2;
             for (int t = 0; t < live; t++) {
-                if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                if (t == sibSlot) { h0 = sh0; h1 = sh1; h2 = sh2; }
                 float sum = 0.0f;
                 #pragma unroll
                 for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
@@ -2814,7 +2849,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
                 sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
                 h0 = h1; h1 = h2; h2 = h3;
-                if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+                if (sibSlot >= 0 && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
             """,
         header: rowHeader,
@@ -2883,7 +2918,7 @@ extension Inkling2Kernels {
                 outputDTypes: [dtype, dtype, dtype])
         }
         let launch = launchCache?.launch(postKey, makeLaunch) ?? Self.launches.launch(postKey, makeLaunch)
-        let sibArr = (l == 3 ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero
+        let sibArr = ((l == 3 || l == 4) ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero
         return launch([expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState, liveRows, sibArr])
     }
 
@@ -3226,7 +3261,7 @@ extension Inkling2Kernels {
             let pos = state.positions, eng = state as? Inkling2EngineStepState
             self.launchCache = LocalLaunchCache.current
             self.positionsInt32 = pos.dtype == .int32 ? pos : pos.asType(.int32)
-            if b == 1, l == 3, let sib = Inkling2SiblingVerify.current {
+            if b == 1, (l == 3 || l == 4), let sib = Inkling2SiblingVerify.current {
                 self.tokensParams = concatenated([
                     MLXArray([Float(l)]),
                     sib.asType(.float32).reshaped(1),
@@ -3499,8 +3534,9 @@ extension Inkling2Kernels {
                 weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
                 convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l) != nil
             ? prep.go : nil
+        let maxFusedPrepL = CBv2MTPFastAdaptiveConfig.w5MaxP5Active ? 5 : 4
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
-            convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
+            convKernel == 4, l <= maxFusedPrepL, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
             b <= Inkling2PagedAttention.fusedMaximumBatch,
             let fusedRes = engine.attendFusedPrep(

@@ -1,3 +1,4 @@
+// Derived from submission f7b121e9-87dd-4fb4-a495-43332292dde8's EngineLoopV2+MTPPlanning.swift (Apache 2.0). Changed for: none in this file; the entry declares depth 2 (the record's value) instead of the source's 3.
 // EngineLoopV2+MTPPlanning.swift
 //
 // MTP row eligibility and step-global scheduler planning.
@@ -235,7 +236,28 @@ extension EngineLoopV2 {
                 return .none
             }
             let extK = Self.mtpLookupExtendK
-            if extK > depth,
+            let tiered = Self.mtpLookupTieredActive
+            let fixedBase = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+            let autoLimit = mtp.maximumAutomaticDepth(plannedDecodeRows: 1)
+            // Never let `ADAPTIVE_DEPTH` (`emaDepth == 1`) clamp a prompt-lookup hit down to k=1.
+            let plMinK = mtp.usesFastAdaptiveDepth
+                ? min(max(depth, min(2, fixedBase)), autoLimit)
+                : depth
+            let desiredMaxK: Int
+            if tiered {
+                desiredMaxK = max(plMinK, Self.mtpLookupTier1K, Self.mtpLookupTier2K)
+            } else if extK > depth {
+                desiredMaxK = max(plMinK, extK)
+            } else {
+                desiredMaxK = plMinK
+            }
+            let cappedMaxK = min(
+                desiredMaxK,
+                remainingToLength - 1,
+                scheduler.config.maxBatchedTokensPerStep - 1)
+            if (tiered || extK > depth || plMinK > depth),
+                cappedMaxK >= plMinK,
+                plMinK > 0,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
                 mtpPlanSingleStorageEligible?.id == rec.id,
@@ -249,19 +271,45 @@ extension EngineLoopV2 {
                 rec.request.tokenConstraint == nil,
                 rec.request.stopStrings.isEmpty,
                 rec.request.sampling.topLogprobs == 0,
-                remainingToLength >= extK + 1,
-                1 + extK <= scheduler.config.maxBatchedTokensPerStep,
-                capacity?.hasHeadroom(
-                    additionalTokens: rec.capacityTokensForChunk(
-                        start: rec.numComputedTokens, count: 1 + extK)) ?? true,
-                let proposal = Self.mtpPromptLookup(
-                    rec.tokens, carry: carry.token, minK: depth, maxK: extK,
-                    requestID: rec.id.raw)
+                remainingToLength >= plMinK + 1,
+                1 + plMinK <= scheduler.config.maxBatchedTokensPerStep
             {
-                mtp.storePlannedLookup(
-                    id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
-                    proposal: proposal)
-                return .round(k: proposal.count)
+                let effectiveMaxK: Int = {
+                    guard let capacity else { return cappedMaxK }
+                    if capacity.hasHeadroom(
+                        additionalTokens: rec.capacityTokensForChunk(
+                            start: rec.numComputedTokens, count: 1 + cappedMaxK))
+                    {
+                        return cappedMaxK
+                    }
+                    if tiered, Self.mtpLookupTier1K >= plMinK, Self.mtpLookupTier1K < cappedMaxK,
+                        capacity.hasHeadroom(
+                            additionalTokens: rec.capacityTokensForChunk(
+                                start: rec.numComputedTokens, count: 1 + Self.mtpLookupTier1K))
+                    {
+                        return Self.mtpLookupTier1K
+                    }
+                    if capacity.hasHeadroom(
+                        additionalTokens: rec.capacityTokensForChunk(
+                            start: rec.numComputedTokens, count: 1 + plMinK))
+                    {
+                        return plMinK
+                    }
+                    return 0
+                }()
+                if effectiveMaxK >= plMinK,
+                    let match = mtp.peekPlannedLookup(
+                        id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token)
+                        .flatMap({ $0.proposal.count >= plMinK && $0.proposal.count <= effectiveMaxK ? $0 : nil })
+                        ?? Self.mtpPromptLookupDetailed(
+                            rec.tokens, carry: carry.token, minK: plMinK, maxK: effectiveMaxK,
+                            requestID: rec.id.raw)
+                {
+                    mtp.storePlannedLookup(
+                        id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
+                        proposal: match.proposal, matchLen: match.matchLen)
+                    return .round(k: match.proposal.count)
+                }
             }
             return .round(k: depth)
         case .stale:
