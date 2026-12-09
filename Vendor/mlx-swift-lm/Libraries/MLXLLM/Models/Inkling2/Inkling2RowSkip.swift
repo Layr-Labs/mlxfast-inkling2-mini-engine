@@ -30,6 +30,42 @@ enum Inkling2RowSkip {
     /// Also gate Markov step >= 1 whenever `previousProbability < threshold[step + 1]` (exact because `cumP <= prevP`).
     static let markovProbGateEnabled: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROW_SKIP_EARLY_EXIT"] != "0"
+    /// Uncensored per-position online Bayesian RowSkip calibration (`DARKBLOOM_INKLING2_ADAPTIVE_RS=0`
+    /// disables and keeps fixed thresholds; default ON).
+    static let adaptiveEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_RS"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    @TaskLocal static var adaptiveOverride: Bool? = nil
+    static var adaptiveActive: Bool { adaptiveOverride ?? adaptiveEnabled }
+
+    /// Computes online-calibrated `(T1, T2, T3, T4)` from per-request uncensored verified-draft
+    /// posteriors (`pos0` prior `2.2/4.0 = 0.55`, `pos1` prior `1.9/4.0 = 0.475` -> exact base
+    /// thresholds on round 1).
+    static func adaptiveThresholds(
+        pos0Alpha: Float, pos0Beta: Float, pos1Alpha: Float, pos1Beta: Float
+    ) -> (t1: Float, t2: Float, t3: Float, t4: Float) {
+        let b1 = threshold1, b2 = threshold2, b3 = threshold3, b4 = threshold4
+        let p0 = (2.2 + pos0Alpha) / (4.0 + pos0Alpha + pos0Beta)
+        let p1 = (1.9 + pos1Alpha) / (4.0 + pos1Alpha + pos1Beta)
+        var t1: Float
+        if p0 < 0.55 {
+            t1 = b1 + min(1.0, (0.55 - p0) / 0.25) * 0.23
+        } else {
+            t1 = b1 - min(1.0, (p0 - 0.55) / 0.25) * 0.09
+        }
+        var t2: Float
+        if p1 < 0.475 {
+            t2 = b2 + min(1.0, (0.475 - p1) / 0.25) * 0.23
+        } else {
+            t2 = b2 - min(1.0, (p1 - 0.475) / 0.275) * 0.10
+        }
+        t1 = min(0.50, max(0.15, t1))
+        t2 = min(0.60, max(max(0.22, t1 + 0.06), t2))
+        let delta2 = t2 - b2
+        return (t1, t2, min(0.60, max(0.18, b3 + delta2)), min(0.60, max(0.18, b4 + delta2)))
+    }
+
     static var threshold: Float { threshold2 }
 
     private final class Constants: @unchecked Sendable {

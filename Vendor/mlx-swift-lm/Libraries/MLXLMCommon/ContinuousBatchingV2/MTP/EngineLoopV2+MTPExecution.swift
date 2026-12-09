@@ -58,6 +58,14 @@ private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
 }()
 
+/// Optional drafter hook that receives each round's exact verified-draft mask (`host[i] != -2`)
+/// and accepted draft count from already-read acceptance packets (zero extra host sync).
+public protocol CBv2MTPVerifiedRowAcceptanceObserver {
+    func observeVerifiedRowAcceptance(
+        verifiedMask: UInt32, acceptedDrafts: Int, draftedDepth: Int,
+        requestState: any CBv2MTPRequestState)
+}
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -767,7 +775,7 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `3...4`).
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `8...16`).
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
             return max(0, v)
@@ -777,7 +785,7 @@ extension EngineLoopV2 {
         {
             return max(0, legacy)
         }
-        return 3
+        return 8
     }()
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
@@ -789,7 +797,7 @@ extension EngineLoopV2 {
         {
             return max(mtpLookupMinN, legacy)
         }
-        return max(mtpLookupMinN, 4)
+        return max(mtpLookupMinN, 16)
     }()
     /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`, default `0` = base depth).
     static let mtpLookupExtendK: Int = {

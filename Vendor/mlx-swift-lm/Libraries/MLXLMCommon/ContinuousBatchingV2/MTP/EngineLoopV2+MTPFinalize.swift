@@ -408,6 +408,18 @@ extension EngineLoopV2 {
                     let nextCarryHidden = verify.lastHidden[
                         0 ..< 1, hiddenColumn ..< (hiddenColumn + 1), 0...]
                     let nextRemaining = rec.request.maxTokens - (rec.generatedTokenCount + confirmed)
+                    if !verify.skippedDrafter,
+                        let observer = mtp.drafter as? any CBv2MTPVerifiedRowAcceptanceObserver,
+                        let state = metadata.assistantState
+                    {
+                        var verifiedMask: UInt32 = 0
+                        for i in 0 ..< min(k, 32) {
+                            if host[i] != -2 { verifiedMask |= (UInt32(1) << UInt32(i)) }
+                        }
+                        observer.observeVerifiedRowAcceptance(
+                            verifiedMask: verifiedMask, acceptedDrafts: observedAccepted,
+                            draftedDepth: k, requestState: state)
+                    }
                     var speculationConfirmed = false
                     if !verify.skippedDrafter,
                         let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
@@ -778,6 +790,23 @@ extension EngineLoopV2 {
         var prelaunchedAssistantFinalized = false
         var speculationHandledEarly = false
         var fastAdaptiveObserved = false
+        if !verify.skippedDrafter,
+            let observer = mtp.drafter as? any CBv2MTPVerifiedRowAcceptanceObserver
+        {
+            for outcome in outcomes {
+                guard let state = outcome.metadata.assistantState else { continue }
+                let emittedCount = perRowWidth ? outcome.naturalEmitted : commonEmitted
+                let obs = min(outcome.accepted, emittedCount)
+                let base = outcome.batchIndex * k
+                var verifiedMask: UInt32 = 0
+                for i in 0 ..< min(k, 32) {
+                    if host[base + i] != -2 { verifiedMask |= (UInt32(1) << UInt32(i)) }
+                }
+                observer.observeVerifiedRowAcceptance(
+                    verifiedMask: verifiedMask, acceptedDrafts: obs,
+                    draftedDepth: k, requestState: state)
+            }
+        }
         if CBv2MTPPrelaunchedDraft.enabled, nativeShutdownState == nil,
             !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled),
             !outcomes.isEmpty, outcomes.count == verify.rows.count,

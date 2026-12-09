@@ -594,6 +594,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var promptOnly = true
         var observedTokens: [MLXArray] = []
 
+        /// Per-request uncensored per-position Bayesian RowSkip state (reset per request, zero sync).
+        var rsPos0Alpha: Float = 0
+        var rsPos0Beta: Float = 0
+        var rsPos1Alpha: Float = 0
+        var rsPos1Beta: Float = 0
+        var rsEffT1: Float = Inkling2RowSkip.threshold1
+        var rsEffT2: Float = Inkling2RowSkip.threshold2
+        var adaptiveRowSkipParams: MLXArray? = nil
+
         init(owner: ObjectIdentifier) { self.owner = owner }
 
         var pendingRows: Int { pending.reduce(0) { $0 + $1.dim(1) } }
@@ -1093,22 +1102,23 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             drafts.reserveCapacity(depth)
             var fusedResult: MLXArray? = nil
             var probability: MLXArray?
-            let useRowSkip = (batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            let activeRowSkipParams = effectiveRowSkipParameters(for: singleState)
+            let useRowSkip = (batch == 1 && (depth == 2 || depth == 3 || depth == 4) && activeRowSkipParams != nil)
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
                     zeroState: step == 0, gateStep: gStep, previousRowCount: rowCount,
-                    previousProbability: probability, rowSkipParameters: rowSkipParameters)
+                    previousProbability: probability, rowSkipParameters: activeRowSkipParams)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
-                if useRowSkip, let rowSkipParameters {
+                if useRowSkip, let activeRowSkipParams {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: rowCount ?? Inkling2RowSkip.oneRow,
-                        parameters: rowSkipParameters,
+                        parameters: activeRowSkipParams,
                         appendPrev: isFinalAppend ? drafts : [], gateStep: gStep)
                     previous = selected.ids
                     probability = selected.probability
@@ -1228,7 +1238,21 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.observedTokens = []
         s.prefixContext = nil
         s.committedInputCount = 0
+        s.rsPos0Alpha = 0
+        s.rsPos0Beta = 0
+        s.rsPos1Alpha = 0
+        s.rsPos1Beta = 0
+        s.rsEffT1 = Inkling2RowSkip.threshold1
+        s.rsEffT2 = Inkling2RowSkip.threshold2
+        s.adaptiveRowSkipParams = nil
         s.released = true
+    }
+
+    private func effectiveRowSkipParameters(for s: State?) -> MLXArray? {
+        guard let base = rowSkipParameters else { return nil }
+        guard Inkling2RowSkip.adaptiveActive, let s, let adaptive = s.adaptiveRowSkipParams
+        else { return base }
+        return adaptive
     }
 }
 
@@ -1301,22 +1325,23 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             var proposals: [MLXArray] = []
             proposals.reserveCapacity(depth)
             var probability: MLXArray?
-            let useRowSkip = ((depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            let activeRowSkipParams = effectiveRowSkipParameters(for: s)
+            let useRowSkip = ((depth == 2 || depth == 3 || depth == 4) && activeRowSkipParams != nil)
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
                     zeroState: step == 0, gateStep: gStep, previousRowCount: nextRowCount,
-                    previousProbability: probability, rowSkipParameters: rowSkipParameters)
+                    previousProbability: probability, rowSkipParameters: activeRowSkipParams)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
-                if useRowSkip, let rowSkipParameters {
+                if useRowSkip, let activeRowSkipParams {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: nextRowCount ?? Inkling2RowSkip.oneRow,
-                        parameters: rowSkipParameters,
+                        parameters: activeRowSkipParams,
                         appendPrev: isFinalAppend ? proposals : [], gateStep: gStep)
                     previous = selected.ids
                     probability = selected.probability
@@ -1489,6 +1514,47 @@ extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
         guard Inkling2RowSkip.enabled else { return nil }
         return state(requestState).rowCount
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPVerifiedRowAcceptanceObserver {
+    public func observeVerifiedRowAcceptance(
+        verifiedMask: UInt32, acceptedDrafts: Int, draftedDepth: Int,
+        requestState: any CBv2MTPRequestState
+    ) {
+        guard Inkling2RowSkip.adaptiveActive, rowSkipParameters != nil, draftedDepth > 0,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released
+        else { return }
+        let acc = min(max(acceptedDrafts, 0), draftedDepth)
+        let decay: Float = 0.90
+        if (verifiedMask & 1) != 0 {
+            s.rsPos0Alpha = decay * s.rsPos0Alpha + (acc >= 1 ? 1.0 : 0.0)
+            s.rsPos0Beta = decay * s.rsPos0Beta + (acc >= 1 ? 0.0 : 1.0)
+            if acc == 0 {
+                s.rsPos1Alpha = 0.95 * s.rsPos1Alpha
+                s.rsPos1Beta = 0.95 * s.rsPos1Beta + 0.25
+            }
+        }
+        if acc >= 1 && draftedDepth >= 2 && (verifiedMask & 2) != 0 {
+            s.rsPos1Alpha = decay * s.rsPos1Alpha + (acc >= 2 ? 1.0 : 0.0)
+            s.rsPos1Beta = decay * s.rsPos1Beta + (acc >= 2 ? 0.0 : 1.0)
+        }
+        let next = Inkling2RowSkip.adaptiveThresholds(
+            pos0Alpha: s.rsPos0Alpha, pos0Beta: s.rsPos0Beta,
+            pos1Alpha: s.rsPos1Alpha, pos1Beta: s.rsPos1Beta)
+        if abs(next.t1 - s.rsEffT1) >= 0.004 || abs(next.t2 - s.rsEffT2) >= 0.004
+            || s.adaptiveRowSkipParams == nil
+        {
+            s.rsEffT1 = next.t1
+            s.rsEffT2 = next.t2
+            s.adaptiveRowSkipParams = MLXArray([
+                model.configuration.finalLogitSoftcapping,
+                next.t1, next.t2, next.t3, next.t4,
+                Inkling2RowSkip.marginal1, Inkling2RowSkip.marginal2,
+                Inkling2RowSkip.marginal3, Inkling2RowSkip.marginal4,
+                Inkling2RowSkip.tailAlpha,
+            ])
+        }
     }
 }
 
