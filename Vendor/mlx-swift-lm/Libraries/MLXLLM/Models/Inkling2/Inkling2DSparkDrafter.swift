@@ -122,7 +122,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let sr = step ..< (step + 1)
             let next = model.markovStep(
                 state: markov, previous: previous,
-                context: context[0..., sr, 0...].squeezed(axis: 1))
+                context: context[0..., sr, 0...].squeezed(axis: 1), terminal: step == depth - 1)
             markov = next.state
             let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
             previous = model.draftTokens(
@@ -241,15 +241,30 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     let ws0 = model.markovStep(state: wf, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...], zeroState: true)
                     let ws = model.markovStep(state: ws0.state, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
                     var warmStep: [MLXArray] = [wi.h, wi.residual, wc, wc3, wc4, ws0.state, ws0.latent, ws.state, ws.latent]
+                    // Terminal variants: last-step context rows and the latent-only GRU step.
+                    for wk in [1, 2, 3, 4] {
+                        warmStep.append(model.markovContext(
+                            rows: MLXArray.zeros([1, wk, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf,
+                            terminal: true))
+                    }
+                    let wsT0 = model.markovStep(
+                        state: wf, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...],
+                        zeroState: true, terminal: true)
+                    let wsT = model.markovStep(
+                        state: ws0.state, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...],
+                        terminal: true)
+                    warmStep.append(contentsOf: [wsT0.latent, wsT.latent])
                     if Inkling2RowSkip.enabled && Inkling2RowSkip.gateDeadSteps, let rowSkipParameters {
                         for gs in [1, 2, 3] {
-                            let wsg = model.markovStep(
-                                state: ws0.state, previous: MLXArray([Int32(0)]),
-                                context: wc[0..., 0, 0...], gateStep: gs,
-                                previousRowCount: Inkling2RowSkip.five,
-                                previousProbability: Inkling2RowSkip.one,
-                                rowSkipParameters: rowSkipParameters)
-                            warmStep.append(contentsOf: [wsg.state, wsg.latent])
+                            for last in [false, true] {
+                                let wsg = model.markovStep(
+                                    state: ws0.state, previous: MLXArray([Int32(0)]),
+                                    context: wc[0..., 0, 0...], gateStep: gs,
+                                    previousRowCount: Inkling2RowSkip.five,
+                                    previousProbability: Inkling2RowSkip.one,
+                                    rowSkipParameters: rowSkipParameters, terminal: last)
+                                warmStep.append(contentsOf: last ? [wsg.latent] : [wsg.state, wsg.latent])
+                            }
                         }
                     }
                     if model.canUseFusedPrefillCtx3 {
@@ -1040,10 +1055,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             batch == 1
             ? hidden[0].reshaped(1, c.featureWidth)
             : concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth)
+        // Every chain below discards its Markov state after the last step.
         let plan = model.markovPlan(
             rows: maskRows,
             markovFeatures: model.markovFeatures(hiddenFlat),
-            head: head)
+            head: head, terminal: true)
         if Self.pipelinedSubmission {
             // The engine's round submission joins these; nothing waits here.
             asyncEval(
@@ -1068,7 +1084,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 let sr = step ..< (step + 1)
                 let next = model.markovStep(
                     state: markov, previous: previous,
-                    context: plan.context[0..., sr, 0...].squeezed(axis: 1))
+                    context: plan.context[0..., sr, 0...].squeezed(axis: 1), terminal: step == depth - 1)
                 markov = next.state
                 let logits = model.draftLogits(
                     base: base[0..., sr, 0...].squeezed(axis: 1), latent: next.latent, head: head)
@@ -1100,7 +1116,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
                     zeroState: step == 0, gateStep: gStep, previousRowCount: rowCount,
-                    previousProbability: probability, rowSkipParameters: rowSkipParameters)
+                    previousProbability: probability, rowSkipParameters: rowSkipParameters,
+                    terminal: step == depth - 1)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
                 if useRowSkip, let rowSkipParameters {
@@ -1295,7 +1312,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 
         var nextRowCount: MLXArray?
         func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
-            let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head)
+            let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head, terminal: true)
             var markov: MLXArray? = nil
             var previous = seed.reshaped(1)
             var proposals: [MLXArray] = []
@@ -1308,7 +1325,8 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
                     zeroState: step == 0, gateStep: gStep, previousRowCount: nextRowCount,
-                    previousProbability: probability, rowSkipParameters: rowSkipParameters)
+                    previousProbability: probability, rowSkipParameters: rowSkipParameters,
+                    terminal: step == depth - 1)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
                 if useRowSkip, let rowSkipParameters {
