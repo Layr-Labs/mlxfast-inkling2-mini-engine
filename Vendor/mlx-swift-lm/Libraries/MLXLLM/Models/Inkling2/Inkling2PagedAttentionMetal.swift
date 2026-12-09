@@ -594,10 +594,50 @@ enum Inkling2PagedAttentionMetal {
             }
         }
 
+        // 4x4 uint in-warp transpose across the 4 `fc.x` (`sub = (b3<<1)|b0`) lanes sharing `fc.y`.
+        // Maps contiguous 32-element `uint4` loads (`q_row + (c0 + sub)*8`) to `ci = 0..3`.
+        inline uint4 transpose_q4(uint4 q, uint lane) {
+            const bool p0 = (lane & 1u) != 0u;
+            const bool p1 = (lane & 8u) != 0u;
+            const uint s0 = simd_shuffle_xor(p0 ? q.x : q.y, ushort(1));
+            const uint s1 = simd_shuffle_xor(p0 ? q.z : q.w, ushort(1));
+            const uint a0 = p0 ? s0 : q.x;
+            const uint a1 = p0 ? q.y : s0;
+            const uint a2 = p0 ? s1 : q.z;
+            const uint a3 = p0 ? q.w : s1;
+            const uint t0 = simd_shuffle_xor(p1 ? a0 : a2, ushort(8));
+            const uint t1 = simd_shuffle_xor(p1 ? a1 : a3, ushort(8));
+            return uint4(p1 ? t0 : a0, p1 ? t1 : a1, p1 ? a2 : t0, p1 ? a3 : t1);
+        }
+
+        // 8x8 16-bit in-warp transpose across the 8 `fc.y` (`b4,b2,b1`) lanes sharing `fc.x` (`sub`).
+        // Maps contiguous `uint4` loads of `K[fc.x + (fc.y & 1), (c0 + (fc.y >> 1))*8 .. +7]`
+        // to `out[ci] = pack2(K[fc.x, (c0+ci)*8 + fc.y], K[fc.x+1, (c0+ci)*8 + fc.y])` for `ci = 0..3`.
+        inline uint4 transpose_k4(uint4 k, uint lane) {
+            const bool p1 = (lane & 2u) != 0u;
+            const uint send0 = p1 ? ((k.x & 0xFFFFu) | (k.y << 16)) : ((k.x >> 16) | (k.y & 0xFFFF0000u));
+            const uint send1 = p1 ? ((k.z & 0xFFFFu) | (k.w << 16)) : ((k.z >> 16) | (k.w & 0xFFFF0000u));
+            const uint r0 = simd_shuffle_xor(send0, ushort(2));
+            const uint r1 = simd_shuffle_xor(send1, ushort(2));
+            const uint a0 = p1 ? ((r0 & 0xFFFFu) | (k.x & 0xFFFF0000u)) : ((k.x & 0xFFFFu) | (r0 << 16));
+            const uint a1 = p1 ? ((r0 >> 16) | (k.y & 0xFFFF0000u)) : ((k.y & 0xFFFFu) | (r0 & 0xFFFF0000u));
+            const uint a2 = p1 ? ((r1 & 0xFFFFu) | (k.z & 0xFFFF0000u)) : ((k.z & 0xFFFFu) | (r1 << 16));
+            const uint a3 = p1 ? ((r1 >> 16) | (k.w & 0xFFFF0000u)) : ((k.w & 0xFFFFu) | (r1 & 0xFFFF0000u));
+            const bool p2 = (lane & 4u) != 0u;
+            const uint u0 = simd_shuffle_xor(p2 ? a0 : a1, ushort(4));
+            const uint u1 = simd_shuffle_xor(p2 ? a2 : a3, ushort(4));
+            const uint b0 = p2 ? u0 : a0, b1 = p2 ? a1 : u0;
+            const uint b2 = p2 ? u1 : a2, b3 = p2 ? a3 : u1;
+            const bool p4 = (lane & 16u) != 0u;
+            const uint v0 = simd_shuffle_xor(p4 ? b0 : b2, ushort(16));
+            const uint v1 = simd_shuffle_xor(p4 ? b1 : b3, ushort(16));
+            return uint4(p4 ? v0 : b0, p4 ? v1 : b1, p4 ? b2 : v0, p4 ? b3 : v1);
+        }
+
         // Single-page QK^T + relative position bias + causal/window mask + row max
         // for 8-simdgroup split-phase kernels (QPT <= 2, QPT * GQA <= 8).
         // Zero live output-accumulator registers; 0-ULP bit-identical to bias_softmax.
-        template <int NF, int REL, int DREL, int BIAS, int D, int GQA, int QK_U, typename T, typename PT>
+        template <int NF, int REL, int DREL, int BIAS, int D, int GQA, int QK_U, bool U4_KQ = false, typename T, typename PT>
         inline float page_qk_bias_tmax(
             thread frag& s0, thread frag& s1, int kp0, bool is_fast, int kstr,
             const device T* kpage, const device T* kn, int dense_stride,
@@ -610,21 +650,49 @@ enum Inkling2PagedAttentionMetal {
             s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             if (is_fast) {
-                const device T* kp0_ptr = kpage + (size_t)fc.x * kstr + fc.y;
-                const device T* kp1_ptr = kp0_ptr + (size_t)8 * kstr;
-                constexpr int U = (NF >= QK_U && NF % QK_U == 0) ? QK_U : NF;
-                #pragma clang loop unroll(disable)
-                for (int c0 = 0; c0 < NF; c0 += U) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int ci = 0; ci < U; ci++) {
-                        const int c = c0 + ci;
-                        const vec<T, 2> qv = *reinterpret_cast<const device vec<T, 2>*>(qptr + c * 8);
-                        frag qc, kt0, kt1;
-                        set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
-                        set_frag(kt0, float(kp0_ptr[c * 8]), float(kp0_ptr[c * 8 + kstr]));
-                        simdgroup_multiply_accumulate(s0, qc, kt0, s0);
-                        set_frag(kt1, float(kp1_ptr[c * 8]), float(kp1_ptr[c * 8 + kstr]));
-                        simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                if constexpr (U4_KQ && sizeof(T) == 2 && (NF % 4 == 0)) {
+                    const device T* q_row = qptr - fc.x;
+                    const int sub = fc.x >> 1;
+                    const device T* kp0_row = kpage + (size_t)(fc.x + (fc.y & 1)) * kstr + (fc.y >> 1) * 8;
+                    const device T* kp1_row = kp0_row + (size_t)8 * kstr;
+                    #pragma clang loop unroll(disable)
+                    for (int c0 = 0; c0 < NF; c0 += 4) {
+                        const uint4 q4_raw = *reinterpret_cast<const device uint4*>(q_row + (c0 + sub) * 8);
+                        const uint4 k0_raw = *reinterpret_cast<const device uint4*>(kp0_row + c0 * 8);
+                        const uint4 k1_raw = *reinterpret_cast<const device uint4*>(kp1_row + c0 * 8);
+                        const uint4 qt = transpose_q4(q4_raw, lane);
+                        const uint4 k0t = transpose_k4(k0_raw, lane);
+                        const uint4 k1t = transpose_k4(k1_raw, lane);
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < 4; ci++) {
+                            const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                            const vec<T, 2> kv0 = as_type<vec<T, 2>>(k0t[ci]);
+                            const vec<T, 2> kv1 = as_type<vec<T, 2>>(k1t[ci]);
+                            frag qc, kt0, kt1;
+                            set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                            set_frag(kt0, float(kv0[0]), float(kv0[1]));
+                            simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                            set_frag(kt1, float(kv1[0]), float(kv1[1]));
+                            simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                        }
+                    }
+                } else {
+                    const device T* kp0_ptr = kpage + (size_t)fc.x * kstr + fc.y;
+                    const device T* kp1_ptr = kp0_ptr + (size_t)8 * kstr;
+                    constexpr int U = (NF >= QK_U && NF % QK_U == 0) ? QK_U : NF;
+                    #pragma clang loop unroll(disable)
+                    for (int c0 = 0; c0 < NF; c0 += U) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < U; ci++) {
+                            const int c = c0 + ci;
+                            const vec<T, 2> qv = *reinterpret_cast<const device vec<T, 2>*>(qptr + c * 8);
+                            frag qc, kt0, kt1;
+                            set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                            set_frag(kt0, float(kp0_ptr[c * 8]), float(kp0_ptr[c * 8 + kstr]));
+                            simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                            set_frag(kt1, float(kp1_ptr[c * 8]), float(kp1_ptr[c * 8 + kstr]));
+                            simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                        }
                     }
                 }
             } else {
@@ -1955,7 +2023,7 @@ enum Inkling2PagedAttentionMetal {
                     const device T* qptr = present ? (q + (size_t)row * D + fc.x) : (q + fc.x);
                     const device T* rel_ptr = present ? (rel + (size_t)row * DREL) : rel;
                     const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
-                    const float tmax = ink2::page_qk_bias_tmax<NF, REL, DREL, BIAS, D, GQA, 8>(
+                    const float tmax = ink2::page_qk_bias_tmax<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0)>(
                         s0, s1, my_kp0, is_fast, D, pages.key_page(pg_entry) + head, kn, dense_stride,
                         qptr, sc_l2e, q0, has_second, qpos_row, lo_row, qstart, base, L, rel_ptr, present, proj, lane,
                         sib_skip_k, sib_self_k);
@@ -2460,7 +2528,7 @@ enum Inkling2PagedAttentionMetal {
             return v;
         }
 
-        template <int NF, int REL, int DREL, int BIAS, int D, int GQA, int QK_U, typename T, typename PT>
+        template <int NF, int REL, int DREL, int BIAS, int D, int GQA, int QK_U, bool U4_KQ = false, typename T, typename PT>
         inline float page_qk_bias_tmax_tg(
             thread frag& s0, thread frag& s1, int kp0, bool is_fast,
             const device T* kpage, const threadgroup T* kn_tg,
@@ -2473,21 +2541,54 @@ enum Inkling2PagedAttentionMetal {
             s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             if (is_fast) {
-                const device T* kp0_ptr = kpage + (size_t)fc.x * D + fc.y;
-                const device T* kp1_ptr = kp0_ptr + (size_t)8 * D;
-                constexpr int U = (NF >= QK_U && NF % QK_U == 0) ? QK_U : NF;
-                #pragma clang loop unroll(disable)
-                for (int c0 = 0; c0 < NF; c0 += U) {
-                    _Pragma("clang loop unroll(full)")
-                    for (int ci = 0; ci < U; ci++) {
-                        const int c = c0 + ci;
-                        const vec<T, 2> qv = *reinterpret_cast<const threadgroup vec<T, 2>*>(qptr + c * 8);
-                        frag qc, kt0, kt1;
-                        set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
-                        set_frag(kt0, float(kp0_ptr[c * 8]), float(kp0_ptr[c * 8 + D]));
-                        simdgroup_multiply_accumulate(s0, qc, kt0, s0);
-                        set_frag(kt1, float(kp1_ptr[c * 8]), float(kp1_ptr[c * 8 + D]));
-                        simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                if constexpr (U4_KQ && sizeof(T) == 2 && (NF % 4 == 0)) {
+                    const threadgroup T* q_row = qptr - fc.x;
+                    const int sub = fc.x >> 1;
+                    const device T* kp0_row = kpage + (size_t)(fc.x + (fc.y & 1)) * D + (fc.y >> 1) * 8;
+                    const device T* kp1_row = kp0_row + (size_t)8 * D;
+                    #pragma clang loop unroll(disable)
+                    for (int c0 = 0; c0 < NF; c0 += 4) {
+                        const uint4 k0_raw = *reinterpret_cast<const device uint4*>(kp0_row + c0 * 8);
+                        const uint4 k1_raw = *reinterpret_cast<const device uint4*>(kp1_row + c0 * 8);
+                        const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8), lane);
+                        const uint4 k0t = transpose_k4(k0_raw, lane);
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < 4; ci++) {
+                            const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                            const vec<T, 2> kv0 = as_type<vec<T, 2>>(k0t[ci]);
+                            frag qc, kt0;
+                            set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                            set_frag(kt0, float(kv0[0]), float(kv0[1]));
+                            simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                        }
+                        const uint4 k1t = transpose_k4(k1_raw, lane);
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < 4; ci++) {
+                            const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                            const vec<T, 2> kv1 = as_type<vec<T, 2>>(k1t[ci]);
+                            frag qc, kt1;
+                            set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                            set_frag(kt1, float(kv1[0]), float(kv1[1]));
+                            simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                        }
+                    }
+                } else {
+                    const device T* kp0_ptr = kpage + (size_t)fc.x * D + fc.y;
+                    const device T* kp1_ptr = kp0_ptr + (size_t)8 * D;
+                    constexpr int U = (NF >= QK_U && NF % QK_U == 0) ? QK_U : NF;
+                    #pragma clang loop unroll(disable)
+                    for (int c0 = 0; c0 < NF; c0 += U) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < U; ci++) {
+                            const int c = c0 + ci;
+                            const vec<T, 2> qv = *reinterpret_cast<const threadgroup vec<T, 2>*>(qptr + c * 8);
+                            frag qc, kt0, kt1;
+                            set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                            set_frag(kt0, float(kp0_ptr[c * 8]), float(kp0_ptr[c * 8 + D]));
+                            simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                            set_frag(kt1, float(kp1_ptr[c * 8]), float(kp1_ptr[c * 8 + D]));
+                            simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                        }
                     }
                 }
             } else {
@@ -2711,7 +2812,7 @@ enum Inkling2PagedAttentionMetal {
                 has_second = (QPT > 1) && (i1 > i0);
             }
 
-            threadgroup T tg_q[PAIRS_CAP * D];
+            alignas(16) threadgroup T tg_q[PAIRS_CAP * D];
             threadgroup T tg_rel[PAIRS_CAP * DREL];
             threadgroup T tg_sk[PAIRS_CAP];
             threadgroup T tg_kn[4 * D];
@@ -2930,7 +3031,7 @@ enum Inkling2PagedAttentionMetal {
                 if (my_page_active) {
                     const threadgroup T* qptr = present ? (tg_q + fc.y * D + fc.x) : (tg_q + fc.x);
                     const threadgroup T* rel_ptr = present ? (tg_rel + fc.y * DREL) : tg_rel;
-                    const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8>(
+                    const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0)>(
                         s0, s1, my_kp0, is_fast, pages.key_page(pg_entry) + head, tg_kn,
                         qptr, sc_l2e, q0, has_second, qpos_row, lo_row, qstart, base, i1 + 1, rel_ptr, present, proj, lane,
                         sib_skip_k, sib_self_k);
