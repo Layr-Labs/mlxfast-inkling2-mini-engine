@@ -102,8 +102,10 @@ enum Inkling2EarlySubmit {
     private static func env(_ k: String) -> Int? {
         ProcessInfo.processInfo.environment[k].flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
-    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? 4)
-    static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
+    /// Verify windows submit after every layer visit. After the acceptance readback the GPU has only
+    /// the speculated drafter queued; a 4-visit flush leaves it idle while the host builds 4 visits.
+    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? 1)
+    static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? 4)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
     static let firstFlush: Int? = {
         guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 1 }
