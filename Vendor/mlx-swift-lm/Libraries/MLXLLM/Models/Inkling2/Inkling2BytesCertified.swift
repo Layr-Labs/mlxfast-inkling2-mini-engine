@@ -701,14 +701,24 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         const uint totalIn = FROM_LIST ? counts[0] : uint(N);
         const int R = int(hi_shape[0]), lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
         device atomic_uint* cntA = reinterpret_cast<device atomic_uint*>(counts) + COUNT_IDX;
-        if constexpr (!FROM_LIST && HI16 && (N % 4 == 0)) {
+        if constexpr (!FROM_LIST && HI16 && (N % 2 == 0)) {
             const uint base4 = thread_position_in_grid.x * 4u;
             if (threadgroup_position_in_grid.x * 1024u >= totalIn) return;
             uint keepMask = 0u;
             if (base4 + 3u < totalIn) {
                 for (int r = 0; r < lr; r++) {
                     const uint thr = tau[r];
-                    const ushort4 v = *((const device ushort4*)(hi + size_t(r) * N + base4));
+                    const device ushort* rp = hi + size_t(r) * N + base4;
+                    ushort4 v;
+                    if constexpr (N % 4 == 0) {
+                        v = *((const device ushort4*)rp);
+                    } else if ((r & 1) == 0) {
+                        v = *((const device ushort4*)rp);
+                    } else {
+                        const ushort2 lo = *((const device ushort2*)rp);
+                        const ushort2 hi2 = *((const device ushort2*)(rp + 2));
+                        v = ushort4(lo.x, lo.y, hi2.x, hi2.y);
+                    }
                     if (uint(v.x) >= thr) keepMask |= 1u;
                     if (uint(v.y) >= thr) keepMask |= 2u;
                     if (uint(v.z) >= thr) keepMask |= 4u;
@@ -2456,7 +2466,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         countIdx: Int, fromList: Bool, liveRows: MLXArray? = nil
     ) -> MLXArray {
         let isHi16 = hi.dtype == .uint16, hasLR = liveRows != nil
-        let gridThreads = (!fromList && isHi16 && rows % 4 == 0) ? ((rows + 1023) / 1024 * 256) : ((rows + 255) / 256 * 256)
+        let gridThreads = (!fromList && isHi16 && rows % 2 == 0) ? ((rows + 1023) / 1024 * 256) : ((rows + 255) / 256 * 256)
         return Self.launch(
             Self.compactFastKernel, "compactFastKernel",
             [hi, tau, inList, counts, liveRows ?? Self.emptyI32],

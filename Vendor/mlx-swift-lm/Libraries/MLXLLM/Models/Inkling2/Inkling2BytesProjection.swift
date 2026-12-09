@@ -170,7 +170,9 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 let ok = all(decoded .== p.item.w16)
                 var packedTile: MLXArray? = nil
                 var tileMM: MLXArray? = nil
-                if Inkling2BytesProjection.tileEnabled && n >= 4096 && n % 8 == 0 {
+                if Inkling2BytesProjection.tileEnabled && n >= 8 && n % 8 == 0
+                    && n * k >= Inkling2BytesProjection.minimumSegmentedElements && n < 100_000
+                {
                     let nsb = k / 32
                     let totalSteps = (n / 8) * nsb
                     let tileGrid = ((totalSteps * 32 + 255) / 256) * 256
@@ -974,7 +976,9 @@ if constexpr (NR == 2) {
 } else {
     const int srcId = sources[seg];
     const device T* xsel = srcId == 0 ? x0 : srcId == 1 ? x1 : x2;
-    const uint sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2);
+    const uint sbBase = TILE
+        ? (uint(col + nb0) >> 3) * uint(NSB * 96)
+        : (wrow0 * uint(NSB * 12) + uint(sub * 2));
     const uint cOff = 8u - uint(sub);
     const uint xBase = uint(min(sub, lr - 1)) * uint(K) + uint(xoff);
     const device T* xBasePtr = xsel + xBase;
@@ -987,9 +991,17 @@ if constexpr (NR == 2) {
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     #pragma clang loop unroll(disable)
     for (int s = ks; s < NSB; s += SK) {
-        const uint sb0 = sbBase + uint(s) * 12u;
-        const uint2 s0 = *((const device uint2*)(packed + sb0));
-        const uint c0 = packed[sb0 + cOff];
+        uint2 s0;
+        uint c0;
+        if constexpr (TILE) {
+            const device uint* tp0 = packed + sbBase + uint(s) * 96u;
+            s0 = ((const device uint2*)tp0)[lane];
+            c0 = tp0[64u + lane];
+        } else {
+            const uint sb0 = sbBase + uint(s) * 12u;
+            s0 = *((const device uint2*)(packed + sb0));
+            c0 = packed[sb0 + cOff];
+        }
         bfloat4 ub, vb;
         if constexpr (SHUF) {
             const uint4 xw = *((const device uint4*)(xBasePtr + uint(s) * 32u));
@@ -1046,18 +1058,30 @@ const uint src01 = uint(bytes_shuf_lane(baseLane, int(r0)))
     | (uint(bytes_shuf_lane(baseLane, int(r1))) << 16);
 const uint wrow0 = uint(nb0 + fm);
 const uint rowDelta = uint(nb1 - nb0);
-const uint sbDelta = rowDelta * uint(NSB * 12);
-const uint sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2);
+const uint sbDelta = TILE
+    ? ((uint(nb1) >> 3) - (uint(nb0) >> 3)) * uint(NSB * 96)
+    : rowDelta * uint(NSB * 12);
+const uint sbBase = TILE
+    ? (uint(nb0) >> 3) * uint(NSB * 96)
+    : (wrow0 * uint(NSB * 12) + uint(sub * 2));
 const uint cOff = 8u - uint(sub);
 threadgroup float buf[SK * 128];
 simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 if (ks < NSB) {
-    const uint sbInit = sbBase + uint(ks) * 12u;
-    uint2 s0 = *((const device uint2*)(packed + sbInit));
-    uint c0 = packed[sbInit + cOff];
-    uint2 s1 = *((const device uint2*)(packed + sbInit + sbDelta));
-    uint c1 = packed[sbInit + sbDelta + cOff];
+    uint2 s0, s1; uint c0, c1;
+    if constexpr (TILE) {
+        const device uint* tp0 = packed + sbBase + uint(ks) * 96u;
+        const device uint* tp1 = tp0 + sbDelta;
+        s0 = ((const device uint2*)tp0)[lane]; c0 = tp0[64u + lane];
+        s1 = ((const device uint2*)tp1)[lane]; c1 = tp1[64u + lane];
+    } else {
+        const uint sbInit = sbBase + uint(ks) * 12u;
+        s0 = *((const device uint2*)(packed + sbInit));
+        c0 = packed[sbInit + cOff];
+        s1 = *((const device uint2*)(packed + sbInit + sbDelta));
+        c1 = packed[sbInit + sbDelta + cOff];
+    }
     if constexpr (SHUF) {
         #pragma clang loop unroll(disable)
         for (int s = ks; s < NSB; s += SK) {
@@ -1067,9 +1091,16 @@ if (ks < NSB) {
             uint2 ns0, ns1; uint nc0 = 0u, nc1 = 0u;
             const int sn = s + SK;
             if (sn < NSB) {
-                const uint sbn = sbBase + uint(sn) * 12u;
-                ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
-                ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
+                if constexpr (TILE) {
+                    const device uint* tp0 = packed + sbBase + uint(sn) * 96u;
+                    const device uint* tp1 = tp0 + sbDelta;
+                    ns0 = ((const device uint2*)tp0)[lane]; nc0 = tp0[64u + lane];
+                    ns1 = ((const device uint2*)tp1)[lane]; nc1 = tp1[64u + lane];
+                } else {
+                    const uint sbn = sbBase + uint(sn) * 12u;
+                    ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
+                    ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
+                }
             }
             const uint2 g2 = as_type<uint2>(bfloat4(
                 bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))), bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
@@ -1092,9 +1123,16 @@ if (ks < NSB) {
             uint2 ns0, ns1; uint nc0 = 0u, nc1 = 0u;
             const int sn = s + SK;
             if (sn < NSB) {
-                const uint sbn = sbBase + uint(sn) * 12u;
-                ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
-                ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
+                if constexpr (TILE) {
+                    const device uint* tp0 = packed + sbBase + uint(sn) * 96u;
+                    const device uint* tp1 = tp0 + sbDelta;
+                    ns0 = ((const device uint2*)tp0)[lane]; nc0 = tp0[64u + lane];
+                    ns1 = ((const device uint2*)tp1)[lane]; nc1 = tp1[64u + lane];
+                } else {
+                    const uint sbn = sbBase + uint(sn) * 12u;
+                    ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
+                    ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
+                }
             }
             const bfloat4 ub = bfloat4(
                 bfloat(float(a0.x) * ink2_sigmoid(float(g0.x))), bfloat(float(a0.y) * ink2_sigmoid(float(g0.y))),
@@ -1156,7 +1194,11 @@ const uint p0Base = r0 * uint(PNTOT) + uint(GO) + xoff, p1Base = r1 * uint(PNTOT
 const uint src01 = uint(bytes_shuf_lane(baseLane, int(r0)))
     | (uint(bytes_shuf_lane(baseLane, int(r1))) << 16);
 const uint wrow0 = uint(first0 + fm);
-const uint sbDelta = uint(8 * NSB * 12), sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2), cOff = 8u - uint(sub);
+const uint sbDelta = TILE ? uint(NSB * 96) : uint(8 * NSB * 12);
+const uint sbBase = TILE
+    ? (uint(first0) >> 3) * uint(NSB * 96)
+    : (wrow0 * uint(NSB * 12) + uint(sub * 2));
+const uint cOff = 8u - uint(sub);
 threadgroup float buf[SK * 64 * NR];
 if constexpr (NR == 3) {
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -1164,14 +1206,28 @@ if constexpr (NR == 3) {
     simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     #pragma clang loop unroll(disable)
     for (int s = ks; s < NSB; s += SK) {
-        const uint sb0 = sbBase + uint(s) * 12u;
-        uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
-        uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
+        uint2 s0, s1; uint c0, c1;
+        if constexpr (TILE) {
+            const device uint* tp0 = packed + sbBase + uint(s) * 96u;
+            const device uint* tp1 = tp0 + sbDelta;
+            s0 = ((const device uint2*)tp0)[lane]; c0 = tp0[64u + lane];
+            s1 = ((const device uint2*)tp1)[lane]; c1 = tp1[64u + lane];
+        } else {
+            const uint sb0 = sbBase + uint(s) * 12u;
+            s0 = *((const device uint2*)(packed + sb0)); c0 = packed[sb0 + cOff];
+            s1 = *((const device uint2*)(packed + sb0 + sbDelta)); c1 = packed[sb0 + sbDelta + cOff];
+        }
         bfloat4 ub, vb;
         bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
         const int k0 = s * 32 + sub * 8;
         bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
-        s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
+        if constexpr (TILE) {
+            const device uint* tp2 = packed + sbBase + uint(s) * 96u + 2u * sbDelta;
+            s0 = ((const device uint2*)tp2)[lane]; c0 = tp2[64u + lane];
+        } else {
+            const uint sb0 = sbBase + uint(s) * 12u;
+            s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
+        }
         bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
         bytes_decode_mma_4x_bf16(acc2, s0, c0, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
     }
@@ -1181,17 +1237,30 @@ if constexpr (NR == 3) {
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     if (ks < NSB) {
-        const uint sbInit = sbBase + uint(ks) * 12u;
-        uint2 s0 = *((const device uint2*)(packed + sbInit)); uint c0 = packed[sbInit + cOff];
-        uint2 s1 = *((const device uint2*)(packed + sbInit + sbDelta)); uint c1 = packed[sbInit + sbDelta + cOff];
+        uint2 s0, s1; uint c0, c1;
+        if constexpr (TILE) {
+            const uint o0 = sbBase + uint(ks) * 96u;
+            s0 = ((const device uint2*)(packed + o0))[lane]; c0 = packed[o0 + 64u + lane];
+            s1 = ((const device uint2*)(packed + o0 + sbDelta))[lane]; c1 = packed[o0 + sbDelta + 64u + lane];
+        } else {
+            const uint sbInit = sbBase + uint(ks) * 12u;
+            s0 = *((const device uint2*)(packed + sbInit)); c0 = packed[sbInit + cOff];
+            s1 = *((const device uint2*)(packed + sbInit + sbDelta)); c1 = packed[sbInit + sbDelta + cOff];
+        }
         #pragma clang loop unroll(disable)
         for (int s = ks; s < NSB; s += SK) {
             uint2 ns0 = uint2(0u), ns1 = uint2(0u); uint nc0 = 0u, nc1 = 0u;
             const int sn = s + SK;
             if (sn < NSB) {
-                const uint sbn = sbBase + uint(sn) * 12u;
-                ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
-                ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
+                if constexpr (TILE) {
+                    const uint on = sbBase + uint(sn) * 96u;
+                    ns0 = ((const device uint2*)(packed + on))[lane]; nc0 = packed[on + 64u + lane];
+                    ns1 = ((const device uint2*)(packed + on + sbDelta))[lane]; nc1 = packed[on + sbDelta + 64u + lane];
+                } else {
+                    const uint sbn = sbBase + uint(sn) * 12u;
+                    ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
+                    ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
+                }
             }
             bfloat4 ub, vb;
             bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
@@ -1205,8 +1274,14 @@ if constexpr (NR == 3) {
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     #pragma clang loop unroll(disable)
     for (int s = ks; s < NSB; s += SK) {
-        const uint sb0 = sbBase + uint(s) * 12u;
-        const uint2 s0 = *((const device uint2*)(packed + sb0)); const uint c0 = packed[sb0 + cOff];
+        uint2 s0; uint c0;
+        if constexpr (TILE) {
+            const device uint* tp0 = packed + sbBase + uint(s) * 96u;
+            s0 = ((const device uint2*)tp0)[lane]; c0 = tp0[64u + lane];
+        } else {
+            const uint sb0 = sbBase + uint(s) * 12u;
+            s0 = *((const device uint2*)(packed + sb0)); c0 = packed[sb0 + cOff];
+        }
         bfloat4 ub, vb;
         bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
         bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, s * 32 + sub * 8, uint(BASE), ub, vb);
@@ -1437,12 +1512,18 @@ public enum Inkling2BytesProjection {
 
     /// Tile output-group multiplier for `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR`:
     /// `1`, `2`, or `3` (default)).
+    static let oProjPostAttnNREnvSet: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR"] != nil
+    static let tileEnvSet: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CODED_TILE"] != nil
     static let oProjPostAttnNR: Int = {
         guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR"] ?? ""),
             (1 ... 3).contains(v)
         else { return 3 }
         return v
     }()
+    nonisolated(unsafe) static var oProjPostAttnTunedNR: Int? = nil
+    nonisolated(unsafe) static var oProjPostAttnTunedTile: Bool? = nil
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var codes:
@@ -1605,6 +1686,12 @@ public enum Inkling2BytesProjection {
                 }
             }
         }
+        let lmW = model.lmHead.weight
+        if lmW.dtype == .bfloat16 && lmW.ndim == 2 && lmW.dim(1) % 32 == 0
+            && lmW.dim(0) * lmW.dim(1) >= minimumSegmentedElements
+        {
+            candidates.append([lmW])
+        }
         var idx = 0
         while idx < candidates.count {
             let end = min(idx + 12, candidates.count)
@@ -1696,7 +1783,7 @@ public enum Inkling2BytesProjection {
         let nr = total >= 4096 ? 2 : 1
         let shuf = rows <= 4
         let useTile =
-            tileEnabled && nr == 2 && bank.packedTile != nil
+            tileEnabled && bank.packedTile != nil
             && sizes.allSatisfy({ $0 >= 8 && $0 % 8 == 0 })
         let tiles = sizes.map { ($0 + 8 * nr - 1) / (8 * nr) }.reduce(0, +)
         let key = LaunchKey(
@@ -1745,22 +1832,24 @@ public enum Inkling2BytesProjection {
         guard opt == .bfloat16, let bank = codedBank([weight]) else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
         let shuf = rows <= 4
+        let useTile = tileEnabled && bank.packedTile != nil && n % 8 == 0
         let tiles = (n + 15) / 16
         let key = LaunchKey(
             kind: 4, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset,
-            flags: (outType == .float32 ? 1 : 0) + (shuf ? 2 : 0))
+            flags: (outType == .float32 ? 1 : 0) + (shuf ? 2 : 0) + (useTile ? 4 : 0))
         let launch = launches.launch(key) {
             Inkling2BytesRows.outputGateSegmentedKernel.prepare(
                 template: [
                     ("OT", outType), ("N", n), ("K", k), ("SK", sk),
                     ("BASE", bank.base), ("PNTOT", pntot), ("GO", offset), ("SHUF", shuf),
+                    ("TILE", useTile),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n]], outputDTypes: [outType])
         }
         return launch([
-            attended, products, bank.packed, bank.escapes, bank.rowOffsets,
+            attended, products, useTile ? bank.packedTile! : bank.packed, bank.escapes, bank.rowOffsets,
             Inkling2Kernels.liveRowsScalar(),
         ])[0]
     }
@@ -1807,14 +1896,16 @@ public enum Inkling2BytesProjection {
         let opt = Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true)
         guard opt == .bfloat16, let bank = codedBank([weight]) else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
-        let reqNR = forceNR ?? oProjPostAttnNR
+        let reqNR = forceNR ?? oProjPostAttnTunedNR ?? oProjPostAttnNR
         let nr = reqNR == 3 && n % 24 == 0 ? 3 : (reqNR >= 2 && n % 16 == 0 ? 2 : 1)
         let shuf = rows <= 4
+        let useTile = (oProjPostAttnTunedTile ?? tileEnabled) && bank.packedTile != nil && n % 8 == 0
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
         let flags =
             nr
             | (shuf ? 4 : 0)
+            | (useTile ? 8 : 0)
             | (lc == 1 ? 16 : 0)
             | (referenceRounding ? 32 : 0)
             | (boundary ? 64 : 0)
@@ -1829,7 +1920,7 @@ public enum Inkling2BytesProjection {
                 template: [
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
-                    ("LC", lc), ("RR", referenceRounding),
+                    ("TILE", useTile), ("LC", lc), ("RR", referenceRounding),
                     ("BOUNDARY", boundary), ("CAP", capture),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
@@ -1837,7 +1928,7 @@ public enum Inkling2BytesProjection {
                 outputDTypes: [.float32, .bfloat16])
         }
         let res = launch([
-            attended, products, bank.packed, bank.escapes, bank.rowOffsets,
+            attended, products, useTile ? bank.packedTile! : bank.packed, bank.escapes, bank.rowOffsets,
             convState, convWeight, hidden, tokensParams,
             Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
         ])

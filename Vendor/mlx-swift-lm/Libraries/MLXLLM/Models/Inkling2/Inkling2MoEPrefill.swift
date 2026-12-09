@@ -104,14 +104,27 @@ enum Inkling2MoEPrefill {
     static let c1k64P8Tile = Tile(
         rows: 64, columns: 64, depth: 64, rowGroups: 2, columnGroups: 2, padding: 8,
         singleBuffered: true)
+    /// Single-buffered XOR-swizzled `c1k64_p0` tile (`64x64 k64 2x2 pad=0 SB`, `8.0 KiB` TG, 4 TG/core).
+    static let c1k64P0Tile = Tile(
+        rows: 64, columns: 64, depth: 64, rowGroups: 2, columnGroups: 2, padding: 0,
+        singleBuffered: true)
+    /// Single-buffered XOR-swizzled `c1k64_m32_p0` tile (`32x64 k64 2x2 pad=0 SB`, `8.0 KiB` TG, exact fit for 512*8/128 = 32 avg pairs/expert).
+    static let c1k64M32P0Tile = Tile(
+        rows: 32, columns: 64, depth: 64, rowGroups: 2, columnGroups: 2, padding: 0,
+        singleBuffered: true)
     /// `DARKBLOOM_INKLING2_MOE_USE_C1K64P8=0` reverts from `c1k64P8Tile` to `adaptiveTile` (default `1`).
+    static let useC1k64P8EnvSet: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_USE_C1K64P8"] != nil
     static let useC1k64P8: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_USE_C1K64P8"] != "0"
+    /// Runtime on-box autotuned prefill tile (populated during `prepare()` when no env override is set).
+    nonisolated(unsafe) static var tunedTile: Tile? = nil
 
     /// Selects the tile for a prefill call: honors `tileOverride` and
-    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `c1k64P8Tile` (if requested) or `adaptiveTile`.
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`, else picks `tunedTile`, `c1k64P8Tile`, or `adaptiveTile`.
     static func tileFor(rows: Int, topK: Int, experts: Int) -> Tile {
         if let explicit = tileOverride ?? envTile { return explicit }
+        if !useC1k64P8EnvSet, let tuned = tunedTile { return tuned }
         return useC1k64P8 ? c1k64P8Tile : adaptiveTile
     }
 
@@ -241,7 +254,8 @@ enum Inkling2MoEPrefill {
             dtype == .bfloat16, let gateUp = Bank(moe.experts.gateUp), let down = Bank(moe.experts.down)
         else { return nil }
         let (b, l, hidden) = (x.dim(0), x.dim(1), x.dim(2))
-        let (kConv, topK, bt) = (conv.kernel, moe.router.topK, 16)
+        let (kConv, topK) = (conv.kernel, moe.router.topK)
+        let bt = (32 + kConv - 1) * topK * 8 <= 16_384 ? 32 : 16
         guard b > 0, l > 0, kConv >= 2, kConv <= 8, topK <= 255, conv.weight.size == hidden * kConv,
             hidden % 4 == 0, (bt + kConv - 1) * topK * 8 <= 16_384,
             !((state as? Inkling2EngineStepState)?.capturesPositions ?? false)
@@ -256,6 +270,16 @@ enum Inkling2MoEPrefill {
             guard stored.shape == [b, kConv - 1, hidden], stored.dtype == x.dtype else { return nil }
         }
         let prev = stored ?? constants.dummy(x.dtype)
+        let engineState = state as? Inkling2EngineStepState
+        let packedAttnState: MLXArray? = {
+            guard let eng = engineState,
+                let s = eng.prefillAttentionStateForPackedSSM(slot: slot),
+                s.shape == [b, kConv - 1, hidden], s.dtype == x.dtype
+            else { return nil }
+            return s
+        }()
+        let packSSM = packedAttnState != nil
+        let attnPrev = packedAttnState ?? constants.dummy(x.dtype)
         guard [.bfloat16, .float16, .float32].contains(conv.weight.dtype) else { return nil }
         let presorted: Bool
         let indices: MLXArray
@@ -279,23 +303,30 @@ enum Inkling2MoEPrefill {
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
         let key = Key(
-            kind: 4, format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
-            n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
+            kind: 4,
+            format: (kConv << 6) | (twCode << 3) | (packSSM ? 4 : 0) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
+            n: hidden, k: b | (bt << 16), experts: l, topK: topK, rows: b * l, tile: Tile())
         let launch = launches.launch(key) {
             combinePostMLPKernel.prepare(
                 template: [
                     ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
                     ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
+                    ("PACK_SSM", packSSM),
                     ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                 ],
                 grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
-                outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
+                outputShapes: [[b, l, hidden], [b, kConv - 1, packSSM ? 2 * hidden : hidden]],
+                outputDTypes: [dtype, x.dtype])
         }
         let out = launch([
             projected, flatIndices, invOrder, w, prev, conv.weight,
-            residual.reshaped(b, l, hidden),
+            residual.reshaped(b, l, hidden), attnPrev,
         ])
-        state.setConvState(slot: slot, .postMLP, out[1], input: out[0])
+        if packSSM, let eng = engineState {
+            eng.stagePrefillPackedSSM(slot: slot, ssm: out[1], length: l)
+        } else {
+            state.setConvState(slot: slot, .postMLP, out[1], input: out[0])
+        }
         return (out[0], out[1])
     }
 
@@ -918,7 +949,7 @@ for (int n = tid * 8; n < N; n += nt * 8) {
     /// Fused prefill MoE combine + post-MLP conv + FP32 residual + next conv state (1 barrier/chunk, contiguous y).
     static let combinePostMLPKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_combine_post_mlp",
-        inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"],
+        inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res", "attnPrev"],
         outputNames: ["out", "next"],
         source: #"""
 #pragma clang fp contract(off)
@@ -1024,8 +1055,17 @@ for (int t = t0; t < tEnd; ++t) {
     win[HM - 1] = curT;
 }
 if (tEnd == L) {
-    _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
+    if constexpr (PACK_SSM) {
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < HM; ++r) {
+            const size_t dstRow = size_t(b * HM + r) * (2 * N);
+            *(device vec<T, 4>*)(next + dstRow + n) = *(const device vec<T, 4>*)(attnPrev + size_t(b * HM + r) * N + n);
+            *(device vec<T, 4>*)(next + dstRow + N + n) = win[r];
+        }
+    } else {
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
+    }
 }
 """#)
 

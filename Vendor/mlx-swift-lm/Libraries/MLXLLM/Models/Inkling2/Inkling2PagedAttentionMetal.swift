@@ -1517,11 +1517,11 @@ enum Inkling2PagedAttentionMetal {
                 const int hr = kvh * GQA + pair % GQA;
                 const float2 f = ink2::sink_factors(m[r], l[r], float(sinks[ink2::io_row<TM>(b, hr, ir, QH, L)]));
                 device T* orow = out + ((size_t)(b * L + ir) * QH + hr) * D;
+                PREFILL_GATE_DECL
                 _Pragma("clang loop unroll(full)")
                 for (int c = 0; c < NF; c++) {
                     vec<T, 4> ov;
-                    _Pragma("clang loop unroll(full)")
-                    for (int e = 0; e < 4; e++) ov[e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    PREFILL_GATE_OP
                     *reinterpret_cast<device vec<T, 4>*>(orow + c * 16 + fc.x) = ov;
                 }
             }

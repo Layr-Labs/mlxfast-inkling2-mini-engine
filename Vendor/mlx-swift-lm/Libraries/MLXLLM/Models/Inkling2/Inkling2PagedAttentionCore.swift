@@ -137,6 +137,76 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
     }
 
+    static let prefillGateFuseEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_GATE_FUSE"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Prefill attention fused with outputGate (`a * sigmoid(g)`) in `prefillBody` epilogue.
+    /// Returns `nil` if the prefill NAX kernel does not cover this call.
+    func attendPrefillGated(
+        slot: Int, cache: any CBv2AttendingLayerCache, rowOffsets: [Int],
+        _ inputs: Inkling2AttentionInputs, gateBuffer: MLXArray, gateOffset: Int, gateStride: Int
+    ) -> MLXArray? {
+        guard Self.prefillGateFuseEnabled,
+              inputs.isPrefill,
+              let paged = cache as? PagedLayerCache,
+              gateOffset % 4 == 0, gateStride % 4 == 0,
+              gateBuffer.dtype == inputs.queries.dtype
+        else { return nil }
+        let (b, l) = (inputs.queries.dim(0), inputs.queries.dim(2))
+        let width = inputs.queries.dim(1) * inputs.queries.dim(3)
+        let queries = inputs.queries.transposed(0, 2, 1, 3)
+        let keys = inputs.keys.transposed(0, 2, 1, 3)
+        let values = inputs.values.transposed(0, 2, 1, 3)
+        let sinks = inputs.sinks.transposed(0, 2, 1)
+        guard Self.kernel(
+            queries: l, prefill: true, writes: false, dtype: keys.dtype,
+            headDim: keys.dim(3), relativeWidth: inputs.relativeProjection.dim(0),
+            window: inputs.window) == .prefill
+        else { return nil }
+        let engine = paged.poolIdentity
+        var didGate = false
+        let output = paged.attendWithModelKernel(
+            keys: inputs.keys, values: inputs.values,
+            fusedWriteTokens: l,
+            bucketing: nil
+        ) { pages in
+            precondition(pages.window == inputs.window, "Inkling2 slot \(slot): window mismatch")
+            let kSel = Self.kernel(
+                queries: l, prefill: true, writes: pages.writesTokens,
+                dtype: keys.dtype, headDim: keys.dim(3),
+                relativeWidth: inputs.relativeProjection.dim(0), window: pages.window)
+            let plan = self.plan(
+                engine: engine, pages.rows, queries: l, window: pages.window,
+                scale: inputs.scale)
+            let cache: Inkling2PagedAttention.PagedKV
+            switch pages.storage {
+            case .slab(let k, let v):
+                cache = .init(keys: k, values: v, tables: pages.tables, writeFence: pages.writeFence)
+            case .segments(let segments):
+                cache = .init(segments: segments, tables: pages.tables, writeFence: pages.writeFence)
+            case .segmentBuckets(let buckets):
+                cache = .init(
+                    buckets: buckets.map {
+                        .init(segments: $0.segments, ranges: $0.ranges, items: $0.items, itemCount: $0.itemCount)
+                    }, tables: pages.tables, writeFence: pages.writeFence)
+            }
+            if kSel == .prefill { didGate = true }
+            let result = Inkling2PagedAttention.attend(
+                queries: queries, newKeys: keys, newValues: values,
+                relativeStates: inputs.relativeStates, proj: inputs.relativeProjection,
+                sinks: sinks, cache: cache, plan: plan, write: pages.writesTokens,
+                layout: .tokenMajor,
+                kernel: kSel,
+                liveRows: nil,
+                prefillGate: kSel == .prefill ? (gateBuffer, gateOffset, gateStride) : nil)
+            return (result.output, result.writeFence)
+        }
+        guard didGate else { return nil }
+        return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+    }
+
     /// Fused `attentionPrep` + `fused8Body` path for decode/verify steps (`L <= 4`, `KS == 4`).
     /// Falls back transparently to `fallback()` if any cache/segment/partition constraint applies.
     func attendFusedPrep(

@@ -345,6 +345,21 @@ final class Inkling2EngineStepState: Inkling2StepState {
         return core.attend(slot: slot, cache: caches[slot], rowOffsets: rowOffsets, inputs)
     }
 
+    func attendPrefillGated(
+        slot: Int, _ inputs: Inkling2AttentionInputs,
+        gateBuffer: MLXArray, gateOffset: Int, gateStride: Int
+    ) -> MLXArray? {
+        guard !hasCustomPositionIds, let kernelCore = core as? Inkling2KernelAttentionCore else {
+            return nil
+        }
+        guard let out = kernelCore.attendPrefillGated(
+            slot: slot, cache: caches[slot], rowOffsets: rowOffsets,
+            inputs, gateBuffer: gateBuffer, gateOffset: gateOffset, gateStride: gateStride)
+        else { return nil }
+        pendingFlushSlots.append(slot)
+        return out
+    }
+
     func attendFusedPrep(
         slot: Int, batch: Int, queries: Int, queryHeads: Int, kvHeads: Int, headDim: Int,
         window: Int?, scale: Float, relativeProjection: MLXArray,
@@ -704,7 +719,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let prefillCommandBufferOperationsKey = "DARKBLOOM_INKLING2_PREFILL_CB_OPS"
     static let prefillCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey], let v = Int(raw) else { return nil }
+        guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey], let v = Int(raw) else { return 400 }
         return v > 0 ? v : nil
     }()
 

@@ -227,6 +227,11 @@ final class Inkling2Attention: Module {
     /// (`Inkling2RowExact.matmul`, at most five rows) runs MLX's multi-vector
     /// gemv, whose per-column K reduction does not depend on the matrix height
     /// (Inkling2ConcatenatedProjectionTests checks this per device).
+    private static let qkvPad128: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_QKV_PAD128"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     func prepareDecodeProjections() {
         _decodeProjections.clear()
         guard Inkling2Fused.concatenatedProjections else { return }
@@ -258,6 +263,14 @@ final class Inkling2Attention: Module {
                 return fused[start ..< start + n]
             }
         }
+        func pad128(_ w: MLXArray) -> MLXArray {
+            guard Self.qkvPad128 else { return w }
+            let n = w.dim(0)
+            let rem = n & 127
+            guard rem != 0 else { return w }
+            let padRows = 128 - rem
+            return concatenated([w, MLXArray.zeros([padRows, w.dim(1)], dtype: w.dtype)], axis: 0)
+        }
         let queryWeights = [
             queryProjection.weight, relativeLinear.weight, sinkProjection.weight,
             outputGate.weight,
@@ -265,10 +278,10 @@ final class Inkling2Attention: Module {
         let queryRows = queryWeights.map { $0.dim(0) }.reduce(0, +)
         var views: [String: Linear] = [:]
         if isFull {
-            let query = concatenated(queryWeights, axis: 0)
-            let key = concatenated([keyProjection.weight, dynamic[0].weightProjection], axis: 0)
-            let value = concatenated(
-                [valueProjection.weight, dynamic[1].weightProjection], axis: 0)
+            let query = pad128(concatenated(queryWeights, axis: 0))
+            let key = pad128(concatenated([keyProjection.weight, dynamic[0].weightProjection], axis: 0))
+            let value = pad128(concatenated(
+                [valueProjection.weight, dynamic[1].weightProjection], axis: 0))
             eval(query, key, value)
             let q = rows(query, queryWeights.map { $0.dim(0) })
             let k = rows(key, [keyProjection.weight.dim(0), dynamic[0].weightProjection.dim(0)])
@@ -287,7 +300,7 @@ final class Inkling2Attention: Module {
             _decodeProjections.value = value
         } else {
             let all = queryWeights + [keyProjection.weight, valueProjection.weight]
-            let shared = concatenated(all, axis: 0)
+            let shared = pad128(concatenated(all, axis: 0))
             eval(shared)
             let parts = rows(shared, all.map { $0.dim(0) })
             views = [
@@ -296,7 +309,7 @@ final class Inkling2Attention: Module {
                 "wk_dv": Linear(weight: parts[4]), "wv_dv": Linear(weight: parts[5]),
             ]
             _decodeProjections.shared = shared
-            _decodeProjections.query = shared[0 ..< queryRows]
+            _decodeProjections.query = pad128(shared[0 ..< queryRows])
         }
         let buffers = _decodeProjections
         let saved = (buffers.shared, buffers.query, buffers.key, buffers.value)
@@ -446,13 +459,21 @@ final class Inkling2Attention: Module {
             ).transposed(0, 2, 1, 3)
             : relativeStates
 
-        let attended = state.attend(
-            slot: slot,
-            Inkling2AttentionInputs(
-                queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
-                relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
-                sinks: sinks, positions: state.positions, window: window, scale: scale,
-                isPrefill: Inkling2PrefillStep.active))
+        let attnInputs = Inkling2AttentionInputs(
+            queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
+            relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
+            sinks: sinks, positions: state.positions, window: window, scale: scale,
+            isPrefill: Inkling2PrefillStep.active)
+        if Inkling2PrefillStep.active, Inkling2StageFusion.active,
+            let eng = state as? Inkling2EngineStepState,
+            let gb = products?.gateBuffer,
+            let gated = eng.attendPrefillGated(
+                slot: slot, attnInputs, gateBuffer: gb,
+                gateOffset: products!.gateOffset, gateStride: gb.dim(gb.ndim - 1))
+        {
+            return project(outputProjection, gated)
+        }
+        let attended = state.attend(slot: slot, attnInputs)
         let gateLogits = products?.gate ?? project(outputGate, x)
         let gated =
             Inkling2StageFusion.outputGate(attended, gate: gateLogits)
@@ -468,6 +489,8 @@ final class Inkling2Attention: Module {
         var relative: MLXArray
         var sink: MLXArray
         var gate: MLXArray
+        var gateBuffer: MLXArray? = nil
+        var gateOffset: Int = 0
         var key: MLXArray?
         var value: MLXArray?
         var keyDynamic: MLXArray?
@@ -497,24 +520,33 @@ final class Inkling2Attention: Module {
             queryProjection.weight.dim(0), relativeLinear.weight.dim(0),
             sinkProjection.weight.dim(0), outputGate.weight.dim(0),
         ]
+        let gateOff = querySizes[0] + querySizes[1] + querySizes[2]
         if let shared = buffers.shared, key === x, value === x {
+            let sharedProd = Inkling2RowExact.matmul(x, transposedWeight: shared)
             let parts = split(
-                Inkling2RowExact.matmul(x, transposedWeight: shared),
+                sharedProd,
                 querySizes + [keyProjection.weight.dim(0), valueProjection.weight.dim(0)])
             return ConcatenatedProducts(
                 query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
+                gateBuffer: sharedProd, gateOffset: gateOff,
                 key: parts[4], value: parts[5])
         }
-        let q = split(Inkling2RowExact.matmul(x, transposedWeight: queryWeight), querySizes)
-        var products = ConcatenatedProducts(query: q[0], relative: q[1], sink: q[2], gate: q[3])
+        let qProd = Inkling2RowExact.matmul(x, transposedWeight: queryWeight)
+        let q = split(qProd, querySizes)
+        var products = ConcatenatedProducts(
+            query: q[0], relative: q[1], sink: q[2], gate: q[3],
+            gateBuffer: qProd, gateOffset: gateOff)
         if let keyWeight = buffers.key, let valueWeight = buffers.value {
             let kvRows = keyProjection.weight.dim(0)
+            let kDynRows = (keyConvolution as? Inkling2DynamicShortConvolution)?.weightProjection.dim(0) ?? (keyWeight.dim(0) - kvRows)
+            let vRows = valueProjection.weight.dim(0)
+            let vDynRows = (valueConvolution as? Inkling2DynamicShortConvolution)?.weightProjection.dim(0) ?? (valueWeight.dim(0) - vRows)
             let k = Inkling2RowExact.matmul(key, transposedWeight: keyWeight)
             let v = Inkling2RowExact.matmul(value, transposedWeight: valueWeight)
             products.key = k[.ellipsis, ..<kvRows]
-            products.keyDynamic = k[.ellipsis, kvRows...]
-            products.value = v[.ellipsis, ..<valueProjection.weight.dim(0)]
-            products.valueDynamic = v[.ellipsis, valueProjection.weight.dim(0)...]
+            products.keyDynamic = k[.ellipsis, kvRows ..< (kvRows + kDynRows)]
+            products.value = v[.ellipsis, ..<vRows]
+            products.valueDynamic = v[.ellipsis, vRows ..< (vRows + vDynRows)]
         }
         return products
     }
