@@ -462,6 +462,26 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         // overwritten before they can re-enter any attendable range.
     }
 
+    /// Promote W=3 sibling branch 2 (`pos + 2` at `absoluteOffset - 1`) into `pos + 1`
+    /// (`absoluteOffset - 2`) in physical KV storage (SWA-wrap and segment-pool safe),
+    /// then retreat `absoluteOffset` by 1 via `rollback(1)`.
+    public func promoteSiblingBranch2() {
+        let srcPos = absoluteOffset - 1
+        let dstPos = absoluteOffset - 2
+        precondition(
+            dstPos >= baseOffset && srcPos > dstPos,
+            "[PagedSequenceKV] promoteSiblingBranch2 underflow (\(absoluteOffset))")
+        let (kSrc, vSrc) = gatherRange(start: srcPos, count: 1)
+        let s = pool.config.pageSize
+        let dstLogical = dstPos / s
+        let dstPage = ringPages.map { table[dstLogical % $0] } ?? table[dstLogical]
+        let dstSlot = dstPage * Int32(s) + Int32(dstPos % s)
+        pool.writeTokens(
+            group: groupKey, slots: [dstSlot],
+            keys: kSrc.squeezed(axis: 0), values: vSrc.squeezed(axis: 0))
+        rollback(1)
+    }
+
     // MARK: - Writes
 
     /// Append `keys`/`values` (`[kvHeads, n, headDim]`) at the current
