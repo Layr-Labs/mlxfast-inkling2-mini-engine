@@ -1,7 +1,8 @@
-// Wave 3A: Adaptive W=3 LoopSeer Root-Fork sibling verification carrier.
-// Propagates a device-resident `[1]` int32 flag (`0` = linear [carry, d0, d1],
-// `1` = sibling root-fork [carry, d0_top1, d0_top2]) through target attention
-// and short-convolution kernels with zero host sync and zero extra PSOs.
+// Adaptive LoopSeer Root-Fork / Mode-1 Fork-Plus-Chain sibling verification carrier.
+// Propagates a device-resident `[1]` int32 2-bit mode (`0` = linear `[t0, d0, d1, d2]`,
+// `3` = legacy root-fork at row 2 `[t0, d0_1, d0_2 (, dead)]`,
+// `1` = Mode-1 Fork-Plus-Chain at L=4 `[t0, d0_1, d1_of_d0_1, d0_2]`) through target
+// attention and short-convolution kernels with zero host sync and zero extra PSOs.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -33,6 +34,17 @@ public enum Inkling2SiblingVerify {
             return v
         }
         return 0.28
+    }()
+
+    /// Minimum `p(d0_top2)` required to upgrade `rowCount = 3 -> 4` with Mode-1 Fork-Plus-Chain
+    /// `[t0, d0_top1, d1_of_d0_top1, d0_top2]` when linear `d2` drops (`cumP_2 < T3`).
+    public static let upgradeThreshold3: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIBLING_UPGRADE_T3"],
+           let v = Float(raw), v.isFinite
+        {
+            return v
+        }
+        return 0.36
     }()
 
     /// Zero-overhead device-only `p1`-gated fork-vs-chain mode (`DARKBLOOM_INKLING2_P1_FORK=0..3`, default `1`):

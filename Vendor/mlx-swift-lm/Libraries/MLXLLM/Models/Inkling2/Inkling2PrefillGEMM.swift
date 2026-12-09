@@ -13,6 +13,8 @@ enum Inkling2PrefillGEMM {
 
     static let enabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM")
     static let fastEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM")
+    static let tensorEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_TENSOR_GEMM")
+    static let batchDown3Enabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_BATCH_DOWN3")
     static let alignNPadEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM_ALIGN_N")
     private static let logEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
     @TaskLocal static var override: Bool? = nil
@@ -43,18 +45,29 @@ enum Inkling2PrefillGEMM {
     struct FastConfig: Hashable, Sendable {
         let name: String
         let bm: Int; let bn: Int; let bk: Int; let wm: Int; let wn: Int; let swizMax: Int
+        let sm: Int; let sn: Int; let useTensor: Bool; let syncK: Int
         var threads: Int { 32 * wm * wn }
     }
 
     private static let pp64x128 = FastConfig(
-        name: "pp_64x128_2x4", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 2)
+        name: "pp_64x128_2x4", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 2, sm: 32, sn: 32, useTensor: false, syncK: 0)
     private static let pp64x64 = FastConfig(
-        name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
+        name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3, sm: 32, sn: 32, useTensor: false, syncK: 0)
     private static let pp32x128 = FastConfig(
-        name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3)
+        name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3, sm: 32, sn: 32, useTensor: false, syncK: 0)
+    private static let t64x128_2x4 = FastConfig(
+        name: "t_64x128_2x4_k64", bm: 64, bn: 128, bk: 64, wm: 2, wn: 4, swizMax: 2, sm: 32, sn: 32, useTensor: true, syncK: 4)
+    private static let t64x128_2x2 = FastConfig(
+        name: "t_64x128_2x2_k64", bm: 64, bn: 128, bk: 64, wm: 2, wn: 2, swizMax: 3, sm: 32, sn: 64, useTensor: true, syncK: 4)
+    private static let t32x128_1x4 = FastConfig(
+        name: "t_32x128_1x4_k64", bm: 32, bn: 128, bk: 64, wm: 1, wn: 4, swizMax: 3, sm: 32, sn: 32, useTensor: true, syncK: 4)
+    private static let t64x64_2x2 = FastConfig(
+        name: "t_64x64_2x2_k64", bm: 64, bn: 64, bk: 64, wm: 2, wn: 2, swizMax: 3, sm: 32, sn: 32, useTensor: true, syncK: 4)
 
-    /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
-    static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
+    /// Proven zero-spill NAX configs (both ping-pong `pp_*` and hardware `tensor_inline` `t_*`).
+    static let fastCandidates: [FastConfig] = [
+        t64x128_2x4, t64x128_2x2, t32x128_1x4, t64x64_2x2, pp32x128, pp64x64, pp64x128,
+    ]
 
     private static let envFastConfig: (forced: Bool, config: FastConfig?) = {
         let env = ProcessInfo.processInfo.environment
@@ -100,6 +113,17 @@ enum Inkling2PrefillGEMM {
         ) {
             let span = 1 << swiz
             let gx = (tilesN * span) * config.threads, gy = (tilesM + span - 1) / span
+            if config.useTensor {
+                return tensorFastKernel.prepare(
+                    template: [
+                        ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
+                        ("WM", config.wm), ("WN", config.wn), ("SM", config.sm), ("SN", config.sn),
+                        ("BK", config.bk), ("SYNC_K", config.syncK),
+                        ("ALIGN_M", m % config.bm == 0), ("ALIGN_N", n % config.bn == 0),
+                    ],
+                    grid: (gx, gy, 1), threadGroup: (config.threads, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
+            }
             return ppFastKernel.prepare(
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
@@ -131,31 +155,58 @@ enum Inkling2PrefillGEMM {
         private func verifyAndWarm(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
             let n = w.dim(0), k = w.dim(1), max512 = max(512, n)
             let benchM = (k < 3 * max512) ? 512 : m
-            let candidate: FastConfig? = Inkling2PrefillGEMM.envFastConfig.forced
-                ? Inkling2PrefillGEMM.envFastConfig.config
-                : Inkling2PrefillGEMM.pp32x128
-            guard let cfg = candidate, k % cfg.bk == 0 else { return nil }
+            if Inkling2PrefillGEMM.envFastConfig.forced {
+                guard let cfg = Inkling2PrefillGEMM.envFastConfig.config, k % cfg.bk == 0 else { return nil }
+                let xSynth = sin((MLXArray(0 ..< (benchM * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
+                    .asType(dtype).reshaped(benchM, k)
+                eval(xSynth, w)
+                eval(Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: cfg))
+                Memory.clearCache()
+                return cfg
+            }
+            let candidates: [FastConfig] = (Inkling2PrefillGEMM.tensorEnabled && k % 64 == 0)
+                ? [Inkling2PrefillGEMM.t64x128_2x4, Inkling2PrefillGEMM.t32x128_1x4,
+                   Inkling2PrefillGEMM.t64x64_2x2, Inkling2PrefillGEMM.pp32x128]
+                : [Inkling2PrefillGEMM.pp32x128]
             let xSynth = sin((MLXArray(0 ..< (benchM * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
                 .asType(dtype).reshaped(benchM, k)
             eval(xSynth, w)
-            let out = Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: cfg)
-            let ok: Bool
-            if Inkling2PrefillGEMM.envFastConfig.forced {
-                eval(out); ok = true
-            } else {
-                let maxBM = max(benchM, n)
-                // Batch=2 bypasses MLX's batch_size==1 split-K heuristic so parity verifies exact linear-K NAX.
-                let ref = (maxBM <= 1024 && k > 2 * maxBM)
-                    ? MLX.matmul(stacked([xSynth, xSynth], axis: 0), w.T)[0]
-                    : MLX.matmul(xSynth, w.T)
-                eval(out, ref)
-                ok = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
+            let maxBM = max(benchM, n)
+            // Batch=2 bypasses MLX's batch_size==1 split-K heuristic so parity verifies exact linear-K NAX.
+            let ref = (maxBM <= 1024 && k > 2 * maxBM)
+                ? MLX.matmul(stacked([xSynth, xSynth], axis: 0), w.T)[0]
+                : MLX.matmul(xSynth, w.T)
+            eval(ref)
+            let refU16 = ref.view(dtype: .uint16)
+            var bestCfg: FastConfig? = nil
+            var bestTime = Double.infinity
+            for cfg in candidates where k % cfg.bk == 0 {
+                let out = Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: cfg)
+                eval(out)
+                let ok = (out.view(dtype: .uint16) .== refU16).all().item(Bool.self)
+                guard ok else { continue }
+                if candidates.count == 1 {
+                    bestCfg = cfg
+                    break
+                }
+                var times = [Double]()
+                for _ in 0 ..< 3 {
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    let y = Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: cfg)
+                    eval(y)
+                    times.append(CFAbsoluteTimeGetCurrent() - t0)
+                }
+                times.sort()
+                if times[1] < bestTime {
+                    bestTime = times[1]
+                    bestCfg = cfg
+                }
             }
             if Inkling2PrefillGEMM.logEnabled {
-                fputs("[prefill-gemm] \(benchM)x\(n)x\(k) pinned=\(ok ? cfg.name : "mlx") parity=\(ok ? "ok" : "fallback")\n", stderr)
+                fputs("[prefill-gemm] \(benchM)x\(n)x\(k) chosen=\(bestCfg?.name ?? "mlx")\n", stderr)
             }
             Memory.clearCache()
-            return ok ? cfg : nil
+            return bestCfg
         }
     }
 
@@ -186,6 +237,119 @@ enum Inkling2PrefillGEMM {
             .reshaped(Array(shape.dropLast()) + [n])
     }
 
+    // MARK: - Batched 3-Down-Proj (`steel_gemm_thin_nax` KS=4, 96 TGs vs 3x32 TGs)
+
+    private struct Down3Key: Hashable {
+        let m: Int; let n: Int; let k: Int; let dtype: DType
+    }
+
+    private final class Down3Cache: @unchecked Sendable {
+        struct ShapeKey: Hashable { let n: Int; let k: Int; let dtype: DType }
+        private let lock = NSLock()
+        private var resolved: [ShapeKey: Bool] = [:]
+        private var launches: [Down3Key: MLXFast.MLXFastKernel.Launch] = [:]
+        func allowed(_ key: ShapeKey, _ verify: () -> Bool) -> Bool {
+            if let hit = lock.withLock({ resolved[key] }) { return hit }
+            let ok = verify()
+            return lock.withLock {
+                if let existing = resolved[key] { return existing }
+                resolved[key] = ok
+                return ok
+            }
+        }
+        func launch(_ key: Down3Key, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
+            lock.withLock {
+                if let hit = launches[key] { return hit }
+                if launches.count >= 1024 { launches.removeAll() }
+                let built = make(); launches[key] = built; return built
+            }
+        }
+    }
+
+    private static let down3Cache = Down3Cache()
+
+    private static func runBatchedDown3(
+        _ x0: MLXArray, _ x1: MLXArray, _ x2: MLXArray,
+        w0: MLXArray, w1: MLXArray, w2: MLXArray
+    ) -> (MLXArray, MLXArray, MLXArray) {
+        let m = x0.dim(0), k = x0.dim(1), n = w0.dim(0)
+        let launch = down3Cache.launch(Down3Key(m: m, n: n, k: k, dtype: x0.dtype)) {
+            let tm = (m + 31) / 32, tn = (n + 31) / 32
+            return batchedDown3Kernel.prepare(
+                template: [
+                    ("T", x0.dtype), ("N", n), ("K", k),
+                    ("ALIGN_M", m % 32 == 0), ("ALIGN_N", n % 32 == 0),
+                ],
+                grid: (3 * tm * tn * 128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[m, n], [m, n], [m, n]],
+                outputDTypes: [x0.dtype, x0.dtype, x0.dtype])
+        }
+        let ys = launch([x0, x1, x2, w0, w1, w2])
+        return (ys[0], ys[1], ys[2])
+    }
+
+    private static func down3Allowed(w0: MLXArray, w1: MLXArray, w2: MLXArray) -> Bool {
+        guard batchDown3Enabled, fastActive, w0.ndim == 2, w1.shape == w0.shape, w2.shape == w0.shape,
+            w0.dtype == .bfloat16 || w0.dtype == .float16, w1.dtype == w0.dtype, w2.dtype == w0.dtype
+        else { return false }
+        let n = w0.dim(0), k = w0.dim(1)
+        guard n >= 32, n <= 128, k >= 256, k % 64 == 0 else { return false }
+        return down3Cache.allowed(Down3Cache.ShapeKey(n: n, k: k, dtype: w0.dtype)) {
+            let m = 512
+            let x0 = sin((MLXArray(0 ..< (m * k)).asType(.float32) * Float(0.0013)) - Float(0.3))
+                .asType(w0.dtype).reshaped(m, k)
+            let x1 = cos((MLXArray(0 ..< (m * k)).asType(.float32) * Float(0.0017)) + Float(0.2))
+                .asType(w0.dtype).reshaped(m, k)
+            let x2 = sin((MLXArray(0 ..< (m * k)).asType(.float32) * Float(0.0019)) + Float(0.5))
+                .asType(w0.dtype).reshaped(m, k)
+            eval(x0, x1, x2, w0, w1, w2)
+            let (r0, r1, r2) = (MLX.matmul(x0, w0.T), MLX.matmul(x1, w1.T), MLX.matmul(x2, w2.T))
+            let (o0, o1, o2) = runBatchedDown3(x0, x1, x2, w0: w0, w1: w1, w2: w2)
+            eval(r0, r1, r2, o0, o1, o2)
+            let exact = (o0.view(dtype: .uint16) .== r0.view(dtype: .uint16)).all().item(Bool.self)
+                && (o1.view(dtype: .uint16) .== r1.view(dtype: .uint16)).all().item(Bool.self)
+                && (o2.view(dtype: .uint16) .== r2.view(dtype: .uint16)).all().item(Bool.self)
+            var faster = false
+            if exact {
+                var tRef = [Double](), tNew = [Double]()
+                for _ in 0 ..< 3 {
+                    let s0 = CFAbsoluteTimeGetCurrent()
+                    let a0 = MLX.matmul(x0, w0.T), a1 = MLX.matmul(x1, w1.T), a2 = MLX.matmul(x2, w2.T)
+                    eval(a0, a1, a2)
+                    tRef.append(CFAbsoluteTimeGetCurrent() - s0)
+                    let s1 = CFAbsoluteTimeGetCurrent()
+                    let (b0, b1, b2) = runBatchedDown3(x0, x1, x2, w0: w0, w1: w1, w2: w2)
+                    eval(b0, b1, b2)
+                    tNew.append(CFAbsoluteTimeGetCurrent() - s1)
+                }
+                tRef.sort(); tNew.sort()
+                faster = tNew[1] < tRef[1]
+            }
+            Memory.clearCache()
+            return exact && faster
+        }
+    }
+
+    static func warmBatchedDown3(w0: MLXArray, w1: MLXArray, w2: MLXArray) {
+        _ = down3Allowed(w0: w0, w1: w1, w2: w2)
+    }
+
+    static func batchedDown3(
+        _ x0: MLXArray, _ x1: MLXArray, _ x2: MLXArray,
+        w0: MLXArray, w1: MLXArray, w2: MLXArray
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard x0.ndim >= 2, x1.shape == x0.shape, x2.shape == x0.shape,
+            x0.dtype == w0.dtype, x1.dtype == w0.dtype, x2.dtype == w0.dtype
+        else { return nil }
+        let shape = x0.shape, k = shape.last!, rows = x0.size / max(k, 1), n = w0.dim(0)
+        guard rows >= 32, k == w0.dim(1), down3Allowed(w0: w0, w1: w1, w2: w2) else { return nil }
+        let (y0, y1, y2) = runBatchedDown3(
+            x0.reshaped(rows, k), x1.reshaped(rows, k), x2.reshaped(rows, k),
+            w0: w0, w1: w1, w2: w2)
+        let outShape = Array(shape.dropLast()) + [n]
+        return (y0.reshaped(outShape), y1.reshaped(outShape), y2.reshaped(outShape))
+    }
+
     // MARK: - Kernel
 
     private static let ppFastKernel = MLXFast.metalKernel(
@@ -204,11 +368,12 @@ const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
 const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
 const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
 const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
-const device T* bp = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
-const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
-const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
-const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
-const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+const bool fullN = ALIGN_N || (c0 + 31 < N);
+const device T* bp = fullN ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+const int bo0 = fullN ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+const int bo1 = fullN ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+const int bo2 = fullN ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+const int bo3 = fullN ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
 vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
 vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
 dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
@@ -238,6 +403,181 @@ dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
 dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
 """#,
         header: header, ensureRowContiguous: true)
+
+    private static let tensorHeader = #"""
+#include <metal_tensor>
+#include <metal_cooperative_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+"""#
+
+    private static let tensorFastKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_tensor_nax",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+using extents_t = metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>;
+using strides_t = metal::array<int, 2>;
+using tensor_t  = metal::tensor<device T, extents_t, metal::tensor_inline>;
+
+const uint sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ)
+    + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ)
+    : int(threadgroup_position_in_grid.x);
+const int bm0 = ty * (WM * SM), bn0 = tx * (WN * SN);
+if (bm0 >= M || bn0 >= N) return;
+const int r0 = bm0 + (int(sg) / WN) * SM;
+const int c0 = bn0 + (int(sg) % WN) * SN;
+if constexpr (!ALIGN_M || !ALIGN_N) {
+    if (r0 >= M || c0 >= N) return;
+}
+const bool inside = (ALIGN_M || r0 + SM <= M) && (ALIGN_N || c0 + SN <= N);
+const int rows = inside ? SM : min(SM, M - r0);
+const int cols = inside ? SN : min(SN, N - c0);
+
+const device T* xp = x + size_t(r0) * K;
+const device T* wp = w + size_t(c0) * K;
+device T* yp = y + size_t(r0) * N + c0;
+
+tensor_t tA(const_cast<device T*>(xp), extents_t(K, rows), strides_t{1, K});
+tensor_t tB(const_cast<device T*>(wp), extents_t(K, cols), strides_t{1, K});
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    SM, SN, BK, false, true, true,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+
+using sA0_t = metal::remove_addrspace_t<decltype(tA.template slice<BK, SM>(0, 0))>;
+using sB0_t = metal::remove_addrspace_t<decltype(tB.template slice<BK, SN>(0, 0))>;
+auto cT = op.template get_destination_cooperative_tensor<sA0_t, sB0_t, float>();
+#pragma clang loop unroll(full)
+for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+if (inside) {
+    #pragma clang loop unroll(disable)
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        if constexpr (SYNC_K > 0 && ALIGN_M && ALIGN_N && (WM * WN > 1)) {
+            if (((k0 / BK) & (SYNC_K - 1)) == 0) threadgroup_barrier(mem_flags::mem_none);
+        }
+        auto sA = tA.template slice<BK, SM>(k0, 0);
+        auto sB = tB.template slice<BK, SN>(k0, 0);
+        op.run(sA, sB, cT);
+    }
+} else {
+    #pragma clang loop unroll(disable)
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        tensor_t vA(const_cast<device T*>(xp + k0), extents_t(BK, rows), strides_t{1, K});
+        tensor_t vB(const_cast<device T*>(wp + k0), extents_t(BK, cols), strides_t{1, K});
+        op.run(vA, vB, cT);
+    }
+}
+
+auto cOut = op.template get_destination_cooperative_tensor<sA0_t, sB0_t, T>();
+#pragma clang loop unroll(full)
+for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cOut[i] = static_cast<T>(cT[i]);
+tensor_t tD(yp, extents_t(cols, rows), strides_t{1, N});
+if (inside) {
+    auto dSlice = tD.template slice<SN, SM>(0, 0);
+    cOut.store(dSlice);
+} else {
+    cOut.store(tD);
+}
+"""#,
+        header: tensorHeader, ensureRowContiguous: true)
+
+    private static let batchedDown3Kernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_batched_down3_nax",
+        inputNames: ["x0", "x1", "x2", "w0", "w1", "w2"],
+        outputNames: ["y0", "y1", "y2"],
+        source: #"""
+using extents_t = metal::dextents<int, 2>;
+using strides_t = metal::array<int, 2>;
+using tensor_t  = metal::tensor<device T, extents_t, metal::tensor_inline>;
+using tg_tensor_t = metal::tensor<threadgroup float, extents_t, metal::tensor_inline>;
+
+constexpr int TSM = 32, TSN = 32, BK = 64, KS = 4;
+const int M = int(x0_shape[0]);
+const int tiles_m = (M + TSM - 1) / TSM;
+const int raw_tg = int(threadgroup_position_in_grid.x);
+const int q = raw_tg % 3;
+const int tgp = raw_tg / 3;
+const int tile_m = tgp % tiles_m;
+const int tile_n = tgp / tiles_m;
+const int k_group = int(simdgroup_index_in_threadgroup);
+
+int m_off = tile_m * TSM;
+int n_off = tile_n * TSN;
+const bool active = (ALIGN_M || m_off < M) && (ALIGN_N || n_off < N);
+if (!ALIGN_M && m_off + TSM > M && M >= TSM) m_off = M - TSM;
+if (!ALIGN_N && n_off + TSN > N && N >= TSN) n_off = N - TSN;
+const bool inside = (ALIGN_M || m_off + TSM <= M) && (ALIGN_N || n_off + TSN <= N);
+const int rows = active ? (M - m_off) : 0;
+const int cols = active ? (N - n_off) : 0;
+
+const device T* A = ((q == 0) ? x0 : ((q == 1) ? x1 : x2)) + size_t(m_off) * K;
+const device T* B = ((q == 0) ? w0 : ((q == 1) ? w1 : w2)) + size_t(n_off) * K;
+device T* D = ((q == 0) ? y0 : ((q == 1) ? y1 : y2)) + size_t(m_off) * N + n_off;
+
+tensor_t tA(const_cast<device T*>(A), extents_t(K, rows), strides_t{1, K});
+tensor_t tB(const_cast<device T*>(B), extents_t(K, cols), strides_t{1, K});
+
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    TSM, TSN, BK, false, true, true,
+    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+
+using a0_t = metal::remove_addrspace_t<decltype(tA.template slice<BK, TSM>(0, 0))>;
+using b0_t = metal::remove_addrspace_t<decltype(tB.template slice<BK, TSN>(0, 0))>;
+auto Dacc = op.template get_destination_cooperative_tensor<a0_t, b0_t, float>();
+#pragma clang loop unroll(full)
+for (ushort i = 0; i < Dacc.get_capacity(); ++i) if (Dacc.is_valid_element(i)) Dacc[i] = 0.0f;
+auto Areg = op.template get_left_input_cooperative_tensor<T, T, float>();
+
+const int k_iters = (K / BK + KS - 1) / KS;
+#pragma clang loop unroll(disable)
+for (int it = 0; it < k_iters; ++it) {
+    if ((it & 3) == 0) threadgroup_barrier(mem_flags::mem_none);
+    const int k = (it * KS + k_group) * BK;
+    if (!active || k >= K) continue;
+    if (inside) {
+        auto a = tA.template slice<BK, TSM>(k, 0);
+        Areg.load(a);
+        auto b = tB.template slice<BK, TSN>(k, 0);
+        op.run(Areg, b, Dacc);
+    } else {
+        tensor_t vA(const_cast<device T*>(A + k), extents_t(BK, min(TSM, rows)), strides_t{1, K});
+        tensor_t vB(const_cast<device T*>(B + k), extents_t(BK, min(TSN, cols)), strides_t{1, K});
+        op.run(vA, vB, Dacc);
+    }
+}
+
+threadgroup float partials[(KS - 1) * TSM * TSN];
+if (active && k_group > 0) {
+    tg_tensor_t tP(partials + (k_group - 1) * TSM * TSN, extents_t(TSN, TSM), strides_t{1, TSN});
+    Dacc.store(tP);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (active && k_group == 0) {
+    for (int g = 0; g < KS - 1; ++g) {
+        tg_tensor_t tP(partials + g * TSM * TSN, extents_t(TSN, TSM), strides_t{1, TSN});
+        auto part = op.template get_destination_cooperative_tensor<a0_t, b0_t, float>();
+        part.load(tP);
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < Dacc.get_capacity(); ++i) if (Dacc.is_valid_element(i)) Dacc[i] += part[i];
+    }
+    auto Dout = op.template get_destination_cooperative_tensor<a0_t, b0_t, T>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < Dacc.get_capacity(); ++i) if (Dacc.is_valid_element(i)) Dout[i] = static_cast<T>(Dacc[i]);
+    tensor_t tD(D, extents_t(min(TSN, cols), min(TSM, rows)), strides_t{1, N});
+    if (inside) {
+        auto dSlice = tD.template slice<TSN, TSM>(0, 0);
+        Dout.store(dSlice);
+    } else {
+        Dout.store(tD);
+    }
+}
+"""#,
+        header: tensorHeader, ensureRowContiguous: true)
 
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""

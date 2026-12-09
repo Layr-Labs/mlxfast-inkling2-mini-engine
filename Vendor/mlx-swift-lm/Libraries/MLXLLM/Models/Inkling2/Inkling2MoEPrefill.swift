@@ -64,6 +64,23 @@ enum Inkling2MoEPrefill {
     static let regNaxMode: Int = {
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_REGNAX_MODE"] ?? "") ?? 0
     }()
+    /// `DARKBLOOM_INKLING2_MOE_REGNAX_DUAL32=0` restores the 2-TG `2x2` split for `cnt > 32`.
+    /// On (default): single `1x4` TG runs dual-32 (`M0 = 64`) reusing each dequantized `wCT` tile
+    /// across both 32-row blocks (2x fewer weight DRAM reads & dequants on `33..64`-token experts).
+    static let regNaxDual32Enabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_REGNAX_DUAL32")
+    private static let regNaxDual32Forced: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_REGNAX_DUAL32"] != nil
+    private final class Dual32Resolver: @unchecked Sendable {
+        private let lock = NSLock()
+        private var nv: Bool = Inkling2MoEPrefill.regNaxDual32Enabled
+        private var mx: Bool = Inkling2MoEPrefill.regNaxDual32Enabled
+        func enabled(isMx: Bool) -> Bool { lock.withLock { isMx ? mx : nv } }
+        func set(isMx: Bool, value: Bool) { lock.withLock { if isMx { mx = value } else { nv = value } } }
+    }
+    private static let dual32Resolver = Dual32Resolver()
+    private static func regNaxDual32Active(isMx: Bool) -> Bool {
+        regNaxDual32Enabled && dual32Resolver.enabled(isMx: isMx)
+    }
 
     /// `DARKBLOOM_INKLING2_PREFILL_DEQ_FAST=0` keeps the original dequant-to-threadgroup code
     /// (`dequant8_nvfp4`, MXFP8 `store_one`). On (default): the same BF16 tile bits with fewer
@@ -507,7 +524,7 @@ enum Inkling2MoEPrefill {
             )
         ) {
             planKernel.prepare(
-                template: [("E", experts), ("BM", tile.rows), ("ADAPT", false)],
+                template: [("E", experts), ("BM", tile.rows), ("ADAPT", 0)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
                 outputDTypes: [.int32, .int32, .int32])
@@ -723,10 +740,10 @@ if (simdgroup_index_in_threadgroup == 0) {
         const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
         tot[j] = c;
         pairs += c;
-        if constexpr (ADAPT) {
+        if constexpr (ADAPT > 0) {
             for (int q = 0; q * BM < c; q++) {
                 const int rem = min(BM, c - q * BM);
-                if (rem > 32) b_cnt += 2;
+                if (rem > 32) b_cnt += (ADAPT == 2 ? 1 : 2);
                 else if (rem > 16) m_cnt += 1;
                 else s_cnt += 1;
             }
@@ -736,7 +753,7 @@ if (simdgroup_index_in_threadgroup == 0) {
     }
     int at = simd_prefix_exclusive_sum(pairs);
     int ob = simd_prefix_exclusive_sum(b_cnt);
-    if constexpr (ADAPT) {
+    if constexpr (ADAPT > 0) {
         const int tot_b = simd_sum(b_cnt);
         const int tot_m = simd_sum(m_cnt);
         int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
@@ -749,9 +766,14 @@ if (simdgroup_index_in_threadgroup == 0) {
                     const int rem = min(BM, tot[j] - q * BM);
                     const int fst = at + q * BM;
                     if (rem > 32) {
-                        *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
-                        *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
-                        ob += 2;
+                        if constexpr (ADAPT == 2) {
+                            *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 0);
+                            ob += 1;
+                        } else {
+                            *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
+                            *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
+                            ob += 2;
+                        }
                     } else if (rem > 16) {
                         *reinterpret_cast<device int4*>(tiles + om * 4) = int4(x, fst, rem, 0);
                         om += 1;
@@ -788,7 +810,7 @@ for (int i = tid; i < P; i += nt) {
     order[slot] = i;
     inv[i] = slot;
 }
-const int maxt = ADAPT ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
+const int maxt = (ADAPT == 1) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
 for (int row = ntiles + tid; row < maxt; row += nt) {
     *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
 }
@@ -1868,29 +1890,93 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         }
         let adapt = regNaxUsesAdapt
         func warmSample(_ s: Sample, fits: Set<Bool>) {
+            let isMx = s.up.0.format == .mxfp8
             let actTable = constants.activationFactors(s.gCap, s.uCap)
             let capsRaw = constants.caps(s.gCap, s.uCap)
+            if adapt && regNaxDual32Enabled && !regNaxDual32Forced
+                && s.up.0.outputs % 128 == 0 && s.dn.0.outputs % 128 == 0 && s.up.0.experts >= 112
+            {
+                // Realistic 512-tok x Top-8 (4096 pairs) mix: 40 hot (64), 24 mid (32), 48 small (16).
+                let rows = 512, topK = s.topK, pairs = rows * topK
+                var flat = [UInt32]()
+                flat.reserveCapacity(pairs)
+                for e in 0 ..< 40 { for _ in 0 ..< 64 { flat.append(UInt32(e)) } }
+                for e in 40 ..< 64 { for _ in 0 ..< 32 { flat.append(UInt32(e)) } }
+                for e in 64 ..< 112 { for _ in 0 ..< 16 { flat.append(UInt32(e)) } }
+                while flat.count < pairs { flat.append(UInt32(flat.count % s.up.0.experts)) }
+                if flat.count > pairs { flat.removeLast(flat.count - pairs) }
+                let idxArr = MLXArray(flat, [pairs])
+                let xSynth = sin((MLXArray(0 ..< (rows * s.up.0.inputs)).asType(.float32) * Float(0.0017)) - Float(0.4))
+                    .asType(.bfloat16).reshaped(rows, s.up.0.inputs)
+                eval(idxArr, xSynth)
+                func runOnce(dual: Bool) -> (MLXArray, MLXArray) {
+                    let am = dual ? 2 : 1
+                    let maxT = dual ? (pairs / 64 + min(s.up.0.experts, pairs)) : (pairs / 32 + min(s.up.0.experts, pairs))
+                    let pl = planKernel(
+                        [idxArr], template: [("E", s.up.0.experts), ("BM", 64), ("ADAPT", am)],
+                        grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                        outputShapes: [[maxT * 4], [pairs], [pairs]],
+                        outputDTypes: [.int32, .int32, .int32])
+                    let xS = runGatherX(xSynth, order: pl[1], pairs: pairs, topK: topK)
+                    let act = runRegNaxOne(
+                        xS, tiles: pl[0], bank: s.up.0, pack: s.up.1, topK: topK,
+                        pairs: pairs, maxTiles: maxT, up: true, table: true,
+                        dual32Override: dual, caps: actTable)
+                    let prj = runRegNaxOne(
+                        act, tiles: pl[0], bank: s.dn.0, pack: s.dn.1, topK: topK,
+                        pairs: pairs, maxTiles: maxT, up: false, table: false,
+                        dual32Override: dual, caps: capsRaw)
+                    return (prj, pl[2])
+                }
+                let (refP, refInv) = runOnce(dual: false)
+                let (d32P, d32Inv) = runOnce(dual: true)
+                eval(refP, refInv, d32P, d32Inv)
+                let refOrd = refP.take(refInv, axis: 0).view(dtype: .uint16)
+                let d32Ord = d32P.take(d32Inv, axis: 0).view(dtype: .uint16)
+                let exact = (refOrd .== d32Ord).all().item(Bool.self)
+                var chosen = false
+                if exact {
+                    func bench(dual: Bool) -> Double {
+                        var times = [Double]()
+                        for _ in 0 ..< 3 {
+                            let t0 = CFAbsoluteTimeGetCurrent()
+                            let (p, _) = runOnce(dual: dual)
+                            eval(p)
+                            times.append(CFAbsoluteTimeGetCurrent() - t0)
+                        }
+                        times.sort()
+                        return times[1]
+                    }
+                    let tRef = bench(dual: false)
+                    let tD32 = bench(dual: true)
+                    chosen = tD32 < tRef
+                }
+                dual32Resolver.set(isMx: isMx, value: chosen)
+                Memory.clearCache()
+            }
+            let dual32 = adapt && regNaxDual32Active(isMx: isMx)
+            let adaptMode = adapt ? (dual32 ? 2 : 1) : 0
             let dummyX = MLXArray.zeros([1, s.up.0.inputs], dtype: .bfloat16)
             let dummyIdx = MLXArray(Array(0 ..< UInt32(s.topK)), [s.topK])
             let pl = planKernel(
-                [dummyIdx], template: [("E", s.up.0.experts), ("BM", 64), ("ADAPT", adapt)],
+                [dummyIdx], template: [("E", s.up.0.experts), ("BM", 64), ("ADAPT", adaptMode)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[s.topK * 4], [s.topK], [s.topK]],
                 outputDTypes: [.int32, .int32, .int32])
             let xS = runGatherX(dummyX, order: pl[1], pairs: s.topK, topK: s.topK)
-            let mid = MLXArray.zeros([s.topK + (s.topK < 32 ? 32 : 0), s.dn.0.inputs], dtype: .bfloat16)
+            let mid = MLXArray.zeros([s.topK + (s.topK < 64 ? 64 : 0), s.dn.0.inputs], dtype: .bfloat16)
             eval(xS)
             for af in fits {
                 for useTbl in [true, false] {
                     eval(runRegNaxOne(
                         xS, tiles: pl[0], bank: s.up.0, pack: s.up.1, topK: s.topK,
                         pairs: s.topK, maxTiles: s.topK, up: true, table: useTbl,
-                        allFitOverride: af, caps: useTbl ? actTable : capsRaw))
+                        allFitOverride: af, dual32Override: dual32, caps: useTbl ? actTable : capsRaw))
                 }
                 eval(runRegNaxOne(
                     mid, tiles: pl[0], bank: s.dn.0, pack: s.dn.1, topK: s.topK,
                     pairs: s.topK, maxTiles: s.topK, up: false, table: false,
-                    allFitOverride: af, caps: capsRaw))
+                    allFitOverride: af, dual32Override: dual32, caps: capsRaw))
             }
         }
         if let s = sampleNV { warmSample(s, fits: nvFit) }
@@ -1960,7 +2046,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
 
     private static func runGatherX(_ x: MLXArray, order: MLXArray, pairs: Int, topK: Int) -> MLXArray {
         let k = x.dim(1)
-        let outRows = pairs + (pairs < 32 ? 32 : 0)
+        let outRows = pairs + (pairs < 64 ? 64 : 0)
         let tg = (k % 1152 == 0) ? 144 : 128
         let key = Key(kind: 28, format: tg, n: 0, k: k, experts: 0, topK: topK, rows: pairs, tile: Tile())
         let launch = launches.launch(key) {
@@ -1975,7 +2061,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     private static func runRegNaxOne(
         _ input: MLXArray, tiles: MLXArray, bank: Bank, pack: RegNaxBank,
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
-        allFitOverride: Bool? = nil, caps: MLXArray
+        allFitOverride: Bool? = nil, dual32Override: Bool? = nil, caps: MLXArray
     ) -> MLXArray {
         let isMx = bank.format == .mxfp8
         let cfg = regNaxConfig(up: up)
@@ -1984,21 +2070,23 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let effSgN = (effLmode == 1) ? 2 : ((nTiles % cfg.sgN == 0) ? cfg.sgN : 2)
         let effThreads = 2 * effSgN * 32
         let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
+        let dual32 = (effLmode == 1) && (dual32Override ?? regNaxDual32Active(isMx: isMx))
         let allFit = allFitOverride ?? pack.allFit
-        let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0) + (cfg.gridXY ? 64 : 0)
+        let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0) + (cfg.gridXY ? 64 : 0) + (dual32 ? 128 : 0)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4,
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
             tile: Tile(rows: 64, columns: 32, depth: isMx ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0))
         let gx = cfg.gridXY ? (nGroups * effThreads) : (maxTiles * effThreads)
         let gy = cfg.gridXY ? maxTiles : nGroups
-        let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
+        let outRows = up ? (pairs + (pairs < 64 ? 64 : 0)) : pairs
         let launch = launches.launch(key) {
             (isMx ? regNaxMXFP8Kernel : regNaxNVFP4Kernel).prepare(
                 template: [
                     ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                     ("LMODE", effLmode), ("SGN", effSgN),
                     ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
+                    ("DUAL32", dual32),
                 ],
                 grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                 outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -2014,14 +2102,17 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         upPack: RegNaxBank, dnPack: RegNaxBank, gateCap: Float, upCap: Float
     ) -> (projected: MLXArray, invOrder: MLXArray) {
         let rows = x.dim(0), pairs = rows * topK, experts = gateUp.experts, bm = 64
+        let isMx = gateUp.format == .mxfp8
         let adapt = regNaxUsesAdapt && gateUp.outputs % 128 == 0 && down.outputs % 128 == 0
-        let maximumTiles = adapt ? (pairs / 32 + min(experts, pairs)) : (pairs / bm + min(experts, pairs))
+        let dual32 = adapt && regNaxDual32Active(isMx: isMx)
+        let adaptMode = adapt ? (dual32 ? 2 : 1) : 0
+        let maximumTiles = (adapt && !dual32) ? (pairs / 32 + min(experts, pairs)) : (pairs / bm + min(experts, pairs))
         let plan = launches.launch(
-            Key(kind: adapt ? 26 : 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
+            Key(kind: adaptMode == 2 ? 27 : (adapt ? 26 : 0), format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
                 tile: Tile(rows: bm, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16))
         ) {
             planKernel.prepare(
-                template: [("E", experts), ("BM", bm), ("ADAPT", adapt)],
+                template: [("E", experts), ("BM", bm), ("ADAPT", adaptMode)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
                 outputDTypes: [.int32, .int32, .int32])
@@ -2036,7 +2127,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             xSorted, tiles: plan[0], bank: gateUp, pack: upPack,
             topK: topK, pairs: pairs, maxTiles: maximumTiles, up: true, table: useTable, caps: upCaps)
         if Inkling2Diagnostics.section != nil {
-            Inkling2Diagnostics.section?("moe-gate-up+act", [pairs < 32 ? activated[0 ..< pairs] : activated])
+            Inkling2Diagnostics.section?("moe-gate-up+act", [pairs < 64 ? activated[0 ..< pairs] : activated])
         }
         let projected = runRegNaxOne(
             activated, tiles: plan[0], bank: down, pack: dnPack,
@@ -2390,12 +2481,17 @@ const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
 const float inv = gs[expert] / 2688.0f;
 const uint total_rows = uint(x_shape[0]);
 
-auto run_shape = [&](auto tag_m0) {
+auto run_shape = [&](auto tag_m0, auto tag_dual) {
     constexpr int M0 = decltype(tag_m0)::value;
+    constexpr bool IS_DUAL = decltype(tag_dual)::value;
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
-    const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
+    const uint base_row0 = (IS_DUAL || r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
+    const uint base_row1 = IS_DUAL ? ((r_lo + 64u <= total_rows) ? (r_lo + 32u) : (total_rows - 32u)) : base_row0;
     metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
-        const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+        const_cast<device bfloat*>(x + size_t(base_row0) * uint(K)),
+        metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
+    metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX1(
+        const_cast<device bfloat*>(x + size_t(base_row1) * uint(K)),
         metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
     constexpr auto desc0 = rnax::matmul2d_descriptor(
         M0, 32, 64, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
@@ -2404,8 +2500,13 @@ auto run_shape = [&](auto tag_m0) {
     auto sX0 = tX0.template slice<64, M0>(0, 0);
     auto cT0 = op0.template get_destination_cooperative_tensor<
         rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
+    auto cT1 = op0.template get_destination_cooperative_tensor<
+        rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
     #pragma clang loop unroll(full)
-    for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+    for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) {
+        cT0[i] = 0.0f;
+        if constexpr (IS_DUAL) cT1[i] = 0.0f;
+    }
 
     ulong ch_off = nt_ch_base * 416ul;
     uint4 sc_cur = chunk_buf[ch_off + lane];
@@ -2464,13 +2565,23 @@ auto run_shape = [&](auto tag_m0) {
             rnax::dec_w_bf(hi_1 ? s23a : s23b, w1.z, w1.w, 48u, tg_lut, wCT);
             auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
             op0.run(s0, wCT, cT0);
+            if constexpr (IS_DUAL) {
+                auto s1 = tX1.template slice<64, M0>(int(kt * 64u), 0);
+                op0.run(s1, wCT, cT1);
+            }
         }
         ch_off += 416ul;
     }
-    rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+    if constexpr (IS_DUAL) {
+        rnax::store_ct<UP, TABLE, true, N>(cT0, base_row0, r_lo, r_lo + 32u, 2u, nt, inv, caps, out);
+        rnax::store_ct<UP, TABLE, true, N>(cT1, base_row1, r_lo + 32u, r_hi, 2u, nt, inv, caps, out);
+    } else {
+        rnax::store_ct<UP, TABLE, true, N>(cT0, base_row0, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+    }
 };
-if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
-else              run_shape(metal::integral_constant<int, 32>{});
+if (m_rem <= 16u)                    run_shape(metal::integral_constant<int, 16>{}, metal::integral_constant<bool, false>{});
+else if (!DUAL32 || m_rem <= 32u)    run_shape(metal::integral_constant<int, 32>{}, metal::integral_constant<bool, false>{});
+else                                 run_shape(metal::integral_constant<int, 32>{}, metal::integral_constant<bool, true>{});
 """#,
         header: activationHeader + "\n" + regNaxHeader)
 
@@ -2500,12 +2611,17 @@ constexpr uint N_CHUNKS = uint(K / 288);
 const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
 const uint total_rows = uint(x_shape[0]);
 
-auto run_shape = [&](auto tag_m0) {
+auto run_shape = [&](auto tag_m0, auto tag_dual) {
     constexpr int M0 = decltype(tag_m0)::value;
+    constexpr bool IS_DUAL = decltype(tag_dual)::value;
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
-    const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
+    const uint base_row0 = (IS_DUAL || r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
+    const uint base_row1 = IS_DUAL ? ((r_lo + 64u <= total_rows) ? (r_lo + 32u) : (total_rows - 32u)) : base_row0;
     metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
-        const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+        const_cast<device bfloat*>(x + size_t(base_row0) * uint(K)),
+        metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
+    metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX1(
+        const_cast<device bfloat*>(x + size_t(base_row1) * uint(K)),
         metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
     constexpr auto desc0 = rnax::matmul2d_descriptor(
         M0, 32, 32, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
@@ -2514,8 +2630,13 @@ auto run_shape = [&](auto tag_m0) {
     auto sX0 = tX0.template slice<32, M0>(0, 0);
     auto cT0 = op0.template get_destination_cooperative_tensor<
         rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
+    auto cT1 = op0.template get_destination_cooperative_tensor<
+        rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
     #pragma clang loop unroll(full)
-    for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+    for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) {
+        cT0[i] = 0.0f;
+        if constexpr (IS_DUAL) cT1[i] = 0.0f;
+    }
 
     ulong ch_off = nt_ch_base * 584ul;
     uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
@@ -2567,13 +2688,23 @@ auto run_shape = [&](auto tag_m0) {
             }
             auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
             op0.run(s0, wCT, cT0);
+            if constexpr (IS_DUAL) {
+                auto s1 = tX1.template slice<32, M0>(int(kt * 32u), 0);
+                op0.run(s1, wCT, cT1);
+            }
         }
         ch_off += 584ul;
     }
-    rnax::store_ct<UP, TABLE, false, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, 1.0f, caps, out);
+    if constexpr (IS_DUAL) {
+        rnax::store_ct<UP, TABLE, false, N>(cT0, base_row0, r_lo, r_lo + 32u, 2u, nt, 1.0f, caps, out);
+        rnax::store_ct<UP, TABLE, false, N>(cT1, base_row1, r_lo + 32u, r_hi, 2u, nt, 1.0f, caps, out);
+    } else {
+        rnax::store_ct<UP, TABLE, false, N>(cT0, base_row0, r_lo, r_hi, uint(M0 / 16), nt, 1.0f, caps, out);
+    }
 };
-if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
-else              run_shape(metal::integral_constant<int, 32>{});
+if (m_rem <= 16u)                    run_shape(metal::integral_constant<int, 16>{}, metal::integral_constant<bool, false>{});
+else if (!DUAL32 || m_rem <= 32u)    run_shape(metal::integral_constant<int, 32>{}, metal::integral_constant<bool, false>{});
+else                                 run_shape(metal::integral_constant<int, 32>{}, metal::integral_constant<bool, true>{});
 """#,
         header: activationHeader + "\n" + regNaxHeader)
 }
