@@ -829,6 +829,27 @@ extension EngineLoopV2 {
         guard raw > 0 else { return 0 }
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
+    static let promptCopyEnabled: Bool = {
+        let env = ProcessInfo.processInfo.environment
+        return env["DARKBLOOM_INKLING2_PROMPT_COPY"] != "0"
+            && env["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init) == nil
+            && env["DARKBLOOM_INKLING2_PL_MAX_K"].flatMap(Int.init) == nil
+    }()
+
+    /// A fixed declaration bounds the widest proposal accepted by the worker.
+    /// The pinned block drafter can use its ordinary two-token path on other rounds.
+    static func promptCopyDepth(_ driver: CBv2MTPRoundDriver) -> Int? {
+        guard promptCopyEnabled, mtpPromptLookupEnabled, mtpLookupSkipDSparkEnabled,
+            let limit = driver.config.fixedDraftTokens, (3 ... 7).contains(limit),
+            driver.drafter is any CBv2MTPExternalDraftBypassing
+        else { return nil }
+        return min(limit, CBv2PagedSpeculation.maxSpeculativeSpan - 1)
+    }
+
+    static func neuralDraftDepth(_ offered: Int, driver: CBv2MTPRoundDriver) -> Int {
+        promptCopyDepth(driver) == nil ? offered : min(2, offered)
+    }
+
     /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `8`).
     static let mtpLookupExtendMinN: Int = {
         let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
@@ -846,12 +867,12 @@ extension EngineLoopV2 {
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
-        requestID: UInt64? = nil
+        requestID: UInt64? = nil, extensionPromptCount: Int? = nil
     ) -> [Int]? {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
-        if mtpSAMLookupEnabled, minN >= 8, let rid = requestID {
+        if extensionPromptCount == nil, mtpSAMLookupEnabled, minN >= 8, let rid = requestID {
             return CBv2PromptSuffixStore.shared.lookup(
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
@@ -886,7 +907,11 @@ extension EngineLoopV2 {
                         }
                         if ok {
                             let avail = end - (start + n)
-                            let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                            let promptContainsCopy = extensionPromptCount.map {
+                                n >= 8 && start + n + maxK <= $0
+                            } ?? true
+                            let take = n >= mtpLookupExtendMinN && maxK > minK
+                                && avail >= maxK && promptContainsCopy ? maxK : minK
                             var out: [Int] = []
                             out.reserveCapacity(take)
                             for i in 0 ..< take {
@@ -1106,13 +1131,17 @@ extension EngineLoopV2 {
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             let carry = verifyRows[0].carry
         {
-            lookupProposal =
-                mtp.takePlannedLookup(
-                    id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
-                    carryToken: carry.token, k: k)
-                ?? Self.mtpPromptLookup(
-                    verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
-                    requestID: verifyRows[0].rec.id.raw)
+            let rec = verifyRows[0].rec
+            lookupProposal = mtp.takePlannedLookup(
+                id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token, k: k)
+            if lookupProposal == nil {
+                let needsPromptSource = k > 2 && Self.promptCopyDepth(mtp) != nil
+                let proposal = Self.mtpPromptLookup(
+                    rec.tokens, carry: carry.token, minK: needsPromptSource ? 2 : k, maxK: k,
+                    requestID: rec.id.raw,
+                    extensionPromptCount: needsPromptSource ? rec.request.promptTokens.count : nil)
+                if proposal?.count == k { lookupProposal = proposal }
+            }
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
@@ -1430,12 +1459,12 @@ extension EngineLoopV2 {
     /// before timed decode begins so neither extended lookup rounds nor base-depth rounds can
     /// trigger cold Metal JIT inside timed decode. Zero overhead (`0 ms`) when `EXTEND_K == 0`.
     func warmExtendKVerifyWidthIfNeeded() {
-        let extK = Self.mtpLookupExtendK
-        guard extK > 0, Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
-            nativeShutdownState == nil,
-            let mtp, mtp.drafter is any CBv2MTPExternalDraftBypassing
+        guard let mtp, Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
+            nativeShutdownState == nil, mtp.drafter is any CBv2MTPExternalDraftBypassing
         else { return }
-        let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let extK = Self.promptCopyDepth(mtp) ?? Self.mtpLookupExtendK
+        let baseDepth = Self.neuralDraftDepth(
+            mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens, driver: mtp)
         guard extK > baseDepth, baseDepth > 0,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
             recurrentModel.supportsCapturedVerifyWindow,

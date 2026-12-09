@@ -234,7 +234,8 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
-            let extK = Self.mtpLookupExtendK
+            let promptCopyDepth = Self.promptCopyDepth(mtp)
+            let extK = promptCopyDepth ?? Self.mtpLookupExtendK
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
@@ -256,7 +257,8 @@ extension EngineLoopV2 {
                         start: rec.numComputedTokens, count: 1 + extK)) ?? true,
                 let proposal = Self.mtpPromptLookup(
                     rec.tokens, carry: carry.token, minK: depth, maxK: extK,
-                    requestID: rec.id.raw)
+                    requestID: rec.id.raw,
+                    extensionPromptCount: promptCopyDepth == nil ? nil : rec.request.promptTokens.count)
             {
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
@@ -449,6 +451,9 @@ extension EngineLoopV2 {
                     verificationLimit: verificationLimit)
             }
             lower(to: adaptiveDepth, reason: "fast_adaptive")
+        }
+        if depth > 0, !decision.isExploration {
+            lower(to: Self.neuralDraftDepth(depth, driver: mtp), reason: "prompt_copy_base_depth")
         }
         if depth > 0 {
             let tailDepth: Int

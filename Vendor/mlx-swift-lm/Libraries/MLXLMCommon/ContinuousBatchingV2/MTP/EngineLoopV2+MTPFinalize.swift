@@ -130,7 +130,7 @@ extension EngineLoopV2 {
             let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter
         else { return false }
         let limit = mtp.maximumAutomaticDepth(plannedDecodeRows: batch)
-        var nextDepth = min(fixedBaseDepth, limit)
+        var nextDepth = Self.neuralDraftDepth(min(fixedBaseDepth, limit), driver: mtp)
         if mtp.usesFastAdaptiveDepth {
             nextDepth =
                 batch == 1
@@ -1347,7 +1347,8 @@ extension EngineLoopV2 {
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
-        let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let nextDraftDepth = Self.neuralDraftDepth(
+            mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens, driver: mtp)
         guard nextDraftDepth > 0 else { return }
         let roots = speculator.speculateNextRound(
             targetTokens: targetTokens,
