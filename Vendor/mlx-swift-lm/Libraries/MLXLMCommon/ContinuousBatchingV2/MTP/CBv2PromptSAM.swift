@@ -26,16 +26,21 @@ public enum CBv2MTPSiblingVerifyFlag {
     @TaskLocal public static var current: Value? = nil
 }
 
-/// Incremental per-request O(1) 8-gram Recency-Indexed Suffix Matcher.
-/// Indexes every 8-gram endpoint into a recency-ordered linked list so any `minN >= 8`
-/// longest exact suffix match (`minN ... maxN`, tie-broken by most recent occurrence)
-/// is found with 100.000% exact recall vs full backward scan in O(1) time.
+/// Incremental per-request O(1) 4-gram & 8-gram Recency-Indexed Suffix Matcher.
+/// Lazily indexes 4-gram (`minN < 8`) and 8-gram (`minN >= 8`) endpoints into recency-ordered
+/// linked lists so any `minN >= 4` longest exact suffix match (`minN ... maxN`, tie-broken by
+/// most recent occurrence) is found with 100.000% exact recall vs full backward scan in O(1) time.
 final class CBv2PromptSuffixIndex {
     private var lastOcc8: [UInt64: Int] = [:]
     private var prevOcc8: [Int] = []
-    private var indexedCount: Int = 0
-    private var firstToken: Int = -1
-    private var secondToken: Int = -1
+    private var indexedCount8: Int = 0
+    private var lastOcc4: [UInt64: Int] = [:]
+    private var prevOcc4: [Int] = []
+    private var indexedCount4: Int = 0
+    private var fp0: Int = -1
+    private var fp1: Int = -1
+    private var fp16: Int = -1
+    private var fp64: Int = -1
 
     @inline(__always)
     private static func mix64(_ x: UInt64) -> UInt64 {
@@ -43,6 +48,16 @@ final class CBv2PromptSuffixIndex {
         z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
         z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
         return z ^ (z >> 31)
+    }
+
+    @inline(__always)
+    private static func hash4(_ t0: Int, _ t1: Int, _ t2: Int, _ t3: Int) -> UInt64 {
+        var h: UInt64 = 0xcbf29ce484222325
+        h = (h ^ UInt64(bitPattern: Int64(t0))) &* 0x100000001b3
+        h = (h ^ UInt64(bitPattern: Int64(t1))) &* 0x100000001b3
+        h = (h ^ UInt64(bitPattern: Int64(t2))) &* 0x100000001b3
+        h = (h ^ UInt64(bitPattern: Int64(t3))) &* 0x100000001b3
+        return mix64(h)
     }
 
     @inline(__always)
@@ -65,27 +80,43 @@ final class CBv2PromptSuffixIndex {
     func reset() {
         lastOcc8.removeAll(keepingCapacity: true)
         prevOcc8.removeAll(keepingCapacity: true)
-        indexedCount = 0
-        firstToken = -1
-        secondToken = -1
+        indexedCount8 = 0
+        lastOcc4.removeAll(keepingCapacity: true)
+        prevOcc4.removeAll(keepingCapacity: true)
+        indexedCount4 = 0
+        fp0 = -1
+        fp1 = -1
+        fp16 = -1
+        fp64 = -1
     }
 
-    /// Incrementally index `confirmed` 8-gram endpoints up to `confirmed.count`.
-    private func sync(_ confirmed: [Int]) {
+    private func resetIfPrefixChanged(_ confirmed: [Int]) {
         let n = confirmed.count
-        if n < indexedCount
-            || (n >= 1 && indexedCount >= 1 && confirmed[0] != firstToken)
-            || (n >= 2 && indexedCount >= 2 && confirmed[1] != secondToken)
+        let maxIndexed = max(indexedCount4, indexedCount8)
+        if n < maxIndexed
+            || (n >= 1 && maxIndexed >= 1 && confirmed[0] != fp0)
+            || (n >= 2 && maxIndexed >= 2 && confirmed[1] != fp1)
+            || (n >= 17 && maxIndexed >= 17 && confirmed[16] != fp16)
+            || (n >= 65 && maxIndexed >= 65 && confirmed[64] != fp64)
         {
             reset()
         }
-        guard n > indexedCount else { return }
-        if indexedCount == 0 && n >= 1 { firstToken = confirmed[0] }
-        if indexedCount <= 1 && n >= 2 { secondToken = confirmed[1] }
+        let after = max(indexedCount4, indexedCount8)
+        if after < 1 && n >= 1 { fp0 = confirmed[0] }
+        if after < 2 && n >= 2 { fp1 = confirmed[1] }
+        if after < 17 && n >= 17 { fp16 = confirmed[16] }
+        if after < 65 && n >= 65 { fp64 = confirmed[64] }
+    }
+
+    /// Incrementally index `confirmed` 8-gram endpoints up to `confirmed.count`.
+    private func sync8(_ confirmed: [Int]) {
+        resetIfPrefixChanged(confirmed)
+        let n = confirmed.count
+        guard n > indexedCount8 else { return }
         if prevOcc8.count < n {
             prevOcc8.append(contentsOf: repeatElement(-1, count: n - prevOcc8.count))
         }
-        let startIdx = max(7, indexedCount)
+        let startIdx = max(7, indexedCount8)
         if startIdx < n {
             confirmed.withUnsafeBufferPointer { buf in
                 for i in startIdx ..< n {
@@ -97,21 +128,69 @@ final class CBv2PromptSuffixIndex {
                 }
             }
         }
-        indexedCount = n
+        indexedCount8 = n
+    }
+
+    /// Incrementally index `confirmed` 4-gram endpoints up to `confirmed.count`.
+    private func sync4(_ confirmed: [Int]) {
+        resetIfPrefixChanged(confirmed)
+        let n = confirmed.count
+        guard n > indexedCount4 else { return }
+        if prevOcc4.count < n {
+            prevOcc4.append(contentsOf: repeatElement(-1, count: n - prevOcc4.count))
+        }
+        let startIdx = max(3, indexedCount4)
+        if startIdx < n {
+            confirmed.withUnsafeBufferPointer { buf in
+                for i in startIdx ..< n {
+                    let h = Self.hash4(buf[i - 3], buf[i - 2], buf[i - 1], buf[i])
+                    prevOcc4[i] = lastOcc4[h] ?? -1
+                    lastOcc4[h] = i
+                }
+            }
+        }
+        indexedCount4 = n
+    }
+
+    static func corroboratedWidth(
+        matchLength: Int, continuation: Int, available: Int, minK: Int, maxK: Int,
+        extendMinN: Int, confirmShortThird: Bool,
+        tokenAt: (Int) -> Int, previousContinuation: (Int) -> Int?
+    ) -> Int {
+        let usualMax = min(3, maxK)
+        var take = matchLength >= extendMinN && usualMax > minK && available >= usualMax
+            ? usualMax : minK
+        guard matchLength >= 4, minK == 2, usualMax == 3, available >= 3 else { return take }
+        if take == 2, confirmShortThird, let older = previousContinuation(3),
+            (0 ..< 3).allSatisfy({ tokenAt(older + $0) == tokenAt(continuation + $0) })
+        {
+            take = 3
+        }
+        if take == 3, maxK >= 4, available >= 4, let older = previousContinuation(4) {
+            let limit = min(maxK, available, continuation - matchLength - older)
+            var agreed = 0
+            while agreed < limit, tokenAt(older + agreed) == tokenAt(continuation + agreed) {
+                agreed += 1
+            }
+            if agreed >= 4 { take = agreed }
+        }
+        return take
     }
 
     /// Find the longest exact suffix match (`minN ... maxN`, tie-broken by most recent occurrence)
     /// over `confirmed + carry` with at least `minK` following tokens.
-    /// Exact 100% recall when `minN >= 8` (every valid match must end with the exact query 8-gram).
+    /// Exact 100% recall for every `minN >= 4`.
     func lookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
-        minN: Int, maxN: Int, extendMinN: Int
+        minN: Int, maxN: Int, extendMinN: Int,
+        corroborate: Bool = false, confirmShortThird: Bool = false
     ) -> [Int]? {
         let needsCarry = confirmed.last != carry
         let confirmedCount = confirmed.count
         let end = confirmedCount + (needsCarry ? 1 : 0)
-        guard end >= minN + minK + 1, minN >= 8 else { return nil }
-        sync(confirmed)
+        guard end >= minN + minK + 1, minN >= 4, maxN >= minN else { return nil }
+        let use8 = minN >= 8
+        if use8 { sync8(confirmed) } else { sync4(confirmed) }
 
         return confirmed.withUnsafeBufferPointer { buf in
             @inline(__always)
@@ -119,51 +198,105 @@ final class CBv2PromptSuffixIndex {
                 i < confirmedCount ? buf[i] : carry
             }
 
-            let q0 = tokenAt(end - 8)
-            let q1 = tokenAt(end - 7)
-            let q2 = tokenAt(end - 6)
-            let q3 = tokenAt(end - 5)
-            let q4 = tokenAt(end - 4)
-            let q5 = tokenAt(end - 3)
-            let q6 = tokenAt(end - 2)
-            let q7 = tokenAt(end - 1)
-            let h8 = Self.hash8(q0, q1, q2, q3, q4, q5, q6, q7)
-            guard var endPos = lastOcc8[h8] else { return nil }
-
             let maxAllowedEndPos = end - 1 - minK
             let capN = min(maxN, end - minK - 1)
             var bestEndPos = -1
             var bestLen = 0
 
-            while endPos >= 7 {
-                if endPos <= maxAllowedEndPos {
-                    if tokenAt(endPos) == q7 && tokenAt(endPos - 1) == q6
-                        && tokenAt(endPos - 2) == q5 && tokenAt(endPos - 3) == q4
-                        && tokenAt(endPos - 4) == q3 && tokenAt(endPos - 5) == q2
-                        && tokenAt(endPos - 6) == q1 && tokenAt(endPos - 7) == q0
-                    {
-                        var matchLen = 8
-                        let maxExtend = min(capN, endPos + 1)
-                        while matchLen < maxExtend {
-                            if tokenAt(endPos - matchLen) != tokenAt(end - 1 - matchLen) {
-                                break
+            if use8 {
+                let q0 = tokenAt(end - 8)
+                let q1 = tokenAt(end - 7)
+                let q2 = tokenAt(end - 6)
+                let q3 = tokenAt(end - 5)
+                let q4 = tokenAt(end - 4)
+                let q5 = tokenAt(end - 3)
+                let q6 = tokenAt(end - 2)
+                let q7 = tokenAt(end - 1)
+                let h8 = Self.hash8(q0, q1, q2, q3, q4, q5, q6, q7)
+                guard var endPos = lastOcc8[h8] else { return nil }
+
+                while endPos >= 7 {
+                    if endPos <= maxAllowedEndPos {
+                        if tokenAt(endPos) == q7 && tokenAt(endPos - 1) == q6
+                            && tokenAt(endPos - 2) == q5 && tokenAt(endPos - 3) == q4
+                            && tokenAt(endPos - 4) == q3 && tokenAt(endPos - 5) == q2
+                            && tokenAt(endPos - 6) == q1 && tokenAt(endPos - 7) == q0
+                        {
+                            var matchLen = 8
+                            let maxExtend = min(capN, endPos + 1)
+                            while matchLen < maxExtend {
+                                if tokenAt(endPos - matchLen) != tokenAt(end - 1 - matchLen) {
+                                    break
+                                }
+                                matchLen += 1
                             }
-                            matchLen += 1
-                        }
-                        if matchLen > bestLen {
-                            bestLen = matchLen
-                            bestEndPos = endPos
-                            if bestLen >= capN { break }
+                            if matchLen > bestLen {
+                                bestLen = matchLen
+                                bestEndPos = endPos
+                                if bestLen >= capN { break }
+                            }
                         }
                     }
+                    endPos = prevOcc8[endPos]
                 }
-                endPos = prevOcc8[endPos]
+            } else {
+                let q0 = tokenAt(end - 4)
+                let q1 = tokenAt(end - 3)
+                let q2 = tokenAt(end - 2)
+                let q3 = tokenAt(end - 1)
+                let h4 = Self.hash4(q0, q1, q2, q3)
+                guard var endPos = lastOcc4[h4] else { return nil }
+
+                while endPos >= 3 {
+                    if endPos <= maxAllowedEndPos {
+                        if tokenAt(endPos) == q3 && tokenAt(endPos - 1) == q2
+                            && tokenAt(endPos - 2) == q1 && tokenAt(endPos - 3) == q0
+                        {
+                            var matchLen = 4
+                            let maxExtend = min(capN, endPos + 1)
+                            while matchLen < maxExtend {
+                                if tokenAt(endPos - matchLen) != tokenAt(end - 1 - matchLen) {
+                                    break
+                                }
+                                matchLen += 1
+                            }
+                            if matchLen > bestLen {
+                                bestLen = matchLen
+                                bestEndPos = endPos
+                                if bestLen >= capN { break }
+                            }
+                        }
+                    }
+                    endPos = prevOcc4[endPos]
+                }
             }
 
-            guard bestEndPos >= 7, bestLen >= minN else { return nil }
+            guard bestEndPos >= (use8 ? 7 : 3), bestLen >= minN else { return nil }
             let avail = end - (bestEndPos + 1)
             guard avail >= minK else { return nil }
-            let take = (bestLen >= extendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+            let take: Int
+            if corroborate {
+                take = Self.corroboratedWidth(
+                    matchLength: bestLen, continuation: bestEndPos + 1, available: avail,
+                    minK: minK, maxK: maxK, extendMinN: extendMinN,
+                    confirmShortThird: confirmShortThird, tokenAt: tokenAt
+                ) { gap in
+                    let previous = use8 ? prevOcc8 : prevOcc4
+                    let newestAllowed = bestEndPos - bestLen - gap
+                    var older = previous[bestEndPos]
+                    while older >= bestLen - 1 {
+                        if older <= newestAllowed,
+                            (0 ..< bestLen).allSatisfy({ tokenAt(older - $0) == tokenAt(end - 1 - $0) })
+                        {
+                            return older + 1
+                        }
+                        older = previous[older]
+                    }
+                    return nil
+                }
+            } else {
+                take = bestLen >= extendMinN && maxK > minK && avail >= maxK ? maxK : minK
+            }
             var out: [Int] = []
             out.reserveCapacity(take)
             for i in 0 ..< take {
@@ -183,7 +316,8 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
 
     func lookup(
         requestID: UInt64, confirmed: [Int], carry: Int, minK: Int, maxK: Int,
-        minN: Int, maxN: Int, extendMinN: Int
+        minN: Int, maxN: Int, extendMinN: Int,
+        corroborate: Bool = false, confirmShortThird: Bool = false
     ) -> [Int]? {
         lock.withLock {
             let idx: CBv2PromptSuffixIndex
@@ -200,7 +334,8 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
             }
             return idx.lookup(
                 confirmed, carry: carry, minK: minK, maxK: maxK,
-                minN: minN, maxN: maxN, extendMinN: extendMinN)
+                minN: minN, maxN: maxN, extendMinN: extendMinN,
+                corroborate: corroborate, confirmShortThird: confirmShortThird)
         }
     }
 }

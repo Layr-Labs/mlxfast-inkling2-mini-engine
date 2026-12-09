@@ -140,7 +140,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
     }
 
-    /// Fused `attentionPrep` + `fused8Body` path for decode/verify steps (`L <= 4`, `KS == 4`).
+    /// Fused `attentionPrep` + `fused8Body` path for decode/verify steps (`L <= 8`, `KS == 4`).
     /// Falls back transparently to `fallback()` if any cache/segment/partition constraint applies.
     func attendFusedPrep(
         slot: Int, cache: any CBv2AttendingLayerCache,

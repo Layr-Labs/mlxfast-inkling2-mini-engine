@@ -38,6 +38,7 @@ public enum Inkling2PagedAttention {
     public static let maximumRelativeDim = 16
     /// Queries per row up to which `.automatic` picks the split kernel.
     public static let splitMaximumQueries = 16
+    static let fusedPrepMaximumQueries = 8
     /// Largest float32 partial buffer `.automatic` lets the split kernel
     /// allocate; above it the sequential kernel (no partials, same bits) runs.
     public static let splitPartialsLimit = 1 << 30
@@ -894,7 +895,8 @@ public enum Inkling2PagedAttention {
     ) -> FusedPrepOutput? {
         guard fusedAttnPrepActive else { return nil }
         let b = plan.rows.count, l = plan.queries, dtype = cache.dtype
-        guard b >= 1, b <= fusedMaximumBatch, l >= 1, l <= 4,
+        guard b >= 1, b <= fusedMaximumBatch, l >= 1, l <= fusedPrepMaximumQueries,
+            l <= 4 || b == 1,
             supportedHeadDims.contains(headDim), headDim % 32 == 0,
             kvHeads > 0, queryHeads % kvHeads == 0,
             plan.maxPartitions <= fusedMaximumPartitions,
@@ -935,7 +937,7 @@ public enum Inkling2PagedAttention {
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
             qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
-            gateOffset: prep.gateOffset ?? -1)
+            gateOffset: prep.gateOffset ?? -1, wide: l > 4)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
@@ -1151,6 +1153,7 @@ public enum Inkling2PagedAttention {
         let rScaleDType: DType
         /// Output-gate column offset in `prod` (`OGATE`/`OGO`), or -1 for the ungated store.
         var gateOffset: Int = -1
+        let wide: Bool
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1239,6 +1242,7 @@ public enum Inkling2PagedAttention {
                     + (rowLimited ? "_lr" : "")
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
+                    + (p.wide ? "_wide" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
@@ -1309,12 +1313,15 @@ public enum Inkling2PagedAttention {
                     let binding = storageBinding(variant.storageBindings, mapped: false)
                     let pageInputs = binding.names.filter { $0 != "segoff" }
                     let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
+                    let body = variant.prep?.wide == true
+                        ? Inkling2PagedAttentionMetal.fused8WidePrepBody
+                        : Inkling2PagedAttentionMetal.fused8PrepBody
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
                         outputNames: ["out", "fence", "cn"],
-                        source: Inkling2PagedAttentionMetal.fused8PrepBody
+                        source: body
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",

@@ -3500,7 +3500,8 @@ extension Inkling2Kernels {
                 convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l) != nil
             ? prep.go : nil
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
-            convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
+            convKernel == 4, l <= Inkling2PagedAttention.fusedPrepMaximumQueries,
+            l <= 4 || b == 1, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
             b <= Inkling2PagedAttention.fusedMaximumBatch,
             let fusedRes = engine.attendFusedPrep(

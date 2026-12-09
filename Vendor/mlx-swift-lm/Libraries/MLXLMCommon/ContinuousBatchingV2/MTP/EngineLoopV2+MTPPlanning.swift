@@ -2,7 +2,33 @@
 //
 // MTP row eligibility and step-global scheduler planning.
 
+import Foundation
+
 extension EngineLoopV2 {
+
+    private static let corroboratedLookupEnabled: Bool = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CORROBORATED_LOOKUP"]
+        return value.map { !["0", "off", "false", "no"].contains($0.lowercased()) } ?? true
+    }()
+
+    /// The declared maximum is between three and seven. The single-stream exact lookup policy
+    /// uses two for its neural drafts and reserves wider verification for lookup.
+    func mtpSupportsCorroboratedLookup(_ mtp: CBv2MTPRoundDriver) -> Bool {
+        Self.corroboratedLookupEnabled && (3 ... 7).contains(mtp.config.fixedDraftTokens ?? 0)
+            && Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled
+            && mtp.config.acceptance == .exact
+            && (mtp.config.verificationMode == .rectangular || mtp.config.verificationMode == .rectangularExact)
+            && mtp.drafter is any CBv2MTPExternalDraftBypassing
+    }
+
+    func mtpUsesCorroboratedLookup(_ mtp: CBv2MTPRoundDriver) -> Bool {
+        guard mtpSupportsCorroboratedLookup(mtp), scheduler.running.count == 1,
+            let request = scheduler.running.first?.request
+        else { return false }
+        return request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
+            && request.tokenConstraint == nil && request.stopStrings.isEmpty
+            && request.sampling.topLogprobs == 0
+    }
 
     /// Per-row hard gates. Ineligible rows remain ordinary target rows and do
     /// not contribute MTP skip metrics.
@@ -234,7 +260,20 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
-            let extK = Self.mtpLookupExtendK
+            let lookupOnly = mtpUsesCorroboratedLookup(mtp)
+            let requested = lookupOnly ? (mtp.config.fixedDraftTokens ?? 3) : Self.mtpLookupExtendK
+            func canPlanLookup(_ k: Int) -> Bool {
+                remainingToLength >= k + 1
+                    && 1 + k <= scheduler.config.maxBatchedTokensPerStep
+                    && (capacity?.hasHeadroom(additionalTokens: rec.capacityTokensForChunk(
+                        start: rec.numComputedTokens, count: 1 + k)) ?? true)
+            }
+            var extK = requested
+            if lookupOnly {
+                while extK > 3, !canPlanLookup(extK) {
+                    extK -= 1
+                }
+            }
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
@@ -249,14 +288,10 @@ extension EngineLoopV2 {
                 rec.request.tokenConstraint == nil,
                 rec.request.stopStrings.isEmpty,
                 rec.request.sampling.topLogprobs == 0,
-                remainingToLength >= extK + 1,
-                1 + extK <= scheduler.config.maxBatchedTokensPerStep,
-                capacity?.hasHeadroom(
-                    additionalTokens: rec.capacityTokensForChunk(
-                        start: rec.numComputedTokens, count: 1 + extK)) ?? true,
+                canPlanLookup(extK),
                 let proposal = Self.mtpPromptLookup(
                     rec.tokens, carry: carry.token, minK: depth, maxK: extK,
-                    requestID: rec.id.raw)
+                    requestID: rec.id.raw, useCorroboratedLookup: lookupOnly)
             {
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
@@ -400,6 +435,9 @@ extension EngineLoopV2 {
             depth = newDepth
             isExploration = false
             clamp?(newDepth, reason)
+        }
+        if depth > 2, mtpUsesCorroboratedLookup(mtp) {
+            lower(to: 2, reason: "corroborated_lookup_neural_limit")
         }
         if depth > 0, mtpPromptLimitHoldsPlan(eligibleRows, driver: mtp) {
             lower(to: 0, reason: "prompt_limit")

@@ -19,6 +19,8 @@
 // registers. Both are bit-identical for every query, whatever the batch, the
 // number of query rows, or the chunking.
 
+import Foundation
+
 enum Inkling2PagedAttentionMetal {
 
     static let header = #"""
@@ -3082,4 +3084,27 @@ enum Inkling2PagedAttentionMetal {
                     }
 
         """# + fused8OutStore
+
+    /// Batch-one 5...8-row verification stages two groups of four keys and values.
+    static let fused8WidePrepBody: String = {
+        let replacements = [
+            ("tg_kn[4 * D]", "tg_kn[8 * D]"),
+            ("tg_vn[4 * D]", "tg_vn[8 * D]"),
+            ("const int t = (int)(sg & 3u);", "const int first = (int)(sg & 3u);"),
+            ("if (t <= i1) {", """
+             _Pragma("clang loop unroll(disable)")
+             for (int prepOffset = 0; prepOffset < 8; prepOffset += 4) {
+                 const int t = first + prepOffset;
+                 if (t > i1) break;
+             """),
+        ]
+        var source = fused8PrepBody
+        for (original, replacement) in replacements {
+            let parts = source.components(separatedBy: original)
+            precondition(parts.count == 2, "Unexpected narrow fused attention preparation source")
+            source = parts[0] + replacement + parts[1]
+        }
+        return source
+    }()
+
 }

@@ -829,6 +829,14 @@ extension EngineLoopV2 {
         guard raw > 0 else { return 0 }
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
+    private static let mtpUniqueWitnessEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_UNIQUE_WITNESS"] != "0"
+
+    private static let mtpConfirmShortThird: Bool = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_CONFIRM_SHORT_THIRD"]
+        return value.map { !["0", "off", "false", "no"].contains($0.lowercased()) } ?? true
+    }()
+
     /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `8`).
     static let mtpLookupExtendMinN: Int = {
         let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
@@ -846,16 +854,21 @@ extension EngineLoopV2 {
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
-        requestID: UInt64? = nil
+        requestID: UInt64? = nil, useCorroboratedLookup: Bool = false
     ) -> [Int]? {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
-        if mtpSAMLookupEnabled, minN >= 8, let rid = requestID {
-            return CBv2PromptSuffixStore.shared.lookup(
+        let permitUniqueWitness = mtpUniqueWitnessEnabled && useCorroboratedLookup && minK == 2 && maxK >= 4
+        let useIndexedLookup = mtpSAMLookupEnabled && minN >= (useCorroboratedLookup ? 4 : 8)
+        let indexedRequest = useIndexedLookup ? requestID : nil
+        if let rid = indexedRequest {
+            let exact = CBv2PromptSuffixStore.shared.lookup(
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
-                extendMinN: mtpLookupExtendMinN)
+                extendMinN: mtpLookupExtendMinN,
+                corroborate: useCorroboratedLookup, confirmShortThird: mtpConfirmShortThird)
+            if exact != nil || !permitUniqueWitness { return exact }
         }
         let confirmedCount = confirmed.count
         let needsCarry = confirmed.last != carry
@@ -866,6 +879,10 @@ extension EngineLoopV2 {
             @inline(__always)
             func tokenAt(_ i: Int) -> Int {
                 i < confirmedCount ? buf[i] : carry
+            }
+            // An indexed miss is already definitive for the exact search.
+            if indexedRequest != nil {
+                return mtpUniqueWitnessLookup(end: end, maxK: maxK, tokenAt: tokenAt)
             }
             let lastTok = tokenAt(end - 1)
             for n in stride(from: hiN, through: minN, by: -1) {
@@ -886,7 +903,27 @@ extension EngineLoopV2 {
                         }
                         if ok {
                             let avail = end - (start + n)
-                            let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                            let take: Int
+                            if useCorroboratedLookup {
+                                take = CBv2PromptSuffixIndex.corroboratedWidth(
+                                    matchLength: n, continuation: start + n, available: avail,
+                                    minK: minK, maxK: maxK, extendMinN: mtpLookupExtendMinN,
+                                    confirmShortThird: mtpConfirmShortThird, tokenAt: tokenAt
+                                ) { gap in
+                                    var older = start - n - gap
+                                    while older >= 0 {
+                                        if tokenAt(older) == firstTok && tokenAt(older + n - 1) == lastTok
+                                            && (1 ..< (n - 1)).allSatisfy({ tokenAt(older + $0) == tokenAt(end - n + $0) })
+                                        {
+                                            return older + n
+                                        }
+                                        older -= 1
+                                    }
+                                    return nil
+                                }
+                            } else {
+                                take = n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK ? maxK : minK
+                            }
                             var out: [Int] = []
                             out.reserveCapacity(take)
                             for i in 0 ..< take {
@@ -898,8 +935,87 @@ extension EngineLoopV2 {
                     start -= 1
                 }
             }
-            return nil
+            return permitUniqueWitness
+                ? mtpUniqueWitnessLookup(end: end, maxK: maxK, tokenAt: tokenAt)
+                : nil
         }
+    }
+
+    private struct MTPWitnessContinuation: Hashable {
+        let first: Int
+        let second: Int
+        let third: Int
+    }
+
+    /// Extend a unique witnessed three-token continuation only if both histories agree
+    /// on a fourth token as well. Neither witness can overlap the current suffix.
+    private static let rejectAmbiguousFourTokenOffer =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WITNESS_FOUR_UNAMBIGUOUS"] != "0"
+
+    static func mtpUniqueWitnessLookup(end: Int, maxK: Int, tokenAt: (Int) -> Int) -> [Int]? {
+        let anchorWidth = 2
+        let witnessWidth = anchorWidth + 3
+        let currentStart = end - anchorWidth
+        let lastStart = currentStart - witnessWidth
+        guard lastStart >= witnessWidth, maxK >= 4 else { return nil }
+        let first = tokenAt(end - 2)
+        let last = tokenAt(end - 1)
+        var firstWitness: [MTPWitnessContinuation: Int] = [:]
+        var eligible: MTPWitnessContinuation?
+        var latestWitness = 0
+        for start in 0 ... lastStart {
+            guard tokenAt(start) == first, tokenAt(start + 1) == last else { continue }
+            let following = MTPWitnessContinuation(
+                first: tokenAt(start + 2), second: tokenAt(start + 3), third: tokenAt(start + 4))
+            if following == eligible {
+                latestWitness = start
+                continue
+            }
+            let previous = firstWitness[following, default: start]
+            if previous == start {
+                firstWitness[following] = start
+            } else if start - previous >= witnessWidth {
+                guard eligible == nil else { return nil }
+                eligible = following
+                latestWitness = start
+            }
+        }
+        guard let eligible else { return nil }
+        // One newer conflicting lead token is enough to decline the older consensus.
+        if latestWitness < lastStart {
+            for newer in (latestWitness + 1) ... lastStart {
+                if tokenAt(newer) == first, tokenAt(newer + 1) == last,
+                    tokenAt(newer + anchorWidth) != eligible.first
+                {
+                    return nil
+                }
+            }
+        }
+        let continuation = latestWitness + anchorWidth
+        for older in stride(from: latestWitness - witnessWidth, through: 0, by: -1) {
+            guard tokenAt(older) == first, tokenAt(older + 1) == last,
+                tokenAt(older + 2) == eligible.first, tokenAt(older + 3) == eligible.second,
+                tokenAt(older + 4) == eligible.third
+            else { continue }
+            let previous = older + anchorWidth
+            let limit = min(maxK, latestWitness - previous, currentStart - continuation)
+            var agreed = 3
+            while agreed < limit, tokenAt(previous + agreed) == tokenAt(continuation + agreed) {
+                agreed += 1
+            }
+            guard agreed >= 4 else { return nil }
+            if agreed == 4, rejectAmbiguousFourTokenOffer {
+                for start in 0 ... lastStart {
+                    if tokenAt(start) == first, tokenAt(start + 1) == last,
+                        tokenAt(start + anchorWidth) != eligible.first
+                    {
+                        return nil
+                    }
+                }
+            }
+            return (0 ..< agreed).map { tokenAt(continuation + $0) }
+        }
+        return nil
     }
 
     static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
@@ -1430,19 +1546,22 @@ extension EngineLoopV2 {
     /// before timed decode begins so neither extended lookup rounds nor base-depth rounds can
     /// trigger cold Metal JIT inside timed decode. Zero overhead (`0 ms`) when `EXTEND_K == 0`.
     func warmExtendKVerifyWidthIfNeeded() {
-        let extK = Self.mtpLookupExtendK
+        guard let mtp else { return }
+        let lookupOnly = mtpSupportsCorroboratedLookup(mtp)
+        let extK = lookupOnly ? (mtp.config.fixedDraftTokens ?? 3) : Self.mtpLookupExtendK
         guard extK > 0, Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
             nativeShutdownState == nil,
-            let mtp, mtp.drafter is any CBv2MTPExternalDraftBypassing
+            mtp.drafter is any CBv2MTPExternalDraftBypassing
         else { return }
-        let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let baseDepth = lookupOnly ? 2 : (mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens)
         guard extK > baseDepth, baseDepth > 0,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
             recurrentModel.supportsCapturedVerifyWindow,
             let recSpec = recurrentModel.recurrentStateSpec
         else { return }
         let targetID = mtp.model.mtpTargetIdentity ?? ObjectIdentifier(mtp.model)
-        let depthsToWarm = [baseDepth, extK].filter { depth in
+        let widths = lookupOnly ? Array(baseDepth ... extK) : [baseDepth, extK]
+        let depthsToWarm = widths.filter { depth in
             let warmKey = "\(targetID):\(depth)"
             return Self.mtpExtendKWarmLock.withLock {
                 Self.mtpExtendKWarmed.insert(warmKey).inserted
