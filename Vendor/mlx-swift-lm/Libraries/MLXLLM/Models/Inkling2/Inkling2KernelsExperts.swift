@@ -129,6 +129,14 @@ extension Inkling2Kernels {
     /// the tiles use eight simdgroups per output tile (one arithmetic for all
     /// row counts).
     static let expertSplitK = 8
+    static let expertGemv2Sc5Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV2_SC5"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static let expertGemv2Sc5Threads: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV2_SC5_TG"] ?? "") ?? 64
+        return [32, 64, 128].contains(v) ? v : 64
+    }()
     static func expertSK(_ k: Int) -> Int { max(1, min(expertSplitK, k / 32)) }
 
     /// Pairs per work item: each threadgroup takes one (expert, chunk of up to
@@ -2603,6 +2611,189 @@ inline void ink2e_group_mxfp8_sc3_r1(
             """,
         header: expertsGemvHeader)
 
+    /// NVFP4 sc5 grouped down fused with the 1D capture post-MLP (`inkling2_post_mlp_cap1d`).
+    /// One threadgroup per output tile of `PT` elements holds one `DT`-thread simdgroup per work item:
+    /// each simdgroup runs `inkling2_experts_down_group_blocks_sc5`'s body for its item unchanged
+    /// (same lanes, same chains, same `simd_shuffle` totals, same `T` rounding), writing its pair
+    /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
+    /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
+    /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
+    private static func gemv2Pre(up: Bool) -> String {
+        up
+            ? "const int g0 = int(thread_position_in_grid.x), sub = g0 % SK, hsel = (g0 / SK) & 1, gid = g0 / (SK * 2);\nconst bool valid = gid < idx_shape[0] * TOPK * (N / 2);\nconst int pair = valid ? gid / (N / 2) : 0, i = valid ? gid % (N / 2) : 0, expert = int(idx[pair]);\nconst uint row = uint(2 * i + hsel);\n"
+            : "const int g0 = int(thread_position_in_grid.x), sub = g0 % SK, gid = g0 / SK;\nconst bool valid = gid < idx_shape[0] * TOPK * N;\nconst int pair = valid ? gid / N : 0, n = valid ? gid % N : 0, expert = int(idx[pair]);\nconst uint row = uint(n);\n"
+    }
+    private static func gemv2Epi(up: Bool, nvfp4: Bool) -> String {
+        if up {
+            return "float g = ink2e_chain_total<SK>(acc[0]), u = simd_shuffle_down(g, ushort(SK));\nif (valid && sub == 0 && hsel == 0) {\n"
+                + (nvfp4 ? "const float inv = gs[expert] / 2688.0f; const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);\n"
+                         : "const T gT = static_cast<T>(g), uT = static_cast<T>(u);\n")
+                + "if constexpr (ACT_TABLE) { out[size_t(pair) * (N / 2) + i] = static_cast<T>(caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]); }\n"
+                + "else { g = float(gT); u = float(uT); const float gd = (metal::precise::tanh(g / caps[0]) * caps[0]) * (1.0f / (1.0f + metal::precise::exp(-g)));\nout[size_t(pair) * (N / 2) + i] = static_cast<T>(gd * (metal::precise::tanh(u / caps[1]) * caps[1])); }\n}\n"
+        }
+        return "const float v = ink2e_chain_total<SK>(acc[0]);\nif (valid && sub == 0) out[size_t(pair) * N + n] = static_cast<T>(" + (nvfp4 ? "v * (gs[expert] / 2688.0f)" : "v") + ");\n"
+    }
+    private static let gateUpGemv2Sc5Kernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_gemv2_sc5",
+        inputNames: ["x", "idx", "w", "sc5", "sc", "gs", "caps"], outputNames: ["out"],
+        source: gemv2Pre(up: true) + """
+const size_t r0 = size_t(expert) * uint(N) + row;
+constexpr uint TS = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+const ink2e_sc5_regs scR = ink2e_sc5_preload<MODE>(sc5 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TS, row & 3u, uint(sub));
+int pl[1] = {pair}; float acc[1];
+ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 1, TOPK, MODE, PF1, 0, ALL_FIT, SPLIT>(x, pl, 1, w + r0 * ink2_row_stride<1, K>(), sc + r0 * ink2_scale_stride<1, K>(), scR, sub, acc, 1);
+""" + gemv2Epi(up: true, nvfp4: true), header: expertsGemvHeader)
+
+    private static let downGemv2Sc5Kernel = rowLimitedKernel(
+        name: "inkling2_experts_down_gemv2_sc5",
+        inputNames: ["x", "idx", "w", "sc5", "sc", "gs"], outputNames: ["out"],
+        source: gemv2Pre(up: false) + """
+const size_t r0 = size_t(expert) * uint(N) + row;
+constexpr uint TS = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+const ink2e_sc5_regs scR = ink2e_sc5_preload<MODE>(sc5 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TS, row & 3u, uint(sub));
+int pl[1] = {pair}; float acc[1];
+ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 1, 1, MODE, PF1, 0, ALL_FIT, SPLIT>(x, pl, 1, w + r0 * ink2_row_stride<1, K>(), sc + r0 * ink2_scale_stride<1, K>(), scR, sub, acc, 1);
+""" + gemv2Epi(up: false, nvfp4: true), header: expertsGemvHeader)
+
+    private static let gateUpGemv2MxSc3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_gemv2_mxsc3",
+        inputNames: ["x", "idx", "w", "sc3", "sc", "caps"], outputNames: ["out"],
+        source: gemv2Pre(up: true) + """
+const size_t r0 = size_t(expert) * uint(N) + row, wIdx = size_t(expert) * uint(N / 4) + (row >> 2);
+const ink2e_mxsc3_regs scR = ink2e_mxsc3_preload<MODE>(sc3 + wIdx * 32u, row & 3u, uint(sub));
+int pl[1] = {pair}; float acc[1];
+ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, TOPK, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1);
+""" + gemv2Epi(up: true, nvfp4: false), header: expertsGemvHeader)
+
+    private static let downGemv2MxSc3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_down_gemv2_mxsc3",
+        inputNames: ["x", "idx", "w", "sc3", "sc"], outputNames: ["out"],
+        source: gemv2Pre(up: false) + """
+const size_t r0 = size_t(expert) * uint(N) + row, wIdx = size_t(expert) * uint(N / 4) + (row >> 2);
+const ink2e_mxsc3_regs scR = ink2e_mxsc3_preload<MODE>(sc3 + wIdx * 32u, row & 3u, uint(sub));
+int pl[1] = {pair}; float acc[1];
+ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, 1, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1);
+""" + gemv2Epi(up: false, nvfp4: false), header: expertsGemvHeader)
+
+    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
+        name: "inkling2_experts_down_post_sc5",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+        outputNames: ["out", "rt", "sn"],
+        source: """
+            const uint gtid = thread_index_in_threadgroup;
+            const uint tid = gtid % uint(DT);
+            const uint nt = uint(DT);
+            const int item = int(gtid / uint(DT));
+            const int live = min(ROWS, max(1, liveRows[0]));
+            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            threadgroup T ysh[ROWS * TOPK][PT];
+            threadgroup int rk_order[ROWS][TOPK];
+            threadgroup float wl_ord[ROWS][TOPK];
+            // Ranks of each row's TOPK slots (the 1D kernel's PAR_RANK form: same ranks, same order).
+            if (int(gtid) < live * TOPK) {
+                const int rr = int(gtid) / TOPK, s = int(gtid) % TOPK;
+                const uint mine = idx[gtid];
+                int rank = 0;
+                for (int u = 0; u < TOPK; u++) {
+                    const uint iu = idx[rr * TOPK + u];
+                    rank += (iu < mine || (iu == mine && u < s)) ? 1 : 0;
+                }
+                rk_order[rr][rank] = int(gtid);
+                wl_ord[rr][rank] = wts[gtid];
+            }
+            // The down work item of this simdgroup (the sc5 down kernel's body, y index -> item).
+            const int expert = items[item * 3];
+            if (expert >= 0) {
+                const auto ink2_list = order + items[item * 3 + 1];
+                const int pairs = items[item * 3 + 2];
+                const int sub = int(tid) % SK;
+                const int nl = int(tid) / SK;
+                const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
+                const bool valid = n < N;
+                const uint row = valid ? uint(n) : 0u;
+                const size_t r0 = size_t(expert) * uint(N) + row;
+                const float inv = gs[expert] / 2688.0f;
+                constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+                const device uint* tileBase = sc5
+                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+                for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
+                    const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+                    float acc[MAXP];
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
+                        x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                    #pragma unroll
+                    for (int p = 0; p < MAXP; p++) {
+                        if (p >= nb) {
+                            break;
+                        }
+                        const float v = ink2e_chain_total<SK>(acc[p]);
+                        if (valid && sub == 0) {
+                            ysh[ink2_list[first + p]][nl] = static_cast<T>(v * inv);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // The 1D capture post-MLP for this tile's elements.
+            if (int(gtid) >= PT) return;
+            const int e = int(threadgroup_position_in_grid.x) * PT + int(gtid);
+            if (e >= H) return;
+            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const float4 c4 = ((const device float4*)cw)[e];
+            const float norm = 1.0f / metal::precise::sqrt(float(5));
+            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+            T sh0 = h0, sh1 = h1, sh2 = h2;
+            for (int t = 0; t < live; t++) {
+                if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < TOPK; k++) sum += float(ysh[rk_order[t][k]][gtid]) * wl_ord[t][k];
+                const T h3 = static_cast<T>(sum);
+                float acc = fma(float(h0), c4.x, 0.0f);
+                acc = fma(float(h1), c4.y, acc);
+                acc = fma(float(h2), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) yv = float(static_cast<T>(yv));
+                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                const size_t base = size_t(t) * 3;
+                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                h0 = h1; h1 = h2; h2 = h3;
+                if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+            }
+            """,
+        header: expertsGemvHeader,
+        ensureRowContiguous: false)
+
+    /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
+    /// launch of `expertsUpDown` runs `fusedDownPostSc5Kernel` instead and stores its three
+    /// outputs in `result`; the caller then skips its own post-MLP launch.
+    final class FusedPostRequest: @unchecked Sendable {
+        let indices: MLXArray, routeWeights: MLXArray, postMLPPrev: MLXArray, convFlat: MLXArray
+        let residual: MLXArray, postAttnState: MLXArray, liveRows: MLXArray, sibling: MLXArray
+        let rows: Int, writeRT: Bool, referenceRounding: Bool
+        var result: [MLXArray]? = nil
+        init(indices: MLXArray, routeWeights: MLXArray, postMLPPrev: MLXArray, convFlat: MLXArray,
+             residual: MLXArray, postAttnState: MLXArray, liveRows: MLXArray, sibling: MLXArray,
+             rows: Int, writeRT: Bool, referenceRounding: Bool) {
+            self.indices = indices; self.routeWeights = routeWeights; self.postMLPPrev = postMLPPrev
+            self.convFlat = convFlat; self.residual = residual; self.postAttnState = postAttnState
+            self.liveRows = liveRows; self.sibling = sibling; self.rows = rows; self.writeRT = writeRT
+            self.referenceRounding = referenceRounding
+        }
+    }
+    @TaskLocal static var fusedPostRequest: FusedPostRequest? = nil
+    /// `DARKBLOOM_INKLING2_FUSED_DOWN_POST=0` keeps the separate down and capture post-MLP launches.
+    static let fusedDownPostEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST"] != "0"
+
     /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksMxSc3Kernel = rowLimitedKernel(
         name: "inkling2_experts_gate_up_group_blocks_mxsc3",
@@ -3056,8 +3247,46 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         let gemvDown = oneRow && gemvSite("down")
         let rd = expertDownRowsPerLane
         let gemv2Down = expertGemvVersion == 2 && (rd == 1 || rd == 2) && hidden % rd == 0
+        func gemv2Packed(_ bank: Inkling2ExpertWeights, n: Int, k: Int) -> Inkling2NVFP4Scales5Bank? {
+            guard expertGemv2Sc5Enabled, n % 4 == 0, expertSK(k) == 8, inOrder(bank),
+                let sc = bank.scales
+            else { return nil }
+            return Inkling2NVFP4Scales5.lookup(sc, format: bank.format, k: k)
+        }
+        func launchGemv2Packed(_ xIn: MLXArray, _ bank: Inkling2ExpertWeights, ps: Inkling2NVFP4Scales5Bank, up: Bool) -> MLXArray {
+            let isMx = ps.mode >= 4, tg = expertGemv2Sc5Threads
+            let n = up ? gateUp.outputs : hidden, k = up ? hidden : intermediate, outCols = up ? intermediate : hidden
+            let pf = isMx ? (up ? expertMxSc3UpPrefetch : 1) : (up ? expertSc5UpPrefetch : expertSc5DownPrefetch)
+            let actTable = up && expertActTable && x.dtype == .bfloat16
+                && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
+            let kid = (isMx ? (up ? 84 : 85) : (up ? 82 : 83)) + flags
+            let key = LaunchKey(kernel: kid, dtype: x.dtype, weightType: bank.weight.dtype,
+                a: ps.mode + 10 * pf + (ps.allFit ? 100 : 0) + (!isMx && expertSc5Split ? 200 : 0)
+                    + (actTable ? 400 : 0) + 1000 * tg, b: n, c: k, d: experts, e: topK, f: rows)
+            let launch = launches.launch(key) {
+                var ex: [(String, any KernelTemplateArg)] = [("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit)]
+                if !isMx { ex.append(("SPLIT", expertSc5Split)) }
+                if up { ex.append(("ACT_TABLE", actTable)) }
+                let kern = isMx ? (up ? gateUpGemv2MxSc3Kernel : downGemv2MxSc3Kernel) : (up ? gateUpGemv2Sc5Kernel : downGemv2Sc5Kernel)
+                let threads = pairs * (up ? intermediate * 16 : hidden * 8)
+                return kern.prepare(template: template(bank, n: n, k: k, pf: 1) + ex,
+                    grid: ((threads + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
+                    outputShapes: [[pairs, outCols]], outputDTypes: [x.dtype])
+            }
+            let wIn: [MLXArray] = isMx
+                ? [bank.weight, ps.packed, bank.scales!]
+                : [bank.weight, ps.packed, bank.scales!, bank.globalScale ?? constants.one]
+            let capIn: [MLXArray] = up
+                ? [actTable ? Inkling2MoEPrefill.constants.activationFactors(gateCap, upCap)
+                    : constants.caps(gateCap, upCap)]
+                : []
+            return launch([xIn, idx] + expertRoutingInputs(wIn) + capIn)[0]
+        }
         func gemvDownProjection(_ activated: MLXArray) -> MLXArray {
             if gemv2Down {
+                if let ps = gemv2Packed(down, n: hidden, k: intermediate) {
+                    return launchGemv2Packed(activated, down, ps: ps, up: false)
+                }
                 let downKey = LaunchKey(
                     kernel: 51 + flags, dtype: x.dtype, weightType: down.weight.dtype,
                     a: down.formatCode * 10 + rd, b: hidden, c: intermediate, d: experts, e: topK,
@@ -3089,24 +3318,28 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         var gemvActivated: MLXArray?
         let ru = expertUpRowsPerLane == 1 && 2 * expertSK(hidden) <= 32 ? 1 : 2
         if gemvUp, expertGemvVersion == 2 {
-            let upKey = LaunchKey(
-                kernel: 50 + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
-                a: gateUp.formatCode + 10 * ru, b: gateUp.outputs, c: hidden, d: experts,
-                e: topK, f: rows)
-            let upLaunch = launches.launch(upKey) {
-                gateUpGemv2Kernel.prepare(
-                    template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1) + [
-                        ("RU", ru)
-                    ],
-                    grid: (
-                        (pairs * intermediate * expertSK(hidden) * (3 - ru) + 127) / 128 * 128, 1, 1
-                    ),
-                    threadGroup: (128, 1, 1),
-                    outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
+            if let ps = gemv2Packed(gateUp, n: gateUp.outputs, k: hidden) {
+                gemvActivated = launchGemv2Packed(x, gateUp, ps: ps, up: true)
+            } else {
+                let upKey = LaunchKey(
+                    kernel: 50 + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                    a: gateUp.formatCode + 10 * ru, b: gateUp.outputs, c: hidden, d: experts,
+                    e: topK, f: rows)
+                let upLaunch = launches.launch(upKey) {
+                    gateUpGemv2Kernel.prepare(
+                        template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1) + [
+                            ("RU", ru)
+                        ],
+                        grid: (
+                            (pairs * intermediate * expertSK(hidden) * (3 - ru) + 127) / 128 * 128, 1, 1
+                        ),
+                        threadGroup: (128, 1, 1),
+                        outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
+                }
+                gemvActivated =
+                    upLaunch(
+                        [x, idx] + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
             }
-            gemvActivated =
-                upLaunch(
-                    [x, idx] + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
         } else if gemvUp {
             let upKey = LaunchKey(
                 kernel: 40 + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
@@ -3264,6 +3497,34 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let pIn = expertRoutingInputs(
                     isMx ? [down.weight, ps.packed, down.scales!]
                         : [down.weight, ps.packed, down.scales!, down.globalScale ?? constants.one])
+                if !isMx, fusedDownPostEnabled, Inkling2RowSkip.enabled, let req = fusedPostRequest,
+                    req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
+                    downThreads % 32 == 0, hidden % downPerTile == 0
+                {
+                    let fusedKey = LaunchKey(
+                        kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
+                        a: downKey.a, b: hidden, c: intermediate, d: experts, e: topK,
+                        f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0))
+                    let fusedLaunch = launches.launch(fusedKey) {
+                        let extra: [(String, any KernelTemplateArg)] =
+                            [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf),
+                             ("ALL_FIT", ps.allFit), ("MPOPT", mpOpt), ("SPLIT", expertSc5Split),
+                             ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
+                             ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT)]
+                        return fusedDownPostSc5Kernel.prepare(
+                            template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
+                            grid: (hidden / downPerTile * slots * downThreads, 1, 1),
+                            threadGroup: (slots * downThreads, 1, 1),
+                            outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
+                            outputDTypes: [x.dtype, x.dtype, x.dtype])
+                    }
+                    let outs = fusedLaunch(
+                        [activated] + groupRouting + pIn
+                            + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
+                               req.postAttnState, req.sibling])
+                    req.result = outs
+                    return outs[0]
+                }
                 return downLaunch([activated] + groupRouting + pIn)[0]
             }
             let downForm = sharedForm(for: down)
