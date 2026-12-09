@@ -340,6 +340,10 @@ final class Inkling2EngineStepState: Inkling2StepState {
         }
     }
 
+    func canAttendTailOnly(slot: Int) -> Bool {
+        !hasCustomPositionIds && (core is Inkling2KernelAttentionCore) && (caches[slot] is PagedLayerCache)
+    }
+
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray {
         pendingFlushSlots.append(slot)
         return core.attend(slot: slot, cache: caches[slot], rowOffsets: rowOffsets, inputs)
