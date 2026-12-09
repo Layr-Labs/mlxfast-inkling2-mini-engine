@@ -1,3 +1,4 @@
+// Derived from submission 8c6d5701-da88-4463-b7f9-d06f1d4e4ace's Inkling2KernelsLayer.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Fused decode/verify layer application for Inkling 2: the block-residual
 // mixes, message gates, norms, clips, short convolutions, output gate and
 // expert combine of one layer application in a handful of row-exact kernels.
@@ -1415,6 +1416,10 @@ if (tid < OUTS * SK) {
         return v
     }()
     static let mixDownOutputs: Int = mixDownOutputsOverride ?? 8
+    /// Threadgroups of 1024 threads that one wave of the ranked machine (40-core M5 Max) holds
+    /// (`DARKBLOOM_INKLING2_ONE_WAVE_TGS`).
+    static let oneWaveThreadgroups: Int =
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ONE_WAVE_TGS"] ?? "") ?? 40
     static let mixDownEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN"] != "0"
     static let mixDownMultiRowEnabled =
@@ -1446,7 +1451,11 @@ if (tid < OUTS * SK) {
         let mmaCapable = gateInputType == dwType && opt == gateInputType
             && (gateInputType == .bfloat16 || gateInputType == .float16)
             && sk == 8 && k % 256 == 0 && (nq == 0 || nq == 1 || nq == 3)
-        let preferredOuts = mixDownOutputsOverride ?? (mmaCapable && rank % 8 == 0 ? 8 : 8)
+        // Unset: 16 outputs per threadgroup when 8 would need more than one wave of the ranked
+        // machine (3-gate visits of a 3-row verify: 72 -> 36 threadgroups); each threadgroup
+        // repeats the row mix, so this also halves that work. Each output's chain is unchanged.
+        let preferredOuts = mixDownOutputsOverride
+            ?? (mmaCapable && rank % 16 == 0 && (nn * rank / 8) * rows > oneWaveThreadgroups ? 16 : 8)
         let outs = rank % preferredOuts == 0 ? preferredOuts : rank
         let mmaDown = mmaCapable && (outs == 8 || outs == 16)
         guard rank % outs == 0, (outs * sk) % 32 == 0, outs * sk <= rowThreads,

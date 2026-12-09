@@ -1,3 +1,4 @@
+// Derived from submission 06bc59aa-ebb9-44ed-8fdb-6328a2514bf0's Inkling2DSpark.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -1770,6 +1771,9 @@ public final class Inkling2DSparkModel: Module {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SEPARATE_PROBABILITIES"]
             .map { $0 == "1" } ?? true
 
+    private static let sdpaLaneOperandsEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_LANE_OPERANDS"] != "0"
+
     /// Fused FlashDecoding Stage 1 (`B = 1`, `Q_ROWS ∈ 2...8`, `BLOCK = 8`, `D = 128`, `2 * GQA`
     /// simdgroups splitting `D` in half; `DIRECT_KV` enables direct device `simdgroup_load` for
     /// 8-row-aligned KV tiles on M5/NAX: 78 GPR / 0 B spill on `g17s`; TG-staged 62 GPR on `g15d`).
@@ -1780,6 +1784,7 @@ public final class Inkling2DSparkModel: Module {
         source: """
         constexpr int D = 128, BLOCK = 8, BK = 16;
         static_assert(!SEPARATE_PROBABILITIES || (DIRECT_KV && GQA == 3));
+        static_assert(!LANE_OPERANDS || SEPARATE_PROBABILITIES);
         const uint tg = threadgroup_position_in_grid.x;
         const uint kvh = tg / uint(SPLIT_K), sp = tg % uint(SPLIT_K);
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup;
@@ -1838,24 +1843,38 @@ public final class Inkling2DSparkModel: Module {
             const device bfloat16_t* qPtr = q + size_t(qh) * BLOCK * D + dh * 64u;
             const device bfloat16_t* kFirst = (ctx0 ? ctxK : blkK) + off0;
             const device bfloat16_t* kHigh = (ctx1 ? ctxK : blkK) + off1;
+            // Match the two hardware fragment elements owned by each lane.
+            #define LANE_LOAD(mat, src, stride, trans) { \\
+                auto ink2Src = (src); \\
+                if constexpr (trans) { \\
+                    mat.thread_elements()[0] = ink2Src[fn * (stride) + fm]; \\
+                    mat.thread_elements()[1] = ink2Src[(fn + 1) * (stride) + fm]; \\
+                } else { \\
+                    mat.thread_elements()[0] = ink2Src[fm * (stride) + fn]; \\
+                    mat.thread_elements()[1] = ink2Src[fm * (stride) + fn + 1]; \\
+                } \\
+            }
+            #define LOAD_OPERAND(mat, src, stride, trans) \\
+                if constexpr (LANE_OPERANDS) { LANE_LOAD(mat, src, stride, trans) } \\
+                else { simdgroup_load(mat, src, stride, ulong2(0, 0), trans); }
             #define LOAD_PAIR(lowMat, highMat, first, high, col, trans) \
                 if constexpr (DIRECT_KV) { \
                     if (direct) { \
-                        simdgroup_load(lowMat, first + dh * 64u + col, D, ulong2(0, 0), trans); \
-                        if (second) { simdgroup_load(highMat, high + dh * 64u + col, D, ulong2(0, 0), trans); } \
+                        LOAD_OPERAND(lowMat, first + dh * 64u + col, D, trans) \
+                        if (second) { LOAD_OPERAND(highMat, high + dh * 64u + col, D, trans) } \
                         else { highMat = make_filled_simdgroup_matrix<bfloat16_t, 8, 8>(bfloat16_t(0)); } \
                     } else { \
-                        simdgroup_load(lowMat, tgKV + dh * 64u + col, D, ulong2(0, 0), trans); \
-                        simdgroup_load(highMat, tgKV + 8 * D + dh * 64u + col, D, ulong2(0, 0), trans); \
+                        LOAD_OPERAND(lowMat, tgKV + dh * 64u + col, D, trans) \
+                        LOAD_OPERAND(highMat, tgKV + 8 * D + dh * 64u + col, D, trans) \
                     } \
                 } else { \
-                    simdgroup_load(lowMat, tgKV + dh * 64u + col, D, ulong2(0, 0), trans); \
-                    simdgroup_load(highMat, tgKV + 8 * D + dh * 64u + col, D, ulong2(0, 0), trans); \
+                    LOAD_OPERAND(lowMat, tgKV + dh * 64u + col, D, trans) \
+                    LOAD_OPERAND(highMat, tgKV + 8 * D + dh * 64u + col, D, trans) \
                 }
             #pragma clang loop unroll(disable)
             for (int c = 0; c < 8; c++) {
                 simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
-                if constexpr (Q_ROWS == 8) {
+                if constexpr (Q_ROWS == 8 && !LANE_OPERANDS) {
                     simdgroup_load(qm, qPtr + c * 8, D);
                 } else {
                     qm.thread_elements()[0] = qRowPtr[c * 8];
@@ -1866,7 +1885,15 @@ public final class Inkling2DSparkModel: Module {
                 simdgroup_multiply_accumulate(s1, qm, k1, s1);
             }
             threadgroup float* myS = tgS + (dh * GQA + qIdx) * BLOCK * BK;
-            simdgroup_store(s0, myS, BK); simdgroup_store(s1, myS + 8, BK);
+            if constexpr (LANE_OPERANDS) {
+                const int scoreIndex = fm * BK + fn;
+                myS[scoreIndex] = s0.thread_elements()[0];
+                myS[scoreIndex + 1] = s0.thread_elements()[1];
+                myS[scoreIndex + 8] = s1.thread_elements()[0];
+                myS[scoreIndex + 9] = s1.thread_elements()[1];
+            } else {
+                simdgroup_store(s0, myS, BK); simdgroup_store(s1, myS + 8, BK);
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (!direct) {
                 for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
@@ -1930,7 +1957,8 @@ public final class Inkling2DSparkModel: Module {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const float aL = tgAlpha[qIdx * BLOCK + fm];
             simdgroup_matrix<bfloat16_t, 8, 8> p0, p1, v0, v1;
-            simdgroup_load(p0, myP, BK); simdgroup_load(p1, myP + 8, BK);
+            LOAD_OPERAND(p0, myP, BK, false)
+            LOAD_OPERAND(p1, myP + 8, BK, false)
             const device bfloat16_t* vFirst = (ctx0 ? ctxV : blkV) + off0;
             const device bfloat16_t* vHigh = (ctx1 ? ctxV : blkV) + off1;
             #define SACC(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
@@ -1939,6 +1967,8 @@ public final class Inkling2DSparkModel: Module {
             SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
             #undef SACC
             #undef LOAD_PAIR
+            #undef LOAD_OPERAND
+            #undef LANE_LOAD
             // The next score barrier drains these probability reads before new
             // probabilities are written. Staged K/V also needs protection
             // before another tile can overwrite its shared K/V panel.
@@ -1947,7 +1977,7 @@ public final class Inkling2DSparkModel: Module {
             }
         }
         device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * uint(Q_ROWS) * uint(D) + dh * 64u;
-        if constexpr (Q_ROWS == 8) {
+        if constexpr (Q_ROWS == 8 && !LANE_OPERANDS) {
             #define OST(oi, ci) simdgroup_store(oi, oDst + (ci) * 8, D);
             OST(o0,0) OST(o1,1) OST(o2,2) OST(o3,3) OST(o4,4) OST(o5,5) OST(o6,6) OST(o7,7)
             #undef OST
@@ -4118,8 +4148,9 @@ public final class Inkling2DSparkModel: Module {
             let directKV = Self.sdpaDirectKVEnabled
             let separateProbabilities =
                 useMMA && directKV && gqa == 3 && Self.sdpaSeparateProbabilitiesEnabled
+            let laneOperands = separateProbabilities && Self.sdpaLaneOperandsEnabled
             let partFlags = (sk << 1) | (useMMA && directKV ? 1 : 0)
-                | (separateProbabilities ? 256 : 0)
+                | (separateProbabilities ? 256 : 0) | (laneOperands ? 512 : 0)
             let part = Self.runCached(
                 useMMA ? 7 : 8, c.numAttentionHeads, c.numKeyValueHeads,
                 (qRows << 8) | block, partFlags, [q, ctx.keys, ctx.values, k, v, meta]
@@ -4128,7 +4159,7 @@ public final class Inkling2DSparkModel: Module {
                 ? Self.sdpaPartKernel.prepare(
                     template: [
                         ("GQA", gqa), ("SPLIT_K", sk), ("Q_ROWS", qRows), ("DIRECT_KV", directKV),
-                        ("SEPARATE_PROBABILITIES", separateProbabilities),
+                        ("SEPARATE_PROBABILITIES", separateProbabilities), ("LANE_OPERANDS", laneOperands),
                     ],
                     grid: (c.numKeyValueHeads * sk * 2 * gqa * 32, 1, 1), threadGroup: (2 * gqa * 32, 1, 1),
                     outputShapes: [

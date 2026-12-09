@@ -1,3 +1,4 @@
+// Derived from submission c48a64f6-4afd-4ab2-8e92-f4032969ec1b's Inkling2KernelsExperts.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Grouped routed experts for Inkling 2 decode and verify steps: each selected
 // expert's weights are read once per step for every row routed to it.
 import Foundation
@@ -579,11 +580,13 @@ extension Inkling2Kernels {
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_FORM"] ?? "")
         ?? 2
     /// Work items of this many pairs or more of the blocked grouped GEMVs run
-    /// as MMA tiles inside the same launch (0: none): default 6 so verify
-    /// windows of 2..5 rows stay on the zero-TG-memory grouped GEMV kernel.
-    /// `DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT`.
+    /// as MMA tiles inside the same launch (0: none): default 3, so an expert
+    /// shared by three or more rows of a verify window is multiplied as one
+    /// simdgroup-matrix tile instead of scalar FMAs (same bits at every
+    /// threshold; fewer FMA issues where the M5 decode path is issue-bound).
+    /// `DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT` (6 restores the previous default).
     nonisolated(unsafe) static var expertGroupTileAt = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 6)
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 3)
     /// Fewest rows of a step the blocked grouped GEMVs take: 2 (default, so
     /// verify windows of 2 to 8 rows share NVFP4/MXFP8 weight decodes across
     /// colliding pairs and dispatch >= tileAt pairs as MMA tiles).
