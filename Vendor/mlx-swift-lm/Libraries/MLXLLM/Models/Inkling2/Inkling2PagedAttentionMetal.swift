@@ -1112,7 +1112,10 @@ enum Inkling2PagedAttentionMetal {
             const int base = info[1];
             const int window = info[3];
             const int qpos = qstart + i;
-            const int lo = ink2::lowest_key(qpos, base, window);
+            // The sibling's window starts at its logical position, but its own
+            // key is written at its physical position.
+            const int logical_qpos = qpos - int(SIBLING_TILE && L == 3 && i == 2 && info[7] != 0);
+            const int lo = ink2::lowest_key(logical_qpos, base, window);
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             float m = -FLT_MAX;
             float l = 0.0f;
@@ -1981,9 +1984,12 @@ enum Inkling2PagedAttentionMetal {
                     const uchar act = tg_page_act[pg_slot];
                     if (act == 0) continue;
                     const float corr = tg_corr[pg_slot * 8 + fc.y];
-                    const float ps = tg_ps[pg_slot * 8 + fc.y];
-                    half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
-                    half_l = fma(half_l, corr, ps);
+                    // Only d_blk 0 publishes half_m/half_l; skip the other simdgroups' redundant reads.
+                    if (DECATTN_ZS == 0 || d_blk == 0) {
+                        const float ps = tg_ps[pg_slot * 8 + fc.y];
+                        half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
+                        half_l = fma(half_l, corr, ps);
+                    }
                     const float4 pfv = *reinterpret_cast<threadgroup const float4*>(tg_pf + pg_slot * 128 + lane * 4);
                     ink2::frag pf0, pf1;
                     ink2::set_frag(pf0, pfv.x, pfv.y);
@@ -2151,7 +2157,7 @@ enum Inkling2PagedAttentionMetal {
             if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 
             if ((int)sg < pairs) {
-                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos / PTOK - sg_lo / PTOK + 1;
+                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos_hi / PTOK - sg_lo / PTOK + 1;
                 const size_t s0 = (size_t)sg * maxparts + pbeg;
                 const int own_k = z - pbeg;
                 const float sink_val = float(sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]);
@@ -2400,7 +2406,7 @@ enum Inkling2PagedAttentionMetal {
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (h_idx == 0 && present && lo_row <= (p + 1) * PTOK - 1 && qpos_row >= p * PTOK) {
+                if (h_idx == 0 && present && lo_row <= (p + 1) * PTOK - 1 && qstart + qi_row >= p * PTOK) {
                     threadgroup const float* src = tg_pf + fc.y * (D + 2);
                     threadgroup float* rop = tg_ro + fc.y * D;
                     float ha, hb;
@@ -2955,9 +2961,12 @@ enum Inkling2PagedAttentionMetal {
                     const uchar act = tg_page_act[pg_slot];
                     if (act == 0) continue;
                     const float corr = tg_corr[pg_slot * 8 + fc.y];
-                    const float ps = tg_ps[pg_slot * 8 + fc.y];
-                    half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
-                    half_l = fma(half_l, corr, ps);
+                    // Only d_blk 0 publishes half_m/half_l; skip the other simdgroups' redundant reads.
+                    if (DECATTN_ZS == 0 || d_blk == 0) {
+                        const float ps = tg_ps[pg_slot * 8 + fc.y];
+                        half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
+                        half_l = fma(half_l, corr, ps);
+                    }
                     const float4 pfv = *reinterpret_cast<threadgroup const float4*>(tg_pf + pg_slot * 128 + lane * 4);
                     ink2::frag pf0, pf1;
                     ink2::set_frag(pf0, pfv.x, pfv.y);

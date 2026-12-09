@@ -832,6 +832,16 @@ extension EngineLoopV2 {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_LOOKUP"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// `DARKBLOOM_INKLING2_SAM_MIN4=0` restores the host scan for `4 <= minN < 8` (default on: 4-gram suffix index).
+    static let mtpSAMMin4Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_MIN4"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_SAM_VERIFY=1` runs index and scan on every lookup and traps on any difference.
+    static let mtpSAMVerifyEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_VERIFY"]?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
     /// O(1) recency-indexed suffix lookup (`CBv2PromptSuffixStore`, up to 16-gram longest match)
@@ -844,12 +854,31 @@ extension EngineLoopV2 {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
-        if mtpSAMLookupEnabled, minN >= 8, let rid = requestID {
-            return CBv2PromptSuffixStore.shared.lookup(
+        if mtpSAMLookupEnabled, minN >= 8 || (mtpSAMMin4Enabled && minN >= 4), let rid = requestID {
+            let indexed = CBv2PromptSuffixStore.shared.lookup(
+                gram: minN >= 8 ? 8 : 4,
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
                 extendMinN: mtpLookupExtendMinN)
+            if mtpSAMVerifyEnabled {
+                let scanned = mtpPromptLookupScan(
+                    confirmed, carry: carry, minK: minK, maxK: maxK, minN: minN, maxN: maxN)
+                if indexed != scanned {
+                    preconditionFailure(
+                        "SAM_VERIFY mismatch n=\(confirmed.count) carry=\(carry) minK=\(minK) maxK=\(maxK) minN=\(minN) maxN=\(maxN) index=\(String(describing: indexed)) scan=\(String(describing: scanned))"
+                    )
+                }
+            }
+            return indexed
         }
+        return mtpPromptLookupScan(
+            confirmed, carry: carry, minK: minK, maxK: maxK, minN: minN, maxN: maxN)
+    }
+
+    /// Reference multi-N recency-first scan (the exact semantics the suffix index must reproduce).
+    static func mtpPromptLookupScan(
+        _ confirmed: [Int], carry: Int, minK: Int, maxK: Int, minN: Int, maxN: Int
+    ) -> [Int]? {
         let confirmedCount = confirmed.count
         let needsCarry = confirmed.last != carry
         let end = confirmedCount + (needsCarry ? 1 : 0)
