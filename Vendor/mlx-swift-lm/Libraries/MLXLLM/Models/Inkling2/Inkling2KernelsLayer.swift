@@ -2760,6 +2760,26 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int ltid = int(thread_index_in_threadgroup);
             const int live = min(ROWS, max(1, liveRows[0]));
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            // Router-independent loads go before the rank barrier, and the expert-output loads of all live
+            // rows go before the sequential conv over rows: same values, same math, fewer exposed latencies.
+            const bool eok = e < H;
+            float4 c4 = float4(0.0f);
+            T h0 = T(0), h1 = T(0), h2 = T(0);
+            float resv[ROWS];
+            T anv[ROWS][3];
+            if (eok) {
+                const int mps1p = int(mp_strides[1]), mpep = e * int(mp_strides[2]);
+                c4 = ((const device float4*)cw)[e];
+                h0 = mp[mpep]; h1 = mp[mps1p + mpep]; h2 = mp[2 * mps1p + mpep];
+                #pragma unroll
+                for (int t = 0; t < ROWS; t++) {
+                    if (t < live) {
+                        resv[t] = res[size_t(t) * H + e];
+                        #pragma unroll
+                        for (int j = 0; j < 3; j++) anv[t][j] = an[(size_t(t) * 3 + j) * H + e];
+                    }
+                }
+            }
             threadgroup int order[ROWS][TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
             if constexpr (PAR_RANK) {
@@ -2787,18 +2807,26 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (e >= H) return;
-            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            if (!eok) return;
             const device T* ye = y + e;
-            const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
-            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+            T yk[ROWS][TOPK];
+            float wk[ROWS][TOPK];
+            #pragma unroll
+            for (int t = 0; t < ROWS; t++) {
+                if (t < live) {
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) { yk[t][k] = ye[size_t(order[t][k]) * H]; wk[t][k] = wl_ord[t][k]; }
+                }
+            }
             T sh0 = h0, sh1 = h1, sh2 = h2;
-            for (int t = 0; t < live; t++) {
+            #pragma unroll
+            for (int t = 0; t < ROWS; t++) {
+                if (t >= live) break;
                 if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
                 float sum = 0.0f;
                 #pragma unroll
-                for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
+                for (int k = 0; k < TOPK; k++) sum += float(yk[t][k]) * wk[t][k];
                 const T h3 = static_cast<T>(sum);
                 float acc = fma(float(h0), c4.x, 0.0f);
                 acc = fma(float(h1), c4.y, acc);
@@ -2807,12 +2835,12 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 acc = fma(now, c4.w, acc);
                 float yv = (acc + now) * norm;
                 if (RR) yv = float(static_cast<T>(yv));
-                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                out[size_t(t) * H + e] = static_cast<T>(resv[t] + yv);
                 if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
                 const size_t base = size_t(t) * 3;
-                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
-                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
-                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                sn[(base + 0) * (2 * H) + e] = anv[t][0]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                sn[(base + 1) * (2 * H) + e] = anv[t][1]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                sn[(base + 2) * (2 * H) + e] = anv[t][2]; sn[(base + 2) * (2 * H) + H + e] = h3;
                 h0 = h1; h1 = h2; h2 = h3;
                 if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
