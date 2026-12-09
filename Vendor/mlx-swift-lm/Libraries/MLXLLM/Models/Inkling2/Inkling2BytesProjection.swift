@@ -2113,7 +2113,66 @@ public enum Inkling2BytesProjection {
                 _ = coded(lmW, buildTile: false)
             }
         }
+        prewarmDecodePSOs(model)
+        Inkling2NVFP4Scales5.warm(model)
+        Inkling2Kernels.warmExpertDecodeCodecs(model)
         Memory.clearCache()
+    }
+
+    /// Builds the decode pipelines of the coded segmented attention projections and the fused
+    /// `oProj + postAttnConv` for 1 ... `maxRows` rows on zero inputs during `prepare()`
+    /// (outputs evaluated and dropped), so the first decode steps do not compile them.
+    private static func prewarmDecodePSOs(_ model: Inkling2Model) {
+        guard segPreEnabled, tileEnabled else { return }
+        let rr = Inkling2Kernels.referenceRounding
+        var seenA = Set<String>(), seenW = Set<String>(), outs: [MLXArray] = []
+        for layer in model.model.layers {
+            let a = layer.attention
+            let q = a.queryProjection.weight, r = a.relativeLinear.weight, s = a.sinkProjection.weight
+            let g = a.outputGate.weight, k = a.keyProjection.weight, v = a.valueProjection.weight, o = a.outputProjection.weight
+            let kc = layer.isFull ? a.keyConvolution as? Inkling2DynamicShortConvolution : nil
+            let vc = layer.isFull ? a.valueConvolution as? Inkling2DynamicShortConvolution : nil
+            let ws: [MLXArray] = (kc != nil && vc != nil) ? [q, r, s, g, k, kc!.weightProjection, v, vc!.weightProjection] : [q, r, s, g, k, v]
+            let sz = ws.map { $0.dim(0) }, tot = sz.reduce(0, +), ak = q.dim(1), go = q.dim(0) + r.dim(0) + s.dim(0)
+            if let b = lock.withLock({ banks[ws.map { ObjectIdentifier($0) }]?.1 }), b.packedPreTile != nil,
+                seenA.insert("\(sz)_\(ak)_\(b.base)").inserted
+            {
+                let sh = ws.map { Inkling2Kernels.Segment(input: 0, weight: $0) }
+                let ds = zip(ws.count == 8 ? [0, 0, 0, 0, 1, 1, 2, 2] : [0, 0, 0, 0, 1, 2], ws).map { Inkling2Kernels.Segment(input: $0.0, weight: $0.1) }
+                for rows in 1 ... maxRows {
+                    let x = MLXArray.zeros([rows, ak], dtype: .bfloat16)
+                    let y0 = segmentedProduct([x], sh, outType: .bfloat16)
+                    let y1 = segmentedProduct([x, x, x], ds, outType: .bfloat16)
+                    if rows == 1 || rows == 5 { if let y0 { outs.append(y0) }; if let y1 { outs.append(y1) } }
+                }
+                // One-sequence 3-row steps pass packed activation pairs (`PAIRED_X`): a separate pipeline.
+                if projectionPairsEnabled {
+                    let x = MLXArray.zeros([3, ak], dtype: .bfloat16)
+                    let p1 = MLXArray.zeros([1, 4, ak], dtype: .bfloat16), p3 = MLXArray.zeros([3, 4, ak], dtype: .bfloat16)
+                    if let y = segmentedProduct([x], sh, outType: .bfloat16, projectionPairs: p1) { outs.append(y) }
+                    if let y = segmentedProduct([x, x, x], ds, outType: .bfloat16, projectionPairs: p3) { outs.append(y) }
+                }
+            }
+            if let ob = lock.withLock({ banks[[ObjectIdentifier(o)]]?.1 }),
+                seenW.insert("\(o.dim(0))_\(o.dim(1))_\(tot)_\(go)_\(ob.base)_\(layer.isBlockBoundary)").inserted
+            {
+                let on = o.dim(0), ok = o.dim(1), cw = MLXArray.zeros([on, 4], dtype: .float32)
+                for rows in 1 ... maxRows {
+                    let att = MLXArray.zeros([rows, ok], dtype: .bfloat16), prod = MLXArray.zeros([rows, tot], dtype: .bfloat16)
+                    let hid = MLXArray.zeros([rows, on], dtype: .bfloat16), cs = MLXArray.zeros([1, 3, on], dtype: .bfloat16)
+                    let lp = MLXArray([Float(rows), 0, 0, 0, 0, 0, 0, 0])
+                    for cap in [false, true] {
+                        let y = oProjPostAttnConv(attended: att, products: prod, offset: go, weight: o, convState: cs, convWeight: cw, hidden: hid, tokens: rows, tokensParams: lp, boundary: layer.isBlockBoundary, capture: cap, referenceRounding: rr, pregated: attnPregateEnabled)
+                        if rows == 1 || rows == 2 || rows == 5, let y { outs.append(y.0) }
+                        if attnPregateEnabled {
+                            let y0 = oProjPostAttnConv(attended: att, products: prod, offset: go, weight: o, convState: cs, convWeight: cw, hidden: hid, tokens: rows, tokensParams: lp, boundary: layer.isBlockBoundary, capture: cap, referenceRounding: rr, pregated: false)
+                            if rows == 1 || rows == 2 || rows == 5, let y0 { outs.append(y0.0) }
+                        }
+                    }
+                }
+            }
+        }
+        if !outs.isEmpty { eval(outs) }
     }
 
     /// Coded replacement for `Inkling2Kernels.segmentedProduct` (1 ... 8 BF16 rows, BF16 weights).

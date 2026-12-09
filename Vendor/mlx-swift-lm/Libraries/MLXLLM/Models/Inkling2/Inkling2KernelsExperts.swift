@@ -4544,4 +4544,30 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             gateCap: moe.gateSoftcap, upCap: moe.upSoftcap
         )?.reshaped(shape)
     }
+
+    /// Builds the decode expert pipelines (`expertsUpDown`: gate/up, down, plan; packed-scale
+    /// variants) for rows `1 ... 8` on zero inputs during `prepare()`, once per distinct bank
+    /// configuration, with the layer's own caps; outputs are evaluated and dropped.
+    static func warmExpertDecodeCodecs(_ model: Inkling2Model) {
+        guard active else { return }
+        var seen = Set<String>(), outs: [MLXArray] = []
+        for layer in model.model.layers {
+            guard let gu = weights(of: layer.mlp.experts.gateUp),
+                let dn = weights(of: layer.mlp.experts.down)
+            else { continue }
+            let psU = gu.scales.flatMap({ Inkling2NVFP4Scales5.lookup($0) })
+            let psD = dn.scales.flatMap({ Inkling2NVFP4Scales5.lookup($0) })
+            let h = gu.inputs, tk = layer.mlp.router.topK
+            let gateCap = layer.mlp.gateSoftcap, upCap = layer.mlp.upSoftcap
+            let key = "\(gu.formatCode)_\(gu.experts)_\(gu.outputs)_\(h)_\(dn.formatCode)_\(dn.outputs)_\(dn.inputs)_\(tk)_"
+                + "\(psU?.mode ?? -1)_\(psU?.allFit ?? false)_\(psD?.mode ?? -1)_\(psD?.allFit ?? false)_\(gateCap)_\(upCap)"
+            if !seen.insert(key).inserted { continue }
+            for rows in 1 ... 8 {
+                let x = MLXArray.zeros([rows, h], dtype: .bfloat16)
+                let idx = MLXArray((0 ..< rows * tk).map { UInt32($0 % tk) }, [rows, tk])
+                if let y = expertsUpDown(x, indices: idx, gateUp: gu, down: dn, gateCap: gateCap, upCap: upCap) { outs.append(y) }
+            }
+        }
+        if !outs.isEmpty { eval(outs) }
+    }
 }
