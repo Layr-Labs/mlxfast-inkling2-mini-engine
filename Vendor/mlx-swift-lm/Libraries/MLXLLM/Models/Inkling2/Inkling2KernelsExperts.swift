@@ -679,6 +679,29 @@ extension Inkling2Kernels {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_PAIR_DECODE"]
             .map { $0 == "1" } ?? true
 
+    private static let expertScaledPairDecode =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SCALED_PAIR_DECODE"] != "0"
+
+    // All packed SC5 formats use positive original E4M3 scale codes 64...126.
+    // Build the universal scaled pair decoder once with the same device conversion
+    // used by the arithmetic path. No checkpoint data is stored in this table.
+    nonisolated(unsafe) private static let scaledExpertPairs: MLXArray = {
+        let firstScale = MLXArray([UInt32](repeating: 64, count: 8))
+        guard expertScaledPairDecode else { return firstScale }
+        let count = 63 * 256
+        let prepare = MLXFast.metalKernel(
+            name: "inkling2_sc5_scaled_pairs", inputNames: ["firstScale"], outputNames: ["out"],
+            source: """
+                const uint i = thread_position_in_grid.x;
+                const float s = as_type<float>(((i >> 8) + firstScale[0] + 1072u) << 20);
+                out[i] = as_type<uint>(half2(ink2e_e2m1_byte<0>(i) * s));
+                """, header: expertsGemvHeader)
+        let pairs = prepare([firstScale], grid: (count, 1, 1), threadGroup: (256, 1, 1),
+                            outputShapes: [[count]], outputDTypes: [.uint32])[0]
+        eval(pairs)
+        return pairs
+    }()
+
     /// Helpers of the version-2 one-row kernels. Each lane runs split-K chain
     /// `ks` (superblocks ks, ks + SK, ...) of R weight rows at once: one wide
     /// load per row and superblock, the 32 input values loaded and widened
@@ -1802,69 +1825,81 @@ extension Inkling2Kernels {
                     ink2_e4m3_shifted(s16 >> 8) * 4194304.0f);
             }
 
-            template <typename T>
+            template <int J, bool SCALED>
+            __attribute__((always_inline))
+            inline float2 ink2e_scaled_pair(uint word, float s, const device uint* lut) {
+                if constexpr (SCALED) {
+                    const uint tableRow = (as_type<uint>(s) >> 20) - (64u + 1072u);
+                    const uint b = (word >> (8 * J)) & 255u;
+                    return float2(as_type<half2>(lut[(tableRow << 8) | b]));
+                } else {
+                    return ink2e_e2m1_byte<J>(word) * s;
+                }
+            }
+
+            template <typename T, bool SCALED = false>
             __attribute__((always_inline))
             inline float ink2e_dot_nvfp4_u4_f2(
-                uint4 wv, float2 sab, const device uint4* xp, float a) {
+                uint4 wv, float2 sab, const device uint4* xp, float a, const device uint* lut = nullptr) {
                 const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
                 const float sa = sab.x, sb_ = sab.y;
                 const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q0) * sa,  x0.x, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q1) * sa,  x1.x, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q2) * sb_, x2.x, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q3) * sb_, x3.x, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q0) * sa,  x0.y, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q1) * sa,  x1.y, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q2) * sb_, x2.y, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<1>(q3) * sb_, x3.y, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q0) * sa,  x0.z, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q1) * sa,  x1.z, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q2) * sb_, x2.z, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<2>(q3) * sb_, x3.z, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q0) * sa,  x0.w, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q1) * sa,  x1.w, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q2) * sb_, x2.w, a);
-                a = ink2e_fma_f2<T>(ink2e_e2m1_byte<3>(q3) * sb_, x3.w, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<0, SCALED>(q0, sa, lut),  x0.x, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<0, SCALED>(q1, sa, lut),  x1.x, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<0, SCALED>(q2, sb_, lut), x2.x, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<0, SCALED>(q3, sb_, lut), x3.x, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<1, SCALED>(q0, sa, lut),  x0.y, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<1, SCALED>(q1, sa, lut),  x1.y, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<1, SCALED>(q2, sb_, lut), x2.y, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<1, SCALED>(q3, sb_, lut), x3.y, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<2, SCALED>(q0, sa, lut),  x0.z, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<2, SCALED>(q1, sa, lut),  x1.z, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<2, SCALED>(q2, sb_, lut), x2.z, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<2, SCALED>(q3, sb_, lut), x3.z, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<3, SCALED>(q0, sa, lut),  x0.w, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<3, SCALED>(q1, sa, lut),  x1.w, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<3, SCALED>(q2, sb_, lut), x2.w, a);
+                a = ink2e_fma_f2<T>(ink2e_scaled_pair<3, SCALED>(q3, sb_, lut), x3.w, a);
                 return a;
             }
 
-            template <int J, typename T>
+            template <int J, typename T, bool SCALED>
             __attribute__((always_inline))
             inline void ink2e_nvfp4_dot2_j(
                 uint4 wv, float sa, float sb_,
                 uint x00, uint x01, uint x02, uint x03,
                 uint x10, uint x11, uint x12, uint x13,
-                thread float& a0, thread float& a1) {
+                thread float& a0, thread float& a1, const device uint* lut) {
                 float2 w;
-                w = ink2e_e2m1_byte<J>(wv.x) * sa;  a0 = ink2e_fma_f2<T>(w, x00, a0); a1 = ink2e_fma_f2<T>(w, x10, a1);
-                w = ink2e_e2m1_byte<J>(wv.y) * sa;  a0 = ink2e_fma_f2<T>(w, x01, a0); a1 = ink2e_fma_f2<T>(w, x11, a1);
-                w = ink2e_e2m1_byte<J>(wv.z) * sb_; a0 = ink2e_fma_f2<T>(w, x02, a0); a1 = ink2e_fma_f2<T>(w, x12, a1);
-                w = ink2e_e2m1_byte<J>(wv.w) * sb_; a0 = ink2e_fma_f2<T>(w, x03, a0); a1 = ink2e_fma_f2<T>(w, x13, a1);
+                w = ink2e_scaled_pair<J, SCALED>(wv.x, sa, lut);  a0 = ink2e_fma_f2<T>(w, x00, a0); a1 = ink2e_fma_f2<T>(w, x10, a1);
+                w = ink2e_scaled_pair<J, SCALED>(wv.y, sa, lut);  a0 = ink2e_fma_f2<T>(w, x01, a0); a1 = ink2e_fma_f2<T>(w, x11, a1);
+                w = ink2e_scaled_pair<J, SCALED>(wv.z, sb_, lut); a0 = ink2e_fma_f2<T>(w, x02, a0); a1 = ink2e_fma_f2<T>(w, x12, a1);
+                w = ink2e_scaled_pair<J, SCALED>(wv.w, sb_, lut); a0 = ink2e_fma_f2<T>(w, x03, a0); a1 = ink2e_fma_f2<T>(w, x13, a1);
             }
 
-            template <int J, typename T>
+            template <int J, typename T, bool SCALED>
             __attribute__((always_inline))
             inline void ink2e_nvfp4_dot3_j(
                 uint4 wv, float sa, float sb_,
                 uint x00, uint x01, uint x02, uint x03,
                 uint x10, uint x11, uint x12, uint x13,
                 uint x20, uint x21, uint x22, uint x23,
-                thread float& a0, thread float& a1, thread float& a2) {
+                thread float& a0, thread float& a1, thread float& a2, const device uint* lut) {
                 float2 w;
-                w = ink2e_e2m1_byte<J>(wv.x) * sa;  a0 = ink2e_fma_f2<T>(w, x00, a0); a1 = ink2e_fma_f2<T>(w, x10, a1); a2 = ink2e_fma_f2<T>(w, x20, a2);
-                w = ink2e_e2m1_byte<J>(wv.y) * sa;  a0 = ink2e_fma_f2<T>(w, x01, a0); a1 = ink2e_fma_f2<T>(w, x11, a1); a2 = ink2e_fma_f2<T>(w, x21, a2);
-                w = ink2e_e2m1_byte<J>(wv.z) * sb_; a0 = ink2e_fma_f2<T>(w, x02, a0); a1 = ink2e_fma_f2<T>(w, x12, a1); a2 = ink2e_fma_f2<T>(w, x22, a2);
-                w = ink2e_e2m1_byte<J>(wv.w) * sb_; a0 = ink2e_fma_f2<T>(w, x03, a0); a1 = ink2e_fma_f2<T>(w, x13, a1); a2 = ink2e_fma_f2<T>(w, x23, a2);
+                w = ink2e_scaled_pair<J, SCALED>(wv.x, sa, lut);  a0 = ink2e_fma_f2<T>(w, x00, a0); a1 = ink2e_fma_f2<T>(w, x10, a1); a2 = ink2e_fma_f2<T>(w, x20, a2);
+                w = ink2e_scaled_pair<J, SCALED>(wv.y, sa, lut);  a0 = ink2e_fma_f2<T>(w, x01, a0); a1 = ink2e_fma_f2<T>(w, x11, a1); a2 = ink2e_fma_f2<T>(w, x21, a2);
+                w = ink2e_scaled_pair<J, SCALED>(wv.z, sb_, lut); a0 = ink2e_fma_f2<T>(w, x02, a0); a1 = ink2e_fma_f2<T>(w, x12, a1); a2 = ink2e_fma_f2<T>(w, x22, a2);
+                w = ink2e_scaled_pair<J, SCALED>(wv.w, sb_, lut); a0 = ink2e_fma_f2<T>(w, x03, a0); a1 = ink2e_fma_f2<T>(w, x13, a1); a2 = ink2e_fma_f2<T>(w, x23, a2);
             }
 
             // Bit-identical NVFP4 R=1 grouped GEMV loop using preloaded 5-bit scales.
             template <
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
-                int MPOPT, bool ALL_FIT = false, typename PL>
+                int MPOPT, bool ALL_FIT, bool SCALED, typename PL>
             __attribute__((always_inline))
             inline void ink2e_group_nvfp4_sc5_loop(
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
-                ink2e_sc5_regs sc, int ks, thread float* acc, int accStride) {
+                ink2e_sc5_regs sc, int ks, thread float* acc, int accStride, const device uint* lut) {
                 const device uint4* xb = (const device uint4*)x;
                 const device uint4* wq = (const device uint4*)row;
                 const uint o0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
@@ -1886,8 +1921,8 @@ extension Inkling2Kernels {
                             if (ns < K / 32) {
                                 qw[PF1] = wq[ns];
                             }
-                            a0 = ink2e_dot_nvfp4_u4_f2<T>(
-                                qw[0], ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it), xp0 + s * 4, a0);
+                            a0 = ink2e_dot_nvfp4_u4_f2<T, SCALED>(
+                                qw[0], ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it), xp0 + s * 4, a0, lut);
                             #pragma unroll
                             for (int p = 0; p < PF1; p++) {
                                 qw[p] = qw[p + 1];
@@ -1896,8 +1931,8 @@ extension Inkling2Kernels {
                     } else {
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
-                            a0 = ink2e_dot_nvfp4_u4_f2<T>(
-                                wq[s], ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it), xp0 + s * 4, a0);
+                            a0 = ink2e_dot_nvfp4_u4_f2<T, SCALED>(
+                                wq[s], ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it), xp0 + s * 4, a0, lut);
                         }
                     }
                     acc[0] = a0;
@@ -1921,10 +1956,10 @@ extension Inkling2Kernels {
                             const device uint4* p1 = xb + o1 + s * 4;
                             const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
                             const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
-                            ink2e_nvfp4_dot2_j<0, T>(wv, sa, sb_, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, a0, a1);
-                            ink2e_nvfp4_dot2_j<1, T>(wv, sa, sb_, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, a0, a1);
-                            ink2e_nvfp4_dot2_j<2, T>(wv, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, a0, a1);
-                            ink2e_nvfp4_dot2_j<3, T>(wv, sa, sb_, x00.w, x01.w, x02.w, x03.w, x10.w, x11.w, x12.w, x13.w, a0, a1);
+                            ink2e_nvfp4_dot2_j<0, T, SCALED>(wv, sa, sb_, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, a0, a1, lut);
+                            ink2e_nvfp4_dot2_j<1, T, SCALED>(wv, sa, sb_, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, a0, a1, lut);
+                            ink2e_nvfp4_dot2_j<2, T, SCALED>(wv, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, a0, a1, lut);
+                            ink2e_nvfp4_dot2_j<3, T, SCALED>(wv, sa, sb_, x00.w, x01.w, x02.w, x03.w, x10.w, x11.w, x12.w, x13.w, a0, a1, lut);
                             if constexpr (MPOPT == 2) { wv = nwv; }
                         }
                     } else {
@@ -1945,14 +1980,14 @@ extension Inkling2Kernels {
                                 const uint2 u00 = p0[0], u01 = p0[2], u02 = p0[4], u03 = p0[6];
                                 const uint2 u10 = p1[0], u11 = p1[2], u12 = p1[4], u13 = p1[6];
                                 float2 w;
-                                w = ink2e_e2m1_byte<0>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.x, a0); a1 = ink2e_fma_f2<T>(w, u10.x, a1);
-                                w = ink2e_e2m1_byte<0>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.x, a0); a1 = ink2e_fma_f2<T>(w, u11.x, a1);
-                                w = ink2e_e2m1_byte<0>(r2) * sb_; a0 = ink2e_fma_f2<T>(w, u02.x, a0); a1 = ink2e_fma_f2<T>(w, u12.x, a1);
-                                w = ink2e_e2m1_byte<0>(r3) * sb_; a0 = ink2e_fma_f2<T>(w, u03.x, a0); a1 = ink2e_fma_f2<T>(w, u13.x, a1);
-                                w = ink2e_e2m1_byte<1>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.y, a0); a1 = ink2e_fma_f2<T>(w, u10.y, a1);
-                                w = ink2e_e2m1_byte<1>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.y, a0); a1 = ink2e_fma_f2<T>(w, u11.y, a1);
-                                w = ink2e_e2m1_byte<1>(r2) * sb_; a0 = ink2e_fma_f2<T>(w, u02.y, a0); a1 = ink2e_fma_f2<T>(w, u12.y, a1);
-                                w = ink2e_e2m1_byte<1>(r3) * sb_; a0 = ink2e_fma_f2<T>(w, u03.y, a0); a1 = ink2e_fma_f2<T>(w, u13.y, a1);
+                                w = ink2e_scaled_pair<0, SCALED>(r0, sa, lut);  a0 = ink2e_fma_f2<T>(w, u00.x, a0); a1 = ink2e_fma_f2<T>(w, u10.x, a1);
+                                w = ink2e_scaled_pair<0, SCALED>(r1, sa, lut);  a0 = ink2e_fma_f2<T>(w, u01.x, a0); a1 = ink2e_fma_f2<T>(w, u11.x, a1);
+                                w = ink2e_scaled_pair<0, SCALED>(r2, sb_, lut); a0 = ink2e_fma_f2<T>(w, u02.x, a0); a1 = ink2e_fma_f2<T>(w, u12.x, a1);
+                                w = ink2e_scaled_pair<0, SCALED>(r3, sb_, lut); a0 = ink2e_fma_f2<T>(w, u03.x, a0); a1 = ink2e_fma_f2<T>(w, u13.x, a1);
+                                w = ink2e_scaled_pair<1, SCALED>(r0, sa, lut);  a0 = ink2e_fma_f2<T>(w, u00.y, a0); a1 = ink2e_fma_f2<T>(w, u10.y, a1);
+                                w = ink2e_scaled_pair<1, SCALED>(r1, sa, lut);  a0 = ink2e_fma_f2<T>(w, u01.y, a0); a1 = ink2e_fma_f2<T>(w, u11.y, a1);
+                                w = ink2e_scaled_pair<1, SCALED>(r2, sb_, lut); a0 = ink2e_fma_f2<T>(w, u02.y, a0); a1 = ink2e_fma_f2<T>(w, u12.y, a1);
+                                w = ink2e_scaled_pair<1, SCALED>(r3, sb_, lut); a0 = ink2e_fma_f2<T>(w, u03.y, a0); a1 = ink2e_fma_f2<T>(w, u13.y, a1);
                             }
                         }
                     }
@@ -1980,10 +2015,10 @@ extension Inkling2Kernels {
                                 const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
                                 const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
                                 const uint4 x20 = p2[0], x21 = p2[1], x22 = p2[2], x23 = p2[3];
-                                ink2e_nvfp4_dot3_j<0, T>(wv, sa, sb_, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, x20.x, x21.x, x22.x, x23.x, a0, a1, a2);
-                                ink2e_nvfp4_dot3_j<1, T>(wv, sa, sb_, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, x20.y, x21.y, x22.y, x23.y, a0, a1, a2);
-                                ink2e_nvfp4_dot3_j<2, T>(wv, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, x20.z, x21.z, x22.z, x23.z, a0, a1, a2);
-                                ink2e_nvfp4_dot3_j<3, T>(wv, sa, sb_, x00.w, x01.w, x02.w, x03.w, x10.w, x11.w, x12.w, x13.w, x20.w, x21.w, x22.w, x23.w, a0, a1, a2);
+                                ink2e_nvfp4_dot3_j<0, T, SCALED>(wv, sa, sb_, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, x20.x, x21.x, x22.x, x23.x, a0, a1, a2, lut);
+                                ink2e_nvfp4_dot3_j<1, T, SCALED>(wv, sa, sb_, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, x20.y, x21.y, x22.y, x23.y, a0, a1, a2, lut);
+                                ink2e_nvfp4_dot3_j<2, T, SCALED>(wv, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, x20.z, x21.z, x22.z, x23.z, a0, a1, a2, lut);
+                                ink2e_nvfp4_dot3_j<3, T, SCALED>(wv, sa, sb_, x00.w, x01.w, x02.w, x03.w, x10.w, x11.w, x12.w, x13.w, x20.w, x21.w, x22.w, x23.w, a0, a1, a2, lut);
                                 if constexpr (MPOPT == 2) { wv = nwv; }
                             }
                         } else {
@@ -2003,10 +2038,10 @@ extension Inkling2Kernels {
                                     const device uint* p1 = x1_1 + s * 16 + j;
                                     const device uint* p2 = x1_2 + s * 16 + j;
                                     float2 w;
-                                    w = ink2e_e2m1_byte<0>(q0 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[0],  a0); a1 = ink2e_fma_f2<T>(w, p1[0],  a1); a2 = ink2e_fma_f2<T>(w, p2[0],  a2);
-                                    w = ink2e_e2m1_byte<0>(q1 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[4],  a0); a1 = ink2e_fma_f2<T>(w, p1[4],  a1); a2 = ink2e_fma_f2<T>(w, p2[4],  a2);
-                                    w = ink2e_e2m1_byte<0>(q2 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[8],  a0); a1 = ink2e_fma_f2<T>(w, p1[8],  a1); a2 = ink2e_fma_f2<T>(w, p2[8],  a2);
-                                    w = ink2e_e2m1_byte<0>(q3 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[12], a0); a1 = ink2e_fma_f2<T>(w, p1[12], a1); a2 = ink2e_fma_f2<T>(w, p2[12], a2);
+                                    w = ink2e_scaled_pair<0, SCALED>(q0 >> sh, sa, lut);  a0 = ink2e_fma_f2<T>(w, p0[0],  a0); a1 = ink2e_fma_f2<T>(w, p1[0],  a1); a2 = ink2e_fma_f2<T>(w, p2[0],  a2);
+                                    w = ink2e_scaled_pair<0, SCALED>(q1 >> sh, sa, lut);  a0 = ink2e_fma_f2<T>(w, p0[4],  a0); a1 = ink2e_fma_f2<T>(w, p1[4],  a1); a2 = ink2e_fma_f2<T>(w, p2[4],  a2);
+                                    w = ink2e_scaled_pair<0, SCALED>(q2 >> sh, sb_, lut); a0 = ink2e_fma_f2<T>(w, p0[8],  a0); a1 = ink2e_fma_f2<T>(w, p1[8],  a1); a2 = ink2e_fma_f2<T>(w, p2[8],  a2);
+                                    w = ink2e_scaled_pair<0, SCALED>(q3 >> sh, sb_, lut); a0 = ink2e_fma_f2<T>(w, p0[12], a0); a1 = ink2e_fma_f2<T>(w, p1[12], a1); a2 = ink2e_fma_f2<T>(w, p2[12], a2);
                                 }
                             }
                         }
@@ -2036,10 +2071,10 @@ extension Inkling2Kernels {
                             const device uint* p2 = x1_2 + s * 16 + j;
                             const device uint* p3 = x1_3 + s * 16 + j;
                             float2 w;
-                            w = ink2e_e2m1_byte<0>(q0 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[0],  a0); a1 = ink2e_fma_f2<T>(w, p1[0],  a1); a2 = ink2e_fma_f2<T>(w, p2[0],  a2); a3 = ink2e_fma_f2<T>(w, p3[0],  a3);
-                            w = ink2e_e2m1_byte<0>(q1 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[4],  a0); a1 = ink2e_fma_f2<T>(w, p1[4],  a1); a2 = ink2e_fma_f2<T>(w, p2[4],  a2); a3 = ink2e_fma_f2<T>(w, p3[4],  a3);
-                            w = ink2e_e2m1_byte<0>(q2 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[8],  a0); a1 = ink2e_fma_f2<T>(w, p1[8],  a1); a2 = ink2e_fma_f2<T>(w, p2[8],  a2); a3 = ink2e_fma_f2<T>(w, p3[8],  a3);
-                            w = ink2e_e2m1_byte<0>(q3 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[12], a0); a1 = ink2e_fma_f2<T>(w, p1[12], a1); a2 = ink2e_fma_f2<T>(w, p2[12], a2); a3 = ink2e_fma_f2<T>(w, p3[12], a3);
+                            w = ink2e_scaled_pair<0, SCALED>(q0 >> sh, sa, lut);  a0 = ink2e_fma_f2<T>(w, p0[0],  a0); a1 = ink2e_fma_f2<T>(w, p1[0],  a1); a2 = ink2e_fma_f2<T>(w, p2[0],  a2); a3 = ink2e_fma_f2<T>(w, p3[0],  a3);
+                            w = ink2e_scaled_pair<0, SCALED>(q1 >> sh, sa, lut);  a0 = ink2e_fma_f2<T>(w, p0[4],  a0); a1 = ink2e_fma_f2<T>(w, p1[4],  a1); a2 = ink2e_fma_f2<T>(w, p2[4],  a2); a3 = ink2e_fma_f2<T>(w, p3[4],  a3);
+                            w = ink2e_scaled_pair<0, SCALED>(q2 >> sh, sb_, lut); a0 = ink2e_fma_f2<T>(w, p0[8],  a0); a1 = ink2e_fma_f2<T>(w, p1[8],  a1); a2 = ink2e_fma_f2<T>(w, p2[8],  a2); a3 = ink2e_fma_f2<T>(w, p3[8],  a3);
+                            w = ink2e_scaled_pair<0, SCALED>(q3 >> sh, sb_, lut); a0 = ink2e_fma_f2<T>(w, p0[12], a0); a1 = ink2e_fma_f2<T>(w, p1[12], a1); a2 = ink2e_fma_f2<T>(w, p2[12], a2); a3 = ink2e_fma_f2<T>(w, p3[12], a3);
                         }
                     }
                     acc[0] = a0; acc[accStride] = a1; acc[2 * accStride] = a2; acc[3 * accStride] = a3;
@@ -2051,11 +2086,11 @@ extension Inkling2Kernels {
 // in the same order, one pair at a time, from the raw scales.
 template <
     typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
-    int MPOPT, bool ALL_FIT, bool SPLIT, typename PL>
+    int MPOPT, bool ALL_FIT, bool SPLIT, bool SCALED, typename PL>
 __attribute__((always_inline))
 inline void ink2e_group_nvfp4_sc5_r1(
     const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
-    ink2e_sc5_regs sc, int ks, thread float* acc, int accStride) {
+    ink2e_sc5_regs sc, int ks, thread float* acc, int accStride, const device uint* lut) {
     if constexpr (SPLIT && !ALL_FIT) {
         if (__builtin_expect(sc.baseP1072 == 0u, 0)) {
             const device uint4* wq = (const device uint4*)row;
@@ -2077,8 +2112,8 @@ inline void ink2e_group_nvfp4_sc5_r1(
             return;
         }
     }
-    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT>(
-        x, list, np, row, srow, sc, ks, acc, accStride);
+    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT, SCALED && (ALL_FIT || SPLIT)>(
+        x, list, np, row, srow, sc, ks, acc, accStride, lut);
 }
 
 // Preloaded 3-bit packed MXFP8 E8M0 scales (0 K-loop scale loads, -55.6% scale DRAM).
@@ -2517,7 +2552,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksSc5Kernel = rowLimitedKernel(
         name: "inkling2_experts_gate_up_group_blocks_sc5",
-        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "lut", "caps"],
         outputNames: ["out"],
         source: plannedGroupPreamble + """
 
@@ -2537,9 +2572,9 @@ inline void ink2e_group_mxfp8_sc3_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT, ALL_FIT, SPLIT, SCALED>(
                     x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, lut);
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -2569,7 +2604,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedDownGroupBlocksSc5Kernel = rowLimitedKernel(
         name: "inkling2_experts_down_group_blocks_sc5",
-        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs"],
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "lut"],
         outputNames: ["out"],
         source: plannedGroupPreamble + """
 
@@ -2586,9 +2621,9 @@ inline void ink2e_group_mxfp8_sc3_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, SCALED>(
                     x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, lut);
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -3199,7 +3234,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
                          ("ACT_TABLE", actTable)]
-                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
+                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("SCALED", expertScaledPairDecode)])
                     return (isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel).prepare(
                         template: template(
                             gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
@@ -3209,7 +3244,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 }
                 let pIn = expertRoutingInputs(
                     isMx ? [gateUp.weight, ps.packed, gateUp.scales!]
-                        : [gateUp.weight, ps.packed, gateUp.scales!, gateUp.globalScale ?? constants.one])
+                        : [gateUp.weight, ps.packed, gateUp.scales!, gateUp.globalScale ?? constants.one, scaledExpertPairs])
                 activated = upLaunch(
                     [x] + groupRouting + pIn
                         + [actTable ? Inkling2MoEPrefill.constants.activationFactors(gateCap, upCap)
@@ -3253,7 +3288,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let downLaunch = launches.launch(downKey) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit)]
-                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
+                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("SCALED", expertScaledPairDecode)])
                     return (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel).prepare(
                         template: template(
                             down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
@@ -3263,7 +3298,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 }
                 let pIn = expertRoutingInputs(
                     isMx ? [down.weight, ps.packed, down.scales!]
-                        : [down.weight, ps.packed, down.scales!, down.globalScale ?? constants.one])
+                        : [down.weight, ps.packed, down.scales!, down.globalScale ?? constants.one, scaledExpertPairs])
                 return downLaunch([activated] + groupRouting + pIn)[0]
             }
             let downForm = sharedForm(for: down)
