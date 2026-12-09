@@ -592,7 +592,7 @@ if (valid && sub == 0) out[gid] = static_cast<OT>(total);
     /// Threads per threadgroup of the post-MLP kernel (one thread per element;
     /// `DARKBLOOM_INKLING2_POST_TG`: 32, 64, 128 or 256; default 64).
     static let postMLPThreadgroup: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POST_TG"] ?? "") ?? 64
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POST_TG"] ?? "") ?? 128
         return [32, 64, 128, 256].contains(v) ? v : 64
     }()
 
