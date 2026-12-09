@@ -1766,6 +1766,15 @@ public final class Inkling2DSparkModel: Module {
             kOut[oBase + i + HALF] = static_cast<bfloat16_t>(n1 * s + n2 * c);
             """)
 
+    /// `DARKBLOOM_INKLING2_DSPARK_SDPA_STAGED=0` restores the direct-KV `sdpaPartKernel`.
+    private static let sdpaStagedEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SDPA_STAGED"]
+            .map { $0 != "0" } ?? true
+
+    private static let sdpaSeparateProbabilitiesEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SEPARATE_PROBABILITIES"]
+            .map { $0 == "1" } ?? true
+
     /// Fused FlashDecoding Stage 1 (`B = 1`, `Q_ROWS ∈ 2...8`, `BLOCK = 8`, `D = 128`, `2 * GQA`
     /// simdgroups splitting `D` in half; `DIRECT_KV` enables direct device `simdgroup_load` for
     /// 8-row-aligned KV tiles on M5/NAX: 78 GPR / 0 B spill on `g17s`; TG-staged 62 GPR on `g15d`).
@@ -1775,6 +1784,7 @@ public final class Inkling2DSparkModel: Module {
         outputNames: ["pOut", "pMax", "pSum"],
         source: """
         constexpr int D = 128, BLOCK = 8, BK = 16;
+        static_assert(!SEPARATE_PROBABILITIES || (DIRECT_KV && GQA == 3));
         const uint tg = threadgroup_position_in_grid.x;
         const uint kvh = tg / uint(SPLIT_K), sp = tg % uint(SPLIT_K);
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup;
@@ -1788,13 +1798,23 @@ public final class Inkling2DSparkModel: Module {
         const int fn = (((int(lane) / 4) & 2) * 2) + ((int(lane) % 2) * 2);
         const device bfloat16_t* qRowPtr = q + (size_t(qh) * uint(Q_ROWS) + uint(min(fm, Q_ROWS - 1))) * uint(D) + dh * 64u + uint(fn);
         threadgroup bfloat16_t tgKV[BK * D];
-        threadgroup float tgS[2 * GQA * BLOCK * BK], tgM[GQA * BLOCK], tgL[GQA * BLOCK], tgAlpha[GQA * BLOCK];
-        if (dh == 0u && lane < uint(BLOCK)) { tgM[qIdx * BLOCK + lane] = -INFINITY; tgL[qIdx * BLOCK + lane] = 0.0f; }
+        threadgroup float tgS[2 * GQA * BLOCK * BK], tgAlpha[GQA * BLOCK];
+        threadgroup float tgM[SEPARATE_PROBABILITIES ? 1 : GQA * BLOCK];
+        threadgroup float tgL[SEPARATE_PROBABILITIES ? 1 : GQA * BLOCK];
+        alignas(16) threadgroup bfloat16_t tgP[SEPARATE_PROBABILITIES ? GQA * BLOCK * BK : 1];
+        float ownedMax = -INFINITY, ownedSum = 0.0f;
+        if constexpr (!SEPARATE_PROBABILITIES) {
+            if (dh == 0u && lane < uint(BLOCK)) {
+                tgM[qIdx * BLOCK + lane] = -INFINITY; tgL[qIdx * BLOCK + lane] = 0.0f;
+            }
+        }
         const size_t ctxOffH = size_t(kvh) * cap * D, blkOffH = size_t(kvh) * BLOCK * D;
         #define OINIT(k) simdgroup_float8x8 o##k = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         OINIT(0) OINIT(1) OINIT(2) OINIT(3) OINIT(4) OINIT(5) OINIT(6) OINIT(7)
         #undef OINIT
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (!SEPARATE_PROBABILITIES) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
         for (int t0 = tStart; t0 < tEnd; t0 += BK) {
             const int tileLen = min(BK, tEnd - t0);
             const int seam = ctxLen - t0;
@@ -1865,7 +1885,175 @@ public final class Inkling2DSparkModel: Module {
                     *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
                 }
             }
-            threadgroup bfloat16_t* myP = reinterpret_cast<threadgroup bfloat16_t*>(tgS + qIdx * BLOCK * BK);
+            threadgroup bfloat16_t* myP = SEPARATE_PROBABILITIES
+                ? tgP + qIdx * BLOCK * BK
+                : reinterpret_cast<threadgroup bfloat16_t*>(tgS + qIdx * BLOCK * BK);
+            if (dh == 0u) {
+                threadgroup float* sLo = tgS + qIdx * BLOCK * BK;
+                threadgroup float* sHi = tgS + (GQA + qIdx) * BLOCK * BK;
+                const uint row = lane >> 2;
+                const int c0 = int((lane & 3u) << 2);
+                const bool liveR = (Q_ROWS == 8) || (row < uint(Q_ROWS));
+                const float sv0 = (liveR && c0 + 0 < tileLen) ? ((sLo[row * BK + c0 + 0] + sHi[row * BK + c0 + 0]) * scale) : -INFINITY;
+                const float sv1 = (liveR && c0 + 1 < tileLen) ? ((sLo[row * BK + c0 + 1] + sHi[row * BK + c0 + 1]) * scale) : -INFINITY;
+                const float sv2 = (liveR && c0 + 2 < tileLen) ? ((sLo[row * BK + c0 + 2] + sHi[row * BK + c0 + 2]) * scale) : -INFINITY;
+                const float sv3 = (liveR && c0 + 3 < tileLen) ? ((sLo[row * BK + c0 + 3] + sHi[row * BK + c0 + 3]) * scale) : -INFINITY;
+                float rmax = max(max(sv0, sv1), max(sv2, sv3));
+                rmax = max(rmax, simd_shuffle_xor(rmax, 1)); rmax = max(rmax, simd_shuffle_xor(rmax, 2));
+                float mOld;
+                if constexpr (SEPARATE_PROBABILITIES) {
+                    // One lane retains the running state for each four-lane row.
+                    mOld = as_type<float>(simd_shuffle(as_type<uint>(ownedMax), ushort(lane & ~3u)));
+                } else {
+                    mOld = tgM[qIdx * BLOCK + row];
+                }
+                const float mNew = max(mOld, rmax);
+                const float alpha = (mOld == -INFINITY || !isfinite(mNew)) ? 0.0f : exp(mOld - mNew);
+                const bool okM = liveR && isfinite(mNew);
+                const float pv0 = (c0 + 0 < tileLen && okM) ? exp(sv0 - mNew) : 0.0f;
+                const float pv1 = (c0 + 1 < tileLen && okM) ? exp(sv1 - mNew) : 0.0f;
+                const float pv2 = (c0 + 2 < tileLen && okM) ? exp(sv2 - mNew) : 0.0f;
+                const float pv3 = (c0 + 3 < tileLen && okM) ? exp(sv3 - mNew) : 0.0f;
+                if constexpr (!SEPARATE_PROBABILITIES) {
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                myP[row * BK + c0 + 0] = static_cast<bfloat16_t>(pv0); myP[row * BK + c0 + 1] = static_cast<bfloat16_t>(pv1);
+                myP[row * BK + c0 + 2] = static_cast<bfloat16_t>(pv2); myP[row * BK + c0 + 3] = static_cast<bfloat16_t>(pv3);
+                float rsum = (pv0 + pv1) + (pv2 + pv3);
+                rsum += simd_shuffle_xor(rsum, 1); rsum += simd_shuffle_xor(rsum, 2);
+                if ((lane & 3u) == 0u) {
+                    if constexpr (SEPARATE_PROBABILITIES) {
+                        ownedMax = mNew;
+                        ownedSum = ownedSum * alpha + rsum;
+                    } else {
+                        tgM[qIdx * BLOCK + row] = mNew;
+                        tgL[qIdx * BLOCK + row] = tgL[qIdx * BLOCK + row] * alpha + rsum;
+                    }
+                    tgAlpha[qIdx * BLOCK + row] = alpha;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float aL = tgAlpha[qIdx * BLOCK + fm];
+            simdgroup_matrix<bfloat16_t, 8, 8> p0, p1, v0, v1;
+            simdgroup_load(p0, myP, BK); simdgroup_load(p1, myP + 8, BK);
+            const device bfloat16_t* vFirst = (ctx0 ? ctxV : blkV) + off0;
+            const device bfloat16_t* vHigh = (ctx1 ? ctxV : blkV) + off1;
+            #define SACC(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
+                LOAD_PAIR(v0, v1, vFirst, vHigh, ((ci) * 8), false) \
+                simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi);
+            SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
+            #undef SACC
+            #undef LOAD_PAIR
+            // The next score barrier drains these probability reads before new
+            // probabilities are written. Staged K/V also needs protection
+            // before another tile can overwrite its shared K/V panel.
+            if (!SEPARATE_PROBABILITIES || !direct) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * uint(Q_ROWS) * uint(D) + dh * 64u;
+        if constexpr (Q_ROWS == 8) {
+            #define OST(oi, ci) simdgroup_store(oi, oDst + (ci) * 8, D);
+            OST(o0,0) OST(o1,1) OST(o2,2) OST(o3,3) OST(o4,4) OST(o5,5) OST(o6,6) OST(o7,7)
+            #undef OST
+        } else if (fm < Q_ROWS) {
+            device float* oRow = oDst + size_t(fm) * uint(D) + uint(fn);
+            #define OSTR(oi, ci) oRow[(ci) * 8] = oi.thread_elements()[0]; oRow[(ci) * 8 + 1] = oi.thread_elements()[1];
+            OSTR(o0,0) OSTR(o1,1) OSTR(o2,2) OSTR(o3,3) OSTR(o4,4) OSTR(o5,5) OSTR(o6,6) OSTR(o7,7)
+            #undef OSTR
+        }
+        if constexpr (SEPARATE_PROBABILITIES) {
+            const uint row = lane >> 2;
+            if (dh == 0u && (lane & 3u) == 0u && row < uint(Q_ROWS)) {
+                const size_t sIdx = size_t(qh * uint(SPLIT_K) + sp) * uint(Q_ROWS) + row;
+                pMax[sIdx] = ownedMax; pSum[sIdx] = ownedSum;
+            }
+        } else if (dh == 0u && lane < uint(Q_ROWS)) {
+            const size_t sIdx = size_t(qh * uint(SPLIT_K) + sp) * uint(Q_ROWS) + lane;
+            pMax[sIdx] = tgM[qIdx * BLOCK + lane]; pSum[sIdx] = tgL[qIdx * BLOCK + lane];
+        }
+        """,
+        header: metalHeader)
+
+    /// Zero-spill TG-staged FlashDecoding Stage 1 (same contract as `sdpaPartKernel`). Loads K/V
+    /// panels through coalesced `uint4` threadgroup staging and moves every `simdgroup_matrix`
+    /// operand via `thread_elements()`; the `bfloat16_t` device/threadgroup `simdgroup_load` path
+    /// lowers to a 3,840 B per-thread stack on `applegpu_g17s`.
+    /// Probabilities use their own panel (after RKursatV `6d759a12`), so the softmax needs no
+    /// `simdgroup_barrier`, and the max/sum init needs no barrier of its own (same simdgroup, and
+    /// the first K staging barrier precedes the first read). 63 GPR, 0 B stack on `applegpu_g17s`.
+    private static let sdpaPartStagedKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_sdpa_part_staged",
+        inputNames: ["q", "ctxK", "ctxV", "blkK", "blkV", "meta"],
+        outputNames: ["pOut", "pMax", "pSum"],
+        source: """
+        constexpr int D = 128, BLOCK = 8, BK = 16;
+        const uint tg = threadgroup_position_in_grid.x;
+        const uint kvh = tg / uint(SPLIT_K), sp = tg % uint(SPLIT_K);
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup;
+        const uint qIdx = sg % uint(GQA), dh = sg / uint(GQA);
+        const uint qh = kvh * uint(GQA) + qIdx;
+        const int cap = int(ctxK_shape[2]), startSlot = meta[0], ctxLen = meta[1];
+        const int totalT = ctxLen + BLOCK, chunk = (totalT + SPLIT_K - 1) / SPLIT_K;
+        const int tStart = int(sp) * chunk, tEnd = min(totalT, tStart + chunk);
+        const float scale = rsqrt(float(D));
+        const int fm = ((int(lane) / 4) & 4) + ((int(lane) / 2) % 4);
+        const int fn = (((int(lane) / 4) & 2) * 2) + ((int(lane) % 2) * 2);
+        const device bfloat16_t* qRowPtr = q + (size_t(qh) * uint(Q_ROWS) + uint(min(fm, Q_ROWS - 1))) * uint(D) + dh * 64u + uint(fn);
+        threadgroup bfloat16_t tgKV[BK * D];
+        threadgroup float tgS[2 * GQA * BLOCK * BK], tgM[GQA * BLOCK], tgL[GQA * BLOCK], tgAlpha[GQA * BLOCK];
+        alignas(16) threadgroup bfloat16_t tgP[GQA * BLOCK * BK];
+        // Visible to all lanes after the first K staging barrier.
+        if (dh == 0u && lane < uint(BLOCK)) { tgM[qIdx * BLOCK + lane] = -INFINITY; tgL[qIdx * BLOCK + lane] = 0.0f; }
+        const size_t ctxOffH = size_t(kvh) * cap * D, blkOffH = size_t(kvh) * BLOCK * D;
+        #define OINIT(k) simdgroup_float8x8 o##k = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        OINIT(0) OINIT(1) OINIT(2) OINIT(3) OINIT(4) OINIT(5) OINIT(6) OINIT(7)
+        #undef OINIT
+        for (int t0 = tStart; t0 < tEnd; t0 += BK) {
+            const int tileLen = min(BK, tEnd - t0);
+            for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
+                const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
+                uint4 val = uint4(0u);
+                if (t < tEnd) {
+                    const bool inCtx = t < ctxLen;
+                    val = *((const device uint4*)(inCtx ? (ctxK + ctxOffH + size_t(startSlot + t) * D + d8)
+                                                        : (blkK + blkOffH + size_t(t - ctxLen) * D + d8)));
+                }
+                *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            const threadgroup bfloat16_t* k0p = tgKV + fn * D + dh * 64u + fm;
+            #pragma clang loop unroll(disable)
+            for (int c = 0; c < 8; c++) {
+                simdgroup_matrix<bfloat16_t, 8, 8> qm, k0, k1;
+                qm.thread_elements()[0] = qRowPtr[c * 8];
+                qm.thread_elements()[1] = qRowPtr[c * 8 + 1];
+                k0.thread_elements()[0] = k0p[c * 8];
+                k0.thread_elements()[1] = k0p[D + c * 8];
+                k1.thread_elements()[0] = k0p[8 * D + c * 8];
+                k1.thread_elements()[1] = k0p[9 * D + c * 8];
+                simdgroup_multiply_accumulate(s0, qm, k0, s0);
+                simdgroup_multiply_accumulate(s1, qm, k1, s1);
+            }
+            threadgroup float* myS = tgS + (dh * GQA + qIdx) * BLOCK * BK;
+            myS[fm * BK + fn] = s0.thread_elements()[0];
+            myS[fm * BK + fn + 1] = s0.thread_elements()[1];
+            myS[fm * BK + 8 + fn] = s1.thread_elements()[0];
+            myS[fm * BK + 8 + fn + 1] = s1.thread_elements()[1];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int idx = int(tid); idx < BK * (D / 8); idx += 2 * GQA * 32) {
+                const int tk = idx >> 4, d8 = (idx & 15) << 3, t = t0 + tk;
+                uint4 val = uint4(0u);
+                if (t < tEnd) {
+                    const bool inCtx = t < ctxLen;
+                    val = *((const device uint4*)(inCtx ? (ctxV + ctxOffH + size_t(startSlot + t) * D + d8)
+                                                        : (blkV + blkOffH + size_t(t - ctxLen) * D + d8)));
+                }
+                *((threadgroup uint4*)(tgKV + tk * D + d8)) = val;
+            }
+            threadgroup bfloat16_t* myP = tgP + qIdx * BLOCK * BK;
             if (dh == 0u) {
                 threadgroup float* sLo = tgS + qIdx * BLOCK * BK;
                 threadgroup float* sHi = tgS + (GQA + qIdx) * BLOCK * BK;
@@ -1885,7 +2073,6 @@ public final class Inkling2DSparkModel: Module {
                 const float pv1 = (c0 + 1 < tileLen && okM) ? exp(sv1 - mNew) : 0.0f;
                 const float pv2 = (c0 + 2 < tileLen && okM) ? exp(sv2 - mNew) : 0.0f;
                 const float pv3 = (c0 + 3 < tileLen && okM) ? exp(sv3 - mNew) : 0.0f;
-                simdgroup_barrier(mem_flags::mem_threadgroup);
                 myP[row * BK + c0 + 0] = static_cast<bfloat16_t>(pv0); myP[row * BK + c0 + 1] = static_cast<bfloat16_t>(pv1);
                 myP[row * BK + c0 + 2] = static_cast<bfloat16_t>(pv2); myP[row * BK + c0 + 3] = static_cast<bfloat16_t>(pv3);
                 float rsum = (pv0 + pv1) + (pv2 + pv3);
@@ -1897,24 +2084,25 @@ public final class Inkling2DSparkModel: Module {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const float aL = tgAlpha[qIdx * BLOCK + fm];
-            simdgroup_matrix<bfloat16_t, 8, 8> p0, p1, v0, v1;
-            simdgroup_load(p0, myP, BK); simdgroup_load(p1, myP + 8, BK);
-            const device bfloat16_t* vFirst = (ctx0 ? ctxV : blkV) + off0;
-            const device bfloat16_t* vHigh = (ctx1 ? ctxV : blkV) + off1;
-            #define SACC(oi, ci) oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
-                LOAD_PAIR(v0, v1, vFirst, vHigh, ((ci) * 8), false) \
-                simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi);
+            simdgroup_matrix<bfloat16_t, 8, 8> p0, p1;
+            p0.thread_elements()[0] = myP[fm * BK + fn];
+            p0.thread_elements()[1] = myP[fm * BK + fn + 1];
+            p1.thread_elements()[0] = myP[fm * BK + 8 + fn];
+            p1.thread_elements()[1] = myP[fm * BK + 8 + fn + 1];
+            const threadgroup bfloat16_t* v0p = tgKV + fm * D + dh * 64u + fn;
+            #define SACC(oi, ci) { \
+                oi.thread_elements()[0] *= aL; oi.thread_elements()[1] *= aL; \
+                simdgroup_matrix<bfloat16_t, 8, 8> v0, v1; \
+                v0.thread_elements()[0] = v0p[(ci) * 8]; v0.thread_elements()[1] = v0p[(ci) * 8 + 1]; \
+                v1.thread_elements()[0] = v0p[8 * D + (ci) * 8]; v1.thread_elements()[1] = v0p[8 * D + (ci) * 8 + 1]; \
+                simdgroup_multiply_accumulate(oi, p0, v0, oi); simdgroup_multiply_accumulate(oi, p1, v1, oi); \
+            }
             SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
             #undef SACC
-            #undef LOAD_PAIR
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * uint(Q_ROWS) * uint(D) + dh * 64u;
-        if constexpr (Q_ROWS == 8) {
-            #define OST(oi, ci) simdgroup_store(oi, oDst + (ci) * 8, D);
-            OST(o0,0) OST(o1,1) OST(o2,2) OST(o3,3) OST(o4,4) OST(o5,5) OST(o6,6) OST(o7,7)
-            #undef OST
-        } else if (fm < Q_ROWS) {
+        if (fm < Q_ROWS) {
             device float* oRow = oDst + size_t(fm) * uint(D) + uint(fn);
             #define OSTR(oi, ci) oRow[(ci) * 8] = oi.thread_elements()[0]; oRow[(ci) * 8 + 1] = oi.thread_elements()[1];
             OSTR(o0,0) OSTR(o1,1) OSTR(o2,2) OSTR(o3,3) OSTR(o4,4) OSTR(o5,5) OSTR(o6,6) OSTR(o7,7)
@@ -4073,13 +4261,30 @@ public final class Inkling2DSparkModel: Module {
                 qOffset: isTrim ? 1 : 0, positions: [position], offsets: offsets,
                 useDeviceOffsets: devicePositions != nil)
             let directKV = Self.sdpaDirectKVEnabled
+            let separateProbabilities =
+                useMMA && directKV && gqa == 3 && Self.sdpaSeparateProbabilitiesEnabled
+            let staged = useMMA && Self.sdpaStagedEnabled
+            let partFlags = staged ? (sk << 1) | 512 : (sk << 1) | (useMMA && directKV ? 1 : 0)
+                | (separateProbabilities ? 256 : 0)
             let part = Self.runCached(
                 useMMA ? 7 : 8, c.numAttentionHeads, c.numKeyValueHeads,
-                (qRows << 8) | block, (sk << 1) | (useMMA && directKV ? 1 : 0), [q, ctx.keys, ctx.values, k, v, meta]
+                (qRows << 8) | block, partFlags, [q, ctx.keys, ctx.values, k, v, meta]
             ) {
-                useMMA
+                staged
+                ? Self.sdpaPartStagedKernel.prepare(
+                    template: [("GQA", gqa), ("SPLIT_K", sk), ("Q_ROWS", qRows)],
+                    grid: (c.numKeyValueHeads * sk * 2 * gqa * 32, 1, 1), threadGroup: (2 * gqa * 32, 1, 1),
+                    outputShapes: [
+                        [c.numAttentionHeads, sk, qRows, c.headDim],
+                        [c.numAttentionHeads, sk, qRows], [c.numAttentionHeads, sk, qRows],
+                    ],
+                    outputDTypes: [.float32, .float32, .float32])
+                : useMMA
                 ? Self.sdpaPartKernel.prepare(
-                    template: [("GQA", gqa), ("SPLIT_K", sk), ("Q_ROWS", qRows), ("DIRECT_KV", directKV)],
+                    template: [
+                        ("GQA", gqa), ("SPLIT_K", sk), ("Q_ROWS", qRows), ("DIRECT_KV", directKV),
+                        ("SEPARATE_PROBABILITIES", separateProbabilities),
+                    ],
                     grid: (c.numKeyValueHeads * sk * 2 * gqa * 32, 1, 1), threadGroup: (2 * gqa * 32, 1, 1),
                     outputShapes: [
                         [c.numAttentionHeads, sk, qRows, c.headDim],

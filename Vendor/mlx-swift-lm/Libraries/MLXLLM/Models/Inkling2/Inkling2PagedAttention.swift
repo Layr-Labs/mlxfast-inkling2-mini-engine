@@ -1161,11 +1161,12 @@ public enum Inkling2PagedAttention {
         var hasGate: Bool = false
         var prep: PrepVariant? = nil
 
-        /// The merge pass depends on the dtype, head dim and layout only.
+        /// The merge pass also uses the split8 writer's sibling bounds.
         var mergeVariant: Variant {
             Variant(
                 dtype: dtype, headDim: headDim, gqa: 1, qpt: 1, storageBindings: 0,
-                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false)
+                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false,
+                psub: psub == 8 ? 8 : 1)
         }
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
@@ -1176,6 +1177,7 @@ public enum Inkling2PagedAttention {
             if pass == .merge || pass == .mergeAfter {
                 return [
                     ("T", dtype), ("D", headDim), ("PTOK", partitionTokens), ("TM", tokenMajor),
+                    ("SIBLING_TILE", psub == 8),
                 ]
             }
             if pass == .prefill {
@@ -1212,7 +1214,7 @@ public enum Inkling2PagedAttention {
             switch pass {
             case .merge, .mergeAfter:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_"
-                    + (tokenMajor ? "tm" : "hm")
+                    + (tokenMajor ? "tm" : "hm") + (psub == 8 ? "_sib" : "")
             case .fusedPrep:
                 let p = prep!
                 return "inkling2_paged_fusedprep_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_k\(p.kvHeads)_q\(qpt)_"

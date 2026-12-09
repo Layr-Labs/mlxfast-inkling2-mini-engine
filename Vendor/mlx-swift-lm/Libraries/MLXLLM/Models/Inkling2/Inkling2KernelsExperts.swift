@@ -610,6 +610,10 @@ extension Inkling2Kernels {
     /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
     nonisolated(unsafe) static var expertSc5MultiPairOpt: Int = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_SC5_OPT", default: 2)
+    /// NVFP4 packed scales: take the raw-scale fallback once per lane, before the K-loop, instead of
+    /// testing for it in every iteration (`DARKBLOOM_INKLING2_MOE_SC5_SPLIT`, default 1; 0 = in the loop).
+    nonisolated(unsafe) static var expertSc5Split: Bool = expertGroupKnob(
+        "DARKBLOOM_INKLING2_MOE_SC5_SPLIT", default: 1) != 0
     /// Multi-pair (`np == 2, 3`) compile-time decode + contiguous `uint4` load
     /// optimization for MXFP8 grouped GEMV (`DARKBLOOM_INKLING2_MOE_MXFP8_OPT`):
     /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
@@ -645,6 +649,7 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_NVFP4_SC5_UP_PF": 0 ... 2,
         "DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF": 0 ... 2,
         "DARKBLOOM_INKLING2_MOE_SC5_OPT": 0 ... 2,
+        "DARKBLOOM_INKLING2_MOE_SC5_SPLIT": 0 ... 1,
         "DARKBLOOM_INKLING2_MOE_MXFP8_OPT": 0 ... 2,
         "DARKBLOOM_INKLING2_MOE_GROUP_TG": 32 ... 128,
         "DARKBLOOM_INKLING2_MOE_UP_TG": 32 ... 128,
@@ -664,6 +669,10 @@ extension Inkling2Kernels {
         else { return fallback }
         return value
     }
+    private static let expertPairDecodeEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_PAIR_DECODE"]
+            .map { $0 == "1" } ?? true
+
     /// Helpers of the version-2 one-row kernels. Each lane runs split-K chain
     /// `ks` (superblocks ks, ks + SK, ...) of R weight rows at once: one wide
     /// load per row and superblock, the 32 input values loaded and widened
@@ -671,7 +680,20 @@ extension Inkling2Kernels {
     /// order (`ink2_row_dot`). Operand casts are dropped: every weight and
     /// input value is exact in the operand type, so they are identities.
     static let expertsGemvHeader =
-        header + """
+        header + (expertPairDecodeEnabled ? "\n#define INK2E_FAST_PAIR_DECODE 1\n" : "") + """
+
+            #ifdef INK2E_FAST_PAIR_DECODE
+            // Exact pair bit equations from public entry 186236d8.
+            inline uint ink2e_e2m1_pair_bits(uint x) {
+                return ((x & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u;
+            }
+
+            inline float2 ink2e_e4m3_adjacent_pair(uint b) {
+                const uint h = ((((b << 7) | (b << 15)) & 0x7F807F80u) + 0x40004000u)
+                    & 0xBF80BF80u;
+                return float2(as_type<half2>(h));
+            }
+            #endif
 
             // Superblock s (32 values) of one stored row: NVFP4 16 bytes and
             // two scale bytes, MXFP8 32 bytes and one, dense 32 elements.
@@ -849,7 +871,11 @@ extension Inkling2Kernels {
             inline float2 ink2e_e2m1_byte(uint t) {
                 const uint b = (t >> (8 * J)) & 0xFFu;
                 const uint x = b * 0x00200200u;
+                #ifdef INK2E_FAST_PAIR_DECODE
+                const uint h = ink2e_e2m1_pair_bits(x);
+                #else
                 const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
+                #endif
                 return float2(as_type<half2>(h));
             }
 
@@ -914,10 +940,14 @@ extension Inkling2Kernels {
                 constexpr int QVEC = Q / 2;
                 constexpr int QCOMP = (Q & 1) * 2 + (J / 2);
                 const uint w = ink2e_word<QCOMP>(sb.q[QVEC]);
+                #ifdef INK2E_FAST_PAIR_DECODE
+                return ink2e_e4m3_adjacent_pair((J & 1) ? w >> 16 : w & 0xFFFFu);
+                #else
                 const uint packed = (J & 1)
                     ? (((w >> 16) & 0x00FFu) | ((w >> 8) & 0xFF0000u))
                     : ((w & 0x00FFu) | ((w & 0xFF00u) << 8));
                 return ink2_e4m3_pair(packed);
+                #endif
             }
 
             // K-slot pair (J, Q) of one MXFP8 superblock for R rows against NB
@@ -973,7 +1003,11 @@ extension Inkling2Kernels {
             inline float2 ink2e_e2m1_byte_j(uint t, int j) {
                 const uint b = (t >> (8 * j)) & 0xFFu;
                 const uint x = b * 0x00200200u;
+                #ifdef INK2E_FAST_PAIR_DECODE
+                const uint h = ink2e_e2m1_pair_bits(x);
+                #else
                 const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
+                #endif
                 return float2(as_type<half2>(h));
             }
 
@@ -981,10 +1015,14 @@ extension Inkling2Kernels {
             inline float2 ink2e_mxfp8_pair_j(thread const ink2e_sb<WT, 2>& sb, int j, int q) {
                 const uint4 qv = (q < 2) ? sb.q[0] : sb.q[1];
                 const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
+                #ifdef INK2E_FAST_PAIR_DECODE
+                return ink2e_e4m3_adjacent_pair((j & 1) ? w >> 16 : w & 0xFFFFu);
+                #else
                 const uint packed = (j & 1)
                     ? (((w >> 16) & 0x00FFu) | ((w >> 8) & 0xFF0000u))
                     : ((w & 0x00FFu) | ((w & 0xFF00u) << 8));
                 return ink2_e4m3_pair(packed);
+                #endif
             }
 
             // Sub-block J of one 16-bit superblock dot product in k-slot order
@@ -1818,7 +1856,7 @@ extension Inkling2Kernels {
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
                 int MPOPT, bool ALL_FIT = false, typename PL>
             __attribute__((always_inline))
-            inline void ink2e_group_nvfp4_sc5_r1(
+            inline void ink2e_group_nvfp4_sc5_loop(
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
                 ink2e_sc5_regs sc, int ks, thread float* acc, int accStride) {
                 const device uint4* xb = (const device uint4*)x;
@@ -2001,6 +2039,41 @@ extension Inkling2Kernels {
                     acc[0] = a0; acc[accStride] = a1; acc[2 * accStride] = a2; acc[3 * accStride] = a3;
                 }
             }
+
+// SPLIT: one branch per lane before the K-loop. Lanes whose scales fit the packed code run the
+// loop without the raw-scale fallback, as for an ALL_FIT bank. The rare others add the same terms
+// in the same order, one pair at a time, from the raw scales.
+template <
+    typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
+    int MPOPT, bool ALL_FIT, bool SPLIT, typename PL>
+__attribute__((always_inline))
+inline void ink2e_group_nvfp4_sc5_r1(
+    const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
+    ink2e_sc5_regs sc, int ks, thread float* acc, int accStride) {
+    if constexpr (SPLIT && !ALL_FIT) {
+        if (__builtin_expect(sc.baseP1072 == 0u, 0)) {
+            const device uint4* wq = (const device uint4*)row;
+            #pragma clang loop unroll(disable)
+            for (int p = 0; p < min(np, MAXP); p++) {
+                const device uint4* xp =
+                    (const device uint4*)x + (uint(list[p]) / uint(DIV)) * uint(K / 8);
+                float a = 0.0f;
+                #pragma clang loop unroll(disable)
+                for (int s = ks; s < K / 32; s += SK) {
+                    const uint s16 = uint(((const device ushort*)srow)[s]);
+                    const float2 sab = float2(
+                        ink2_e4m3_shifted(s16 & 0xFFu) * 4194304.0f,
+                        ink2_e4m3_shifted(s16 >> 8) * 4194304.0f);
+                    a = ink2e_dot_nvfp4_u4_f2<T>(wq[s], sab, xp + s * 4, a);
+                }
+                acc[p * accStride] = a;
+            }
+            return;
+        }
+    }
+    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT>(
+        x, list, np, row, srow, sc, ks, acc, accStride);
+}
 
 // Preloaded 3-bit packed MXFP8 E8M0 scales (0 K-loop scale loads, -55.6% scale DRAM).
 struct ink2e_mxsc3_regs { uint sw, baseP8; };
@@ -2450,7 +2523,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT, ALL_FIT>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
                     x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
                 #pragma unroll
@@ -2493,7 +2566,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
                     x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
                 #pragma unroll
@@ -3092,13 +3165,13 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let upKey = LaunchKey(
                     kernel: (isMx ? 80 : 78) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
-                        + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0)
+                        + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + 1_000_000 * upThreads,
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
                 let upLaunch = launches.launch(upKey) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit)]
-                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt)])
+                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
                     return (isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel).prepare(
                         template: template(
                             gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
@@ -3144,13 +3217,13 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let downKey = LaunchKey(
                     kernel: (isMx ? 81 : 79) + flags, dtype: x.dtype, weightType: down.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
-                        + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0)
+                        + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + 1_000_000 * downThreads,
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
                 let downLaunch = launches.launch(downKey) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit)]
-                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt)])
+                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
                     return (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel).prepare(
                         template: template(
                             down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
