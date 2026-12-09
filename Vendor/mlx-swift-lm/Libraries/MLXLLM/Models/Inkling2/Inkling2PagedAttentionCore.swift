@@ -214,7 +214,8 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             if pages.writesTokens, !gatheredWrite,
                 let fused = Inkling2PagedAttention.attendFusedPrep(
                     prep: prep, proj: relativeProjection, queryHeads: queryHeads, kvHeads: kvHeads,
-                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr)
+                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr,
+                    operandRow: paged.singlePagedRow)
             {
                 convResult = fused.convState
                 gated = fused.outputGateApplied

@@ -2597,19 +2597,55 @@ enum Inkling2PagedAttentionMetal {
             return v;
         }
 
-        template <int NF, int REL, int DREL, int BIAS, int D, int GQA, int QK_U, bool U4_KQ = false, typename T, typename PT>
+        template <int NF, int REL, int DREL, int BIAS, int D, int GQA, int QK_U, bool U4_KQ = false,
+                  bool PREPARED_KEYS = false, typename T, typename PT>
         inline float page_qk_bias_tmax_tg(
             thread frag& s0, thread frag& s1, int kp0, bool is_fast,
             const device T* kpage, const threadgroup T* kn_tg,
             const threadgroup T* qptr, float sc_l2e,
             int q0, bool has_second, int qpos, int lo, int qstart, int base, int L,
             const threadgroup T* rel_ptr, bool present, const device PT* proj, uint lane,
-            int sib_skip_k = -1, int sib_self_k = -1)
+            int sib_skip_k = -1, int sib_self_k = -1,
+            const device uint4* keyOperands = nullptr)
         {
             const short2 fc = frag_coord(lane);
             s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            if (is_fast) {
+            if (PREPARED_KEYS && sizeof(T) == 2 && keyOperands != nullptr) {
+                // Each lane reads the four exact BF16/FP16 pairs it supplies
+                // to four consecutive MMAs. Rows s0 and s1 accumulate in the
+                // same dimension order as the canonical reader.
+                #pragma clang loop unroll(disable)
+                for (int c0 = 0; c0 < NF; c0 += 4) {
+                    const device uint4* panel = keyOperands + (c0 / 4) * 64 + lane;
+                    const uint4 k0 = panel[0], k1 = panel[32];
+                    uint4 qt;
+                    if constexpr (U4_KQ && sizeof(T) == 2) {
+                        const threadgroup T* q_row = qptr - fc.x;
+                        qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(
+                            q_row + (c0 + (fc.x >> 1)) * 8), lane);
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int ci = 0; ci < 4; ci++) {
+                        vec<T, 2> qv;
+                        if constexpr (U4_KQ && sizeof(T) == 2) {
+                            qv = as_type<vec<T, 2>>(qt[ci]);
+                        } else {
+                            qv = *reinterpret_cast<const threadgroup vec<T, 2>*>(qptr + (c0 + ci) * 8);
+                        }
+                        const ushort2 v0 = as_type<ushort2>(k0[ci]), v1 = as_type<ushort2>(k1[ci]);
+                        frag qc, kt0, kt1;
+                        set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                        if constexpr (sizeof(T) == 2) {
+                            const vec<T, 2> kv0 = as_type<vec<T, 2>>(v0), kv1 = as_type<vec<T, 2>>(v1);
+                            set_frag(kt0, float(kv0[0]), float(kv0[1]));
+                            set_frag(kt1, float(kv1[0]), float(kv1[1]));
+                        }
+                        simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                        simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                    }
+                }
+            } else if (is_fast) {
                 if constexpr (U4_KQ && sizeof(T) == 2 && (NF % 4 == 0)) {
                     const threadgroup T* q_row = qptr - fc.x;
                     const int sub = fc.x >> 1;
@@ -2792,6 +2828,23 @@ enum Inkling2PagedAttentionMetal {
         }
         }  // namespace ink2
 
+        """#
+
+    // One threadgroup maps one (logical page, head) to the eight
+    // 16-byte fragment operands held by each lane during the ordinary QK pass.
+    static let keyOperandBody = #"""
+            (void)wfence;
+            PAGES_DECL
+            const uint group = threadgroup_position_in_grid.x;
+            const uint lp = group / KVH, kvh = group % KVH;
+            const uint sg = thread_index_in_threadgroup >> 5, lane = thread_index_in_simdgroup;
+            const short2 fc = ink2::frag_coord(lane);
+            const device T* page = pages.key_page(tables[lp]) + (size_t)kvh * S * D;
+            const uint row = (sg & 1u) * 8 + fc.x + (fc.y & 1);
+            const uint col = (sg >> 1) * 32 + (fc.y >> 1) * 8;
+            const uint4 raw = *reinterpret_cast<const device uint4*>(page + row * D + col);
+            reinterpret_cast<device uint4*>(out)[(size_t)group * 256 + sg * 32 + lane] =
+                ink2::transpose_k4(raw, lane);
         """#
 
     /// Fused `attentionPrep` + `fused8Body` (`PSUB == 8`, `KS == 4`, `L <= 4`, `D % 32 == 0`, `DREL <= 16`).
@@ -3100,10 +3153,10 @@ enum Inkling2PagedAttentionMetal {
                 if (my_page_active) {
                     const threadgroup T* qptr = present ? (tg_q + fc.y * D + fc.x) : (tg_q + fc.x);
                     const threadgroup T* rel_ptr = present ? (tg_rel + fc.y * DREL) : tg_rel;
-                    const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0)>(
+                    const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0), PREPARED_KEYS_ENABLED>(
                         s0, s1, my_kp0, is_fast, pages.key_page(pg_entry) + head, tg_kn,
                         qptr, sc_l2e, q0, has_second, qpos_row, lo_row, qstart, base, i1 + 1, rel_ptr, present, proj, lane,
-                        sib_skip_k, sib_self_k);
+                        sib_skip_k, sib_self_k, PROMPT_KEY_OPERANDS);
                     if (fc.x == 0) tg_tmax[sg * 8 + fc.y] = tmax;
                 } else if (fc.x == 0) {
                     tg_tmax[sg * 8 + fc.y] = -FLT_MAX;

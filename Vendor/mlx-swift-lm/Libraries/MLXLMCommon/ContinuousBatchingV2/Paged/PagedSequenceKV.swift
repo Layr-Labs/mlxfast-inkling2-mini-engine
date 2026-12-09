@@ -63,6 +63,27 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     private var selectedGatherPlan: PagedSelectedGather.Plan?
 
     public private(set) var absoluteOffset: Int = 0
+    /// A derived key-prefix view belongs to exactly this cache row. All ordinary
+    /// writes append at the cursor. Rewinding into the view or promoting a
+    /// sibling over one of its positions invalidates it before another read.
+    private var keyOperandPrefix: (end: Int, words: MLXArray)?
+
+    package func preparedKeyPrefix(through end: Int, make: () -> MLXArray) -> MLXArray? {
+        guard !released, baseOffset == 0, end > 0, end <= absoluteOffset else { return nil }
+        if let ringPages, writtenHighWater > ringPages * pool.config.pageSize {
+            keyOperandPrefix = nil
+            return nil
+        }
+        if let held = keyOperandPrefix, held.end <= end { return held.words }
+        let result = make()
+        keyOperandPrefix = (end, result)
+        return result
+    }
+
+    private func invalidateKeyPrefix(from position: Int) {
+        if let held = keyOperandPrefix, position < held.end { keyOperandPrefix = nil }
+    }
+
     /// Qwen4 QSA indexer sidecar. Same lifecycle as `CBv2FullSequenceKV`.
     public var qwen4IndexKeys: MLXArray?
     public var qwen4IndexTokenCount: Int?
@@ -435,6 +456,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         }
         guard n > 0 else { return }
         absoluteOffset -= n
+        invalidateKeyPrefix(from: absoluteOffset)
         if ringPages == nil {
             // Full layer: release pages past the new frontier. Freed pages
             // may hold stale bytes; they are only ever re-read by their NEXT
@@ -471,6 +493,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         precondition(
             dstPos >= baseOffset && srcPos > dstPos,
             "[PagedSequenceKV] promoteSiblingBranch2 underflow (\(absoluteOffset))")
+        invalidateKeyPrefix(from: dstPos)
         let (kSrc, vSrc) = gatherRange(start: srcPos, count: 1)
         let s = pool.config.pageSize
         let dstLogical = dstPos / s
@@ -1112,6 +1135,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// A release-without-host-sync fast path would race silently.
     func releaseStorage() {
         guard !released else { return }
+        keyOperandPrefix = nil
         released = true
         nativeRecentOwner = nil
         retiredNativeRecentOwners.removeAll()

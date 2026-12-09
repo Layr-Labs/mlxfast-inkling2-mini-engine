@@ -330,6 +330,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     // MARK: - Rows
 
     public var rows: [CBv2SequenceKV] { pagedRows }
+    package var singlePagedRow: PagedSequenceKV? { pagedRows.count == 1 ? pagedRows[0] : nil }
 
     /// Direct single-row offset accessor avoiding existential array copy.
     package var singleRowAbsoluteOffset: Int? {

@@ -4,6 +4,7 @@
 import Foundation
 import MLX
 import MLXFast
+import MLXLMCommon
 import os
 
 /// Paged attention for Inkling 2 layers: `eager_attention_forward` of the
@@ -914,6 +915,24 @@ public enum Inkling2PagedAttention {
         liveRows: MLXArray? = nil,
         stream: StreamOrDevice = .default
     ) -> FusedPrepOutput? {
+        attendFusedPrep(
+            prep: prep, proj: proj, queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim,
+            cache: cache, plan: plan, write: write, liveRows: liveRows, operandRow: nil, stream: stream)
+    }
+
+    static func attendFusedPrep(
+        prep: FusedPrepInputs,
+        proj: MLXArray,
+        queryHeads: Int,
+        kvHeads: Int,
+        headDim: Int,
+        cache: PagedKV,
+        plan: Plan,
+        write: Bool = true,
+        liveRows: MLXArray? = nil,
+        operandRow: PagedSequenceKV?,
+        stream: StreamOrDevice = .default
+    ) -> FusedPrepOutput? {
         guard fusedAttnPrepActive else { return nil }
         let b = plan.rows.count, l = plan.queries, dtype = cache.dtype
         guard b >= 1, b <= fusedMaximumBatch, l >= 1, l <= 4,
@@ -952,6 +971,27 @@ public enum Inkling2PagedAttention {
             return nil
         }
         let rowLimited = liveRows != nil && b == 1 && l > 1
+        let packedK: MLXArray?
+        if prepareKeyOperands, let operandRow, b == 1, plan.rows[0].base == 0,
+            headDim == 128, dtype == .bfloat16 || dtype == .float16
+        {
+            // Bound additional storage per row. Beyond the prepared prefix,
+            // the ordinary reader handles every key from the canonical pages.
+            let wordsPerPage = kvHeads * pageSize * headDim / 2
+            let maxPages = (8 * 1024 * 1024) / (wordsPerPage * 4)
+            let pages = min(plan.rows[0].queryStart / pageSize, plan.rows[0].tableLength, maxPages)
+            packedK = operandRow.preparedKeyPrefix(through: pages * pageSize) {
+                let pack = keyOperandKernel(storageBindings)
+                let threads = pages * kvHeads * 256
+                let launch = pack.prepare(
+                    template: [("T", dtype), ("D", headDim), ("S", pageSize), ("KVH", kvHeads)],
+                    grid: (threads, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[pages, wordsPerPage]], outputDTypes: [.uint32])
+                return launch(storageInputs + [cache.tables, cache.writeFence], stream: stream)[0]
+            }
+        } else {
+            packedK = nil
+        }
         let prepVar = PrepVariant(
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
@@ -961,7 +1001,7 @@ public enum Inkling2PagedAttention {
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
-            write: write, psub: 8, rowLimited: rowLimited, u4Opt: Self.fused8U4Opt & 1, prep: prepVar)
+            write: write, psub: 8, rowLimited: rowLimited, u4Opt: Self.fused8U4Opt & 1, hasKeyOperands: packedK != nil, prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
@@ -987,10 +1027,31 @@ public enum Inkling2PagedAttention {
         args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
         args.append(counters); args.append(states)
         if rowLimited, let liveRows { args.append(liveRows) }
+        if let packedK { args.append(packedK) }
         let outputs = launch(args, stream: stream)
         return FusedPrepOutput(
             output: outputs[0], convState: outputs[2], writeFence: outputs[1],
             outputGateApplied: prepVar.gateOffset >= 0)
+    }
+
+    static let prepareKeyOperands =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_KEY_OPERANDS"] != "0"
+    private static let keyOperandLock = OSAllocatedUnfairLock()
+    nonisolated(unsafe) private static var keyOperandKernels: [Int: MLXFast.MLXFastKernel] = [:]
+
+    private static func keyOperandKernel(_ bindings: Int) -> MLXFast.MLXFastKernel {
+        keyOperandLock.withLock {
+            if let held = keyOperandKernels[bindings] { return held }
+            let binding = storageBinding(bindings)
+            let made = MLXFast.metalKernel(
+                name: "inkling2_paged_key_operands_\(bindings)",
+                inputNames: binding.names + ["tables", "wfence"], outputNames: ["out"],
+                source: Inkling2PagedAttentionMetal.keyOperandBody
+                    .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration),
+                header: Inkling2PagedAttentionMetal.header)
+            keyOperandKernels[bindings] = made
+            return made
+        }
     }
 
     /// Convenience form that builds the plan for this call only.
@@ -1202,6 +1263,7 @@ public enum Inkling2PagedAttention {
         var prefillReg8: Bool = false
         var combinePrefillValueStages: Bool = false
         var u4Opt: Int = 0
+        var hasKeyOperands: Bool = false
         var prep: PrepVariant? = nil
 
         /// The merge pass also uses the split8 writer's sibling bounds.
@@ -1269,6 +1331,7 @@ public enum Inkling2PagedAttention {
                     + (write ? "_w" : "") + (p.capture ? "_cap" : "") + (p.referenceRounding ? "_rr" : "")
                     + (rowLimited ? "_lr" : "")
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
+                    + (hasKeyOperands ? "_kp" : "")
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
@@ -1347,9 +1410,16 @@ public enum Inkling2PagedAttention {
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
-                            + binding.names + ["tables", "rowinfo", "wfence"] + extra,
+                            + binding.names + ["tables", "rowinfo", "wfence"] + extra
+                            + (variant.hasKeyOperands ? ["packedK"] : []),
                         outputNames: ["out", "fence", "cn"],
                         source: Inkling2PagedAttentionMetal.fused8PrepBody
+                            .replacingOccurrences(of: "PREPARED_KEYS_ENABLED", with: variant.hasKeyOperands ? "true" : "false")
+                            .replacingOccurrences(
+                                of: "PROMPT_KEY_OPERANDS",
+                                with: variant.hasKeyOperands
+                                    ? "((is_fast && my_kp0 / S < packedK_shape[0]) ? reinterpret_cast<const device uint4*>(packedK) + ((size_t)(my_kp0 / S) * KVH + kvh) * (S * D / 8) : nullptr)"
+                                    : "nullptr")
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
