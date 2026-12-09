@@ -840,6 +840,20 @@ extension EngineLoopV2 {
         let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
         return max(3, v)
     }()
+    /// Agreement-filtered prompt lookup (`DARKBLOOM_INKLING2_PL_AGREE=0/1/2`, default `1`):
+    /// `1` rejects ambiguous short matches (`matchLen < PL_AGREE_MIN_N`, default `5`) whose
+    /// competing occurrences disagree on the 1st continuation token; `2` checks first 2 tokens.
+    static let mtpLookupAgreeModeEnv: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            (0 ... 2).contains(v)
+        else { return 0 }
+        return v
+    }()
+    @TaskLocal public static var mtpLookupAgreeOverride: Int? = nil
+    public static var mtpLookupAgreeActive: Int { mtpLookupAgreeOverride ?? mtpLookupAgreeModeEnv }
+    static let mtpLookupAgreeMinN: Int = max(
+        4, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE_MIN_N"].flatMap(Int.init) ?? 5)
     /// `DARKBLOOM_INKLING2_SAM_LOOKUP=0` falls back to linear scan (default on: O(1) suffix index).
     static let mtpSAMLookupEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_LOOKUP"]?.lowercased()
@@ -857,11 +871,14 @@ extension EngineLoopV2 {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
+        let agreeMode = mtpLookupAgreeActive
+        let agreeMinN = mtpLookupAgreeMinN
         if mtpSAMLookupEnabled, minN >= 4, let rid = requestID {
             return CBv2PromptSuffixStore.shared.lookup(
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
-                extendMinN: mtpLookupExtendMinN)
+                extendMinN: mtpLookupExtendMinN,
+                agreeMode: agreeMode, agreeMinUncheckedN: agreeMinN)
         }
         let confirmedCount = confirmed.count
         let needsCarry = confirmed.last != carry
@@ -874,9 +891,15 @@ extension EngineLoopV2 {
                 i < confirmedCount ? buf[i] : carry
             }
             let lastTok = tokenAt(end - 1)
+            let agreeCheck2 = agreeMode >= 2 && minK >= 2
             for n in stride(from: hiN, through: minN, by: -1) {
                 let firstTok = tokenAt(end - n)
                 var start = end - n - minK
+                var foundStart = -1
+                var next0 = -1
+                var next1 = -1
+                var ambiguous = false
+                let checkAgree = agreeMode > 0 && n < agreeMinN
                 while start >= 0 {
                     if tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok {
                         var ok = true
@@ -891,17 +914,33 @@ extension EngineLoopV2 {
                             }
                         }
                         if ok {
-                            let avail = end - (start + n)
-                            let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
-                            var out: [Int] = []
-                            out.reserveCapacity(take)
-                            for i in 0 ..< take {
-                                out.append(tokenAt(start + n + i))
+                            if foundStart < 0 {
+                                foundStart = start
+                                if !checkAgree { break }
+                                next0 = tokenAt(start + n)
+                                next1 = agreeCheck2 ? tokenAt(start + n + 1) : -1
+                            } else {
+                                if tokenAt(start + n) != next0
+                                    || (agreeCheck2 && tokenAt(start + n + 1) != next1)
+                                {
+                                    ambiguous = true
+                                    break
+                                }
                             }
-                            return out
                         }
                     }
                     start -= 1
+                }
+                if foundStart >= 0 {
+                    if ambiguous { return nil }
+                    let avail = end - (foundStart + n)
+                    let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                    var out: [Int] = []
+                    out.reserveCapacity(take)
+                    for i in 0 ..< take {
+                        out.append(tokenAt(foundStart + n + i))
+                    }
+                    return out
                 }
             }
             return nil
