@@ -2603,6 +2603,132 @@ inline void ink2e_group_mxfp8_sc3_r1(
             """,
         header: expertsGemvHeader)
 
+    /// NVFP4 sc5 grouped down fused with the 1D capture post-MLP (`inkling2_post_mlp_cap1d`).
+    /// One threadgroup per output tile of `PT` elements holds one `DT`-thread simdgroup per work item:
+    /// each simdgroup runs `inkling2_experts_down_group_blocks_sc5`'s body for its item unchanged
+    /// (same lanes, same chains, same `simd_shuffle` totals, same `T` rounding), writing its pair
+    /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
+    /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
+    /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
+    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
+        name: "inkling2_experts_down_post_sc5",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+        outputNames: ["out", "rt", "sn"],
+        source: """
+            const uint gtid = thread_index_in_threadgroup;
+            const uint tid = gtid % uint(DT);
+            const uint nt = uint(DT);
+            const int item = int(gtid / uint(DT));
+            const int live = min(ROWS, max(1, liveRows[0]));
+            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            threadgroup T ysh[ROWS * TOPK][PT];
+            threadgroup int rk_order[ROWS][TOPK];
+            threadgroup float wl_ord[ROWS][TOPK];
+            // Ranks of each row's TOPK slots (the 1D kernel's PAR_RANK form: same ranks, same order).
+            if (int(gtid) < live * TOPK) {
+                const int rr = int(gtid) / TOPK, s = int(gtid) % TOPK;
+                const uint mine = idx[gtid];
+                int rank = 0;
+                for (int u = 0; u < TOPK; u++) {
+                    const uint iu = idx[rr * TOPK + u];
+                    rank += (iu < mine || (iu == mine && u < s)) ? 1 : 0;
+                }
+                rk_order[rr][rank] = int(gtid);
+                wl_ord[rr][rank] = wts[gtid];
+            }
+            // The down work item of this simdgroup (the sc5 down kernel's body, y index -> item).
+            const int expert = items[item * 3];
+            if (expert >= 0) {
+                const auto ink2_list = order + items[item * 3 + 1];
+                const int pairs = items[item * 3 + 2];
+                const int sub = int(tid) % SK;
+                const int nl = int(tid) / SK;
+                const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
+                const bool valid = n < N;
+                const uint row = valid ? uint(n) : 0u;
+                const size_t r0 = size_t(expert) * uint(N) + row;
+                const float inv = gs[expert] / 2688.0f;
+                constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+                const device uint* tileBase = sc5
+                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+                for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
+                    const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+                    float acc[MAXP];
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
+                        x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                    #pragma unroll
+                    for (int p = 0; p < MAXP; p++) {
+                        if (p >= nb) {
+                            break;
+                        }
+                        const float v = ink2e_chain_total<SK>(acc[p]);
+                        if (valid && sub == 0) {
+                            ysh[ink2_list[first + p]][nl] = static_cast<T>(v * inv);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // The 1D capture post-MLP for this tile's elements.
+            if (int(gtid) >= PT) return;
+            const int e = int(threadgroup_position_in_grid.x) * PT + int(gtid);
+            if (e >= H) return;
+            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const float4 c4 = ((const device float4*)cw)[e];
+            const float norm = 1.0f / metal::precise::sqrt(float(5));
+            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+            T sh0 = h0, sh1 = h1, sh2 = h2;
+            for (int t = 0; t < live; t++) {
+                if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < TOPK; k++) sum += float(ysh[rk_order[t][k]][gtid]) * wl_ord[t][k];
+                const T h3 = static_cast<T>(sum);
+                float acc = fma(float(h0), c4.x, 0.0f);
+                acc = fma(float(h1), c4.y, acc);
+                acc = fma(float(h2), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) yv = float(static_cast<T>(yv));
+                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                const size_t base = size_t(t) * 3;
+                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                h0 = h1; h1 = h2; h2 = h3;
+                if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+            }
+            """,
+        header: expertsGemvHeader,
+        ensureRowContiguous: false)
+
+    /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
+    /// launch of `expertsUpDown` runs `fusedDownPostSc5Kernel` instead and stores its three
+    /// outputs in `result`; the caller then skips its own post-MLP launch.
+    final class FusedPostRequest: @unchecked Sendable {
+        let indices: MLXArray, routeWeights: MLXArray, postMLPPrev: MLXArray, convFlat: MLXArray
+        let residual: MLXArray, postAttnState: MLXArray, liveRows: MLXArray, sibling: MLXArray
+        let rows: Int, writeRT: Bool, referenceRounding: Bool
+        var result: [MLXArray]? = nil
+        init(indices: MLXArray, routeWeights: MLXArray, postMLPPrev: MLXArray, convFlat: MLXArray,
+             residual: MLXArray, postAttnState: MLXArray, liveRows: MLXArray, sibling: MLXArray,
+             rows: Int, writeRT: Bool, referenceRounding: Bool) {
+            self.indices = indices; self.routeWeights = routeWeights; self.postMLPPrev = postMLPPrev
+            self.convFlat = convFlat; self.residual = residual; self.postAttnState = postAttnState
+            self.liveRows = liveRows; self.sibling = sibling; self.rows = rows; self.writeRT = writeRT
+            self.referenceRounding = referenceRounding
+        }
+    }
+    @TaskLocal static var fusedPostRequest: FusedPostRequest? = nil
+    /// `DARKBLOOM_INKLING2_FUSED_DOWN_POST=0` keeps the separate down and capture post-MLP launches.
+    static let fusedDownPostEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST"] != "0"
+
     /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksMxSc3Kernel = rowLimitedKernel(
         name: "inkling2_experts_gate_up_group_blocks_mxsc3",
@@ -3264,6 +3390,34 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let pIn = expertRoutingInputs(
                     isMx ? [down.weight, ps.packed, down.scales!]
                         : [down.weight, ps.packed, down.scales!, down.globalScale ?? constants.one])
+                if !isMx, fusedDownPostEnabled, Inkling2RowSkip.enabled, let req = fusedPostRequest,
+                    req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
+                    downThreads % 32 == 0, hidden % downPerTile == 0
+                {
+                    let fusedKey = LaunchKey(
+                        kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
+                        a: downKey.a, b: hidden, c: intermediate, d: experts, e: topK,
+                        f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0))
+                    let fusedLaunch = launches.launch(fusedKey) {
+                        let extra: [(String, any KernelTemplateArg)] =
+                            [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf),
+                             ("ALL_FIT", ps.allFit), ("MPOPT", mpOpt), ("SPLIT", expertSc5Split),
+                             ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
+                             ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT)]
+                        return fusedDownPostSc5Kernel.prepare(
+                            template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
+                            grid: (hidden / downPerTile * slots * downThreads, 1, 1),
+                            threadGroup: (slots * downThreads, 1, 1),
+                            outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
+                            outputDTypes: [x.dtype, x.dtype, x.dtype])
+                    }
+                    let outs = fusedLaunch(
+                        [activated] + groupRouting + pIn
+                            + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
+                               req.postAttnState, req.sibling])
+                    req.result = outs
+                    return outs[0]
+                }
                 return downLaunch([activated] + groupRouting + pIn)[0]
             }
             let downForm = sharedForm(for: down)
