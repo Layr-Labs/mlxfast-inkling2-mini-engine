@@ -34,7 +34,7 @@ extension EngineLoopV2 {
         }
 
         let buildStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-        let work = mtpPrepareRoundWork(
+        var work = mtpPrepareRoundWork(
             plan, driver: mtp, demoteAllRounds: demoteAllRounds,
             launchNanos: wallStartedNanos)
         guard !work.isEmpty else {
@@ -77,6 +77,13 @@ extension EngineLoopV2 {
             let graphStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
             let graph = try CBv2NativePagedMTPWork.withConstruction(pagedMTPWork) {
                 try mtpBuildRoundGraph(work, driver: mtp, launchNanos: wallStartedNanos)
+            }
+            if let verify = graph.verify, verify.unusedReservedRows > 0,
+                let index = work.firstIndex(where: { $0.rec.id == verify.rows[0].id })
+            {
+                scheduler.rollbackComputed(
+                    id: work[index].rec.id, tokens: verify.unusedReservedRows)
+                work[index].count -= verify.unusedReservedRows
             }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(

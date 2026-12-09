@@ -1,4 +1,5 @@
 // Certified-exact greedy token selection over the unembedding.
+import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
@@ -6,6 +7,9 @@ import MLXNN
 
 /// Picks each row's greedy token without the full `[R, vocab]` product, and proves it equal to the
 /// token of the full product (`softcap(rowProduct(h, W))`, first index of the maximum).
+///
+/// Greedy windows of up to four rows use a three-bit H256 vector-quantized proxy when supported.
+/// The LM16 proxy remains available for larger windows, races, and the public proxy primitives.
 ///
 /// 1. A 16-level symmetric Gaussian Lloyd-Max int4 proxy (`G = 32`, `uint8` scales + FP32 `rowScale`)
 ///    bounds every row's FP32 product `|a_j - q_j·h| <= c_j ‖h‖` with
@@ -26,6 +30,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     let codes8: MLXArray
     let scales8: MLXArray
     let bound8: MLXArray
+    private let h256: H256Index?
+    private static let h256Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_H256"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     private struct ShortlistQ4 {
         let list: MLXArray
         let codes4: MLXArray
@@ -93,6 +102,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         public let upper: MLXArray
         /// Steps along the bf16 order where the map decreases.
         public let decreasingSteps: Int
+        let hasNonNaNInputMappingToNaN: Bool
 
         /// Tabulates `transform`, which receives all 65,536 bf16 values as one bf16 `[65536]`
         /// array and must apply the consumer's own ops (same dtypes, same order), so the table
@@ -122,10 +132,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 running = min(running, f[index])
                 down[index] = running
             }
+            // Both zero encodings cover either sign at an interval endpoint.
+            down[0] = min(down[0], down[0x8000])
+            down[0x8000] = down[0]
+            up[0] = max(up[0], up[0x8000])
+            up[0x8000] = up[0]
             self.table = table
             self.lower = MLXArray(down, [65536])
             self.upper = MLXArray(up, [65536])
             self.decreasingSteps = decreasing
+            self.hasNonNaNInputMappingToNaN = ordered.contains { f[$0].isNaN }
             eval(self.lower, self.upper)
         }
 
@@ -136,14 +152,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// `weight`: the unembedding `[N, K]` bf16 the engine multiplies (K a multiple of 256).
     /// `softcap`: the engine's FP32 logit transform, evaluated here once on every bf16 value.
     public init(weight: MLXArray, softcap: (MLXArray) -> MLXArray) throws {
-        guard weight.ndim == 2, weight.dtype == .bfloat16, weight.dim(1) % 256 == 0 else {
+        guard weight.ndim == 2, weight.dtype == .bfloat16, weight.dim(0) > 0,
+            weight.dim(1) > 0, weight.dim(1) % 256 == 0
+        else {
             throw Inkling2Bytes.Failure.unsupported(
-                "certified head needs bf16 [N, K], K % 256 == 0")
+                "certified head needs a nonempty bf16 [N, K] with K a multiple of 256")
         }
         rows = weight.dim(0)
         columns = weight.dim(1)
-        self.weight = weight
-        let bits = weight.view(dtype: .uint16).asArray(UInt16.self)
+        self.weight = weight.sharingArray()
+        let bits = self.weight.view(dtype: .uint16).asArray(UInt16.self)
         let built = bits.withUnsafeBufferPointer {
             Self.buildProxies($0, rows: weight.dim(0), columns: weight.dim(1))
         }
@@ -156,6 +174,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         lowerEnvelope = envelope.lower
         upperEnvelope = envelope.upper
         softcapDecreasingSteps = envelope.decreasingSteps
+        if Self.h256Enabled, !Self.censusEnabled, rows >= 8, columns <= 2304,
+            !envelope.hasNonNaNInputMappingToNaN
+        {
+            h256 = Self.buildH256Index(self.weight)
+        } else {
+            h256 = nil
+        }
         eval(codes4, scales4, rowScale4, bound4, rowMeta4, codes8, scales8, bound8, lowerEnvelope, upperEnvelope)
     }
 
@@ -383,7 +408,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 bound4[row] = b4Val
                 rowMeta4[row * 2] = rsc
                 rowMeta4[row * 2 + 1] = b4Val
-                bound8[row] = constant(err8, qn8)
+                let rounded8 = constant(err8, qn8)
+                bound8[row] =
+                    wn < 65_000 * 65_000
+                    ? (rounded8 + Float(0x1p-10 * (wn.squareRoot() + qn8.squareRoot()))).nextUp
+                    : .infinity
             }
         }
     }
@@ -509,7 +538,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             float a, float bnd, float hn, thread uint& lb, thread uint& hb) {
             float l = -INFINITY, h = INFINITY;
             if (isfinite(hn) && isfinite(a)) {
-                const float b = bnd * hn, m = (fabs(a) + b) * 1e-6f + 1e-30f;
+                const float b = bnd * hn, m = (fabs(a) + b) * 1e-6f + 0x1p-55f;
                 l = (a - b) - m; h = (a + b) + m;
                 if (isnan(l)) l = -INFINITY;
                 if (isnan(h)) h = INFINITY;
@@ -796,7 +825,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const uint mx = mxLb != 0u ? ink2_float_to_ord(lower[ink2_ord_to_bf16(mxLb)]) : 0u;
             device atomic_uint* tauA = reinterpret_cast<device atomic_uint*>(tauBits);
             if (mx > atomic_load_explicit(&tauA[tid], memory_order_relaxed)) atomic_fetch_max_explicit(&tauA[tid], mx, memory_order_relaxed);
-            if (bp > reinterpret_cast<const device ulong*>(tauBits + 64)[tid]) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);
+            if (bp != 0ul) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);
         }
         """, header: certifiedHeader, mutableInputs: ["tauBits"])
 
@@ -874,7 +903,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 if (mx > atomic_load_explicit(&tauA[0], memory_order_relaxed)) {
                     atomic_fetch_max_explicit(&tauA[0], mx, memory_order_relaxed);
                 }
-                if (trackBest && bp > reinterpret_cast<const device ulong*>(tauBits + 64)[0]) {
+                if (trackBest && bp != 0ul) {
                     device atomic_ulong* bestA = reinterpret_cast<device atomic_ulong*>(tauBits + 64);
                     atomic_max_explicit(&bestA[0], bp, memory_order_relaxed);
                 }
@@ -1138,7 +1167,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 device atomic_uint* tauA = reinterpret_cast<device atomic_uint*>(tauBits);
                 const bool trackBest = tauBits_shape[0] >= 192;
                 device atomic_ulong* bestA = reinterpret_cast<device atomic_ulong*>(tauBits + 64);
-                const device ulong* bestCur = reinterpret_cast<const device ulong*>(tauBits + 64);
                 for (int lc = int(tid); lc < mRem; lc += int(threads_per_threadgroup.x)) {
                     const int c = mOff + lc;
                     const float mx = max(
@@ -1152,7 +1180,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                         const ulong bp = max(
                             max(tgBest[lc], tgBest[RB * 8 + lc]),
                             max(tgBest[2 * RB * 8 + lc], tgBest[3 * RB * 8 + lc]));
-                        if (bp > bestCur[c]) {
+                        if (bp != 0ul) {
                             atomic_max_explicit(&bestA[c], bp, memory_order_relaxed);
                         }
                     }
@@ -1829,6 +1857,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         threadgroup float buf[SK * 64];
         threadgroup float tgTau[1];
         threadgroup uint tgMin[8];
+        threadgroup uint tgCoarse;
         if (doMMA) {
             if (int(sg) < SK) {
                 const int ks = int(sg);
@@ -1892,10 +1921,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
             uint mb = simd_min(lane < 8u ? tgMin[lane] : 256u);
-            if (lane == 0u) tgMin[0] = mb;
+            if (lane == 0u) tgCoarse = mb;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint b0 = tgMin[0];
+        const uint b0 = tgCoarse;
         if (b0 == 0u) { if (tid == 0u) minHbOut[r] = 0x007Fu; return; }
         const uint ord1 = 0x007Fu + (b0 - 1u) * 256u + 1u + tid;
         uint c = (ord1 < 0xFF81u && upper[ink2_ord_to_bf16(ord1)] >= tau) ? ord1 : 0xFF81u;
@@ -2260,7 +2289,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const int R_raw = int(x_shape[0]), R = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_raw) : R_raw;
         constexpr int NT = 32 * SK, S2_THRESH = 64;
-        const uint total = state[0];
+        const bool full = H256 && state[0] == 0u;
+        const uint total = full ? uint(N) : state[0];
         const uint tiles = (total + 7u) / 8u;
         if (tg == 0u && tid == 0u) countsOut[0] = total;
         if (total == 0u) {
@@ -2271,7 +2301,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             return;
         }
         if (tg >= tiles) return;
-        const bool useStage2 = total > uint(S2_THRESH);
+        bool useStage2 = !full && total > uint(S2_THRESH);
+        if constexpr (H256) {
+            for (int r = 0; r < R; ++r) useStage2 &= isfinite(norm[r]);
+        }
         const int qid = int(lane) / 4;
         const int fm = (qid & 4) + ((int(lane) / 2) % 4);
         const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
@@ -2289,7 +2322,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         uint evalCount = 0u;
         for (uint tile = tg; tile < tiles; tile += uint(TILEGROUPS)) {
             const int valid = int(min(8u, total - tile * 8u));
-            if (tid < uint(valid)) tgRows[tid] = list1[tile * 8u + tid];
+            if (tid < uint(valid)) {
+                const uint i = tile * 8u + tid;
+                tgRows[tid] = full ? i : list1[i];
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint row = tgRows[min(fm, valid - 1)];
             if (useStage2) {
@@ -2448,6 +2484,459 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_select_counts", inputNames: ["logits", "table", "list", "count", "liveRows"], outputNames: ["token", "flag", "countsOut"],
         source: "if (threadgroup_position_in_grid.x == 0u && thread_index_in_threadgroup < 2u) countsOut[thread_index_in_threadgroup] = count[thread_index_in_threadgroup];\n" + selectBody)
 
+    // MARK: H256 4D SignSym proxy
+
+    private struct H256Index {
+        // Each 16-row, 64-column tile stores 256 index bytes and 128 sign bytes.
+        let codes: MLXArray
+        let scales: MLXArray
+        let errors: MLXArray
+    }
+
+    // Four positive binary16 magnitudes per codeword, with four separate sign bits.
+    private static let lut4DSS256Base64 =
+        "eDKiMUMzkzHqMFEyWDKuODY5NTK+MdswzjInOa0wIDIaMbA3YzfwM683zTMxMn03NTAgM/Q5jjP+NvgwVTnmM645gzhTMa4yWjirODI45jGqMYk4DjPwORoylzEFOak5lDomMzY4TTKoN/E5qjNiN7A3+TE+M0Q7hTlRMDY46zhgOyAzrjEiOF4yXzmfOeE3EzHYO5cyAzimN/M2IzliOQgzrztoOGQxCTGaMnsydjwEOVE4STF2OlY3YDhcO/UxVDFEM5k8rjFdNnI80DH8Mb48FTJdMx0yHTq2OwszbjEnOy04CTgsOQs7EjKmOxcynDF2Oh08vjGQPBw5bDL1Mvky+DOkPLQ4zzGROCo6YzttN5Y7MjKkOrQxPTsCOOs6BDwqOfk4XDKGO9EydTKBO3A57DEVPAI5ZTgJNPU8kTOLOSQ8TTm4MtgzkjLVOAM9zjMWOQwz+jwNOv04iDvTN4Axkj2MNNQyZzuOOxE0YziDOlQzADkQPH4zozy9OSw4jTglOT44bjwyOaA7gjmhOVYxpDFjPBU8hzwEM306mTj9Mxg6mDwQOVk9GDSLORoylDiYMqQ7OzwDOYQySjOaPfg4JT1QNNM4Xzy+Ocsy4TqTPdQ3XjJQOIM9OzEGNds5qTKvPCEzdTwAOac7qDw6MxY0Sz2OO6MxBzP4OAc+PzRYPL44czxxMnoz9T1LMqo51jycPBA1ozJNO/s4djIxPQQ6JTwiNHY8Tz0WORg58zioNBUysD4XNJU5TTkoPOs7ODIjOVE6kD0KM0s0nzLJPqQ6Cj4kMg00+jgRPsU40jInO1sy9z03NPAzkDgaPVA80DPLPHo6FTyyPFwyQjQ/PX4+zzmxM2ozVTxlPFY7CDQbP18z7TJoMzQ5ZDPbPU07bjqkONQ9xzgRPTg0CDpxPGQ6pjKWOSA++zJZPbU8bThCM7c79TNkPrc5uj2iOvY4XD2uPDoyaTlEM3c+3jhqOhk8LjvQOZU8vjx8OjQ82DmYPBA0MD2FOk4zuDPZPqQ6ajVDM5Q8Ez53NXM8PTmvPSc5+TiVNc8+izIYPwY6YDQFPns4JTRbPHU0nj9RM3o0PT5nO645SjMqP740wDk+NGQ0FjRqOUE/1T2ZMxk9ijQwOU48hT2GOXIzsTxPPhwzPjRbPB09PzzEPCA9KTkeOm05IzrjPj8z9TkUPlw0RTyMORs5ozsdPkc0IToQP785nz9lNNs07DmqPiM09DsdOuo5Jj7vPHkzkDyYO+s9DzVjOnc8yDOLPnY9aTyWNNY8LjqNP1c0gjk2PE80CD2fPZs0Zj5DNL89iTnwPcI6xDwePU0+Uzo5NPQ+xTrMORo6Yz3HPiU0UDWIPpQ63zxRNPg83jXCMiw/cj+UO40yLzo4NcI0WED9NBA9kjl6OUw+bTwbNa0/jDNUO6w7hj29POw+WTIRNJ89FTQXOws6sD9JPyo91DQ2NGk03jk/M0FA0zTGO/Q8fT77M3MzuD4HPjc8oz33PCc68TXYObw+Qj34OpMz8T+mORE6NDTPNEJAHz42OhQ81Dw+OgdArzrPNMU0Ez/VPB87QDQfQBY0OjwdNE4/7T0jNNY/fDgKOHs8mTSZPRQ/9TlvQCs6vTXVNLQ8qjOZOqw/PDTKNZ88J0DTO1xAqDRvNLs6Aj0AO7w+BjSDO21AYzQcNkFA9TkvOy80JDOWN8xAzEBVM6E2njVUQPw1dzxfNCQ/9zMTO9M9ujtPOrY/nDvsPGw/nTNpPO06uDR+P4c9gz5IOjA+hzqlOsA9dD8hNSk1rz3/NBJAKz8NNeQ+BzU1NfhA0DQhNiw0ET/ROok+wj6BPW88azoRP2k+YzYLO9A9Lz7xPUw0QD4wNB4/QDwkQOU80zsmNMs9qT3vOqg9uTSoNrFAMzzjNPY9WD64PTE6GTcvPrI/GTTLQAc8vDShOyo6iztDQOI9Fj2qNAc/rT3RO+M/MDW+PAZAgTqAO3g/BDpoNdI+iDoLQOk9DjiUPb86FD4pPjA8DzzUNItAAztsOthAjzWmO00/mzQSP6s7Bz+VPfY8YUCqND09xzunP/Y/3zUgNepAODR8Ngo9dDYcPNo5A0HkNsc8rED4O9s6QjQNPP5AazbDOxZArz6kQMA87jSJPM9AtjrYO+w60jzVPZk/CzwRPrA1ijXWQDE+7DXMQEQ3qDe3NKxBWjZ6O0o9bz5XP2U+ekALPJQ2yzhUQcI1jzz+PmI1jT3XPyJBxz1JNnU1SDVqPVw9k0D2Oz1AszqwPqA1JjhWNNpBlDYNP8VAkDWVO19BEzyfNfFB5zdzNX44szUfQag82zxfNc42IT5NQUI9jkHSNLI3UUC+PIk/OjaiNiVAB0CgPO0/OjyqPHU/VjalNppALkAWNuZAZjbBPwE7WDZ6QTw9gkCVNfM3b0D+P54/0zeKPuZBXTi9PCY2tz0FNzNABkAQPcM+rDuwQM5Axj5MPFw89D5fOfBAAj1lNX9BST8aN983KD/ONoRBm0DFP7k9ozZHPLE49TZAQhNBbDZNQNw3/T1SQeU1qj1EPa5ACUBPN5BBYjo/OOE+AT46PlJBIzgGOLBCwjjAN2w2eTyCQpg5Oj/NPv8/Iz6TPoc2mDzNQQBAhz2cNxZBzT0vN1hCUjiFOOg9VUE0PxY3sUBBPltADUEEPO0/Lz36QPlA9DanOZo8OjxVP2ZB0EEtNrw9Yz6OPWJBtz3JPQw3ETpQPA1D1kKiPYQ4lzo="
+
+    private static let h256Header: String = {
+        let raw = Data(base64Encoded: lut4DSS256Base64)!
+        let lutEntries = raw.withUnsafeBytes { buf in
+            (0 ..< 256).map {
+                let word = buf.loadUnaligned(fromByteOffset: $0 * 8, as: UInt64.self)
+                return String(format: "0x%016llxull", UInt64(littleEndian: word))
+            }.joined(separator: ",")
+        }
+        let s4x = (0 ..< 16).map { m in
+            "{\((0..<4).map { ((m >> $0) & 1) != 0 ? "0x8000u" : "0" }.joined(separator: ","))}"
+        }.joined(separator: ",")
+        return """
+#define IA static inline __attribute__((always_inline))
+#define TGB threadgroup_barrier(mem_flags::mem_threadgroup)
+#define SXX simd_shuffle_xor
+static constant ulong INK2_4D_LUT[256] = { \(lutEntries) };
+static constant ushort4 INK2_S4X[16] = { \(s4x) };
+IA float ink2_rsgn(uint k) { return (((k*2654435761u)^(k>>3u))&1u)?-1.0f:1.0f; }
+IA half4 ink2_h256_decode(uint code, uint signs) {
+    return as_type<half4>(as_type<ushort4>(INK2_4D_LUT[code]) ^ INK2_S4X[signs]);
+}
+IA void ink2_fwht256(thread float (&v)[8], uint lane) {
+#define IBF(a,b) { float t=(a); (a)=t+(b); (b)=t-(b); }
+IBF(v[0],v[1]); IBF(v[2],v[3]); IBF(v[4],v[5]); IBF(v[6],v[7]);
+IBF(v[0],v[2]); IBF(v[1],v[3]); IBF(v[4],v[6]); IBF(v[5],v[7]);
+IBF(v[0],v[4]); IBF(v[1],v[5]); IBF(v[2],v[6]); IBF(v[3],v[7]);
+#undef IBF
+#pragma unroll
+for (ushort d=1u;d<=16u;d<<=1u) { bool hi=(lane&d)!=0u; for (int j=0;j<8;++j) { float o=SXX(v[j],d); v[j]=hi?(o-v[j]):(v[j]+o); } }
+for (int j=0;j<8;++j) v[j]*=0.0625f;
+}
+
+IA float ink2_cert_norm(float squared) {
+    return sqrt(squared) * (1.0f + 0x1p-10f) + 0x1p-55f;
+}
+IA half ink2_cert_half_up(float value) {
+    if (!isfinite(value) || value > 65504.0f) return as_type<half>(ushort(0x7C00u));
+    if (value < 0x1p-14f) return 0x1p-14h;
+    const half rounded = half(value);
+    return float(rounded) < value ? as_type<half>(ushort(as_type<ushort>(rounded) + 1u)) : rounded;
+}
+template <int K>
+IA float ink2_h256_norm_factor() { return sqrt(float(K)) * (1.0f + 0x1p-9f); }
+IA bool ink2_cert_bad(float4 v) {
+    return any(!isfinite(v)) || any(fabs(v) > 0x1p32f);
+}
+IA float ink2_cert_sum8(float v) {
+    v += SXX(v, 1u); v += SXX(v, 2u); return v + SXX(v, 4u);
+}
+""" + "\n" + certifiedHeader + """
+// Q = scale * decoded half vector, Z = scale * stored half query. The two
+// scales are applied after the dot. The bound is in original logit units.
+IA void ink2_h256_emit(
+    uint row, float a, const device half* scales, const device half4* errors,
+    float4 zn, float xs, float xe, bool queryOK,
+    device ushort& hi, thread uint& lo, thread ulong& best
+) {
+    hi = 0xFFFFu;
+    if (!queryOK) return;
+    const float ws = float(scales[row]);
+    const float4 e = float4(errors[row]);
+    if (!isfinite(ws) || any(!isfinite(e))) return;
+    a = (a * xs) * ws;
+    const float radius = dot(e, zn) + ws * xe;
+    if (!isfinite(a) || !isfinite(radius)) return;
+    const float pad = (fabs(a) + radius) * 0x1p-18f + 0x1p-55f;
+    const float lower = (a - radius) - pad, upper = (a + radius) + pad;
+    const uint lb = as_type<ushort>(static_cast<bfloat>(lower));
+    const uint hb = as_type<ushort>(static_cast<bfloat>(upper));
+    hi = ushort(ink2_bf16_to_ord(hb));
+    lo = max(lo, ink2_bf16_to_ord(lb));
+    best = max(best, (ulong(ink2_float_to_ord(a)) << 32) | ulong(~row));
+}
+IA void ink2_h256_commit(uint lb, ulong pair, uint row, const device float* lower, device uint* tauBits) {
+    const uint threshold = lb == 0u ? 0u : ink2_float_to_ord(lower[ink2_ord_to_bf16(lb)]);
+    device atomic_uint* tau = reinterpret_cast<device atomic_uint*>(tauBits);
+    if (threshold > atomic_load_explicit(&tau[row], memory_order_relaxed))
+        atomic_fetch_max_explicit(&tau[row], threshold, memory_order_relaxed);
+    if (pair != 0ul) {
+        const ulong key = (pair & 0xFFFFFFFF00000000ul) | ulong(~uint(pair));
+        atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + row,
+                            key, memory_order_relaxed);
+    }
+}
+"""
+    }()
+
+    // Search a 4-D grid at build time. The per-vector search checks its bin's four nearest
+    // codewords, and the residual bound always measures the actual selected codeword.
+    private static let h256CodeSearch = MLXFast.metalKernel(
+        name: "inkling2_certified_h256_code_search", inputNames: [], outputNames: ["choices"],
+        source: """
+        const uint i = thread_position_in_grid.x;
+        const float4 center = (float4(i & 15u, (i >> 4u) & 15u, (i >> 8u) & 15u, i >> 12u)
+                               + 0.5f) * 0.25f;
+        float4 quality(-INFINITY);
+        uchar4 indices(0);
+        for (uint code = 0u; code < 256u; ++code) {
+            const float4 v = float4(as_type<half4>(INK2_4D_LUT[code]));
+            const float f = dot(center, v) - 0.5f * dot(v, v);
+            if (f > quality.x) {
+                quality = float4(f, quality.xyz); indices = uchar4(uchar(code), indices.xyz);
+            } else if (f > quality.y) {
+                quality.yzw = float3(f, quality.yz); indices.yzw = uchar3(uchar(code), indices.yz);
+            } else if (f > quality.z) {
+                quality.zw = float2(f, quality.z); indices.zw = uchar2(uchar(code), indices.z);
+            } else if (f > quality.w) {
+                quality.w = f; indices.w = uchar(code);
+            }
+        }
+        choices[i] = as_type<uint>(indices);
+        """, header: h256Header)
+
+    /// A signed, normalized, block-diagonal Hadamard transform preserves the real dot product.
+    /// Per quarter store ||fl(Tw)-Q|| + gammaProxy||Q|| + (gammaExact+gammaRotation)||w||.
+    /// Cauchy–Schwarz against the stored query's quarter norms covers weight/accumulator error.
+    /// The separate ||w||(1+gamma)||Tx-Z|| term covers query rotation and half conversion.
+    /// Both accumulation factors are 2^-10, exceeding gamma_(K+64) at 2^-22 per operation.
+    /// Norm inflation covers even a serial sum of K rounded squares, and the absolute floors
+    /// cover flushed subnormals for finite inputs in [-2^32, 2^32]. The rounded half RMS
+    /// times sqrt(K)(1+2^-9) bounds ||w||, including the RMS reduction and half conversion.
+    /// Half error bounds round up. Outliers and non-finite values keep every affected candidate.
+    private static let buildH256Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_build_h256",
+        inputNames: ["w", "choices"], outputNames: ["codes", "scales", "errors"],
+        source: """
+        const uint tile = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint row0 = tile * 32u;
+        constexpr uint blocks = K / 256;
+        threadgroup half4 lut[256];
+        threadgroup float lutNorm[256], residual[32][4], proxyNorm[32][4];
+        threadgroup uchar indices[32][64], signs[32][64];
+        threadgroup half rowScale[32];
+        for (uint i = tid; i < 256u; i += 128u) {
+            half4 q = as_type<half4>(INK2_4D_LUT[i]);
+            lut[i] = q;
+            lutNorm[i] = 0.5f * dot(float4(q), float4(q));
+        }
+        residual[tid / 4u][tid % 4u] = 0.0f;
+        proxyNorm[tid / 4u][tid % 4u] = 0.0f;
+        for (uint rr = 0u; rr < 8u; ++rr) {
+            const uint local = sg * 8u + rr, row = row0 + local;
+            float squared = 0.0f;
+            uint bad = 0u;
+            if (row < uint(N)) {
+                const device uint4* src = (const device uint4*)(w + size_t(row) * K);
+                for (uint b = 0u; b < blocks; ++b) {
+                    float4 lo, hi;
+                    ink2_u4_bf16(src[b * 32u + lane], lo, hi);
+                    bad |= uint(ink2_cert_bad(lo) || ink2_cert_bad(hi));
+                    squared += dot(lo, lo) + dot(hi, hi);
+                }
+                squared = simd_sum(squared);
+                bad = simd_or(bad);
+            }
+            if (lane == 0u) {
+                rowScale[local] = bad ? as_type<half>(ushort(0x7C00u))
+                    : half(max(sqrt(squared / float(K)), 0x1p-14f));
+            }
+        }
+        TGB;
+        const uint n = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+        const uint k0 = (lane & 1u) | ((lane >> 2u) & 2u);
+        device uint2* dst = (device uint2*)codes + size_t(tile * 2u + sg / 2u) * (K / 64) * 48u;
+        for (uint b = 0u; b < blocks; ++b) {
+            const uint k8 = b * 32u + lane, k = k8 * 8u;
+            for (uint rr = 0u; rr < 8u; ++rr) {
+                const uint local = sg * 8u + rr, row = row0 + local;
+                const float scale = float(rowScale[local]);
+                float r2 = 0.0f, q2 = 0.0f;
+                if (row < uint(N) && isfinite(scale)) {
+                    float4 lo, hi;
+                    ink2_u4_bf16(((const device uint4*)(w + size_t(row) * K))[k8], lo, hi);
+                    float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+                    for (uint j = 0u; j < 8u; ++j) v[j] *= ink2_rsgn(k + j);
+                    ink2_fwht256(v, lane);
+                    const float inv = 1.0f / scale;
+                    for (uint i = 0u; i < 2u; ++i) {
+                        const float4 value(v[4u*i], v[4u*i+1u], v[4u*i+2u], v[4u*i+3u]);
+                        const uint sign = (value.x < 0.0f ? 1u : 0u) | (value.y < 0.0f ? 2u : 0u)
+                                        | (value.z < 0.0f ? 4u : 0u) | (value.w < 0.0f ? 8u : 0u);
+                        const float4 target = fabs(value) * inv;
+                        float best = -INFINITY;
+                        uint code = 0u;
+                        const uint4 bin = uint4(min(target * 4.0f, 15.0f));
+                        const uint key = bin.x | (bin.y << 4u) | (bin.z << 8u) | (bin.w << 12u);
+                        const uchar4 search = as_type<uchar4>(choices[key]);
+                        #pragma unroll
+                        for (uint j = 0u; j < 4u; ++j) {
+                            const uint candidate = uint(search[j]);
+                            const float quality = dot(target, float4(lut[candidate])) - lutNorm[candidate];
+                            if (quality > best) { best = quality; code = candidate; }
+                        }
+                        indices[local][lane * 2u + i] = uchar(code);
+                        signs[local][lane * 2u + i] = uchar(sign);
+                        const float4 proxy = float4(as_type<half4>(
+                            as_type<ushort4>(lut[code]) ^ INK2_S4X[sign])) * scale;
+                        const float4 err = value - proxy;
+                        r2 += dot(err, err);
+                        q2 += dot(proxy, proxy);
+                    }
+                } else {
+                    indices[local][lane * 2u] = indices[local][lane * 2u + 1u] = 0;
+                    signs[local][lane * 2u] = signs[local][lane * 2u + 1u] = 0;
+                }
+                r2 = ink2_cert_sum8(r2);
+                q2 = ink2_cert_sum8(q2);
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    const float r = simd_shuffle(r2, ushort(sub * 8u));
+                    const float q = simd_shuffle(q2, ushort(sub * 8u));
+                    if (lane == 0u) {
+                        const uint quarter = (b * 4u + sub) / blocks;
+                        residual[local][quarter] += r;
+                        proxyNorm[local][quarter] += q;
+                    }
+                }
+            }
+            TGB;
+            #pragma unroll
+            for (uint group = 0u; group < 2u; ++group) {
+                uint2 idx(0u);
+                uint sign = 0u;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    const uint row = (sg / 2u) * 16u + n + (i & 1u) * 8u;
+                    const uint k4 = ((sg & 1u) * 2u + group) * 16u + (i >> 1u) * 4u + k0;
+                    idx[i >> 2u] |= uint(indices[row][k4]) << ((i & 3u) * 8u);
+                    sign |= uint(signs[row][k4]) << (i * 4u);
+                }
+                const uint chunk = b * 4u + (sg & 1u) * 2u + group;
+                device uint2* block = dst + chunk * 48u;
+                block[lane] = idx;
+                ((device uint*)(block + 32u))[lane] = sign;
+            }
+            TGB;
+        }
+        if (tid < 32u) {
+            const half scale = rowScale[tid];
+            scales[row0 + tid] = scale;
+            const float norm = float(scale) * ink2_h256_norm_factor<K>();
+            half4 bound;
+            for (uint q = 0u; q < 4u; ++q) {
+                const float r = ink2_cert_norm(residual[tid][q]);
+                const float p = ink2_cert_norm(proxyNorm[tid][q]);
+                const float wBound = norm * (0x1p-10f + 0x1p-18f);
+                bound[q] = ink2_cert_half_up((r + p * 0x1p-10f + wBound) * (1.0f + 0x1p-20f));
+            }
+            ((device half4*)errors)[row0 + tid] = bound;
+        }
+        """, header: h256Header)
+
+    private static let prepareH256Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_prepare_h256", inputNames: ["x"],
+        outputNames: ["rotated", "metrics", "norm", "tauBits"],
+        source: """
+        const uint row = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        if (row == 0u && tid < 192u) tauBits[tid] = 0u;
+        constexpr uint blocks = K / 256;
+        threadgroup float transformed[K], partial[8][7], factors[2];
+        threadgroup uint invalid[8];
+        const device uint4* src = (const device uint4*)(x + size_t(row) * K);
+        float peak = 0.0f, x2 = 0.0f;
+        uint bad = 0u;
+        for (uint b = sg; b < blocks; b += 8u) {
+            const uint k8 = b * 32u + lane, k = k8 * 8u;
+            float4 lo, hi;
+            ink2_u4_bf16(src[k8], lo, hi);
+            bad |= uint(ink2_cert_bad(lo) || ink2_cert_bad(hi));
+            x2 += dot(lo, lo) + dot(hi, hi);
+            float v[8] = { lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w };
+            for (uint j = 0u; j < 8u; ++j) v[j] *= ink2_rsgn(k + j);
+            ink2_fwht256(v, lane);
+            for (uint j = 0u; j < 8u; ++j) {
+                transformed[k + j] = v[j];
+                peak = max(peak, fabs(v[j]));
+            }
+        }
+        peak = simd_max(peak);
+        x2 = simd_sum(x2);
+        bad = simd_or(bad);
+        if (lane == 0u) { partial[sg][5] = peak; partial[sg][6] = x2; invalid[sg] = bad; }
+        TGB;
+        if (tid == 0u) {
+            float maxValue = 0.0f, squares = 0.0f;
+            uint mask = 0u;
+            for (uint s = 0u; s < 8u; ++s) {
+                maxValue = max(maxValue, partial[s][5]);
+                squares += partial[s][6];
+                mask |= invalid[s];
+            }
+            // The clamped power-of-two normalization keeps conversion in half's normal range
+            // where possible. Flush any half subnormals explicitly before measuring the error.
+            const uint exponent = max((as_type<uint>(maxValue) >> 23u) & 255u, 87u);
+            factors[0] = mask ? 1.0f : as_type<float>((exponent - 5u) << 23u);
+            factors[1] = mask ? INFINITY : ink2_cert_norm(squares);
+            norm[row] = factors[1];
+        }
+        TGB;
+        device half4* out = (device half4*)(rotated + size_t(row) * K);
+        float q2[4] = {}, e2 = 0.0f;
+        const float scale = factors[0];
+        const bool valid = isfinite(factors[1]);
+        for (uint j = tid; j < uint(K / 4); j += 256u) {
+            const float4 a = valid ? ((threadgroup float4*)transformed)[j] : float4(0.0f);
+            const half4 h = half4(a / scale);
+            const half4 z = select(h, half4(0.0h), fabs(h) < half4(0x1p-14h));
+            out[j] = z;
+            const float4 v = float4(z) * scale;
+            const float4 err = a - v;
+            q2[j / uint(K / 16)] += dot(v, v);
+            e2 += dot(err, err);
+        }
+        for (uint q = 0u; q < 5u; ++q) {
+            const float squares = simd_sum(q < 4u ? q2[q] : e2);
+            if (lane == 0u) partial[sg][q] = squares;
+        }
+        TGB;
+        if (tid < 5u) {
+            float squares = 0.0f;
+            for (uint s = 0u; s < 8u; ++s) squares += partial[s][tid];
+            const float n = ink2_cert_norm(squares);
+            metrics[row * 6u + tid] = tid < 4u ? n :
+                ((n + 0x1p-18f * factors[1]) * (1.0f + 0x1p-10f)
+                    * (1.0f + 0x1p-20f) * ink2_h256_norm_factor<K>());
+        }
+        if (tid == 5u) metrics[row * 6u + 5u] = scale;
+        """, header: h256Header)
+
+    private static let scanH256Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_scan_h256",
+        inputNames: ["codes", "scales", "errors", "rotated", "metrics", "norm", "lower", "tauBits"],
+        outputNames: ["upperBits"],
+        source: """
+        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint tile = threadgroup_position_in_grid.x * 8u + sg, row0 = tile * 16u;
+        constexpr uint chunks = K / 64;
+        const uint n = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+        const uint k0 = (lane & 1u) | ((lane >> 2u) & 2u);
+        const device half4* err = (const device half4*)errors;
+        threadgroup uint groupLower[8][R];
+        threadgroup ulong groupBest[8][R];
+        float2 sum[R] = {};
+        if (row0 < uint(N)) {
+            const device uint2* packed = (const device uint2*)codes + size_t(tile) * chunks * 48u;
+            const device half4* x = (const device half4*)rotated;
+            #pragma clang loop unroll(disable)
+            for (uint g = 0u; g < chunks; ++g) {
+                const device uint2* block = packed + g * 48u;
+                const uint2 idx = block[lane];
+                const uint signs = ((const device uint*)(block + 32u))[lane];
+                #define INK2_PROXY_ADD(I, S, OFF) { \
+                    const half4 a = ink2_h256_decode((I) & 255u, (S) & 15u); \
+                    const half4 b = ink2_h256_decode(((I) >> 8u) & 255u, ((S) >> 4u) & 15u); \
+                    _Pragma("unroll") for (int r = 0; r < R; ++r) { \
+                        const float4 h = float4(x[r * (K / 4) + g * 16u + k0 + OFF]); \
+                        sum[r] += float2(dot(float4(a), h), dot(float4(b), h)); \
+                    } \
+                }
+                INK2_PROXY_ADD(idx.x, signs, 0u);
+                INK2_PROXY_ADD(idx.x >> 16u, signs >> 8u, 4u);
+                INK2_PROXY_ADD(idx.y, signs >> 16u, 8u);
+                INK2_PROXY_ADD(idx.y >> 16u, signs >> 24u, 12u);
+                #undef INK2_PROXY_ADD
+            }
+        }
+        #pragma unroll
+        for (uint r = 0u; r < uint(R); ++r) {
+            uint lo = 0u;
+            ulong best = 0ul;
+            float2 v = sum[r];
+            v += SXX(v, 1u); v += SXX(v, 8u);
+            if ((lane & 9u) == 0u) {
+                const auto m = metrics + r * 6u;
+                const float4 xn(m[0], m[1], m[2], m[3]);
+                #pragma unroll
+                for (uint i = 0u; i < 2u; ++i) {
+                    const uint row = row0 + n + i * 8u;
+                    if (row < uint(N)) {
+                        ink2_h256_emit(row, v[i], scales, err, xn, m[5], m[4], isfinite(norm[r]),
+                            upperBits[size_t(r) * N + row], lo, best);
+                    }
+                }
+            }
+            lo = max(lo, SXX(lo, 2u)); lo = max(lo, SXX(lo, 4u)); lo = max(lo, SXX(lo, 16u));
+            best = max(best, as_type<ulong>(SXX(as_type<uint2>(best), 2u)));
+            best = max(best, as_type<ulong>(SXX(as_type<uint2>(best), 4u)));
+            best = max(best, as_type<ulong>(SXX(as_type<uint2>(best), 16u)));
+            if (lane == 0u) { groupLower[sg][r] = lo; groupBest[sg][r] = best; }
+        }
+        TGB;
+        if (sg == 0u && lane < uint(R)) {
+            uint lo = groupLower[0][lane];
+            ulong best = groupBest[0][lane];
+            for (uint i = 1u; i < 8u; ++i) {
+                lo = max(lo, groupLower[i][lane]);
+                best = max(best, groupBest[i][lane]);
+            }
+            ink2_h256_commit(lo, best, lane, lower, tauBits);
+        }
+        """, header: h256Header, mutableInputs: ["tauBits"])
+
+    private static func buildH256Index(_ w: MLXArray) -> H256Index {
+        let n = w.dim(0), k = w.dim(1), tiles = (n + 31) / 32
+        let choices = h256CodeSearch(
+            [], grid: (65536, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[65536]], outputDTypes: [.uint32])[0]
+        let data = buildH256Kernel(
+            [w, choices], template: [("N", n), ("K", k)],
+            grid: (tiles * 128, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[tiles * 2, k / 64, 96], [tiles * 32], [tiles * 32, 4]],
+            outputDTypes: [.uint32, .float16, .float16])
+        eval(data)
+        return H256Index(codes: data[0], scales: data[1], errors: data[2])
+    }
+
+    private func h256Candidates(_ hidden: MLXArray, index: H256Index) -> (
+        list: MLXArray, state: MLXArray, norm: MLXArray, tau: MLXArray
+    ) {
+        precondition(hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16)
+        let r = hidden.dim(0)
+        let prepared = Self.launchCache.launch(LaunchKey(kind: 10, a: r, b: columns, c: 0, d: 0)) {
+            Self.prepareH256Kernel.prepare(
+                template: [("K", columns)], grid: (r * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[r, columns], [r, 6], [r], [192]],
+                outputDTypes: [.float16, .float32, .float32, .uint32])
+        }([hidden])
+        let (query, metrics, norm, tauBits) = (prepared[0], prepared[1], prepared[2], prepared[3])
+        let hi = Self.launchCache.launch(LaunchKey(kind: 11, a: r, b: columns, c: rows, d: 0)) {
+            Self.scanH256Kernel.prepare(
+                template: [("R", r), ("K", columns), ("N", rows)],
+                grid: (((rows + 127) / 128) * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[r, rows]], outputDTypes: [.uint16])
+        }([index.codes, index.scales, index.errors, query, metrics, norm, lowerEnvelope, tauBits])[0]
+        let (tau, minHb, state) = exactTauFast(hidden, norm: norm, tauBits: tauBits, dep: hi)
+        let list = compactFast(hi, minHb, inList: Self.emptyU32, counts: state, countIdx: 0, fromList: false)
+        return (list, state, norm, tau)
+    }
+
     // MARK: Launches
 
     /// Research and tests: when true, every launch records the MLX library it needs in
@@ -2506,7 +2995,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     nonisolated(unsafe) private static let emptyI32: MLXArray = { let a = MLXArray([Int32(64)]); eval(a); return a }()
 
     /// Optional `[1]` int32 device scalar (`1 ... R`) bounding live rows for the current forward;
-    /// rows `r >= liveRows[0]` are dynamically skipped across certified Stage 1/2/3 kernels.
+    /// permits skipping padding rows where supported by the active certified path.
     @TaskLocal public static var currentLiveRows: CBv2MTPVerificationRowLimit.Value?
 
     public func warm(maxRows: Int = 64) {
@@ -2540,15 +3029,34 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// `hidden`: `[R, K]` bf16 final-norm rows (1 <= R <= 64). Greedy tokens of the full product.
     /// Optional `liveRows`: `[1]` int32 device scalar (`1 ... R`); rows `r >= liveRows[0]` are
-    /// dynamically skipped (returning `0`) with zero impact on certified exactness of `r < liveRows[0]`.
+    /// eligible to be skipped. H256 evaluates every row of its verification window.
     public func greedy(_ hidden: MLXArray, liveRows: MLXArray? = nil) -> Selection {
-        if Self.censusEnabled || hidden.dim(0) > 32 {
-            return greedyDetailed(hidden, liveRows: liveRows).selection
-        }
         precondition(
             hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
                 && (1 ... 64).contains(hidden.dim(0)),
             "certified head needs bf16 [1...64, K]")
+        if Self.h256Enabled, softcapEnvelope.hasNonNaNInputMappingToNaN {
+            let count = MLXArray([UInt32(rows)])
+            let logits = exactLogits(hidden, list: rowIndices, count: count)
+            let picked = firstMaximum(logits, list: rowIndices, count: count)
+            return Selection(
+                tokens: picked.tokens, nonFinite: picked.flags,
+                candidateCounts: MLXArray([UInt32(rows), UInt32(rows)]))
+        }
+        if !Self.censusEnabled, let h256, (1 ... 4).contains(hidden.dim(0)) {
+            let (list, state, norm, tau) = h256Candidates(hidden, index: h256)
+            let picked = adaptiveExactSelect(
+                hidden, norm: norm, list1: list, state: state, tau1: tau, h256: true)
+            return Selection(
+                tokens: picked.tokens, nonFinite: picked.flags, candidateCounts: picked.countsOut)
+        }
+        return greedyLM16(hidden, liveRows: liveRows)
+    }
+
+    private func greedyLM16(_ hidden: MLXArray, liveRows: MLXArray? = nil) -> Selection {
+        if Self.censusEnabled || hidden.dim(0) > 32 {
+            return greedyDetailed(hidden, liveRows: liveRows).selection
+        }
         let lr = hidden.dim(0) > 1 ? liveRows : nil
         let (norm, tauBits) = Self.upperNormWithTau(hidden, liveRows: lr), empty = Self.emptyU32
         let hi4 = boundsTau(
@@ -2644,15 +3152,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     private func adaptiveExactSelect(
         _ hidden: MLXArray, norm: MLXArray, list1: MLXArray, state: MLXArray, tau1: MLXArray,
-        liveRows: MLXArray? = nil
+        liveRows: MLXArray? = nil, h256: Bool = false
     ) -> (tokens: MLXArray, flags: MLXArray, countsOut: MLXArray) {
         let r = hidden.dim(0), sk = Inkling2Kernels.splitK(columns), hasLR = liveRows != nil
         let out = Self.launchCache.launch(
-            LaunchKey(kind: 9, a: r, b: columns, c: rows, d: (sk << 1) | (hasLR ? 1 : 0))
+            LaunchKey(kind: 9, a: r, b: columns, c: rows, d: (sk << 2) | (h256 ? 2 : 0) | (hasLR ? 1 : 0))
         ) {
             Self.adaptiveExactSelectKernel.prepare(
                 template: [
-                    ("T", DType.bfloat16), ("K", columns),
+                    ("T", DType.bfloat16), ("K", columns), ("N", rows), ("H256", h256),
                     ("SK", sk), ("TILEGROUPS", Self.exactThreadgroups), ("HAS_LIVE_ROWS", hasLR),
                 ],
                 grid: (Self.exactThreadgroups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
@@ -3510,17 +4018,28 @@ enum CBv2NonFiniteLogitsMirror {
 final class Inkling2CertifiedHeadCell: @unchecked Sendable {
     private let lock = NSLock()
     private var head: Inkling2CertifiedHead?
-    private var failed = false
+    private var identity: UInt?
 
-    func get(_ make: () throws -> Inkling2CertifiedHead) -> Inkling2CertifiedHead? {
+    func clear() {
         lock.withLock {
-            if let head { return head }
-            if failed { return nil }
-            do {
-                head = try make()
-            } catch {
-                failed = true
-            }
+            head = nil
+            identity = nil
+        }
+    }
+
+    func get(
+        weight: MLXArray, _ make: (MLXArray) throws -> Inkling2CertifiedHead
+    ) -> Inkling2CertifiedHead? {
+        lock.withLock {
+            let snapshot = weight.sharingArray()
+            var key: UInt = 0
+            var canCache = false
+            guard _mlx_array_constant_cache_identity(&key, &canCache, snapshot.ctx) == 0, canCache
+            else { return nil }
+            if identity == key { return head }
+            head = nil
+            head = try? make(snapshot)
+            identity = head == nil ? nil : key
             return head
         }
     }
@@ -3557,11 +4076,14 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
     func certifiedHeadIfSupported() -> Inkling2CertifiedHead? {
         guard Self.certifiedEnabled, type(of: lmHead) == Linear.self, lmHead.bias == nil,
             lmHead.weight.dtype == .bfloat16
-        else { return nil }
+        else {
+            certifiedHead.clear()
+            return nil
+        }
         let cap = configuration.text.finalLogitSoftcap
-        return certifiedHead.get({
-            try Inkling2CertifiedHead(weight: lmHead.weight) { Inkling2Math.softcap($0, cap) }
-        })
+        return certifiedHead.get(weight: lmHead.weight) { weight in
+            try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
+        }
     }
 
     /// Builds the head and compiles every kernel variant it can use for 1 ... 64 rows (decode rows,
@@ -3584,6 +4106,9 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
             !request.greedy.contains(false) || request.rows <= Self.certifiedRaceRowLimit,
             lmHead.weight.dim(1) == hidden.dim(2),
             request.vocabularySize == lmHead.weight.dim(0),
+            Inkling2Kernels.mmaCovers(outputs: request.vocabularySize, inputs: hidden.dim(2)),
+            !(Inkling2Kernels.gemvSite("rows") && Inkling2Kernels.gemvCovers(
+                rows: request.rows, outputs: request.vocabularySize, inputs: hidden.dim(2), operand: .bfloat16)),
             let head = certifiedHeadIfSupported()
         else { return nil }
         let selection = head.select(

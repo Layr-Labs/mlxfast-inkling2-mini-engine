@@ -81,7 +81,7 @@ private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
-    let count: Int
+    var count: Int
     let samples: Bool
     let isDecode: Bool
     let isSeed: Bool
@@ -800,7 +800,7 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `8...16`).
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `4...16`).
     /// The longest match wins. Shorter matches propose worse tokens than the drafter they replace.
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
@@ -840,19 +840,30 @@ extension EngineLoopV2 {
         let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
         return max(3, v)
     }()
-    /// `DARKBLOOM_INKLING2_SAM_LOOKUP=0` falls back to linear scan (default on: O(1) suffix index).
+    /// `DARKBLOOM_INKLING2_SAM_LOOKUP=0` falls back to a linear scan.
     static let mtpSAMLookupEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_LOOKUP"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    static let mtpMatchGatedWidth4Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MATCH_GATED_W4"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    static func mtpLookupExtensionDepth(for mtp: CBv2MTPRoundDriver) -> Int {
+        guard let matchGatedDepth = mtp.matchGatedDraftDepth else { return mtpLookupExtendK }
+        return mtpMatchGatedWidth4Enabled && mtpSAMLookupEnabled && mtpLookupMinN >= 4
+            ? matchGatedDepth : 0
+    }
+
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
-    /// O(1) recency-indexed suffix lookup (`CBv2PromptSuffixStore`, up to 16-gram longest match)
-    /// with fallback to multi-N recency-first scan when `SAM_LOOKUP=0` or `minN < 4`.
+    /// Indexed suffix lookup with a linear fallback when `SAM_LOOKUP=0` or `minN < 4`.
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
-        requestID: UInt64? = nil
+        requestID: UInt64? = nil, extendMinN: Int = mtpLookupExtendMinN
     ) -> [Int]? {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
@@ -861,7 +872,7 @@ extension EngineLoopV2 {
             return CBv2PromptSuffixStore.shared.lookup(
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
-                extendMinN: mtpLookupExtendMinN)
+                extendMinN: extendMinN)
         }
         let confirmedCount = confirmed.count
         let needsCarry = confirmed.last != carry
@@ -892,7 +903,8 @@ extension EngineLoopV2 {
                         }
                         if ok {
                             let avail = end - (start + n)
-                            let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                            let take =
+                                (n >= extendMinN && maxK > minK && avail >= maxK) ? maxK : minK
                             var out: [Int] = []
                             out.reserveCapacity(take)
                             for i in 0 ..< take {
@@ -989,14 +1001,15 @@ extension EngineLoopV2 {
     ) throws -> CBv2MTPRoundInFlight.Verify? {
         guard !verifyRows.isEmpty else { return nil }
         let draftStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-        let k: Int
+        let reservedDepth: Int
         if verifyRows.count == 1 {
-            k = mtp.roundMark(for: verifyRows[0].rec.id)!
+            reservedDepth = mtp.roundMark(for: verifyRows[0].rec.id)!
         } else {
             let depths = Set(verifyRows.compactMap { mtp.roundMark(for: $0.rec.id) })
             precondition(depths.count == 1, "CBv2 MTP: one plan must use one uniform depth")
-            k = depths.first!
+            reservedDepth = depths.first!
         }
+        var k = reservedDepth
         let batch = verifyRows.count
         var captures: [CBv2MTPRowCapture] = []
         var rowMetadata: [CBv2MTPRoundInFlight.VerifyRow] = []
@@ -1107,18 +1120,22 @@ extension EngineLoopV2 {
         var skippedDrafter = false
         var externalBypassRefused = false
         var lookupProposal: [Int]?
+        let requiresExternalDraft = k == mtp.matchGatedDraftDepth
         if batch == 1, mtp.drafter is any CBv2MTPBatchedBlockDrafter,
             mtp.config.acceptance == .exact,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             let carry = verifyRows[0].carry
         {
-            lookupProposal =
-                mtp.takePlannedLookup(
-                    id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
-                    carryToken: carry.token, k: k)
-                ?? Self.mtpPromptLookup(
+            if let planned = mtp.takePlannedLookup(
+                id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
+                carryToken: carry.token, k: k)
+            {
+                lookupProposal = planned.proposal
+            } else if !requiresExternalDraft {
+                lookupProposal = Self.mtpPromptLookup(
                     verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
                     requestID: verifyRows[0].rec.id.raw)
+            }
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
@@ -1149,6 +1166,11 @@ extension EngineLoopV2 {
                 } else {
                     externalBypassRefused = true
                 }
+            }
+            if requiresExternalDraft, !skippedDrafter {
+                // The scheduler's extra row is refunded before it records pending samples.
+                k = mtp.planDepth
+                externalBypassRefused = true
             }
             if !skippedDrafter {
             if let prelaunched = mtp.takePrelaunchedDraft(
@@ -1424,6 +1446,7 @@ extension EngineLoopV2 {
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
         result.skippedDrafter = skippedDrafter
+        result.unusedReservedRows = reservedDepth - k
         result.hasSiblingFlag = hasSiblingFlag
         return result
     }
@@ -1431,16 +1454,13 @@ extension EngineLoopV2 {
     private static let mtpExtendKWarmLock = NSLock()
     private nonisolated(unsafe) static var mtpExtendKWarmed: Set<String> = []
 
-    /// When `DARKBLOOM_INKLING2_PL_EXTEND_K > 0`, pre-warm all target verify & certified-head
-    /// Metal pipelines for `rows = baseDepth + 1` and `rows = EXTEND_K + 1` once per process
-    /// before timed decode begins so neither extended lookup rounds nor base-depth rounds can
-    /// trigger cold Metal JIT inside timed decode. Zero overhead (`0 ms`) when `EXTEND_K == 0`.
+    /// Evaluate the ordinary and widened verify windows before the engine starts.
     func warmExtendKVerifyWidthIfNeeded() {
-        let extK = Self.mtpLookupExtendK
-        guard extK > 0, Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
-            nativeShutdownState == nil,
-            let mtp, mtp.drafter is any CBv2MTPExternalDraftBypassing
+        guard Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
+            nativeShutdownState == nil, let mtp,
+            mtp.drafter is any CBv2MTPExternalDraftBypassing
         else { return }
+        let extK = Self.mtpLookupExtensionDepth(for: mtp)
         let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
         guard extK > baseDepth, baseDepth > 0,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
@@ -1448,19 +1468,19 @@ extension EngineLoopV2 {
             let recSpec = recurrentModel.recurrentStateSpec
         else { return }
         let targetID = mtp.model.mtpTargetIdentity ?? ObjectIdentifier(mtp.model)
-        let depthsToWarm = [baseDepth, extK].filter { depth in
-            let warmKey = "\(targetID):\(depth)"
-            return Self.mtpExtendKWarmLock.withLock {
-                Self.mtpExtendKWarmed.insert(warmKey).inserted
-            }
-        }
-        guard !depthsToWarm.isEmpty else { return }
+        Self.mtpExtendKWarmLock.lock()
+        defer { Self.mtpExtendKWarmLock.unlock() }
         var warmedPacketKernel = false
-        for depth in depthsToWarm {
+        var allocatedWarmupRows = false
+        let depths = [baseDepth, extK]
+        for depth in depths {
+            let warmKey = "\(targetID):\(depth)"
+            guard !Self.mtpExtendKWarmed.contains(warmKey) else { continue }
             let width = depth + 1
             guard let seqState = try? backend.makeSequenceState(
                 layerKinds: layerKinds, promptLength: width, maxLength: width + 16)
             else { continue }
+            allocatedWarmupRows = true
             let storageRows = seqState.compactMap { $0 }
             guard let recState = try? CBv2RecurrentRequestState(spec: recSpec),
                 let ev = try? recState.bind()
@@ -1488,10 +1508,15 @@ extension EngineLoopV2 {
             }()
             let rowLimit: MLXArray? =
                 (depth == 2 || depth == 3 || depth == 4) ? Self.mtpLookupRowLimit : nil
-            let output = CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-                CBv2CertifiedTokenRequest.$current.withValue(certified) {
-                    recurrentModel.forwardWithHiddenCaptured(
-                        tokens: tokens, caches: caches, recurrentState: [ev], positionIds: nil)
+            let siblingFlag: CBv2MTPSiblingVerifyFlag.Value? =
+                depth == 2 && mtp.drafter is any CBv2MTPSiblingFlagProvider
+                ? .init(MLXArray([Int32(0)])) : nil
+            let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag) {
+                CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+                    CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        recurrentModel.forwardWithHiddenCaptured(
+                            tokens: tokens, caches: caches, recurrentState: [ev], positionIds: nil)
+                    }
                 }
             }
             var targets: [MLXArray] = [output.logits, output.lastHidden]
@@ -1508,14 +1533,21 @@ extension EngineLoopV2 {
                 let pkt = cbv2MTPAcceptancePacketKernel(
                     [d0, t0, f0], grid: (tot, 1, 1), threadGroup: (min(tot, 256), 1, 1),
                     outputShapes: [[tot]], outputDTypes: [.int32])[0]
+                let limitedPkt = cbv2MTPRowLimitedPacketKernel(
+                    [d0, t0, f0, Self.mtpLookupRowLimit], grid: (tot, 1, 1),
+                    threadGroup: (min(tot, 256), 1, 1),
+                    outputShapes: [[tot]], outputDTypes: [.int32])[0]
+                let limitedDrafts = cbv2MTPRowLimitedDraftsKernel(
+                    [d0, Self.mtpLookupRowLimit], grid: (depth, 1, 1),
+                    threadGroup: (min(depth, 256), 1, 1),
+                    outputShapes: [[1, depth]], outputDTypes: [.int32])[0]
                 let sibZero = MLXArray([Int32(0)])
                 let sibTot = depth + width + 1
                 let sibPkt = cbv2MTPRowLimitedSiblingPacketKernel(
                     [d0, t0, f0, Self.mtpLookupRowLimit, sibZero],
                     grid: (sibTot, 1, 1), threadGroup: (min(sibTot, 256), 1, 1),
                     outputShapes: [[sibTot]], outputDTypes: [.int32])[0]
-                targets.append(pkt)
-                targets.append(sibPkt)
+                targets.append(contentsOf: [pkt, limitedPkt, limitedDrafts, sibPkt])
                 warmedPacketKernel = true
             }
             if let limits = (model as? any CBv2DecodeCommandBufferLimitsProviding)?
@@ -1538,8 +1570,14 @@ extension EngineLoopV2 {
             _ = cacheProvider.layerCaches(rowStates: [])
             eagerCompositionStale = true
             backend.release(seqState)
+            Self.mtpExtendKWarmed.insert(warmKey)
         }
-        Memory.clearCache()
+        if allocatedWarmupRows { Memory.clearCache() }
+        if mtp.matchGatedDraftDepth != nil {
+            mtp.matchGatedVerificationWarmed = depths.allSatisfy {
+                Self.mtpExtendKWarmed.contains("\(targetID):\($0)")
+            }
+        }
     }
 
     /// Freeze the round's pre-write KV captures against the in-place writes

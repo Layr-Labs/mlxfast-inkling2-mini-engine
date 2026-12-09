@@ -458,8 +458,8 @@ enum Inkling2MoEPrefill {
         let experts = gateUp.experts
         if regNaxActive, x.dtype == .bfloat16,
             gateUp.outputs % 64 == 0, down.outputs % 64 == 0,
-            let upPack = regNaxLookup(gateUp.weight), upPack.isW13,
-            let dnPack = regNaxLookup(down.weight), !dnPack.isW13
+            let upPack = regNaxLookup(gateUp, isW13: true),
+            let dnPack = regNaxLookup(down, isW13: false)
         {
             return expertsProjectedRegNax(
                 x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
@@ -1782,49 +1782,107 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     // MARK: - Register-to-NAX cap64 1-Dispatch MoE Prefill (NVFP4-sc5 & MXFP8-UE3 + HW FP8)
 
     final class RegNaxBank: @unchecked Sendable {
-        let format: Inkling2ExpertFormat
-        let experts: Int
-        let outputs: Int
-        let inputs: Int
-        let isW13: Bool
         let chunks: MLXArray
         let allFit: Bool
 
-        init(
-            format: Inkling2ExpertFormat, experts: Int, outputs: Int, inputs: Int,
-            isW13: Bool, chunks: MLXArray, allFit: Bool
-        ) {
-            self.format = format
-            self.experts = experts
-            self.outputs = outputs
-            self.inputs = inputs
-            self.isW13 = isW13
+        init(chunks: MLXArray, allFit: Bool) {
             self.chunks = chunks
             self.allFit = allFit
         }
     }
 
-    private static let regNaxLock = NSLock()
-    nonisolated(unsafe) private static var regNaxBanks: [ObjectIdentifier: (MLXArray, RegNaxBank?)] = [:]
+    private struct RegNaxBankKey: Hashable {
+        let weight: ObjectIdentifier
+        let isW13: Bool
+    }
 
-    static func regNaxLookup(_ weight: MLXArray) -> RegNaxBank? {
-        guard regNaxEnabled else { return nil }
-        return regNaxLock.withLock { regNaxBanks[ObjectIdentifier(weight)]?.1 }
+    private struct RegNaxBankSource {
+        let weight: MLXArray
+        let scales: MLXArray
+        let weightID: UInt
+        let scalesID: UInt
+
+        init?(_ weight: MLXArray, _ scales: MLXArray) {
+            // Module.update replaces an array's descriptor in place. Retain snapshots so
+            // its previous descriptor addresses cannot be reused while the pack is cached.
+            self.weight = weight.sharingArray()
+            self.scales = scales.sharingArray()
+            guard let weightID = Self.identity(self.weight, forCaching: true),
+                let scalesID = Self.identity(self.scales, forCaching: true)
+            else { return nil }
+            self.weightID = weightID
+            self.scalesID = scalesID
+        }
+
+        func matches(_ weight: MLXArray, _ scales: MLXArray) -> Bool {
+            weightID == Self.identity(weight) && scalesID == Self.identity(scales)
+        }
+
+        private static func identity(_ array: MLXArray, forCaching: Bool = false) -> UInt? {
+            var id: UInt = 0
+            var cacheable = false
+            guard _mlx_array_constant_cache_identity(&id, &cacheable, array.ctx) == 0,
+                !forCaching || cacheable
+            else { return nil }
+            return id
+        }
+    }
+
+    private final class RegNaxBankEntry {
+        weak var owner: MLXArray?
+        let source: RegNaxBankSource
+        let packed: RegNaxBank?
+
+        init(owner: MLXArray, source: RegNaxBankSource, packed: RegNaxBank?) {
+            self.owner = owner
+            self.source = source
+            self.packed = packed
+        }
+    }
+
+    private static let regNaxLock = NSLock()
+    nonisolated(unsafe) private static var regNaxBanks: [RegNaxBankKey: RegNaxBankEntry] = [:]
+
+    private static func cachedRegNaxBank(
+        _ key: RegNaxBankKey, weight: MLXArray, scales: MLXArray
+    ) -> RegNaxBankEntry? {
+        guard let entry = regNaxBanks[key] else { return nil }
+        guard entry.owner === weight, entry.source.matches(weight, scales) else {
+            regNaxBanks.removeValue(forKey: key)
+            return nil
+        }
+        return entry
+    }
+
+    static func regNaxLookup(_ bank: Bank, isW13: Bool) -> RegNaxBank? {
+        guard regNaxEnabled, let scales = bank.scales else { return nil }
+        let key = RegNaxBankKey(weight: ObjectIdentifier(bank.weight), isW13: isW13)
+        return regNaxLock.withLock {
+            cachedRegNaxBank(key, weight: bank.weight, scales: scales)?.packed
+        }
     }
 
     @discardableResult
     static func warmRegNaxBank(_ bank: Inkling2QuantizedExpertBank, isW13: Bool) -> RegNaxBank? {
-        guard active, regNaxEnabled else { return nil }
-        let id = ObjectIdentifier(bank.weight)
-        if let hit = regNaxLock.withLock({ regNaxBanks[id] }) { return hit.1 }
-        let built = encodeAndVerifyRegNax(bank, isW13: isW13)
-        regNaxLock.withLock { if regNaxBanks[id] == nil { regNaxBanks[id] = (bank.weight, built) } }
-        return built
+        let weight = bank.weight, scales = bank.scales
+        let key = RegNaxBankKey(weight: ObjectIdentifier(weight), isW13: isW13)
+        if let hit = regNaxLock.withLock({ cachedRegNaxBank(key, weight: weight, scales: scales) }) {
+            return hit.packed
+        }
+        guard let source = RegNaxBankSource(weight, scales) else { return nil }
+        let built = encodeAndVerifyRegNax(bank, source: source, isW13: isW13)
+        return regNaxLock.withLock {
+            guard source.matches(weight, scales) else { return nil }
+            if let hit = cachedRegNaxBank(key, weight: weight, scales: scales) { return hit.packed }
+            regNaxBanks[key] = RegNaxBankEntry(owner: weight, source: source, packed: built)
+            return built
+        }
     }
 
     /// Load-time GPU packing (mandatory 0-bit-error round-trip check) + PSO pre-warming.
     static func warm(_ model: Inkling2Model) {
         guard active, regNaxEnabled else { return }
+        regNaxLock.withLock { regNaxBanks = regNaxBanks.filter { $0.value.owner != nil } }
         typealias Sample = (up: (Bank, RegNaxBank), dn: (Bank, RegNaxBank), gCap: Float, uCap: Float, topK: Int)
         var nvFit = Set<Bool>(), mxFit = Set<Bool>()
         var sampleNV: Sample?, sampleMX: Sample?
@@ -1897,10 +1955,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     }
 
     private static func encodeAndVerifyRegNax(
-        _ bank: Inkling2QuantizedExpertBank, isW13: Bool
+        _ bank: Inkling2QuantizedExpertBank, source: RegNaxBankSource, isW13: Bool
     ) -> RegNaxBank? {
         let e = bank.experts, n = bank.outputDimensions, k = bank.inputDimensions
-        guard e >= 1, n % 64 == 0, bank.weight.dtype == .uint32, bank.scales.dtype == .uint8 else {
+        let weight = source.weight, scales = source.scales
+        guard e >= 1, n % 64 == 0, weight.dtype == .uint32, scales.dtype == .uint8 else {
             return nil
         }
         let nTiles = n / 32
@@ -1909,25 +1968,23 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let chunkK = isMx ? 288 : 384
         let chunkU4 = isMx ? 584 : 416
         guard (isMx || bank.format == .nvfp4), k % chunkK == 0,
-            bank.weight.shape == [e, n, k / (isMx ? 4 : 8)],
-            bank.scales.shape == [e, n, k / (isMx ? 32 : 16)]
+            weight.shape == [e, n, k / (isMx ? 4 : 8)],
+            scales.shape == [e, n, k / (isMx ? 32 : 16)]
         else { return nil }
         let nChunks = k / chunkK
         let gx = ((nChunks + 3) / 4) * 128
         let packed = (isMx ? regNaxPackMXFP8Kernel : regNaxPackNVFP4Kernel)(
-            [bank.weight, bank.scales, prm],
+            [weight, scales, prm],
             grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
             outputShapes: [[e, nTiles, nChunks, chunkU4 * 4]], outputDTypes: [.uint32])[0]
         let stats = (isMx ? regNaxVerifyMXFP8Kernel : regNaxVerifyNVFP4Kernel)(
-            [bank.weight, bank.scales, packed, prm],
+            [weight, scales, packed, prm],
             grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
             outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
         eval(packed, stats)
         let st = stats.asArray(UInt32.self)
         guard st[0] == 0 else { return nil }
-        return RegNaxBank(
-            format: bank.format, experts: e, outputs: n, inputs: k, isW13: isW13,
-            chunks: packed, allFit: st[1] == 0)
+        return RegNaxBank(chunks: packed, allFit: st[1] == 0)
     }
 
     private static var regNaxUsesAdapt: Bool { regNaxMode == 0 }

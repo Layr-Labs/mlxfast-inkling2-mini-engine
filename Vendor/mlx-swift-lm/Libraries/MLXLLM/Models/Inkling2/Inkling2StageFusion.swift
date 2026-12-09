@@ -49,6 +49,13 @@ enum Inkling2StageFusion {
     static let rmsNormCastFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE")
     /// `DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE=0` keeps separate `messageGate` + `rmsNormCast`.
     static let messageGateNormFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MSGGATE_NORM_FUSE")
+    /// `DARKBLOOM_INKLING2_MSGGATE_SGMM=0` uses the scalar factored message-gate kernel for 3-gate.
+    private static let messageGateSGMMEnabled = envFlag("DARKBLOOM_INKLING2_MSGGATE_SGMM")
+    /// `DARKBLOOM_INKLING2_MSGGATE_SGMM_1GATE=1` enables SGMM for 1-gate (off by default: scalar is faster).
+    private static let messageGateSGMM1GateEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MSGGATE_SGMM_1GATE"]?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
     /// `DARKBLOOM_INKLING2_RMSNORM_SIMDS18=1` uses #368's 18-simdgroup `rmsNormCast` /
     /// `rmsNormCast3` threadgroups in prompt steps too. Default: prompt steps
     /// (`Inkling2PrefillStep.active`) take 1017714's 9 simdgroups, and decode / verify keeps #368's 18.
@@ -424,8 +431,7 @@ enum Inkling2StageFusion {
         )
     }
 
-    /// Factored 1-gate (MLP) `messageGate` + `rmsNormCast` reading `(s0, s1, inv0, inv1, mw)` directly
-    /// (0-ULP bit-identical `BM=64, BN=32` staged kernel on all GPUs).
+    /// Factored 1-gate (MLP) `messageGate` + `rmsNormCast` reading `(s0, s1, inv0, inv1, mw)` directly.
     static func messageGateNormCastFactored(
         _ g: MLXArray, wf: MLXArray, wg: MLXArray, h: MLXArray,
         messages f: Inkling2FactoredMessages, qIndex: Int,
@@ -448,12 +454,13 @@ enum Inkling2StageFusion {
         else { return nil }
         let g2 = (g.ndim == 2) ? g : ((g.ndim == 3 && g.dim(0) == 1) ? g.squeezed(axis: 0) : g.reshaped(rows, 64))
         let h2 = (h.ndim == 2) ? h : ((h.ndim == 3 && h.dim(0) == 1) ? h.squeezed(axis: 0) : h.reshaped(rows, hidden))
-        let s1Key = Key(kind: 9, types: [.bfloat16], values: [rows, hidden, qIndex])
+        let sgmm = Inkling2PrefillStep.active && messageGateSGMMEnabled && messageGateSGMM1GateEnabled
+        let s1Key = Key(kind: 9, types: [.bfloat16], values: [rows, hidden, qIndex, sgmm ? 1 : 0])
         let s1Launch = launches.launch(s1Key) {
-            messageGateFactored1Kernel.prepare(
+            let (grid, threadGroup) = factoredStageGrid(rows: rows, hidden: hidden, gates: 1, sgmm: sgmm)
+            return (sgmm ? messageGateFactored1SGMMKernel : messageGateFactored1Kernel).prepare(
                 template: [("C", hidden), ("QIDX", qIndex)],
-                grid: (((hidden + 31) / 32) * 16, ((rows + 63) / 64) * 16, 1),
-                threadGroup: (16, 16, 1),
+                grid: grid, threadGroup: threadGroup,
                 outputShapes: [[rows, hidden]], outputDTypes: [.float32])
         }
         let tmp = s1Launch([g2, wfe, wge, h2, f.s0, f.s1, f.inv0, f.inv1, f.weights])[0]
@@ -461,7 +468,7 @@ enum Inkling2StageFusion {
     }
 
     /// Factored 3-gate (Q/K/V) `messageGate` + `rmsNormCast` reading `(s0, s1, inv0, inv1, mw)` directly
-    /// with `grid.z = 3` parallelism (0-ULP bit-identical `BM=64, BN=32` staged kernel on all GPUs).
+    /// with `grid.z = 3` parallelism.
     static func messageGateNormCast3Factored(
         _ g0: MLXArray, _ g1: MLXArray, _ g2: MLXArray,
         gates: (Inkling2MessageGate, Inkling2MessageGate, Inkling2MessageGate),
@@ -500,12 +507,13 @@ enum Inkling2StageFusion {
             w0.shape == [hidden], w1.shape == [hidden], w2.shape == [hidden],
             w0.strides == [1], w1.strides == [1], w2.strides == [1]
         else { return nil }
-        let s1Key = Key(kind: 10, types: [.bfloat16], values: [rows, hidden, sharedH ? 1 : 0])
+        let sgmm = Inkling2PrefillStep.active && messageGateSGMMEnabled
+        let s1Key = Key(kind: 10, types: [.bfloat16], values: [rows, hidden, sharedH ? 1 : 0, sgmm ? 1 : 0])
         let s1Launch = launches.launch(s1Key) {
-            messageGateFactored3Kernel.prepare(
+            let (grid, threadGroup) = factoredStageGrid(rows: rows, hidden: hidden, gates: 3, sgmm: sgmm)
+            return (sgmm ? messageGateFactored3SGMMKernel : messageGateFactored3Kernel).prepare(
                 template: [("C", hidden), ("SHARED_H", sharedH)],
-                grid: (((hidden + 31) / 32) * 16, ((rows + 63) / 64) * 16, 3),
-                threadGroup: (16, 16, 1),
+                grid: grid, threadGroup: threadGroup,
                 outputShapes: [[rows, hidden], [rows, hidden], [rows, hidden]],
                 outputDTypes: [.float32, .float32, .float32])
         }
@@ -525,6 +533,14 @@ enum Inkling2StageFusion {
         }
         let out = s2Launch([tmp[0], tmp[1], tmp[2], w0, w1, w2])
         return (out[0].reshaped(1, rows, hidden), out[1].reshaped(1, rows, hidden), out[2].reshaped(1, rows, hidden))
+    }
+
+    private static func factoredStageGrid(rows: Int, hidden: Int, gates: Int, sgmm: Bool)
+        -> (grid: (Int, Int, Int), threadGroup: (Int, Int, Int))
+    {
+        let (tilesX, tilesY) = ((hidden + 31) / 32, (rows + 63) / 64)
+        let threadGroup = sgmm ? (256, 1, 1) : (16, 16, 1)
+        return ((tilesX * threadGroup.0, tilesY * threadGroup.1, gates), threadGroup)
     }
 
     static func bits(_ value: Float) -> Int { Int(Int32(bitPattern: value.bitPattern)) }
@@ -1108,7 +1124,7 @@ else { device Y* yp=y+base+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3
 """#,
         ensureRowContiguous: true)
 
-    private static func makeFactoredStagedBody(threeGates: Bool) -> String {
+    private static func makeFactoredStagedBody(threeGates: Bool, sgmm: Bool) -> String {
         let sel = threeGates ? """
 const int M=g0_shape[0], q=int(threadgroup_position_in_grid.z);
 const device bfloat *gq=(q==0)?g0:((q==1)?g1:g2);
@@ -1121,6 +1137,9 @@ const device bfloat *gq=g, *wfp=wf, *wgp=wg;
 device float *tp=tmp;
 const size_t hrow_stride=size_t(C), hq_off=0;
 """
+        if sgmm {
+            return "#pragma clang fp contract(off)\n" + sel + "\n" + factoredSGMMBody
+        }
         return """
 #pragma clang fp contract(off)
 constexpr int K=64, K8=8, BM=64, BN=32, RM=4, RN=2, TX=16, NT=256;
@@ -1174,17 +1193,103 @@ for (int i=0; i<RM; ++i) {
 """
     }
 
-    static let messageGateFactored1Kernel = MLXFast.metalKernel(
-        name: "inkling2_stage_msggate_fact1",
-        inputNames: ["g", "wf", "wg", "h", "s0", "s1", "inv0", "inv1", "mw"],
-        outputNames: ["tmp"],
-        source: makeFactoredStagedBody(threeGates: false),
-        ensureRowContiguous: true)
+    private static let factoredSGMMBody = #"""
+constexpr int K = 64, K8 = K / 8, BM = 64, BN = 32, NT = 256;
+const int tid = int(thread_position_in_threadgroup.x);
+const int simd = int(simdgroup_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup);
+const int m0 = int(threadgroup_position_in_grid.y) * BM;
+const int n0 = int(threadgroup_position_in_grid.x) * BN;
+const int sm = (simd / 2) * 16, sn = (simd % 2) * 16;
+// Pack 8 x 8 fragments contiguously so a SIMDgroup can load with stride 8.
+threadgroup uint4 sg[BM * K8], swf[BN * K8], swg[BN * K8];
+for (int i = tid; i < BM * K8; i += NT) {
+    const int row = i / K8, k8 = i % K8;
+    const int dst = (row / 8 * K8 + k8) * 8 + row % 8;
+    sg[dst] = m0 + row < M
+        ? *reinterpret_cast<const device uint4*>(gq + size_t(m0 + row) * K + k8 * 8)
+        : uint4(0);
+}
+for (int i = tid; i < BN * K8; i += NT) {
+    const int col = i / K8, k8 = i % K8;
+    const int off = (n0 + col) * K + k8 * 8;
+    const int dst = (col / 8 * K8 + k8) * 8 + col % 8;
+    swf[dst] = *reinterpret_cast<const device uint4*>(wfp + off);
+    swg[dst] = *reinterpret_cast<const device uint4*>(wgp + off);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    static let messageGateFactored3Kernel = MLXFast.metalKernel(
-        name: "inkling2_stage_msggate_fact3",
-        inputNames: ["g0", "g1", "g2", "wf0", "wg0", "wf1", "wg1", "wf2", "wg2", "h", "s0", "s1", "inv0", "inv1", "mw"],
-        outputNames: ["t0", "t1", "t2"],
-        source: makeFactoredStagedBody(threeGates: true),
-        ensureRowContiguous: true)
+simdgroup_float8x8 af[2][2], ag[2][2];
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < 2; ++i) {
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < 2; ++j) {
+        af[i][j] = simdgroup_float8x8(0.0f);
+        ag[i][j] = simdgroup_float8x8(0.0f);
+    }
+}
+_Pragma("clang loop unroll(disable)")
+for (int k8 = 0; k8 < K8; ++k8) {
+    simdgroup_bfloat8x8 a[2];
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 2; ++i) {
+        const int off = ((sm / 8 + i) * K8 + k8) * 8;
+        simdgroup_load(a[i], reinterpret_cast<const threadgroup bfloat*>(sg + off), 8);
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < 2; ++j) {
+        const int off = ((sn / 8 + j) * K8 + k8) * 8;
+        simdgroup_bfloat8x8 bf, bg;
+        simdgroup_load(bf, reinterpret_cast<const threadgroup bfloat*>(swf + off), 8, ulong2(0), true);
+        simdgroup_load(bg, reinterpret_cast<const threadgroup bfloat*>(swg + off), 8, ulong2(0), true);
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 2; ++i) {
+            simdgroup_multiply_accumulate(af[i][j], a[i], bf, af[i][j]);
+            simdgroup_multiply_accumulate(ag[i][j], a[i], bg, ag[i][j]);
+        }
+    }
+}
+
+// Metal's 8 x 8 accumulator stores two adjacent columns per lane.
+const int lr = (lane >> 4) * 4 + ((lane >> 1) & 3);
+const int lc = ((lane & 8) >> 1) + ((lane & 1) << 1);
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < 2; ++i) {
+    const int row = m0 + sm + i * 8 + lr;
+    if (row < M) {
+        const float i0 = inv0[row], i1 = inv1[row];
+        const float w0 = mw[(row * 4 + q) * 2], w1 = mw[(row * 4 + q) * 2 + 1];
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 2; ++j) {
+            const int col = n0 + sn + j * 8 + lc;
+            const size_t base = size_t(row) * C + col;
+            const float2 hv = *reinterpret_cast<const device float2*>(h + size_t(row) * hrow_stride + hq_off + col);
+            const bfloat2 b0 = *reinterpret_cast<const device bfloat2*>(s0 + base);
+            const bfloat2 b1 = *reinterpret_cast<const device bfloat2*>(s1 + base);
+            const float2 forget = reinterpret_cast<thread float2&>(af[i][j].thread_elements());
+            const float2 gain = reinterpret_cast<thread float2&>(ag[i][j].thread_elements());
+            const float2 msg = fma(float2(w1), float2(b1) * i1, w0 * (float2(b0) * i0));
+            *reinterpret_cast<device float2*>(tp + base) =
+                (1.0f - metal::precise::tanh(forget)) * hv + metal::precise::tanh(gain) * msg;
+        }
+    }
+}
+"""#
+
+    private static func makeFactoredKernel(threeGates: Bool, sgmm: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: "inkling2_stage_msggate_fact" + (threeGates ? "3" : "1") + (sgmm ? "_sgmm" : ""),
+            inputNames: (threeGates
+                ? ["g0", "g1", "g2", "wf0", "wg0", "wf1", "wg1", "wf2", "wg2"]
+                : ["g", "wf", "wg"]) + ["h", "s0", "s1", "inv0", "inv1", "mw"],
+            outputNames: threeGates ? ["t0", "t1", "t2"] : ["tmp"],
+            source: makeFactoredStagedBody(threeGates: threeGates, sgmm: sgmm),
+            header: sgmm ? "#include <metal_simdgroup_matrix>\n" : "",
+            ensureRowContiguous: true)
+    }
+
+    private static let messageGateFactored1Kernel = makeFactoredKernel(threeGates: false, sgmm: false)
+    private static let messageGateFactored3Kernel = makeFactoredKernel(threeGates: true, sgmm: false)
+    private static let messageGateFactored1SGMMKernel = makeFactoredKernel(threeGates: false, sgmm: true)
+    private static let messageGateFactored3SGMMKernel = makeFactoredKernel(threeGates: true, sgmm: true)
 }

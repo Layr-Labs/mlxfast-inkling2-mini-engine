@@ -1,8 +1,6 @@
 // CBv2PromptSAM.swift
 //
-// Exact O(1) incremental 8-gram Recency-Indexed Suffix Matcher (100% recall-identical to
-// f62c46a's minN=8..16 backward scan in < 50 ns regardless of prompt length) and
-// device-resident sibling root-fork flag carrier (`CBv2MTPSiblingVerifyFlag`).
+// Incremental recency-indexed suffix lookup and the device-resident sibling flag.
 
 import Foundation
 import MLX
@@ -26,10 +24,9 @@ public enum CBv2MTPSiblingVerifyFlag {
     @TaskLocal public static var current: Value? = nil
 }
 
-/// Incremental per-request O(1) 4-gram & 8-gram Recency-Indexed Suffix Matcher.
-/// Lazily indexes 4-gram (`minN < 8`) and 8-gram (`minN >= 8`) endpoints into recency-ordered
-/// linked lists so any `minN >= 4` longest exact suffix match (`minN ... maxN`, tie-broken by
-/// most recent occurrence) is found with 100.000% exact recall vs full backward scan in O(1) time.
+/// Indexes appended 4-gram and 8-gram endpoints into recency-ordered chains.
+/// A warmed miss takes one index probe. A hit walks the matching chain until
+/// it reaches the maximum suffix length or exhausts candidates.
 final class CBv2PromptSuffixIndex {
     private var lastOcc8: [UInt64: Int] = [:]
     private var prevOcc8: [Int] = []
@@ -166,7 +163,7 @@ final class CBv2PromptSuffixIndex {
         let use8 = minN >= 8
         if use8 { sync8(confirmed) } else { sync4(confirmed) }
 
-        return confirmed.withUnsafeBufferPointer { buf in
+        let match: (start: Int, count: Int)? = confirmed.withUnsafeBufferPointer { buf in
             @inline(__always)
             func tokenAt(_ i: Int) -> Int {
                 i < confirmedCount ? buf[i] : carry
@@ -246,16 +243,36 @@ final class CBv2PromptSuffixIndex {
             }
 
             guard bestEndPos >= (use8 ? 7 : 3), bestLen >= minN else { return nil }
-            let avail = end - (bestEndPos + 1)
-            guard avail >= minK else { return nil }
-            let take = (bestLen >= extendMinN && maxK > minK && avail >= maxK) ? maxK : minK
-            var out: [Int] = []
-            out.reserveCapacity(take)
-            for i in 0 ..< take {
-                out.append(tokenAt(bestEndPos + 1 + i))
+            if maxK > minK, bestLen >= extendMinN {
+                let latestWideEnd = end - 1 - maxK
+                if bestEndPos <= latestWideEnd {
+                    return (bestEndPos + 1, maxK)
+                }
+                // Check older occurrences when the closest strong match has too few followers.
+                let minimum = max(minN, extendMinN)
+                let previous = use8 ? prevOcc8 : prevOcc4
+                var endPos = previous[bestEndPos]
+                for _ in 0 ..< 8 {
+                    guard endPos >= minimum - 1 else { break }
+                    if endPos <= latestWideEnd,
+                        (0 ..< minimum).allSatisfy({
+                            tokenAt(endPos - $0) == tokenAt(end - 1 - $0)
+                        })
+                    {
+                        return (endPos + 1, maxK)
+                    }
+                    endPos = previous[endPos]
+                }
             }
-            return out
+            return (bestEndPos + 1, minK)
         }
+        guard let match else { return nil }
+        var out: [Int] = []
+        out.reserveCapacity(match.count)
+        for i in match.start ..< match.start + match.count {
+            out.append(i < confirmedCount ? confirmed[i] : carry)
+        }
+        return out
     }
 }
 
@@ -265,6 +282,13 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [UInt64: CBv2PromptSuffixIndex] = [:]
     private var order: [UInt64] = []
+
+    func remove(requestID: UInt64) {
+        lock.withLock {
+            entries.removeValue(forKey: requestID)
+            order.removeAll { $0 == requestID }
+        }
+    }
 
     func lookup(
         requestID: UInt64, confirmed: [Int], carry: Int, minK: Int, maxK: Int,

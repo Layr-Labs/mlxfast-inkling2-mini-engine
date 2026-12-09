@@ -3795,35 +3795,49 @@ extension Inkling2Kernels {
         }
         Inkling2Diagnostics.routerIndices?(indices); Inkling2Diagnostics.routerSelection?(selection)
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
-        guard let expertOutputs = expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
-        else { preconditionFailure("Inkling2 fused layer: experts not covered") }
-
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil
+        let fusedPost: FusedPostRequest? =
+            b == 1 && capture && convKernel == 4 && (2 ... 3).contains(l) && postMLPCapture1DActive
+            ? FusedPostRequest(
+                routeWeights: routeWeights, postMLPPrev: postMLPPrev, convFlat: prep.postMLPConvFlat,
+                residual: residual, postAttnState: postAttnState, writeRT: writeRT,
+                referenceRounding: referenceRounding)
+            : nil
+        guard let projection = expertsUpDown(
+            mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank,
+            gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap, fusedPost: fusedPost)
+        else { preconditionFailure("Inkling2 fused layer: experts not covered") }
+
         let finished: [MLXArray]
-        if b == 1, (!capture || l == 1), convKernel == 4, (1 ... 8).contains(l) {
-            let tg = l == 1 ? 128 : 32
-            var postKey = LaunchKey(kernel: 63, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
-            finished = lc.launch(postKey) {
-                postMLPSlidingKernel.prepare(
-                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding), ("TG", tg), ("WRITE_RT", writeRT)],
-                    grid: ((h + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
-                    outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
-            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
-        } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
-            finished = postMLPCapture(
-                expertOutputs: expertOutputs, indices: indices, routeWeights: routeWeights,
-                postMLPPrev: postMLPPrev, convFlat: prep.postMLPConvFlat, residual: residual,
-                postAttnState: postAttnState, liveRows: liveRowsScalar(allowSkip: true),
-                dtype: dtype, hidden: h, rows: l, topK: topK, writeRT: writeRT, launchCache: lc)
-        } else {
-            var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
-            finished = lc.launch(postKey) {
-                postMLPKernel.prepare(
-                    template: [("T", dtype), ("H", h), ("TOPK", topK), ("KS", convKernel), ("LC", l == 1 ? 1 : 0), ("RR", referenceRounding), ("CAP", capture)],
-                    grid: ((h + 255) / 256 * 256 * rows, 1, 1), threadGroup: (postMLPThreadgroup, 1, 1),
-                    outputShapes: [[rows, h], [rows, h], [capture ? rows : b, convKernel - 1, 2 * h]], outputDTypes: [dtype, dtype, dtype])
-            }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])
+        switch projection {
+        case .captured(let captured):
+            finished = captured
+        case .pairs(let expertOutputs):
+            if b == 1, (!capture || l == 1), convKernel == 4, (1 ... 8).contains(l) {
+                let tg = l == 1 ? 128 : 32
+                var postKey = LaunchKey(kernel: 63, dtype: dtype, a: h, b: l, c: topK); postKey.d = writeRT ? 1 : 0
+                finished = lc.launch(postKey) {
+                    postMLPSlidingKernel.prepare(
+                        template: [("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l), ("RR", referenceRounding), ("TG", tg), ("WRITE_RT", writeRT)],
+                        grid: ((h + tg - 1) / tg * tg, 1, 1), threadGroup: (tg, 1, 1),
+                        outputShapes: [[rows, h], writeRT ? [rows, h] : [1], [1, 3, 2 * h]], outputDTypes: [dtype, dtype, dtype])
+                }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState])
+            } else if b == 1, capture, convKernel == 4, (2 ... 8).contains(l) {
+                finished = postMLPCapture(
+                    expertOutputs: expertOutputs, indices: indices, routeWeights: routeWeights,
+                    postMLPPrev: postMLPPrev, convFlat: prep.postMLPConvFlat, residual: residual,
+                    postAttnState: postAttnState, liveRows: liveRowsScalar(allowSkip: true),
+                    dtype: dtype, hidden: h, rows: l, topK: topK, writeRT: writeRT, launchCache: lc)
+            } else {
+                var postKey = LaunchKey(kernel: 34, dtype: dtype, a: h, b: rows, c: l); postKey.d = topK * 100 + convKernel; postKey.e = capture ? 1 : 0
+                finished = lc.launch(postKey) {
+                    postMLPKernel.prepare(
+                        template: [("T", dtype), ("H", h), ("TOPK", topK), ("KS", convKernel), ("LC", l == 1 ? 1 : 0), ("RR", referenceRounding), ("CAP", capture)],
+                        grid: ((h + 255) / 256 * 256 * rows, 1, 1), threadGroup: (postMLPThreadgroup, 1, 1),
+                        outputShapes: [[rows, h], [rows, h], [capture ? rows : b, convKernel - 1, 2 * h]], outputDTypes: [dtype, dtype, dtype])
+                }([expertOutputs, indices, routeWeights, postMLPPrev, prep.postMLPConvFlat, residual, postAttnState, step.tokensParams])
+            }
         }
         Inkling2Diagnostics.section?("experts", [finished[1]])
         if let engine { engine.stagePackedConvStates(slot: slot, conv: convOut, ssm: finished[2], length: l) }

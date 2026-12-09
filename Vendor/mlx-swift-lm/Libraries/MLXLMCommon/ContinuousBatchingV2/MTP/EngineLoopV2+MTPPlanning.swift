@@ -234,7 +234,7 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
-            let extK = Self.mtpLookupExtendK
+            let extK = Self.mtpLookupExtensionDepth(for: mtp)
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
@@ -251,17 +251,27 @@ extension EngineLoopV2 {
                 rec.request.sampling.topLogprobs == 0,
                 remainingToLength >= extK + 1,
                 1 + extK <= scheduler.config.maxBatchedTokensPerStep,
-                capacity?.hasHeadroom(
-                    additionalTokens: rec.capacityTokensForChunk(
-                        start: rec.numComputedTokens, count: 1 + extK)) ?? true,
-                let proposal = Self.mtpPromptLookup(
-                    rec.tokens, carry: carry.token, minK: depth, maxK: extK,
-                    requestID: rec.id.raw)
+                mtp.matchGatedDraftDepth == nil || mtp.matchGatedVerificationWarmed
             {
+                var proposal = Self.mtpPromptLookup(
+                    rec.tokens, carry: carry.token, minK: depth, maxK: extK,
+                    requestID: rec.id.raw,
+                    extendMinN: mtp.matchGatedDraftDepth == nil
+                        ? Self.mtpLookupExtendMinN : max(8, Self.mtpLookupExtendMinN))
+                if let wider = proposal, wider.count > depth,
+                    !(capacity?.hasHeadroom(
+                        additionalTokens: rec.capacityTokensForChunk(
+                            start: rec.numComputedTokens, count: 1 + wider.count)) ?? true)
+                {
+                    proposal = Self.mtpPromptLookup(
+                        rec.tokens, carry: carry.token, minK: depth, maxK: depth,
+                        requestID: rec.id.raw)
+                }
+                let k = proposal?.count ?? depth
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
-                    proposal: proposal)
-                return .round(k: proposal.count)
+                    depth: k, proposal: proposal)
+                return .round(k: k)
             }
             return .round(k: depth)
         case .stale:

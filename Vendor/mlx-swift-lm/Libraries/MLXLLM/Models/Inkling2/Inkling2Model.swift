@@ -258,12 +258,14 @@ public final class Inkling2TextModel: Module {
                     next = Inkling2PromptTail.$dropPrefix.withValue(true) {
                         decoder(
                             hidden, blocks: blocks, messages: full,
-                            factoredMessages: factoredMessages, slot: slot, state: state)
+                            factoredMessages: factoredMessages, slot: slot, state: state,
+                            allowAttentionTail: decoder.isFull && hidden.dim(1) >= 64)
                     }
                 } else {
                     next = decoder(
                         hidden, blocks: blocks, messages: full,
-                        factoredMessages: factoredMessages, slot: slot, state: state)
+                        factoredMessages: factoredMessages, slot: slot, state: state,
+                        preserveAllRows: !capture.isEmpty)
                 }
             }
             if decoder.isBlockBoundary { blocks.append(hidden) }
@@ -362,7 +364,7 @@ public final class Inkling2Model: Module, LLMModel {
     /// `Inkling2GatheredAttentionCore` is the plain-MLX reference.
     public var pagedAttentionCore: any Inkling2PagedAttentionCore = Inkling2KernelAttentionCore()
     /// Certified greedy unembedding, built on first use (`Inkling2BytesCertified.swift`).
-    let certifiedHead = Inkling2CertifiedHeadCell()
+    private(set) var certifiedHead = Inkling2CertifiedHeadCell()
 
     public var vocabularySize: Int { configuration.text.unpaddedVocabularySize }
     public var loraLayers: [Module] { model.layers }
@@ -519,6 +521,7 @@ public final class Inkling2Model: Module, LLMModel {
         parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
+        certifiedHead = Inkling2CertifiedHeadCell()
         model.invalidateDecodeProjections()
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)

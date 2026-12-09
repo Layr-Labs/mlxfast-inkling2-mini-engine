@@ -660,7 +660,9 @@ public enum Inkling2PagedAttention {
             rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1,
             hasGate: fusedGate != nil,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
-                && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled)
+                && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
+            prefillGateLUT: pass == .prefill && fusedGate != nil && dtype == .bfloat16
+                && prefillGateLUTEnabled)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -704,6 +706,7 @@ public enum Inkling2PagedAttention {
             args.append(contentsOf: storageInputs)
             args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
             if let fusedGate { args.append(fusedGate) }
+            if variant.prefillGateLUT { args.append(Inkling2StageFusion.sigmoidTable) }
             let outputs = launch(args, stream: stream)
             return Output(
                 output: outputs[0], writeFence: outputs[1], outputGateApplied: fusedGate != nil)
@@ -1132,8 +1135,47 @@ public enum Inkling2PagedAttention {
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
 
+    /// `DARKBLOOM_INKLING2_PREFILL_GATE_LUT=0` computes the fused BF16 gate with precise exp.
+    private static let prefillGateLUTEnabled =
+        Inkling2StageFusion.envFlag("DARKBLOOM_INKLING2_PREFILL_GATE_LUT")
+
     private static let densePrefillValueStagesEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1") == "1"
+
+    /// Dense batch-one prefill with a query suffix and the entire prompt's K/V.
+    static func attendPrefillTail(
+        _ queries: MLXArray, keys: MLXArray, values: MLXArray, relative: MLXArray,
+        projection: MLXArray, sinks: MLXArray, scale: Float, outputGate: MLXArray?
+    ) -> MLXArray {
+        let rows = queries.dim(1), heads = queries.dim(2), headDim = queries.dim(3)
+        let kvHeads = keys.dim(2), qpt = prefillQueriesPerThreadgroup, gqa = heads / kvHeads
+        let blocks = (qpt * gqa + 15) / 16 - (qpt - rows) * gqa / 16
+        let variant = Variant(
+            dtype: queries.dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: 0,
+            tokenMajor: true, extent: projection.dim(1), relativeWidth: projection.dim(0),
+            write: false, densePrefill: true, hasGate: outputGate != nil,
+            combinePrefillValueStages: densePrefillValueStagesEnabled, prefillQueryTail: true,
+            prefillGateLUT: outputGate != nil && prefillGateLUTEnabled)
+        let launch = launches.launch(
+            .init(pass: .prefill, variant: variant, b: 1, l: rows, heads: heads, parts: 0)
+        ) {
+            $0.prepare(
+                template: variant.template(pass: .prefill),
+                grid: (kvHeads * blocks * 32, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[1, rows, heads * headDim], [1]],
+                outputDTypes: [queries.dtype, .int32])
+        }
+        let unused = Inkling2ProjectionFusion.constants.ints
+        let scaleBits = Int32(bitPattern: (scale * Float(M_LOG2E)).bitPattern)
+        let rowInfo = MLXArray([Int32(0), 0, 1, 0, scaleBits, 1, 1, 0], [1, 8])
+        var inputs = [queries, relative, projection, sinks, keys, values].map {
+            $0.contiguous()
+        }
+        inputs += [keys, values, unused, rowInfo, unused]
+        if let outputGate { inputs.append(outputGate) }
+        if variant.prefillGateLUT { inputs.append(Inkling2StageFusion.sigmoidTable) }
+        return launch(inputs)[0]
+    }
 
     struct PrepVariant: Hashable {
         let kvHeads: Int
@@ -1175,6 +1217,8 @@ public enum Inkling2PagedAttention {
         /// Fuse output-gate sigmoid into prefill/sequential epilogue.
         var hasGate: Bool = false
         var combinePrefillValueStages: Bool = false
+        var prefillQueryTail: Bool = false
+        var prefillGateLUT: Bool = false
         var prep: PrepVariant? = nil
 
         /// The merge pass also uses the split8 writer's sibling bounds.
@@ -1245,6 +1289,7 @@ public enum Inkling2PagedAttention {
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
                     + (hasGate ? "_og" : "") + (combinePrefillValueStages ? "_pv_stage" : "")
+                    + (prefillQueryTail ? "_tail" : "") + (prefillGateLUT ? "_lut" : "")
             }
         }
     }
@@ -1338,7 +1383,8 @@ public enum Inkling2PagedAttention {
                             : Inkling2PagedAttentionMetal.fusedBody
                     case .prefill:
                         body = Inkling2PagedAttentionMetal.prefillSource(
-                            combineValueStages: variant.combinePrefillValueStages)
+                            combineValueStages: variant.combinePrefillValueStages,
+                            queryTail: variant.prefillQueryTail)
                     default:
                         body =
                             variant.psub == 8
@@ -1375,20 +1421,13 @@ public enum Inkling2PagedAttention {
                         : ["q", "rel", "proj", "sinks", "knew", "vnew"]
                     let extraGate =
                         (variant.hasGate && (pass == .prefill || pass == .sequential))
-                        ? ["ogate"] : []
-                    let prefillGateCode: String
+                        ? (variant.prefillGateLUT ? ["ogate", "gate_lut"] : ["ogate"]) : []
+                    let prefillGateCode = pass == .prefill && variant.hasGate
+                        ? Inkling2PagedAttentionMetal.prefillGateEpilogue(useLUT: variant.prefillGateLUT)
+                        : ""
                     let seqGateCode: String
                     let seq8GateCode: String
                     if variant.hasGate {
-                        prefillGateCode = """
-                            const device T* gptr = ogate + int64_t(b) * ogate_strides[0] + int64_t(ir) * ogate_strides[1] + hr * D + c * 16 + fc.x;
-                            _Pragma("clang loop unroll(full)")
-                            for (int e = 0; e < 4; e++) {
-                                const float gv = static_cast<float>(gptr[e]);
-                                const float sg = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
-                                ov[e] = static_cast<T>(static_cast<float>(ov[e]) * (gv < 0.0f ? sg : 1.0f - sg));
-                            }
-                            """
                         seqGateCode = """
                             const device T* gptr = ogate + int64_t(b) * ogate_strides[0] + int64_t(i) * ogate_strides[1] + h * D + c * 8 + fc.x;
                             const float g0 = static_cast<float>(gptr[0]), s0 = 1.0f / (1.0f + metal::precise::exp(metal::abs(g0)));
@@ -1405,7 +1444,6 @@ public enum Inkling2PagedAttention {
                                 static_cast<T>(static_cast<float>(static_cast<T>(ink2::finish_value(rv.y, f))) * (g1 < 0.0f ? s1 : 1.0f - s1)));
                             """
                     } else {
-                        prefillGateCode = ""
                         seqGateCode = """
                             orow[c * 8 + fc.x] = T(ink2::finish_value(ro[c * 2], f));
                             orow[c * 8 + fc.x + 1] = T(ink2::finish_value(ro[c * 2 + 1], f));

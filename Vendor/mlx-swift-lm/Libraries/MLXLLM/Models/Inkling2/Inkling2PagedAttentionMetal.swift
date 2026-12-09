@@ -1225,6 +1225,24 @@ enum Inkling2PagedAttentionMetal {
 
         """#
 
+    static func prefillGateEpilogue(useLUT: Bool) -> String {
+        let sigmoid = useLUT
+            ? "const float gate = gate_lut[as_type<ushort>(gptr[e])];"
+            : """
+                const float gv = static_cast<float>(gptr[e]);
+                const float sg = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
+                const float gate = gv < 0.0f ? sg : 1.0f - sg;
+                """
+        return """
+            const device T* gptr = ogate + int64_t(b) * ogate_strides[0] + int64_t(ir) * ogate_strides[1] + hr * D + c * 16 + fc.x;
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < 4; e++) {
+                \(sigmoid)
+                ov[e] = static_cast<T>(static_cast<float>(ov[e]) * gate);
+            }
+            """
+    }
+
     /// Prefill kernel on the M5 neural accelerators. One threadgroup per (row,
     /// kv head, tile of QPT queries); each simdgroup holds 16 (query, head) rows.
     /// Its own arithmetic: every row keeps one online softmax over absolute
@@ -1232,7 +1250,7 @@ enum Inkling2PagedAttentionMetal {
     /// relative bias by R x proj on the accelerators), so a query's bits depend
     /// only on its own inputs and position: chunk- and batch-invariant, not
     /// bit-equal to the decode/verify kernels.
-    static func prefillSource(combineValueStages: Bool) -> String {
+    static func prefillSource(combineValueStages: Bool, queryTail: Bool = false) -> String {
         let valueStageGeometry = combineValueStages
             ? "    static_assert(S_IN_REG && REG_NF == 4 && STAGE_NF == 4 && NS == 1);\n" : ""
         return #"""
@@ -1247,15 +1265,21 @@ enum Inkling2PagedAttentionMetal {
         \#(valueStageGeometry)    const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tid = thread_position_in_threadgroup.x;
-            const int L = TM ? q_shape[1] : q_shape[2];
+            constexpr bool TAIL = \#(queryTail ? "true" : "false");
+            static_assert(!TAIL || (DENSE_PREFILL && TM && NS == 1 && !HAS_WRITE));
+            const int QL = TM ? q_shape[1] : q_shape[2];
+            const int L = TAIL ? knew_shape[1] : QL;
+            const int query_offset = TAIL ? L - QL : 0;
             const int QH = TM ? q_shape[2] : q_shape[1];
             const int KVH = QH / GQA;
             PAGES_DECL
             const int NQT = DENSE_PREFILL ? L / QPT : (L + QPT - 1) / QPT;
             const uint tg = threadgroup_position_in_grid.x;
-            const uint blk_div = (NS == 1) ? uint((QPT * GQA + 15) / 16) : 1u;
+            // The suffix keeps the same query lanes and key tiles as the last full tile.
+            const uint first_blk = TAIL ? uint((QPT - QL) * GQA / 16) : 0u;
+            const uint blk_div = (NS == 1) ? uint((QPT * GQA + 15) / 16) - first_blk : 1u;
             const uint tg_tile = (NS == 1) ? (tg / blk_div) : tg;
-            const int blk_idx = (NS == 1) ? int(tg - tg_tile * blk_div) : int(sg);
+            const int blk_idx = (NS == 1) ? int(tg - tg_tile * blk_div + first_blk) : int(sg);
             const uint qt_idx = tg_tile / uint(KVH);
             const int qt = NQT - 1 - int(qt_idx);
             const int kvh = int(tg_tile - qt_idx * uint(KVH));
@@ -1329,12 +1353,13 @@ enum Inkling2PagedAttentionMetal {
             const int kall_hi = qfirst;
 
             const int pr0 = pair0 + fc.y, pr1 = pr0 + 8;
-            const bool pres0 = DENSE_PREFILL || pr0 < pairs;
-            const bool pres1 = DENSE_PREFILL || pr1 < pairs;
-            const uint qr0 = pres0 ? ink2::io_row<TM>(b, kvh * GQA + pr0 % GQA, i0 + pr0 / GQA, QH, L) : 0u;
-            const uint qr1 = pres1 ? ink2::io_row<TM>(b, kvh * GQA + pr1 % GQA, i0 + pr1 / GQA, QH, L) : 0u;
-            const int qpos0 = pres0 ? (qstart + i0 + pr0 / GQA) : -1;
-            const int qpos1 = pres1 ? (qstart + i0 + pr1 / GQA) : -1;
+            const int row0 = i0 + pr0 / GQA, row1 = i0 + pr1 / GQA;
+            const bool pres0 = TAIL ? row0 >= query_offset : (DENSE_PREFILL || pr0 < pairs);
+            const bool pres1 = TAIL ? row1 >= query_offset : (DENSE_PREFILL || pr1 < pairs);
+            const uint qr0 = pres0 ? ink2::io_row<TM>(b, kvh * GQA + pr0 % GQA, row0 - query_offset, QH, QL) : 0u;
+            const uint qr1 = pres1 ? ink2::io_row<TM>(b, kvh * GQA + pr1 % GQA, row1 - query_offset, QH, QL) : 0u;
+            const int qpos0 = (TAIL || pres0) ? (qstart + row0) : -1;
+            const int qpos1 = (TAIL || pres1) ? (qstart + row1) : -1;
 
             threadgroup float4 tg_o_all[STAGE_NF > 0 ? (NS * STAGE_NF * 2 * 32) : 1];
             threadgroup volatile float4* tg_o = tg_o_all + (STAGE_NF > 0 ? sg * (STAGE_NF * 2 * 32) : 0u);
@@ -1668,10 +1693,11 @@ enum Inkling2PagedAttentionMetal {
                 for (int r = 0; r < 2; r++) {
                     const int pair = pair0 + fc.y + r * 8;
                     if (!DENSE_PREFILL && pair >= pairs) continue;
-                    const int ir = i0 + pair / GQA;
+                    const int ir = i0 + pair / GQA - query_offset;
+                    if (TAIL && ir < 0) continue;
                     const int hr = kvh * GQA + pair % GQA;
-                    const float2 f = ink2::sink_factors(m[r], l[r], float(sinks[ink2::io_row<TM>(b, hr, ir, QH, L)]));
-                    device T* orow = out + ((size_t)(b * L + ir) * QH + hr) * D;
+                    const float2 f = ink2::sink_factors(m[r], l[r], float(sinks[ink2::io_row<TM>(b, hr, ir, QH, QL)]));
+                    device T* orow = out + ((size_t)(b * QL + ir) * QH + hr) * D;
                     auto emit_reg = [&](int c, float4 v) {
                         vec<T, 4> ov = vec<T, 4>(
                             T(ink2::finish_value(v.x, f)), T(ink2::finish_value(v.y, f)),

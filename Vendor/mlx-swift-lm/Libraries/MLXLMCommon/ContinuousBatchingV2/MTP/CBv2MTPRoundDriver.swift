@@ -179,6 +179,7 @@ final class CBv2MTPRoundInFlight {
         var logprobs: CBv2Logprobs.Gathered? = nil
         /// True when prompt lookup bypassed the drafter forward for this round.
         var skippedDrafter = false
+        var unusedReservedRows = 0
         /// True when the acceptance packet ends with 1 trailing int32 sibling-root-fork flag.
         var hasSiblingFlag = false
 
@@ -306,6 +307,9 @@ struct CBv2MTPSeedCostLedger {
 final class CBv2MTPRoundDriver {
 
     let config: CBv2MTPConfig
+    /// A fixed three-token declaration can spend the third slot on a history proposal only.
+    let matchGatedDraftDepth: Int?
+    var matchGatedVerificationWarmed = false
     let drafter: any CBv2MTPDrafter
     /// The engine's model, downcast once at build (verify forwards go
     /// through `forwardWithHidden`).
@@ -354,8 +358,15 @@ final class CBv2MTPRoundDriver {
 
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
     private(set) var roundMarks: [CBv2RequestID: Int] = [:]
-    /// Plan-scoped cached prompt-lookup proposal chosen at planning time (when `EXTEND_K` is active).
-    private var plannedLookup: (id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int])?
+    /// A cached miss keeps execution from repeating the planner's lookup.
+    struct PlannedLookup {
+        let id: CBv2RequestID
+        let tokensCount: Int
+        let carryToken: Int
+        let depth: Int
+        let proposal: [Int]?
+    }
+    private var plannedLookup: PlannedLookup?
     /// Plan-scoped: eligible rows without a valid carry — their decode step
     /// this plan is a SEED step (eager forwardWithHidden, hidden captured).
     private(set) var seedMarks: Set<CBv2RequestID> = []
@@ -450,6 +461,19 @@ final class CBv2MTPRoundDriver {
                 // recurrent target transaction per column.
                 config.maxSpeculativeBatch = 1
             }
+        }
+        if config.maxDraftTokens == 3, config.fixedDraftTokens == 3,
+            config.fixedDraftTokensByDecodeRows == nil,
+            config.verificationMode == .rectangularExact,
+            drafter is any CBv2MTPExternalDraftBypassing,
+            drafter is any CBv2MTPBatchedBlockDrafter,
+            (model as? any CBv2RecurrentMTPSteppableModel)?.supportsCapturedVerifyWindow == true
+        {
+            matchGatedDraftDepth = config.maxDraftTokens
+            config.maxDraftTokens = 2
+            config.fixedDraftTokens = 2
+        } else {
+            matchGatedDraftDepth = nil
         }
         self.targetPrefixAcceptance = drafter.supportsTargetPrefixAcceptance
         // Ordinary steps have no committed-observation fence (only MTP steps
@@ -730,16 +754,23 @@ final class CBv2MTPRoundDriver {
         guard !targetOnlyMediaRequests.contains(id) else { return }
         roundMarks[id] = k
     }
-    func storePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int]) {
-        plannedLookup = (id, tokensCount, carryToken, proposal)
+    func storePlannedLookup(
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, depth: Int, proposal: [Int]?
+    ) {
+        plannedLookup = PlannedLookup(
+            id: id, tokensCount: tokensCount, carryToken: carryToken, depth: depth,
+            proposal: proposal)
     }
-    func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> [Int]? {
+
+    func takePlannedLookup(
+        id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int
+    ) -> PlannedLookup? {
         guard let cached = plannedLookup,
             cached.id == id, cached.tokensCount == tokensCount,
-            cached.carryToken == carryToken, cached.proposal.count == k
+            cached.carryToken == carryToken, cached.depth == k
         else { return nil }
         plannedLookup = nil
-        return cached.proposal
+        return cached
     }
     func markSeed(_ id: CBv2RequestID) {
         guard !targetOnlyMediaRequests.contains(id) else { return }
@@ -1305,6 +1336,7 @@ final class CBv2MTPRoundDriver {
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
         fastAdaptiveStates.removeValue(forKey: id)
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
     }
 
     /// Invalidate only adaptive stateless learning. Other live rows retain
