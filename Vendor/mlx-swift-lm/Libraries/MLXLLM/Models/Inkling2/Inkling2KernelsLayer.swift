@@ -1415,6 +1415,10 @@ if (tid < OUTS * SK) {
         return v
     }()
     static let mixDownOutputs: Int = mixDownOutputsOverride ?? 8
+    /// Threadgroups of 1024 threads that one wave of the ranked machine (40-core M5 Max) holds
+    /// (`DARKBLOOM_INKLING2_ONE_WAVE_TGS`).
+    static let oneWaveThreadgroups: Int =
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ONE_WAVE_TGS"] ?? "") ?? 40
     static let mixDownEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN"] != "0"
     static let mixDownMultiRowEnabled =
@@ -1446,7 +1450,11 @@ if (tid < OUTS * SK) {
         let mmaCapable = gateInputType == dwType && opt == gateInputType
             && (gateInputType == .bfloat16 || gateInputType == .float16)
             && sk == 8 && k % 256 == 0 && (nq == 0 || nq == 1 || nq == 3)
-        let preferredOuts = mixDownOutputsOverride ?? (mmaCapable && rank % 8 == 0 ? 8 : 8)
+        // Unset: 16 outputs per threadgroup when 8 would need more than one wave of the ranked
+        // machine (3-gate visits of a 3-row verify: 72 -> 36 threadgroups); each threadgroup
+        // repeats the row mix, so this also halves that work. Each output's chain is unchanged.
+        let preferredOuts = mixDownOutputsOverride
+            ?? (mmaCapable && rank % 16 == 0 && (nn * rank / 8) * rows > oneWaveThreadgroups ? 16 : 8)
         let outs = rank % preferredOuts == 0 ? preferredOuts : rank
         let mmaDown = mmaCapable && (outs == 8 || outs == 16)
         guard rank % outs == 0, (outs * sk) % 32 == 0, outs * sk <= rowThreads,
@@ -2754,7 +2762,21 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
             threadgroup int order[ROWS][TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
-            if (ltid < live) {
+            if constexpr (PAR_RANK) {
+                // One thread per (row, slot): the same rank of the same ids, placed in parallel
+                // instead of one thread ranking a row's TOPK slots one after another.
+                if (ltid < live * TOPK) {
+                    const int rr = ltid / TOPK, s = ltid % TOPK;
+                    const uint mine = idx[ltid];
+                    int rank = 0;
+                    for (int u = 0; u < TOPK; u++) {
+                        const uint iu = idx[rr * TOPK + u];
+                        rank += (iu < mine || (iu == mine && u < s)) ? 1 : 0;
+                    }
+                    order[rr][rank] = ltid;
+                    wl_ord[rr][rank] = wts[ltid];
+                }
+            } else if (ltid < live) {
                 uint ids[TOPK];
                 for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
                 for (int s = 0; s < TOPK; s++) {
@@ -2827,6 +2849,12 @@ extension Inkling2Kernels {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     @TaskLocal static var postMLPCapture1DOverride: Bool? = nil
+    /// `DARKBLOOM_INKLING2_POSTMLP_PAR_RANK` (default 1): the 1D capture kernel ranks each row's
+    /// TOPK expert slots with one thread per slot (ROWS x TOPK threads, 8 comparisons each) instead
+    /// of one thread per row (TOPK x TOPK comparisons in a chain) before its first barrier. Same
+    /// ranks, same order: same bits. 0 = the record's per-row loop.
+    static let postMLPParallelRank =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POSTMLP_PAR_RANK"] != "0"
     static var postMLPCapture1DActive: Bool { postMLPCapture1DOverride ?? postMLPCapture1DEnabled }
 
     /// Single-batch verify capture `postMLP` (`KS = 4`, `ROWS in 2...8`): dispatches either
@@ -2840,14 +2868,15 @@ extension Inkling2Kernels {
     ) -> [MLXArray] {
         let use1D = postMLPCapture1DActive
         let tg = use1D ? 64 : 128
+        let parRank = use1D && postMLPParallelRank && l * topK <= tg
         var postKey = LaunchKey(kernel: use1D ? 69 : 64, dtype: dtype, a: h, b: l, c: topK)
-        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0)
+        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0) | (parRank ? 4 : 0)
         let makeLaunch: () -> MLXFast.MLXFastKernel.Launch = {
             (use1D ? postMLPCapture1DKernel : postMLPCapture2DKernel).prepare(
                 template: [
                     ("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l),
                     ("RR", rr), ("WRITE_RT", writeRT),
-                ],
+                ] + (use1D ? [("PAR_RANK", parRank)] as [(String, any KernelTemplateArg)] : []),
                 grid: ((h + tg - 1) / tg * tg, use1D ? 1 : l, 1),
                 threadGroup: (tg, 1, 1),
                 outputShapes: [[l, h], writeRT ? [l, h] : [1], [l, 3, 2 * h]],
