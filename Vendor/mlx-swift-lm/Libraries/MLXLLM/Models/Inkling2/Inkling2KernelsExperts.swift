@@ -605,6 +605,9 @@ extension Inkling2Kernels {
         let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 1)
         return expertGroupKnob("DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF", default: fallback)
     }()
+    private static let pairedSc5GateUp =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SC5_PAIRED_GATE_UP"] != "0"
+
     /// Multi-pair (`np == 2, 3`) direct-`float2` contiguous `uint4` optimization
     /// for NVFP4 Sc5 grouped GEMV (`DARKBLOOM_INKLING2_MOE_SC5_OPT`):
     /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
@@ -1834,6 +1837,58 @@ extension Inkling2Kernels {
                     ink2_e4m3_shifted(s16 >> 8) * 4194304.0f);
             }
 
+            // Each lane owns adjacent gate/up weight rows at the same split-K
+            // coordinate. The two independent FP32 chains use a single loaded
+            // and widened input pair. Keep the original (j, q, lo, hi) order.
+            template <typename T, typename WT, int K, int SK, int TOPK, int MODE,
+                      bool ALL_FIT, int NP, typename PL>
+            __attribute__((always_inline))
+            inline void ink2e_sc5_gate_up_chains(
+                const device T* x, PL list, const device WT* weights, const device uchar* scales,
+                ink2e_sc5_regs gateRegs, ink2e_sc5_regs upRegs, uint sub,
+                thread float* gate, thread float* up) {
+                const uint weightStride = ink2_row_stride<1, K>();
+                const uint scaleStride = ink2_scale_stride<1, K>();
+                const device uint4* gw = reinterpret_cast<const device uint4*>(weights);
+                const device uint4* uw = reinterpret_cast<const device uint4*>(weights + weightStride);
+                uint xr[NP];
+                _Pragma("clang loop unroll(full)")
+                for (int p = 0; p < NP; ++p) {
+                    xr[p] = uint(list[p]) / uint(TOPK) * (K / 2);
+                    gate[p] = 0.0f;
+                    up[p] = 0.0f;
+                }
+                uint it = 0;
+                _Pragma("clang loop unroll(disable)")
+                for (uint block = sub; block < K / 32; block += SK, ++it) {
+                    const uint4 gq = gw[block], uq = uw[block];
+                    const float2 gs = ink2e_sc5_f2<MODE, ALL_FIT>(gateRegs, scales, block, it);
+                    const float2 us = ink2e_sc5_f2<MODE, ALL_FIT>(upRegs, scales + scaleStride, block, it);
+                    const device uint* inputs = reinterpret_cast<const device uint*>(x) + block * 16;
+                    uint4 words[NP][4];
+                    _Pragma("clang loop unroll(full)")
+                    for (int p = 0; p < NP; ++p) {
+                        const device uint4* xv = reinterpret_cast<const device uint4*>(inputs + xr[p]);
+                        _Pragma("clang loop unroll(full)")
+                        for (int q = 0; q < 4; ++q) words[p][q] = xv[q];
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 4; ++j) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int q = 0; q < 4; ++q) {
+                            const float2 g = ink2e_e2m1_byte<0>(gq[q] >> (j * 8)) * gs[q >> 1];
+                            const float2 u = ink2e_e2m1_byte<0>(uq[q] >> (j * 8)) * us[q >> 1];
+                            _Pragma("clang loop unroll(full)")
+                            for (int p = 0; p < NP; ++p) {
+                                const float2 v = ink2e_pair<T>(words[p][q][j]);
+                                gate[p] = fma(g.y, v.y, fma(g.x, v.x, gate[p]));
+                                up[p] = fma(u.y, v.y, fma(u.x, v.x, up[p]));
+                            }
+                        }
+                    }
+                }
+            }
+
             template <typename T>
             __attribute__((always_inline))
             inline float ink2e_dot_nvfp4_u4_f2(
@@ -2938,6 +2993,59 @@ inline void ink2e_mxp6_dot_r1(
             """,
         header: expertsGemvHeader)
 
+    /// A single split-K lane group evaluates both rows of the SwiGLU pair on W3.
+    private static let pairedSc5GateUpKernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_group_blocks_sc5_pair",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
+        outputNames: ["out"],
+        source: plannedGroupPreamble + """
+            const uint sub = tid % SK;
+            const uint i = threadgroup_position_in_grid.x * (nt / SK) + tid / SK;
+            if (i >= N / 2) return;
+            const uint row = 2 * i;
+            const size_t firstRow = size_t(expert) * N + row;
+            const device WT* weights = w + firstRow * ink2_row_stride<1, K>();
+            const device uchar* scales = sc + firstRow * ink2_scale_stride<1, K>();
+            constexpr uint tileStride = MODE == 2 ? 80u : (MODE == 1 ? 96u : 48u);
+            const device uint* tile = sc5 + (size_t(expert) * uint(N / 4) + (row >> 2)) * tileStride;
+            const ink2e_sc5_regs gr = ink2e_sc5_preload<MODE>(tile, row & 3u, sub);
+            const ink2e_sc5_regs ur = ink2e_sc5_preload<MODE>(tile, (row + 1u) & 3u, sub);
+            float gAcc[3], uAcc[3];
+            if (pairs == 1) {
+                ink2e_sc5_gate_up_chains<T, WT, K, SK, TOPK, MODE, ALL_FIT, 1>(
+                    x, ink2_list, weights, scales, gr, ur, sub, gAcc, uAcc);
+            } else if (pairs == 2) {
+                ink2e_sc5_gate_up_chains<T, WT, K, SK, TOPK, MODE, ALL_FIT, 2>(
+                    x, ink2_list, weights, scales, gr, ur, sub, gAcc, uAcc);
+            } else {
+                ink2e_sc5_gate_up_chains<T, WT, K, SK, TOPK, MODE, ALL_FIT, 3>(
+                    x, ink2_list, weights, scales, gr, ur, sub, gAcc, uAcc);
+            }
+            const float inv = gs[expert] / 2688.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int p = 0; p < 3; ++p) {
+                if (p < pairs) {
+                    float g = ink2e_chain_total<SK>(gAcc[p]);
+                    float u = ink2e_chain_total<SK>(uAcc[p]);
+                    if (sub == 0) {
+                        const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
+                        if constexpr (ACT_TABLE) {
+                            out[size_t(ink2_list[p]) * (N / 2) + i] = static_cast<T>(
+                                caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
+                        } else {
+                            g = float(gT);
+                            u = float(uT);
+                            const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
+                                * (1.0f / (1.0f + metal::precise::exp(-g)));
+                            const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
+                            out[size_t(ink2_list[p]) * (N / 2) + i] = static_cast<T>(a);
+                        }
+                    }
+                }
+            }
+            """,
+        header: expertsGemvHeader)
+
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedDownGroupBlocksSc5Kernel = rowLimitedKernel(
         name: "inkling2_experts_down_group_blocks_sc5",
@@ -3843,6 +3951,10 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             if let ps = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true) {
                 let isMx = ps.mode >= 4
                 let moeBit4 = (expertMoeR2Opt & 4) != 0
+                let pairedRows = pairedSc5GateUp && (ps.mode == 1 || ps.mode == 2)
+                    && x.dtype == .bfloat16 && hidden == 2304 && rows == 3 && singleBlock
+                    && maxPairs == 3 && gateUp.outputs % (2 * (upThreads / 8)) == 0
+                let scheduledRows = pairedRows ? upThreads / 8 : upPerTile
                 let actTable = expertActTable && x.dtype == .bfloat16
                     && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
                 let pf = isMx ? expertMxSc3UpPrefetch : expertSc5UpPrefetch
@@ -3853,7 +3965,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     kernel: (p6 != nil ? 88 : (isMx ? 80 : 78)) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
-                        + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0),
+                        + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
+                        + (pairedRows ? 8_000_000_000 : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
                 let upLaunch = launches.launch(upKey) {
                     var extra: [(String, any KernelTemplateArg)] =
@@ -3861,9 +3974,12 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                          ("ACT_TABLE", actTable)]
                         + (isMx ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
-                    let kern = p6 != nil ? plannedGateUpGroupBlocksMxP6Kernel : (isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel)
+                    let kern: MLXFast.MLXFastKernel
+                    if pairedRows { kern = pairedSc5GateUpKernel }
+                    else if p6 != nil { kern = plannedGateUpGroupBlocksMxP6Kernel }
+                    else { kern = isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel }
                     return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
+                        grid: ((intermediate + scheduledRows - 1) / scheduledRows * upThreads, slots, 1),
                         threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let pIn = expertRoutingInputs(
