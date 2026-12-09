@@ -22,6 +22,8 @@ enum Inkling2StageFusion {
 
     /// `DARKBLOOM_INKLING2_STAGE_FUSION=0` keeps the chains.
     static let enabled: Bool = envFlag("DARKBLOOM_INKLING2_STAGE_FUSION")
+    /// `DARKBLOOM_INKLING2_SIGMOID_LUT=0` evaluates `metal::precise::exp` in BF16 `outputGate` instead of the 0-ULP 65,536-entry table.
+    static let sigmoidLutEnabled: Bool = envFlag("DARKBLOOM_INKLING2_SIGMOID_LUT")
     /// `DARKBLOOM_INKLING2_CONV_PREFILL_STREAM=0` keeps `convolutionKernel`.
     static let convPrefillStreamEnabled: Bool = envFlag("DARKBLOOM_INKLING2_CONV_PREFILL_STREAM")
     static let convPrefillTile = {
@@ -187,6 +189,29 @@ enum Inkling2StageFusion {
         }[0]
     }
 
+    /// 0-ULP exact `ink2_sigmoid(float(bfloat))` table over all 65,536 BF16 bit patterns (`256 KiB`),
+    /// computed once on GPU with the exact `1 / (1 + metal::precise::exp(abs(x)))` formula.
+    private static let sigmoidTableBuildKernel = MLXFast.metalKernel(
+        name: "inkling2_stage_sigmoid_lut_build",
+        inputNames: ["dummy"],
+        outputNames: ["lut"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= 65536u) return;
+            const float x = float(as_type<bfloat>(ushort(i)));
+            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+            lut[i] = x < 0.0f ? y : 1.0f - y;
+            """)
+
+    nonisolated(unsafe) static let sigmoidTable: MLXArray = {
+        let d = MLXArray([UInt32(0)], [1])
+        let t = sigmoidTableBuildKernel(
+            [d], grid: (65536, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[65536]], outputDTypes: [.float32])[0]
+        eval(t)
+        return t
+    }()
+
     /// `(attended.f32 * sigmoid(gate.f32)).asType(attended.dtype)` for 3D
     /// inputs with unit inner stride (e.g. strided concatenated `gate` slices).
     static func outputGate(_ attended: MLXArray, gate: MLXArray) -> MLXArray? {
@@ -195,6 +220,16 @@ enum Inkling2StageFusion {
             attended.strides[2] == 1, gate.strides[2] == 1, attended.size > 0
         else { return nil }
         let (b, l, c) = (attended.dim(0), attended.dim(1), attended.dim(2))
+        if sigmoidLutEnabled && attended.dtype == .bfloat16 {
+            let key = Key(kind: 12, types: [attended.dtype], values: [b, l, c])
+            let launch = launches.launch(key) {
+                outputGateLutKernel.prepare(
+                    grid: (((c + 511) / 512) * 64, ((b * l + 3) / 4) * 4, 1),
+                    threadGroup: (64, 4, 1),
+                    outputShapes: [[b, l, c]], outputDTypes: [.bfloat16])
+            }
+            return launch([attended, gate, sigmoidTable])[0]
+        }
         let key = Key(kind: 2, types: [attended.dtype], values: [b, l, c])
         let launch = launches.launch(key) {
             outputGateKernel.prepare(
@@ -756,6 +791,35 @@ const int64_t hs0=h_strides[0], hs1=h_strides[1], ms0=m_strides[0], ms1=m_stride
 for (int i=0; i<4; ++i) {
 const int gm=m0+ty+i*8;
 if (gm<M) y[size_t(gm)*N+gn]=(1.0f-metal::precise::tanh(af[i]))*h[int64_t(gm)*hs0+int64_t(gn)*hs1]+metal::precise::tanh(ag[i])*m[int64_t(gm)*ms0+int64_t(gn)*ms1];
+}
+"""#,
+        ensureRowContiguous: false)
+
+    /// Vectorized coalesced BF16 output gate using the 0-ULP 65,536-entry `sigmoidTable` (0 exp/div).
+    static let outputGateLutKernel = MLXFast.metalKernel(
+        name: "inkling2_stage_output_gate_lut", inputNames: ["a", "g", "sigLut"], outputNames: ["y"],
+        source: #"""
+const int L=a_shape[1], C=a_shape[2], token=int(thread_position_in_grid.y);
+if (token>=a_shape[0]*L) return;
+const int b=token/L, t=token-b*L, c0=int(thread_position_in_grid.x)*8;
+if (c0>=C) return;
+const int64_t ab=int64_t(b)*a_strides[0]+int64_t(t)*a_strides[1], gb=int64_t(b)*g_strides[0]+int64_t(t)*g_strides[1], yb=int64_t(token)*C;
+constexpr ulong AM=sizeof(bfloat4)-1ul;
+if (c0+7<C&&((ab&3)==0)&&((gb&3)==0)&&((yb&3)==0)&&((reinterpret_cast<ulong>(a)&AM)==0ul)&&((reinterpret_cast<ulong>(g)&AM)==0ul)&&((reinterpret_cast<ulong>(y)&AM)==0ul)) {
+const bfloat4 a0=*(const device bfloat4*)(a+ab+c0), a1=*(const device bfloat4*)(a+ab+c0+4);
+const bfloat4 g0=*(const device bfloat4*)(g+gb+c0), g1=*(const device bfloat4*)(g+gb+c0+4);
+bfloat4 o0, o1;
+_Pragma("clang loop unroll(full)") for (int i=0; i<4; ++i) {
+o0[i]=static_cast<bfloat>(static_cast<float>(a0[i])*sigLut[as_type<ushort>(g0[i])]);
+o1[i]=static_cast<bfloat>(static_cast<float>(a1[i])*sigLut[as_type<ushort>(g1[i])]);
+}
+*(device bfloat4*)(y+yb+c0)=o0; *(device bfloat4*)(y+yb+c0+4)=o1;
+} else {
+for (int i=0; i<8; ++i) {
+const int c=c0+i; if (c<C) {
+y[yb+c]=static_cast<bfloat>(static_cast<float>(a[ab+c])*sigLut[as_type<ushort>(g[gb+c])]);
+}
+}
 }
 """#,
         ensureRowContiguous: false)

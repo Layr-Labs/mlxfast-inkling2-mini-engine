@@ -653,7 +653,9 @@ public enum Inkling2PagedAttention {
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
             write: write, psub: passPSUB, densePrefill: densePrefill,
             rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1,
-            hasGate: fusedGate != nil)
+            hasGate: fusedGate != nil,
+            combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
+                && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -1122,6 +1124,9 @@ public enum Inkling2PagedAttention {
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
 
+    private static let densePrefillValueStagesEnabled =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1") == "1"
+
     struct PrepVariant: Hashable {
         let kvHeads: Int
         let ntot: Int
@@ -1159,13 +1164,15 @@ public enum Inkling2PagedAttention {
         var rowLimited: Bool = false
         /// Fuse output-gate sigmoid into prefill/sequential epilogue.
         var hasGate: Bool = false
+        var combinePrefillValueStages: Bool = false
         var prep: PrepVariant? = nil
 
-        /// The merge pass depends on the dtype, head dim and layout only.
+        /// The merge pass also uses the split8 writer's sibling bounds.
         var mergeVariant: Variant {
             Variant(
                 dtype: dtype, headDim: headDim, gqa: 1, qpt: 1, storageBindings: 0,
-                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false)
+                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false,
+                psub: psub == 8 ? 8 : 1)
         }
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
@@ -1176,6 +1183,7 @@ public enum Inkling2PagedAttention {
             if pass == .merge || pass == .mergeAfter {
                 return [
                     ("T", dtype), ("D", headDim), ("PTOK", partitionTokens), ("TM", tokenMajor),
+                    ("SIBLING_TILE", psub == 8),
                 ]
             }
             if pass == .prefill {
@@ -1212,7 +1220,7 @@ public enum Inkling2PagedAttention {
             switch pass {
             case .merge, .mergeAfter:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_"
-                    + (tokenMajor ? "tm" : "hm")
+                    + (tokenMajor ? "tm" : "hm") + (psub == 8 ? "_sib" : "")
             case .fusedPrep:
                 let p = prep!
                 return "inkling2_paged_fusedprep_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_k\(p.kvHeads)_q\(qpt)_"
@@ -1225,7 +1233,7 @@ public enum Inkling2PagedAttention {
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
-                    + (hasGate ? "_og" : "")
+                    + (hasGate ? "_og" : "") + (combinePrefillValueStages ? "_pv_stage" : "")
             }
         }
     }
@@ -1317,7 +1325,9 @@ public enum Inkling2PagedAttention {
                             variant.psub == 8
                             ? Inkling2PagedAttentionMetal.fused8Body
                             : Inkling2PagedAttentionMetal.fusedBody
-                    case .prefill: body = Inkling2PagedAttentionMetal.prefillBody
+                    case .prefill:
+                        body = Inkling2PagedAttentionMetal.prefillSource(
+                            combineValueStages: variant.combinePrefillValueStages)
                     default:
                         body =
                             variant.psub == 8

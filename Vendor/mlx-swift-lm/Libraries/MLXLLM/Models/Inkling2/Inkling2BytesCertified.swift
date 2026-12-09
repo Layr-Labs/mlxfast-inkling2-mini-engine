@@ -414,6 +414,17 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             0.1138916015625h, 0.351318359375h, 0.62451171875h, 1.0h,
            -0.1138916015625h,-0.351318359375h,-0.62451171875h,-1.0h
         };
+        // `INK2_LM8_P2[a | b << 3]` = `half2(INK2_LM8_F16[a], INK2_LM8_F16[b])` bits: 1 lookup per 2 3-bit codes.
+        constant uint INK2_LM8_P2[64] = {
+            0x2F4A2F4Au, 0x2F4A359Fu, 0x2F4A38FFu, 0x2F4A3C00u, 0x2F4AAF4Au, 0x2F4AB59Fu, 0x2F4AB8FFu, 0x2F4ABC00u,
+            0x359F2F4Au, 0x359F359Fu, 0x359F38FFu, 0x359F3C00u, 0x359FAF4Au, 0x359FB59Fu, 0x359FB8FFu, 0x359FBC00u,
+            0x38FF2F4Au, 0x38FF359Fu, 0x38FF38FFu, 0x38FF3C00u, 0x38FFAF4Au, 0x38FFB59Fu, 0x38FFB8FFu, 0x38FFBC00u,
+            0x3C002F4Au, 0x3C00359Fu, 0x3C0038FFu, 0x3C003C00u, 0x3C00AF4Au, 0x3C00B59Fu, 0x3C00B8FFu, 0x3C00BC00u,
+            0xAF4A2F4Au, 0xAF4A359Fu, 0xAF4A38FFu, 0xAF4A3C00u, 0xAF4AAF4Au, 0xAF4AB59Fu, 0xAF4AB8FFu, 0xAF4ABC00u,
+            0xB59F2F4Au, 0xB59F359Fu, 0xB59F38FFu, 0xB59F3C00u, 0xB59FAF4Au, 0xB59FB59Fu, 0xB59FB8FFu, 0xB59FBC00u,
+            0xB8FF2F4Au, 0xB8FF359Fu, 0xB8FF38FFu, 0xB8FF3C00u, 0xB8FFAF4Au, 0xB8FFB59Fu, 0xB8FFB8FFu, 0xB8FFBC00u,
+            0xBC002F4Au, 0xBC00359Fu, 0xBC0038FFu, 0xBC003C00u, 0xBC00AF4Au, 0xBC00B59Fu, 0xBC00B8FFu, 0xBC00BC00u
+        };
         static inline __attribute__((always_inline)) void ink2_u4_f16(
             uint4 u, thread half4& lo, thread half4& hi) {
             lo = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xFFFF0000u),
@@ -1490,7 +1501,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         """, header: certifiedHeader)
 
     /// Single-pass 3-bit LM8-g32-s4 DSpark shortlist base unembed (`R_CONST = 1...5`, `BM = 8`,
-    /// coalesced 4-row 96-uint/chunk + FP16 FMA + double-buffered prefetch; `62 GPR / 0 B spill` on g17s at R=2).
+    /// coalesced 4-row 96-uint/chunk + FP16 FMA; `P2_LUT` decodes 2 codes/lookup, `LOWREG` drops prefetch at R=3/4).
+    private static let dsparkQ3P2Lut: Bool = {
+        let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_Q3_P2"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    private static let dsparkQ3LowReg: Bool = {
+        let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_Q3_LOWREG"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     private static let dsparkBaseQ3GemvKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_base_q3_gemv",
         inputNames: ["codes3", "scales3", "rowScale3", "x"],
@@ -1507,12 +1526,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         float acc[4][R_CONST];
         #pragma unroll
         for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
-        uint w0 = cBlk[0], w1 = cBlk[32], w2 = cBlk[64];
-        uint4 sw = sBlk[0];
+        uint w0 = LOWREG ? 0u : cBlk[0], w1 = LOWREG ? 0u : cBlk[32], w2 = LOWREG ? 0u : cBlk[64];
+        uint4 sw = LOWREG ? uint4(0u) : sBlk[0];
         #pragma clang loop unroll(disable)
         for (int i = 0; i < NI; i++) {
+            if constexpr (LOWREG) {
+                const device uint* cc = cBlk + uint(i) * 96u;
+                w0 = cc[0]; w1 = cc[32]; w2 = cc[64]; sw = sBlk[i];
+            }
             uint nw0 = 0u, nw1 = 0u, nw2 = 0u; uint4 nsw = uint4(0u);
-            if (i + 1 < NI) {
+            if (!LOWREG && i + 1 < NI) {
                 const device uint* cn = cBlk + uint(i + 1) * 96u;
                 nw0 = cn[0]; nw1 = cn[32]; nw2 = cn[64]; nsw = sBlk[i + 1];
             }
@@ -1532,10 +1555,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
                     const uint c = cs[t];
-                    const half4 h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
-                                           INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
-                    const half4 h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
-                                           INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+                    half4 h0, h1;
+                    if constexpr (P2_LUT) {
+                        h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
+                        h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
+                    } else {
+                        h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
+                                   INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                        h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
+                                   INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+                    }
                     #pragma unroll
                     for (int r = 0; r < R_CONST; r++) {
                         half4 p = fma(h0, x0[r], h1 * x1[r]);
@@ -1546,10 +1575,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
                     const uint c = cs[t];
-                    const half4 h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
-                                           INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
-                    const half4 h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
-                                           INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+                    half4 h0, h1;
+                    if constexpr (P2_LUT) {
+                        h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
+                        h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
+                    } else {
+                        h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
+                                   INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                        h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
+                                   INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+                    }
                     #pragma unroll
                     for (int r = 0; r < R_CONST; r++) {
                         half4 x0, x1; ink2_u4_f16(x4[size_t(r) * CW + idx], x0, x1);
@@ -1558,7 +1593,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     }
                 }
             }
-            w0 = nw0; w1 = nw1; w2 = nw2; sw = nsw;
+            if constexpr (!LOWREG) { w0 = nw0; w1 = nw1; w2 = nw2; sw = nsw; }
         }
         #pragma unroll
         for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
@@ -3203,11 +3238,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         {
             let q3 = shortlistQ3(for: list)
             let blks = (outCols + 3) / 4, bm = 8, groups = (blks + bm - 1) / bm, threads = 32 * bm
+            let p2Lut = Self.dsparkQ3P2Lut
+            let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
             return Self.launchCache.launch(
-                LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: bm)
+                LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: bm | (lowReg ? 256 : 0) | (p2Lut ? 512 : 0))
             ) {
                 Self.dsparkBaseQ3GemvKernel.prepare(
-                    template: [("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v)],
+                    template: [
+                        ("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v),
+                        ("LOWREG", lowReg), ("P2_LUT", p2Lut),
+                    ],
                     grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
                     outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
             }([q3.codes3, q3.scales3, q3.rowScale3, inputRows])[0]
