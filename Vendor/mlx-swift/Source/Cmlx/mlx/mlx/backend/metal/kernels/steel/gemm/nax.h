@@ -42,6 +42,26 @@ struct BaseNAXFrag {
   template <typename U>
   using dtype_frag_t = typename metal::vec<U, kElemsPerFrag>;
 
+  template <typename U>
+  METAL_FUNC static auto vec4_ptr(const device U* ptr) {
+    return reinterpret_cast<const device metal::vec<U, 4>*>(ptr);
+  }
+
+  template <typename U>
+  METAL_FUNC static auto vec4_ptr(const threadgroup U* ptr) {
+    return reinterpret_cast<const threadgroup metal::vec<U, 4>*>(ptr);
+  }
+
+  template <typename U>
+  METAL_FUNC static auto vec4_ptr(device U* ptr) {
+    return reinterpret_cast<device metal::vec<U, 4>*>(ptr);
+  }
+
+  template <typename U>
+  METAL_FUNC static auto vec4_ptr(threadgroup U* ptr) {
+    return reinterpret_cast<threadgroup metal::vec<U, 4>*>(ptr);
+  }
+
   METAL_FUNC static short2 get_coord() {
     const ushort simd_lane_id = __metal_get_thread_index_in_simdgroup(ushort());
     const short qid = simd_lane_id >> 2;
@@ -72,6 +92,8 @@ struct BaseNAXFrag {
       StrY str_y,
       OffX off_x = {},
       OffY off_y = {}) {
+    using U = pointer_element_t<SrcPtrType>;
+
     const short2 sc = get_coord();
     src += sc.y * str_x + sc.x * str_y;
 
@@ -81,9 +103,20 @@ struct BaseNAXFrag {
       const auto c = off_y;
 
       if constexpr (metal::is_same_v<StrY, Int<1>>) {
+        const auto ptr = src + r * str_x + c;
+        if constexpr (metal::is_same_v<T, U> && sizeof(T) == 2) {
+          if ((str_x & 3) == 0 && (reinterpret_cast<ulong>(ptr) & 7ul) == 0ul) {
+            const auto v = *vec4_ptr(ptr);
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < kElemCols; j++) {
+              dst[i * kElemCols + j] = v[j];
+            }
+            continue;
+          }
+        }
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < kElemCols; j++) {
-          dst[i * kElemCols + j] = static_cast<T>(src[r * str_x + c + j]);
+          dst[i * kElemCols + j] = static_cast<T>(ptr[j]);
         }
       } else {
         STEEL_PRAGMA_UNROLL
@@ -207,9 +240,21 @@ struct BaseNAXFrag {
       const auto c = off_y;
 
       if constexpr (metal::is_same_v<StrY, Int<1>>) {
+        const auto ptr = dst + r * str_x + c;
+        if constexpr (metal::is_same_v<T, U> && sizeof(T) == 2) {
+          if ((str_x & 3) == 0 && (reinterpret_cast<ulong>(ptr) & 7ul) == 0ul) {
+            metal::vec<T, 4> v;
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < kElemCols; j++) {
+              v[j] = src[i * kElemCols + j];
+            }
+            *vec4_ptr(ptr) = v;
+            continue;
+          }
+        }
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < kElemCols; j++) {
-          dst[r * str_x + c + j] = static_cast<U>(src[i * kElemCols + j]);
+          ptr[j] = static_cast<U>(src[i * kElemCols + j]);
         }
       } else {
         STEEL_PRAGMA_UNROLL
