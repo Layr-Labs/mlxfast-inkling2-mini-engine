@@ -94,7 +94,47 @@ public final class Inkling2TextModel: Module {
     func prepareFusedLayers(dtype: DType) { _prepared.prepare(for: self, dtype: dtype) }
     func invalidateDecodeProjections() {
         _prepared.invalidate()
-        for layer in layers { layer.invalidatePreparedState() }
+        var weights: [MLXArray] = []
+        var halfWeights: [MLXArray] = []
+        var scales: [MLXArray] = []
+        weights.reserveCapacity(layers.count * 12)
+        halfWeights.reserveCapacity(layers.count * 9)
+        scales.reserveCapacity(layers.count * 2)
+        for layer in layers {
+            let a = layer.attention
+            weights.append(contentsOf: [
+                a.queryProjection.weight, a.relativeLinear.weight, a.sinkProjection.weight,
+                a.outputGate.weight, a.keyProjection.weight, a.valueProjection.weight,
+                a.outputProjection.weight,
+            ])
+            if let kc = a.keyConvolution as? Inkling2DynamicShortConvolution {
+                weights.append(kc.weightProjection)
+            }
+            if let vc = a.valueConvolution as? Inkling2DynamicShortConvolution {
+                weights.append(vc.weightProjection)
+            }
+            let rw = layer.mlp.router.weight
+            weights.append(rw)
+            halfWeights.append(rw)
+            if let c = layer.controllers {
+                weights.append(contentsOf: [c.query.down, c.key.down, c.value.down, c.mlp.down])
+                halfWeights.append(contentsOf: [
+                    c.query.forget, c.query.gain, c.key.forget, c.key.gain,
+                    c.value.forget, c.value.gain, c.mlp.forget, c.mlp.gain,
+                ])
+            }
+            if let q = layer.mlp.experts.gateUp as? Inkling2QuantizedExpertBank {
+                scales.append(q.scales)
+            }
+            if let q = layer.mlp.experts.down as? Inkling2QuantizedExpertBank {
+                scales.append(q.scales)
+            }
+            layer.invalidatePreparedState()
+        }
+        let evictedHalf = Inkling2Kernels.invalidateHalfCopies(weights: halfWeights)
+        Inkling2ExactFP32.invalidateExactWeights(halfWeights)
+        Inkling2BytesProjection.invalidate(weights: weights + evictedHalf)
+        Inkling2NVFP4Scales5.invalidate(scales: scales)
     }
 
     public override func update(
@@ -136,6 +176,12 @@ public final class Inkling2TextModel: Module {
 
     /// `norm(final_input(blocks, hidden))` in the model dtype of `hidden`.
     public func finalNorm(blocks: [MLXArray], hidden: MLXArray, dtype: DType) -> MLXArray {
+        finalNorm(blocks: blocks, hidden: hidden, dtype: dtype, blockInvRMS: nil)
+    }
+
+    private func finalNorm(
+        blocks: [MLXArray], hidden: MLXArray, dtype: DType, blockInvRMS: MLXArray?
+    ) -> MLXArray {
         if Inkling2RowExact.active, Inkling2Kernels.fusedLayerActive,
             hidden.ndim >= 2, Inkling2Kernels.supportsActivation(dtype),
             Inkling2Kernels.supportsActivation(norm.weight.dtype),
@@ -148,7 +194,7 @@ public final class Inkling2TextModel: Module {
                 let fq = finalInput.query
                 let out = Inkling2Kernels.rowMix(
                     partial: hidden.reshaped(rows, h), convolved: nil,
-                    blocks: blocks.map { $0.reshaped(rows, h) },
+                    blocks: blocks.map { $0.reshaped(rows, h) }, blockInvRMS: blockInvRMS,
                     queries: fq.dtype == .float32 ? fq : fq.asType(.float32),
                     norms: [norm.weight], gates: false, messages: nil, msg0: 0,
                     eps: norm.eps, dtype: dtype, rows: rows, hidden: h)[0]
@@ -207,6 +253,7 @@ public final class Inkling2TextModel: Module {
         var visit = 0
         var hidden = inputs
         var blocks: [MLXArray] = []
+        var blockInvRMS: [MLXArray] = []
 
         let rowExact = Inkling2RowExact.active
         let isLongPrefill = !rowExact && inputs.dim(1) > 16 && Inkling2Diagnostics.section == nil
@@ -245,11 +292,18 @@ public final class Inkling2TextModel: Module {
             } else {
                 prep = nil
             }
+            let boundaryBlockInvRMS: MLXArray?
+            if let step = stepCtx, Inkling2Kernels.blockInvRMSEnabled, decoder.isBlockBoundary {
+                boundaryBlockInvRMS = Inkling2Kernels.appendBlockInvRMS(hidden, previous: blockInvRMS.last, step: step)
+            } else {
+                boundaryBlockInvRMS = nil
+            }
             let next: MLXArray
             if let step = stepCtx, let prep,
                 let y = Inkling2Kernels.decoderLayer(
                     decoder, prepared: prep, hidden, blocks: blocks,
-                    flatMessages: flatMessages, messages: messages, slot: slot, state: state, step: step)
+                    flatMessages: flatMessages, messages: messages, slot: slot, state: state, step: step,
+                    blockInvRMS: blockInvRMS.last, boundaryBlockInvRMS: boundaryBlockInvRMS)
             {
                 next = y
             } else {
@@ -266,7 +320,10 @@ public final class Inkling2TextModel: Module {
                         factoredMessages: factoredMessages, slot: slot, state: state)
                 }
             }
-            if decoder.isBlockBoundary { blocks.append(hidden) }
+            if decoder.isBlockBoundary {
+                blocks.append(hidden)
+                if let boundaryBlockInvRMS { blockInvRMS.append(boundaryBlockInvRMS) }
+            }
             hidden = next
             visitOutput?(visit, next)
             visit += 1
@@ -284,6 +341,7 @@ public final class Inkling2TextModel: Module {
         for layer in 0 ..< c.loop.coreStart { run(layer, pass: 0, messages: nil) }
         let preLoopHidden = hidden
         let preLoopBlocks = blocks
+        let preLoopBlockInvRMS = blockInvRMS
         for layer in c.loop.coreStart ..< c.loop.coreEnd { run(layer, pass: 0, messages: nil) }
         for pass in 1 ..< max(c.loop.passes, 1) {
             // The first loop block is the pre-loop partial state; skip it.
@@ -291,6 +349,7 @@ public final class Inkling2TextModel: Module {
             let previousHidden = hidden
             hidden = preLoopHidden
             blocks = preLoopBlocks
+            blockInvRMS = preLoopBlockInvRMS
             let precomputedFlat: MLXArray? = stepCtx.flatMap { step in
                 snap.flatMap {
                     Inkling2Kernels.loopMessagesFlat(
@@ -343,7 +402,7 @@ public final class Inkling2TextModel: Module {
                 hidden: hidden.dim(1) > 1 ? hidden[0..., (hidden.dim(1) - 1)..., 0...] : hidden,
                 dtype: inputs.dtype)
         } else {
-            output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
+            output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype, blockInvRMS: blockInvRMS.last)
         }
         if !capture.isEmpty, capture.contains(c.visitCount) { captured[c.visitCount] = output }
         if isLongPrefill, let engine {
@@ -501,7 +560,6 @@ public final class Inkling2Model: Module, LLMModel {
                 _ = Inkling2ExactFP32.exactWeight(gate.gain)
             }
         }
-        model.prepareFusedLayers(dtype: activationDType)
         if Inkling2MoEPrefill.active, let first = model.layers.first,
             first.mlp.gateSoftcap.isFinite, first.mlp.gateSoftcap > 0,
             first.mlp.upSoftcap.isFinite, first.mlp.upSoftcap > 0
@@ -511,6 +569,7 @@ public final class Inkling2Model: Module, LLMModel {
         }
         Inkling2BytesProjection.warm(self)
         Inkling2NVFP4Scales5.warm(self)
+        model.prepareFusedLayers(dtype: activationDType)
     }
 
     /// A parameter update anywhere below drops the concatenated projections
@@ -519,6 +578,7 @@ public final class Inkling2Model: Module, LLMModel {
         parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
+        Inkling2BytesProjection.invalidate(weights: [lmHead.weight])
         model.invalidateDecodeProjections()
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)

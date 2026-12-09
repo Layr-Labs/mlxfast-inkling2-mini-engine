@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import ObjectiveC
 
 /// One expert bank as stored: dense `[E, out, in]`, or the checkpoint's packed
 /// NVFP4 / MXFP8 bytes viewed as `uint32` with `uint8` block scales and, for
@@ -619,6 +620,8 @@ extension Inkling2Kernels {
     /// (`DARKBLOOM_INKLING2_MOE_ACT_TABLE`, default 1; 0 = evaluate).
     nonisolated(unsafe) static var expertActTable: Bool = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_ACT_TABLE", default: 1) != 0
+    private static let expertShareX =
+        ProcessInfo.processInfo.environment["INKLING2_GEMV_SHAREX"] != "0"
     /// Multi-pair (`np == 2, 3`) compile-time decode + contiguous `uint4` load
     /// optimization for MXFP8 grouped GEMV (`DARKBLOOM_INKLING2_MOE_MXFP8_OPT`):
     /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
@@ -1802,11 +1805,29 @@ extension Inkling2Kernels {
                     ink2_e4m3_shifted(s16 >> 8) * 4194304.0f);
             }
 
-            template <typename T>
+            // Eight adjacent K lanes share one cache line per uint4 chunk.
+            template <bool SHAREX, int K>
+            struct ink2e_activation_layout {
+                enum : int {
+                    width = SHAREX ? ((K + 255) / 256) * 256 : K,
+                    chunk = SHAREX ? 8 : 1,
+                };
+
+                static int block(int s) {
+                    return SHAREX ? (s >> 3) * 32 + (s & 7) : s * 4;
+                }
+
+                static int element(int i) {
+                    if constexpr (!SHAREX) return i;
+                    return (block(i >> 5) + ((i >> 3) & 3) * chunk) * 8 + (i & 7);
+                }
+            };
+
+            template <typename T, int XC>
             __attribute__((always_inline))
             inline float ink2e_dot_nvfp4_u4_f2(
                 uint4 wv, float2 sab, const device uint4* xp, float a) {
-                const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                const uint4 x0 = xp[0], x1 = xp[XC], x2 = xp[2 * XC], x3 = xp[3 * XC];
                 const float sa = sab.x, sb_ = sab.y;
                 const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
                 a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(q0) * sa,  x0.x, a);
@@ -1860,14 +1881,15 @@ extension Inkling2Kernels {
             // Bit-identical NVFP4 R=1 grouped GEMV loop using preloaded 5-bit scales.
             template <
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
-                int MPOPT, bool ALL_FIT = false, typename PL>
+                int MPOPT, bool ALL_FIT, bool SHAREX, typename PL>
             __attribute__((always_inline))
             inline void ink2e_group_nvfp4_sc5_loop(
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
                 ink2e_sc5_regs sc, int ks, thread float* acc, int accStride) {
+                using XL = ink2e_activation_layout<SHAREX, K>;
                 const device uint4* xb = (const device uint4*)x;
                 const device uint4* wq = (const device uint4*)row;
-                const uint o0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
+                const uint o0 = (uint(list[0]) / uint(DIV)) * uint(XL::width / 8);
                 if (np == 1) {
                     float a0 = 0.0f;
                     const device uint4* xp0 = xb + o0;
@@ -1886,8 +1908,8 @@ extension Inkling2Kernels {
                             if (ns < K / 32) {
                                 qw[PF1] = wq[ns];
                             }
-                            a0 = ink2e_dot_nvfp4_u4_f2<T>(
-                                qw[0], ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it), xp0 + s * 4, a0);
+                            a0 = ink2e_dot_nvfp4_u4_f2<T, XL::chunk>(
+                                qw[0], ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it), xp0 + XL::block(s), a0);
                             #pragma unroll
                             for (int p = 0; p < PF1; p++) {
                                 qw[p] = qw[p + 1];
@@ -1896,14 +1918,14 @@ extension Inkling2Kernels {
                     } else {
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
-                            a0 = ink2e_dot_nvfp4_u4_f2<T>(
-                                wq[s], ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it), xp0 + s * 4, a0);
+                            a0 = ink2e_dot_nvfp4_u4_f2<T, XL::chunk>(
+                                wq[s], ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it), xp0 + XL::block(s), a0);
                         }
                     }
                     acc[0] = a0;
                     return;
                 }
-                const uint o1 = (uint(list[1]) / uint(DIV)) * uint(K / 8);
+                const uint o1 = (uint(list[1]) / uint(DIV)) * uint(XL::width / 8);
                 if (MAXP == 2 || np == 2) {
                     float a0 = 0.0f, a1 = 0.0f;
                     if constexpr (MPOPT >= 1) {
@@ -1917,10 +1939,10 @@ extension Inkling2Kernels {
                             }
                             const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it);
                             const float sa = sab.x, sb_ = sab.y;
-                            const device uint4* p0 = xb + o0 + s * 4;
-                            const device uint4* p1 = xb + o1 + s * 4;
-                            const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
-                            const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
+                            const device uint4* p0 = xb + o0 + XL::block(s);
+                            const device uint4* p1 = xb + o1 + XL::block(s);
+                            const uint4 x00 = p0[0], x01 = p0[XL::chunk], x02 = p0[2 * XL::chunk], x03 = p0[3 * XL::chunk];
+                            const uint4 x10 = p1[0], x11 = p1[XL::chunk], x12 = p1[2 * XL::chunk], x13 = p1[3 * XL::chunk];
                             ink2e_nvfp4_dot2_j<0, T>(wv, sa, sb_, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, a0, a1);
                             ink2e_nvfp4_dot2_j<1, T>(wv, sa, sb_, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, a0, a1);
                             ink2e_nvfp4_dot2_j<2, T>(wv, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, a0, a1);
@@ -1940,10 +1962,10 @@ extension Inkling2Kernels {
                             for (int h = 0; h < 2; h++) {
                                 const uint sh = h * 16;
                                 const uint r0 = q0 >> sh, r1 = q1 >> sh, r2 = q2 >> sh, r3 = q3 >> sh;
-                                const device uint2* p0 = x2_0 + s * 8 + h;
-                                const device uint2* p1 = x2_1 + s * 8 + h;
-                                const uint2 u00 = p0[0], u01 = p0[2], u02 = p0[4], u03 = p0[6];
-                                const uint2 u10 = p1[0], u11 = p1[2], u12 = p1[4], u13 = p1[6];
+                                const device uint2* p0 = x2_0 + XL::block(s) * 2 + h;
+                                const device uint2* p1 = x2_1 + XL::block(s) * 2 + h;
+                                const uint2 u00 = p0[0], u01 = p0[2 * XL::chunk], u02 = p0[4 * XL::chunk], u03 = p0[6 * XL::chunk];
+                                const uint2 u10 = p1[0], u11 = p1[2 * XL::chunk], u12 = p1[4 * XL::chunk], u13 = p1[6 * XL::chunk];
                                 float2 w;
                                 w = ink2e_e2m1_byte<0>(r0) * sa;  a0 = ink2e_fma_f2<T>(w, u00.x, a0); a1 = ink2e_fma_f2<T>(w, u10.x, a1);
                                 w = ink2e_e2m1_byte<0>(r1) * sa;  a0 = ink2e_fma_f2<T>(w, u01.x, a0); a1 = ink2e_fma_f2<T>(w, u11.x, a1);
@@ -1960,7 +1982,7 @@ extension Inkling2Kernels {
                     return;
                 }
                 if constexpr (MAXP >= 3) {
-                    const uint o2 = (uint(list[2]) / uint(DIV)) * uint(K / 8);
+                    const uint o2 = (uint(list[2]) / uint(DIV)) * uint(XL::width / 8);
                     if (MAXP == 3 || np == 3) {
                         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
                         if constexpr (MPOPT >= 1) {
@@ -1974,12 +1996,12 @@ extension Inkling2Kernels {
                                 }
                                 const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it);
                                 const float sa = sab.x, sb_ = sab.y;
-                                const device uint4* p0 = xb + o0 + s * 4;
-                                const device uint4* p1 = xb + o1 + s * 4;
-                                const device uint4* p2 = xb + o2 + s * 4;
-                                const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
-                                const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
-                                const uint4 x20 = p2[0], x21 = p2[1], x22 = p2[2], x23 = p2[3];
+                                const device uint4* p0 = xb + o0 + XL::block(s);
+                                const device uint4* p1 = xb + o1 + XL::block(s);
+                                const device uint4* p2 = xb + o2 + XL::block(s);
+                                const uint4 x00 = p0[0], x01 = p0[XL::chunk], x02 = p0[2 * XL::chunk], x03 = p0[3 * XL::chunk];
+                                const uint4 x10 = p1[0], x11 = p1[XL::chunk], x12 = p1[2 * XL::chunk], x13 = p1[3 * XL::chunk];
+                                const uint4 x20 = p2[0], x21 = p2[XL::chunk], x22 = p2[2 * XL::chunk], x23 = p2[3 * XL::chunk];
                                 ink2e_nvfp4_dot3_j<0, T>(wv, sa, sb_, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, x20.x, x21.x, x22.x, x23.x, a0, a1, a2);
                                 ink2e_nvfp4_dot3_j<1, T>(wv, sa, sb_, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, x20.y, x21.y, x22.y, x23.y, a0, a1, a2);
                                 ink2e_nvfp4_dot3_j<2, T>(wv, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, x20.z, x21.z, x22.z, x23.z, a0, a1, a2);
@@ -1999,14 +2021,14 @@ extension Inkling2Kernels {
                                 #pragma clang loop unroll(disable)
                                 for (int j = 0; j < 4; j++) {
                                     const uint sh = j * 8;
-                                    const device uint* p0 = x1_0 + s * 16 + j;
-                                    const device uint* p1 = x1_1 + s * 16 + j;
-                                    const device uint* p2 = x1_2 + s * 16 + j;
+                                    const device uint* p0 = x1_0 + XL::block(s) * 4 + j;
+                                    const device uint* p1 = x1_1 + XL::block(s) * 4 + j;
+                                    const device uint* p2 = x1_2 + XL::block(s) * 4 + j;
                                     float2 w;
                                     w = ink2e_e2m1_byte<0>(q0 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[0],  a0); a1 = ink2e_fma_f2<T>(w, p1[0],  a1); a2 = ink2e_fma_f2<T>(w, p2[0],  a2);
-                                    w = ink2e_e2m1_byte<0>(q1 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[4],  a0); a1 = ink2e_fma_f2<T>(w, p1[4],  a1); a2 = ink2e_fma_f2<T>(w, p2[4],  a2);
-                                    w = ink2e_e2m1_byte<0>(q2 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[8],  a0); a1 = ink2e_fma_f2<T>(w, p1[8],  a1); a2 = ink2e_fma_f2<T>(w, p2[8],  a2);
-                                    w = ink2e_e2m1_byte<0>(q3 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[12], a0); a1 = ink2e_fma_f2<T>(w, p1[12], a1); a2 = ink2e_fma_f2<T>(w, p2[12], a2);
+                                    w = ink2e_e2m1_byte<0>(q1 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[4 * XL::chunk],  a0); a1 = ink2e_fma_f2<T>(w, p1[4 * XL::chunk],  a1); a2 = ink2e_fma_f2<T>(w, p2[4 * XL::chunk],  a2);
+                                    w = ink2e_e2m1_byte<0>(q2 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[8 * XL::chunk],  a0); a1 = ink2e_fma_f2<T>(w, p1[8 * XL::chunk],  a1); a2 = ink2e_fma_f2<T>(w, p2[8 * XL::chunk],  a2);
+                                    w = ink2e_e2m1_byte<0>(q3 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[12 * XL::chunk], a0); a1 = ink2e_fma_f2<T>(w, p1[12 * XL::chunk], a1); a2 = ink2e_fma_f2<T>(w, p2[12 * XL::chunk], a2);
                                 }
                             }
                         }
@@ -2015,8 +2037,8 @@ extension Inkling2Kernels {
                     }
                 }
                 if constexpr (MAXP >= 4) {
-                    const uint o2 = (uint(list[2]) / uint(DIV)) * uint(K / 8);
-                    const uint o3 = (uint(list[3]) / uint(DIV)) * uint(K / 8);
+                    const uint o2 = (uint(list[2]) / uint(DIV)) * uint(XL::width / 8);
+                    const uint o3 = (uint(list[3]) / uint(DIV)) * uint(XL::width / 8);
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                     const device uint* x1_0 = (const device uint*)(xb + o0);
                     const device uint* x1_1 = (const device uint*)(xb + o1);
@@ -2031,15 +2053,15 @@ extension Inkling2Kernels {
                         #pragma clang loop unroll(disable)
                         for (int j = 0; j < 4; j++) {
                             const uint sh = j * 8;
-                            const device uint* p0 = x1_0 + s * 16 + j;
-                            const device uint* p1 = x1_1 + s * 16 + j;
-                            const device uint* p2 = x1_2 + s * 16 + j;
-                            const device uint* p3 = x1_3 + s * 16 + j;
+                            const device uint* p0 = x1_0 + XL::block(s) * 4 + j;
+                            const device uint* p1 = x1_1 + XL::block(s) * 4 + j;
+                            const device uint* p2 = x1_2 + XL::block(s) * 4 + j;
+                            const device uint* p3 = x1_3 + XL::block(s) * 4 + j;
                             float2 w;
                             w = ink2e_e2m1_byte<0>(q0 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[0],  a0); a1 = ink2e_fma_f2<T>(w, p1[0],  a1); a2 = ink2e_fma_f2<T>(w, p2[0],  a2); a3 = ink2e_fma_f2<T>(w, p3[0],  a3);
-                            w = ink2e_e2m1_byte<0>(q1 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[4],  a0); a1 = ink2e_fma_f2<T>(w, p1[4],  a1); a2 = ink2e_fma_f2<T>(w, p2[4],  a2); a3 = ink2e_fma_f2<T>(w, p3[4],  a3);
-                            w = ink2e_e2m1_byte<0>(q2 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[8],  a0); a1 = ink2e_fma_f2<T>(w, p1[8],  a1); a2 = ink2e_fma_f2<T>(w, p2[8],  a2); a3 = ink2e_fma_f2<T>(w, p3[8],  a3);
-                            w = ink2e_e2m1_byte<0>(q3 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[12], a0); a1 = ink2e_fma_f2<T>(w, p1[12], a1); a2 = ink2e_fma_f2<T>(w, p2[12], a2); a3 = ink2e_fma_f2<T>(w, p3[12], a3);
+                            w = ink2e_e2m1_byte<0>(q1 >> sh) * sa;  a0 = ink2e_fma_f2<T>(w, p0[4 * XL::chunk],  a0); a1 = ink2e_fma_f2<T>(w, p1[4 * XL::chunk],  a1); a2 = ink2e_fma_f2<T>(w, p2[4 * XL::chunk],  a2); a3 = ink2e_fma_f2<T>(w, p3[4 * XL::chunk],  a3);
+                            w = ink2e_e2m1_byte<0>(q2 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[8 * XL::chunk],  a0); a1 = ink2e_fma_f2<T>(w, p1[8 * XL::chunk],  a1); a2 = ink2e_fma_f2<T>(w, p2[8 * XL::chunk],  a2); a3 = ink2e_fma_f2<T>(w, p3[8 * XL::chunk],  a3);
+                            w = ink2e_e2m1_byte<0>(q3 >> sh) * sb_; a0 = ink2e_fma_f2<T>(w, p0[12 * XL::chunk], a0); a1 = ink2e_fma_f2<T>(w, p1[12 * XL::chunk], a1); a2 = ink2e_fma_f2<T>(w, p2[12 * XL::chunk], a2); a3 = ink2e_fma_f2<T>(w, p3[12 * XL::chunk], a3);
                         }
                     }
                     acc[0] = a0; acc[accStride] = a1; acc[2 * accStride] = a2; acc[3 * accStride] = a3;
@@ -2051,18 +2073,19 @@ extension Inkling2Kernels {
 // in the same order, one pair at a time, from the raw scales.
 template <
     typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
-    int MPOPT, bool ALL_FIT, bool SPLIT, typename PL>
+    int MPOPT, bool ALL_FIT, bool SPLIT, bool SHAREX = false, typename PL>
 __attribute__((always_inline))
 inline void ink2e_group_nvfp4_sc5_r1(
     const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
     ink2e_sc5_regs sc, int ks, thread float* acc, int accStride) {
+    using XL = ink2e_activation_layout<SHAREX, K>;
     if constexpr (SPLIT && !ALL_FIT) {
         if (__builtin_expect(sc.baseP1072 == 0u, 0)) {
             const device uint4* wq = (const device uint4*)row;
             #pragma clang loop unroll(disable)
             for (int p = 0; p < min(np, MAXP); p++) {
                 const device uint4* xp =
-                    (const device uint4*)x + (uint(list[p]) / uint(DIV)) * uint(K / 8);
+                    (const device uint4*)x + (uint(list[p]) / uint(DIV)) * uint(XL::width / 8);
                 float a = 0.0f;
                 #pragma clang loop unroll(disable)
                 for (int s = ks; s < K / 32; s += SK) {
@@ -2070,14 +2093,14 @@ inline void ink2e_group_nvfp4_sc5_r1(
                     const float2 sab = float2(
                         ink2_e4m3_shifted(s16 & 0xFFu) * 4194304.0f,
                         ink2_e4m3_shifted(s16 >> 8) * 4194304.0f);
-                    a = ink2e_dot_nvfp4_u4_f2<T>(wq[s], sab, xp + s * 4, a);
+                    a = ink2e_dot_nvfp4_u4_f2<T, XL::chunk>(wq[s], sab, xp + XL::block(s), a);
                 }
                 acc[p * accStride] = a;
             }
             return;
         }
     }
-    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT>(
+    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT, SHAREX>(
         x, list, np, row, srow, sc, ks, acc, accStride);
 }
 
@@ -2122,10 +2145,10 @@ inline float2 ink2e_mxfp8_pair_j16(uint4 w0, uint4 w1, int j, int q) {
     #endif
 }
 
-template <typename T>
+template <typename T, int XC>
 __attribute__((always_inline))
 inline float ink2e_dot_mxfp8_stream_u4(uint4 w0, uint4 w1, float sf, const device uint4* xp, float a) {
-    const uint4 xv[4] = {xp[0], xp[1], xp[2], xp[3]};
+    const uint4 xv[4] = {xp[0], xp[XC], xp[2 * XC], xp[3 * XC]};
     #pragma unroll
     for (int j = 0; j < 4; j++) {
         #pragma unroll
@@ -2134,26 +2157,27 @@ inline float ink2e_dot_mxfp8_stream_u4(uint4 w0, uint4 w1, float sf, const devic
     return a;
 }
 
-template <typename T, int K, int SK, int NP, int DIV, bool ALL_FIT, typename PL>
+template <typename T, int K, int SK, int NP, int DIV, bool ALL_FIT, bool SHAREX, typename PL>
 __attribute__((always_inline))
 inline void ink2e_mxsc3_multi(
     const device uint* x1, PL list, const device uint4* wq, const device uchar* srow,
     ink2e_mxsc3_regs sc, int ks, thread float* acc, int accStride) {
+    using XL = ink2e_activation_layout<SHAREX, K>;
     uint u[NP]; float a[NP];
     #pragma unroll
-    for (int p = 0; p < NP; p++) { u[p] = (uint(list[p]) / uint(DIV)) * uint(K / 2); a[p] = 0.0f; }
+    for (int p = 0; p < NP; p++) { u[p] = (uint(list[p]) / uint(DIV)) * uint(XL::width / 2); a[p] = 0.0f; }
     uint sw = sc.sw;
     for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
         const uint4 w0 = wq[s * 2], w1 = wq[s * 2 + 1];
         const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw);
         #pragma clang loop unroll(disable)
         for (int j = 0; j < 4; j++) {
-            const device uint* xs = x1 + s * 16 + j;
+            const device uint* xs = x1 + XL::block(s) * 4 + j;
             #pragma unroll
             for (int q = 0; q < 4; q++) {
                 const float2 w = ink2e_mxfp8_pair_j16(w0, w1, j, q) * sf;
                 #pragma unroll
-                for (int p = 0; p < NP; p++) a[p] = ink2e_fma_f2<T>(w, xs[u[p] + uint(q * 4)], a[p]);
+                for (int p = 0; p < NP; p++) a[p] = ink2e_fma_f2<T>(w, xs[u[p] + uint(q * 4 * XL::chunk)], a[p]);
             }
         }
     }
@@ -2171,16 +2195,17 @@ inline float2 ink2e_mxfp8_half_pair(uint w, bool hi) {
     #endif
 }
 
-template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF1, bool ALL_FIT, int MXOPT, typename PL>
+template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF1, bool ALL_FIT, int MXOPT, bool SHAREX = false, typename PL>
 __attribute__((always_inline))
 inline void ink2e_group_mxfp8_sc3_r1(
     const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
     ink2e_mxsc3_regs sc, int ks, thread float* acc, int accStride) {
+    using XL = ink2e_activation_layout<SHAREX, K>;
     const device uint* x1 = (const device uint*)x;
     const device uint4* wq = (const device uint4*)row;
     if (MAXP == 1 || np == 1) {
         if constexpr (PF1 > 0) {
-            const uint u0 = (uint(list[0]) / uint(DIV)) * uint(K / 2);
+            const uint u0 = (uint(list[0]) / uint(DIV)) * uint(XL::width / 2);
             const device uint4* xp0 = ((const device uint4*)x) + (u0 >> 2);
             float a0 = 0.0f; uint sw = sc.sw;
             if (ks < K / 32) {
@@ -2190,13 +2215,13 @@ inline void ink2e_group_mxfp8_sc3_r1(
                     uint4 n0 = uint4(0), n1 = uint4(0); float nsf = 0.0f;
                     const int ns = s + SK;
                     if (ns < K / 32) { n0 = wq[ns * 2]; n1 = wq[ns * 2 + 1]; nsf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, ns, sw); }
-                    a0 = ink2e_dot_mxfp8_stream_u4<T>(c0, c1, sf, xp0 + s * 4, a0);
+                    a0 = ink2e_dot_mxfp8_stream_u4<T, XL::chunk>(c0, c1, sf, xp0 + XL::block(s), a0);
                     c0 = n0; c1 = n1; sf = nsf;
                 }
             }
             acc[0] = a0;
         } else {
-            ink2e_mxsc3_multi<T, K, SK, 1, DIV, ALL_FIT>(x1, list, wq, srow, sc, ks, acc, accStride);
+            ink2e_mxsc3_multi<T, K, SK, 1, DIV, ALL_FIT, SHAREX>(x1, list, wq, srow, sc, ks, acc, accStride);
         }
         return;
     }
@@ -2205,8 +2230,8 @@ inline void ink2e_group_mxfp8_sc3_r1(
             float a0 = 0.0f, a1 = 0.0f;
             if constexpr (MXOPT >= 1) {
                 const device uint4* xb4 = (const device uint4*)x;
-                const uint u0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
-                const uint u1 = (uint(list[1]) / uint(DIV)) * uint(K / 8);
+                const uint u0 = (uint(list[0]) / uint(DIV)) * uint(XL::width / 8);
+                const uint u1 = (uint(list[1]) / uint(DIV)) * uint(XL::width / 8);
                 ink2e_sb<WT, 2> cur; cur.s = 0u;
                 if constexpr (MXOPT == 2) {
                     if (ks < K / 32) { cur.q[0] = wq[ks * 2]; cur.q[1] = wq[ks * 2 + 1]; }
@@ -2219,10 +2244,10 @@ inline void ink2e_group_mxfp8_sc3_r1(
                         if (s + SK < K / 32) { nxt.q[0] = wq[(s + SK) * 2]; nxt.q[1] = wq[(s + SK) * 2 + 1]; }
                     }
                     const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw);
-                    const device uint4* p0 = xb4 + u0 + s * 4;
-                    const device uint4* p1 = xb4 + u1 + s * 4;
-                    const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
-                    const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
+                    const device uint4* p0 = xb4 + u0 + XL::block(s);
+                    const device uint4* p1 = xb4 + u1 + XL::block(s);
+                    const uint4 x00 = p0[0], x01 = p0[XL::chunk], x02 = p0[2 * XL::chunk], x03 = p0[3 * XL::chunk];
+                    const uint4 x10 = p1[0], x11 = p1[XL::chunk], x12 = p1[2 * XL::chunk], x13 = p1[3 * XL::chunk];
                     ink2e_mxfp8_dot2_j<0, T, WT>(cur, sf, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, a0, a1);
                     ink2e_mxfp8_dot2_j<1, T, WT>(cur, sf, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, a0, a1);
                     ink2e_mxfp8_dot2_j<2, T, WT>(cur, sf, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, a0, a1);
@@ -2230,8 +2255,8 @@ inline void ink2e_group_mxfp8_sc3_r1(
                     if constexpr (MXOPT == 2) { cur = nxt; }
                 }
             } else {
-                const uint u0 = (uint(list[0]) / uint(DIV)) * uint(K / 2);
-                const uint u1 = (uint(list[1]) / uint(DIV)) * uint(K / 2);
+                const uint u0 = (uint(list[0]) / uint(DIV)) * uint(XL::width / 2);
+                const uint u1 = (uint(list[1]) / uint(DIV)) * uint(XL::width / 2);
                 const device uint2* x2_0 = (const device uint2*)(x1 + u0);
                 const device uint2* x2_1 = (const device uint2*)(x1 + u1);
                 uint sw = sc.sw;
@@ -2242,10 +2267,10 @@ inline void ink2e_group_mxfp8_sc3_r1(
                     for (int h = 0; h < 2; h++) {
                         const uint r0 = (h == 0) ? w0.x : w0.y, r1 = (h == 0) ? w0.z : w0.w;
                         const uint r2 = (h == 0) ? w1.x : w1.y, r3 = (h == 0) ? w1.z : w1.w;
-                        const device uint2* p0 = x2_0 + s * 8 + h;
-                        const device uint2* p1 = x2_1 + s * 8 + h;
-                        const uint2 u00 = p0[0], u01 = p0[2], u02 = p0[4], u03 = p0[6];
-                        const uint2 u10 = p1[0], u11 = p1[2], u12 = p1[4], u13 = p1[6];
+                        const device uint2* p0 = x2_0 + XL::block(s) * 2 + h;
+                        const device uint2* p1 = x2_1 + XL::block(s) * 2 + h;
+                        const uint2 u00 = p0[0], u01 = p0[2 * XL::chunk], u02 = p0[4 * XL::chunk], u03 = p0[6 * XL::chunk];
+                        const uint2 u10 = p1[0], u11 = p1[2 * XL::chunk], u12 = p1[4 * XL::chunk], u13 = p1[6 * XL::chunk];
                         float2 wf;
                         wf = ink2e_mxfp8_half_pair(r0, false) * sf; a0 = ink2e_fma_f2<T>(wf, u00.x, a0); a1 = ink2e_fma_f2<T>(wf, u10.x, a1);
                         wf = ink2e_mxfp8_half_pair(r1, false) * sf; a0 = ink2e_fma_f2<T>(wf, u01.x, a0); a1 = ink2e_fma_f2<T>(wf, u11.x, a1);
@@ -2265,9 +2290,9 @@ inline void ink2e_group_mxfp8_sc3_r1(
             if (MAXP == 3 || np == 3) {
                 if constexpr (MXOPT >= 1) {
                     const device uint4* xb4 = (const device uint4*)x;
-                    const uint u0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
-                    const uint u1 = (uint(list[1]) / uint(DIV)) * uint(K / 8);
-                    const uint u2 = (uint(list[2]) / uint(DIV)) * uint(K / 8);
+                    const uint u0 = (uint(list[0]) / uint(DIV)) * uint(XL::width / 8);
+                    const uint u1 = (uint(list[1]) / uint(DIV)) * uint(XL::width / 8);
+                    const uint u2 = (uint(list[2]) / uint(DIV)) * uint(XL::width / 8);
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
                     ink2e_sb<WT, 2> cur; cur.s = 0u;
                     if constexpr (MXOPT == 2) {
@@ -2281,12 +2306,12 @@ inline void ink2e_group_mxfp8_sc3_r1(
                             if (s + SK < K / 32) { nxt.q[0] = wq[(s + SK) * 2]; nxt.q[1] = wq[(s + SK) * 2 + 1]; }
                         }
                         const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw);
-                        const device uint4* p0 = xb4 + u0 + s * 4;
-                        const device uint4* p1 = xb4 + u1 + s * 4;
-                        const device uint4* p2 = xb4 + u2 + s * 4;
-                        const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
-                        const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
-                        const uint4 x20 = p2[0], x21 = p2[1], x22 = p2[2], x23 = p2[3];
+                        const device uint4* p0 = xb4 + u0 + XL::block(s);
+                        const device uint4* p1 = xb4 + u1 + XL::block(s);
+                        const device uint4* p2 = xb4 + u2 + XL::block(s);
+                        const uint4 x00 = p0[0], x01 = p0[XL::chunk], x02 = p0[2 * XL::chunk], x03 = p0[3 * XL::chunk];
+                        const uint4 x10 = p1[0], x11 = p1[XL::chunk], x12 = p1[2 * XL::chunk], x13 = p1[3 * XL::chunk];
+                        const uint4 x20 = p2[0], x21 = p2[XL::chunk], x22 = p2[2 * XL::chunk], x23 = p2[3 * XL::chunk];
                         ink2e_mxfp8_dot3_j<0, T, WT>(cur, sf, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, x20.x, x21.x, x22.x, x23.x, a0, a1, a2);
                         ink2e_mxfp8_dot3_j<1, T, WT>(cur, sf, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, x20.y, x21.y, x22.y, x23.y, a0, a1, a2);
                         ink2e_mxfp8_dot3_j<2, T, WT>(cur, sf, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, x20.z, x21.z, x22.z, x23.z, a0, a1, a2);
@@ -2295,11 +2320,11 @@ inline void ink2e_group_mxfp8_sc3_r1(
                     }
                     acc[0] = a0; acc[accStride] = a1; acc[2 * accStride] = a2;
                 } else {
-                    ink2e_mxsc3_multi<T, K, SK, 3, DIV, ALL_FIT>(x1, list, wq, srow, sc, ks, acc, accStride);
+                    ink2e_mxsc3_multi<T, K, SK, 3, DIV, ALL_FIT, SHAREX>(x1, list, wq, srow, sc, ks, acc, accStride);
                 }
                 return;
             }
-            if constexpr (MAXP >= 4) { ink2e_mxsc3_multi<T, K, SK, 4, DIV, ALL_FIT>(x1, list, wq, srow, sc, ks, acc, accStride); }
+            if constexpr (MAXP >= 4) { ink2e_mxsc3_multi<T, K, SK, 4, DIV, ALL_FIT, SHAREX>(x1, list, wq, srow, sc, ks, acc, accStride); }
         }
     }
 }
@@ -2527,6 +2552,8 @@ inline void ink2e_group_mxfp8_sc3_r1(
             const int perTile = int(nt) / SK / 2;
             const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
             const bool valid = i < N / 2;
+            using XL = ink2e_activation_layout<SHAREX, N / 2>;
+            const int activationIndex = XL::element(i);
             const uint row = uint(2 * (valid ? i : 0) + hsel);
             const size_t r0 = size_t(expert) * uint(N) + row;
             const float inv = gs[expert] / 2688.0f;
@@ -2550,7 +2577,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
                     if (valid && sub == 0 && hsel == 0) {
                         const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
                         if constexpr (ACT_TABLE) {
-                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
+                            out[size_t(ink2_list[first + p]) * XL::width + activationIndex] = static_cast<T>(
                                 caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
                         } else {
                             g = float(gT);
@@ -2558,7 +2585,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
                             const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
                                 * (1.0f / (1.0f + metal::precise::exp(-g)));
                             const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
-                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(a);
+                            out[size_t(ink2_list[first + p]) * XL::width + activationIndex] = static_cast<T>(a);
                         }
                     }
                 }
@@ -2586,7 +2613,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, SHAREX>(
                     x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
                 #pragma unroll
@@ -2613,6 +2640,8 @@ inline void ink2e_group_mxfp8_sc3_r1(
 const int sub = int(tid) % SK, local = int(tid) / SK, hsel = local % 2, perTile = int(nt) / SK / 2;
 const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
 const bool valid = i < N / 2;
+using XL = ink2e_activation_layout<SHAREX, N / 2>;
+const int activationIndex = XL::element(i);
 const uint row = uint(2 * (valid ? i : 0) + hsel);
 const size_t r0 = size_t(expert) * uint(N) + row;
 const auto tileBase = sc3 + (size_t(expert) * uint(N / 4) + (row >> 2)) * 32u;
@@ -2629,12 +2658,12 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         float g = ink2e_chain_total<SK>(acc[p]), u = simd_shuffle_down(g, ushort(SK));
         if (valid && sub == 0 && hsel == 0) {
             if constexpr (ACT_TABLE) {
-                out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
+                out[size_t(ink2_list[first + p]) * XL::width + activationIndex] = static_cast<T>(
                     caps[as_type<ushort>(static_cast<T>(g))] * caps[65536u + as_type<ushort>(static_cast<T>(u))]);
             } else {
             g = float(static_cast<T>(g)); u = float(static_cast<T>(u));
             const float gated = (metal::precise::tanh(g / caps[0]) * caps[0]) * (1.0f / (1.0f + metal::precise::exp(-g)));
-            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(gated * (metal::precise::tanh(u / caps[1]) * caps[1]));
+            out[size_t(ink2_list[first + p]) * XL::width + activationIndex] = static_cast<T>(gated * (metal::precise::tanh(u / caps[1]) * caps[1]));
             }
         }
     }
@@ -2658,7 +2687,7 @@ const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, ui
 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
     float acc[MAXP];
-    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT>(
+    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT, SHAREX>(
         x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
         sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
     #pragma unroll
@@ -2898,38 +2927,64 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             out[gid] = static_cast<T>(sum);
             """)
 
-    private final class Constants: @unchecked Sendable {
-        private let lock = NSLock()
+    private final class ExpertThreadCache {
+        final class LocalLaunchCache {
+            private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+            func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch)
+                -> MLXFast.MLXFastKernel.Launch
+            {
+                if let launch = launches[key] { return launch }
+                let launch = make()
+                launches[key] = launch
+                return launch
+            }
+        }
+
+        private static let key = "darkbloom.inkling2.expertThreadCache"
+
+        static var current: ExpertThreadCache {
+            let dictionary = Thread.current.threadDictionary
+            if let cache = dictionary[key] as? ExpertThreadCache { return cache }
+            let cache = ExpertThreadCache()
+            dictionary[key] = cache
+            return cache
+        }
+
+        let launches = LocalLaunchCache()
+        let routerWorkspaces = RouterWorkspaces()
         private var caps: [UInt64: MLXArray] = [:]
         private var route: [UInt32: MLXArray] = [:]
+        private var activationTables: [UInt64: MLXArray] = [:]
         // Eight elements: smaller inputs bind as `constant`, not `device`.
         let byte = MLXArray([UInt8](repeating: 0, count: 8))
         let one = MLXArray([Float](repeating: 1, count: 8))
 
-        /// `[routeScale, 1e-20, ...]` (eight elements).
         func routeParams(_ scale: Float) -> MLXArray {
-            lock.withLock {
-                if let a = route[scale.bitPattern] { return a }
-                let a = MLXArray([scale, 1e-20, 0, 0, 0, 0, 0, 0] as [Float])
-                eval(a)
-                route[scale.bitPattern] = a
-                return a
-            }
+            if let a = route[scale.bitPattern] { return a }
+            let a = MLXArray([scale, 1e-20, 0, 0, 0, 0, 0, 0] as [Float])
+            eval(a)
+            route[scale.bitPattern] = a
+            return a
         }
 
-        func caps(_ gate: Float, _ up: Float) -> MLXArray {
-            lock.withLock {
-                let key = UInt64(gate.bitPattern) << 32 | UInt64(up.bitPattern)
-                if let a = caps[key] { return a }
-                let a = MLXArray([gate, up])
-                eval(a)
-                caps[key] = a
+        func caps(_ gate: Float, _ up: Float, table: Bool = false) -> MLXArray {
+            let key = UInt64(gate.bitPattern) << 32 | UInt64(up.bitPattern)
+            if table {
+                if let a = activationTables[key] { return a }
+                // Reuse the immutable table warmed by model preparation.
+                let a = Inkling2MoEPrefill.constants.activationFactors(gate, up)
+                if activationTables.count >= 16 { activationTables.removeAll(keepingCapacity: true) }
+                activationTables[key] = a
                 return a
             }
+            if let a = caps[key] { return a }
+            let a = MLXArray([gate, up])
+            eval(a)
+            caps[key] = a
+            return a
         }
     }
-
-    private static let constants = Constants()
 
     static func covers(_ bank: Inkling2ExpertWeights, dtype: DType, inputs k: Int) -> Bool {
         guard bank.weight.ndim == 3, bank.inputs == k, k % 32 == 0, k >= 32,
@@ -2975,7 +3030,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         let idx = indices.dtype == .uint32 ? indices : indices.asType(.uint32)
         let total = rows * hidden
         let combineKey = LaunchKey(kernel: 53, dtype: x.dtype, a: hidden, b: topK, c: rows)
-        let combineLaunch = launches.launch(combineKey) {
+        let combineLaunch = ExpertThreadCache.current.launches.launch(combineKey) {
             combineKernel.prepare(
                 template: [("T", x.dtype), ("N", hidden), ("TOPK", topK)],
                 grid: ((total + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
@@ -2988,15 +3043,25 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     /// Gate/up with the activation and the down projection of every (row,
     /// slot) pair: `[R * topK, H]` in `x.dtype`, pair `r * topK + s` at row
     /// `r * topK + s` (no combine).
+    /// Supplied plans must match the indices and live-row limit. Supplied scale
+    /// banks must encode the corresponding weights. `validated` skips coverage checks.
     static func expertsUpDown(
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
-        down: Inkling2ExpertWeights, gateCap: Float, upCap: Float
+        down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
+        fusedPlan: (items: MLXArray, order: MLXArray)? = nil,
+        gateUpSc5: Inkling2NVFP4Scales5Bank? = nil,
+        downSc5: Inkling2NVFP4Scales5Bank? = nil,
+        gateUpMxSc3: Inkling2NVFP4Scales5Bank? = nil,
+        downMxSc3: Inkling2NVFP4Scales5Bank? = nil,
+        validated: Bool = false
     ) -> MLXArray? {
         guard active, x.ndim == 2, indices.ndim == 2, indices.dim(0) == x.dim(0),
-            covers(
+            validated || covers(
                 rows: x.dim(0), topK: indices.dim(1), hidden: x.dim(1), dtype: x.dtype,
                 gateUp: gateUp, down: down)
         else { return nil }
+        let constants = ExpertThreadCache.current
+        let launches = constants.launches
         let (rows, hidden) = (x.dim(0), x.dim(1))
         let topK = indices.dim(1)
         let experts = gateUp.experts
@@ -3154,10 +3219,10 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]
             if groupPlanned {
-                if let cached = fusedPlans.lookup(
+                if let plan = fusedPlan ?? lookupFusedPlan(
                     indices: idx, experts: experts, topK: topK, rows: rows, slots: slots)
                 {
-                    groupRouting = cached
+                    groupRouting = [plan.items, plan.order]
                 } else {
                     let planThreads = min(1024, (experts * max(1, 1024 / experts) + 31) / 32 * 32)
                     let planKey = LaunchKey(kernel: 3, dtype: .uint32, a: experts, b: topK, c: rows)
@@ -3171,19 +3236,28 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 }
             }
             let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
-            func packedScaleBank(_ bank: Inkling2ExpertWeights, n: Int, k: Int, needGru1: Bool)
-                -> Inkling2NVFP4Scales5Bank?
-            {
+            func packedScaleBank(
+                _ bank: Inkling2ExpertWeights, n: Int, k: Int, needGru1: Bool,
+                sc5: Inkling2NVFP4Scales5Bank?, mxSc3: Inkling2NVFP4Scales5Bank?
+            ) -> Inkling2NVFP4Scales5Bank? {
                 guard tileAt == 0, block > 0, groupPlanned, !needGru1 || gru == 1, maxPairs <= 4,
-                    n % 4 == 0, expertSK(k) == 8, inOrder(bank),
-                    let s = bank.scales.flatMap({ Inkling2NVFP4Scales5.lookup($0) }), s.inputs == k
+                    n % 4 == 0, expertSK(k) == 8, inOrder(bank), let scales = bank.scales,
+                    let s = (bank.format == .mxfp8 ? mxSc3 : sc5) ?? Inkling2NVFP4Scales5.lookup(scales),
+                    s.inputs == k, s.outputs == n, s.experts == experts
                 else { return nil }
                 if bank.format == .nvfp4 && (s.mode == 1 || s.mode == 2 || s.mode == 3) { return s }
                 if bank.format == .mxfp8 && ((s.mode == 4 && k == 2304) || (s.mode == 5 && k == 1152)) { return s }
                 return nil
             }
+            let packedUp = packedScaleBank(
+                gateUp, n: gateUp.outputs, k: hidden, needGru1: true, sc5: gateUpSc5, mxSc3: gateUpMxSc3)
+            let packedDown = packedScaleBank(
+                down, n: hidden, k: intermediate, needGru1: false, sc5: downSc5, mxSc3: downMxSc3)
+            let shareX = expertShareX && x.dtype == .bfloat16 && intermediate % 32 == 0
+                && expertSK(intermediate) == 8 && packedUp != nil && packedDown != nil
+            let activationWidth = shareX ? ((intermediate + 255) / 256) * 256 : intermediate
             let activated: MLXArray
-            if let ps = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true) {
+            if let ps = packedUp {
                 let isMx = ps.mode >= 4
                 let actTable = expertActTable && x.dtype == .bfloat16
                     && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
@@ -3193,27 +3267,26 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     kernel: (isMx ? 80 : 78) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
                         + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
-                        + (actTable ? 400_000 : 0) + 1_000_000 * upThreads,
+                        + (actTable ? 400_000 : 0) + (shareX ? 800_000 : 0) + 1_000_000 * upThreads,
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
                 let upLaunch = launches.launch(upKey) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
-                         ("ACT_TABLE", actTable)]
+                         ("ACT_TABLE", actTable), ("SHAREX", shareX)]
                         + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
                     return (isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel).prepare(
                         template: template(
                             gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
                         grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
                         threadGroup: (upThreads, 1, 1),
-                        outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
+                        outputShapes: [[pairs, activationWidth]], outputDTypes: [x.dtype])
                 }
                 let pIn = expertRoutingInputs(
                     isMx ? [gateUp.weight, ps.packed, gateUp.scales!]
                         : [gateUp.weight, ps.packed, gateUp.scales!, gateUp.globalScale ?? constants.one])
                 activated = upLaunch(
                     [x] + groupRouting + pIn
-                        + [actTable ? Inkling2MoEPrefill.constants.activationFactors(gateCap, upCap)
-                            : constants.caps(gateCap, upCap)])[0]
+                        + [constants.caps(gateCap, upCap, table: actTable)])[0]
             } else {
                 let upForm = sharedForm(for: gateUp)
                 let upKey = LaunchKey(
@@ -3240,7 +3313,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 activated = upLaunch(
                     [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
             }
-            if let ps = packedScaleBank(down, n: hidden, k: intermediate, needGru1: false) {
+            if let ps = packedDown {
                 let isMx = ps.mode >= 4
                 let pf = isMx ? expertMxSc3DownPrefetch : expertSc5DownPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
@@ -3248,11 +3321,12 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     kernel: (isMx ? 81 : 79) + flags, dtype: x.dtype, weightType: down.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
                         + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
-                        + 1_000_000 * downThreads,
+                        + (shareX ? 800_000 : 0) + 1_000_000 * downThreads,
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
                 let downLaunch = launches.launch(downKey) {
                     let extra: [(String, any KernelTemplateArg)] =
-                        [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit)]
+                        [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf),
+                         ("ALL_FIT", ps.allFit), ("SHAREX", shareX)]
                         + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
                     return (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel).prepare(
                         template: template(
@@ -3294,7 +3368,9 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         // group the pairs once (`plan`) for both projections. Same bits either way.
         let planned = pairs > planThreshold
         var routing: [MLXArray] = [idx]
-        if planned {
+        if planned, let plan = fusedPlan {
+            routing = [plan.items, plan.order]
+        } else if planned {
             let planThreads = min(1024, (experts * max(1, 1024 / experts) + 31) / 32 * 32)
             let planKey = LaunchKey(kernel: 3, dtype: .uint32, a: experts, b: topK, c: rows)
             let planLaunch = launches.launch(planKey) {
@@ -4172,115 +4248,89 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     nonisolated(unsafe) static var fusedRouterRank =
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_RANK"] ?? "") ?? 1
 
-    /// Arrival counters of the fused router, one workspace per (router module,
-    /// MLX stream), passed as a mutable input: MLX orders the launches that
-    /// share it on one stream (a barrier within a command buffer, a fence
-    /// across command buffers), and launches on other streams (other engines)
-    /// use other workspaces, so no two launches ever count on the same words at
-    /// once. Two slots alternate per launch; the last threadgroup clears both,
-    /// so a launch that never finished is cleared by the next one that does.
-    /// No fill dispatch per launch.
-    private final class RouterWorkspaces: @unchecked Sendable {
+    /// Mutable counters are isolated by submitting thread, router and stream.
+    /// The last threadgroup clears both slots, so one aborted launch cannot poison the next.
+    private final class RouterWorkspaces {
         private struct Key: Hashable {
             let router: ObjectIdentifier
             let stream: ObjectIdentifier
         }
-        private struct Entry {
-            let counters: MLXArray
-            var launches: UInt64
-            // Held so the stream's identity is not reused while its entry lives.
-            let stream: MLX.Stream
+
+        private final class Entry {
+            weak var router: Inkling2Router?
+            weak var stream: MLX.Stream?
+            let counters = MLXArray([UInt32](repeating: 0, count: 8))
+            var slot = 0
+
+            init(router: Inkling2Router, stream: MLX.Stream) {
+                self.router = router
+                self.stream = stream
+                eval(counters)
+            }
+
+            func next() -> (counters: MLXArray, slot: Int) {
+                slot ^= 1
+                return (counters, slot)
+            }
         }
-        private let lock = NSLock()
+
         private var entries: [Key: Entry] = [:]
 
         func next(_ router: Inkling2Router, stream: MLX.Stream) -> (counters: MLXArray, slot: Int) {
             let key = Key(router: ObjectIdentifier(router), stream: ObjectIdentifier(stream))
-            let (counters, slot, fresh): (MLXArray, Int, Bool) = lock.withLock {
-                // Bounded: a workspace in use stays alive in its graph.
-                if entries.count > 4096, entries[key] == nil { entries.removeAll() }
-                if var entry = entries[key] {
-                    entry.launches &+= 1
-                    entries[key] = entry
-                    return (entry.counters, Int(entry.launches & 1), false)
-                }
-                let c = MLXArray([UInt32](repeating: 0, count: 8))
-                entries[key] = Entry(counters: c, launches: 1, stream: stream)
-                return (c, 1, true)
+            if let entry = entries[key], entry.router === router, entry.stream === stream {
+                return entry.next()
             }
-            if fresh { eval(counters) }
-            return (counters, slot)
+            if entries.count >= 4096 { entries.removeAll(keepingCapacity: true) }
+            let entry = Entry(router: router, stream: stream)
+            entries[key] = entry
+            return entry.next()
         }
     }
-
-    private static let routerWorkspaces = RouterWorkspaces()
 
     static func expertSlots(experts: Int, pairs: Int) -> Int {
         min(experts, pairs) + (pairs - 1) / pairsPerChunk
     }
 
-    /// Weak-keyed cache passing fused `(items, order)` plans produced by
-    /// `routerFusedMultiRow` straight to `expertsUpDown` without changing
-    /// layer call signatures or launching `planKernel`.
-    private final class FusedPlans: @unchecked Sendable {
-        private struct Entry {
-            weak var indices: MLXArray?
-            let items: MLXArray
-            let order: MLXArray
-            let experts: Int
-            let topK: Int
-            let rows: Int
-            let slots: Int
-        }
-        private let lock = NSLock()
-        private var entries: [ObjectIdentifier: Entry] = [:]
-
-        func store(
-            indices: MLXArray, items: MLXArray, order: MLXArray,
-            experts: Int, topK: Int, rows: Int, slots: Int
-        ) {
-            let id = ObjectIdentifier(indices)
-            lock.withLock {
-                if entries.count >= 256 {
-                    entries = entries.filter { $0.value.indices != nil }
-                    if entries.count >= 256 { entries.removeAll(keepingCapacity: true) }
-                }
-                entries[id] = Entry(
-                    indices: indices, items: items, order: order,
-                    experts: experts, topK: topK, rows: rows, slots: slots)
-            }
-        }
-
-        func lookup(indices: MLXArray, experts: Int, topK: Int, rows: Int, slots: Int)
-            -> [MLXArray]?
-        {
-            let id = ObjectIdentifier(indices)
-            return lock.withLock {
-                guard let e = entries[id], e.indices === indices,
-                    e.experts == experts, e.topK == topK, e.rows == rows, e.slots == slots
-                else { return nil }
-                return [e.items, e.order]
-            }
-        }
+    /// The indices own the fused plan for the lifetime of the router result.
+    private struct FusedPlan {
+        let items: MLXArray
+        let order: MLXArray
+        let experts: Int
+        let topK: Int
+        let rows: Int
+        let slots: Int
+        let liveRows: MLXArray
     }
 
-    private static let fusedPlans = FusedPlans()
+    nonisolated(unsafe) private static var fusedPlanKey: UInt8 = 0
+
+    private static func lookupFusedPlan(indices: MLXArray, experts: Int, topK: Int, rows: Int, slots: Int)
+        -> (items: MLXArray, order: MLXArray)?
+    {
+        guard let plan = objc_getAssociatedObject(indices, &fusedPlanKey) as? FusedPlan,
+            plan.experts == experts, plan.topK == topK, plan.rows == rows, plan.slots == slots,
+            plan.liveRows === liveRowsScalar()
+        else { return nil }
+        return (plan.items, plan.order)
+    }
 
     static func nextRouterWorkspace(_ router: Inkling2Router) -> (counters: MLXArray, slot: Int) {
-        routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+        ExpertThreadCache.current.routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
     }
 
     static func storeFusedPlan(
         indices: MLXArray, items: MLXArray, order: MLXArray,
         experts: Int, topK: Int, rows: Int, slots: Int
     ) {
-        fusedPlans.store(
-            indices: indices, items: items, order: order,
-            experts: experts, topK: topK, rows: rows, slots: slots)
+        let plan = FusedPlan(
+            items: items, order: order, experts: experts, topK: topK, rows: rows, slots: slots,
+            liveRows: liveRowsScalar())
+        objc_setAssociatedObject(indices, &fusedPlanKey, plan, .OBJC_ASSOCIATION_RETAIN)
     }
 
     static func routerParamsArray(_ scale: Float) -> MLXArray {
-        constants.routeParams(scale)
+        ExpertThreadCache.current.routeParams(scale)
     }
 
     /// The fused one-launch router of one row (`routerFusedKernel`), or nil
@@ -4292,15 +4342,16 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         let sk = segmentedSplitK(k, outputs: experts)
         let exact = x.dtype == w.dtype && (x.dtype == .bfloat16 || x.dtype == .float16)
         let niter = sk > 0 ? k / (32 * sk) : 0
+        let cache = ExpertThreadCache.current
         if narrowOperands && sk == 8 && experts == 128 && k % 256 == 0
             && niter >= 1 && niter <= 9 && topK <= 32 && exact
         {
-            let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+            let (counters, slot) = cache.routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
             var key = LaunchKey(
                 kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
             key.d = 1 + 16 + 100 * slot
             key.e = 1
-            let launch = launches.launch(key) {
+            let launch = cache.launches.launch(key) {
                 routerFusedMultiKernel.prepare(
                     template: [
                         ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
@@ -4312,7 +4363,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     outputDTypes: [.uint32, .float32, .float32, .float32, .int32, .int32])
             }
             let out = launch(expertRoutingInputs([
-                x, w, router.bias.asType(.float32), constants.routeParams(router.routeScale),
+                x, w, router.bias.asType(.float32), cache.routeParams(router.routeScale),
                 counters,
             ]))
             return (out[0], out[1], out[2])
@@ -4325,12 +4376,12 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             experts >= topK, experts >= 32, experts <= 256, bytes <= 28 * 1024
         else { return nil }
         let threads = max(128, (experts + 31) / 32 * 32)
-        let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+        let (counters, slot) = cache.routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
         let rank = fusedRouterRank != 0
         var key = LaunchKey(
             kernel: 52, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
         key.d = (rank ? 1 : 0) + 2 * opg + 100 * slot
-        let launch = launches.launch(key) {
+        let launch = cache.launches.launch(key) {
             routerFusedKernel.prepare(
                 template: [
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
@@ -4342,7 +4393,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 outputDTypes: [.uint32, .float32, .float32, .float32])
         }
         let out = launch([
-            x, w, router.bias.asType(.float32), constants.routeParams(router.routeScale), counters,
+            x, w, router.bias.asType(.float32), cache.routeParams(router.routeScale), counters,
         ])
         return (out[0], out[1], out[2])
     }
@@ -4368,7 +4419,8 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             experts % opg == 0, experts >= topK, experts >= 32, experts <= 256
         else { return nil }
         let threads = mmaBurst ? 256 : max(128, (experts + 31) / 32 * 32)
-        let (counters, slot) = routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
+        let cache = ExpertThreadCache.current
+        let (counters, slot) = cache.routerWorkspaces.next(router, stream: MLX.Stream.defaultStream)
         let pairs = rows * topK
         let planOn = pairs <= pairsPerChunk
         let slots = expertSlots(experts: experts, pairs: pairs)
@@ -4376,7 +4428,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             kernel: 56, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
         key.d = (mmaBurst ? 1 : 0) + 2 * opg + 100 * slot
         key.e = rows
-        let launch = launches.launch(key) {
+        let launch = cache.launches.launch(key) {
             routerFusedMultiKernel.prepare(
                 template: [
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
@@ -4391,11 +4443,11 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 outputDTypes: [.uint32, .float32, .float32, .float32, .int32, .int32])
         }
         var routerInputs: [MLXArray] = [x, w, router.bias.asType(.float32)]
-        routerInputs.append(constants.routeParams(router.routeScale))
+        routerInputs.append(cache.routeParams(router.routeScale))
         routerInputs.append(counters)
         let out = launch(expertRoutingInputs(routerInputs))
         if planOn {
-            fusedPlans.store(
+            storeFusedPlan(
                 indices: out[0], items: out[4], order: out[5],
                 experts: experts, topK: topK, rows: rows, slots: slots)
         }
@@ -4417,9 +4469,10 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         guard gemvSite("router"), x.ndim == 2, x.dim(0) == 1, x.dim(1) == k, x.dtype == w.dtype,
             opt != .float32, k % 32 == 0, experts * sk <= 1024, experts >= topK
         else { return nil }
+        let cache = ExpertThreadCache.current
         let key = LaunchKey(kernel: 42, dtype: x.dtype, weightType: opt, a: experts, b: topK, c: k)
         let threads = (experts * sk + 31) / 32 * 32
-        let launch = launches.launch(key) {
+        let launch = cache.launches.launch(key) {
             routerSelectKernel.prepare(
                 template: [
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("OPT", opt),
@@ -4430,7 +4483,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 outputDTypes: [.uint32, .float32, .float32])
         }
         let out = launch([
-            x, w, router.bias.asType(.float32), constants.routeParams(router.routeScale),
+            x, w, router.bias.asType(.float32), cache.routeParams(router.routeScale),
         ])
         return (out[0], out[1], out[2])
     }
@@ -4506,8 +4559,9 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     static func select(_ router: Inkling2Router, logits: MLXArray) -> (MLXArray, MLXArray, MLXArray)
     {
         let (rows, experts, topK) = (logits.dim(0), router.weight.dim(0), router.topK)
+        let cache = ExpertThreadCache.current
         let key = LaunchKey(kernel: 9, dtype: .float32, a: experts, b: topK, c: rows)
-        let launch = launches.launch(key) {
+        let launch = cache.launches.launch(key) {
             selectKernel.prepare(
                 template: [("E", experts), ("TOPK", topK)], grid: (32 * rows, 1, 1),
                 threadGroup: (32, 1, 1),
@@ -4515,7 +4569,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 outputDTypes: [.uint32, .float32, .float32])
         }
         let out = launch([
-            logits, router.bias.asType(.float32), constants.routeParams(router.routeScale),
+            logits, router.bias.asType(.float32), cache.routeParams(router.routeScale),
         ])
         return (out[0], out[1], out[2])
     }

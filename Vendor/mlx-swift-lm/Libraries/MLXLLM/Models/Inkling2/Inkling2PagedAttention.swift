@@ -374,7 +374,13 @@ public enum Inkling2PagedAttention {
         private var counters: MLXArray?
         private var states: MLXArray?
 
-        func buffers(counters needCounters: Int, states needStates: Int) -> (MLXArray, MLXArray) {
+        func buffers(counters: Int, states: Int) -> (MLXArray, MLXArray) {
+            LocalCache.current.workspace(self, counters: counters, states: states)
+        }
+
+        fileprivate func sharedBuffers(counters needCounters: Int, states needStates: Int)
+            -> (MLXArray, MLXArray)
+        {
             lock.withLockUnchecked {
                 if let c = counters, c.size >= needCounters, let w = states, w.size >= needStates {
                     return (c, w)
@@ -780,7 +786,7 @@ public enum Inkling2PagedAttention {
                 preconditionFailure("1 segments exceed one dispatch")
             }
             let off = Int64(seg.dim(1) * kvHeads * pageSize * headDim)
-            let offArr = segmentOffsets.singleArray(off, bindings: bindings)
+            let offArr = LocalCache.current.segmentOffset(.single(off, bindings))
             if bindings == 2 { return ([seg, seg, offArr], 2) }
             var padded = [MLXArray](repeating: seg, count: bindings + 1)
             padded[bindings] = offArr
@@ -801,7 +807,7 @@ public enum Inkling2PagedAttention {
         let padded = segments + Array(repeating: segments[0], count: bindings - segments.count)
         offsets += Array(repeating: offsets[0], count: bindings - segments.count)
         offsets += Array(repeating: 0, count: max(0, 8 - offsets.count))
-        return (padded + [segmentOffsets.array(offsets)], bindings)
+        return (padded + [LocalCache.current.segmentOffset(.multiple(offsets))], bindings)
     }
 
     /// A bucketed call: one split dispatch per bucket (each (row, partition)
@@ -1464,30 +1470,85 @@ public enum Inkling2PagedAttention {
 
     /// Prepared launches: the template, grid and outputs of a call shape are
     /// bound once, so a call only passes its inputs.
-    final class LaunchCache: @unchecked Sendable {
-        private let lock = OSAllocatedUnfairLock()
+    private final class LocalCache {
+        enum OffsetKey: Hashable {
+            case single(Int64, Int)
+            case multiple([Int64])
+        }
+
+        private final class WeakOffset {
+            weak var value: MLXArray?
+            init(_ value: MLXArray) { self.value = value }
+        }
+
+        private final class Workspace {
+            weak var owner: FusedWorkspace?
+            weak var counters: MLXArray?
+            weak var states: MLXArray?
+
+            init(owner: FusedWorkspace, counters: MLXArray, states: MLXArray) {
+                self.owner = owner
+                self.counters = counters
+                self.states = states
+            }
+        }
+
+        private static let threadKey = "darkbloom.inkling2.pagedAttention"
         private var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
-        /// Shapes grow with batch composition and context; start over rather
-        /// than keep every one.
-        static let capacity = 4096
+        private var offsets: [OffsetKey: WeakOffset] = [:]
+        private var workspaces: [ObjectIdentifier: Workspace] = [:]
+
+        static var current: LocalCache {
+            let dictionary = Thread.current.threadDictionary
+            if let cache = dictionary[threadKey] as? LocalCache { return cache }
+            let cache = LocalCache()
+            dictionary[threadKey] = cache
+            return cache
+        }
 
         func launch(
             _ key: LaunchKey,
             _ prepare: (MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch
         ) -> MLXFast.MLXFastKernel.Launch {
-            if let made = lock.withLock({ launches[key] }) {
-                return made
-            }
+            if let made = launches[key] { return made }
+            if launches.count >= 4096 { launches.removeAll(keepingCapacity: true) }
             let made = prepare(kernels.kernel(key.pass, key.variant))
-            lock.withLock {
-                if launches.count >= Self.capacity { launches.removeAll(keepingCapacity: true) }
-                launches[key] = made
-            }
+            launches[key] = made
             return made
+        }
+
+        func segmentOffset(_ key: OffsetKey) -> MLXArray {
+            if let hit = offsets[key]?.value { return hit }
+            let array: MLXArray
+            switch key {
+            case .single(let offset, let bindings):
+                array = segmentOffsets.singleArray(offset, bindings: bindings)
+            case .multiple(let values):
+                array = segmentOffsets.array(values)
+            }
+            if offsets.count >= 128 { offsets.removeAll(keepingCapacity: true) }
+            offsets[key] = WeakOffset(array)
+            return array
+        }
+
+        func workspace(
+            _ owner: FusedWorkspace, counters neededCounters: Int, states neededStates: Int
+        ) -> (MLXArray, MLXArray) {
+            let id = ObjectIdentifier(owner)
+            if let cached = workspaces[id], cached.owner === owner,
+                let counters = cached.counters, counters.size >= neededCounters,
+                let states = cached.states, states.size >= neededStates
+            {
+                return (counters, states)
+            }
+            let (counters, states) = owner.sharedBuffers(counters: neededCounters, states: neededStates)
+            if workspaces.count >= 32 { workspaces.removeAll(keepingCapacity: true) }
+            workspaces[id] = Workspace(owner: owner, counters: counters, states: states)
+            return (counters, states)
         }
     }
 
-    static let launches = LaunchCache()
+    private static var launches: LocalCache { LocalCache.current }
 
     /// Device copies of segment value offsets: a pool's segments keep their
     /// sizes, so calls reuse a handful of these.

@@ -1909,6 +1909,34 @@ public enum Inkling2BytesProjection {
         }
     }
 
+    private final class LocalLaunchCache {
+        enum Key: Hashable {
+            case segmented(LaunchKey, sizes: [Int], inputIndices: [Int], outType: DType)
+            case postAttention(LaunchKey)
+        }
+
+        private static let threadKey = "darkbloom.inkling2.bytesProjectionLaunches"
+        private var launches: [Key: MLXFast.MLXFastKernel.Launch] = [:]
+
+        static var current: LocalLaunchCache {
+            let dictionary = Thread.current.threadDictionary
+            if let cache = dictionary[threadKey] as? LocalLaunchCache { return cache }
+            let cache = LocalLaunchCache()
+            dictionary[threadKey] = cache
+            return cache
+        }
+
+        func launch(_ key: Key, _ make: () -> MLXFast.MLXFastKernel.Launch)
+            -> MLXFast.MLXFastKernel.Launch
+        {
+            if let cached = launches[key] { return cached }
+            if launches.count >= 2048 { launches.removeAll(keepingCapacity: true) }
+            let created = make()
+            launches[key] = created
+            return created
+        }
+    }
+
     private final class Constants: @unchecked Sendable {
         private let lock = NSLock()
         private var dummies: [DType: MLXArray] = [:]
@@ -1988,6 +2016,25 @@ public enum Inkling2BytesProjection {
             let built = try? Inkling2BytesRows(w, buildTile: buildTile)
             codes[id] = (w, built)
             return built
+        }
+    }
+
+    static func cachedBank(for weights: [MLXArray]) -> Inkling2BytesRows? {
+        let key = weights.map(ObjectIdentifier.init)
+        return lock.withLock { banks[key]?.1 }
+    }
+
+    static func cachedBank(for weight: MLXArray) -> Inkling2BytesRows? {
+        cachedBank(for: [weight])
+    }
+
+    static func invalidate(weights: [MLXArray]) {
+        guard !weights.isEmpty else { return }
+        let ids = Set(weights.map(ObjectIdentifier.init))
+        lock.withLock {
+            for id in ids { codes.removeValue(forKey: id) }
+            let matching = banks.keys.filter { $0.contains(where: ids.contains) }
+            for key in matching { banks.removeValue(forKey: key) }
         }
     }
 
@@ -2111,29 +2158,54 @@ public enum Inkling2BytesProjection {
     static func segmentedProduct(
         _ inputs: [MLXArray], _ segments: [Inkling2Kernels.Segment], outType: DType
     ) -> MLXArray? {
-        guard active, Inkling2Kernels.narrowOperands,
-            let x0 = inputs.first, x0.ndim == 2, x0.dtype == .bfloat16,
-            !segments.isEmpty, segments.count <= 8, inputs.count <= 3
+        guard active, Inkling2Kernels.narrowOperands, (1 ... 8).contains(segments.count),
+            let x0 = inputs.first, x0.ndim == 2
         else { return nil }
-        let (rows, k) = (x0.dim(0), x0.dim(1))
-        guard (1 ... maxRows).contains(rows), k % 32 == 0, k >= 32,
-            inputs.allSatisfy({ $0.shape == x0.shape && $0.dtype == .bfloat16 }),
-            segments.allSatisfy({
-                $0.weight.ndim == 2 && $0.weight.dim(1) == k && $0.weight.dtype == .bfloat16
-                    && $0.input < inputs.count && $0.weight.dim(0) > 0
-            })
-        else { return nil }
+        let columns = x0.dim(1)
+        guard segments.allSatisfy({
+            $0.weight.ndim == 2 && $0.weight.dim(1) == columns && $0.weight.dtype == .bfloat16
+        }) else { return nil }
         let sizes = segments.map { $0.weight.dim(0) }
         let total = sizes.reduce(0, +)
-        guard total * k >= minimumSegmentedElements else { return nil }
-        let weights = segments.map(\.weight)
-        let wantPreSizes = (segPreEnabled && tileEnabled && total >= 4096) ? sizes : nil
-        guard let bank = codedBank(weights, preSizes: wantPreSizes) else { return nil }
+        return segmentedProduct(
+            columns: columns, total: total, sizes: sizes, inputIndices: segments.map(\.input),
+            inputs: inputs, outType: outType
+        ) {
+            let preSizes = segPreEnabled && tileEnabled && total >= 4096 ? sizes : nil
+            return codedBank(segments.map(\.weight), preSizes: preSizes)
+        }
+    }
+
+    static func segmentedProductPrepared(
+        bank: Inkling2BytesRows, segments sizes: [Int], inputIndices: [Int],
+        inputs: [MLXArray], outType: DType
+    ) -> MLXArray? {
+        segmentedProduct(
+            columns: bank.columns, total: bank.rows, sizes: sizes, inputIndices: inputIndices,
+            inputs: inputs, outType: outType
+        ) { bank }
+    }
+
+    private static func segmentedProduct(
+        columns: Int, total: Int, sizes: [Int], inputIndices: [Int],
+        inputs: [MLXArray], outType: DType, resolveBank: () -> Inkling2BytesRows?
+    ) -> MLXArray? {
+        guard active, Inkling2Kernels.narrowOperands,
+            let x0 = inputs.first, x0.ndim == 2, x0.dtype == .bfloat16, inputs.count <= 3,
+            (1 ... 8).contains(sizes.count), sizes.count == inputIndices.count,
+            inputIndices.allSatisfy({ inputs.indices.contains($0) }),
+            sizes.allSatisfy({ $0 > 0 && $0 <= total }), sizes.reduce(0, +) == total
+        else { return nil }
+        let (rows, k) = (x0.dim(0), x0.dim(1))
+        guard (1 ... maxRows).contains(rows), k == columns, k % 32 == 0, k >= 32,
+            total * k >= minimumSegmentedElements,
+            inputs.allSatisfy({ $0.shape == x0.shape && $0.dtype == .bfloat16 })
+        else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: total)
         let opt = Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true)
         guard opt == .bfloat16 else { return nil }
-        let sizesHash = sizes.enumerated().reduce(0) { $0 &* 131 &+ $1.element &* 7 &+ $1.offset }
-        let sourcesHash = segments.reduce(0) { $0 * 4 + $1.input }
+        guard let bank = resolveBank() else { return nil }
+        let launchCache = LocalLaunchCache.current
         let xs = (0 ..< 3).map { $0 < inputs.count ? inputs[$0] : x0 }
         let bankArrays = [bank.packed, bank.escapes, bank.rowOffsets]
 
@@ -2149,16 +2221,18 @@ public enum Inkling2BytesProjection {
                 ? Inkling2Kernels.smallGemvThreadgroup : 256
             let key = LaunchKey(
                 kind: 1, k: k, rows: rows, total: total, base: bank.base, sk: sk,
-                sizesHash: sizesHash, sourcesHash: sourcesHash,
-                flags: (outType == .float32 ? 1 : 0) + (tg << 2) + (segments.count << 12))
-            let launch = launches.launch(key) {
+                sizesHash: 0, sourcesHash: 0,
+                flags: tg)
+            let launch = launchCache.launch(
+                .segmented(key, sizes: sizes, inputIndices: inputIndices, outType: outType)
+            ) {
                 var template: [(String, any KernelTemplateArg)] = [
                     ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
-                    ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
+                    ("NSEG", sizes.count), ("NTOT", total), ("BASE", bank.base),
                 ]
                 for i in 0 ..< 8 {
                     template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
-                    template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
+                    template.append(("X\(i)", i < sizes.count ? inputIndices[i] : 0))
                 }
                 return Inkling2BytesRows.segmentedGemvKernel.prepare(
                     template: template, grid: ((threads + tg - 1) / tg * tg, 1, 1),
@@ -2176,17 +2250,19 @@ public enum Inkling2BytesProjection {
             let tiles = bank.preTileCount
             let key = LaunchKey(
                 kind: 7, k: k, rows: rows, total: total, base: bank.base, sk: sk,
-                sizesHash: sizesHash, sourcesHash: sourcesHash,
-                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (segments.count << 12))
-            let launch = launches.launch(key) {
+                sizesHash: 0, sourcesHash: 0,
+                flags: shuf ? 1 : 0)
+            let launch = launchCache.launch(
+                .segmented(key, sizes: sizes, inputIndices: inputIndices, outType: outType)
+            ) {
                 var template: [(String, any KernelTemplateArg)] = [
                     ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
-                    ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
+                    ("NSEG", sizes.count), ("NTOT", total), ("BASE", bank.base),
                     ("SHUF", shuf),
                 ]
                 for i in 0 ..< 8 {
                     template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
-                    template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
+                    template.append(("X\(i)", i < sizes.count ? inputIndices[i] : 0))
                 }
                 return Inkling2BytesRows.segmentedPreKernel.prepare(
                     template: template, grid: (tiles * 32 * sk, 1, 1),
@@ -2205,18 +2281,19 @@ public enum Inkling2BytesProjection {
         let tiles = sizes.map { ($0 + 8 * nr - 1) / (8 * nr) }.reduce(0, +)
         let key = LaunchKey(
             kind: 2, k: k, rows: rows, total: total, base: bank.base, sk: sk,
-            sizesHash: sizesHash, sourcesHash: sourcesHash,
-            flags: (outType == .float32 ? 1 : 0) + (nr << 1) + (shuf ? 16 : 0)
-                + (useTile ? 32 : 0) + (segments.count << 12))
-        let launch = launches.launch(key) {
+            sizesHash: 0, sourcesHash: 0,
+            flags: nr | (shuf ? 4 : 0) | (useTile ? 8 : 0))
+        let launch = launchCache.launch(
+            .segmented(key, sizes: sizes, inputIndices: inputIndices, outType: outType)
+        ) {
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
-                ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
+                ("NSEG", sizes.count), ("NTOT", total), ("BASE", bank.base),
                 ("NR", nr), ("SHUF", shuf), ("TILE", useTile),
             ]
             for i in 0 ..< 8 {
                 template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
-                template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
+                template.append(("X\(i)", i < sizes.count ? inputIndices[i] : 0))
             }
             return Inkling2BytesRows.segmentedKernel.prepare(
                 template: template, grid: (tiles * 32 * sk, 1, 1),
@@ -2283,27 +2360,37 @@ public enum Inkling2BytesProjection {
         rows: Int, k: Int, products: MLXArray, offset: Int, weight: MLXArray,
         convState: MLXArray, convWeight: MLXArray, hidden: MLXArray, tokens: Int
     ) -> Inkling2BytesRows? {
+        guard weight.ndim == 2, weight.dtype == .bfloat16,
+            supportsOProjPostAttnConv(
+                rows: rows, k: k, products: products, offset: offset,
+                weightRows: weight.dim(0), weightColumns: weight.dim(1),
+                convState: convState, convWeight: convWeight, hidden: hidden, tokens: tokens)
+        else { return nil }
+        return codedBank([weight])
+    }
+
+    static func supportsOProjPostAttnConv(
+        rows: Int, k: Int, products: MLXArray, offset: Int, weightRows n: Int, weightColumns columns: Int,
+        convState: MLXArray, convWeight: MLXArray, hidden: MLXArray, tokens: Int
+    ) -> Bool {
         guard oProjPostAttnActive, active, Inkling2Kernels.narrowOperands,
             products.ndim == 2, products.dtype == .bfloat16,
-            weight.ndim == 2, weight.dtype == .bfloat16,
             convState.ndim == 3, convState.dtype == .bfloat16, convState.dim(1) == 3,
             convWeight.dtype == .float32,
             hidden.ndim == 2, hidden.dtype == .bfloat16
-        else { return nil }
-        let n = weight.dim(0)
+        else { return false }
         let pntot = products.dim(1)
         guard (1 ... maxRows).contains(rows), products.dim(0) == rows,
             tokens >= 1, rows % tokens == 0,
             convState.dim(0) == rows / tokens, convState.dim(2) == n,
             convWeight.size == n * 4,
             hidden.dim(0) == rows, hidden.dim(1) == n,
-            weight.dim(1) == k, k % 32 == 0, k >= 32, n >= 8, n % 8 == 0,
-            offset >= 0, offset % 8 == 0, pntot % 8 == 0, offset + k <= pntot,
+            columns == k, k % 32 == 0, k >= 32, n >= 8, n % 8 == 0,
+            offset >= 0, offset % 8 == 0, pntot % 8 == 0, offset <= pntot - k,
             n * k >= minimumSegmentedElements
-        else { return nil }
+        else { return false }
         let opt = Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true)
-        guard opt == .bfloat16 else { return nil }
-        return codedBank([weight])
+        return opt == .bfloat16
     }
 
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
@@ -2327,14 +2414,59 @@ public enum Inkling2BytesProjection {
         forceNR: Int? = nil,
         pregated: Bool = false
     ) -> (residual: MLXArray, convState: MLXArray)? {
-        guard attended.ndim == 2, attended.dtype == .bfloat16,
-            let bank = oProjPostAttnConvBank(
-                rows: attended.dim(0), k: attended.dim(1), products: products, offset: offset,
-                weight: weight, convState: convState, convWeight: convWeight, hidden: hidden,
-                tokens: tokens)
-        else { return nil }
+        guard weight.ndim == 2, weight.dtype == .bfloat16 else { return nil }
+        return oProjPostAttnConv(
+            attended: attended, products: products, offset: offset,
+            weightRows: weight.dim(0), weightColumns: weight.dim(1),
+            convState: convState, convWeight: convWeight, hidden: hidden,
+            tokens: tokens, tokensParams: tokensParams, boundary: boundary, capture: capture,
+            referenceRounding: referenceRounding, allowLiveRowsSkip: allowLiveRowsSkip,
+            forceNR: forceNR, pregated: pregated
+        ) { codedBank([weight]) }
+    }
+
+    static func oProjPostAttnConvPrepared(
+        bank: Inkling2BytesRows,
+        attended: MLXArray,
+        products: MLXArray,
+        offset: Int,
+        convState: MLXArray,
+        convWeight: MLXArray,
+        hidden: MLXArray,
+        tokens: Int,
+        tokensParams: MLXArray,
+        boundary: Bool,
+        capture: Bool,
+        referenceRounding: Bool,
+        allowLiveRowsSkip: Bool = true,
+        forceNR: Int? = nil,
+        pregated: Bool = false
+    ) -> (residual: MLXArray, convState: MLXArray)? {
+        oProjPostAttnConv(
+            attended: attended, products: products, offset: offset,
+            weightRows: bank.rows, weightColumns: bank.columns,
+            convState: convState, convWeight: convWeight, hidden: hidden,
+            tokens: tokens, tokensParams: tokensParams, boundary: boundary, capture: capture,
+            referenceRounding: referenceRounding, allowLiveRowsSkip: allowLiveRowsSkip,
+            forceNR: forceNR, pregated: pregated
+        ) { bank }
+    }
+
+    private static func oProjPostAttnConv(
+        attended: MLXArray, products: MLXArray, offset: Int, weightRows n: Int, weightColumns: Int,
+        convState: MLXArray, convWeight: MLXArray, hidden: MLXArray, tokens: Int,
+        tokensParams: MLXArray, boundary: Bool, capture: Bool, referenceRounding: Bool,
+        allowLiveRowsSkip: Bool, forceNR: Int?, pregated: Bool,
+        resolveBank: () -> Inkling2BytesRows?
+    ) -> (residual: MLXArray, convState: MLXArray)? {
+        guard attended.ndim == 2, attended.dtype == .bfloat16 else { return nil }
         let (rows, k) = (attended.dim(0), attended.dim(1))
-        let n = weight.dim(0)
+        guard supportsOProjPostAttnConv(
+            rows: rows, k: k, products: products, offset: offset,
+            weightRows: n, weightColumns: weightColumns,
+            convState: convState, convWeight: convWeight, hidden: hidden, tokens: tokens),
+            let bank = resolveBank()
+        else { return nil }
         let pntot = products.dim(1)
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
         let reqNR = forceNR ?? oProjPostAttnNR
@@ -2355,7 +2487,7 @@ public enum Inkling2BytesProjection {
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
         let outStateRows = capture ? rows : rows / tokens
-        let launch = launches.launch(key) {
+        let launch = LocalLaunchCache.current.launch(.postAttention(key)) {
             Inkling2BytesRows.oProjPostAttnConvKernel.prepare(
                 template: [
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),

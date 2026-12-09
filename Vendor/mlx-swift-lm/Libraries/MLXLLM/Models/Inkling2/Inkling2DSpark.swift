@@ -555,26 +555,34 @@ public final class Inkling2DSparkModel: Module {
 
     private struct LaunchKey: Hashable { let kind, a, b, c, d: Int }
 
-    private final class LaunchCache: @unchecked Sendable {
-        private let lock = NSLock()
+    private final class LaunchCache {
+        private static let threadKey = "darkbloom.inkling2.dsparkLaunches"
         private var cache: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+        static var current: LaunchCache {
+            let dictionary = Thread.current.threadDictionary
+            if let cache = dictionary[threadKey] as? LaunchCache { return cache }
+            let cache = LaunchCache()
+            dictionary[threadKey] = cache
+            return cache
+        }
+
         func launch(_ key: LaunchKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
-            lock.withLock {
-                if let hit = cache[key] { return hit }
-                if cache.count > 2048 { cache.removeAll() }
-                let built = make(); cache[key] = built; return built
-            }
+            if let hit = cache[key] { return hit }
+            if cache.count >= 2048 { cache.removeAll(keepingCapacity: true) }
+            let built = make()
+            cache[key] = built
+            return built
         }
     }
 
-    private static let launchCache = LaunchCache()
     nonisolated(unsafe) private static let dummyI32: MLXArray = { let a = MLXArray([Int32(0)]); eval(a); return a }()
     nonisolated(unsafe) private static let dummyF32: MLXArray = { let a = MLXArray([Float(1.0)]); eval(a); return a }()
     @inline(__always)
     private static func runCached(
         _ kind: Int, _ a: Int, _ b: Int, _ c: Int, _ d: Int, _ inputs: [MLXArray],
         _ make: () -> MLXFast.MLXFastKernel.Launch
-    ) -> [MLXArray] { launchCache.launch(LaunchKey(kind: kind, a: a, b: b, c: c, d: d), make)(inputs) }
+    ) -> [MLXArray] { LaunchCache.current.launch(LaunchKey(kind: kind, a: a, b: b, c: c, d: d), make)(inputs) }
 
     private static let metalHeader = """
         #include <metal_simdgroup_matrix>
