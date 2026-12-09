@@ -1042,6 +1042,40 @@ extension EngineLoopV2 {
                 finishReason = CBv2NonFiniteLogits.finishReason
             }
 
+            // Hand tokens to the stream before KV/drafter reconciliation when
+            // nothing below can alter what is emitted (no stop strings, no logprobs).
+            let emitFirst =
+                Self.mtpFinalEmitFirstEnabled && !hasStopStrings
+                && rec.request.sampling.topLogprobs == 0
+            if emitFirst {
+                let confirmedEarly = kept.count
+                mtp.recordRound(
+                    drafted: k, accepted: min(accepted, confirmedEarly), emitted: confirmedEarly,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmedEarly))
+                let endsWithStopToken = finishReason == .stop
+                let visibleTokens = outcome.constraintFailure == nil ? kept : Array(kept.dropLast())
+                let pushTokens = endsWithStopToken ? Array(visibleTokens.dropLast()) : visibleTokens
+                let allTokens = visibleTokens
+                let stream = stream(for: id)
+                stream?.reserveEmission()
+                let trackedLoop = nativeShutdownState == nil ? nil : self
+                enqueueDetokenization(owner: detokenizer) {
+                    let text = pushTokens.isEmpty ? "" : (detokenizer?.push(pushTokens) ?? "")
+                    let publish: () -> Void = {
+                        stream?.emit(
+                            .delta(text: text, tokens: allTokens, logprobs: nil),
+                            consumingReservation: true)
+                    }
+                    if let trackedLoop {
+                        _ = trackedLoop.nativeCommit(publish)
+                    } else {
+                        publish()
+                    }
+                }
+            }
+
             // Correct KV and scheduler state before any terminal release.
             let confirmed = kept.count
             round.committedVerifyTokenCount +=
@@ -1151,7 +1185,9 @@ extension EngineLoopV2 {
                 }
                 return (true, entries)
             }
-            if hasStopStrings {
+            if emitFirst {
+                // already emitted above
+            } else if hasStopStrings {
                 // A grammar-failing token is never emitted (ordinary decode
                 // finishes with the error before emitting it).
                 let visibleTokens = keptFailingToken ? Array(kept.dropLast()) : kept
@@ -1202,11 +1238,13 @@ extension EngineLoopV2 {
                 decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
             }
             // engine-local: per-round audit record (benchmark free-run audit)
-            mtp.recordRound(
-                drafted: k, accepted: observedAccepted, emitted: confirmed,
-                audit: CBv2MTPRoundAuditRecord(
-                    requestID: id.raw, drafted: k,
-                    accepted: accepted, committed: confirmed))
+            if !emitFirst {
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+            }
             let rejectionObserved = accepted < k && confirmed > accepted
             let acceptanceTruncated =
                 !rejectionObserved && confirmed <= accepted && confirmed < k
