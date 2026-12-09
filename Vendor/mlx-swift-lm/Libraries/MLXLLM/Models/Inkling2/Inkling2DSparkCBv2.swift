@@ -124,7 +124,7 @@ extension Inkling2DSparkDrafter {
             throw Inkling2DSparkError.target("drafter and target layer visits or width differ")
         }
         return Inkling2DSparkDrafter(
-            model: model, target: target,
+            model: model, target: target, maximumDraftTokens: Inkling2AdaptiveDepth.kmax,
             requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
             commitsAcceptedPrefixPerRow: true)
     }

@@ -13,12 +13,19 @@ enum Inkling2RowSkip {
         return parsed
     }
 
-    static let threshold1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T1") ?? 0.25
+    static let threshold1: Float =
+        Inkling2AdaptiveDepth.threshold(position: 1)
+        ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T1") ?? 0.25
     static let threshold2: Float =
-        parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T2")
+        Inkling2AdaptiveDepth.threshold(position: 2)
+        ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T2")
         ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_THRESHOLD") ?? 0.35
-    static let threshold3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T3") ?? 0.30
-    static let threshold4: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T4") ?? 0.30
+    static let threshold3: Float =
+        Inkling2AdaptiveDepth.threshold(position: 3)
+        ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T3") ?? 0.50
+    static let threshold4: Float =
+        Inkling2AdaptiveDepth.threshold(position: 4)
+        ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T4") ?? 0.50
     static let marginal1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M1") ?? 0.00
     static let marginal2: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M2") ?? 0.00
     static let marginal3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M3") ?? 0.00

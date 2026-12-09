@@ -343,7 +343,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         }
         self.identity = targetIdentity ?? ObjectIdentifier(target)
         let blockDrafts = model.configuration.draftTokens
-        self.draftLimit = min(max(maximumDraftTokens ?? blockDrafts, 1), blockDrafts)
+        self.draftLimit = min(
+            max(maximumDraftTokens ?? Inkling2AdaptiveDepth.explicitKmax ?? blockDrafts, 1),
+            blockDrafts)
         self.verificationMode = requiredVerificationMode
         self.perRowCommit = commitsAcceptedPrefixPerRow
         self.speculativeBatch = maximumSpeculativeBatch
@@ -574,6 +576,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         var speculation: Speculation?
         var rowCount: MLXArray?
         var siblingFlag: MLXArray?
+        var statsRowLimit: MLXArray?
 
         struct Speculation {
             let verifyDepth: Int
@@ -1220,6 +1223,12 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         // Rows 0 ..< n are the anchor and accepted drafts; the next seed
         // carries row n.
         if n > 0 { s.pending.append(committedTargetHidden) }
+        if Inkling2AdaptiveDepth.statsEnabled {
+            Inkling2AdaptiveDepth.record(
+                rowLimit: s.statsRowLimit, depth: s.stagedInputCount,
+                acceptedDrafts: confirmedInputTokens - 1)
+            s.statsRowLimit = nil
+        }
         s.committedInputCount += confirmedInputTokens
         clearRound(s)
     }
@@ -1544,7 +1553,9 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
         guard Inkling2RowSkip.enabled else { return nil }
-        return state(requestState).rowCount
+        let s = state(requestState)
+        if Inkling2AdaptiveDepth.statsEnabled { s.statsRowLimit = s.rowCount }
+        return s.rowCount
     }
 }
 
