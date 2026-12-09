@@ -779,6 +779,13 @@ extension EngineLoopV2 {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     /// `DARKBLOOM_INKLING2_PL_SKIP_DSPARK=0` keeps running DSpark on lookup hits (default on).
+    /// Emit a fast-path round's committed tokens at finalize instead of after the
+    /// next round is built (`DARKBLOOM_INKLING2_EARLY_EMIT`, default on).
+    static let mtpEarlyEmitEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EARLY_EMIT"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     static let mtpLookupSkipDSparkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SKIP_DSPARK"]?
             .lowercased()
