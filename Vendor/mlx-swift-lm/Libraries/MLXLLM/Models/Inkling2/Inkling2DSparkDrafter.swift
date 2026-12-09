@@ -234,6 +234,28 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                 warm.append(contentsOf: [selected.ids, selected.probability, selected.rowCount])
                                 if let sib = selected.siblingState { warm.append(sib) }
                             }
+                            if Inkling2SiblingVerify.enabled {
+                                let sib0 = model.draftWithRowSkipSibling(
+                                    base: listed[0 ..< 1], latent: latent, head: folded,
+                                    hiddenRow: hidden[0 ..< 1], shortlist: shortlist, step: 0,
+                                    previousProbability: Inkling2RowSkip.one,
+                                    previousRowCount: Inkling2RowSkip.five,
+                                    parameters: rowSkipParameters, altTokenIn: nil, altProbIn: nil,
+                                    sibParams: Inkling2SiblingVerify.params, appendPrev: [], gateStep: 0)
+                                let g1 = Inkling2RowSkip.gateDeadSteps ? 1 : 0
+                                let sib1 = model.draftWithRowSkipSibling(
+                                    base: listed[0 ..< 1], latent: latent, head: folded,
+                                    hiddenRow: hidden[0 ..< 1], shortlist: shortlist, step: 1,
+                                    previousProbability: sib0.probability,
+                                    previousRowCount: sib0.rowCount,
+                                    parameters: rowSkipParameters, altTokenIn: sib0.altOrSib,
+                                    altProbIn: sib0.altProb, sibParams: Inkling2SiblingVerify.params,
+                                    appendPrev: [sib0.ids], gateStep: g1)
+                                warm.append(contentsOf: [
+                                    sib0.ids, sib0.probability, sib0.rowCount, sib0.altOrSib, sib0.altProb,
+                                    sib1.ids, sib1.probability, sib1.rowCount, sib1.altOrSib, sib1.altProb,
+                                ])
+                            }
                         }
                     }
                     eval(warm)
@@ -305,8 +327,24 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                 var toEval = [fs.seedToken, fs.position, fs.markovFeat] + fs.metas
                                 if let bi = fs.blockInit { toEval.append(contentsOf: [bi.h, bi.residual]) }
                                 eval(toEval)
+                                if kWarm == 2 && Inkling2SiblingVerify.enabled {
+                                    let fsSib = model.fusedSpecPreambleAndContextKV(
+                                        targets: MLXArray.zeros([1, 3], dtype: .int32),
+                                        drafts: MLXArray.zeros([1, 2], dtype: .int32),
+                                        features: MLXArray.zeros([3, c.featureWidth], dtype: .bfloat16),
+                                        start: 0, slots: (0, 0, 0), kBufs: wk, vBufs: wv, depth: 2,
+                                        embedParams: ep, sibFlag: Inkling2SiblingVerify.zeroFlag)
+                                    var toEvalSib = [fsSib.seedToken, fsSib.position, fsSib.markovFeat] + fsSib.metas
+                                    if let bi = fsSib.blockInit { toEvalSib.append(contentsOf: [bi.h, bi.residual]) }
+                                    eval(toEvalSib)
+                                }
                             }
                         }
+                    }
+                    if Inkling2SiblingVerify.enabled {
+                        PagedSequenceKV.prewarmCopySlot(
+                            dtype: model.dtype, kvHeads: c.numKeyValueHeads,
+                            pageSize: CBv2PagedDefaults.pageSize, headDim: c.headDim)
                     }
                 }
             }
@@ -573,7 +611,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         /// usable once `confirmedAccepted` is set.
         var speculation: Speculation?
         var rowCount: MLXArray?
-        var siblingFlag: MLXArray?
+        var sibFlag: MLXArray?
 
         struct Speculation {
             let verifyDepth: Int
@@ -581,8 +619,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let startWritten: Int
             let ids: MLXArray
             let rowCount: MLXArray?
-            let siblingFlag: MLXArray?
-            let sibAware: Bool
+            let sibFlag: MLXArray?
             let projectedKV: [(keys: MLXArray, values: MLXArray)]?
             let nextContiguousKeys: [MLXArray]?
             let nextContiguousValues: [MLXArray]?
@@ -633,7 +670,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             if let h = blockHidden { out.append(h) }
             if !roots.isEmpty { out.append(contentsOf: roots) }
             if let rowCount { out.append(rowCount) }
-            if let siblingFlag { out.append(siblingFlag) }
+            if let sibFlag { out.append(sibFlag) }
             if let r = restored { out.append(contentsOf: r.evaluationTargets) }
             return out
         }
@@ -709,7 +746,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let s = state(requestState)
         s.speculation = nil
         s.rowCount = nil
-        s.siblingFlag = nil
+        s.sibFlag = nil
         precondition(s.stagedInputCount == 0)
         let n = observation.tokens.dim(1)
         precondition(
@@ -862,7 +899,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let s = state(requestState)
         s.speculation = nil
         s.rowCount = nil
-        s.siblingFlag = nil
+        s.sibFlag = nil
         let c = configuration
         precondition(s.stagedInputCount < draftLimit && tokens.shape == [1, 1])
         if s.stagedInputCount == 0 {
@@ -969,7 +1006,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             if matched {
                 s.speculation = nil
                 s.rowCount = nil
-                s.siblingFlag = nil
+                s.sibFlag = nil
                 s.promptOnly = false
                 s.prefixMayInstall = false
                 if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
@@ -979,12 +1016,12 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
                 s.stagedInputCount = depth
                 s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
-                s.siblingFlag = (spec.blockDepth == 2 && depth == 2) ? spec.siblingFlag : nil
+                s.sibFlag = (spec.blockDepth == depth && depth == 2) ? spec.sibFlag : nil
                 s.roots.append(drafted)
                 return drafted
             }
         }
-        for s in states { s.speculation = nil; s.rowCount = nil; s.siblingFlag = nil }
+        for s in states { s.speculation = nil; s.rowCount = nil; s.sibFlag = nil }
         if benchmarkNullDrafts {
             // No context writes, block forward or Markov chain: drafter cost zero.
             let result = MLXArray.zeros([batch, depth], dtype: .int32)
@@ -1079,7 +1116,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     + [plan.baseLogits, plan.listedLogits, plan.lower, plan.upper].compactMap { $0 })
         }
         var rowCount: MLXArray?
-        var siblingFlag: MLXArray?
+        var sibFlag: MLXArray?
         let result: MLXArray
         if let selection {
             // Full draft logits per step: the certified/shortlist plan keeps no
@@ -1122,8 +1159,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             drafts.reserveCapacity(depth)
             var fusedResult: MLXArray? = nil
             var probability: MLXArray?
-            var sibState: MLXArray?
+            var altToken: MLXArray?
+            var altProb: MLXArray?
             let useRowSkip = (batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            let curPos = singleState?.contiguous?.written ?? singleState?.paged?.written ?? 0
+            let useSibling =
+                useRowSkip && depth == 2 && Inkling2SiblingVerify.enabled
+                && Inkling2PagedAttention.fusedAttnPrepActive
+                && Inkling2BytesProjection.oProjPostAttnActive && Inkling2BytesProjection.active
+                && Inkling2Kernels.fusedLayerActive
+                && curPos <= Inkling2SiblingVerify.maxSupportedPosition
+                && head.certified == nil
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
@@ -1134,21 +1180,36 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     needNextState: step < depth - 1)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
-                if useRowSkip, let rowSkipParameters {
+                if useSibling, let rowSkipParameters {
+                    let selected = model.draftWithRowSkipSibling(
+                        plan: plan, step: step, latent: next.latent, head: head,
+                        previousProbability: probability ?? Inkling2RowSkip.one,
+                        previousRowCount: rowCount ?? Inkling2RowSkip.oneRow,
+                        parameters: rowSkipParameters,
+                        altTokenIn: altToken, altProbIn: altProb,
+                        sibParams: Inkling2SiblingVerify.params,
+                        appendPrev: isFinalAppend ? drafts : [], gateStep: gStep)
+                    previous = selected.ids
+                    probability = selected.probability
+                    rowCount = selected.rowCount
+                    if step == 0 {
+                        altToken = selected.altOrSib
+                        altProb = selected.altProb
+                        drafts.append(previous)
+                    } else {
+                        sibFlag = selected.altOrSib
+                        fusedResult = previous
+                    }
+                } else if useRowSkip, let rowSkipParameters {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: rowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
-                        appendPrev: isFinalAppend ? drafts : [], gateStep: gStep,
-                        previousSiblingState: depth == 2 ? sibState : nil)
+                        appendPrev: isFinalAppend ? drafts : [], gateStep: gStep)
                     previous = selected.ids
                     probability = selected.probability
                     rowCount = selected.rowCount
-                    sibState = selected.siblingState
-                    if depth == 2 && step == 1, let st = sibState {
-                        siblingFlag = st[0 ..< 1]
-                    }
                     if isFinalAppend { fusedResult = previous } else { drafts.append(previous) }
                 } else {
                     previous = model.draftTokens(
@@ -1161,7 +1222,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         }
         if let s = singleState {
             s.rowCount = rowCount
-            s.siblingFlag = siblingFlag
+            s.sibFlag = sibFlag
             s.stagedInputCount = depth
             s.roots.append(result)
         } else {
@@ -1230,7 +1291,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let s = state(requestState)
         s.speculation = nil
         s.rowCount = nil
-        s.siblingFlag = nil
+        s.sibFlag = nil
         guard s.stagedInputCount > 0 else { return }
         if s.stagedSeedPending {
             _ = s.pending.popLast()
@@ -1255,7 +1316,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         clearRound(s)
         s.speculation = nil
         s.rowCount = nil
-        s.siblingFlag = nil
+        s.sibFlag = nil
         s.paged?.release()
         s.paged = nil
         s.contiguous?.release()
@@ -1313,6 +1374,16 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth k: Int,
         draftDepth: Int, requestState: any CBv2MTPRequestState
     ) -> [MLXArray] {
+        speculateNextRoundImpl(
+            targetTokens: targetTokens, targetHidden: targetHidden, draftTokens: draftTokens,
+            sibFlag: nil, depth: k, draftDepth: draftDepth, requestState: requestState)
+    }
+
+    private func speculateNextRoundImpl(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray,
+        sibFlag currentSibFlag: MLXArray?, depth k: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> [MLXArray] {
         guard Self.postVerifySpeculationEnabled, !benchmarkNullDrafts,
             let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
             s.speculation == nil, s.stagedInputCount >= k, k > 0,
@@ -1333,16 +1404,24 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         let depth = min(max(draftDepth, 1), draftLimit)
 
         var nextRowCount: MLXArray?
-        var nextSiblingFlag: MLXArray?
-        func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
+        var nextSibFlag: MLXArray?
+        func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray, maxNextPos: Int) -> MLXArray {
             let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head)
             var markov: MLXArray? = nil
             var previous = seed.reshaped(1)
             var proposals: [MLXArray] = []
             proposals.reserveCapacity(depth)
             var probability: MLXArray?
-            var sibState: MLXArray?
+            var altToken: MLXArray?
+            var altProb: MLXArray?
             let useRowSkip = ((depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            let useSibling =
+                useRowSkip && depth == 2 && Inkling2SiblingVerify.enabled
+                && Inkling2PagedAttention.fusedAttnPrepActive
+                && Inkling2BytesProjection.oProjPostAttnActive && Inkling2BytesProjection.active
+                && Inkling2Kernels.fusedLayerActive
+                && maxNextPos <= Inkling2SiblingVerify.maxSupportedPosition
+                && head.certified == nil
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
@@ -1353,21 +1432,35 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                     needNextState: step < depth - 1)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
-                if useRowSkip, let rowSkipParameters {
+                if useSibling, let rowSkipParameters {
+                    let selected = model.draftWithRowSkipSibling(
+                        plan: plan, step: step, latent: next.latent, head: head,
+                        previousProbability: probability ?? Inkling2RowSkip.one,
+                        previousRowCount: nextRowCount ?? Inkling2RowSkip.oneRow,
+                        parameters: rowSkipParameters,
+                        altTokenIn: altToken, altProbIn: altProb,
+                        sibParams: Inkling2SiblingVerify.params,
+                        appendPrev: isFinalAppend ? proposals : [], gateStep: gStep)
+                    previous = selected.ids
+                    probability = selected.probability
+                    nextRowCount = selected.rowCount
+                    if step == 0 {
+                        altToken = selected.altOrSib
+                        altProb = selected.altProb
+                    } else {
+                        nextSibFlag = selected.altOrSib
+                        return previous
+                    }
+                } else if useRowSkip, let rowSkipParameters {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: nextRowCount ?? Inkling2RowSkip.oneRow,
                         parameters: rowSkipParameters,
-                        appendPrev: isFinalAppend ? proposals : [], gateStep: gStep,
-                        previousSiblingState: depth == 2 ? sibState : nil)
+                        appendPrev: isFinalAppend ? proposals : [], gateStep: gStep)
                     previous = selected.ids
                     probability = selected.probability
                     nextRowCount = selected.rowCount
-                    sibState = selected.siblingState
-                    if depth == 2 && step == 1, let st = sibState {
-                        nextSiblingFlag = st[0 ..< 1]
-                    }
                     if isFinalAppend { return previous }
                 } else {
                     previous = model.draftTokens(
@@ -1396,31 +1489,31 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             }
             if model.canUseFusedSpec3 && c.numHiddenLayers == 3 && features.dtype == .bfloat16 {
                 let curSib = (k == 2 && Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive)
-                    ? s.siblingFlag : nil
+                    ? s.sibFlag : nil
                 let s0 = start - contiguous.basePositions[0], s1 = start - contiguous.basePositions[1], s2 = start - contiguous.basePositions[2]
                 let kBufs = contiguous.keys, vBufs = contiguous.values
                 let fused = model.fusedSpecPreambleAndContextKV(
                     targets: targets, drafts: drafts, features: features,
                     start: start, slots: (s0, s1, s2), kBufs: kBufs, vBufs: vBufs, depth: k,
-                    embedParams: target.dsparkEmbeddingParameters,
-                    siblingFlag: curSib)
+                    embedParams: target.dsparkEmbeddingParameters, sibFlag: currentSibFlag)
                 let anchor = fused.blockInit?.residual ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
                 let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
                 let rows = model.blockHiddenContiguous(
                     anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
                     devicePositions: fused.position, contextMetas: fused.metas,
                     preInit: fused.blockInit)
-                let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
+                let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken, maxNextPos: start + n)
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
-                    rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
+                    rowCount: nextRowCount, sibFlag: nextSibFlag,
                     projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
-                if let nextSiblingFlag { roots.append(nextSiblingFlag) }
+                if let nextSibFlag { roots.append(nextSibFlag) }
                 return roots
             }
+            guard currentSibFlag == nil else { return [] }
             let (accepted, seedToken, anchor) = fallbackPreamble()
             var nextKeys: [MLXArray] = [], nextValues: [MLXArray] = [], metas: [MLXArray] = []
             var contexts: [(keys: MLXArray, values: MLXArray, startSlot: Int, ctxLen: Int)] = []
@@ -1445,19 +1538,20 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
                 devicePositions: position, contextMetas: metas)
             let last = take(targetHidden.squeezed(axis: 0), accepted, axis: 0).reshaped(1, c.featureWidth)
-            let ids = finishDraft(rows: rows, markovFeat: model.markovFeatures(last), seed: seedToken)
+            let ids = finishDraft(rows: rows, markovFeat: model.markovFeatures(last), seed: seedToken, maxNextPos: start + n)
             s.speculation = State.Speculation(
-                verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount,
-                siblingFlag: nextSiblingFlag, sibAware: false,
+                verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
+                rowCount: nextRowCount, sibFlag: nextSibFlag,
                 projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
             var roots: [MLXArray] = [ids]
             roots.append(contentsOf: nextKeys)
             roots.append(contentsOf: nextValues)
             if let nextRowCount { roots.append(nextRowCount) }
-            if let nextSiblingFlag { roots.append(nextSiblingFlag) }
+            if let nextSibFlag { roots.append(nextSibFlag) }
             return roots
         }
 
+        guard currentSibFlag == nil else { return [] }
         let (accepted, seedToken, anchor) = fallbackPreamble()
         guard let paged = s.paged else { return [] }
         let start = paged.written
@@ -1491,15 +1585,15 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
             anchors: anchor, positions: [start + 1], contexts: contexts, activeDepth: depth,
             devicePositions: position)
         let last = take(targetHidden[0], accepted, axis: 0).reshaped(1, c.featureWidth)
-        let ids = finishDraft(rows: rows, markovFeat: model.markovFeatures(last), seed: seedToken)
+        let ids = finishDraft(rows: rows, markovFeat: model.markovFeatures(last), seed: seedToken, maxNextPos: start + n)
         s.speculation = State.Speculation(
-            verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids, rowCount: nextRowCount,
-            siblingFlag: nextSiblingFlag, sibAware: false,
+            verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
+            rowCount: nextRowCount, sibFlag: nextSibFlag,
             projectedKV: projectedKV, nextContiguousKeys: nil, nextContiguousValues: nil)
         var roots: [MLXArray] = [ids]
         for kv in projectedKV { roots.append(contentsOf: [kv.keys, kv.values]) }
         if let nextRowCount { roots.append(nextRowCount) }
-        if let nextSiblingFlag { roots.append(nextSiblingFlag) }
+        if let nextSibFlag { roots.append(nextSibFlag) }
         return roots
     }
 
@@ -1522,7 +1616,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         else { return }
         s.speculation = nil
         s.rowCount = nil
-        s.siblingFlag = nil
+        s.sibFlag = nil
     }
 
     public func hasConfirmedSpeculation(
@@ -1548,14 +1642,27 @@ extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     }
 }
 
-extension Inkling2DSparkDrafter: CBv2MTPSiblingFlagProvider {
-    public func verificationSiblingFlag(for requestState: any CBv2MTPRequestState) -> MLXArray? {
-        guard Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive else { return nil }
-        return state(requestState).siblingFlag
+extension Inkling2DSparkDrafter: CBv2MTPSiblingForkProvider {
+    public func siblingForkFlag(for requestState: any CBv2MTPRequestState) -> MLXArray? {
+        guard Inkling2SiblingVerify.enabled else { return nil }
+        return state(requestState).sibFlag
     }
 
-    public func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool {
-        state(requestState).speculation?.sibAware == true
+    public var siblingForkZeroFlag: MLXArray? {
+        guard Inkling2SiblingVerify.enabled else { return nil }
+        return Inkling2SiblingVerify.zeroFlag
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPSiblingSpeculating {
+    public func speculateNextRoundSibling(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray,
+        sibFlag: MLXArray, depth k: Int, draftDepth: Int,
+        requestState: any CBv2MTPRequestState
+    ) -> [MLXArray] {
+        speculateNextRoundImpl(
+            targetTokens: targetTokens, targetHidden: targetHidden, draftTokens: draftTokens,
+            sibFlag: sibFlag, depth: k, draftDepth: draftDepth, requestState: requestState)
     }
 }
 
@@ -1581,7 +1688,7 @@ extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
                 keys: nextKeys, values: nextValues, advanceBy: accepted + 1)
             s.speculation = nil
             s.rowCount = nil
-            s.siblingFlag = nil
+            s.sibFlag = nil
             s.promptOnly = false
             s.prefixMayInstall = false
             if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
@@ -1593,7 +1700,7 @@ extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
         }
         s.speculation = nil
         s.rowCount = nil
-        s.siblingFlag = nil
+        s.sibFlag = nil
         s.promptOnly = false
         s.prefixMayInstall = false
         if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
@@ -1607,5 +1714,19 @@ extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
         }
         s.stagedInputCount = depth
         return true
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPSiblingFlagProvider {
+    public func verificationSiblingFlag(for requestState: any CBv2MTPRequestState) -> MLXArray? {
+        guard Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive else { return nil }
+        return state(requestState).sibFlag
+    }
+
+    public func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool {
+        // The W20 drafter's post-verify speculation is sibling-aware by
+        // construction (`CBv2MTPSiblingSpeculating`); the flag it captured for
+        // this round is validated by the caller's hidden-column checks.
+        Inkling2SiblingVerify.enabled
     }
 }

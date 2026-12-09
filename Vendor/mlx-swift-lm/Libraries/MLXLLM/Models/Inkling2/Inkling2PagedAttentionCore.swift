@@ -133,6 +133,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 // one pipeline serves both.
                 liveRows: Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
                     && !inputs.isPrefill ? Inkling2RowSkip.rows : nil,
+                sibFlag: b == 1 && l == 3 && !inputs.isPrefill ? Inkling2SiblingVerify.currentFlag : nil,
                 outputGate: inputs.outputGate)
             inputs.outputGateApplied?.value = result.outputGateApplied
             return (result.output, result.writeFence)
@@ -189,10 +190,12 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             }
             let lr: MLXArray? = Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
                 ? Inkling2RowSkip.rows : nil
+            let sf: MLXArray? = (b == 1 && l == 3) ? Inkling2SiblingVerify.currentFlag : nil
             if pages.writesTokens, !gatheredWrite,
                 let fused = Inkling2PagedAttention.attendFusedPrep(
                     prep: prep, proj: relativeProjection, queryHeads: queryHeads, kvHeads: kvHeads,
-                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr)
+                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr,
+                    sibFlag: sf)
             {
                 convResult = fused.convState
                 gated = fused.outputGateApplied
@@ -213,7 +216,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                     queries: l, prefill: false, writes: pages.writesTokens,
                     dtype: dtype, headDim: headDim,
                     relativeWidth: relativeProjection.dim(0), window: pages.window),
-                liveRows: lr)
+                liveRows: lr, sibFlag: sf)
             return (result.output, result.writeFence)
         }
         let finalOut = output ?? MLXArray.zeros([b, l, width], dtype: dtype)

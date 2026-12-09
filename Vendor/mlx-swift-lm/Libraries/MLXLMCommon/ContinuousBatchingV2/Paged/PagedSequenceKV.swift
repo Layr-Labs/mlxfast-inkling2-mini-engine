@@ -33,6 +33,7 @@
 
 import Foundation
 import MLX
+import MLXFast
 
 public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv2Qwen4IndexerRow {
     let pool: PagedKVPool
@@ -480,6 +481,217 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
             group: groupKey, slots: [dstSlot],
             keys: kSrc.squeezed(axis: 0), values: vSrc.squeezed(axis: 0))
         rollback(1)
+    }
+
+    // MARK: - Speculative slot copy (W = 3 sibling root-fork)
+
+    private static let copySlotSameSegKernel = MLXFast.metalKernel(
+        name: "cbv2_paged_copy_slot_same_seg",
+        inputNames: ["storage", "records", "voff", "previous"],
+        outputNames: ["fence"],
+        source: """
+        const int d0 = int(thread_position_in_grid.x) * 4;
+        const int h = int(thread_position_in_grid.y);
+        const int r = int(thread_position_in_grid.z);
+        const int sp = records[r * 4 + 0], ss = records[r * 4 + 1];
+        const int dp = records[r * 4 + 2], ds = records[r * 4 + 3];
+        const size_t src = (((size_t)sp * H + h) * S + ss) * D + d0;
+        const size_t dst = (((size_t)dp * H + h) * S + ds) * D + d0;
+        const size_t vb = size_t(voff[0]);
+        device T* out = storage;
+        *reinterpret_cast<device vec<T, 4>*>(out + dst) = *reinterpret_cast<const device vec<T, 4>*>(out + src);
+        *reinterpret_cast<device vec<T, 4>*>(out + vb + dst) = *reinterpret_cast<const device vec<T, 4>*>(out + vb + src);
+        if (d0 == 0 && h == 0 && r == 0) fence[0] = previous[0] + 1;
+        """,
+        mutableInputs: ["storage"])
+
+    private static let copySlotCrossSegKernel = MLXFast.metalKernel(
+        name: "cbv2_paged_copy_slot_cross_seg",
+        inputNames: ["srcStorage", "dstStorage", "records", "voff", "previous"],
+        outputNames: ["fence"],
+        source: """
+        const int d0 = int(thread_position_in_grid.x) * 4;
+        const int h = int(thread_position_in_grid.y);
+        const int r = int(thread_position_in_grid.z);
+        const int sp = records[r * 4 + 0], ss = records[r * 4 + 1];
+        const int dp = records[r * 4 + 2], ds = records[r * 4 + 3];
+        const size_t src = (((size_t)sp * H + h) * S + ss) * D + d0;
+        const size_t dst = (((size_t)dp * H + h) * S + ds) * D + d0;
+        const size_t svb = size_t(voff[0]), dvb = size_t(voff[1]);
+        device T* out = dstStorage;
+        *reinterpret_cast<device vec<T, 4>*>(out + dst) = *reinterpret_cast<const device vec<T, 4>*>(srcStorage + src);
+        *reinterpret_cast<device vec<T, 4>*>(out + dvb + dst) = *reinterpret_cast<const device vec<T, 4>*>(srcStorage + svb + src);
+        if (d0 == 0 && h == 0 && r == 0) fence[0] = previous[0] + 1;
+        """,
+        mutableInputs: ["dstStorage"])
+
+    private static let copySlotSlabKernel = MLXFast.metalKernel(
+        name: "cbv2_paged_copy_slot_slab",
+        inputNames: ["kSlab", "vSlab", "records", "previous"],
+        outputNames: ["fence"],
+        source: """
+        const int d0 = int(thread_position_in_grid.x) * 4;
+        const int h = int(thread_position_in_grid.y);
+        const int r = int(thread_position_in_grid.z);
+        const int sp = records[r * 4 + 0], ss = records[r * 4 + 1];
+        const int dp = records[r * 4 + 2], ds = records[r * 4 + 3];
+        const size_t src = (((size_t)sp * H + h) * S + ss) * D + d0;
+        const size_t dst = (((size_t)dp * H + h) * S + ds) * D + d0;
+        device T* kOut = kSlab;
+        device T* vOut = vSlab;
+        *reinterpret_cast<device vec<T, 4>*>(kOut + dst) = *reinterpret_cast<const device vec<T, 4>*>(kOut + src);
+        *reinterpret_cast<device vec<T, 4>*>(vOut + dst) = *reinterpret_cast<const device vec<T, 4>*>(vOut + src);
+        if (d0 == 0 && h == 0 && r == 0) fence[0] = previous[0] + 1;
+        """,
+        mutableInputs: ["kSlab", "vSlab"])
+
+    /// Copies one token's K/V from `absoluteOffset - fromOffsetBack` into
+    /// `absoluteOffset - toOffsetBack` across all `PagedSequenceKV` rows in a single
+    /// batched Metal dispatch per `(group, srcSegment, dstSegment)` pair, chained through
+    /// each group's `writeFence`. Must be called BEFORE `rollback(_:)`.
+    static func copySpeculativeSlot(
+        rows: [CBv2SequenceKV], fromOffsetBack: Int, toOffsetBack: Int
+    ) {
+        guard fromOffsetBack > 0, toOffsetBack > fromOffsetBack else { return }
+        struct GroupBucket {
+            let group: PagedKVGroup
+            var sameSeg: [Int: [Int32]] = [:]
+            var crossSeg: [Int64: (src: PagedKVSegment, dst: PagedKVSegment, recs: [Int32])] = [:]
+            var slabRecs: [Int32] = []
+        }
+        var buckets: [ObjectIdentifier: GroupBucket] = [:]
+        var bucketOrder: [ObjectIdentifier] = []
+
+        for raw in rows {
+            guard let row = raw as? PagedSequenceKV, !row.released else { continue }
+            let group = row.pool.group(row.groupKey)
+            precondition(
+                row.groupKey.quantization == nil && !row.groupKey.isAsymmetric
+                    && row.groupKey.headDim % 4 == 0,
+                "[PagedSequenceKV] copySpeculativeSlot requires symmetric unquantized KV (headDim % 4 == 0)")
+            let srcPos = row.absoluteOffset - fromOffsetBack
+            let dstPos = row.absoluteOffset - toOffsetBack
+            precondition(
+                srcPos >= row.baseOffset && dstPos >= row.baseOffset
+                    && srcPos < row.absoluteOffset && dstPos < row.absoluteOffset,
+                "[PagedSequenceKV] copySpeculativeSlot positions out of range")
+            let s = group.pageSize
+            let srcLP = srcPos / s
+            let dstLP = dstPos / s
+            let srcIdx = row.ringPages.map { srcLP % $0 } ?? srcLP
+            let dstIdx = row.ringPages.map { dstLP % $0 } ?? dstLP
+            let srcPage = row.table[srcIdx]
+            let dstPage = row.table[dstIdx]
+            let srcSlot = Int32(srcPos % s)
+            let dstSlot = Int32(dstPos % s)
+
+            let gid = ObjectIdentifier(group)
+            if buckets[gid] == nil {
+                buckets[gid] = GroupBucket(group: group)
+                bucketOrder.append(gid)
+            }
+            if group.segmentLayout != nil {
+                let srcSeg = group.segment(for: srcPage)
+                let dstSeg = group.segment(for: dstPage)
+                let srcLocal = Int32(Int(srcPage) - srcSeg.pages.lowerBound)
+                let dstLocal = Int32(Int(dstPage) - dstSeg.pages.lowerBound)
+                if srcSeg.index == dstSeg.index {
+                    buckets[gid]!.sameSeg[srcSeg.index, default: []].append(
+                        contentsOf: [srcLocal, srcSlot, dstLocal, dstSlot])
+                } else {
+                    let pairKey = (Int64(srcSeg.index) << 32) | Int64(UInt32(bitPattern: Int32(dstSeg.index)))
+                    if buckets[gid]!.crossSeg[pairKey] == nil {
+                        buckets[gid]!.crossSeg[pairKey] = (srcSeg, dstSeg, [])
+                    }
+                    buckets[gid]!.crossSeg[pairKey]!.recs.append(
+                        contentsOf: [srcLocal, srcSlot, dstLocal, dstSlot])
+                }
+            } else {
+                buckets[gid]!.slabRecs.append(contentsOf: [srcPage, srcSlot, dstPage, dstSlot])
+            }
+        }
+
+        for gid in bucketOrder {
+            let bucket = buckets[gid]!
+            let g = bucket.group
+            let h = g.key.kvHeads
+            let s = g.pageSize
+            let d = g.key.headDim
+            let dx = d / 4
+            let tgX = min(dx, 32)
+            let template: [(String, any KernelTemplateArg)] = [
+                ("T", g.dtype), ("H", h), ("S", s), ("D", d),
+            ]
+            @inline(__always)
+            func paddedRecords(_ recs: [Int32]) -> MLXArray {
+                var arr = recs
+                if arr.count < 8 { arr.append(contentsOf: repeatElement(0, count: 8 - arr.count)) }
+                return MLXArray(arr)
+            }
+            if g.segmentLayout != nil {
+                for (segIdx, recs) in bucket.sameSeg where !recs.isEmpty {
+                    let count = recs.count / 4
+                    let seg = g.segments[segIdx]!
+                    let voff = MLXArray([Int64(seg.valueOffset), 0, 0, 0, 0, 0, 0, 0])
+                    g.writeFence = copySlotSameSegKernel(
+                        [seg.storage, paddedRecords(recs), voff, g.writeFence],
+                        template: template,
+                        grid: (dx, h, count), threadGroup: (tgX, 1, 1),
+                        outputShapes: [[1]], outputDTypes: [.int32])[0]
+                    g.lastFenceArray = nil
+                    g.lastFenceWriter = nil
+                }
+                for (_, entry) in bucket.crossSeg where !entry.recs.isEmpty {
+                    let count = entry.recs.count / 4
+                    let voff = MLXArray([
+                        Int64(entry.src.valueOffset), Int64(entry.dst.valueOffset),
+                        0, 0, 0, 0, 0, 0,
+                    ])
+                    g.writeFence = copySlotCrossSegKernel(
+                        [entry.src.storage, entry.dst.storage, paddedRecords(entry.recs), voff, g.writeFence],
+                        template: template,
+                        grid: (dx, h, count), threadGroup: (tgX, 1, 1),
+                        outputShapes: [[1]], outputDTypes: [.int32])[0]
+                    g.lastFenceArray = nil
+                    g.lastFenceWriter = nil
+                }
+            } else if !bucket.slabRecs.isEmpty {
+                let count = bucket.slabRecs.count / 4
+                g.writeFence = copySlotSlabKernel(
+                    [g.kSlab, g.vSlab, paddedRecords(bucket.slabRecs), g.writeFence],
+                    template: template,
+                    grid: (dx, h, count), threadGroup: (tgX, 1, 1),
+                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+                g.lastFenceArray = nil
+                g.lastFenceWriter = nil
+            }
+        }
+    }
+
+    /// Prewarms the segmented slot-copy Metal PSOs at model load so the first
+    /// sibling hit in timed decode never pays Metal JIT compilation.
+    public static func prewarmCopySlot(dtype: DType, kvHeads: Int, pageSize: Int, headDim: Int) {
+        guard headDim % 4 == 0, kvHeads > 0, pageSize > 0 else { return }
+        let dx = headDim / 4
+        let tgX = min(dx, 32)
+        let seg = MLXArray.zeros([2, 2, kvHeads, pageSize, headDim], dtype: dtype)
+        let recs = MLXArray([Int32](repeating: 0, count: 8))
+        let vb = Int64(2 * kvHeads * pageSize * headDim)
+        let voff = MLXArray([vb, vb, 0, 0, 0, 0, 0, 0])
+        let fence = MLXArray([Int32(0)])
+        let template: [(String, any KernelTemplateArg)] = [
+            ("T", dtype), ("H", kvHeads), ("S", pageSize), ("D", headDim),
+        ]
+        let f1 = copySlotSameSegKernel(
+            [seg, recs, voff, fence], template: template,
+            grid: (dx, kvHeads, 1), threadGroup: (tgX, 1, 1),
+            outputShapes: [[1]], outputDTypes: [.int32])[0]
+        let seg2 = MLXArray.zeros([2, 2, kvHeads, pageSize, headDim], dtype: dtype)
+        let f2 = copySlotCrossSegKernel(
+            [seg, seg2, recs, voff, f1], template: template,
+            grid: (dx, kvHeads, 1), threadGroup: (tgX, 1, 1),
+            outputShapes: [[1]], outputDTypes: [.int32])[0]
+        eval(f1, f2)
     }
 
     // MARK: - Writes

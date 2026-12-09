@@ -3,7 +3,7 @@ import Foundation
 import MLX
 
 /// Prefill `x @ w.T` (BF16/F16, FP32 acc) on M5 NAX: chunk-invariant `matmul` and
-/// deterministic 0-ULP `fastMatmul` (`pp_32x128_1x4` default: 4 SGs, 0 B spill, 0 TG barriers).
+/// deterministic 0-ULP `fastMatmul` (`pp_64x128_2x4[_sw3]`, 0 B spill, 94 GPRs, 0 TG barriers).
 enum Inkling2PrefillGEMM {
     private static func envFlag(_ name: String, default fallback: Bool = true) -> Bool {
         let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
@@ -48,17 +48,14 @@ enum Inkling2PrefillGEMM {
 
     private static let pp64x128 = FastConfig(
         name: "pp_64x128_2x4", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 2)
-    private static let pp64x64 = FastConfig(
-        name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
-    private static let pp32x128 = FastConfig(
-        name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3)
+    private static let pp64x128Sw3 = FastConfig(
+        name: "pp_64x128_2x4_sw3", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 3)
 
-    /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
-    static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
+    /// Proven zero-spill barrier-free ping-pong `64x128` NAX configs (94 GPRs, 0 B spill).
+    static let fastCandidates: [FastConfig] = [pp64x128, pp64x128Sw3]
 
     private static let envFastConfig: (forced: Bool, config: FastConfig?) = {
-        let env = ProcessInfo.processInfo.environment
-        guard let raw = (env["DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_CFG"] ?? env["DARKBLOOM_INKLING2_PREFILL_GEMM_MODE"])?
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_CFG"]?
             .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
         else { return (false, nil) }
         if raw.lowercased() == "mlx" { return (true, nil) }
@@ -103,7 +100,6 @@ enum Inkling2PrefillGEMM {
             return ppFastKernel.prepare(
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
-                    ("WM", config.wm), ("WN", config.wn),
                     ("ALIGN_M", m % config.bm == 0), ("ALIGN_N", n % config.bn == 0),
                 ],
                 grid: (gx, gy, 1), threadGroup: (config.threads, 1, 1),
@@ -130,10 +126,13 @@ enum Inkling2PrefillGEMM {
 
         private func verifyAndWarm(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
             let n = w.dim(0), k = w.dim(1), max512 = max(512, n)
-            let benchM = (k < 3 * max512) ? 512 : m
-            let candidate: FastConfig? = Inkling2PrefillGEMM.envFastConfig.forced
-                ? Inkling2PrefillGEMM.envFastConfig.config
-                : Inkling2PrefillGEMM.pp32x128
+            let benchM = (k < 3 * max512 && !(max512 <= 1024 && k > 2 * max512)) ? 512 : m
+            let candidate: FastConfig?
+            if Inkling2PrefillGEMM.envFastConfig.forced {
+                candidate = Inkling2PrefillGEMM.envFastConfig.config
+            } else {
+                candidate = (n <= 1536) ? Inkling2PrefillGEMM.pp64x128Sw3 : Inkling2PrefillGEMM.pp64x128
+            }
             guard let cfg = candidate, k % cfg.bk == 0 else { return nil }
             let xSynth = sin((MLXArray(0 ..< (benchM * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
                 .asType(dtype).reshaped(benchM, k)
@@ -143,11 +142,7 @@ enum Inkling2PrefillGEMM {
             if Inkling2PrefillGEMM.envFastConfig.forced {
                 eval(out); ok = true
             } else {
-                let maxBM = max(benchM, n)
-                // Batch=2 bypasses MLX's batch_size==1 split-K heuristic so parity verifies exact linear-K NAX.
-                let ref = (maxBM <= 1024 && k > 2 * maxBM)
-                    ? MLX.matmul(stacked([xSynth, xSynth], axis: 0), w.T)[0]
-                    : MLX.matmul(xSynth, w.T)
+                let ref = MLX.matmul(xSynth, w.T)
                 eval(out, ref)
                 ok = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
             }
@@ -164,7 +159,7 @@ enum Inkling2PrefillGEMM {
     private static func matchesRegularNAX(rows: Int, n: Int, k: Int) -> Bool {
         let maxMN = max(rows, n)
         return k >= 32 && k % 32 == 0 && k <= (1 << 24) && rows > 64 && n > 64 && n <= 16384
-            && k < 3 * maxMN
+            && k < 3 * maxMN && !(maxMN <= 1024 && k > 2 * maxMN)
             && rows <= Int(Int32.max) / max(k, n) && n <= Int(Int32.max) / max(k, 1)
     }
 
@@ -196,7 +191,7 @@ const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup
 const int M = int(x_shape[0]);
 const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
 const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
-const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32, c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
+const int r0 = ty * 64 + (int(sg) / 4) * 32, c0 = tx * 128 + (int(sg) % 4) * 32;
 if (r0 >= M || c0 >= N) return;
 const short2 fc = dg::coord(lane);
 const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
