@@ -1233,8 +1233,7 @@ enum Inkling2PagedAttentionMetal {
     /// only on its own inputs and position: chunk- and batch-invariant, not
     /// bit-equal to the decode/verify kernels.
     static func prefillSource(combineValueStages: Bool) -> String {
-        let valueStageGeometry = combineValueStages
-            ? "    static_assert(S_IN_REG && REG_NF == 4 && STAGE_NF == 4 && NS == 1);\n" : ""
+        let khOuterExpr = combineValueStages ? "(DENSE_PREFILL && NF == 8)" : "false"
         return #"""
             constexpr int NF = D / 16;          // dim fragments
             constexpr int BK = 32;              // keys per tile
@@ -1242,12 +1241,14 @@ enum Inkling2PagedAttentionMetal {
                 ? (DENSE_PREFILL ? 0 : 2)
                 : ((DENSE_PREFILL && GQA <= 3 && NF == 8) ? 4 : (NF - 2));
             constexpr int REG_NF = NF - STAGE_NF;
-            constexpr bool KH_OUTER = (DENSE_PREFILL && NF == 8);
+            constexpr bool KH_OUTER = \#(khOuterExpr);
             constexpr bool S_IN_REG = KH_OUTER;
-        \#(valueStageGeometry)    const uint lane = thread_index_in_simdgroup;
+            const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tid = thread_position_in_threadgroup.x;
-            const int L = TM ? q_shape[1] : q_shape[2];
+            const int L = TM ? knew_shape[1] : knew_shape[2];
+            const int LQ = TM ? q_shape[1] : q_shape[2];
+            const int q_off = L - LQ;
             const int QH = TM ? q_shape[2] : q_shape[1];
             const int KVH = QH / GQA;
             PAGES_DECL
@@ -1318,6 +1319,7 @@ enum Inkling2PagedAttentionMetal {
                         pages, tid);
                 }
             }
+            if (i0 < q_off) return;
             const int pair0 = blk_idx * 16;
             if (!DENSE_PREFILL && pair0 >= pairs) return;
             const short2 fc = na::coord(lane);
@@ -1331,8 +1333,8 @@ enum Inkling2PagedAttentionMetal {
             const int pr0 = pair0 + fc.y, pr1 = pr0 + 8;
             const bool pres0 = DENSE_PREFILL || pr0 < pairs;
             const bool pres1 = DENSE_PREFILL || pr1 < pairs;
-            const uint qr0 = pres0 ? ink2::io_row<TM>(b, kvh * GQA + pr0 % GQA, i0 + pr0 / GQA, QH, L) : 0u;
-            const uint qr1 = pres1 ? ink2::io_row<TM>(b, kvh * GQA + pr1 % GQA, i0 + pr1 / GQA, QH, L) : 0u;
+            const uint qr0 = pres0 ? ink2::io_row<TM>(b, kvh * GQA + pr0 % GQA, (i0 - q_off) + pr0 / GQA, QH, LQ) : 0u;
+            const uint qr1 = pres1 ? ink2::io_row<TM>(b, kvh * GQA + pr1 % GQA, (i0 - q_off) + pr1 / GQA, QH, LQ) : 0u;
             const int qpos0 = pres0 ? (qstart + i0 + pr0 / GQA) : -1;
             const int qpos1 = pres1 ? (qstart + i0 + pr1 / GQA) : -1;
 
@@ -1429,7 +1431,6 @@ enum Inkling2PagedAttentionMetal {
                             if (uint(kr0_1) < 32u) scratch[(fc.y + 8) * 32 + kr0_1] = a0[4 + e];
                         }
                     }
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
                 const bool fast_dense = DENSE_PREFILL || (k0 >= max(kmin, qstart) && k0 + BK - 1 < qstart + L);
                 const bool fast_cached = (!fast_dense && k0 >= kmin && k0 + BK - 1 < qstart);
@@ -1486,6 +1487,7 @@ enum Inkling2PagedAttentionMetal {
                 s0 *= scale_log2e;
                 s1 *= scale_log2e;
                 if (do_bias) {
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
                     const float4 bA0 = *reinterpret_cast<const threadgroup float4*>(scratch + fc.y * 32 + fc.x);
                     const float4 bB0 = *reinterpret_cast<const threadgroup float4*>(scratch + fc.y * 32 + 16 + fc.x);
                     const float4 bA1 = *reinterpret_cast<const threadgroup float4*>(scratch + (fc.y + 8) * 32 + fc.x);
@@ -1668,10 +1670,10 @@ enum Inkling2PagedAttentionMetal {
                 for (int r = 0; r < 2; r++) {
                     const int pair = pair0 + fc.y + r * 8;
                     if (!DENSE_PREFILL && pair >= pairs) continue;
-                    const int ir = i0 + pair / GQA;
+                    const int ir = (i0 - q_off) + pair / GQA;
                     const int hr = kvh * GQA + pair % GQA;
-                    const float2 f = ink2::sink_factors(m[r], l[r], float(sinks[ink2::io_row<TM>(b, hr, ir, QH, L)]));
-                    device T* orow = out + ((size_t)(b * L + ir) * QH + hr) * D;
+                    const float2 f = ink2::sink_factors(m[r], l[r], float(sinks[ink2::io_row<TM>(b, hr, ir, QH, LQ)]));
+                    device T* orow = out + ((size_t)(b * LQ + ir) * QH + hr) * D;
                     auto emit_reg = [&](int c, float4 v) {
                         vec<T, 4> ov = vec<T, 4>(
                             T(ink2::finish_value(v.x, f)), T(ink2::finish_value(v.y, f)),

@@ -75,7 +75,8 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         guard let paged = cache as? PagedLayerCache else {
             preconditionFailure("Inkling2 slot \(slot): the paged kernel needs a PagedLayerCache")
         }
-        let (b, l) = (inputs.queries.dim(0), inputs.queries.dim(2))
+        let (b, lq) = (inputs.queries.dim(0), inputs.queries.dim(2))
+        let l = inputs.keys.dim(2)
         let width = inputs.queries.dim(1) * inputs.queries.dim(3)
         // The call site builds head-major views of token-major tensors;
         // transposing back gives the original buffers, with no copy.
@@ -137,7 +138,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             inputs.outputGateApplied?.value = result.outputGateApplied
             return (result.output, result.writeFence)
         }
-        return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
+        return output ?? MLXArray.zeros([b, lq, width], dtype: inputs.queries.dtype)
     }
 
     /// Fused `attentionPrep` + `fused8Body` path for decode/verify steps (`L <= 4`, `KS == 4`).

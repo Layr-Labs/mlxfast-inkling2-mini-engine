@@ -641,6 +641,9 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MXFP8_SC3_UP_PF", default: 1)
     nonisolated(unsafe) static var expertMxSc3DownPrefetch = expertGroupKnob(
         "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: 0)
+    /// 128-bit `uint4` activation loads on 1-pair (`PF1 == 0`) MXFP8 Sc3 chains (`DARKBLOOM_INKLING2_MX_U4`, default 1).
+    nonisolated(unsafe) static var expertMxU4: Bool = expertGroupKnob(
+        "DARKBLOOM_INKLING2_MX_U4", default: 1) != 0
 
     /// Values the grouped GEMVs' row and pair knobs take: gate/up rows per
     /// lane, the tile threshold (at most a work item's pairs), and the step
@@ -662,6 +665,7 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MOE_DN_TG": 32 ... 128,
         "DARKBLOOM_INKLING2_MXFP8_SC3_UP_PF": 0 ... 1,
         "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF": 0 ... 1,
+        "DARKBLOOM_INKLING2_MX_U4": 0 ... 1,
     ]
 
     /// The knob `name` from `environment`, or `fallback` when it is unset,
@@ -2171,7 +2175,7 @@ inline float2 ink2e_mxfp8_half_pair(uint w, bool hi) {
     #endif
 }
 
-template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF1, bool ALL_FIT, int MXOPT, typename PL>
+template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF1, bool ALL_FIT, int MXOPT, bool MX_U4, typename PL>
 __attribute__((always_inline))
 inline void ink2e_group_mxfp8_sc3_r1(
     const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
@@ -2193,6 +2197,16 @@ inline void ink2e_group_mxfp8_sc3_r1(
                     a0 = ink2e_dot_mxfp8_stream_u4<T>(c0, c1, sf, xp0 + s * 4, a0);
                     c0 = n0; c1 = n1; sf = nsf;
                 }
+            }
+            acc[0] = a0;
+        } else if constexpr (MX_U4 && sizeof(T) == 2) {
+            const uint u0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
+            const device uint4* xp0 = ((const device uint4*)x) + u0;
+            float a0 = 0.0f; uint sw = sc.sw;
+            for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
+                const uint4 w0 = wq[s * 2], w1 = wq[s * 2 + 1];
+                const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw);
+                a0 = ink2e_dot_mxfp8_stream_u4<T>(w0, w1, sf, xp0 + s * 4, a0);
             }
             acc[0] = a0;
         } else {
@@ -2620,7 +2634,7 @@ const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, ui
 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
     float acc[MAXP];
-    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, TOPK, PF1, ALL_FIT, MXOPT>(
+    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, TOPK, PF1, ALL_FIT, MXOPT, MX_U4>(
         x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
         sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
     #pragma unroll
@@ -2658,7 +2672,7 @@ const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, ui
 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
     float acc[MAXP];
-    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT>(
+    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT, MX_U4>(
         x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
         sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
     #pragma unroll
@@ -3192,14 +3206,15 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let upKey = LaunchKey(
                     kernel: (isMx ? 80 : 78) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
-                        + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
+                        + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0)
+                        + (isMx ? (expertMxU4 ? 200_000 : 0) : (expertSc5Split ? 200_000 : 0))
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads,
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
                 let upLaunch = launches.launch(upKey) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
                          ("ACT_TABLE", actTable)]
-                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
+                        + (isMx ? [("MXOPT", mpOpt), ("MX_U4", expertMxU4)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
                     return (isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel).prepare(
                         template: template(
                             gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
@@ -3247,13 +3262,14 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let downKey = LaunchKey(
                     kernel: (isMx ? 81 : 79) + flags, dtype: x.dtype, weightType: down.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
-                        + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
+                        + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0)
+                        + (isMx ? (expertMxU4 ? 200_000 : 0) : (expertSc5Split ? 200_000 : 0))
                         + 1_000_000 * downThreads,
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
                 let downLaunch = launches.launch(downKey) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit)]
-                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
+                        + (isMx ? [("MXOPT", mpOpt), ("MX_U4", expertMxU4)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
                     return (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel).prepare(
                         template: template(
                             down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,

@@ -318,15 +318,43 @@ final class Inkling2DecoderLayer: Module {
         }
 
         Inkling2Diagnostics.section?("inputs", [queryInput, keyInput, valueInput])
+        let length = hidden.dim(1)
+        let tailRows: Int? = (messages == nil && factoredMessages == nil && controllers == nil
+            && hidden.ndim == 3
+            && !((state as? Inkling2EngineStepState)?.capturesPositions ?? false))
+            ? Inkling2PromptTail.rows(
+                layer: index, length: length, kernel: postMLPConvolution.kernel,
+                grouped: Inkling2PromptTail.groupedExperts(
+                    mlp, rows: postMLPConvolution.kernel, hidden: hidden.dim(2), dtype: dtype))
+            : nil
+        let attnTrimStart: Int = {
+            guard Inkling2PromptTail.dropPrefix, Inkling2PromptTail.attnTrimEnabled,
+                let tail = tailRows, !isBlockBoundary, Inkling2PrefillStep.active,
+                let engine = state as? Inkling2EngineStepState,
+                engine.core is Inkling2KernelAttentionCore,
+                engine.caches[slot] is PagedLayerCache,
+                Inkling2KernelAttentionCore.kernel(
+                    queries: length, prefill: true, writes: false, dtype: dtype,
+                    headDim: attention.headDim,
+                    relativeWidth: attention.relativeProjection.proj.dim(0),
+                    window: attention.window) == .prefill
+            else { return 0 }
+            let need = max(tail + postAttentionConvolution.kernel - 1, 32)
+            let qStart = ((length - need) / 16) * 16
+            return qStart >= 16 && qStart < length ? qStart : 0
+        }()
         let attended = attention(
-            query: queryInput, key: keyInput, value: valueInput, slot: slot, state: state)
+            query: queryInput, key: keyInput, value: valueInput, slot: slot, state: state,
+            queryStartOffset: attnTrimStart)
         Inkling2Diagnostics.section?("attention", [attended])
+        let hiddenForResidual = attnTrimStart > 0 ? hidden[0..., attnTrimStart..., 0...] : hidden
         var residual: MLXArray
         var mlpBlocks = blocks
         if isBlockBoundary { mlpBlocks.append(hidden) }
         // Inkling2StageFusion: the convolution and the residual add in one kernel, same bits.
         if let fused = Inkling2StageFusion.convolution(
-            postAttentionConvolution, attended, tail: isBlockBoundary ? .widened : .added(hidden),
+            postAttentionConvolution, attended,
+            tail: isBlockBoundary ? .widened : .added(hiddenForResidual),
             slot: slot, kind: .postAttention, state: state)
         {
             residual = fused.output
@@ -336,7 +364,7 @@ final class Inkling2DecoderLayer: Module {
             state.setConvState(slot: slot, .postAttention, attentionState, input: attended)
             residual = convolved.asType(.float32)
             if !isBlockBoundary {
-                residual = hidden.asType(.float32) + residual
+                residual = hiddenForResidual.asType(.float32) + residual
             }
         }
         func routedStage(
@@ -397,17 +425,11 @@ final class Inkling2DecoderLayer: Module {
             return (output, mlpState)
         }
 
-        let length = hidden.dim(1)
-        if messages == nil, factoredMessages == nil, controllers == nil, hidden.ndim == 3,
-            !((state as? Inkling2EngineStepState)?.capturesPositions ?? false),
-            let tail = Inkling2PromptTail.rows(
-                layer: index, length: length, kernel: postMLPConvolution.kernel,
-                grouped: Inkling2PromptTail.groupedExperts(
-                    mlp, rows: postMLPConvolution.kernel, hidden: hidden.dim(2), dtype: dtype))
-        {
+        if let tail = tailRows {
             let start = length - tail
+            let resStart = residual.dim(1) - tail
             let (tailOutput, mlpState) = routedStage(
-                residual[0..., start..., 0...], mlpBlocks.map { $0[0..., start..., 0...] },
+                residual[0..., resStart..., 0...], mlpBlocks.map { $0[0..., start..., 0...] },
                 Inkling2PromptTailState(positions: state.positions))
             state.setConvState(slot: slot, .postMLP, mlpState, input: tailOutput)
             return Inkling2PromptTail.dropPrefix
@@ -422,6 +444,11 @@ final class Inkling2DecoderLayer: Module {
 enum Inkling2PromptTail {
     static let enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_PROMPT_TAIL_ATTN=0` disables Visit-48 Tail-32 Q+Attention+O trimming.
+    static let attnTrimEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL_ATTN"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     static let rowsOverride: Int? =

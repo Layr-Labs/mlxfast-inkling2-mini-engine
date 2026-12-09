@@ -188,11 +188,11 @@ final class Inkling2Attention: Module {
 
     private let _decodeProjections = Inkling2DecodeProjections()
 
-    /// `DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED=0` keeps 1017714's separate prefill output gate.
-    /// Default on: the gate is fused into paged attention (#368, as in 4cb2fa10).
+    /// `DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED=1` fuses prefill outputGate into paged attention
+    /// (#368). Default off = 1017714's separate output gate.
     static let prefillOutputGateFusedEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED"]?.lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? true
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }()
 
     init(_ c: Inkling2TextConfiguration, layer: Int) {
@@ -335,6 +335,10 @@ final class Inkling2Attention: Module {
             _decodeProjections.shared = shared
             _decodeProjections.sharedPadded = sharedPadded
             _decodeProjections.query = shared[0 ..< queryRows]
+            let queryPaddedRows = ((queryRows + 127) / 128) * 128
+            if let sharedPadded, queryPaddedRows <= sharedPadded.dim(0) {
+                _decodeProjections.queryPadded = sharedPadded[0 ..< queryPaddedRows]
+            }
         }
         let buffers = _decodeProjections
         let saved = (
@@ -409,24 +413,28 @@ final class Inkling2Attention: Module {
         return y
     }
 
-    /// Inputs are `[B, L, hidden]` in the model dtype. Returns `[B, L, hidden]`.
+    /// Inputs are `[B, L, hidden]` in the model dtype. Returns `[B, L - queryStartOffset, hidden]`.
     func callAsFunction(
         query x: MLXArray, key keyInput: MLXArray, value valueInput: MLXArray,
-        slot: Int, state: Inkling2StepState
+        slot: Int, state: Inkling2StepState, queryStartOffset: Int = 0
     ) -> MLXArray {
-        let (b, l) = (x.dim(0), x.dim(1))
+        let qOff = queryStartOffset
+        let xQ = qOff > 0 ? x[0..., qOff..., 0...] : x
+        let (b, l) = (keyInput.dim(0), keyInput.dim(1))
+        let lq = xQ.dim(1)
         let dtype = x.dtype
+        let posQ = qOff > 0 ? state.positions[0..., qOff...] : state.positions
         let logScale: Inkling2ProjectionFusion.LogScale =
             isFull
-            ? .positions(state.positions, floor: logScalingFloor, alpha: logScalingAlpha)
+            ? .positions(posQ, floor: logScalingFloor, alpha: logScalingAlpha)
             : .none
         var cachedTau: MLXArray? = nil
         func logScaled(_ v: MLXArray) -> MLXArray {
             guard isFull else { return v }
             let tau = cachedTau ?? {
                 let computed = Inkling2Math.logScale(
-                    positions: state.positions, floor: logScalingFloor, alpha: logScalingAlpha
-                ).reshaped(-1, l, 1, 1)
+                    positions: posQ, floor: logScalingFloor, alpha: logScalingAlpha
+                ).reshaped(-1, lq, 1, 1)
                 cachedTau = computed
                 return computed
             }()
@@ -442,11 +450,11 @@ final class Inkling2Attention: Module {
             }
             return Inkling2RowExact.linear(layer, inp)
         }
-        let products = concatenatedProducts(query: x, key: keyInput, value: valueInput)
+        let products = concatenatedProducts(query: xQ, key: keyInput, value: valueInput)
         // Prefill: Inkling2ProjectionFusion computes the same bits (unified on fresh prefill).
-        let queryProducts = products?.query ?? project(queryProjection, x)
-        let relativeProducts = products?.relative ?? project(relativeLinear, x)
-        let sinkProducts = products?.sink ?? project(sinkProjection, x)
+        let queryProducts = products?.query ?? project(queryProjection, xQ)
+        let relativeProducts = products?.relative ?? project(relativeLinear, xQ)
+        let sinkProducts = products?.sink ?? project(sinkProjection, xQ)
         let keyProducts = products?.key ?? project(keyProjection, keyInput)
         let valueProducts = products?.value ?? project(valueProjection, valueInput)
 
@@ -473,11 +481,11 @@ final class Inkling2Attention: Module {
         } else {
             queries =
                 (Inkling2ProjectionFusion.clip(queryProducts, queryClip, logScale: logScale)
-                ?? logScaled(queryClip(queryProducts.reshaped(b, l, heads, headDim))))
+                ?? logScaled(queryClip(queryProducts.reshaped(b, lq, heads, headDim))))
                 .transposed(0, 2, 1, 3)
             relativeStates =
                 Inkling2ProjectionFusion.clip(relativeProducts, relativeClip, logScale: logScale)
-                ?? logScaled(relativeClip(relativeProducts.reshaped(b, l, heads, -1)))
+                ?? logScaled(relativeClip(relativeProducts.reshaped(b, lq, heads, -1)))
             sinks = sinkProducts.transposed(0, 2, 1)
             keys =
                 (Inkling2ProjectionFusion.convolution(
@@ -516,9 +524,9 @@ final class Inkling2Attention: Module {
         if Self.prefillOutputGateFusedEnabled && Inkling2PrefillStep.active && Inkling2StageFusion.active
             && (dtype == .bfloat16 || dtype == .float16) && headDim % 32 == 0
         {
-            let gl = products?.gate ?? project(outputGate, x)
+            let gl = products?.gate ?? project(outputGate, xQ)
             cachedGateLogits = gl
-            if gl.ndim == 3 && gl.dtype == dtype && gl.shape == [b, l, heads * headDim]
+            if gl.ndim == 3 && gl.dtype == dtype && gl.shape == [b, lq, heads * headDim]
                 && gl.strides[2] == 1
             {
                 prefillFusedGate = gl
@@ -544,7 +552,7 @@ final class Inkling2Attention: Module {
         if gateApplied?.value == true {
             gated = attended
         } else {
-            let gateLogits = cachedGateLogits ?? products?.gate ?? project(outputGate, x)
+            let gateLogits = cachedGateLogits ?? products?.gate ?? project(outputGate, xQ)
             gated =
                 Inkling2StageFusion.outputGate(attended, gate: gateLogits)
                 ?? (Inkling2Fused.active

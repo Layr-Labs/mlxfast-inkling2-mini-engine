@@ -1178,6 +1178,17 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// avoid re-scanning all 48 KV layers four times per round.
     var mtpPlanSingleStorageEligible: (id: CBv2RequestID, eligible: Bool)?
     var mtpPlanStorageEligibleByID: [CBv2RequestID: Bool] = [:]
+    struct MTPBoundaryHoist {
+        let id: CBv2RequestID
+        let rec: CBv2ScheduledRequest
+        let kvState: [CBv2SequenceKV?]
+        let storageEligible: Bool
+    }
+    /// Next-round single-stream eligibility staged before the verify readback
+    /// (`DARKBLOOM_INKLING2_BOUNDARY_HOIST`, default on).
+    var mtpBoundaryHoist: MTPBoundaryHoist?
+    /// Active plan's verified hoisted text-only record; cleared right after `scheduler.plan()`.
+    var mtpPlanHoistedRec: CBv2ScheduledRequest?
 
     func flushPendingMTPPostFinalize() {
         guard let work = pendingMTPPostFinalize else { return }
@@ -2857,6 +2868,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         residentPrefixCursorByID.removeValue(forKey: id)
         recurrentCheckpointGeometry.removeValue(forKey: id)
         discardHybridCheckpoints(id)
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
+        if mtpBoundaryHoist?.id == id { mtpBoundaryHoist = nil }
         mtp?.requestDidFinish(id)
     }
 
@@ -3233,6 +3246,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         {
             beginMTPPlan()
             let plan = scheduler.plan()
+            mtpPlanHoistedRec = nil
             if isPureDecodePlan(plan, matching: ids) {
                 if CBv2StepProfiler.enabled {
                     CBv2StepProfiler.record(
@@ -3358,6 +3372,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
 
         guard scheduler.hasWork else {
+            mtpBoundaryHoist = nil
+            mtpPlanHoistedRec = nil
             flushPendingMTPPostFinalize()
             // Idle: no future step will rebind the eager caches, so drop
             // their row bindings now — otherwise the last batch's (retired)
@@ -3395,6 +3411,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         let waitingBeforePlan =
             scheduler.waiting.isEmpty ? Set<CBv2RequestID>() : Set(scheduler.waiting.map(\.id))
         let plan = scheduler.plan()
+        mtpPlanHoistedRec = nil
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
@@ -6095,6 +6112,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         clearUsageSnapshot(id)
         // MTP: ids are reusable, so every per-id trace (carry, marks) must
         // go on every finish path.
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
+        if mtpBoundaryHoist?.id == id { mtpBoundaryHoist = nil }
         mtp?.requestDidFinish(id)
         guard let rec = scheduler.finish(id: id, reason: reason) else {
             // A duplicate finish can arrive after the scheduler row was

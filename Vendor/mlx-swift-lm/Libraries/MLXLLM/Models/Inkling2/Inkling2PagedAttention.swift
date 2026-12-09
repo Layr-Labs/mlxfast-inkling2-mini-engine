@@ -450,24 +450,28 @@ public enum Inkling2PagedAttention {
         let tokenMajor = layout == .tokenMajor
         let b = queries.dim(0)
         let queryHeads = queries.dim(tokenMajor ? 2 : 1)
-        let l = queries.dim(tokenMajor ? 1 : 2)
+        let lq = queries.dim(tokenMajor ? 1 : 2)
+        let l = newKeys.ndim == 4 ? newKeys.dim(tokenMajor ? 1 : 2) : lq
         let headDim = queries.dim(3)
         let kvHeads = newKeys.ndim == 4 ? newKeys.dim(tokenMajor ? 2 : 1) : 0
         @inline(__always)
-        func matches4(_ a: MLXArray, _ heads: Int, _ inner: Int) -> Bool {
+        func matches4(_ a: MLXArray, _ heads: Int, _ tokens: Int, _ inner: Int) -> Bool {
             a.ndim == 4 && a.dim(0) == b
-                && a.dim(1) == (tokenMajor ? l : heads)
-                && a.dim(2) == (tokenMajor ? heads : l)
+                && a.dim(1) == (tokenMajor ? tokens : heads)
+                && a.dim(2) == (tokenMajor ? heads : tokens)
                 && a.dim(3) == inner
         }
         @inline(__always)
-        func matches3(_ a: MLXArray, _ heads: Int) -> Bool {
+        func matches3(_ a: MLXArray, _ heads: Int, _ tokens: Int) -> Bool {
             a.ndim == 3 && a.dim(0) == b
-                && a.dim(1) == (tokenMajor ? l : heads)
-                && a.dim(2) == (tokenMajor ? heads : l)
+                && a.dim(1) == (tokenMajor ? tokens : heads)
+                && a.dim(2) == (tokenMajor ? heads : tokens)
         }
         let dtype = cache.dtype
-        precondition(b == plan.rows.count && l == plan.queries, "queries do not match the plan")
+        precondition(
+            b == plan.rows.count && l == plan.queries && lq > 0 && lq <= l
+                && (lq == l || kernel == .prefill),
+            "queries do not match the plan")
         precondition(supportedHeadDims.contains(headDim), "unsupported head dim \(headDim)")
         precondition(kvHeads > 0 && queryHeads % kvHeads == 0, "GQA requires QH % KVH == 0")
         // Slabs, or the call's segments (bound after the pass is chosen).
@@ -488,11 +492,11 @@ public enum Inkling2PagedAttention {
             break
         }
         precondition(
-            matches4(newKeys, kvHeads, headDim) && matches4(newValues, kvHeads, headDim),
+            matches4(newKeys, kvHeads, l, headDim) && matches4(newValues, kvHeads, l, headDim),
             "new K/V must be [B, KVH, L, D] (head-major) or [B, L, KVH, D] (token-major)")
         precondition(
             newKeys.dtype == dtype && newValues.dtype == dtype, "new K/V must match the slabs")
-        precondition(matches3(sinks, queryHeads), "sinks must match the layout")
+        precondition(matches3(sinks, queryHeads, lq), "sinks must match the layout")
         precondition(
             cache.tables.ndim == 2 && cache.tables.dim(0) == b && cache.tables.dim(1) >= 8
                 && cache.tables.dtype == .int32, "tables must be int32 [B, >= 8]")
@@ -511,7 +515,7 @@ public enum Inkling2PagedAttention {
             "proj must be [dRel <= \(maximumRelativeDim), extent]")
         let relativeWidth = proj.dim(0)
         let extent = proj.dim(1)
-        precondition(matches4(relativeStates, queryHeads, relativeWidth))
+        precondition(matches4(relativeStates, queryHeads, lq, relativeWidth))
 
         // Simdgroups per partition of the split family (same bits either way),
         // then queries per threadgroup; each simdgroup holds 8 (query, head) pairs.
@@ -634,14 +638,14 @@ public enum Inkling2PagedAttention {
         // A fresh prompt contained in its window reads all keys and values from
         // the current chunk; full tiles also avoid missing query-head lanes.
         let densePrefill = pass == .prefill && densePrefillEnabled
-            && l % 32 == 0 && l % qpt == 0 && (qpt * gqa) % 16 == 0
+            && l % 32 == 0 && l % qpt == 0 && lq % qpt == 0 && (qpt * gqa) % 16 == 0
             && (plan.window ?? l) >= l
             && plan.rows.allSatisfy { $0.queryStart == 0 && $0.base == 0 }
         let fusedGate: MLXArray?
         if (pass == .prefill || pass == .sequential),
             storageBindings <= Self.fusedMaximumSegmentBindings,
             let og = outputGate,
-            og.ndim == 3, og.dim(0) == b, og.dim(1) == l, og.dim(2) == queryHeads * headDim,
+            og.ndim == 3, og.dim(0) == b, og.dim(1) == lq, og.dim(2) == queryHeads * headDim,
             og.dtype == dtype, og.strides[2] == 1,
             Self.isRowContiguous(queries), Self.isRowContiguous(newKeys),
             Self.isRowContiguous(newValues), Self.isRowContiguous(relativeStates),
@@ -688,13 +692,15 @@ public enum Inkling2PagedAttention {
             return Output(output: outputs[0], writeFence: outputs[1])
         }
         if pass == .prefill {
+            precondition(lq == l || (l - lq) % qpt == 0, "trimmed prefill q_off must align to QPT")
+            let launchGroups = (!write && lq < l) ? (lq + qpt - 1) / qpt : groups
             let launch = launches.launch(
-                .init(pass: .prefill, variant: variant, b: b, l: l, heads: queryHeads, parts: 0)
+                .init(pass: .prefill, variant: variant, b: b, l: l, lq: lq, heads: queryHeads, parts: 0)
             ) {
                 $0.prepare(
                     template: variant.template(pass: .prefill),
-                    grid: (kvHeads * groups * blocks * 32, b, 1), threadGroup: (32, 1, 1),
-                    outputShapes: [[b, l, queryHeads * headDim], [1]],
+                    grid: (kvHeads * launchGroups * blocks * 32, b, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[b, lq, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
             var args = [MLXArray]()
@@ -1458,6 +1464,7 @@ public enum Inkling2PagedAttention {
         let variant: Variant
         let b: Int
         let l: Int
+        var lq: Int = 0
         let heads: Int
         let parts: Int
     }

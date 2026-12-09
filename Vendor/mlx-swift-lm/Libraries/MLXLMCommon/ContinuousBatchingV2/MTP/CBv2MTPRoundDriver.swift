@@ -1295,6 +1295,7 @@ final class CBv2MTPRoundDriver {
     /// The request left the engine for good — ids are legally reusable, so
     /// every per-id trace must go (a reused id must never inherit a carry).
     func requestDidFinish(_ id: CBv2RequestID) {
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
         if prelaunchedDraft?.rowIDs.contains(id) == true { discardPrelaunchedDraft() }
         targetOnlyMediaRequests.remove(id)
         if goodputPlanRows.contains(id) { invalidateWorkload() }

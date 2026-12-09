@@ -309,6 +309,26 @@ extension EngineLoopV2 {
                     seconds: CFAbsoluteTimeGetCurrent() - acceptanceStart)
             }
         }
+        var keepBoundaryHoist = false
+        defer {
+            if !keepBoundaryHoist { mtpBoundaryHoist = nil }
+        }
+        if Self.mtpBoundaryHoistEnabled, allowDeferPostFinalize, verify.rows.count == 1 {
+            let rowID = verify.rows[0].id
+            if !step.discard.contains(rowID),
+                let rec = scheduler.record(for: rowID),
+                rec.request.tokenConstraint == nil,
+                multimodalByID[rowID]?.spans.isEmpty != false,
+                let state = kvStates[rowID],
+                mtpBasicEligible(rec)
+            {
+                mtpBoundaryHoist = MTPBoundaryHoist(
+                    id: rowID, rec: rec, kvState: state,
+                    storageEligible: Self.mtpStorageEligible(state))
+            } else {
+                mtpBoundaryHoist = nil
+            }
+        }
         guard
             completedNativeReadback({
                 host = verify.acceptancePacket.asArray(Int32.self)
@@ -482,7 +502,9 @@ extension EngineLoopV2 {
                         if evaluations.count == 1, evaluations[0].isCaptured {
                             do {
                                 let keepPos = (siblingBranch2 && confirmed == 2) ? 3 : confirmed
-                                try evaluations[0].commit(keepPositions: keepPos)
+                                try evaluations[0].commit(
+                                    keepPositions: keepPos,
+                                    retainingStates: Self.mtpBoundaryDeferEnabled)
                             } catch {
                                 preconditionFailure(
                                     "CBv2 captured MTP finalization failed for \(id): \(error)")
@@ -619,6 +641,7 @@ extension EngineLoopV2 {
                                 committedTokenCount: confirmed)
                         }
                     }
+                    let retiredStep: CBv2InFlightStep? = Self.mtpBoundaryDeferEnabled ? step : nil
                     if Self.mtpEarlyEmitEnabled {
                         // Hand the committed tokens to the stream now; only bookkeeping
                         // that no consumer reads waits for the next round's build.
@@ -634,6 +657,7 @@ extension EngineLoopV2 {
                             computedTokens: confirmedComputed,
                             generatedTokens: confirmedGenerated,
                             now: config.clock.now())
+                        if let retiredStep { withExtendedLifetime(retiredStep) {} }
                         }
                     } else {
                         pendingMTPPostFinalize = { [self] in
@@ -648,9 +672,11 @@ extension EngineLoopV2 {
                             computedTokens: confirmedComputed,
                             generatedTokens: confirmedGenerated,
                             now: config.clock.now())
+                        if let retiredStep { withExtendedLifetime(retiredStep) {} }
                         }
                     }
                     deferredPostFinalize = true
+                    keepBoundaryHoist = true
                     return true
                 }
             }
@@ -1045,30 +1071,36 @@ extension EngineLoopV2 {
             // Correct KV and scheduler state before any terminal release.
             let confirmed = kept.count
             let observedAccepted = min(accepted, confirmed)
-            let wantsLogprobs = rec.request.sampling.topLogprobs > 0
-            let emittedFinalEarly =
-                Self.mtpFinalEmitFirstEnabled
-                && finishReason != nil
-                && !hasStopStrings
-                && !wantsLogprobs
-                && outcome.constraintFailure == nil
-                && nativeShutdownState == nil
-            if emittedFinalEarly {
+            let earlyFinalEmit =
+                Self.mtpFinalEmitFirstEnabled && !hasStopStrings
+                && rec.request.sampling.topLogprobs == 0
+            if earlyFinalEmit {
+                // Record the round audit strictly BEFORE delta emission so
+                // `roundJournal()` always covers every emitted token.
                 mtp.recordRound(
                     drafted: k, accepted: observedAccepted, emitted: confirmed,
                     audit: CBv2MTPRoundAuditRecord(
                         requestID: id.raw, drafted: k,
                         accepted: accepted, committed: confirmed))
                 let endsWithStopToken = finishReason == .stop
-                let allTokens = kept
-                let pushTokens = endsWithStopToken ? Array(allTokens.dropLast()) : allTokens
+                let visibleTokens = outcome.constraintFailure == nil ? kept : Array(kept.dropLast())
+                let pushTokens = endsWithStopToken ? Array(visibleTokens.dropLast()) : visibleTokens
+                let allTokens = visibleTokens
                 let stream = stream(for: id)
                 stream?.reserveEmission()
+                let trackedLoop = nativeShutdownState == nil ? nil : self
                 enqueueDetokenization(owner: detokenizer) {
                     let text = pushTokens.isEmpty ? "" : (detokenizer?.push(pushTokens) ?? "")
-                    stream?.emit(
-                        .delta(text: text, tokens: allTokens, logprobs: nil),
-                        consumingReservation: true)
+                    let publish: () -> Void = {
+                        stream?.emit(
+                            .delta(text: text, tokens: allTokens, logprobs: nil),
+                            consumingReservation: true)
+                    }
+                    if let trackedLoop {
+                        _ = trackedLoop.nativeCommit(publish)
+                    } else {
+                        publish()
+                    }
                 }
             }
             round.committedVerifyTokenCount +=
@@ -1161,6 +1193,7 @@ extension EngineLoopV2 {
             // gather does not cover them (unreachable under the admission
             // gate), the tokens are withheld and the request ends with an
             // error, counted as `logprob_gather_mismatch`.
+            let wantsLogprobs = rec.request.sampling.topLogprobs > 0
             func emittedLogprobs(_ tokens: [Int]) -> (ok: Bool, value: [CBv2TokenLogprob]?) {
                 guard wantsLogprobs, !tokens.isEmpty else { return (true, nil) }
                 let base = batchIndex * (1 + k)
@@ -1177,9 +1210,7 @@ extension EngineLoopV2 {
                 }
                 return (true, entries)
             }
-            if emittedFinalEarly {
-                // Already recorded round audit and enqueued delta emission above.
-            } else if hasStopStrings {
+            if hasStopStrings {
                 // A grammar-failing token is never emitted (ordinary decode
                 // finishes with the error before emitting it).
                 let visibleTokens = keptFailingToken ? Array(kept.dropLast()) : kept
@@ -1190,7 +1221,7 @@ extension EngineLoopV2 {
                             text: textPieces.joined(), tokens: visibleTokens,
                             logprobs: logprobs.value))
                 }
-            } else {
+            } else if !earlyFinalEmit {
                 let endsWithStopToken = finishReason == .stop
                 let visibleTokens = outcome.constraintFailure == nil ? kept : Array(kept.dropLast())
                 let pushTokens = endsWithStopToken ? Array(visibleTokens.dropLast()) : visibleTokens
@@ -1228,8 +1259,8 @@ extension EngineLoopV2 {
                 rec.timing.decodeSteps &+= 1
                 decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
             }
-            // engine-local: per-round audit record (benchmark free-run audit)
-            if !emittedFinalEarly {
+            if !earlyFinalEmit {
+                // engine-local: per-round audit record (benchmark free-run audit)
                 mtp.recordRound(
                     drafted: k, accepted: observedAccepted, emitted: confirmed,
                     audit: CBv2MTPRoundAuditRecord(

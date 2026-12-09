@@ -1350,7 +1350,7 @@ if constexpr (NR == 2) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
+const int ks = int(simdgroup_index_in_threadgroup), count = XVIEW ? ROWS : x0_shape[0];
 const int lr = min(count, max(1, liveRows[0]));
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
@@ -1369,6 +1369,7 @@ const uint sub = fn >> 1, xoff = (fm >> 1) * 8u;
 const uint wrow0 = uint(col + nb0) + fm;
 const int srcId = sources[seg];
 const device T* xsel = srcId == 0 ? x0 : srcId == 1 ? x1 : x2;
+const device uint4* xvp = ((const device uint4*)xsel) + (uint(ks) * 16u + fm * 2u + min(fn >> 1, 1u));
 const device T* xP = xsel + min(sub, uint(lr - 1)) * uint(K) + xoff + uint(ks) * 32u;
 const uint baseLane = lane & ~9u;
 const uint src01 = uint(bytes_shuf_lane(baseLane, min(int(fn), lr - 1)))
@@ -1376,8 +1377,6 @@ const uint src01 = uint(bytes_shuf_lane(baseLane, min(int(fn), lr - 1)))
 const uint xo0 = uint(min(int(fn), lr - 1) * K), xo1 = uint(min(int(fn + 1u), lr - 1) * K);
 const device T* xp0 = xsel + xo0 + xoff + uint(ks) * 32u;
 const uint xDelta = xo1 - xo0;
-const device uint4* pairInput = (const device uint4*)(xsel + (PAIRED_X && fn != 0u ? 2u * K : 0u))
-    + uint(ks) * 8u + fm;
 uint em = escMask[gtile * SK + ks];
 threadgroup float buf[SK * 128];
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -1395,10 +1394,10 @@ if (ks < NSB) {
             nB = ((const device uint2*)(tp + 128u))[lane];
         }
         bfloat4 ub, vb;
-        if constexpr (PAIRED_X) {
-            const uint4 xy = *pairInput; pairInput += SK * 8u;
-            ub = as_type<bfloat4>(ushort4(xy));
-            vb = as_type<bfloat4>(ushort4(xy >> 16u));
+        if constexpr (XVIEW) {
+            const uint4 uvb = *xvp; xvp += SK * 16u;
+            ub = as_type<bfloat4>(uvb.xy);
+            vb = as_type<bfloat4>(uvb.zw);
         } else if constexpr (SHUF) {
             const uint4 xw = *((const device uint4*)xP); xP += SK * 32u;
             const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
@@ -1416,7 +1415,7 @@ if (ks < NSB) {
 threadgroup float* mine = buf + ks * 128;
 simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int countE = min(PAIRED_X ? 3 : int(x0_shape[0]), max(1, liveRows[0]));
+const int countE = min(XVIEW ? ROWS : int(x0_shape[0]), max(1, liveRows[0]));
 int tileE = int(threadgroup_position_in_grid.x), segE = 0, colE = 0;
 for (; segE < NSEG - 1; segE++) {
     const int tiles = (sizes[segE] + 15) / 16;
@@ -1845,10 +1844,6 @@ public enum Inkling2BytesProjection {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// Pack normalized W3 activations once for the segmented attention projections.
-    static var projectionPairsEnabled: Bool { active && segPreEnabled && tileEnabled && pairInputs }
-    private static let pairInputs = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROJECTION_PAIRS"] != "0"
-
     /// `DARKBLOOM_INKLING2_SEG_PRE=0` disables tile-interleaved Pre-Add NR=2/PF=1 `segmentedPreKernel`.
     static let segPreEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SEG_PRE"]?
@@ -2116,11 +2111,18 @@ public enum Inkling2BytesProjection {
         Memory.clearCache()
     }
 
+    /// `DARKBLOOM_INKLING2_ATTN_XVIEW=0` disables pre-arranged `[NSB, 8, 16]` MMA activation views
+    /// for 1...4 row attention projections (default on; 0-ULP bit-identical, drops `simd_shuffle` + 4 GPRs).
+    static let attnXViewEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_XVIEW"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     /// Coded replacement for `Inkling2Kernels.segmentedProduct` (1 ... 8 BF16 rows, BF16 weights).
     /// Returns nil when off or not covered so the caller falls back to the raw kernel.
     static func segmentedProduct(
         _ inputs: [MLXArray], _ segments: [Inkling2Kernels.Segment], outType: DType,
-        projectionPairs: MLXArray? = nil
+        xViews: [MLXArray]? = nil
     ) -> MLXArray? {
         guard active, Inkling2Kernels.narrowOperands,
             let x0 = inputs.first, x0.ndim == 2, x0.dtype == .bfloat16,
@@ -2184,18 +2186,23 @@ public enum Inkling2BytesProjection {
             bank.preTileSK == sk, bank.preTileSizes == sizes,
             let preTile = bank.packedPreTile, let escMask = bank.preEscMask
         {
-            let paired = rows == 3 && projectionPairs?.shape == [inputs.count, 4, k]
-                && projectionPairs?.dtype == .bfloat16
+            let useXView = attnXViewEnabled && rows <= 4 && xViews != nil
+                && xViews!.count == inputs.count
+                && xViews!.allSatisfy({ $0.shape == [k / 32, 8, 16] && $0.dtype == .bfloat16 })
+            let xArgs = useXView
+                ? (0 ..< 3).map { $0 < xViews!.count ? xViews![$0] : xViews![0] }
+                : xs
             let tiles = bank.preTileCount
             let key = LaunchKey(
                 kind: 7, k: k, rows: rows, total: total, base: bank.base, sk: sk,
                 sizesHash: sizesHash, sourcesHash: sourcesHash,
-                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12))
+                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (useXView ? 32 : 0)
+                    + (segments.count << 12))
             let launch = launches.launch(key) {
                 var template: [(String, any KernelTemplateArg)] = [
                     ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
                     ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-                    ("SHUF", shuf), ("PAIRED_X", paired),
+                    ("SHUF", shuf), ("XVIEW", useXView), ("ROWS", rows),
                 ]
                 for i in 0 ..< 8 {
                     template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -2206,15 +2213,8 @@ public enum Inkling2BytesProjection {
                     threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]],
                     outputDTypes: [outType])
             }
-            let operands: [MLXArray]
-            if paired, let projectionPairs {
-                let planes = inputs.indices.map { Inkling2Kernels.plane(projectionPairs, $0) }
-                operands = (0 ..< 3).map { $0 < planes.count ? planes[$0] : planes[0] }
-            } else {
-                operands = xs
-            }
             return launch(
-                operands + [preTile, bank.escapes, bank.rowOffsets, escMask, Inkling2Kernels.liveRowsScalar()]
+                xArgs + [preTile, bank.escapes, bank.rowOffsets, escMask, Inkling2Kernels.liveRowsScalar()]
             )[0]
         }
 

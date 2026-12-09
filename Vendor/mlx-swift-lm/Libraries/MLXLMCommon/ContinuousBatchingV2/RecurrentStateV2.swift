@@ -887,8 +887,10 @@ public final class CBv2RecurrentStateEvaluation {
 
     /// Finalize a captured verify window by committing the state after
     /// `keepPositions` consumed window tokens (1-based; the accepted prefix
-    /// length including the seed column).
-    public func commit(keepPositions: Int) throws {
+    /// length including the seed column). When `retainingStates` is true, the
+    /// transient `input`/`staged` buffers stay alive on this evaluation so
+    /// their MLXArray release can be deferred past the next round's launch.
+    public func commit(keepPositions: Int, retainingStates: Bool = false) throws {
         guard evaluated, !finalized,
             stagedCapturedPositions != nil || stagedPrefixReplayCount > 0
         else {
@@ -897,9 +899,11 @@ public final class CBv2RecurrentStateEvaluation {
         }
         try owner.commit(generation: generation, keepPositions: keepPositions)
         finalized = true
-        input.removeAll(keepingCapacity: false)
-        staged.removeAll(keepingCapacity: false)
-        stagedPrefixReplay = nil
+        if !retainingStates {
+            input.removeAll(keepingCapacity: false)
+            staged.removeAll(keepingCapacity: false)
+            stagedPrefixReplay = nil
+        }
     }
 
     public func rollback() throws {

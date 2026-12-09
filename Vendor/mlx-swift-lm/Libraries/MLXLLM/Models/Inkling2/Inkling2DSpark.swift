@@ -550,6 +550,15 @@ public final class Inkling2DSparkModel: Module {
         }
         return Inkling2PagedAttention.neuralAcceleratorsAvailable
     }()
+    /// `DARKBLOOM_INKLING2_DSPARK_TRIM=0` disables batched 3-layer `symQ6Gemv` for `kvCtxAll`
+    /// (default `1`: keeps `affQ4Gemm` and `symQ5Gemm` identical to `9a6a899`).
+    static let dsparkTrimMask: Int = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_TRIM"] {
+            if let v = Int(raw) { return v != 0 ? 1 : 0 }
+            return ["0", "false", "off", "no"].contains(raw.lowercased()) ? 0 : 1
+        }
+        return 1
+    }()
 
     // MARK: Custom Metal kernels
 
@@ -1209,10 +1218,16 @@ public final class Inkling2DSparkModel: Module {
         constexpr uint NG = uint(K / 64);
         const int rBase = (int(threadgroup_position_in_grid.x) * 4 + int(simdgroup_index_in_threadgroup)) * 2;
         if (rBase >= N) return;
+        const size_t outCols = SILU_MUL ? size_t(N / 2) : size_t(N);
+        const int layer = BATCHED ? int(threadgroup_position_in_grid.z) : 0;
+        const device bfloat16_t* xL = x + size_t(layer) * size_t(M_CONST) * uint(K);
+        const device uint* wqL = wq + size_t(layer) * size_t(N) * NG * 12u;
+        const device half* scL = scales + size_t(layer) * size_t(N) * NG;
+        device bfloat16_t* outL = out + size_t(layer) * size_t(M_CONST) * outCols;
         const uint lane = thread_index_in_simdgroup; const int r0 = rBase, r1 = min(rBase + 1, N - 1);
-        const device uint *w0p = wq + size_t(r0) * NG * 12u, *w1p = wq + size_t(r1) * NG * 12u;
-        const device half *s0p = scales + size_t(r0) * NG, *s1p = scales + size_t(r1) * NG;
-        const device uint4* x4 = (const device uint4*)x;
+        const device uint *w0p = wqL + size_t(r0) * NG * 12u, *w1p = wqL + size_t(r1) * NG * 12u;
+        const device half *s0p = scL + size_t(r0) * NG, *s1p = scL + size_t(r1) * NG;
+        const device uint4* x4 = (const device uint4*)xL;
         float acc0[M_CONST], acc1[M_CONST];
         for (int m = 0; m < M_CONST; m++) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
         constexpr int K8 = K / 8;
@@ -1245,12 +1260,11 @@ public final class Inkling2DSparkModel: Module {
                 }
             }
         }
-        const size_t outCols = SILU_MUL ? size_t(N / 2) : size_t(N);
         for (int m = 0; m < M_CONST; m++) {
             const float v0 = simd_sum(acc0[m]), v1 = simd_sum(acc1[m]);
             if (lane == 0u) {
-                if constexpr (SILU_MUL) out[size_t(m) * outCols + (rBase >> 1)] = static_cast<bfloat16_t>((v0 / (1.0f + exp(-v0))) * v1);
-                else { out[size_t(m) * outCols + r0] = static_cast<bfloat16_t>(v0); if (rBase + 1 < N) out[size_t(m) * outCols + r1] = static_cast<bfloat16_t>(v1); }
+                if constexpr (SILU_MUL) outL[size_t(m) * outCols + (rBase >> 1)] = static_cast<bfloat16_t>((v0 / (1.0f + exp(-v0))) * v1);
+                else { outL[size_t(m) * outCols + r0] = static_cast<bfloat16_t>(v0); if (rBase + 1 < N) outL[size_t(m) * outCols + r1] = static_cast<bfloat16_t>(v1); }
             }
         }
         """, header: metalHeader)
@@ -3539,7 +3553,8 @@ public final class Inkling2DSparkModel: Module {
                 let kvCtxW = concatenated(
                     [attn.kProjContext.weight, attn.vProjContext.weight], axis: 0)
                 kvCtxBF16List.append(kvCtxW)
-                let kvCtxQ = Self.quantizeWeight(kvCtxW, bits: attnBits, tiled: true)
+                let kvCtxQ = Self.quantizeWeight(
+                    kvCtxW, bits: attnBits, tiled: !((Self.dsparkTrimMask & 1) != 0 && attnBits == 6))
                 // Interleave [gate[0], up[0], gate[1], up[1], ...] for single-pass fused SwiGLU.
                 // Pre-tile all M=8 projections (`qkv`, `o` L0/L1, `gateUp` L0/L1, `down` L0..L2, `kvContext` L0..L2)
                 // for 100% coalesced 256B MMA bursts; keep L2 `o` & `gateUp` row-major for fast M<=4 GEMV.
@@ -3558,7 +3573,7 @@ public final class Inkling2DSparkModel: Module {
             derivedLayers = built
             if c.numHiddenLayers == 3, built.count == 3,
                 let kv0 = built[0].kvContext, let kv1 = built[1].kvContext, let kv2 = built[2].kvContext,
-                (kv0.fastKind == 9 || kv0.fastKind == 7),
+                (kv0.fastKind == 9 || kv0.fastKind == 7 || kv0.fastKind == 6),
                 kv1.fastKind == kv0.fastKind, kv2.fastKind == kv0.fastKind,
                 layers.allSatisfy({ $0.featureNorm.weight.dtype == .bfloat16 && $0.attention.kNormContext.weight.dtype == .bfloat16 }),
                 markovHead.featureNorm.weight.dtype == .bfloat16
@@ -3756,7 +3771,10 @@ public final class Inkling2DSparkModel: Module {
                     let flags = (chunk << 1) | (siluMul ? 1 : 0)
                     parts.append(Self.runCached(25, chunk, k, q.outFeatures, flags, [sub, q.weight, q.scales]) {
                         Self.symQ6GemvKernel.prepare(
-                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul)],
+                            template: [
+                                ("K", k), ("N", q.outFeatures), ("M_CONST", chunk),
+                                ("SILU_MUL", siluMul), ("BATCHED", false),
+                            ],
                             grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
                             outputShapes: [[chunk, outCols]], outputDTypes: [.bfloat16])
                     }[0])
@@ -4387,7 +4405,7 @@ public final class Inkling2DSparkModel: Module {
             && c.hiddenSize % 8 == 0 && c.hiddenSize <= 4096 && c.headDim % 64 == 0 && c.headDim <= 256
             && fuseAlpha != nil && ropeFrequencies != nil
             && kvCtxAllWeight != nil && kvCtxAllScales != nil
-            && (kvCtxAllKind == 9 || kvCtxAllKind == 7)
+            && (kvCtxAllKind == 9 || kvCtxAllKind == 7 || kvCtxAllKind == 6)
             && featureNormAll != nil && kNormCtxAll != nil
     }
 
@@ -4466,7 +4484,42 @@ public final class Inkling2DSparkModel: Module {
         let nsg = 2, sk = 2, threads = 32 * sk * nsg
         let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
         let kvAll: MLXArray
-        if kvCtxAllKind == 7 {
+        if kvCtxAllKind == 6 {
+            let tgs = (kvOutCols + 7) / 8
+            if n <= 4 {
+                kvAll = Self.runCached(37, n, c.hiddenSize, kvOutCols, 1, [
+                    pre[0], kvCtxAllWeight!, kvCtxAllScales!,
+                ]) {
+                    Self.symQ6GemvKernel.prepare(
+                        template: [
+                            ("K", c.hiddenSize), ("N", kvOutCols), ("M_CONST", n),
+                            ("SILU_MUL", false), ("BATCHED", true),
+                        ],
+                        grid: (tgs * 128, 1, 3), threadGroup: (128, 1, 1),
+                        outputShapes: [[3, n, kvOutCols]], outputDTypes: [.bfloat16])
+                }[0]
+            } else {
+                var parts: [MLXArray] = []
+                var row = 0
+                while row < n {
+                    let chunk = min(4, n - row)
+                    let sub = contiguous(pre[0][0..., row ..< (row + chunk), 0...])
+                    parts.append(Self.runCached(37, chunk, c.hiddenSize, kvOutCols, 1, [
+                        sub, kvCtxAllWeight!, kvCtxAllScales!,
+                    ]) {
+                        Self.symQ6GemvKernel.prepare(
+                            template: [
+                                ("K", c.hiddenSize), ("N", kvOutCols), ("M_CONST", chunk),
+                                ("SILU_MUL", false), ("BATCHED", true),
+                            ],
+                            grid: (tgs * 128, 1, 3), threadGroup: (128, 1, 1),
+                            outputShapes: [[3, chunk, kvOutCols]], outputDTypes: [.bfloat16])
+                    }[0])
+                    row += chunk
+                }
+                kvAll = concatenated(parts, axis: 1)
+            }
+        } else if kvCtxAllKind == 7 {
             kvAll = Self.runCached(27, n, c.hiddenSize, kvOutCols, 1, [
                 pre[0], kvCtxAllWeight!, kvCtxAllScales!,
             ]) {

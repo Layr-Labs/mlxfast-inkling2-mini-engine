@@ -785,10 +785,29 @@ extension EngineLoopV2 {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EARLY_EMIT"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// Emit a terminal round's tokens and audit record before KV rollback/cleanup
-    /// on the general finalize path (`DARKBLOOM_INKLING2_FINAL_EMIT_FIRST`, default on).
+    /// Emit committed tokens before KV/recurrent/drafter reconciliation on the general finalize path
+    /// (typically the final round of a request) when no stop strings or logprobs apply
+    /// (`DARKBLOOM_INKLING2_FINAL_EMIT_FIRST`, default on).
     static let mtpFinalEmitFirstEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FINAL_EMIT_FIRST"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// Stage single-stream next-plan eligibility before the verify acceptance readback
+    /// (`DARKBLOOM_INKLING2_BOUNDARY_HOIST`, default on).
+    static let mtpBoundaryHoistEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BOUNDARY_HOIST"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// Defer release of the finished verify step & recurrent evaluation until after the next launch
+    /// (`DARKBLOOM_INKLING2_BOUNDARY_DEFER`, default on).
+    static let mtpBoundaryDeferEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BOUNDARY_DEFER"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// Pre-warm base verify depth pipelines at engine startup even when `PL_EXTEND_K == 0`
+    /// (`DARKBLOOM_INKLING2_WARM_BASE_WIDTH`, default on).
+    static let mtpWarmBaseWidthEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_BASE_WIDTH"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
@@ -848,7 +867,7 @@ extension EngineLoopV2 {
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
     /// O(1) recency-indexed suffix lookup (`CBv2PromptSuffixStore`, up to 16-gram longest match)
-    /// with fallback to multi-N recency-first scan when `SAM_LOOKUP=0` or `minN < 4`.
+    /// with fallback to multi-N recency-first scan when `SAM_LOOKUP=0` or `minN < 3`.
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
@@ -1437,18 +1456,21 @@ extension EngineLoopV2 {
     /// trigger cold Metal JIT inside timed decode. Zero overhead (`0 ms`) when `EXTEND_K == 0`.
     func warmExtendKVerifyWidthIfNeeded() {
         let extK = Self.mtpLookupExtendK
-        guard extK > 0, Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
+        let warmExt = extK > 0 && Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled
+        let warmBase = extK == 0 && Self.mtpWarmBaseWidthEnabled
+        guard warmExt || warmBase,
             nativeShutdownState == nil,
             let mtp, mtp.drafter is any CBv2MTPExternalDraftBypassing
         else { return }
         let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
-        guard extK > baseDepth, baseDepth > 0,
+        guard baseDepth > 0, (!warmExt || extK > baseDepth),
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
             recurrentModel.supportsCapturedVerifyWindow,
             let recSpec = recurrentModel.recurrentStateSpec
         else { return }
         let targetID = mtp.model.mtpTargetIdentity ?? ObjectIdentifier(mtp.model)
-        let depthsToWarm = [baseDepth, extK].filter { depth in
+        let candidateDepths = warmExt ? [baseDepth, extK] : [baseDepth]
+        let depthsToWarm = candidateDepths.filter { depth in
             let warmKey = "\(targetID):\(depth)"
             return Self.mtpExtendKWarmLock.withLock {
                 Self.mtpExtendKWarmed.insert(warmKey).inserted
