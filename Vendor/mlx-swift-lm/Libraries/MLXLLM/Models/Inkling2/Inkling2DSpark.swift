@@ -537,6 +537,9 @@ public final class Inkling2DSparkModel: Module {
         ? parseBitsEnv("INKLING2_DSPARK_CTX_BITS", allowed: [6, 8, 16], default: 6) : 16
     /// In-memory sym-Q8 quantization of `rnnStateW` in `markovStep` (`DARKBLOOM_INKLING2_DSPARK_GRU_Q8`, default ON).
     static let gruQ8Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_GRU_Q8")
+    /// Final-step latent-only sym-Q8 Markov GRU (`DARKBLOOM_INKLING2_DSPARK_GRU_LATENT_ONLY`, default ON:
+    /// skips dead `r0`/`r1` gate & candidate rows on the final Markov step, cutting GRU weight DRAM by 66.7%).
+    static let gruLatentOnlyEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_GRU_LATENT_ONLY")
     /// Fused 3-layer batched native-BF16 prefill `contextKV` (`DARKBLOOM_INKLING2_DSPARK_PREFILL_CTX_FUSED`, default ON).
     static let fusedPrefillCtxEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREFILL_CTX_FUSED")
     /// Direct `simdgroup_load` for aligned drafter attention KV tiles (`DARKBLOOM_INKLING2_DSPARK_SDPA_DIRECT`;
@@ -2569,6 +2572,48 @@ public final class Inkling2DSparkModel: Module {
     }
     """, header: metalHeader)
 
+    /// Final-step latent-only sym-Q8 Markov GRU kernel (`25 GPR`, 0 B spill on `g17s`): skips dead
+    /// `r0`/`r1` gate & candidate rows (`-66.7%` weight DRAM: `393 KB -> 131 KB`, skips `sigmoid`,
+    /// `cand`, and `nextState` write/allocation, 0-ULP bit-identical on `latent`).
+    private static let markovGruSymQ8LatentOnlyKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_markov_gru_sym_q8_latent_only",
+        inputNames: ["state", "previous", "context", "tokenEmb", "wq", "scales", "prevRowCount", "prevProb", "rowSkipParams"],
+        outputNames: ["latent"],
+        source: """
+    constexpr uint R8 = uint(R / 8), K8 = uint(2 * R / 8), RG = uint(R / 64), KG = uint(2 * R / 64), TGS = uint(R / 4);
+    const uint tg = threadgroup_position_in_grid.x, b = tg / TGS;
+    if constexpr (GATE_STEP > 0) { if (prevRowCount[b] <= GATE_STEP || prevProb[b] < rowSkipParams[GATE_STEP + 1]) return; }
+    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup, c = (tg % TGS) * 4u + sg;
+    const int tok = previous[b]; float a2 = 0.0f;
+    if constexpr (ZERO_STATE) {
+        threadgroup float4 inp[R / 4];
+        if (tid < R8) { float4 a, d; dspark_u4_bf16(((const device uint4*)(tokenEmb + size_t(tok) * uint(R)))[tid], a, d); inp[2u * tid] = a; inp[2u * tid + 1u] = d; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float4 x0 = inp[2u * lane], x1 = inp[2u * lane + 1u];
+        const uint g = RG + (lane >> 3);
+        const device uint2 *r2 = (const device uint2*)wq + size_t(c + uint(2 * R)) * K8 + R8;
+        const uint2 u2 = r2[lane];
+        a2 = float(scales[size_t(c + uint(2 * R)) * KG + g]) * (dot(float4(as_type<char4>(u2.x)), x0) + dot(float4(as_type<char4>(u2.y)), x1));
+    } else {
+        threadgroup float4 inp[2 * R / 4];
+        if (tid < R8) { float4 a, d; dspark_u4_bf16(((const device uint4*)(state + size_t(b) * uint(R)))[tid], a, d); inp[2u * tid] = a; inp[2u * tid + 1u] = d; }
+        else if (tid < K8) { float4 a, d; dspark_u4_bf16(((const device uint4*)(tokenEmb + size_t(tok) * uint(R)))[tid - R8], a, d); inp[2u * tid] = a; inp[2u * tid + 1u] = d; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const device uint2 *r2 = (const device uint2*)wq + size_t(c + uint(2 * R)) * K8;
+        const device half *s2 = scales + size_t(c + uint(2 * R)) * KG;
+        for (uint i = lane; i < K8; i += 32u) {
+            const uint g = i >> 3;
+            const float4 x0 = inp[2u * i], x1 = inp[2u * i + 1u];
+            const uint2 u2 = r2[i];
+            a2 = fma(float(s2[g]), dot(float4(as_type<char4>(u2.x)), x0) + dot(float4(as_type<char4>(u2.y)), x1), a2);
+        }
+    }
+    const float acc2 = context[size_t(b) * uint(3 * R) + c + uint(2 * R)] + simd_sum(a2);
+    if (lane == 0u) {
+        latent[size_t(b) * uint(R) + c] = static_cast<bfloat16_t>(tanh(float(static_cast<bfloat16_t>(acc2))));
+    }
+    """, header: metalHeader)
+
     /// Load-time GPU packer for 1-thread-per-row SWAR shortlist `foldWeight` (`R = 256`, `group_size = 64`,
     /// `BITS = 2` -> 4.6 MB or `BITS = 4` -> 8.7 MB, 1-step LS FP16 scale, 100% coalesced 32-row block layout).
     private static let packFold1TPRKernel = MLXFast.metalKernel(
@@ -4435,7 +4480,8 @@ public final class Inkling2DSparkModel: Module {
     func markovStep(
         state: MLXArray, previous: MLXArray, context: MLXArray, zeroState: Bool = false,
         gateStep: Int = 0, previousRowCount: MLXArray? = nil,
-        previousProbability: MLXArray? = nil, rowSkipParameters: MLXArray? = nil
+        previousProbability: MLXArray? = nil, rowSkipParameters: MLXArray? = nil,
+        needNextState: Bool = true
     ) -> (state: MLXArray, latent: MLXArray) {
         let r = configuration.markovRank
         let batch = zeroState ? previous.dim(0) : state.dim(0)
@@ -4450,6 +4496,17 @@ public final class Inkling2DSparkModel: Module {
                 let rcIn = activeGate > 0 ? previousRowCount! : Self.dummyI32
                 let ppIn = activeGate > 0 ? previousProbability! : Self.dummyF32
                 let rpIn = activeGate > 0 ? rowSkipParameters! : Self.dummyF32
+                if !needNextState && Self.gruLatentOnlyEnabled {
+                    let out = Self.runCached(121, batch, r, (zeroState ? 1 : 0) | (activeGate << 1), 0, [
+                        stateIn, prev, context, markovHead.tokenEmbedding.weight, q.weight, q.scales, rcIn, ppIn, rpIn,
+                    ]) {
+                        Self.markovGruSymQ8LatentOnlyKernel.prepare(
+                            template: [("R", r), ("ZERO_STATE", zeroState), ("GATE_STEP", activeGate)],
+                            grid: (batch * tgsPerB * 128, 1, 1), threadGroup: (128, 1, 1),
+                            outputShapes: [[batch, r]], outputDTypes: [.bfloat16])
+                    }
+                    return (out[0], out[0])
+                }
                 let out = Self.runCached(31, batch, r, (zeroState ? 1 : 0) | (activeGate << 1), 0, [
                     stateIn, prev, context, markovHead.tokenEmbedding.weight, q.weight, q.scales, rcIn, ppIn, rpIn,
                 ]) {
