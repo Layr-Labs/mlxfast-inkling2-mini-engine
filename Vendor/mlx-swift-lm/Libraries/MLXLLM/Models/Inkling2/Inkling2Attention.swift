@@ -410,12 +410,36 @@ final class Inkling2Attention: Module {
     }
 
     /// Inputs are `[B, L, hidden]` in the model dtype. Returns `[B, L, hidden]`.
+    /// `queryRows` (a prompt's last visit, `Inkling2PromptTail.queryWindow`): the query-group and
+    /// output products take only the last `queryRows` rows, through the same pinned prompt GEMM
+    /// configuration (selected per (N, K), each row with its fixed K loop), so those rows keep their
+    /// bits. Rows in front hold zeros (their outputs are never read); K/V products, the convolutions,
+    /// the cache writes and the attention call keep every row.
     func callAsFunction(
         query x: MLXArray, key keyInput: MLXArray, value valueInput: MLXArray,
-        slot: Int, state: Inkling2StepState
+        slot: Int, state: Inkling2StepState, queryRows: Int? = nil
     ) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
         let dtype = x.dtype
+        let queryStart: Int = {
+            guard let w = queryRows, w > 64, w < l, b == 1, x.ndim == 3, isFull,
+                Inkling2Fused.concatenationActive, let buffers = decodeProjections,
+                buffers.shared == nil, buffers.key != nil, buffers.value != nil, buffers.query != nil,
+                !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
+                type(of: outputProjection) == Linear.self, outputProjection.bias == nil,
+                Inkling2PrefillGEMM.fastEligible(rows: w, weight: outputProjection.weight, dtype: dtype),
+                Inkling2PrefillGEMM.fastEligible(rows: w, weight: buffers.queryPadded ?? buffers.query!, dtype: dtype),
+                Inkling2PrefillGEMM.fastEligible(rows: l, weight: outputProjection.weight, dtype: dtype),
+                Inkling2PrefillGEMM.fastEligible(rows: l, weight: buffers.queryPadded ?? buffers.query!, dtype: dtype)
+            else { return 0 }
+            return l - w
+        }()
+        func zeroPrefixed(_ v: MLXArray) -> MLXArray {
+            guard queryStart > 0 else { return v }
+            var shape = v.shape
+            shape[1] = queryStart
+            return concatenated([MLXArray.zeros(shape, dtype: v.dtype), v], axis: 1)
+        }
         let logScale: Inkling2ProjectionFusion.LogScale =
             isFull
             ? .positions(state.positions, floor: logScalingFloor, alpha: logScalingAlpha)
@@ -442,7 +466,8 @@ final class Inkling2Attention: Module {
             }
             return Inkling2RowExact.linear(layer, inp)
         }
-        let products = concatenatedProducts(query: x, key: keyInput, value: valueInput)
+        let products = concatenatedProducts(
+            query: x, key: keyInput, value: valueInput, queryStart: queryStart)
         // Prefill: Inkling2ProjectionFusion computes the same bits (unified on fresh prefill).
         let queryProducts = products?.query ?? project(queryProjection, x)
         let relativeProducts = products?.relative ?? project(relativeLinear, x)
@@ -552,6 +577,9 @@ final class Inkling2Attention: Module {
                     : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
                         .asType(attended.dtype))
         }
+        if queryStart > 0 {
+            return zeroPrefixed(project(outputProjection, gated[0..., queryStart..., 0...]))
+        }
         return project(outputProjection, gated)
     }
 
@@ -572,9 +600,9 @@ final class Inkling2Attention: Module {
     /// Prefill: a row's result is the same at any chunk length and row
     /// company, as with the separate products (probed per device;
     /// Inkling2ConcatenatedProjectionTests), though not their bits.
-    private func concatenatedProducts(query x: MLXArray, key: MLXArray, value: MLXArray)
-        -> ConcatenatedProducts?
-    {
+    private func concatenatedProducts(
+        query x: MLXArray, key: MLXArray, value: MLXArray, queryStart: Int = 0
+    ) -> ConcatenatedProducts? {
         guard Inkling2Fused.concatenationActive, let buffers = decodeProjections,
             let queryWeight = buffers.query
         else { return nil }
@@ -607,9 +635,18 @@ final class Inkling2Attention: Module {
                 query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
                 key: parts[4], value: parts[5])
         }
-        let q = split(
-            matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded),
-            querySizes)
+        let queryGroup: MLXArray
+        if queryStart > 0 {
+            let window = matmulProj(
+                x[0..., queryStart..., 0...], transposedWeight: queryWeight,
+                paddedWeight: buffers.queryPadded)
+            var shape = window.shape
+            shape[1] = queryStart
+            queryGroup = concatenated([MLXArray.zeros(shape, dtype: window.dtype), window], axis: 1)
+        } else {
+            queryGroup = matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded)
+        }
+        let q = split(queryGroup, querySizes)
         var products = ConcatenatedProducts(query: q[0], relative: q[1], sink: q[2], gate: q[3])
         if let keyWeight = buffers.key, let valueWeight = buffers.value {
             let kvRows = keyProjection.weight.dim(0), kTotal = keyWeight.dim(0)

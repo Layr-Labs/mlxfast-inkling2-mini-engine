@@ -318,8 +318,23 @@ final class Inkling2DecoderLayer: Module {
         }
 
         Inkling2Diagnostics.section?("inputs", [queryInput, keyInput, valueInput])
+        // A prompt's last visit reads only its tail rows (Inkling2PromptTail): the query side then runs
+        // on the last 128-row-aligned window that covers the tail and its post-attention look-back.
+        let queryWindow: Int? = {
+            guard Inkling2PromptTail.queryTrimEnabled, messages == nil, factoredMessages == nil,
+                controllers == nil, hidden.ndim == 3,
+                !((state as? Inkling2EngineStepState)?.capturesPositions ?? false),
+                let tail = Inkling2PromptTail.rows(
+                    layer: index, length: hidden.dim(1), kernel: postMLPConvolution.kernel,
+                    grouped: Inkling2PromptTail.groupedExperts(
+                        mlp, rows: postMLPConvolution.kernel, hidden: hidden.dim(2), dtype: dtype))
+            else { return nil }
+            return Inkling2PromptTail.queryWindow(
+                length: hidden.dim(1), tail: tail, lookBack: postAttentionConvolution.kernel - 1)
+        }()
         let attended = attention(
-            query: queryInput, key: keyInput, value: valueInput, slot: slot, state: state)
+            query: queryInput, key: keyInput, value: valueInput, slot: slot, state: state,
+            queryRows: queryWindow)
         Inkling2Diagnostics.section?("attention", [attended])
         var residual: MLXArray
         var mlpBlocks = blocks
@@ -428,6 +443,20 @@ enum Inkling2PromptTail {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL_ROWS"].flatMap(Int.init)
     @TaskLocal static var finalLayer: Int? = nil
     @TaskLocal static var dropPrefix = false
+    /// `DARKBLOOM_INKLING2_LAT_TRIM=0` keeps the last visit's query side on every row.
+    static let queryTrimEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LAT_TRIM"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// The last `length - floor((length - need) / 128) * 128` rows, need = max(tail + lookBack, 65):
+    /// 128 rows at a 512-token prompt, aligned to the full call's 128-row boundaries; nil if no row is saved.
+    static func queryWindow(length: Int, tail: Int, lookBack: Int) -> Int? {
+        let need = max(tail + max(0, lookBack), 65)
+        guard length > need else { return nil }
+        let window = length - ((length - need) / 128) * 128
+        return window < length ? window : nil
+    }
 
     static func groupedExperts(_ mlp: Inkling2SparseMoE, rows: Int, hidden: Int, dtype: DType) -> Bool {
         guard let gateUp = Inkling2MoEPrefill.Bank(mlp.experts.gateUp),

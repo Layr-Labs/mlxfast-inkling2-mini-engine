@@ -2,6 +2,7 @@
 //
 // Finalize-time target-authoritative acceptance, streaming, and KV rollback.
 
+import Cmlx
 import Foundation
 import MLX
 
@@ -113,10 +114,89 @@ extension EngineLoopV2 {
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }()
 
+    /// Poll the acceptance packet's completion before the round's readback (`DARKBLOOM_CBV2_MTP_SPIN_READBACK=1`;
+    /// default off). The readback is the round's one host sync; a plain wait blocks in the completion event's
+    /// `waitUntilSignaledValue` and wakes after the signal by the scheduler's latency. Polling
+    /// `array::is_available` (it only reads the event's signaled value and marks the array available) returns as
+    /// soon as the event is signaled, and the readback then copies without waiting. No value, order or graph
+    /// changes. Unset or `0` keeps the plain wait. A poll that reaches 250 ms falls back to the plain wait and turns polling
+    /// off for the rest of the process.
+    static let mtpSpinReadback: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_SPIN_READBACK"]
+        else { return false }
+        return !["0", "false", "no", "off"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }()
+    /// Optional sleep before the poll (`DARKBLOOM_CBV2_MTP_SPIN_LEAD_US`, default 0 = poll from the start): sleep
+    /// until the running average of recent waits minus this many microseconds, then poll.
+    static let mtpSpinLeadMicros: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_SPIN_LEAD_US"],
+            let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), value > 0
+        else { return 0 }
+        return value
+    }()
+    /// Engine-loop thread only.
+    nonisolated(unsafe) private static var mtpSpinWaitAverageNanos: Double = 0
+    nonisolated(unsafe) private static var mtpSpinDisabled = false
+
+    /// Polls `array`'s completion until it is available or 250 ms pass; never evaluates or reads values.
+    private static func mtpSpinUntilAvailable(_ array: MLXArray) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        if mtpSpinLeadMicros > 0, mtpSpinWaitAverageNanos > 0 {
+            let sleepNanos = mtpSpinWaitAverageNanos - Double(mtpSpinLeadMicros) * 1000
+            if sleepNanos >= 2000 { usleep(useconds_t(sleepNanos / 1000)) }
+        }
+        let deadline = start &+ 250_000_000
+        var available = false
+        var iterations = 0
+        while true {
+            if _mlx_array_is_available(&available, array.ctx) != 0 || available { break }
+            iterations &+= 1
+            if iterations & 255 == 0, DispatchTime.now().uptimeNanoseconds > deadline {
+                mtpSpinDisabled = true
+                break
+            }
+        }
+        let waited = Double(DispatchTime.now().uptimeNanoseconds &- start)
+        mtpSpinWaitAverageNanos =
+            mtpSpinWaitAverageNanos == 0 ? waited : 0.875 * mtpSpinWaitAverageNanos + 0.125 * waited
+    }
+
     private typealias MTPPrelaunchRow = (
         id: CBv2RequestID, batchIndex: Int, seed: Int32, hidden: MLXArray,
         state: any CBv2MTPRequestState, committedDrafts: Int, remaining: Int
     )
+
+    /// Peek-gated prelaunch after a lookup round (`DARKBLOOM_INKLING2_PEEK_PRELAUNCH`, default on). A round that
+    /// verified a prompt-lookup block skipped the drafter, so the record does not prelaunch the next draft. Here the
+    /// next round's lookup is computed from the history plus this round's committed tokens (the same cascade the
+    /// next round runs); only when it finds no match, so the next round will run the drafter anyway, the next draft
+    /// is prelaunched now, as after a drafter round. The drafter does no work the record would not do; it starts
+    /// earlier. `0` keeps the record's rule.
+    static let mtpPeekPrelaunchEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PEEK_PRELAUNCH"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// True when the peek allows a prelaunch: the switch is on, prompt lookup is on, and the next round's lookup
+    /// over `tokens` + this round's `confirmed` committed tokens finds no match. The peek runs the next round's own
+    /// lookup call (`mtpPromptLookup(..., requestID:)`, i.e. the prompt suffix store when it serves the request), and
+    /// a match is handed to the next round as its planned lookup (`storePlannedLookup`), which that round takes
+    /// before computing its own. The peek and the next round therefore see one lookup result.
+    static func mtpPeekPrelaunchAllows(
+        tokens: [Int], host: [Int32], k: Int, confirmed: Int, id: CBv2RequestID, driver: CBv2MTPRoundDriver
+    ) -> Bool {
+        guard mtpPeekPrelaunchEnabled, mtpPromptLookupEnabled, confirmed > 0, k > 0, host.count >= k + confirmed
+        else { return false }
+        var history = tokens
+        history.reserveCapacity(tokens.count + confirmed)
+        for i in 0 ..< confirmed { history.append(Int(host[k + i])) }
+        guard let carry = history.last else { return false }
+        guard let proposal = mtpPromptLookup(history, carry: carry, minK: k, maxK: k, requestID: id.raw)
+        else { return true }
+        driver.storePlannedLookup(id: id, tokensCount: history.count, carryToken: carry, proposal: proposal)
+        return false
+    }
 
     private func mtpTryPrelaunchNextDraft(
         driver mtp: CBv2MTPRoundDriver, verify: CBv2MTPRoundInFlight.Verify,
@@ -311,6 +391,11 @@ extension EngineLoopV2 {
         }
         guard
             completedNativeReadback({
+                if Self.mtpSpinReadback, !Self.mtpSpinDisabled, nativeShutdownState == nil,
+                    verify.rows.count == 1, mtp.config.fixedDraftTokens != nil
+                {
+                    Self.mtpSpinUntilAvailable(verify.acceptancePacket)
+                }
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2CoreInstrumentation.recordHostSync()
                 if mtp.usesMarginalPolicy {
@@ -453,7 +538,10 @@ extension EngineLoopV2 {
                     let prelaunchedAssistantFinalized =
                         !speculationConfirmed
                         && !siblingBranch2
-                        && !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled)
+                        && !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled
+                            && !Self.mtpPeekPrelaunchAllows(
+                                tokens: rec.tokens, host: host, k: k, confirmed: confirmed, id: id,
+                                driver: mtp))
                         && !verify.includesAssistantPrefill && nextRemaining >= 2
                         && rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
                         && !rec.isPaused && !rec.cancelRequested
@@ -1044,6 +1132,33 @@ extension EngineLoopV2 {
 
             // Correct KV and scheduler state before any terminal release.
             let confirmed = kept.count
+            let observedAccepted = min(accepted, confirmed)
+            let wantsLogprobs = rec.request.sampling.topLogprobs > 0
+            let emittedFinalEarly =
+                Self.mtpFinalEmitFirstEnabled
+                && finishReason != nil
+                && !hasStopStrings
+                && !wantsLogprobs
+                && outcome.constraintFailure == nil
+                && nativeShutdownState == nil
+            if emittedFinalEarly {
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+                let endsWithStopToken = finishReason == .stop
+                let allTokens = kept
+                let pushTokens = endsWithStopToken ? Array(allTokens.dropLast()) : allTokens
+                let stream = stream(for: id)
+                stream?.reserveEmission()
+                enqueueDetokenization(owner: detokenizer) {
+                    let text = pushTokens.isEmpty ? "" : (detokenizer?.push(pushTokens) ?? "")
+                    stream?.emit(
+                        .delta(text: text, tokens: allTokens, logprobs: nil),
+                        consumingReservation: true)
+                }
+            }
             round.committedVerifyTokenCount +=
                 kept.filter {
                     !rec.request.stopTokens.contains($0)
@@ -1134,7 +1249,6 @@ extension EngineLoopV2 {
             // gather does not cover them (unreachable under the admission
             // gate), the tokens are withheld and the request ends with an
             // error, counted as `logprob_gather_mismatch`.
-            let wantsLogprobs = rec.request.sampling.topLogprobs > 0
             func emittedLogprobs(_ tokens: [Int]) -> (ok: Bool, value: [CBv2TokenLogprob]?) {
                 guard wantsLogprobs, !tokens.isEmpty else { return (true, nil) }
                 let base = batchIndex * (1 + k)
@@ -1151,7 +1265,9 @@ extension EngineLoopV2 {
                 }
                 return (true, entries)
             }
-            if hasStopStrings {
+            if emittedFinalEarly {
+                // Already recorded round audit and enqueued delta emission above.
+            } else if hasStopStrings {
                 // A grammar-failing token is never emitted (ordinary decode
                 // finishes with the error before emitting it).
                 let visibleTokens = keptFailingToken ? Array(kept.dropLast()) : kept
@@ -1188,7 +1304,6 @@ extension EngineLoopV2 {
                 }
             }
 
-            let observedAccepted = min(accepted, confirmed)
             // Per-request timing: this verify row confirmed at the step's
             // readback-done instant (already read by `finalize`).
             rec.recordStepParticipation(step: step, batchRows: step.tokenProducingRows)
@@ -1202,11 +1317,13 @@ extension EngineLoopV2 {
                 decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
             }
             // engine-local: per-round audit record (benchmark free-run audit)
-            mtp.recordRound(
-                drafted: k, accepted: observedAccepted, emitted: confirmed,
-                audit: CBv2MTPRoundAuditRecord(
-                    requestID: id.raw, drafted: k,
-                    accepted: accepted, committed: confirmed))
+            if !emittedFinalEarly {
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+            }
             let rejectionObserved = accepted < k && confirmed > accepted
             let acceptanceTruncated =
                 !rejectionObserved && confirmed <= accepted && confirmed < k
