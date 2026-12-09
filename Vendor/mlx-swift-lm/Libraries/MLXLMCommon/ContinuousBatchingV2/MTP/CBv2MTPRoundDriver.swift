@@ -179,6 +179,10 @@ final class CBv2MTPRoundInFlight {
         var logprobs: CBv2Logprobs.Gathered? = nil
         /// True when prompt lookup bypassed the drafter forward for this round.
         var skippedDrafter = false
+        /// True when the acceptance packet ends with 1 trailing int32 sibling-root-fork flag.
+        var hasSiblingFlag = false
+        /// A batch-1 drafter round's P1 inputs (`CBv2MTPP1`); nil unless P1 or its census is on.
+        var p1: CBv2MTPP1Round? = nil
 
     }
 
