@@ -768,7 +768,23 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 }
             };
 
-            template <bool SHUF>
+            inline bfloat4 bytes_apply_og_bf16(bfloat4 a, bfloat4 g) {
+                return bfloat4(
+                    bfloat(float(a.x) * ink2_sigmoid(float(g.x))),
+                    bfloat(float(a.y) * ink2_sigmoid(float(g.y))),
+                    bfloat(float(a.z) * ink2_sigmoid(float(g.z))),
+                    bfloat(float(a.w) * ink2_sigmoid(float(g.w))));
+            }
+
+            template <bool PREGATED>
+            inline bfloat4 bytes_read_og_bf16(const device bfloat* a, const device bfloat* g, uint sh) {
+                const bfloat4 values = as_type<bfloat4>(ushort4((*((const device uint4*)a)) >> sh));
+                if constexpr (PREGATED) return values;
+                const bfloat4 gates = as_type<bfloat4>(ushort4((*((const device uint4*)g)) >> sh));
+                return bytes_apply_og_bf16(values, gates);
+            }
+
+            template <bool SHUF, bool PREGATED>
             inline void bytes_load_og_bf16(
                 const device bfloat* att, const device bfloat* prod,
                 uint aBase, uint pBase, uint a0Base, uint a1Base, uint p0Base, uint p1Base,
@@ -776,34 +792,16 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 thread bfloat4& ub, thread bfloat4& vb) {
                 const uint kOff = uint(s) * 32u;
                 if constexpr (SHUF) {
-                    const bfloat4 ab = as_type<bfloat4>(ushort4((*((const device uint4*)(att + aBase + kOff))) >> sh));
-                    const bfloat4 gb = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + pBase + kOff))) >> sh));
-                    const uint2 g2 = as_type<uint2>(bfloat4(
-                        bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))),
-                        bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
-                        bfloat(float(ab.z) * ink2_sigmoid(float(gb.z))),
-                        bfloat(float(ab.w) * ink2_sigmoid(float(gb.w)))));
+                    const uint2 g2 = as_type<uint2>(bytes_read_og_bf16<PREGATED>(att + aBase + kOff, prod + pBase + kOff, sh));
                     const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
                     ub = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s0L), simd_shuffle(g2.y, s0L)));
                     vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
                 } else {
-                    const bfloat4 a0 = as_type<bfloat4>(ushort4((*((const device uint4*)(att + a0Base + kOff))) >> sh));
-                    const bfloat4 g0 = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + p0Base + kOff))) >> sh));
-                    ub = bfloat4(
-                        bfloat(float(a0.x) * ink2_sigmoid(float(g0.x))),
-                        bfloat(float(a0.y) * ink2_sigmoid(float(g0.y))),
-                        bfloat(float(a0.z) * ink2_sigmoid(float(g0.z))),
-                        bfloat(float(a0.w) * ink2_sigmoid(float(g0.w))));
+                    ub = bytes_read_og_bf16<PREGATED>(att + a0Base + kOff, prod + p0Base + kOff, sh);
                     if (sameR) {
                         vb = ub;
                     } else {
-                        const bfloat4 a1 = as_type<bfloat4>(ushort4((*((const device uint4*)(att + a1Base + kOff))) >> sh));
-                        const bfloat4 g1 = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + p1Base + kOff))) >> sh));
-                        vb = bfloat4(
-                            bfloat(float(a1.x) * ink2_sigmoid(float(g1.x))),
-                            bfloat(float(a1.y) * ink2_sigmoid(float(g1.y))),
-                            bfloat(float(a1.z) * ink2_sigmoid(float(g1.z))),
-                            bfloat(float(a1.w) * ink2_sigmoid(float(g1.w))));
+                        vb = bytes_read_og_bf16<PREGATED>(att + a1Base + kOff, prod + p1Base + kOff, sh);
                     }
                 }
             }
@@ -1531,6 +1529,27 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
 """,
         header: transformedHeader)
 
+    /// Prepare the rounded projection inputs once before the output tiles consume them.
+    fileprivate static let outputGateInputKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_output_gate_input",
+        inputNames: ["att", "prod", "liveRows"], outputNames: ["out"],
+        source: """
+const uint idx = thread_position_in_grid.x * 4u;
+const int count = att_shape[0];
+if (idx >= uint(count) * uint(K)) return;
+const uint row = idx / uint(K), col = idx % uint(K);
+const uint live = uint(min(count, max(1, liveRows[0])));
+bfloat4 value = bfloat4(bfloat(0));
+if (row < live) {
+    const bfloat4 a = *reinterpret_cast<const device bfloat4*>(att + idx);
+    const bfloat4 g = *reinterpret_cast<const device bfloat4*>(prod + row * uint(PNTOT) + uint(GO) + col);
+    value = bytes_apply_og_bf16(a, g);
+}
+*reinterpret_cast<device bfloat4*>(out + idx) = value;
+""",
+        header: transformedHeader,
+        ensureRowContiguous: false)
+
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`; `liveRows`-aware; 0 B spill
     /// on `applegpu_g17s`, zero-copy strided `ap`, zero `coherent`/atomics/`seq_cst`).
@@ -1570,7 +1589,7 @@ if constexpr (NR == 3) {
         uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
         uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
         bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+        bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
         const int k0 = s * 32 + sub * 8;
         bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
         s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
@@ -1596,7 +1615,7 @@ if constexpr (NR == 3) {
                 ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
             }
             bfloat4 ub, vb;
-            bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+            bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
             bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + 8u, s * 32 + sub * 8, uint(BASE), ub, vb);
             s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1;
         }
@@ -1610,7 +1629,7 @@ if constexpr (NR == 3) {
         const uint sb0 = sbBase + uint(s) * 12u;
         const uint2 s0 = *((const device uint2*)(packed + sb0)); const uint c0 = packed[sb0 + cOff];
         bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+        bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
         bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, s * 32 + sub * 8, uint(BASE), ub, vb);
     }
     simdgroup_store(acc0, buf + ks * 64, 8);
@@ -1853,6 +1872,8 @@ public enum Inkling2BytesProjection {
     }()
     @TaskLocal static var oProjPostAttnOverride: Bool? = nil
     static var oProjPostAttnActive: Bool { oProjPostAttnOverride ?? oProjPostAttnEnabled }
+    private static let precomputeOutputGate =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PRECOMPUTE_OUTPUT_GATE"] ?? "1") == "1"
 
     /// Tile output-group multiplier for `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR`:
     /// `1`, `2`, or `3` (default)).
@@ -2304,9 +2325,29 @@ public enum Inkling2BytesProjection {
         let shuf = rows <= 4
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
+        let pregated = precomputeOutputGate && rows == tokens && (2 ... 4).contains(rows)
+        let liveRows = Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip)
+        let projectionInput: MLXArray
+        if pregated {
+            let gateKey = LaunchKey(
+                kind: 8, k: k, rows: rows, total: 0, base: 0, sk: 0,
+                sizesHash: pntot, sourcesHash: offset, flags: 0)
+            let gateLaunch = launches.launch(gateKey) {
+                let threads = 128
+                let grid = ((rows * k / 4 + threads - 1) / threads) * threads
+                return Inkling2BytesRows.outputGateInputKernel.prepare(
+                    template: [("K", k), ("PNTOT", pntot), ("GO", offset)],
+                    grid: (grid, 1, 1), threadGroup: (threads, 1, 1),
+                    outputShapes: [[rows, k]], outputDTypes: [.bfloat16])
+            }
+            projectionInput = gateLaunch([attended, products, liveRows])[0]
+        } else {
+            projectionInput = attended
+        }
         let flags =
             nr
             | (shuf ? 4 : 0)
+            | (pregated ? 8 : 0)
             | (lc == 1 ? 16 : 0)
             | (referenceRounding ? 32 : 0)
             | (boundary ? 64 : 0)
@@ -2320,7 +2361,7 @@ public enum Inkling2BytesProjection {
             Inkling2BytesRows.oProjPostAttnConvKernel.prepare(
                 template: [
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
-                    ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
+                    ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf), ("PREGATED", pregated),
                     ("LC", lc), ("RR", referenceRounding),
                     ("BOUNDARY", boundary), ("CAP", capture),
                 ],
@@ -2329,9 +2370,8 @@ public enum Inkling2BytesProjection {
                 outputDTypes: [.float32, .bfloat16])
         }
         let res = launch([
-            attended, products, bank.packed, bank.escapes, bank.rowOffsets,
-            convState, convWeight, hidden, tokensParams,
-            Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
+            projectionInput, products, bank.packed, bank.escapes, bank.rowOffsets,
+            convState, convWeight, hidden, tokensParams, liveRows,
         ])
         return (res[0], res[1])
     }
