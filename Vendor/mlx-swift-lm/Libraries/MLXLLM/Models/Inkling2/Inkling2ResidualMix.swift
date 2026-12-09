@@ -127,7 +127,7 @@ enum Inkling2ResidualMix {
     /// Single-pass in-register `pass1 + softmax` for `states <= 5`: loads each
     /// state ONCE into `v0..v{S-1}[PER]` (`T=256, SIMDS=8, PER=9`, 1 barrier for
     /// all norms, 0-ULP bit-identical to `pass1AndSoftmax`, 0 B spill on `g17s` & `g15d`).
-    private static func singlePassAndSoftmax(states: Int) -> String {
+    static func singlePassAndSoftmax(states: Int) -> String {
         let vDecls = (0 ..< states).map { "v\($0)[PER]" }.joined(separator: ", ")
         let ssDecls = (0 ..< states).map { "ss\($0)=0.0f" }.joined(separator: ", ")
         let loadLines = (0 ..< states).map {
@@ -777,5 +777,261 @@ if constexpr (SHARED_H) {
         }
         let o = launch([hView, f.s0, f.s1, f.inv0, f.inv1, f.weights])
         return (o[0].reshaped(1, l, 2 * hidden), o[1].reshaped(1, l, 2 * hidden), o[2].reshaped(1, l, 2 * hidden))
+    }
+}
+
+// MARK: - Loop-visit residual mix + factored gate input, one launch
+
+/// `Inkling2ResidualMix.mix` (`S <= 4`, single-pass in-register) followed by the factored gate input
+/// (`Inkling2GateInput.normalized*Factored`) in one kernel. Both original kernels give a thread the same
+/// elements (`h = tid + j * 256`), so the mixed values stay in registers instead of a round trip through
+/// device memory; every product, fma and reduction is the original text in the original order, so the
+/// outputs are bit-identical to the two launches. The mixed rows are still written (`hout`): the message
+/// gate tail reads them. `DARKBLOOM_INKLING2_LOOP_MIX_GATE_FUSE=0` keeps the two launches.
+enum Inkling2LoopMixGate {
+    static let enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOP_MIX_GATE_FUSE"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    static let minimumStates = 2
+    static let maximumStates = 4
+
+    /// Mix phase: `mixv[q * PER + j]` holds `out[row, q, tid + j * T]` (0 past `H`), `hout` the same rows.
+    private static func mixPhase(states: Int) -> String {
+        let wLoads = (0 ..< states).map { "wq\($0)=weights[q*S+\($0)]" }.joined(separator: ", ")
+        let outFmas = (0 ..< states).map { "acc=fma(wq\($0),v\($0)[j],acc);" }.joined(separator: " ")
+        return """
+            \(Inkling2ResidualMix.singlePassAndSoftmax(states: states))
+            float mixv[NQ*PER];
+            const size_t outBase=size_t(row)*NQ*H;
+            for (int q=0; q<NQ; ++q) {
+            const float \(wLoads);
+            for (int j=0; j<PER; ++j) {
+            const int h=int(tid)+j*T;
+            float acc=0.0f; \(outFmas)
+            mixv[q*PER+j]=h<H?acc:0.0f;
+            if (h<H) hout[outBase+size_t(q)*H+h]=acc;
+            }
+            }
+            """
+    }
+
+    /// One gate (`QIDX`) after a one-query mix: `Inkling2GateInput.kernelFactored1` on `mixv`.
+    static func source1(states: Int) -> String {
+        """
+        \(mixPhase(states: states))
+        threadgroup float gstat[2*SIMDS];
+        const size_t ob=size_t(row)*2*H;
+        const float i0=inv0[row], i1=inv1[row], w0=mw[(row*4+QIDX)*2+0], w1=mw[(row*4+QIDX)*2+1];
+        float xm[PER]; float sh=0.0f, sm=0.0f;
+        for (int j=0; j<PER; ++j) {
+            const int i=int(tid)+j*T;
+            const float hv=mixv[j];
+            float mv=0.0f;
+            if (i<H) {
+                const float c0=float(f0[base+i])*i0, c1=float(f1[base+i])*i1;
+                mv=fma(w0,c0,mv); mv=fma(w1,c1,mv);
+            }
+            xm[j]=mv;
+            sh=fma(hv,hv,sh); sm=fma(mv,mv,sm);
+        }
+        sh=simd_sum(sh); sm=simd_sum(sm);
+        if (lane==0) { gstat[simd]=sh; gstat[SIMDS+simd]=sm; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float th=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { th+=gstat[g]; tm+=gstat[SIMDS+g]; }
+        const float ih=rsqrt(th/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
+        for (int j=0; j<PER; ++j) {
+            const int i=int(tid)+j*T;
+            if (i<H) { out[ob+i]=bfloat(mixv[j]*ih); out[ob+H+i]=bfloat(xm[j]*im); }
+        }
+        """
+    }
+
+    /// Three gates after the mix: `Inkling2GateInput.kernelFactored3` on `mixv`
+    /// (`sharedH`: one query, `NQ = 1`; else three, `NQ = 3`).
+    static func source3(states: Int, sharedH: Bool) -> String {
+        let head = """
+            \(mixPhase(states: states))
+            threadgroup float gstat[4*SIMDS];
+            const size_t ob=size_t(row)*2*H;
+            const float i0=inv0[row], i1=inv1[row];
+            float fa[PER], fb[PER];
+            for (int j=0; j<PER; ++j) {
+                const int i=int(tid)+j*T;
+                fa[j]=i<H?(float(f0[base+i])*i0):0.0f;
+                fb[j]=i<H?(float(f1[base+i])*i1):0.0f;
+            }
+            """
+        if sharedH {
+            return head + """
+
+                const float w00=mw[(row*4+0)*2+0], w01=mw[(row*4+0)*2+1];
+                const float w10=mw[(row*4+1)*2+0], w11=mw[(row*4+1)*2+1];
+                const float w20=mw[(row*4+2)*2+0], w21=mw[(row*4+2)*2+1];
+                float sh=0.0f, sm0=0.0f, sm1=0.0f, sm2=0.0f;
+                for (int j=0; j<PER; ++j) {
+                    const float hv=mixv[j], a=fa[j], b=fb[j];
+                    sh=fma(hv,hv,sh);
+                    float m0=0.0f; m0=fma(w00,a,m0); m0=fma(w01,b,m0); sm0=fma(m0,m0,sm0);
+                    float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1); sm1=fma(m1,m1,sm1);
+                    float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2); sm2=fma(m2,m2,sm2);
+                }
+                sh=simd_sum(sh); sm0=simd_sum(sm0); sm1=simd_sum(sm1); sm2=simd_sum(sm2);
+                if (lane==0) { gstat[simd]=sh; gstat[SIMDS+simd]=sm0; gstat[2*SIMDS+simd]=sm1; gstat[3*SIMDS+simd]=sm2; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float th=0.0f, tm0=0.0f, tm1=0.0f, tm2=0.0f;
+                for (int g=0; g<SIMDS; ++g) { th+=gstat[g]; tm0+=gstat[SIMDS+g]; tm1+=gstat[2*SIMDS+g]; tm2+=gstat[3*SIMDS+g]; }
+                const float ih=rsqrt(th/float(H)+1e-6f);
+                const float im0=rsqrt(tm0/float(H)+1e-6f), im1=rsqrt(tm1/float(H)+1e-6f), im2=rsqrt(tm2/float(H)+1e-6f);
+                device bfloat *p0=o0+ob, *p1=o1+ob, *p2=o2+ob;
+                for (int j=0; j<PER; ++j) {
+                    const int i=int(tid)+j*T;
+                    if (i<H) {
+                        const bfloat rh=bfloat(mixv[j]*ih); const float a=fa[j], b=fb[j];
+                        float m0=0.0f; m0=fma(w00,a,m0); m0=fma(w01,b,m0);
+                        float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1);
+                        float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2);
+                        p0[i]=rh; p0[H+i]=bfloat(m0*im0); p1[i]=rh; p1[H+i]=bfloat(m1*im1); p2[i]=rh; p2[H+i]=bfloat(m2*im2);
+                    }
+                }
+                """
+        }
+        return head + """
+
+            device bfloat* outs[3]={o0,o1,o2};
+            _Pragma("clang loop unroll(full)")
+            for (int q=0; q<3; ++q) {
+                const float w0=mw[(row*4+q)*2+0], w1=mw[(row*4+q)*2+1];
+                float xm[PER]; float sh=0.0f, sm=0.0f;
+                for (int j=0; j<PER; ++j) {
+                    const float hv=mixv[q*PER+j];
+                    float mv=0.0f; mv=fma(w0,fa[j],mv); mv=fma(w1,fb[j],mv);
+                    xm[j]=mv;
+                    sh=fma(hv,hv,sh); sm=fma(mv,mv,sm);
+                }
+                sh=simd_sum(sh); sm=simd_sum(sm);
+                const int sb=(q&1)*2*SIMDS;
+                if (lane==0) { gstat[sb+simd]=sh; gstat[sb+SIMDS+simd]=sm; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float th=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { th+=gstat[sb+g]; tm+=gstat[sb+SIMDS+g]; }
+                const float ih=rsqrt(th/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
+                device bfloat* op=outs[q]+ob;
+                for (int j=0; j<PER; ++j) {
+                    const int i=int(tid)+j*T;
+                    if (i<H) { op[i]=bfloat(mixv[q*PER+j]*ih); op[H+i]=bfloat(xm[j]*im); }
+                }
+            }
+            """
+    }
+}
+
+extension Inkling2LoopMixGate {
+    private struct LaunchKey: Hashable {
+        let variant: Int  // 0: one gate; 1: three gates, shared h; 2: three gates, one h per gate
+        let states: Int
+        let rows: Int
+        let qIndex: Int
+    }
+
+    private final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+        var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+        static let capacity = 1024
+    }
+    private static let cache = Cache()
+
+    private static func kernel(variant: Int, states: Int) -> MLXFast.MLXFastKernel {
+        let tag = variant * 16 + states
+        return cache.lock.withLock {
+            if let k = cache.kernels[tag] { return k }
+            let names = (0 ..< states).map { "s\($0)" } + ["queries", "f0", "f1", "inv0", "inv1", "mw"]
+            let k: MLXFast.MLXFastKernel
+            if variant == 0 {
+                k = MLXFast.metalKernel(
+                    name: "inkling2_loop_mix_gate1_s\(states)", inputNames: names,
+                    outputNames: ["hout", "out"], source: source1(states: states),
+                    ensureRowContiguous: true)
+            } else {
+                k = MLXFast.metalKernel(
+                    name: "inkling2_loop_mix_gate3_s\(states)_v\(variant)", inputNames: names,
+                    outputNames: ["hout", "o0", "o1", "o2"],
+                    source: source3(states: states, sharedH: variant == 1),
+                    ensureRowContiguous: true)
+            }
+            cache.kernels[tag] = k
+            return k
+        }
+    }
+
+    private static func run(
+        variant: Int, queries: MLXArray, states: [MLXArray], messages f: Inkling2FactoredMessages,
+        qIndex: Int
+    ) -> [MLXArray]? {
+        let nq = variant == 2 ? 3 : 1
+        guard enabled, Inkling2GateInput.enabled, Inkling2ResidualMix.active,
+            states.count >= minimumStates, states.count <= maximumStates,
+            queries.dtype == .float32, queries.size == nq * 2304,
+            states.allSatisfy({
+                $0.ndim == 3 && $0.dim(0) == 1 && $0.dim(2) == 2304 && $0.shape == states[0].shape
+                    && ($0.dtype == .bfloat16 || $0.dtype == .float32)
+            }),
+            f.s0.ndim == 2, f.s0.dim(1) == 2304, f.s0.dtype == .bfloat16, f.s1.dtype == .bfloat16,
+            f.s0.shape == f.s1.shape, states[0].dim(1) == f.s0.dim(0), f.s0.dim(0) > 0,
+            f.inv0.dtype == .float32, f.inv1.dtype == .float32, f.weights.dtype == .float32
+        else { return nil }
+        let l = f.s0.dim(0), hidden = 2304
+        let key = LaunchKey(variant: variant, states: states.count, rows: l, qIndex: qIndex)
+        let launch = cache.lock.withLock { cache.launches[key] } ?? {
+            let k = kernel(variant: variant, states: states.count)
+            let outputs = variant == 0 ? 1 : 3
+            let made = k.prepare(
+                template: [("H", hidden), ("NQ", nq), ("QIDX", qIndex)],
+                grid: (Inkling2ResidualMix.threads, l, 1),
+                threadGroup: (Inkling2ResidualMix.threads, 1, 1),
+                outputShapes: [[l, nq * hidden]] + Array(repeating: [l, 2 * hidden], count: outputs),
+                outputDTypes: [.float32] + Array(repeating: .bfloat16, count: outputs))
+            return cache.lock.withLock {
+                if cache.launches.count >= Cache.capacity { cache.launches.removeAll() }
+                cache.launches[key] = made
+                return made
+            }
+        }()
+        let inputs =
+            states.map { $0.reshaped(l, hidden) } + [queries.reshaped(nq, hidden)]
+            + [f.s0, f.s1, f.inv0, f.inv1, f.weights]
+        return launch(inputs)
+    }
+
+    /// Mix of one query over `states` and the factored gate input for message query `qIndex`:
+    /// `(h, gi)` equal to `Inkling2ResidualMix.mix(...)[.ellipsis, 0, 0...]` (`[1, L, H]` FP32) and
+    /// `Inkling2GateInput.normalizedFactored(h:messages:qIndex:dtype:)` (`[1, L, 2H]` BF16).
+    static func mixNormalizedFactored(
+        queries: MLXArray, states: [MLXArray], messages f: Inkling2FactoredMessages, qIndex: Int,
+        dtype: DType
+    ) -> (h: MLXArray, gi: MLXArray)? {
+        guard dtype == .bfloat16, qIndex >= 0, qIndex < 4,
+            let o = run(variant: 0, queries: queries, states: states, messages: f, qIndex: qIndex)
+        else { return nil }
+        let l = f.s0.dim(0)
+        return (o[0].reshaped(1, l, 2304), o[1].reshaped(1, l, 2 * 2304))
+    }
+
+    /// Mix over `states` and the factored q, k, v gate inputs. `sharedH`: one query (`h` `[1, L, H]`, as
+    /// `normalized3Factored(sharedH: true)`); otherwise three (`h` `[1, L, 3, H]`).
+    static func mixNormalized3Factored(
+        queries: MLXArray, states: [MLXArray], sharedH: Bool, messages f: Inkling2FactoredMessages,
+        dtype: DType
+    ) -> (h: MLXArray, gi: (MLXArray, MLXArray, MLXArray))? {
+        guard dtype == .bfloat16,
+            let o = run(
+                variant: sharedH ? 1 : 2, queries: queries, states: states, messages: f, qIndex: 0)
+        else { return nil }
+        let l = f.s0.dim(0)
+        let h = sharedH ? o[0].reshaped(1, l, 2304) : o[0].reshaped(1, l, 3, 2304)
+        return (
+            h, (o[1].reshaped(1, l, 2 * 2304), o[2].reshaped(1, l, 2 * 2304), o[3].reshaped(1, l, 2 * 2304))
+        )
     }
 }

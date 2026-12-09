@@ -190,8 +190,17 @@ final class Inkling2DecoderLayer: Module {
                 var k = hidden
                 var v = hidden
                 var mixedFull: MLXArray? = nil
+                // One launch for the mix and the factored gate inputs (same bits as the two).
+                var fusedMixGate: (h: MLXArray, gi: (MLXArray, MLXArray, MLXArray))? = nil
+                if let attentionInput, let controllers, let factoredMessages, !Inkling2RowExact.active,
+                    Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled
+                {
+                    fusedMixGate = Inkling2LoopMixGate.mixNormalized3Factored(
+                        queries: attentionInput.query, states: blocks + [hidden], sharedH: false,
+                        messages: factoredMessages, dtype: controllers.query.down.dtype)
+                }
                 if let attentionInput {
-                    let mixed = attentionInput(blocks: blocks, partial: hidden)
+                    let mixed = fusedMixGate?.h ?? attentionInput(blocks: blocks, partial: hidden)
                     mixedFull = mixed
                     (q, k, v) = (
                         mixed[.ellipsis, 0, 0...], mixed[.ellipsis, 1, 0...], mixed[.ellipsis, 2, 0...]
@@ -199,7 +208,7 @@ final class Inkling2DecoderLayer: Module {
                 }
                 if let controllers, let factoredMessages, !Inkling2RowExact.active,
                     let mixedFull, Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
-                    let gi3 = Inkling2GateInput.normalized3Factored(
+                    let gi3 = fusedMixGate?.gi ?? Inkling2GateInput.normalized3Factored(
                         h: mixedFull, sharedH: false, messages: factoredMessages,
                         dtype: controllers.query.down.dtype),
                     let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
@@ -260,13 +269,22 @@ final class Inkling2DecoderLayer: Module {
             keyInput = fused
             valueInput = fused
         } else {
+            var fusedMixGate: (h: MLXArray, gi: (MLXArray, MLXArray, MLXArray))? = nil
+            if let attentionInput, let controllers, let factoredMessages, !Inkling2RowExact.active,
+                Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled
+            {
+                fusedMixGate = Inkling2LoopMixGate.mixNormalized3Factored(
+                    queries: attentionInput.query, states: blocks + [hidden], sharedH: true,
+                    messages: factoredMessages, dtype: controllers.query.down.dtype)
+            }
             let x =
-                attentionInput.map { $0(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...] }
+                fusedMixGate?.h
+                ?? attentionInput.map { $0(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...] }
                 ?? hidden
             let norm = inputNorm!
             if let controllers, let factoredMessages, !Inkling2RowExact.active,
                 x.dtype == .float32, Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
-                let gi3 = Inkling2GateInput.normalized3Factored(
+                let gi3 = fusedMixGate?.gi ?? Inkling2GateInput.normalized3Factored(
                     h: x, sharedH: true, messages: factoredMessages,
                     dtype: controllers.query.down.dtype),
                 let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
@@ -350,10 +368,20 @@ final class Inkling2DecoderLayer: Module {
             {
                 mlpNormed = fused
             } else {
-                let mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
+                var fusedMixGate: (h: MLXArray, gi: MLXArray)? = nil
+                if let controllers, let factoredMessages, !Inkling2RowExact.active,
+                    Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled
+                {
+                    fusedMixGate = Inkling2LoopMixGate.mixNormalizedFactored(
+                        queries: mlpInput.query, states: mlpBlocks + [residual],
+                        messages: factoredMessages, qIndex: 3, dtype: controllers.mlp.down.dtype)
+                }
+                let mlpIn =
+                    fusedMixGate?.h
+                    ?? mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
                 if let controllers, let factoredMessages, !Inkling2RowExact.active,
                     Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
-                    let gi = Inkling2GateInput.normalizedFactored(
+                    let gi = fusedMixGate?.gi ?? Inkling2GateInput.normalizedFactored(
                         h: mlpIn, messages: factoredMessages, qIndex: 3,
                         dtype: controllers.mlp.down.dtype),
                     let fused = Inkling2StageFusion.messageGateNormCastFactored(
