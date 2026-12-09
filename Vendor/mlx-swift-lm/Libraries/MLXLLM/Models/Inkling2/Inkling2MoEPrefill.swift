@@ -30,6 +30,8 @@ enum Inkling2MoEPrefill {
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
     static let packedSSMEnabled = (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_SSM"] ?? "1") == "1"
 
+    private static let directThinUp = envFlag("DARKBLOOM_INKLING2_PREFILL_DIRECT_THIN_UP")
+
     /// `DARKBLOOM_INKLING2_PREFILL_DEQ_FAST=0` keeps the original dequant-to-threadgroup code
     /// (`dequant8_nvfp4`, MXFP8 `store_one`). On (default): the same BF16 tile bits with fewer
     /// ALU ops per weight, enabled only after `deqFastSelfCheck` passes on this GPU.
@@ -480,7 +482,9 @@ enum Inkling2MoEPrefill {
             let deqFastFlag = input.dtype == .bfloat16 && deqFast
             let earlyDeqFlag = earlyDeqMode >= (up ? 1 : 2)
             let baseKind = table ? 5 : (up ? 1 : 2)
-            let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0)
+            let thinUp = directThinUp && table && deqFastFlag && useWide32
+                && effTile == k128N32P8Tile && n % 128 == 0
+            let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0) | (thinUp ? 4 : 0)
             let key = Key(
                 kind: baseKind + flags * 8, format: bank.formatCode, n: n, k: k, experts: experts,
                 topK: topK, rows: rows, tile: effTile)
@@ -493,7 +497,7 @@ enum Inkling2MoEPrefill {
                         ("PAD", effTile.padding), ("SB", effTile.singleBuffered), ("WIDE32", useWide32),
                         ("VF1_KK16", useVF1KK16), ("RELAX", true), ("UP", up), ("TABLE", table),
                         ("DEQ_FAST", deqFastFlag),
-                        ("EARLY_DEQ", earlyDeqFlag),
+                        ("EARLY_DEQ", earlyDeqFlag), ("THIN_UP", thinUp),
                     ],
                     grid: (n / effTile.columns * effTile.threads, maximumTiles, 1),
                     threadGroup: (effTile.threads, 1, 1),
@@ -749,6 +753,16 @@ const int expert = tmeta.x;
 if (expert < 0) return;
 const int start = tmeta.y;
 const int count = tmeta.z;
+if constexpr (THIN_UP) {
+    if (count <= 16) {
+        const uint group = threadgroup_position_in_grid.x;
+        if ((group & 3u) == 0u) {
+            moe::thin_up<T, N, K, TOPK, RELAX>(x, order, reinterpret_cast<const device uchar*>(w), sc,
+                gs, caps, out, expert, start, count, (group + sg) * BN, lane);
+        }
+        return;
+    }
+}
 const int n0 = int(threadgroup_position_in_grid.x) * BN;
 const int sm = int(sg) / WN;
 const int sn = int(sg) % WN;
@@ -1478,7 +1492,8 @@ inline uint pack2x(float lo, float hi) {
 // Nibble s|e1 e0 m at bits 9..12 of each half; + 0x7000 carries the sign bit 12 into bit 15
 // (bits 12..14 cleared) or sets bits 12..14 that the mask drops: one op fewer than
 // ((w & sign) << a) | ((w & mag) << b), no carry across halves (max 0x8E00).
-inline uint4 dequant8_nvfp4_fast(uint w, float s14) {
+template <typename Scale>
+inline uint4 dequant8_nvfp4_fast(uint w, Scale s14) {
     const float2 a0 = float2(as_type<half2>((((w << 9) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u)) * s14;
     const float2 a1 = float2(as_type<half2>((((w << 5) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u)) * s14;
     const float2 a2 = float2(as_type<half2>((((w << 1) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u)) * s14;
@@ -1490,6 +1505,60 @@ template <bool FAST>
 inline uint4 dequant8_nvfp4_sel(uint w, float s14) {
     if constexpr (FAST) return dequant8_nvfp4_fast(w, s14);
     else return dequant8_nvfp4(w, s14);
+}
+
+// Each lane needs four consecutive weights from each of two rows in the MPP
+// fragment. Decode the rows eight apart into the low and high halves.
+inline uint4 nvfp4_fragment_rows(const device uchar* weights, const device uchar* scales,
+                                 size_t row, uint depth, uint k, uint laneColumn) {
+    const size_t byte = row * (depth / 2) + (k + laneColumn) / 2;
+    const size_t scale = row * (depth / 16) + k / 16;
+    const uint lo = *reinterpret_cast<const device ushort*>(weights + byte);
+    const uint hi = *reinterpret_cast<const device ushort*>(weights + byte + 8u * (depth / 2));
+    const uint scalePair = uint(scales[scale]) | (uint(scales[scale + 8u * (depth / 16)]) << 16);
+    return dequant8_nvfp4_fast(lo | (hi << 16), e4m3_pair(scalePair) * 4194304.0f);
+}
+
+template <typename T, int N, int K, int TOPK, bool RELAXED>
+inline void thin_up(const device T* x, const device int* order, const device uchar* weights,
+                    const device uchar* scales, const device float* gs, const device float* caps,
+                    device T* out, int expert, int start, int count, uint n0, uint lane) {
+    const short2 fc = coord(lane);
+    const uint r0 = uint(fc.y), r1 = r0 + 8u;
+    const uint a0 = uint(order[start + (r0 < uint(count) ? r0 : 0u)] / TOPK) * K + uint(fc.x);
+    const uint a1 = uint(order[start + (r1 < uint(count) ? r1 : 0u)] / TOPK) * K + uint(fc.x);
+    const size_t first = size_t(expert) * N + n0 + r0;
+    vec<float, 8> c0 = 0.0f, c1 = 0.0f;
+    _Pragma("clang loop unroll(disable)")
+    for (uint k = 0; k < uint(K); k += 16) {
+        vec<T, 8> a;
+        const vec<T, 4> lower = *reinterpret_cast<const device vec<T, 4>*>(x + a0 + k);
+        const vec<T, 4> upper = *reinterpret_cast<const device vec<T, 4>*>(x + a1 + k);
+        const auto left = as_type<vec<T, 8>>(nvfp4_fragment_rows(weights, scales, first, K, k, uint(fc.x)));
+        const auto right = as_type<vec<T, 8>>(nvfp4_fragment_rows(weights, scales, first + 16u, K, k, uint(fc.x)));
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; j++) { a[j] = lower[j]; a[j + 4] = upper[j]; }
+        mma<T, RELAXED>(c0, c1, a, left, right);
+    }
+    const float inv = gs[expert] / 2688.0f;
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 2; i++) {
+        const uint row = r0 + 8u * i;
+        if (row >= uint(count)) continue;
+        _Pragma("clang loop unroll(full)")
+        for (uint t = 0; t < 2; t++) {
+            vec<T, 2> o;
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 2; j++) {
+                const uint z = i * 4 + j * 2;
+                const T g = static_cast<T>((t == 0 ? c0[z] : c1[z]) * inv);
+                const T u = static_cast<T>((t == 0 ? c0[z + 1] : c1[z + 1]) * inv);
+                o[j] = static_cast<T>(caps[as_type<ushort>(g)] * caps[65536u + as_type<ushort>(u)]);
+            }
+            const size_t dst = size_t(start + row) * (N / 2) + (n0 + t * 16u + uint(fc.x)) / 2u;
+            *reinterpret_cast<device vec<T, 2>*>(out + dst) = o;
+        }
+    }
 }
 
 // Four E4M3 bytes of `word` times the E8M0 factor `s` (10 <= sb < 247: one multiply, normal
