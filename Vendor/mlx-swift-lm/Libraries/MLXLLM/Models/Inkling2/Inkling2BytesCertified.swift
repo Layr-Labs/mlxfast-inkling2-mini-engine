@@ -32,26 +32,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let scales4: MLXArray
         let rowScale4: MLXArray
     }
-    private struct ShortlistQ3 {
-        let list: MLXArray
-        let codes3: MLXArray
-        let scales3: MLXArray
-        let rowScale3: MLXArray
-    }
     private let shortlistQ4Lock = NSLock()
     private var cachedShortlistQ4: ShortlistQ4?
-    private var cachedShortlistQ3: ShortlistQ3?
     private static let dsparkQ4Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_DSPARK_Q4"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    /// Shortlist draft base-logit bit-width (`INKLING2_CERTIFIED_DSPARK_BITS`: 3 or 4, default 3;
-    /// 3-bit LM8-g32-s4 cuts shortlist DRAM 76.7 -> 58.2 MB with 100% top-16 exact-refinement recall).
-    private static let dsparkShortlistBits: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_DSPARK_BITS"],
-            let parsed = Int(raw), parsed == 3 || parsed == 4
-        else { return 3 }
-        return parsed
     }()
     /// The engine's softcap of every bf16 logit, and its monotone envelopes.
     public let softcapEnvelope: Envelope
@@ -161,14 +146,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     // MARK: Proxies
 
-    /// Stage-1 16-level symmetric Gaussian Lloyd-Max int4 (`G = 32`, packed 4-bit LUT scales + FP32
-    /// `rowScale`, `4.125 bpw`) and Stage-2 symmetric int8 (`G = 64`, FP16 scales) with per-row bound constants.
+    /// Stage-1 16-level symmetric Gaussian Lloyd-Max int4 (`G = 32`, `uint8` scales + FP32 `rowScale`)
+    /// and Stage-2 symmetric int8 (`G = 64`, FP16 scales) with per-row bound constants (rounded up).
     static func buildProxies(_ bits: UnsafeBufferPointer<UInt16>, rows n: Int, columns k: Int) -> (
         p4: (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray), p8: (MLXArray, MLXArray, MLXArray)
     ) {
-        let wordsS4 = k / 256, groups8 = k / group
+        let groups4 = k / 32, groups8 = k / group
         var codes4 = [UInt32](repeating: 0, count: n * (k / 8))
-        var scales4 = [UInt32](repeating: 0, count: n * wordsS4)
+        var scales4 = [UInt8](repeating: 0, count: n * groups4)
         var rowScale4 = [Float](repeating: 0, count: n)
         var bound4 = [Float](repeating: 0, count: n)
         var rowMeta4 = [Float](repeating: 0, count: n * 2)
@@ -205,7 +190,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }
         return (
             (
-                MLXArray(codes4, [n, k / 8]), MLXArray(scales4, [n, wordsS4]),
+                MLXArray(codes4, [n, k / 8]), MLXArray(scales4, [n, groups4]),
                 MLXArray(rowScale4, [n]), MLXArray(bound4, [n]), MLXArray(rowMeta4, [n, 2])
             ),
             (MLXArray(codes8, [n, k]), MLXArray(scales8, [n, groups8]), MLXArray(bound8, [n]))
@@ -219,7 +204,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let gammaProxy: Double
         let gammaExact: Double
         let codes4: UnsafeMutableBufferPointer<UInt32>
-        let scales4: UnsafeMutableBufferPointer<UInt32>
+        let scales4: UnsafeMutableBufferPointer<UInt8>
         let rowScale4: UnsafeMutableBufferPointer<Float>
         let bound4: UnsafeMutableBufferPointer<Float>
         let rowMeta4: UnsafeMutableBufferPointer<Float>
@@ -235,31 +220,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             if ax < 0.67578125 { return ax < 0.5263671875 ? 4 : 5 }
             return ax < 0.87890625 ? 6 : 7
-        }
-
-        private static let s4Lut: [Double] = [
-            0.0, 0.2021484375, 0.3232421875, 0.40234375,
-            0.458984375, 0.5068359375, 0.5498046875, 0.591796875,
-            0.6328125, 0.6748046875, 0.7177734375, 0.76171875,
-            0.8095703125, 0.861328125, 0.9228515625, 1.0,
-        ]
-
-        @inline(__always)
-        private static func s4Index(_ r: Double) -> Int {
-            if r < 0.6123046875 {
-                if r < 0.4306640625 {
-                    if r < 0.2626953125 { return r < 0.10107421875 ? 0 : 1 }
-                    return r < 0.36279296875 ? 2 : 3
-                }
-                if r < 0.5283203125 { return r < 0.48291015625 ? 4 : 5 }
-                return r < 0.57080078125 ? 6 : 7
-            }
-            if r < 0.78564453125 {
-                if r < 0.6962890625 { return r < 0.65380859375 ? 8 : 9 }
-                return r < 0.73974609375 ? 10 : 11
-            }
-            if r < 0.89208984375 { return r < 0.83544921875 ? 12 : 13 }
-            return r < 0.96142578125 ? 14 : 15
         }
 
         func run(rowsFrom start: Int, to end: Int) {
@@ -315,28 +275,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     gs4[g] = bestS
                     if bestS.isFinite { maxS4 = max(maxS4, bestS) }
                 }
-                var rsc: Float = (maxS4 > 0 && maxS4.isFinite) ? Float(maxS4) : 0.0
-                if rsc > 0 && rsc.isFinite {
-                    var numR = 0.0, denR = 0.0
-                    let invMax = 1.0 / maxS4
-                    for g in 0 ..< groups4 {
-                        let lv = Self.s4Lut[Self.s4Index(gs4[g] * invMax)]
-                        numR += gs4[g] * lv; denR += lv * lv
-                    }
-                    if denR > 0 && numR > 0 {
-                        let opt = Float(numR / denR)
-                        if opt > 0 && opt.isFinite { rsc = opt }
-                    }
-                }
+                let rsc: Float = (maxS4 > 0 && maxS4.isFinite) ? Float(maxS4 / 255.0) : 0.0
                 rowScale4[row] = rsc
                 var err4 = 0.0, qn4 = 0.0
-                let rowBase4 = row * wordsPerRow4, wordsS4 = k / 256, sBase4 = row * wordsS4
-                for wIdx in 0 ..< wordsS4 { scales4[sBase4 + wIdx] = 0 }
+                let rowBase4 = row * wordsPerRow4
                 for g in 0 ..< groups4 {
                     let gStart = g * 32
-                    let qi = (rsc > 0 && rsc.isFinite) ? Self.s4Index(gs4[g] / Double(rsc)) : 0
-                    scales4[sBase4 + (g >> 3)] |= UInt32(qi) << (4 * (g & 7))
-                    let sc = Self.s4Lut[qi] * Double(rsc)
+                    let qs = (rsc > 0 && rsc.isFinite)
+                        ? max(0, min(255, Int((gs4[g] / Double(rsc)).rounded()))) : 0
+                    scales4[row * groups4 + g] = UInt8(qs)
+                    let sc = Double(qs) * Double(rsc)
                     if sc > 0 && sc.isFinite {
                         let inv = 1.0 / sc
                         for u in 0 ..< 4 {
@@ -406,41 +354,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             0.046875f, 0.1416015625f, 0.240234375f, 0.345703125f, 0.458984375f, 0.59375f, 0.7578125f, 1.0f,
            -0.046875f,-0.1416015625f,-0.240234375f,-0.345703125f,-0.458984375f,-0.59375f,-0.7578125f,-1.0f
         };
-        constant float INK2_S4_LUT[16] = {
-            0.0f, 0.2021484375f, 0.3232421875f, 0.40234375f, 0.458984375f, 0.5068359375f, 0.5498046875f, 0.591796875f,
-            0.6328125f, 0.6748046875f, 0.7177734375f, 0.76171875f, 0.8095703125f, 0.861328125f, 0.9228515625f, 1.0f
-        };
-        constant half INK2_LM8_F16[8] = {
-            0.1138916015625h, 0.351318359375h, 0.62451171875h, 1.0h,
-           -0.1138916015625h,-0.351318359375h,-0.62451171875h,-1.0h
-        };
-        static inline __attribute__((always_inline)) void ink2_u4_f16(
-            uint4 u, thread half4& lo, thread half4& hi) {
-            lo = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xFFFF0000u),
-                              as_type<float>(u.y << 16), as_type<float>(u.y & 0xFFFF0000u)));
-            hi = half4(float4(as_type<float>(u.z << 16), as_type<float>(u.z & 0xFFFF0000u),
-                              as_type<float>(u.w << 16), as_type<float>(u.w & 0xFFFF0000u)));
-        }
-        static inline __attribute__((always_inline)) uint ink2_lm8_idx(float ax) {
-            if (ax < 0.4879150390625f) return ax < 0.23260498046875f ? 0u : 1u;
-            return ax < 0.812255859375f ? 2u : 3u;
-        }
-        static inline __attribute__((always_inline)) uint ink2_s4_idx(float r) {
-            if (r < 0.6123046875f) {
-                if (r < 0.4306640625f) {
-                    if (r < 0.2626953125f) return r < 0.10107421875f ? 0u : 1u;
-                    return r < 0.36279296875f ? 2u : 3u;
-                }
-                if (r < 0.5283203125f) return r < 0.48291015625f ? 4u : 5u;
-                return r < 0.57080078125f ? 6u : 7u;
-            }
-            if (r < 0.78564453125f) {
-                if (r < 0.6962890625f) return r < 0.65380859375f ? 8u : 9u;
-                return r < 0.73974609375f ? 10u : 11u;
-            }
-            if (r < 0.89208984375f) return r < 0.83544921875f ? 12u : 13u;
-            return r < 0.96142578125f ? 14u : 15u;
-        }
         static inline uint ink2_dep_zero(float v) { return as_type<uint>(v) & 0u; }
         static inline uint ink2_dep_zero(ushort v) { return uint(v) & 0u; }
         static inline uint ink2_bf16_to_ord(uint b) {
@@ -529,69 +442,52 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }
         template <int RC, int TM, int K, int N, int ACC_R>
         static inline __attribute__((always_inline)) void ink2_lm16_kloop(
-            const device uint* codes, const device uint* scales, const device bfloat* x,
+            const device uint* codes, const device uchar* scales, const device bfloat* x,
             uint base, uint lane, thread float (&acc)[TM][ACC_R]) {
-            constexpr int CW = K / 8, SW4 = K / 256;
+            constexpr int CW = K / 8, SW = K / 32;
             const device uint4* x4 = (const device uint4*)x;
-            const uint gShift = (lane >> 2) * 4u;
             if (base + uint(TM) <= uint(N)) {
                 const device uint* cbase = codes + size_t(base) * CW + lane;
-                const device uint* sbase = scales + size_t(base) * SW4;
-                uint us[TM], sws[TM];
+                const device uchar* sbase = scales + size_t(base) * SW + (lane >> 2);
+                uint us[TM]; uchar scs[TM];
                 #pragma unroll
-                for (int t = 0; t < TM; t++) { us[t] = cbase[t * CW]; sws[t] = sbase[t * SW4]; }
+                for (int t = 0; t < TM; t++) { us[t] = cbase[t * CW]; scs[t] = sbase[t * SW]; }
                 #pragma clang loop unroll(disable)
                 for (int i = 0; i < K / 256; i++) {
-                    uint nus[TM], nsws[TM];
+                    uint nus[TM]; uchar nscs[TM];
                     if (i + 1 < K / 256) {
-                        const uint offC = uint(i + 1) * 32u;
+                        const uint offC = uint(i + 1) * 32u, offS = uint(i + 1) * 8u;
                         #pragma unroll
-                        for (int t = 0; t < TM; t++) { nus[t] = cbase[t * CW + offC]; nsws[t] = sbase[t * SW4 + uint(i + 1)]; }
+                        for (int t = 0; t < TM; t++) { nus[t] = cbase[t * CW + offC]; nscs[t] = sbase[t * SW + offS]; }
                     }
                     const uint idx = uint(i) * 32u + lane;
                     #pragma unroll
-                    for (int t = 0; t < TM; t++) {
-                        const uint u = us[t];
-                        const float sc = INK2_S4_LUT[(sws[t] >> gShift) & 15u];
-                        const half4 w0 = half4(INK2_LM16_F16[u & 15u], INK2_LM16_F16[(u >> 4) & 15u],
-                                               INK2_LM16_F16[(u >> 8) & 15u], INK2_LM16_F16[(u >> 12) & 15u]);
-                        const half4 w1 = half4(INK2_LM16_F16[(u >> 16) & 15u], INK2_LM16_F16[(u >> 20) & 15u],
-                                               INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
+                    for (int r = 0; r < RC; r++) {
+                        float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0, xv1);
                         #pragma unroll
-                        for (int r = 0; r < RC; r++) {
-                            float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0, xv1);
-                            acc[t][r] = fma(sc, dot(float4(w0), xv0) + dot(float4(w1), xv1), acc[t][r]);
-                        }
+                        for (int t = 0; t < TM; t++) acc[t][r] = fma(float(scs[t]), ink2_dot_u32_f16(us[t], xv0, xv1), acc[t][r]);
                     }
                     if (i + 1 < K / 256) {
                         #pragma unroll
-                        for (int t = 0; t < TM; t++) { us[t] = nus[t]; sws[t] = nsws[t]; }
+                        for (int t = 0; t < TM; t++) { us[t] = nus[t]; scs[t] = nscs[t]; }
                     }
                 }
             } else {
                 #pragma clang loop unroll(disable)
                 for (int i = 0; i < K / 256; i++) {
-                    const uint idx = uint(i) * 32u + lane;
-                    uint us[TM], sws[TM];
+                    const uint idx = uint(i) * 32u + lane, gIdx = idx >> 2;
+                    uint us[TM]; uchar scs[TM];
                     #pragma unroll
                     for (int t = 0; t < TM; t++) {
                         const uint ri = min(base + uint(t), uint(N - 1));
                         us[t] = codes[size_t(ri) * CW + idx];
-                        sws[t] = scales[size_t(ri) * SW4 + uint(i)];
+                        scs[t] = scales[size_t(ri) * SW + gIdx];
                     }
                     #pragma unroll
-                    for (int t = 0; t < TM; t++) {
-                        const uint u = us[t];
-                        const float sc = INK2_S4_LUT[(sws[t] >> gShift) & 15u];
-                        const half4 w0 = half4(INK2_LM16_F16[u & 15u], INK2_LM16_F16[(u >> 4) & 15u],
-                                               INK2_LM16_F16[(u >> 8) & 15u], INK2_LM16_F16[(u >> 12) & 15u]);
-                        const half4 w1 = half4(INK2_LM16_F16[(u >> 16) & 15u], INK2_LM16_F16[(u >> 20) & 15u],
-                                               INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
+                    for (int r = 0; r < RC; r++) {
+                        float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0, xv1);
                         #pragma unroll
-                        for (int r = 0; r < RC; r++) {
-                            float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0, xv1);
-                            acc[t][r] = fma(sc, dot(float4(w0), xv0) + dot(float4(w1), xv1), acc[t][r]);
-                        }
+                        for (int t = 0; t < TM; t++) acc[t][r] = fma(float(scs[t]), ink2_dot_u32_f16(us[t], xv0, xv1), acc[t][r]);
                     }
                 }
             }
@@ -686,30 +582,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             uint bestLb = 0u; ulong bestPair = 0ull;
             const float hn = norm[lane];
             const device float2* meta2 = (const device float2*)meta;
-            ushort hOut[TM];
             #pragma unroll
             for (int t = 0; t < TM; t++) {
                 const uint ri = base + uint(t);
                 if (ri < uint(N)) {
                     const float2 mb = meta2[ri];
-                    float aSel = acc[t][0];
-                    if constexpr (R_CONST >= 2) if (lane == 1u) aSel = acc[t][1];
-                    if constexpr (R_CONST >= 3) if (lane == 2u) aSel = acc[t][2];
-                    if constexpr (R_CONST >= 4) if (lane == 3u) aSel = acc[t][3];
-                    if constexpr (R_CONST >= 5) if (lane == 4u) aSel = acc[t][4];
-                    const float ai = aSel * mb.x;
+                    const float ai = acc[t][lane] * mb.x;
                     uint lb, hb; ink2_bound_bits(ai, mb.y, hn, lb, hb);
                     bestLb = max(bestLb, ink2_bf16_to_ord(lb));
                     const uint oa = ink2_float_to_ord(ai);
                     if (oa != 0u) bestPair = max(bestPair, (ulong(oa) << 32) | ulong(ri));
-                    hOut[t] = ushort(ink2_bf16_to_ord(hb));
-                } else { hOut[t] = 0u; }
-            }
-            if (TM == 4 && base + 4u <= uint(N)) {
-                *((device ushort4*)(hi + size_t(lane) * N + base)) = ushort4(hOut[0], hOut[1], hOut[2], hOut[3]);
-            } else {
-                #pragma unroll
-                for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) hi[size_t(lane) * N + base + uint(t)] = hOut[t];
+                    hi[size_t(lane) * N + ri] = ushort(ink2_bf16_to_ord(hb));
+                }
             }
             tgLbOrd[sg * uint(R_CONST) + lane] = bestLb;
             tgBest[sg * uint(R_CONST) + lane] = bestPair;
@@ -760,10 +644,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 ink2_u4_bf16(*((const device uint4*)(x + k0)), xv0, xv1);
                 #pragma unroll
                 for (int t = 0; t < TM; t++) {
-                    const float sc = (QB == 4)
-                        ? INK2_S4_LUT[(((const device uint*)scales)[size_t(rs[t]) * (K / 256) + i] >> ((lane >> 2) * 4u)) & 15u]
-                        : float(((const device half*)scales)[size_t(rs[t]) * nGrp + gIdx]);
-                    acc[t] = fma(sc, ink2_dot_gemv8<QB, K>(codes, rs[t], i, lane, xv0, xv1), acc[t]);
+                    acc[t] = fma(float(scales[size_t(rs[t]) * nGrp + gIdx]), ink2_dot_gemv8<QB, K>(codes, rs[t], i, lane, xv0, xv1), acc[t]);
                 }
             }
             #pragma unroll
@@ -820,24 +701,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         const uint totalIn = FROM_LIST ? counts[0] : uint(N);
         const int R = int(hi_shape[0]), lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
         device atomic_uint* cntA = reinterpret_cast<device atomic_uint*>(counts) + COUNT_IDX;
-        if constexpr (!FROM_LIST && HI16) {
+        if constexpr (!FROM_LIST && HI16 && (N % 4 == 0)) {
             const uint base4 = thread_position_in_grid.x * 4u;
             if (threadgroup_position_in_grid.x * 1024u >= totalIn) return;
             uint keepMask = 0u;
             if (base4 + 3u < totalIn) {
                 for (int r = 0; r < lr; r++) {
                     const uint thr = tau[r];
-                    const device ushort* row = reinterpret_cast<const device ushort*>(hi) + size_t(r) * N + base4;
-                    ushort4 v;
-                    if constexpr (N % 4 == 0) {
-                        v = *reinterpret_cast<const device ushort4*>(row);
-                    } else if constexpr (N % 2 == 0) {
-                        // An even row stride preserves four-byte alignment.
-                        const device ushort2* halves = reinterpret_cast<const device ushort2*>(row);
-                        v = ushort4(halves[0], halves[1]);
-                    } else {
-                        v = ushort4(row[0], row[1], row[2], row[3]);
-                    }
+                    const ushort4 v = *((const device ushort4*)(hi + size_t(r) * N + base4));
                     if (uint(v.x) >= thr) keepMask |= 1u;
                     if (uint(v.y) >= thr) keepMask |= 2u;
                     if (uint(v.z) >= thr) keepMask |= 4u;
@@ -963,12 +834,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 for (int t = 0; t < RB; t++) acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 for (int grp = 0; grp < K / 64; grp++) {
                     if constexpr (QB == 4) {
-                        const uint sw = ((const device uint*)scales)[size_t(row) * (K / 256) + (grp >> 2)];
-                        const uint sByte = (sw >> ((grp & 3) * 8)) & 0xFFu;
+                        const uchar2 s2 = ((const device uchar2*)scales)[size_t(row) * (K / 64) + grp];
                         #pragma unroll
                         for (int half_ = 0; half_ < 2; half_++) {
                             const int kx = (grp * 2 + half_) * 32 + (fm / 2) * 8;
-                            const float sc = INK2_S4_LUT[half_ ? (sByte >> 4) : (sByte & 15u)];
+                            const float sc = float(half_ ? s2.y : s2.x);
                             simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
                             ink2_load_unpack_half<4, K, T>(codes, row, grp, half_, q, A0, A1, A2, A3);
                             #pragma unroll
@@ -1111,12 +981,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             for (int t = 0; t < RB; t++) acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             for (int grp = ks; grp < K / 64; grp += SK) {
                 if constexpr (QB == 4) {
-                    const uint sw = ((const device uint*)scales)[size_t(row) * (K / 256) + (grp >> 2)];
-                    const uint sByte = (sw >> ((grp & 3) * 8)) & 0xFFu;
+                    const uchar2 s2 = ((const device uchar2*)scales)[size_t(row) * (K / 64) + grp];
                     #pragma unroll
                     for (int half_ = 0; half_ < 2; half_++) {
                         const int kx = (grp * 2 + half_) * 32 + (fm / 2) * 8;
-                        const float sc = INK2_S4_LUT[half_ ? (sByte >> 4) : (sByte & 15u)];
+                        const float sc = float(half_ ? s2.y : s2.x);
                         simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
                         ink2_load_unpack_half<4, K, T>(codes, row, grp, half_, q, A0, A1, A2, A3);
                         #pragma unroll
@@ -1361,7 +1230,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         #pragma unroll
         for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
         if constexpr (QB == 4 && !LISTED) {
-            ink2_lm16_kloop<R_CONST, TM, K, N>((const device uint*)codes, (const device uint*)scales, x, base, lane, acc);
+            ink2_lm16_kloop<R_CONST, TM, K, N>(codes, scales, x, base, lane, acc);
             #pragma unroll
             for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
             if (lane == 0u) for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) {
@@ -1373,12 +1242,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const device uint4* x4 = (const device uint4*)x;
             for (int i = 0; i < K / 256; i++) {
                 const int k0 = i * 256 + int(lane) * 8, gIdx = (QB == 4) ? (k0 / 32) : (k0 / 64), nGrp = (QB == 4) ? (K / 32) : (K / 64);
-                float sc[TM];
-                for (int t = 0; t < TM; t++) {
-                    sc[t] = (QB == 4)
-                        ? INK2_S4_LUT[(((const device uint*)scales)[size_t(rs[t]) * (K / 256) + i] >> ((lane >> 2) * 4u)) & 15u]
-                        : float(((const device half*)scales)[size_t(rs[t]) * nGrp + gIdx]);
-                }
+                float sc[TM]; for (int t = 0; t < TM; t++) sc[t] = float(scales[size_t(rs[t]) * nGrp + gIdx]);
                 for (int r = 0; r < R_CONST; r++) {
                     float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * (K / 8) + i * 32 + int(lane)], xv0, xv1);
                     for (int t = 0; t < TM; t++) acc[t][r] = fma(sc[t], ink2_dot_gemv8<QB, K>(codes, rs[t], i, lane, xv0, xv1), acc[t][r]);
@@ -1388,187 +1252,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             if (lane == 0u) for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) {
                 const float rsc = (QB == 4) ? rowScale[rs[t]] : 1.0f;
                 for (int r = 0; r < R_CONST; r++) out[size_t(r) * N + base + uint(t)] = static_cast<bfloat16_t>(acc[t][r] * rsc);
-            }
-        }
-        """, header: certifiedHeader)
-
-    /// Load-time GPU packer for shortlist-only 3-bit Gaussian Lloyd-Max (`LM8-g32-s4`, `3.125 bpw`,
-    /// `58.2 MB` for 64,370 rows, 4-row coalesced 96-uint/chunk layout, 51 GPR / 0 B spill on g17s).
-    private static let packShortlistQ3Kernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_pack_shortlist_q3",
-        inputNames: ["w", "list"],
-        outputNames: ["codes3", "scales3", "rowScale3"],
-        source: """
-        constexpr uint NG = uint(K / 32), NI = uint(K / 256);
-        const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-        const uint blk = threadgroup_position_in_grid.x * 4u + sg, base = blk * 4u;
-        if (base >= uint(N)) return;
-        threadgroup float tgGs[4][4 * (K / 32)];
-        threadgroup float* gsAll = tgGs[sg];
-        uint rows4[4];
-        float rsc4[4];
-        #pragma unroll
-        for (int t = 0; t < 4; t++) {
-            const bool valid = (base + uint(t) < uint(N));
-            const uint ri = valid ? list[base + uint(t)] : 0u;
-            rows4[t] = ri;
-            float maxS = 0.0f;
-            if (valid) {
-                const device bfloat* wr = w + size_t(ri) * uint(K);
-                for (uint g = 0u; g < NG; g++) {
-                    const float v = float(wr[g * 32u + lane]), av = fabs(v);
-                    const float amax = simd_max(av), ss = simd_sum(v * v);
-                    float bestS = 0.0f, bestE = INFINITY;
-                    if (amax > 0.0f && isfinite(amax)) {
-                        for (int initIdx = 0; initIdx < 2; initIdx++) {
-                            float s = (initIdx == 0) ? amax : (sqrt(ss * (1.0f / 32.0f)) * 2.1520f);
-                            if (!(s > 0.0f) || !isfinite(s)) continue;
-                            for (int it = 0; it < 2; it++) {
-                                const float lv = float(INK2_LM8_F16[ink2_lm8_idx(av / s)]);
-                                const float num = simd_sum(av * lv), den = simd_sum(lv * lv);
-                                if (den > 0.0f && num > 0.0f) { const float ns = num / den; if (isfinite(ns)) s = ns; }
-                            }
-                            const float df = av - float(INK2_LM8_F16[ink2_lm8_idx(av / s)]) * s;
-                            const float e = simd_sum(df * df);
-                            if (e < bestE) { bestE = e; bestS = s; }
-                        }
-                    }
-                    if (lane == 0u) gsAll[uint(t) * NG + g] = bestS;
-                    maxS = max(maxS, bestS);
-                }
-            } else {
-                for (uint g = lane; g < NG; g += 32u) gsAll[uint(t) * NG + g] = 0.0f;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            float rsc = (maxS > 0.0f && isfinite(maxS)) ? maxS : 0.0f;
-            if (rsc > 0.0f) {
-                const float invMax = 1.0f / maxS;
-                float numR = 0.0f, denR = 0.0f;
-                for (uint g = lane; g < NG; g += 32u) {
-                    const float gval = gsAll[uint(t) * NG + g];
-                    const float lv = INK2_S4_LUT[ink2_s4_idx(gval * invMax)];
-                    numR = fma(gval, lv, numR); denR = fma(lv, lv, denR);
-                }
-                numR = simd_sum(numR); denR = simd_sum(denR);
-                if (denR > 0.0f && numR > 0.0f) { const float opt = numR / denR; if (opt > 0.0f && isfinite(opt)) rsc = opt; }
-            }
-            rsc4[t] = rsc;
-        }
-        if (lane == 0u) ((device float4*)rowScale3)[blk] = float4(rsc4[0], rsc4[1], rsc4[2], rsc4[3]);
-        device uint* cBlk = codes3 + size_t(blk) * (NI * 96u) + lane;
-        device uint4* sBlk = (device uint4*)scales3 + size_t(blk) * NI;
-        const uint gShift = (lane >> 2) * 4u;
-        for (uint i = 0u; i < NI; i++) {
-            uint c24[4] = {0u, 0u, 0u, 0u}, sw[4] = {0u, 0u, 0u, 0u};
-            const uint g = i * 8u + (lane >> 2);
-            #pragma unroll
-            for (int t = 0; t < 4; t++) {
-                const float rsc = rsc4[t];
-                const uint qi = (rsc > 0.0f && base + uint(t) < uint(N)) ? ink2_s4_idx(gsAll[uint(t) * NG + g] / rsc) : 0u;
-                sw[t] = simd_or(((lane & 3u) == 0u) ? (qi << gShift) : 0u);
-                const float sc = INK2_S4_LUT[qi] * rsc;
-                if (sc > 0.0f && base + uint(t) < uint(N)) {
-                    const float inv = 1.0f / sc;
-                    const uint4 u = ((const device uint4*)(w + size_t(rows4[t]) * uint(K)))[i * 32u + lane];
-                    float4 v0, v1; ink2_u4_bf16(u, v0, v1);
-                    const float vs[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-                    uint word = 0u;
-                    #pragma unroll
-                    for (uint b = 0u; b < 8u; b++) {
-                        const float val = vs[b];
-                        word |= (ink2_lm8_idx(fabs(val) * inv) | (val < 0.0f ? 4u : 0u)) << (3u * b);
-                    }
-                    c24[t] = word;
-                }
-            }
-            device uint* cd = cBlk + i * 96u;
-            cd[0]  = c24[0] | ((c24[3] & 0xFFu) << 24);
-            cd[32] = c24[1] | (((c24[3] >> 8) & 0xFFu) << 24);
-            cd[64] = c24[2] | (((c24[3] >> 16) & 0xFFu) << 24);
-            if (lane == 0u) sBlk[i] = uint4(sw[0], sw[1], sw[2], sw[3]);
-        }
-        """, header: certifiedHeader)
-
-    /// Single-pass 3-bit LM8-g32-s4 DSpark shortlist base unembed (`R_CONST = 1...5`, `BM = 8`,
-    /// coalesced 4-row 96-uint/chunk + FP16 FMA + double-buffered prefetch; `62 GPR / 0 B spill` on g17s at R=2).
-    private static let dsparkBaseQ3GemvKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_base_q3_gemv",
-        inputNames: ["codes3", "scales3", "rowScale3", "x"],
-        outputNames: ["out"],
-        source: """
-        constexpr int CW = K / 8, NI = K / 256;
-        const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-        const uint blk = threadgroup_position_in_grid.x * uint(BM) + sg, base = blk * 4u;
-        if (base >= uint(N)) return;
-        const device uint* cBlk = codes3 + size_t(blk) * (NI * 96u) + lane;
-        const device uint4* sBlk = ((const device uint4*)scales3) + size_t(blk) * NI;
-        const device uint4* x4 = (const device uint4*)x;
-        const uint gShift = (lane >> 2) * 4u;
-        float acc[4][R_CONST];
-        #pragma unroll
-        for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
-        uint w0 = cBlk[0], w1 = cBlk[32], w2 = cBlk[64];
-        uint4 sw = sBlk[0];
-        #pragma clang loop unroll(disable)
-        for (int i = 0; i < NI; i++) {
-            uint nw0 = 0u, nw1 = 0u, nw2 = 0u; uint4 nsw = uint4(0u);
-            if (i + 1 < NI) {
-                const device uint* cn = cBlk + uint(i + 1) * 96u;
-                nw0 = cn[0]; nw1 = cn[32]; nw2 = cn[64]; nsw = sBlk[i + 1];
-            }
-            const uint idx = uint(i) * 32u + lane;
-            const float sc[4] = {
-                INK2_S4_LUT[(sw.x >> gShift) & 15u], INK2_S4_LUT[(sw.y >> gShift) & 15u],
-                INK2_S4_LUT[(sw.z >> gShift) & 15u], INK2_S4_LUT[(sw.w >> gShift) & 15u]
-            };
-            const uint cs[4] = {
-                w0 & 0xFFFFFFu, w1 & 0xFFFFFFu, w2 & 0xFFFFFFu,
-                (w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u)
-            };
-            if constexpr (R_CONST <= 2) {
-                half4 x0[R_CONST], x1[R_CONST];
-                #pragma unroll
-                for (int r = 0; r < R_CONST; r++) ink2_u4_f16(x4[size_t(r) * CW + idx], x0[r], x1[r]);
-                #pragma unroll
-                for (int t = 0; t < 4; t++) {
-                    const uint c = cs[t];
-                    const half4 h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
-                                           INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
-                    const half4 h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
-                                           INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
-                    #pragma unroll
-                    for (int r = 0; r < R_CONST; r++) {
-                        half4 p = fma(h0, x0[r], h1 * x1[r]);
-                        acc[t][r] = fma(sc[t], float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
-                    }
-                }
-            } else {
-                #pragma unroll
-                for (int t = 0; t < 4; t++) {
-                    const uint c = cs[t];
-                    const half4 h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
-                                           INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
-                    const half4 h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
-                                           INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
-                    #pragma unroll
-                    for (int r = 0; r < R_CONST; r++) {
-                        half4 x0, x1; ink2_u4_f16(x4[size_t(r) * CW + idx], x0, x1);
-                        half4 p = fma(h0, x0, h1 * x1);
-                        acc[t][r] = fma(sc[t], float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
-                    }
-                }
-            }
-            w0 = nw0; w1 = nw1; w2 = nw2; sw = nsw;
-        }
-        #pragma unroll
-        for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
-        if (lane == 0u) {
-            const float4 rsc = ((const device float4*)rowScale3)[blk];
-            #pragma unroll
-            for (int t = 0; t < 4; t++) if (base + uint(t) < uint(N)) {
-                const float s = rsc[t];
-                #pragma unroll
-                for (int r = 0; r < R_CONST; r++) out[size_t(r) * N + base + uint(t)] = static_cast<bfloat16_t>(acc[t][r] * s);
             }
         }
         """, header: certifiedHeader)
@@ -1603,12 +1286,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         for (int t = 0; t < RB; t++) acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         for (int grp = 0; grp < K / 64; grp++) {
             if constexpr (QB == 4) {
-                const uint sw = ((const device uint*)scales)[size_t(row) * (K / 256) + (grp >> 2)];
-                const uint sByte = (sw >> ((grp & 3) * 8)) & 0xFFu;
+                const uchar2 s2 = ((const device uchar2*)scales)[size_t(row) * (K / 64) + grp];
                 #pragma unroll
                 for (int half_ = 0; half_ < 2; half_++) {
                     const int kx = (grp * 2 + half_) * 32 + (fm / 2) * 8;
-                    const float sc = INK2_S4_LUT[half_ ? (sByte >> 4) : (sByte & 15u)];
+                    const float sc = float(half_ ? s2.y : s2.x);
                     simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
                     ink2_load_unpack_half<4, K, T>(codes, row, grp, half_, q, A0, A1, A2, A3);
                     #pragma unroll
@@ -2228,26 +1910,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             evalCount += uint(valid);
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             const device T* wrow = w + size_t(row) * K;
-            constexpr int NS = K / 32, UNR = (SK <= 2) ? 6 : 4;
-            int s = ks;
             #pragma clang loop unroll(disable)
-            for (; s + SK * (UNR - 1) < NS; s += SK * UNR) {
-                uint4 aws[UNR];
-                #pragma unroll
-                for (int u = 0; u < UNR; u++) aws[u] = *((const device uint4*)(wrow + (s + u * SK) * 32 + (fn / 2) * 8));
-                #pragma unroll
-                for (int u = 0; u < UNR; u++) {
-                    const uint4 aw = aws[u];
-                    simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
-                    A0.thread_elements()[0] = as_type<T>(ushort(aw.x)); A0.thread_elements()[1] = as_type<T>(ushort(aw.x >> 16));
-                    A1.thread_elements()[0] = as_type<T>(ushort(aw.y)); A1.thread_elements()[1] = as_type<T>(ushort(aw.y >> 16));
-                    A2.thread_elements()[0] = as_type<T>(ushort(aw.z)); A2.thread_elements()[1] = as_type<T>(ushort(aw.z >> 16));
-                    A3.thread_elements()[0] = as_type<T>(ushort(aw.w)); A3.thread_elements()[1] = as_type<T>(ushort(aw.w >> 16));
-                    const int kx = (s + u * SK) * 32 + (fm / 2) * 8;
-                    ink2_mma_b4(acc, A0, A1, A2, A3, *((const device uint4*)(x + xo0 + kx)), *((const device uint4*)(x + xo1 + kx)), sh);
-                }
-            }
-            for (; s < NS; s += SK) {
+            for (int s = ks; s < K / 32; s += SK) {
                 const uint4 aw = *((const device uint4*)(wrow + s * 32 + (fn / 2) * 8));
                 simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
                 A0.thread_elements()[0] = as_type<T>(ushort(aw.x)); A0.thread_elements()[1] = as_type<T>(ushort(aw.x >> 16));
@@ -2792,8 +2456,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         countIdx: Int, fromList: Bool, liveRows: MLXArray? = nil
     ) -> MLXArray {
         let isHi16 = hi.dtype == .uint16, hasLR = liveRows != nil
-        let threads = !fromList && isHi16 ? (rows + 3) / 4 : rows
-        let gridThreads = (threads + 255) / 256 * 256
+        let gridThreads = (!fromList && isHi16 && rows % 4 == 0) ? ((rows + 1023) / 1024 * 256) : ((rows + 255) / 256 * 256)
         return Self.launch(
             Self.compactFastKernel, "compactFastKernel",
             [hi, tau, inList, counts, liveRows ?? Self.emptyI32],
@@ -3166,29 +2829,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }
     }
 
-    /// Caches (by list identity) a GPU-packed 3-bit LM8-g32-s4 slice of `list` rows directly from
-    /// `self.weight` (`58.2 MB` for 64,370 rows, `-18.5 MB/r` DRAM vs Q4).
-    private func shortlistQ3(for list: MLXArray) -> ShortlistQ3 {
-        shortlistQ4Lock.withLock {
-            if let c = cachedShortlistQ3, c.list === list { return c }
-            let n = list.dim(0), blks = (n + 3) / 4, ni = columns / 256
-            let tgs = (blks + 3) / 4
-            let out = Self.packShortlistQ3Kernel(
-                [weight, list],
-                template: [("K", columns), ("N", n)],
-                grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[blks, ni * 96], [blks, ni * 4], [blks, 4]],
-                outputDTypes: [.uint32, .uint32, .float32])
-            eval(out[0], out[1], out[2])
-            let built = ShortlistQ3(list: list, codes3: out[0], scales3: out[1], rowScale3: out[2])
-            cachedShortlistQ3 = built
-            return built
-        }
-    }
-
     /// Single-pass approximate unembedding `rows @ W_q^T` (`[V, N]` or `[V, M]` bf16) for DSpark.
-    /// Listed non-8-bit calls default to contiguous 3-bit LM8-g32-s4 (`58.2 MB`, `-24%` DRAM vs Q4)
-    /// when `V <= 5`; `INKLING2_CERTIFIED_DSPARK_BITS=4` or `V > 5` uses LM16-g32 int4.
+    /// Listed non-8-bit calls gather contiguous LM16-g32 int4 rows (`-32%` DRAM vs int6, `+1.8 dB`
+    /// SNR vs uniform Q4); unlisted or 8-bit calls reuse shared `codes4`/`codes8`.
     public func approximateBaseLogits(
         _ inputRows: MLXArray, bits: Int = 6, rows list: MLXArray? = nil
     ) -> MLXArray {
@@ -3197,23 +2840,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 && inputRows.dim(1) == columns && inputRows.dtype == .bfloat16 && inputRows.dim(0) > 0,
             "approximateBaseLogits needs bits 4, 5, 6 or 8 and bf16 [V, K]")
         if let list { precondition(list.ndim == 1 && list.dtype == .uint32 && list.dim(0) > 0) }
-        let outCols = list?.dim(0) ?? rows, v = inputRows.dim(0)
-        if bits != 8, let list, Self.dsparkQ4Enabled, Self.dsparkShortlistBits == 3,
-            v <= 5, columns % 256 == 0
-        {
-            let q3 = shortlistQ3(for: list)
-            let blks = (outCols + 3) / 4, bm = 8, groups = (blks + bm - 1) / bm, threads = 32 * bm
-            return Self.launchCache.launch(
-                LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: bm)
-            ) {
-                Self.dsparkBaseQ3GemvKernel.prepare(
-                    template: [("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v)],
-                    grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
-                    outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
-            }([q3.codes3, q3.scales3, q3.rowScale3, inputRows])[0]
-        }
         let (codes, scales, rsc, effectiveBits, listed, listInput): (MLXArray, MLXArray, MLXArray, Int, Bool, MLXArray)
-        let empty = Self.emptyU32
+        let empty = Self.emptyU32, outCols = list?.dim(0) ?? rows
         if bits == 8 {
             (codes, scales, rsc, effectiveBits, listed, listInput) = (codes8, scales8, rowScale4, 8, list != nil, list ?? empty)
         } else if let list, Self.dsparkQ4Enabled {
@@ -3222,6 +2850,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         } else {
             (codes, scales, rsc, effectiveBits, listed, listInput) = (codes4, scales4, rowScale4, 4, list != nil, list ?? empty)
         }
+        let v = inputRows.dim(0)
         if v == 1 || (v <= 5 && effectiveBits == 4 && !listed) {
             let fastQ4 = (effectiveBits == 4 && !listed)
             let bm = fastQ4 ? 8 : 4, tm = fastQ4 ? 4 : (effectiveBits == 4 ? 2 : 4)
