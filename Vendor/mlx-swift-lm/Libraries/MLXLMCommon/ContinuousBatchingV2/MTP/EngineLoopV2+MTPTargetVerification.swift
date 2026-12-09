@@ -3,6 +3,41 @@
 // Target-authoritative scoring strategies for one known MTP draft chain.
 
 import MLX
+import MLXFast
+
+/// Maps a BFS-ordered EcoTree (`treeMeta[0..7] = parents`) + `[k]` draft tokens into per-row
+/// Stage-0 seed tokens (`seedDrafts[r]` = top-1 drafted child of node `r`, or `-1` for leaves)
+/// and a dynamic `isBranching[0]` scalar (`0` iff the active prefix `< limit` is strictly linear,
+/// allowing M3 certified LM-head L2R early abort on linear rounds while keeping branching exact).
+private let cbv2TreeDraftSeedsKernel = MLXFast.metalKernel(
+    name: "cbv2_tree_draft_seeds",
+    inputNames: ["drafts", "treeMeta", "rowLimit"],
+    outputNames: ["seedDrafts", "isBranching"],
+    source: """
+        const uint r = thread_position_in_grid.x;
+        const int k = int(drafts_shape[0]);
+        const int limit = min(max(rowLimit[0], 1), k + 1);
+        if (int(r) < k) {
+            int found = -1;
+            for (int c = int(r) + 1; c < limit; ++c) {
+                if (treeMeta[c] == int(r)) {
+                    found = drafts[c - 1];
+                    break;
+                }
+            }
+            seedDrafts[r] = found;
+        }
+        if (r == 0u) {
+            int br = 0;
+            for (int c = 1; c < limit; ++c) {
+                if (treeMeta[c] != c - 1) {
+                    br = 1;
+                    break;
+                }
+            }
+            isBranching[0] = br;
+        }
+        """)
 
 extension EngineLoopV2 {
 
@@ -405,10 +440,34 @@ extension EngineLoopV2 {
                     let certifying = model as? any CBv2CertifiedTokenModel,
                     certifying.cbv2SupportsCertifiedTokens
                 else { return nil }
+                let draftTokens: MLXArray?
+                let disableL2RFlag: MLXArray?
+                if tokens.dim(0) == 1, tokens.dim(1) >= 2, tokens.dim(1) <= 8 {
+                    let k = tokens.dim(1) - 1
+                    let rawDrafts = (draftBlock?.reshaped([k])
+                        ?? concatenated(Array(columns.dropFirst()), axis: 1).reshaped([k]))
+                        .asType(.int32)
+                    if let treeMeta = CBv2MTPTreeVerifyMeta.current?.array {
+                        let lim = CBv2MTPVerificationRowLimit.current?.array ?? MLXArray([Int32(k + 1)])
+                        let out = cbv2TreeDraftSeedsKernel(
+                            [rawDrafts, treeMeta, lim],
+                            grid: (8, 1, 1), threadGroup: (8, 1, 1),
+                            outputShapes: [[k], [1]], outputDTypes: [.int32, .int32])
+                        draftTokens = out[0]
+                        disableL2RFlag = out[1]
+                    } else {
+                        draftTokens = rawDrafts
+                        disableL2RFlag = nil
+                    }
+                } else {
+                    draftTokens = nil
+                    disableL2RFlag = nil
+                }
                 return CBv2CertifiedTokenRequest(
                     vocabularySize: certifying.cbv2CertifiedVocabularySize,
                     greedy: Array(repeating: true, count: tokens.dim(0) * tokens.dim(1)),
-                    temperature: nil, noise: nil)
+                    temperature: nil, noise: nil,
+                    draftTokens: draftTokens, allowL2RAbort: true, disableL2RFlag: disableL2RFlag)
             }()
             let output: (logits: MLXArray, lastHidden: MLXArray)
             if let recurrentModel {

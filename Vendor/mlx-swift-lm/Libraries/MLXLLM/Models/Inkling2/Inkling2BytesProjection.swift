@@ -213,7 +213,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 if let sizes = preSizesList?[p.item.index],
                     Inkling2BytesProjection.segPreEnabled,
                     Inkling2BytesProjection.tileEnabled,
-                    n >= 4096, sizes.reduce(0, +) == n,
+                    n >= 2048, sizes.reduce(0, +) == n,
                     sizes.allSatisfy({ $0 >= 8 && $0 % 8 == 0 }),
                     k / 32 <= sk * 32
                 {
@@ -262,7 +262,13 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             for f in finalItems {
                 if f.ok.item(Bool.self) {
                     let verifiedTile = (f.tileMM?.item(UInt32.self) == 0) ? f.packedTile : nil
-                    let preOK = (f.preTileMM?.item(UInt32.self) == 0)
+                    let preMM = f.preTileMM?.item(UInt32.self)
+                    let preOK = (preMM == 0)
+                    if Inkling2BytesProjection.codecLogEnabled, let preMM {
+                        fputs(
+                            "[p5-m2-codec] F16C12-PreAdd [\(f.packedItem.item.n)x\(f.packedItem.item.k)] base=\(f.packedItem.base) tiles=\(f.preTiles) mm=\(preMM) \(preOK ? "OK" : "FAIL")\n",
+                            stderr)
+                    }
                     results[f.packedItem.item.index] = Inkling2BytesRows(
                         rows: f.packedItem.item.n, columns: f.packedItem.item.k,
                         base: f.packedItem.base, packed: f.packedItem.packed,
@@ -1543,6 +1549,60 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
 """,
         header: transformedHeader)
 
+    private static let postAttnConvEpilogue = """
+const int tid = int(thread_index_in_threadgroup);
+if (tid < 8 * NR) {
+    const int h = tid >> 3, nl = tid & 7, n = first0 + tid;
+    const float4 c4 = ((const device float4*)cw)[n];
+    const float norm = 1.0f / metal::precise::sqrt(5.0f);
+    const int L = LC > 0 ? LC : int(lp[0]);
+    const bool treeMode = (LC == 0) && (lp[1] == 2.0f);
+    const bool sib = (LC == 0) && (L == 3) && (lp[1] != 0.0f) && !treeMode;
+    const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
+    const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
+    bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
+    bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
+    bfloat ap0 = bfloat(0), ap1 = bfloat(0), ap2 = bfloat(0);
+    for (int r = 0; r < lr; r++) {
+        const int b = LC == 1 ? r : (r / L);
+        const int t = LC == 1 ? 0 : (r % L);
+        if (LC == 0 && treeMode) {
+            if (t == 0) {
+                const int64_t eb = b * aps0 + int64_t(n) * aps2;
+                ap0 = ap[eb]; ap1 = ap[eb + aps1]; ap2 = ap[eb + 2 * aps1];
+            }
+            const int i0 = int(lp[8 + 4 * t + 0]), i1 = int(lp[8 + 4 * t + 1]), i2 = int(lp[8 + 4 * t + 2]);
+            h0 = i0 < 0 ? (i0 == -3 ? ap0 : (i0 == -2 ? ap1 : ap2)) : static_cast<bfloat>(buf[baseAt + i0]);
+            h1 = i1 < 0 ? (i1 == -3 ? ap0 : (i1 == -2 ? ap1 : ap2)) : static_cast<bfloat>(buf[baseAt + i1]);
+            h2 = i2 < 0 ? (i2 == -3 ? ap0 : (i2 == -2 ? ap1 : ap2)) : static_cast<bfloat>(buf[baseAt + i2]);
+        } else if (t == 0) {
+            const int64_t eb = b * aps0 + int64_t(n) * aps2;
+            h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
+        } else if (LC == 0 && sib && t == 2) {
+            h0 = sh0; h1 = sh1; h2 = sh2;
+        }
+        const int at = baseAt + r;
+        float v = buf[at];
+        for (int s = 1; s < SK; s++) v += buf[s * stride + at];
+        const bfloat h3 = static_cast<bfloat>(v);
+        if (LC == 0 && treeMode && t < 8) buf[baseAt + t] = float(h3);
+        float acc = fma(float(h2), c4.z, fma(float(h1), c4.y, fma(float(h0), c4.x, 0.0f)));
+        const float now = float(h3);
+        float y = (fma(now, c4.w, acc) + now) * norm;
+        if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+        res[size_t(r) * N + n] = BOUNDARY ? y : float(hid[size_t(r) * N + n]) + y;
+        if (CAP || t == L - 1) {
+            const size_t base = size_t(CAP ? r : b) * 3;
+            an[(base + 0) * N + n] = h1; an[(base + 1) * N + n] = h2; an[(base + 2) * N + n] = h3;
+        }
+        if (LC == 1 || !treeMode) {
+            h0 = h1; h1 = h2; h2 = h3;
+            if (LC == 0 && sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+        }
+    }
+}
+"""
+
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`; `liveRows`-aware; 0 B spill
     /// on `applegpu_g17s`, zero-copy strided `ap`, zero `coherent`/atomics/`seq_cst`).
@@ -1628,49 +1688,7 @@ if constexpr (NR == 3) {
     simdgroup_store(acc0, buf + ks * 64, 8);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int tid = int(thread_index_in_threadgroup);
-if (tid < 8 * NR) {
-    const int h = tid >> 3, nl = tid & 7, n = first0 + tid;
-    const float4 c4 = ((const device float4*)cw)[n];
-    const float norm = 1.0f / metal::precise::sqrt(5.0f);
-    const int L = LC > 0 ? LC : int(lp[0]);
-    const bool sib = (L == 3) && (lp[1] != 0.0f);
-    const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
-    const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
-    bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
-    bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
-    for (int r = 0; r < lr; r++) {
-        const int b = LC == 1 ? r : (r / L);
-        const int t = LC == 1 ? 0 : (r % L);
-        if (t == 0) {
-            const int64_t eb = b * aps0 + int64_t(n) * aps2;
-            h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
-        } else if (sib && t == 2) {
-            h0 = sh0; h1 = sh1; h2 = sh2;
-        }
-        const int at = baseAt + r;
-        float v = buf[at];
-        for (int s = 1; s < SK; s++) v += buf[s * stride + at];
-        const bfloat h3 = static_cast<bfloat>(v);
-        float acc = fma(float(h0), c4.x, 0.0f);
-        acc = fma(float(h1), c4.y, acc);
-        acc = fma(float(h2), c4.z, acc);
-        const float now = float(h3);
-        acc = fma(now, c4.w, acc);
-        float y = (acc + now) * norm;
-        if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
-        res[size_t(r) * N + n] = BOUNDARY ? y : float(hid[size_t(r) * N + n]) + y;
-        if (CAP || t == L - 1) {
-            const size_t base = size_t(CAP ? r : b) * 3;
-            an[(base + 0) * N + n] = h1;
-            an[(base + 1) * N + n] = h2;
-            an[(base + 2) * N + n] = h3;
-        }
-        h0 = h1; h1 = h2; h2 = h3;
-        if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
-    }
-}
-""",
+""" + postAttnConvEpilogue,
         header: transformedHeader,
         ensureRowContiguous: false)
 
@@ -1844,6 +1862,11 @@ public enum Inkling2BytesProjection {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SEG_PRE"]?
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static let codecLogEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CODEC_LOG"]?
+            .lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }()
     /// `DARKBLOOM_INKLING2_PREFILL_UNEMBED=0` disables 0-ULP lossless `k4` prefill `lm_head` GEMV.
     static let prefillUnembedEnabled: Bool = {
@@ -2037,7 +2060,7 @@ public enum Inkling2BytesProjection {
                 let sizes = attnInputs.map { $0.dim(0) }
                 let total = sizes.reduce(0, +)
                 if total * attnInputs[0].dim(1) >= minimumSegmentedElements {
-                    candidates.append((attnInputs, segPreEnabled && total >= 4096 ? sizes : nil))
+                    candidates.append((attnInputs, segPreEnabled && total >= 2048 ? sizes : nil))
                 }
             }
             if o.dtype == .bfloat16 && o.ndim == 2 && o.dim(1) % 32 == 0
@@ -2103,7 +2126,56 @@ public enum Inkling2BytesProjection {
                 _ = coded(lmW, buildTile: false)
             }
         }
+        prewarmDecodePSOs(model)
+        Inkling2NVFP4Scales5.warm(model)
+        Inkling2Kernels.warmExpertDecodeCodecs(model)
         Memory.clearCache()
+    }
+
+    private static func prewarmDecodePSOs(_ model: Inkling2Model) {
+        guard segPreEnabled, tileEnabled else { return }
+        let rr = Inkling2Kernels.referenceRounding
+        var seenA = Set<String>(), seenW = Set<String>(), outs: [MLXArray] = []
+        for layer in model.model.layers {
+            let a = layer.attention
+            let q = a.queryProjection.weight, r = a.relativeLinear.weight, s = a.sinkProjection.weight
+            let g = a.outputGate.weight, k = a.keyProjection.weight, v = a.valueProjection.weight, o = a.outputProjection.weight
+            let kc = layer.isFull ? a.keyConvolution as? Inkling2DynamicShortConvolution : nil
+            let vc = layer.isFull ? a.valueConvolution as? Inkling2DynamicShortConvolution : nil
+            let ws: [MLXArray] = (kc != nil && vc != nil) ? [q, r, s, g, k, kc!.weightProjection, v, vc!.weightProjection] : [q, r, s, g, k, v]
+            let sz = ws.map { $0.dim(0) }, tot = sz.reduce(0, +), ak = q.dim(1), go = q.dim(0) + r.dim(0) + s.dim(0)
+            if let b = lock.withLock({ banks[ws.map { ObjectIdentifier($0) }]?.1 }), b.packedPreTile != nil,
+                seenA.insert("\(sz)_\(ak)_\(b.base)").inserted
+            {
+                let sh = ws.map { Inkling2Kernels.Segment(input: 0, weight: $0) }
+                let ds = zip(ws.count == 8 ? [0, 0, 0, 0, 1, 1, 2, 2] : [0, 0, 0, 0, 1, 2], ws).map { Inkling2Kernels.Segment(input: $0.0, weight: $0.1) }
+                for rows in 1 ... maxRows {
+                    let x = MLXArray.zeros([rows, ak], dtype: .bfloat16)
+                    let y0 = segmentedProduct([x], sh, outType: .bfloat16)
+                    let y1 = segmentedProduct([x, x, x], ds, outType: .bfloat16)
+                    if rows == 1 || rows == 5 { if let y0 { outs.append(y0) }; if let y1 { outs.append(y1) } }
+                }
+            }
+            if let ob = lock.withLock({ banks[[ObjectIdentifier(o)]]?.1 }),
+                seenW.insert("\(o.dim(0))_\(o.dim(1))_\(tot)_\(go)_\(ob.base)_\(layer.isBlockBoundary)").inserted
+            {
+                let on = o.dim(0), ok = o.dim(1), cw = MLXArray.zeros([on, 4], dtype: .float32)
+                for rows in 1 ... maxRows {
+                    let att = MLXArray.zeros([rows, ok], dtype: .bfloat16), prod = MLXArray.zeros([rows, tot], dtype: .bfloat16)
+                    let hid = MLXArray.zeros([rows, on], dtype: .bfloat16), cs = MLXArray.zeros([1, 3, on], dtype: .bfloat16)
+                    let lp = MLXArray([Float(rows), 0, 0, 0, 0, 0, 0, 0])
+                    for cap in [false, true] {
+                        let y = oProjPostAttnConv(attended: att, products: prod, offset: go, weight: o, convState: cs, convWeight: cw, hidden: hid, tokens: rows, tokensParams: lp, boundary: layer.isBlockBoundary, capture: cap, referenceRounding: rr, pregated: attnPregateEnabled)
+                        if rows == 1 || rows == 2 || rows == 5, let y { outs.append(y.0) }
+                        if attnPregateEnabled {
+                            let y0 = oProjPostAttnConv(attended: att, products: prod, offset: go, weight: o, convState: cs, convWeight: cw, hidden: hid, tokens: rows, tokensParams: lp, boundary: layer.isBlockBoundary, capture: cap, referenceRounding: rr, pregated: false)
+                            if rows == 1 || rows == 2 || rows == 5, let y0 { outs.append(y0.0) }
+                        }
+                    }
+                }
+            }
+        }
+        if !outs.isEmpty { eval(outs) }
     }
 
     /// Coded replacement for `Inkling2Kernels.segmentedProduct` (1 ... 8 BF16 rows, BF16 weights).
@@ -2127,7 +2199,7 @@ public enum Inkling2BytesProjection {
         let total = sizes.reduce(0, +)
         guard total * k >= minimumSegmentedElements else { return nil }
         let weights = segments.map(\.weight)
-        let wantPreSizes = (segPreEnabled && tileEnabled && total >= 4096) ? sizes : nil
+        let wantPreSizes = (segPreEnabled && tileEnabled && total >= 2048) ? sizes : nil
         guard let bank = codedBank(weights, preSizes: wantPreSizes) else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: total)
         let opt = Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true)
@@ -2142,7 +2214,7 @@ public enum Inkling2BytesProjection {
             || (Inkling2Kernels.gemvSite("seg")
                 && Inkling2Kernels.gemvCovers(rows: rows, outputs: total, inputs: k, operand: opt)
                 && 32 % sk == 0)
-        if rows == 1 && split && total < 4096 {
+        if rows == 1 && split && total < 2048 {
             let threads = rows * total * sk
             let tg =
                 threads <= Inkling2Kernels.smallGemvThreads
@@ -2169,7 +2241,7 @@ public enum Inkling2BytesProjection {
         }
 
         let shuf = rows <= 4
-        if segPreEnabled, tileEnabled, total >= 4096,
+        if segPreEnabled, tileEnabled, total >= 2048,
             bank.preTileSK == sk, bank.preTileSizes == sizes,
             let preTile = bank.packedPreTile, let escMask = bank.preEscMask
         {

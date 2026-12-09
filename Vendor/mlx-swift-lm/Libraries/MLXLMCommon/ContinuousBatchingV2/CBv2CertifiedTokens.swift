@@ -51,16 +51,30 @@ public final class CBv2CertifiedTokenRequest: @unchecked Sendable {
     /// The `[B, vocab]` Exp(1) noise the sampler would draw this step (greedy rows 1), nil when
     /// every row is greedy. The sampler's token is `argmax(softmax(logits / T) / noise)`.
     public let noise: MLXArray?
+    /// Optional `[K]` int32 draft tokens for greedy verify windows, enabling Stage-0 exact
+    /// draft-seeded lower bounds (`tau0 = softcap(W_{d_r} · x_r)`) and L2R early abort.
+    public let draftTokens: MLXArray?
+    /// True when linear left-to-right early abort after the first draft mismatch is valid.
+    /// Set false for branching tree verification (e.g., EcoTree) where later slots may be siblings.
+    public let allowL2RAbort: Bool
+    /// Optional `[1]` int32 device scalar (`!= 0` disables L2R abort dynamically, e.g. branching EcoTree rounds).
+    public let disableL2RFlag: MLXArray?
 
     public private(set) var tokens: MLXArray?
     public private(set) var nonFinite: MLXArray?
     public private(set) var candidateCounts: MLXArray?
 
-    init(vocabularySize: Int, greedy: [Bool], temperature: MLXArray?, noise: MLXArray?) {
+    init(
+        vocabularySize: Int, greedy: [Bool], temperature: MLXArray?, noise: MLXArray?,
+        draftTokens: MLXArray? = nil, allowL2RAbort: Bool = true, disableL2RFlag: MLXArray? = nil
+    ) {
         self.vocabularySize = vocabularySize
         self.greedy = greedy
         self.temperature = temperature
         self.noise = noise
+        self.draftTokens = draftTokens
+        self.allowL2RAbort = allowL2RAbort
+        self.disableL2RFlag = disableL2RFlag
     }
 
     public var isFulfilled: Bool { tokens != nil }

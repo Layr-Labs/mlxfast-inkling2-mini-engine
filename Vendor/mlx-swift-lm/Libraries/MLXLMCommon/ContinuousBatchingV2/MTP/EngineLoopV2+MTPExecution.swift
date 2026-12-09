@@ -63,6 +63,31 @@ private let cbv2MTPRowLimitedSiblingPacketKernel = MLXFast.metalKernel(
         }
         """)
 
+/// Fused acceptance packet for multi-level BFS-ordered speculative trees (`MoE-EcoTree`, `M <= 8`):
+/// packs `[drafts (d), targets (t), mEff (1), parents[0..7] (8), probsBits[0..7] (8)]` into one readback.
+private let cbv2MTPRowLimitedTreePacketKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_row_limited_tree_packet",
+    inputNames: ["drafts", "targets", "flags", "rowLimit", "treeMeta", "treeProbs"],
+    outputNames: ["packet"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]);
+        const int limit = max(rowLimit[0], 1);
+        if (i < d) {
+            packet[i] = int(i) + 1 >= limit ? -2 : drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            packet[i] = flags[j] != 0 ? -1 : targets[j];
+        } else if (i == d + t) {
+            packet[i] = limit;
+        } else if (i < d + t + 9) {
+            packet[i] = treeMeta[i - (d + t + 1)];
+        } else if (i < d + t + 17) {
+            packet[i] = as_type<int32_t>(treeProbs[i - (d + t + 9)]);
+        }
+        """)
+
 private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_drafts", inputNames: ["drafts", "rowLimit"],
     outputNames: ["out"], source: """
@@ -805,7 +830,7 @@ extension EngineLoopV2 {
         {
             return max(0, legacy)
         }
-        return 4
+        return 8
     }()
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
@@ -1114,6 +1139,13 @@ extension EngineLoopV2 {
                     verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
                     requestID: verifyRows[0].rec.id.raw)
         }
+        if let tailObserver = mtp.drafter as? any CBv2MTPPromptTailObserving {
+            for (row, meta) in zip(verifyRows, rowMetadata) {
+                if let st = meta.assistantState {
+                    tailObserver.syncPromptTailTokens(row.rec.tokens, requestState: st)
+                }
+            }
+        }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
                 batch == 1
@@ -1317,7 +1349,7 @@ extension EngineLoopV2 {
             : ([seedColumn] + (blockDraftColumns ?? draftSteps.map { $0.reshaped([batch, 1]) }))
 
         let rowLimit: MLXArray?
-        if batch == 1, (k == 2 || k == 3 || k == 4), mtp.config.acceptance == .exact,
+        if batch == 1, (2 ... 7).contains(k), mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             let state = rowMetadata[0].assistantState,
             let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider
@@ -1328,8 +1360,20 @@ extension EngineLoopV2 {
         } else {
             rowLimit = nil
         }
+        let treeVerify: (meta: MLXArray, probs: MLXArray)?
+        if batch == 1, (2 ... 7).contains(k), !lookupHit, mtp.config.acceptance == .exact,
+            logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
+            verifyRows[0].rec.request.tokenConstraint == nil,
+            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            let state = rowMetadata[0].assistantState,
+            let treeProvider = mtp.drafter as? any CBv2MTPTreeVerifyProvider
+        {
+            treeVerify = treeProvider.verificationTreeMeta(for: state)
+        } else {
+            treeVerify = nil
+        }
         let siblingFlag: MLXArray?
-        if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
+        if treeVerify == nil, batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
@@ -1340,10 +1384,12 @@ extension EngineLoopV2 {
         } else {
             siblingFlag = nil
         }
-        let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
-            try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-                try mtpBuildTargetVerification(
-                    columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+        let target = try CBv2MTPTreeVerifyMeta.$current.withValue(treeVerify.map { .init($0.meta) }) {
+            try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
+                try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+                    try mtpBuildTargetVerification(
+                        columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+                }
             }
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
@@ -1353,8 +1399,22 @@ extension EngineLoopV2 {
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
         let acceptancePacket: MLXArray
-        let hasSiblingFlag = siblingFlag != nil && target.shortlist == nil && target.accept == nil
-        if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
+        let hasTreeMeta = treeVerify != nil && target.shortlist == nil && target.accept == nil
+        let hasSiblingFlag = !hasTreeMeta && siblingFlag != nil && target.shortlist == nil && target.accept == nil
+        if hasTreeMeta, let treeVerify,
+            draftIDs.ndim == 2, draftIDs.dtype == .int32,
+            (target.scores.ndim == 1 || (target.scores.ndim == 2 && target.scores.dim(0) == 1)),
+            target.scores.dtype == .int32
+        {
+            let flatScores = target.scores.ndim == 1 ? target.scores : target.scores.reshaped([-1])
+            let flags = target.nonFinite?.reshaped([-1]) ?? MLXArray.zeros([flatScores.dim(0)], dtype: .int32)
+            let total = draftIDs.dim(0) * draftIDs.dim(1) + flatScores.dim(0) + 17
+            let lim = rowLimit ?? Self.mtpLookupRowLimit
+            acceptancePacket = cbv2MTPRowLimitedTreePacketKernel(
+                [draftIDs, flatScores, flags, lim, treeVerify.meta, treeVerify.probs],
+                grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
+                outputShapes: [[total]], outputDTypes: [.int32])[0]
+        } else if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
             draftIDs.ndim == 2, draftIDs.dtype == .int32,
             target.scores.ndim == 1, target.scores.dtype == .int32,
             flags.ndim == 1, flags.dtype == .int32
@@ -1419,6 +1479,8 @@ extension EngineLoopV2 {
         result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
         result.skippedDrafter = skippedDrafter
         result.hasSiblingFlag = hasSiblingFlag
+        result.hasTreeMeta = hasTreeMeta
+        result.roundStartTime = CFAbsoluteTimeGetCurrent()
         return result
     }
 
@@ -1481,7 +1543,7 @@ extension EngineLoopV2 {
                     temperature: nil, noise: nil)
             }()
             let rowLimit: MLXArray? =
-                (depth == 2 || depth == 3 || depth == 4) ? Self.mtpLookupRowLimit : nil
+                (2 ... 7).contains(depth) ? Self.mtpLookupRowLimit : nil
             let output = CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                 CBv2CertifiedTokenRequest.$current.withValue(certified) {
                     recurrentModel.forwardWithHiddenCaptured(

@@ -1047,3 +1047,9 @@ public struct CBv2MTPRoundAuditLog: Sendable {
         return Array(storage[head...]) + Array(storage[..<head])
     }
 }
+
+/// Optional drafter hook receiving the request's confirmed prompt/history token stream
+/// so dynamic vocabulary shortlists (`32K ∪ Prompt/History`) capture OOV prompt identifiers.
+public protocol CBv2MTPPromptTailObserving: AnyObject {
+    func syncPromptTailTokens(_ tokens: [Int], requestState: any CBv2MTPRequestState)
+}

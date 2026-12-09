@@ -181,6 +181,10 @@ final class CBv2MTPRoundInFlight {
         var skippedDrafter = false
         /// True when the acceptance packet ends with 1 trailing int32 sibling-root-fork flag.
         var hasSiblingFlag = false
+        /// True when the acceptance packet ends with 17 trailing int32s: `[mEff, parents[0..7], probsBits[0..7]]`.
+        var hasTreeMeta = false
+        /// Launch wall timestamp for online `MoE-EcoTree` Dinkelbach lambda updates.
+        var roundStartTime: CFAbsoluteTime = 0
 
     }
 

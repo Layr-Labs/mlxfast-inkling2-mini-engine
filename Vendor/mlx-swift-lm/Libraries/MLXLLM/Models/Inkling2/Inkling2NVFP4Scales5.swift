@@ -52,6 +52,34 @@ enum Inkling2NVFP4Scales5 {
         return (bank.mode >= 4 ? mxSc3Enabled : enabled) ? bank : nil
     }
 
+    static func lookupNVFP4(_ scales: MLXArray, k: Int? = nil) -> Inkling2NVFP4Scales5Bank? {
+        guard enabled, let bank = lookup(scales), bank.mode >= 1 && bank.mode <= 3 else { return nil }
+        return (k == nil || bank.inputs == k) ? bank : nil
+    }
+
+    static func lookupMXFP8(_ scales: MLXArray, k: Int? = nil) -> Inkling2NVFP4Scales5Bank? {
+        guard mxSc3Enabled, let bank = lookup(scales), bank.mode >= 4 else { return nil }
+        return (k == nil || bank.inputs == k) ? bank : nil
+    }
+
+    static func lookup(
+        _ scales: MLXArray, format: Inkling2ExpertFormat, k: Int
+    ) -> Inkling2NVFP4Scales5Bank? {
+        switch format {
+        case .nvfp4:
+            return lookupNVFP4(scales, k: k)
+        case .mxfp8:
+            guard let b = lookupMXFP8(scales, k: k) else { return nil }
+            return ((b.mode == 4 && k == 2304) || (b.mode == 5 && k == 1152)) ? b : nil
+        case .dense:
+            return nil
+        }
+    }
+
+    static func lookup(_ bank: Inkling2QuantizedExpertBank) -> Inkling2NVFP4Scales5Bank? {
+        lookup(bank.scales, format: bank.format, k: bank.inputDimensions)
+    }
+
     /// Encodes, verifies and registers one bank's scales outside `warm(_:)`
     /// (expert-kernel tests and benchmarks on synthetic banks).
     @discardableResult
@@ -103,6 +131,9 @@ enum Inkling2NVFP4Scales5 {
             }
         }
         Memory.clearCache()
+        if builtCount > 0 {
+            Inkling2MoEPrefill.warm(model)
+        }
         if logEnabled {
             let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
             let msg = String(format: "[ExpertSc] warmed %d banks %.1f->%.1f MB (%.1f%%) in %.1f ms\n",
