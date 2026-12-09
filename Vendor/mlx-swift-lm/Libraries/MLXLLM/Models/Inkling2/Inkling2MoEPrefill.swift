@@ -28,6 +28,48 @@ enum Inkling2MoEPrefill {
 
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
+    static let packedSSMEnabled = (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_SSM"] ?? "1") == "1"
+
+    /// `DARKBLOOM_INKLING2_PREFILL_DEQ_FAST=0` keeps the original dequant-to-threadgroup code
+    /// (`dequant8_nvfp4`, MXFP8 `store_one`). On (default): the same BF16 tile bits with fewer
+    /// ALU ops per weight, enabled only after `deqFastSelfCheck` passes on this GPU.
+    static let deqFastEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_DEQ_FAST")
+
+    /// Default of `DARKBLOOM_INKLING2_PREFILL_MOE_EARLY_DEQ` (edit here to flip the default).
+    static let earlyDeqDefault = 1
+    /// `DARKBLOOM_INKLING2_PREFILL_MOE_EARLY_DEQ`: 0 = dequant after the single-buffer barrier
+    /// (original), 1 = gate_up dequantizes the prefetched tile into registers before the
+    /// barrier, 2 = gate_up and down. Only the wide NVFP4 paths (`EXACT_W32`, `EXACT_W32_2`)
+    /// change; the same values reach the same threadgroup slots, so outputs are bit-identical.
+    static let earlyDeqMode: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_EARLY_DEQ"],
+            let v = Int(raw.trimmingCharacters(in: .whitespaces)), (0 ... 2).contains(v)
+        else { return earlyDeqDefault }
+        return v
+    }()
+
+    /// Resolved once, at the first prefill GEMM; prints one stderr line.
+    static let deqFast: Bool = {
+        guard deqFastEnabled else {
+            FileHandle.standardError.write(Data("deqfast off (env)\n".utf8))
+            return false
+        }
+        let ok = deqFastSelfCheck()
+        FileHandle.standardError.write(Data((ok ? "deqfast on\n" : "deqfast off (check failed)\n").utf8))
+        return ok
+    }()
+
+    /// Runs the old and fast dequant on the GPU for every NVFP4 (E2M1 code x E4M3 scale byte)
+    /// and MXFP8 (E4M3 code x E8M0 scale byte) pair, each code at every position of a unit,
+    /// through `store_one` and (NVFP4) the wide `store32_off`, and compares the BF16 bits.
+    /// The NVFP4 global scale is applied in the epilogue, not in the tile, so it is not an input.
+    static func deqFastSelfCheck() -> Bool {
+        let out = deqCheckKernel(
+            [constants.bytes], template: [("T", DType.bfloat16)],
+            grid: (65_536, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[65_536]], outputDTypes: [.uint32])[0]
+        return out.max().item(UInt32.self) == 0
+    }
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -309,7 +351,7 @@ enum Inkling2MoEPrefill {
             dtype == .bfloat16, let gateUp = Bank(moe.experts.gateUp), let down = Bank(moe.experts.down)
         else { return nil }
         let (b, l, hidden) = (x.dim(0), x.dim(1), x.dim(2))
-        let (kConv, topK, bt) = (conv.kernel, moe.router.topK, 32)
+        let (kConv, topK, bt, tg) = (conv.kernel, moe.router.topK, combineTile, combineThreads)
         guard b > 0, l > 0, kConv >= 2, kConv <= 8, topK <= 255, conv.weight.size == hidden * kConv,
             hidden % 4 == 0, (bt + kConv - 1) * topK * 8 <= 16_384,
             !((state as? Inkling2EngineStepState)?.capturesPositions ?? false)
@@ -346,23 +388,48 @@ enum Inkling2MoEPrefill {
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
-        let key = Key(
-            kind: 4, format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
-            n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
-        let launch = launches.launch(key) {
-            combinePostMLPKernel.prepare(
-                template: [
-                    ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
-                    ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
-                    ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
-                ],
-                grid: ((hidden / 4 + 31) / 32 * 32, chunks * b, 1), threadGroup: (32, 1, 1),
-                outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
+        let engine = state as? Inkling2EngineStepState
+        let attentionNext: MLXArray? = {
+            guard packedSSMEnabled, let engine, engine.dtype == dtype, l > 16,
+                let next = engine.prefillAttentionStateForPackedSSM(slot: slot),
+                next.shape == [b, kConv - 1, hidden], next.dtype == x.dtype
+            else { return nil }
+            return next
+        }()
+        let packedSSM = attentionNext != nil
+        func combineLaunch(prefetch: Bool) -> MLXFast.MLXFastKernel.Launch {
+            let key = Key(
+                kind: (packedSSM ? 6 : 4) + (prefetch ? 100 : 0),
+                format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
+                n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
+            return launches.launch(key) {
+                let kernel = packedSSM
+                    ? (prefetch ? combinePackedPostMLPPrefetchKernel : combinePackedPostMLPKernel)
+                    : (prefetch ? combinePostMLPPrefetchKernel : combinePostMLPKernel)
+                return kernel.prepare(
+                    template: [
+                        ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
+                        ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
+                        ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
+                    ],
+                    grid: ((hidden / 4 + tg - 1) / tg * tg, chunks * b, 1), threadGroup: (tg, 1, 1),
+                    outputShapes: [[b, l, hidden], [b, kConv - 1, packedSSM ? 2 * hidden : hidden]],
+                    outputDTypes: [dtype, x.dtype])
+            }
         }
-        let out = launch([
-            projected, flatIndices, invOrder, w, prev, conv.weight,
-            residual.reshaped(b, l, hidden),
-        ])
+        let prefetch = combinePrefetchEnabled && topK <= 16
+        let launch = combineLaunch(prefetch: prefetch)
+        var inputs = [projected, flatIndices, invOrder, w, prev, conv.weight, residual.reshaped(b, l, hidden)]
+        if let attentionNext { inputs.append(attentionNext) }
+        let out = launch(inputs)
+        if prefetch && combinePrefetchCheck {
+            checkCombinePrefetch(
+                variant: (packedSSM ? 2 : 0) | (hasPrev ? 1 : 0), out, combineLaunch(prefetch: false)(inputs))
+        }
+        if attentionNext != nil, let engine {
+            engine.stagePrefillPackedSSM(slot: slot, ssm: out[1], length: l)
+            return (out[0], out[1][0..., 0..., hidden...])
+        }
         state.setConvState(slot: slot, .postMLP, out[1], input: out[0])
         return (out[0], out[1])
     }
@@ -410,6 +477,8 @@ enum Inkling2MoEPrefill {
                 && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
             let useWide32 = wide32Active && bank.format == .nvfp4 && effTile.depth % 32 == 0
             let useVF1KK16 = vf1KK16Active
+            let deqFastFlag = input.dtype == .bfloat16 && deqFast
+            let earlyDeqFlag = earlyDeqMode >= (up ? 1 : 2)
             let baseKind = table ? 5 : (up ? 1 : 2)
             let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0)
             let key = Key(
@@ -423,6 +492,8 @@ enum Inkling2MoEPrefill {
                         ("BK", effTile.depth), ("WM", effTile.rowGroups), ("WN", effTile.columnGroups),
                         ("PAD", effTile.padding), ("SB", effTile.singleBuffered), ("WIDE32", useWide32),
                         ("VF1_KK16", useVF1KK16), ("RELAX", true), ("UP", up), ("TABLE", table),
+                        ("DEQ_FAST", deqFastFlag),
+                        ("EARLY_DEQ", earlyDeqFlag),
                     ],
                     grid: (n / effTile.columns * effTile.threads, maximumTiles, 1),
                     threadGroup: (effTile.threads, 1, 1),
@@ -729,31 +800,31 @@ const int ws_off = (SWIZ && EXACT1)
 if constexpr (EXACT_W32) {
     u32[0].d = *(const device uint4*)(wp_base);
     u32[0].s = *(const device ushort*)(scp_base);
-    moe::store32_off<T, SWIZ>(ws, ws_off32, u32[0]);
+    moe::store32_off<T, SWIZ, DEQ_FAST>(ws, ws_off32, u32[0]);
 } else if constexpr (EXACT_W32_2) {
     u32[0].d = *(const device uint4*)(wp_base);
     u32[0].s = *(const device ushort*)(scp_base);
     u32[1].d = *(const device uint4*)(wp_base + W_HALF_STRIDE);
     u32[1].s = *(const device ushort*)(scp_base + SC_HALF_STRIDE);
-    moe::store32_off<T, SWIZ>(ws, ws_off32, u32[0]);
-    moe::store32_off<T, SWIZ>(ws, ws_off32 + WS_HALF_STRIDE, u32[1]);
+    moe::store32_off<T, SWIZ, DEQ_FAST>(ws, ws_off32, u32[0]);
+    moe::store32_off<T, SWIZ, DEQ_FAST>(ws, ws_off32 + WS_HALF_STRIDE, u32[1]);
 } else if constexpr (USE_W32) {
     moe::fetch32_at<BN, BK, NT, N, K, WPT>(u32, wb, sc, expert, n0, 0, tid);
-    moe::store32<T, BN, BK, LDW, NT, WPT, SWIZ>(ws, u32, tid);
+    moe::store32<T, BN, BK, LDW, NT, WPT, SWIZ, DEQ_FAST>(ws, u32, tid);
 } else if constexpr (SWIZ && EXACT1) {
     moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
     threadgroup uint4* ws_u4 = (threadgroup uint4*)ws;
-    moe::store_one<T, FMT>(ws_u4 + ws_off, ws_u4 + (ws_off ^ 1), u[0]);
+    moe::store_one<T, FMT, DEQ_FAST>(ws_u4 + ws_off, ws_u4 + (ws_off ^ 1), u[0]);
 } else if constexpr (EXACT1) {
     moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
     threadgroup uint4* dst = (threadgroup uint4*)(ws + ws_off);
-    moe::store_one<T, FMT>(dst, dst + 1, u[0]);
+    moe::store_one<T, FMT, DEQ_FAST>(dst, dst + 1, u[0]);
 } else if constexpr (SWIZ) {
     moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
-    moe::store_swiz<T, FMT, BN, BK, NT, UPT>(ws, u, tid);
+    moe::store_swiz<T, FMT, BN, BK, NT, UPT, DEQ_FAST>(ws, u, tid);
 } else {
     moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
-    moe::store<T, FMT, BN, BK, LDW, NT, UPT>(ws, u, tid);
+    moe::store<T, FMT, BN, BK, LDW, NT, UPT, DEQ_FAST>(ws, u, tid);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int wp_row = (sn * SN + int(fc.y)) * LDW;
@@ -908,25 +979,38 @@ for (int kb = 0; kb < KB; kb++) {
             }
         }
     }
+    // EARLY_DEQ: decode the prefetched tile into registers before the barrier (same
+    // values, same slots); only the threadgroup stores wait for the other simdgroups' MMAs.
+    constexpr bool EARLY = EARLY_DEQ && EXACT_W32_ANY;
+    uint4 dq[EARLY ? WPT * 4 : 1];
+    if constexpr (EARLY) {
+        if (more) {
+            moe::dequant32_regs<DEQ_FAST>(u32[0], dq);
+            if constexpr (EXACT_W32_2) moe::dequant32_regs<DEQ_FAST>(u32[1], dq + 4);
+        }
+    }
     if (more) {
         if constexpr (SB) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (EXACT_W32) {
-            moe::store32_off<T, SWIZ>(nxt, ws_off32, u32[0]);
+        if constexpr (EARLY) {
+            moe::store32_regs<T, SWIZ>(nxt, ws_off32, dq);
+            if constexpr (EXACT_W32_2) moe::store32_regs<T, SWIZ>(nxt, ws_off32 + WS_HALF_STRIDE, dq + 4);
+        } else if constexpr (EXACT_W32) {
+            moe::store32_off<T, SWIZ, DEQ_FAST>(nxt, ws_off32, u32[0]);
         } else if constexpr (EXACT_W32_2) {
-            moe::store32_off<T, SWIZ>(nxt, ws_off32, u32[0]);
-            moe::store32_off<T, SWIZ>(nxt, ws_off32 + WS_HALF_STRIDE, u32[1]);
+            moe::store32_off<T, SWIZ, DEQ_FAST>(nxt, ws_off32, u32[0]);
+            moe::store32_off<T, SWIZ, DEQ_FAST>(nxt, ws_off32 + WS_HALF_STRIDE, u32[1]);
         } else if constexpr (USE_W32) {
-            moe::store32<T, BN, BK, LDW, NT, WPT, SWIZ>(nxt, u32, tid);
+            moe::store32<T, BN, BK, LDW, NT, WPT, SWIZ, DEQ_FAST>(nxt, u32, tid);
         } else if constexpr (SWIZ && EXACT1) {
             threadgroup uint4* nxt_u4 = (threadgroup uint4*)nxt;
-            moe::store_one<T, FMT>(nxt_u4 + ws_off, nxt_u4 + (ws_off ^ 1), u[0]);
+            moe::store_one<T, FMT, DEQ_FAST>(nxt_u4 + ws_off, nxt_u4 + (ws_off ^ 1), u[0]);
         } else if constexpr (EXACT1) {
             threadgroup uint4* dst = (threadgroup uint4*)(nxt + ws_off);
-            moe::store_one<T, FMT>(dst, dst + 1, u[0]);
+            moe::store_one<T, FMT, DEQ_FAST>(dst, dst + 1, u[0]);
         } else if constexpr (SWIZ) {
-            moe::store_swiz<T, FMT, BN, BK, NT, UPT>(nxt, u, tid);
+            moe::store_swiz<T, FMT, BN, BK, NT, UPT, DEQ_FAST>(nxt, u, tid);
         } else {
-            moe::store<T, FMT, BN, BK, LDW, NT, UPT>(nxt, u, tid);
+            moe::store<T, FMT, BN, BK, LDW, NT, UPT, DEQ_FAST>(nxt, u, tid);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -977,6 +1061,59 @@ for (int f = 0; f < TM; f++) {
 }
 """#,
         header: header + "\n" + activationHeader)
+
+    /// `deqFastSelfCheck`: thread `g` takes scale byte `g & 255` and rotation `r = g >> 8`.
+    /// MXFP8: byte `p` of the unit is `(r + 16 p) & 255` (all 256 codes at all 16 positions).
+    /// NVFP4 (`r < 16`): nibble `p` is `(p + r) & 15`; the wide unit pairs the scale with
+    /// `sb + 1`. `out[g]` is 0 when every old and fast BF16 word matches.
+    static let deqCheckKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_deq_check", inputNames: ["dummy"], outputNames: ["out"],
+        source: #"""
+const uint gid = thread_position_in_grid.x;
+const uint lid = thread_index_in_threadgroup;
+threadgroup uint4 tg[128 * 8];
+threadgroup uint4* o = tg + lid * 8;
+const uint sb = gid & 255u;
+const uint r = gid >> 8;
+uint bad = uint(dummy[0]);
+{
+    uint wv[4];
+    for (uint q = 0; q < 4; q++) {
+        uint wq = 0u;
+        for (uint b = 0; b < 4; b++) wq |= ((r + 16u * (q * 4u + b)) & 255u) << (8u * b);
+        wv[q] = wq;
+    }
+    moe::wunit_t<2> u;
+    u.d = uint4(wv[0], wv[1], wv[2], wv[3]);
+    u.s = sb;
+    moe::store_one<T, 2, false>(o, o + 1, u);
+    moe::store_one<T, 2, true>(o + 2, o + 3, u);
+    bad |= any(o[0] != o[2]) ? 1u : 0u;
+    bad |= any(o[1] != o[3]) ? 2u : 0u;
+}
+if (r < 16u) {
+    uint w0 = 0u, w1 = 0u;
+    for (uint p = 0; p < 8; p++) {
+        w0 |= ((p + r) & 15u) << (4u * p);
+        w1 |= ((p + 8u + r) & 15u) << (4u * p);
+    }
+    moe::wunit_t<1> u;
+    u.d = uint2(w0, w1);
+    u.s = sb;
+    moe::store_one<T, 1, false>(o, o + 1, u);
+    moe::store_one<T, 1, true>(o + 2, o + 3, u);
+    bad |= any(o[0] != o[2]) ? 4u : 0u;
+    bad |= any(o[1] != o[3]) ? 8u : 0u;
+    moe::wunit32_t v;
+    v.d = uint4(w0, w1, w1, w0);
+    v.s = ushort(sb | (((sb + 1u) & 255u) << 8));
+    moe::store32_off<T, false, false>((threadgroup T*)o, 0, v);
+    moe::store32_off<T, false, true>((threadgroup T*)(o + 4), 0, v);
+    for (uint q = 0; q < 4; q++) bad |= any(o[q] != o[4 + q]) ? 16u : 0u;
+}
+out[gid] = bad;
+"""#,
+        header: header)
 
     /// Each token's rows times their route weights, summed in FP32 in ascending
     /// expert order from zero, rounded to T. One threadgroup per token sorts
@@ -1050,11 +1187,119 @@ for (int n = tid * 8; n < N; n += nt * 8) {
 """#)
 
     /// Fused prefill MoE combine + post-MLP conv + FP32 residual + next conv state (1 barrier/chunk, contiguous y).
-    static let combinePostMLPKernel = MLXFast.metalKernel(
-        name: "inkling2_moe_prefill_combine_post_mlp",
-        inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"],
-        outputNames: ["out", "next"],
-        source: #"""
+    static let combinePostMLPKernel = makeCombinePostMLPKernel(packedSSM: false)
+    static let combinePackedPostMLPKernel = makeCombinePostMLPKernel(packedSSM: true)
+    static let combinePostMLPPrefetchKernel = makeCombinePostMLPKernel(packedSSM: false, prefetch: true)
+    static let combinePackedPostMLPPrefetchKernel = makeCombinePostMLPKernel(packedSSM: true, prefetch: true)
+
+    /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_PREFETCH=0` restores the combine + post-MLP kernel
+    /// without cross-token load pipelining (default on; used when `topK <= 16`).
+    static let combinePrefetchEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_PREFETCH")
+    /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_PREFETCH_CHECK=1`: the first fused call of each variant
+    /// also runs the old kernel on the same inputs and prints `pfmoe check: identical|MISMATCH`
+    /// to stderr (forces one eval mid-prompt; diagnostics only).
+    static let combinePrefetchCheck: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_PREFETCH_CHECK"] == "1"
+    private static let combineCheckLock = NSLock()
+    nonisolated(unsafe) private static var combineChecked = Set<Int>()
+
+    /// A/B hooks for the fused combine + post-MLP launch shape (#368: `BT = 32`, `TG = 32`; #362:
+    /// `BT = 16`, `TG = 64`). `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT` (1...32, default 32) and
+    /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG` (32, 64, ..., 1024, default 32). Same bits either way.
+    static let combineTile: Int = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT"]
+            .flatMap(Int.init) ?? 16
+        return (1 ... 32).contains(value) ? value : 16
+    }()
+    static let combineThreads: Int = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"]
+            .flatMap(Int.init) ?? 64
+        return (32 ... 1024).contains(value) && value % 32 == 0 ? value : 64
+    }()
+
+    /// Compares both outputs (`out` and the full `next`, packed half included) bit for bit, once
+    /// per kernel variant (packed SSM store x previous conv state).
+    private static func checkCombinePrefetch(variant: Int, _ fast: [MLXArray], _ base: [MLXArray]) {
+        let first: Bool = combineCheckLock.withLock { combineChecked.insert(variant).inserted }
+        guard first else { return }
+        let same = zip(fast, base).allSatisfy { a, b in
+            a.shape == b.shape && a.dtype == b.dtype
+                && (a.view(dtype: .uint16) .== b.view(dtype: .uint16)).all().item(Bool.self)
+        }
+        let shape = fast.map { "\($0.shape)" }.joined(separator: " ")
+        FileHandle.standardError.write(
+            Data("pfmoe check: \(same ? "identical" : "MISMATCH") variant=\(variant) \(shape)\n".utf8))
+    }
+
+    private static func makeCombinePostMLPKernel(packedSSM: Bool, prefetch: Bool = false) -> MLXFast.MLXFastKernel {
+        let store = packedSSM ? """
+    for (int r = 0; r < HM; ++r) {
+            const size_t offset = size_t(b * HM + r) * N + n;
+            device T* packed = next + size_t(b * HM + r) * (2 * N) + n;
+            *(device vec<T, 4>*)packed = *(const device vec<T, 4>*)(attNext + offset);
+            *(device vec<T, 4>*)(packed + N) = win[r];
+        }
+    """ : """
+    for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
+    """
+        // Prefetch (host-gated to TOPK <= 16): the tokens a thread combines are u = 0 ... nSort - 1
+        // in order (warm-up rows [tok0, t0), then [t0, tEnd)), so token u + 1's projected rows and
+        // residual are loaded before token u is summed. The sum (takeTok) is combineTok's TOPK <= 16
+        // arithmetic verbatim on the same loaded values, and the conv/residual expressions are
+        // unchanged under the same `fp contract(off)`: bit-identical. Prefetches stay inside the
+        // filled s_row range (u + 1 < nSort) and the chunk (t + 1 < tEnd).
+        let prefetchDecl = prefetch ? """
+
+    // Token u + 1's rows load while token u is summed.
+    vec<T, 4> pv[TOPK];
+    float pw[TOPK];
+    int pu = -1;
+    auto fetchTok = [&](int u) {
+        const int base = u * TOPK;
+        _Pragma("clang loop unroll(full)")
+        for (int k = 0; k < TOPK; ++k) {
+            pv[k] = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
+            pw[k] = s_wt[base + k];
+        }
+        pu = u;
+    };
+    auto takeTok = [&](int u) -> vec<T, 4> {
+        if (u != pu) fetchTok(u);
+        vec<T, 4> vv[TOPK];
+        float ww[TOPK];
+        _Pragma("clang loop unroll(full)")
+        for (int k = 0; k < TOPK; ++k) { vv[k] = pv[k]; ww[k] = pw[k]; }
+        if (u + 1 < nSort) fetchTok(u + 1);
+        float4 s = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int k = 0; k < TOPK; ++k) {
+            const float wt = ww[k];
+            s = s + float4(float(vv[k][0]) * wt, float(vv[k][1]) * wt, float(vv[k][2]) * wt, float(vv[k][3]) * wt);
+        }
+        return vec<T, 4>(static_cast<T>(s.x), static_cast<T>(s.y), static_cast<T>(s.z), static_cast<T>(s.w));
+    };
+    fetchTok(0);
+    """ : ""
+        let warmTok = prefetch ? "takeTok" : "combineTok"
+        let loopHead = prefetch ? """
+    float4 resNext = *(const device float4*)(res + size_t(b * L + t0) * N + n);
+    for (int t = t0; t < tEnd; ++t) {
+        const int gt = b * L + t;
+        const float4 resCur = resNext;
+        if (t + 1 < tEnd) resNext = *(const device float4*)(res + size_t(gt + 1) * N + n);
+        const vec<T, 4> curT = takeTok(t - tok0);
+    """ : """
+    for (int t = t0; t < tEnd; ++t) {
+        const int gt = b * L + t;
+        const vec<T, 4> curT = combineTok(t - tok0);
+    """
+        let resValue = prefetch ? "resCur" : "*(const device float4*)(res + size_t(gt) * N + n)"
+        let baseName = packedSSM ? "inkling2_moe_prefill_combine_packed_post_mlp" : "inkling2_moe_prefill_combine_post_mlp"
+        return MLXFast.metalKernel(
+            name: prefetch ? baseName + "_pf" : baseName,
+            inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"] + (packedSSM ? ["attNext"] : []),
+            outputNames: ["out", "next"],
+            source: #"""
 #pragma clang fp contract(off)
 const int B = res_shape[0], L = res_shape[1], n = int(thread_position_in_grid.x) * 4;
 const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
@@ -1134,16 +1379,14 @@ auto combineTok = [&](int u) -> vec<T, 4> {
         }
     }
     return vec<T, 4>(static_cast<T>(s.x), static_cast<T>(s.y), static_cast<T>(s.z), static_cast<T>(s.w));
-};
+};\#(prefetchDecl)
 vec<T, 4> win[HM];
 _Pragma("clang loop unroll(disable)")
 for (int h = 0; h < HM; ++h) {
     const int r = t0 + h;
-    win[h] = r < HM ? (HAS_PREV ? *(const device vec<T, 4>*)(prev + size_t(b * HM + r) * N + n) : vec<T, 4>(T(0))) : combineTok(r - HM - tok0);
+    win[h] = r < HM ? (HAS_PREV ? *(const device vec<T, 4>*)(prev + size_t(b * HM + r) * N + n) : vec<T, 4>(T(0))) : \#(warmTok)(r - HM - tok0);
 }
-for (int t = t0; t < tEnd; ++t) {
-    const int gt = b * L + t;
-    const vec<T, 4> curT = combineTok(t - tok0);
+\#(loopHead)
     const float4 cur = float4(float(curT[0]), float(curT[1]), float(curT[2]), float(curT[3]));
     float4 acc = float4(float(win[0][0]), float(win[0][1]), float(win[0][2]), float(win[0][3])) * tap[0];
     _Pragma("clang loop unroll(full)")
@@ -1151,7 +1394,7 @@ for (int t = t0; t < tEnd; ++t) {
     acc = acc + (cur * tap[HM]);
     const float4 cs = (acc + cur) / div;
     const float4 rd = float4(float(static_cast<T>(cs.x)), float(static_cast<T>(cs.y)), float(static_cast<T>(cs.z)), float(static_cast<T>(cs.w)));
-    const float4 ad = *(const device float4*)(res + size_t(gt) * N + n) + rd;
+    const float4 ad = \#(resValue) + rd;
     *(device vec<T, 4>*)(out + size_t(gt) * N + n) = vec<T, 4>(static_cast<T>(ad.x), static_cast<T>(ad.y), static_cast<T>(ad.z), static_cast<T>(ad.w));
     _Pragma("clang loop unroll(full)")
     for (int j = 0; j < HM - 1; ++j) win[j] = win[j + 1];
@@ -1159,9 +1402,10 @@ for (int t = t0; t < tEnd; ++t) {
 }
 if (tEnd == L) {
     _Pragma("clang loop unroll(full)")
-    for (int r = 0; r < HM; ++r) *(device vec<T, 4>*)(next + size_t(b * HM + r) * N + n) = win[r];
+    \#(store)
 }
 """#)
+    }
 
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""
@@ -1224,6 +1468,38 @@ inline uint4 dequant8_nvfp4(uint w, float s14) {
     return uint4(pack2(a0.x, a1.x), pack2(a2.x, a3.x), pack2(a0.y, a1.y), pack2(a2.y, a3.y));
 }
 
+// DEQ_FAST (DARKBLOOM_INKLING2_PREFILL_DEQ_FAST): the same bits with fewer ALU ops, checked
+// exhaustively at load (deqCheckKernel). `hi` is an exact product of at most 6 (NVFP4) or 4
+// (MXFP8, normal range) significant bits, so its low 16 bits are zero: no mask before the OR.
+inline uint pack2x(float lo, float hi) {
+    return as_type<uint>(hi) | (as_type<uint>(lo) >> 16);
+}
+
+// Nibble s|e1 e0 m at bits 9..12 of each half; + 0x7000 carries the sign bit 12 into bit 15
+// (bits 12..14 cleared) or sets bits 12..14 that the mask drops: one op fewer than
+// ((w & sign) << a) | ((w & mag) << b), no carry across halves (max 0x8E00).
+inline uint4 dequant8_nvfp4_fast(uint w, float s14) {
+    const float2 a0 = float2(as_type<half2>((((w << 9) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u)) * s14;
+    const float2 a1 = float2(as_type<half2>((((w << 5) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u)) * s14;
+    const float2 a2 = float2(as_type<half2>((((w << 1) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u)) * s14;
+    const float2 a3 = float2(as_type<half2>((w & 0x80008000u) | ((w & 0x70007000u) >> 3))) * s14;
+    return uint4(pack2x(a0.x, a1.x), pack2x(a2.x, a3.x), pack2x(a0.y, a1.y), pack2x(a2.y, a3.y));
+}
+
+template <bool FAST>
+inline uint4 dequant8_nvfp4_sel(uint w, float s14) {
+    if constexpr (FAST) return dequant8_nvfp4_fast(w, s14);
+    else return dequant8_nvfp4(w, s14);
+}
+
+// Four E4M3 bytes of `word` times the E8M0 factor `s` (10 <= sb < 247: one multiply, normal
+// results) as two packed bf16 pairs; the byte trick mirrors dequant8_nvfp4_fast (bit 14 -> 15).
+inline uint2 dequant4_mxfp8_fast(uint word, float s) {
+    const float2 a0 = float2(as_type<half2>((((word << 7) & 0x7F807F80u) + 0x40004000u) & 0xBF80BF80u)) * s;
+    const float2 a1 = float2(as_type<half2>((((word >> 1) & 0x7F807F80u) + 0x40004000u) & 0xBF80BF80u)) * s;
+    return uint2(pack2x(a0.x, a1.x), pack2x(a0.y, a1.y));
+}
+
 // One unit of a weight tile: NVFP4 16 values (8 bytes + E4M3 scale), MXFP8 16 values
 // (16 bytes + E8M0 scale of their 32-value group), dense 8 values (16 bytes).
 template <int FMT> struct wunit_t { uint4 d; uint s; };
@@ -1271,15 +1547,29 @@ inline void fetch(thread wunit_t<FMT>* u, const device uchar* w, const device uc
 }
 
 // Registers -> exact bf16 in ws (block scales applied; NVFP4 global scale left for epilogue).
-template <typename T, int FMT>
+// FAST: bf16 T only (the caller sets DEQ_FAST only for bf16 inputs).
+template <typename T, int FMT, bool FAST = false>
 inline void store_one(threadgroup uint4* dst0, threadgroup uint4* dst1, thread const wunit_t<FMT>& u) {
     if constexpr (FMT == 1) {
         const uint sb = u.s;
         const float s14 = float(as_type<half>(ushort(((sb & 0x7Fu) << 7) | ((sb & 0x80u) << 8)))) * 4194304.0f;
-        *dst0 = dequant8_nvfp4(u.d.x, s14);
-        *dst1 = dequant8_nvfp4(u.d.y, s14);
+        *dst0 = dequant8_nvfp4_sel<FAST>(u.d.x, s14);
+        *dst1 = dequant8_nvfp4_sel<FAST>(u.d.y, s14);
     } else if constexpr (FMT == 2) {
         const uint sb = u.s;
+        if constexpr (FAST) {
+            // 10 <= sb < 247: pre == 1 and every nonzero product is a normal float (>= 2^-126).
+            if (sb - 10u < 237u) {
+                const float sf = as_type<float>((sb + 8u) << 23);
+                const uint2 q0 = dequant4_mxfp8_fast(u.d.x, sf);
+                const uint2 q1 = dequant4_mxfp8_fast(u.d.y, sf);
+                const uint2 q2 = dequant4_mxfp8_fast(u.d.z, sf);
+                const uint2 q3 = dequant4_mxfp8_fast(u.d.w, sf);
+                *dst0 = uint4(q0.x, q0.y, q1.x, q1.y);
+                *dst1 = uint4(q2.x, q2.y, q3.x, q3.y);
+                return;
+            }
+        }
         const float pre = sb < 247u ? 1.0f : 256.0f;
         const float s = sb < 247u ? as_type<float>((sb + 8u) << 23) : as_type<float>(sb << 23);
         _Pragma("clang loop unroll(full)")
@@ -1301,7 +1591,7 @@ inline void store_one(threadgroup uint4* dst0, threadgroup uint4* dst1, thread c
     }
 }
 
-template <typename T, int FMT, int BN, int BK, int LDW, int NT, int UPT>
+template <typename T, int FMT, int BN, int BK, int LDW, int NT, int UPT, bool FAST = false>
 inline void store(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
     constexpr int UPR = BK / unit_values<FMT>();
     _Pragma("clang loop unroll(full)")
@@ -1311,30 +1601,60 @@ inline void store(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
         const int row = q / UPR;
         const int c = q % UPR;
         threadgroup uint4* dst = (threadgroup uint4*)(ws + row * LDW + c * unit_values<FMT>());
-        store_one<T, FMT>(dst, dst + 1, u[j]);
+        store_one<T, FMT, FAST>(dst, dst + 1, u[j]);
     }
 }
 
 // Wide 32-value NVFP4 unit: one coalesced 128-bit uint4 (32 weights) + one 16-bit ushort (2 scales).
 struct wunit32_t { uint4 d; ushort s; };
 
-template <typename T, bool SWIZ>
+template <typename T, bool SWIZ, bool FAST = false>
 inline void store32_off(threadgroup T* ws, int off, thread const wunit32_t& u) {
     const uint sb2 = uint(u.s & 0xFFu) | (uint(u.s >> 8) << 16);
     const uint sh2 = ((sb2 & 0x007F007Fu) << 7) | ((sb2 & 0x00800080u) << 8);
     const float2 s14 = float2(as_type<half2>(sh2)) * 4194304.0f;
     if constexpr (SWIZ) {
         threadgroup uint4* ws_u4 = (threadgroup uint4*)ws;
-        ws_u4[off]     = dequant8_nvfp4(u.d.x, s14.x);
-        ws_u4[off ^ 1] = dequant8_nvfp4(u.d.y, s14.x);
-        ws_u4[off ^ 2] = dequant8_nvfp4(u.d.z, s14.y);
-        ws_u4[off ^ 3] = dequant8_nvfp4(u.d.w, s14.y);
+        ws_u4[off]     = dequant8_nvfp4_sel<FAST>(u.d.x, s14.x);
+        ws_u4[off ^ 1] = dequant8_nvfp4_sel<FAST>(u.d.y, s14.x);
+        ws_u4[off ^ 2] = dequant8_nvfp4_sel<FAST>(u.d.z, s14.y);
+        ws_u4[off ^ 3] = dequant8_nvfp4_sel<FAST>(u.d.w, s14.y);
     } else {
         threadgroup uint4* dst = (threadgroup uint4*)(ws + off);
-        dst[0] = dequant8_nvfp4(u.d.x, s14.x);
-        dst[1] = dequant8_nvfp4(u.d.y, s14.x);
-        dst[2] = dequant8_nvfp4(u.d.z, s14.y);
-        dst[3] = dequant8_nvfp4(u.d.w, s14.y);
+        dst[0] = dequant8_nvfp4_sel<FAST>(u.d.x, s14.x);
+        dst[1] = dequant8_nvfp4_sel<FAST>(u.d.y, s14.x);
+        dst[2] = dequant8_nvfp4_sel<FAST>(u.d.z, s14.y);
+        dst[3] = dequant8_nvfp4_sel<FAST>(u.d.w, s14.y);
+    }
+}
+
+// store32_off split in two for EARLY_DEQ: the same four words into registers, then the same
+// threadgroup slots.
+template <bool FAST>
+inline void dequant32_regs(thread const wunit32_t& u, thread uint4* o) {
+    const uint sb2 = uint(u.s & 0xFFu) | (uint(u.s >> 8) << 16);
+    const uint sh2 = ((sb2 & 0x007F007Fu) << 7) | ((sb2 & 0x00800080u) << 8);
+    const float2 s14 = float2(as_type<half2>(sh2)) * 4194304.0f;
+    o[0] = dequant8_nvfp4_sel<FAST>(u.d.x, s14.x);
+    o[1] = dequant8_nvfp4_sel<FAST>(u.d.y, s14.x);
+    o[2] = dequant8_nvfp4_sel<FAST>(u.d.z, s14.y);
+    o[3] = dequant8_nvfp4_sel<FAST>(u.d.w, s14.y);
+}
+
+template <typename T, bool SWIZ>
+inline void store32_regs(threadgroup T* ws, int off, thread const uint4* o) {
+    if constexpr (SWIZ) {
+        threadgroup uint4* ws_u4 = (threadgroup uint4*)ws;
+        ws_u4[off]     = o[0];
+        ws_u4[off ^ 1] = o[1];
+        ws_u4[off ^ 2] = o[2];
+        ws_u4[off ^ 3] = o[3];
+    } else {
+        threadgroup uint4* dst = (threadgroup uint4*)(ws + off);
+        dst[0] = o[0];
+        dst[1] = o[1];
+        dst[2] = o[2];
+        dst[3] = o[3];
     }
 }
 
@@ -1356,7 +1676,7 @@ inline void fetch32_at(
     }
 }
 
-template <typename T, int BN, int BK, int LDW, int NT, int WPT, bool SWIZ>
+template <typename T, int BN, int BK, int LDW, int NT, int WPT, bool SWIZ, bool FAST = false>
 inline void store32(threadgroup T* ws, thread const wunit32_t* u, uint tid) {
     constexpr int WPR = BK / 32;
     _Pragma("clang loop unroll(full)")
@@ -1367,14 +1687,14 @@ inline void store32(threadgroup T* ws, thread const wunit32_t* u, uint tid) {
         const int c = q % WPR;
         if constexpr (SWIZ) {
             const int sw = ((row & 3) << 1) | ((row >> 2) & 1);
-            store32_off<T, true>(ws, row * (BK / 8) + ((c * 4) ^ sw), u[j]);
+            store32_off<T, true, FAST>(ws, row * (BK / 8) + ((c * 4) ^ sw), u[j]);
         } else {
-            store32_off<T, false>(ws, row * LDW + c * 32, u[j]);
+            store32_off<T, false, FAST>(ws, row * LDW + c * 32, u[j]);
         }
     }
 }
 
-template <typename T, int FMT, int BN, int BK, int NT, int UPT>
+template <typename T, int FMT, int BN, int BK, int NT, int UPT, bool FAST = false>
 inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid) {
     constexpr int UPR = BK / unit_values<FMT>();
     threadgroup uint4* ws_u4 = (threadgroup uint4*)ws;
@@ -1390,7 +1710,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             store_one<T, 0>(ws_u4 + rBase + (c ^ sw), ws_u4 + rBase + (c ^ sw), u[j]);
         } else {
             const int c0 = c * 2;
-            store_one<T, FMT>(ws_u4 + rBase + (c0 ^ sw), ws_u4 + rBase + ((c0 ^ sw) ^ 1), u[j]);
+            store_one<T, FMT, FAST>(ws_u4 + rBase + (c0 ^ sw), ws_u4 + rBase + ((c0 ^ sw) ^ 1), u[j]);
         }
     }
 }
