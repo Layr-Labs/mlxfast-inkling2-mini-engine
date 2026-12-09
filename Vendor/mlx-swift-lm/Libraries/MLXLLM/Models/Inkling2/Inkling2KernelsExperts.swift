@@ -679,6 +679,9 @@ extension Inkling2Kernels {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_PAIR_DECODE"]
             .map { $0 == "1" } ?? true
 
+    private static let downInterleavedPairs =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DOWN_INTERLEAVED_PAIRS"] != "0"
+
     /// Helpers of the version-2 one-row kernels. Each lane runs split-K chain
     /// `ks` (superblocks ks, ks + SK, ...) of R weight rows at once: one wide
     /// load per row and superblock, the 32 input values loaded and widened
@@ -1857,6 +1860,69 @@ extension Inkling2Kernels {
                 w = ink2e_e2m1_byte<J>(wv.w) * sb_; a0 = ink2e_fma_f2<T>(w, x03, a0); a1 = ink2e_fma_f2<T>(w, x13, a1); a2 = ink2e_fma_f2<T>(w, x23, a2);
             }
 
+            // A gate/up output row stores each group of 32 activations as four uint4s.
+            // Word (q,j) in the original group is word (j,q) in the down input.
+            // At fixed j, a single vector per pair supplies all four successive FMA pairs.
+            template <int J, int NP, typename T>
+            __attribute__((always_inline))
+            inline void ink2e_down_interleaved_step(
+                uint4 w, float2 scales, const device uint4* xp,
+                thread const uint* offsets, thread float* acc) {
+                uint4 input[NP];
+                #pragma unroll
+                for (int p = 0; p < NP; p++) input[p] = xp[offsets[p] + J];
+                #pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const float2 weight = ink2e_e2m1_byte<J>(w[q]) * (q < 2 ? scales.x : scales.y);
+                    #pragma unroll
+                    for (int p = 0; p < NP; p++)
+                        acc[p] = ink2e_fma_f2<T>(weight, input[p][q], acc[p]);
+                }
+            }
+
+            template <int NP, int K, int SK, int MODE, bool FIT, typename T, typename WT, typename PL>
+            __attribute__((always_inline))
+            inline void ink2e_down_interleaved_loop(
+                const device T* x, PL list, const device WT* row, const device uchar* raw,
+                ink2e_sc5_regs regs, int sub, thread float* acc) {
+                uint offsets[NP];
+                #pragma unroll
+                for (int p = 0; p < NP; p++) {
+                    offsets[p] = uint(list[p]) * uint(K / 8);
+                    acc[p] = 0.0f;
+                }
+                const device uint4* weights = (const device uint4*)row;
+                const device uint4* inputs = (const device uint4*)x;
+                uint4 w = weights[sub];
+                uint it = 0u;
+                for (int s = sub; s < K / 32; s += SK, it++) {
+                    const uint4 next = (s + SK < K / 32) ? weights[s + SK] : uint4(0);
+                    const float2 scales = ink2e_sc5_f2<MODE, FIT>(regs, raw, s, it);
+                    const device uint4* xp = inputs + s * 4;
+                    ink2e_down_interleaved_step<0, NP, T>(w, scales, xp, offsets, acc);
+                    ink2e_down_interleaved_step<1, NP, T>(w, scales, xp, offsets, acc);
+                    ink2e_down_interleaved_step<2, NP, T>(w, scales, xp, offsets, acc);
+                    ink2e_down_interleaved_step<3, NP, T>(w, scales, xp, offsets, acc);
+                    w = next;
+                }
+            }
+
+            template <int K, int SK, int MODE, bool FIT, typename T, typename WT, typename PL>
+            __attribute__((always_inline))
+            inline void ink2e_down_interleaved_group(
+                const device T* x, PL list, int np, const device WT* row, const device uchar* raw,
+                ink2e_sc5_regs regs, int sub, thread float* acc) {
+                if (np == 3) {
+                    ink2e_down_interleaved_loop<3, K, SK, MODE, FIT>(x, list, row, raw, regs, sub, acc);
+                } else if (np == 2) {
+                    ink2e_down_interleaved_loop<2, K, SK, MODE, FIT>(x, list, row, raw, regs, sub, acc);
+                } else {
+                    for (int p = 0; p < np; p++)
+                        ink2e_down_interleaved_loop<1, K, SK, MODE, FIT>(
+                            x, list + p, row, raw, regs, sub, acc + p);
+                }
+            }
+
             // Bit-identical NVFP4 R=1 grouped GEMV loop using preloaded 5-bit scales.
             template <
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
@@ -2549,8 +2615,11 @@ inline void ink2e_group_mxfp8_sc3_r1(
                     float u = simd_shuffle_down(g, ushort(SK));
                     if (valid && sub == 0 && hsel == 0) {
                         const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
+                        const int outIndex = DOWN_INTERLEAVED
+                            ? ((i & ~31) | ((i & 6) << 2) | ((i & 24) >> 2) | (i & 1))
+                            : i;
                         if constexpr (ACT_TABLE) {
-                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
+                            out[size_t(ink2_list[first + p]) * (N / 2) + outIndex] = static_cast<T>(
                                 caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
                         } else {
                             g = float(gT);
@@ -2558,7 +2627,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
                             const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
                                 * (1.0f / (1.0f + metal::precise::exp(-g)));
                             const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
-                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(a);
+                            out[size_t(ink2_list[first + p]) * (N / 2) + outIndex] = static_cast<T>(a);
                         }
                     }
                 }
@@ -2586,9 +2655,23 @@ inline void ink2e_group_mxfp8_sc3_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
-                    x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                if constexpr (DOWN_INTERLEAVED) {
+                    const device WT* weightRow = w + r0 * ink2_row_stride<1, K>();
+                    const device uchar* scaleRow = sc + r0 * ink2_scale_stride<1, K>();
+                    if (ALL_FIT || scRegs.baseP1072 != 0u) {
+                        ink2e_down_interleaved_group<K, SK, MODE, true>(
+                            x, ink2_list + first, nb, weightRow, scaleRow, scRegs, sub, acc);
+                    } else {
+                        for (int p = 0; p < nb; p++) {
+                            ink2e_down_interleaved_loop<1, K, SK, MODE, false>(
+                                x, ink2_list + first + p, weightRow, scaleRow, scRegs, sub, acc + p);
+                        }
+                    }
+                } else {
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
+                        x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                }
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -3182,15 +3265,20 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 if bank.format == .mxfp8 && ((s.mode == 4 && k == 2304) || (s.mode == 5 && k == 1152)) { return s }
                 return nil
             }
+            let upPacked = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true)
+            let downPacked = packedScaleBank(down, n: hidden, k: intermediate, needGru1: false)
+            let interleaveDown = downInterleavedPairs && rows == 3 && intermediate == 1152
+                && upPacked.map { $0.mode < 4 } == true && downPacked?.mode == 3
+                && expertSc5DownPrefetch == 1 && expertSc5MultiPairOpt == 2
             let activated: MLXArray
-            if let ps = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true) {
+            if let ps = upPacked {
                 let isMx = ps.mode >= 4
                 let actTable = expertActTable && x.dtype == .bfloat16
                     && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
                 let pf = isMx ? expertMxSc3UpPrefetch : expertSc5UpPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
                 let upKey = LaunchKey(
-                    kernel: (isMx ? 80 : 78) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                    kernel: (isMx ? 80 : 78) + flags + (interleaveDown ? 1_000_000 : 0), dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
                         + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads,
@@ -3199,7 +3287,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
                          ("ACT_TABLE", actTable)]
-                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
+                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("DOWN_INTERLEAVED", interleaveDown)])
                     return (isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel).prepare(
                         template: template(
                             gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
@@ -3240,12 +3328,12 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 activated = upLaunch(
                     [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
             }
-            if let ps = packedScaleBank(down, n: hidden, k: intermediate, needGru1: false) {
+            if let ps = downPacked {
                 let isMx = ps.mode >= 4
                 let pf = isMx ? expertMxSc3DownPrefetch : expertSc5DownPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
                 let downKey = LaunchKey(
-                    kernel: (isMx ? 81 : 79) + flags, dtype: x.dtype, weightType: down.weight.dtype,
+                    kernel: (isMx ? 81 : 79) + flags + (interleaveDown ? 1_000_000 : 0), dtype: x.dtype, weightType: down.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
                         + 10_000 * mpOpt + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + 1_000_000 * downThreads,
@@ -3253,7 +3341,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let downLaunch = launches.launch(downKey) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit)]
-                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
+                        + (isMx ? [("MXOPT", mpOpt)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("DOWN_INTERLEAVED", interleaveDown)])
                     return (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel).prepare(
                         template: template(
                             down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
