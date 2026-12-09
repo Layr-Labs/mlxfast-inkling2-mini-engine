@@ -350,7 +350,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
         window: Int?, scale: Float, relativeProjection: MLXArray,
         prep: Inkling2PagedAttention.FusedPrepInputs,
         fallback: () -> (inputs: Inkling2AttentionInputs, convState: MLXArray)
-    ) -> (output: MLXArray, convState: MLXArray, gated: Bool)? {
+    ) -> (output: MLXArray, convState: MLXArray)? {
         guard !hasCustomPositionIds, let kernelCore = core as? Inkling2KernelAttentionCore else {
             return nil
         }
@@ -694,7 +694,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
     static let mtpCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 80 }
+        guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else { return 48 }
         return v > 0 ? v : nil
     }()
 

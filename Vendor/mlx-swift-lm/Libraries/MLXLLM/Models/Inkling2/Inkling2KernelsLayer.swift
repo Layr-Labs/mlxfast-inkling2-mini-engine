@@ -1415,10 +1415,6 @@ if (tid < OUTS * SK) {
         return v
     }()
     static let mixDownOutputs: Int = mixDownOutputsOverride ?? 8
-    /// Threadgroups of 1024 threads that one wave of the ranked machine (40-core M5 Max) holds
-    /// (`DARKBLOOM_INKLING2_ONE_WAVE_TGS`).
-    static let oneWaveThreadgroups: Int =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ONE_WAVE_TGS"] ?? "") ?? 40
     static let mixDownEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN"] != "0"
     static let mixDownMultiRowEnabled =
@@ -1450,11 +1446,7 @@ if (tid < OUTS * SK) {
         let mmaCapable = gateInputType == dwType && opt == gateInputType
             && (gateInputType == .bfloat16 || gateInputType == .float16)
             && sk == 8 && k % 256 == 0 && (nq == 0 || nq == 1 || nq == 3)
-        // Unset: 16 outputs per threadgroup when 8 would need more than one wave of the ranked
-        // machine (3-gate visits of a 3-row verify: 72 -> 36 threadgroups); each threadgroup
-        // repeats the row mix, so this also halves that work. Each output's chain is unchanged.
-        let preferredOuts = mixDownOutputsOverride
-            ?? (mmaCapable && rank % 16 == 0 && (nn * rank / 8) * rows > oneWaveThreadgroups ? 16 : 8)
+        let preferredOuts = mixDownOutputsOverride ?? (mmaCapable && rank % 8 == 0 ? 8 : 8)
         let outs = rank % preferredOuts == 0 ? preferredOuts : rank
         let mmaDown = mmaCapable && (outs == 8 || outs == 16)
         guard rank % outs == 0, (outs * sk) % 32 == 0, outs * sk <= rowThreads,
@@ -2748,73 +2740,142 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
         ensureRowContiguous: false)
 
     /// 1D single-pass capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...8`,
-    /// `KS == 4`): `tg = 64` (45 TGs at `H = 2880`), each channel thread computes `combineRow(t)` once
-    /// per live row in registers and slides `(h0, h1, h2, h3)` across `t = 0..<live`, eliminating
-    /// redundant expert reads (`45 GPR, 0 B spill` on `applegpu_g17s`, 0-ULP exact with 2D).
+    /// Single-pass 1D verify capture `postMLP` (`KS == 4`): `tg = 32`, `2` channels/thread
+    /// (`bfloat2` = 128 B/simdgroup coalesced, `36` TGs = 1 wave on 40-core M5 Max at `H = 2304`),
+    /// parallel `live * TOPK` rank sort + `simdgroup_barrier`, sliding `(h0, h1, h2, h3)` across
+    /// `t = 0..<live` (`58 GPR, 0 B spill` on `applegpu_g17s`, 0-ULP exact with 2D).
     private static let postMLPCapture1DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap1d",
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag"],
         outputNames: ["out", "rt", "sn"],
         source: """
-            const int e = int(thread_position_in_grid.x);
+            const int e = int(thread_position_in_grid.x) * VEC;
             const int ltid = int(thread_index_in_threadgroup);
             const int live = min(ROWS, max(1, liveRows[0]));
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
             threadgroup int order[ROWS][TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
-            if constexpr (PAR_RANK) {
-                // One thread per (row, slot): the same rank of the same ids, placed in parallel
-                // instead of one thread ranking a row's TOPK slots one after another.
-                if (ltid < live * TOPK) {
-                    const int rr = ltid / TOPK, s = ltid % TOPK;
-                    const uint mine = idx[ltid];
-                    int rank = 0;
-                    for (int u = 0; u < TOPK; u++) {
-                        const uint iu = idx[rr * TOPK + u];
-                        rank += (iu < mine || (iu == mine && u < s)) ? 1 : 0;
+            if constexpr (TG == 32) {
+                if (live * TOPK <= 32) {
+                    if (ltid < live * TOPK) {
+                        const int r = ltid / TOPK, s = ltid % TOPK;
+                        const uint myId = idx[r * TOPK + s];
+                        int rank = 0;
+                        #pragma unroll
+                        for (int u = 0; u < TOPK; u++) {
+                            const uint uid = idx[r * TOPK + u];
+                            rank += (uid < myId || (uid == myId && u < s)) ? 1 : 0;
+                        }
+                        order[r][rank] = r * TOPK + s;
+                        wl_ord[r][rank] = wts[r * TOPK + s];
                     }
-                    order[rr][rank] = ltid;
-                    wl_ord[rr][rank] = wts[ltid];
+                } else if (ltid < live) {
+                    uint ids[TOPK];
+                    for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
+                    for (int s = 0; s < TOPK; s++) {
+                        int rank = 0;
+                        for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
+                        order[ltid][rank] = ltid * TOPK + s;
+                        wl_ord[ltid][rank] = wts[ltid * TOPK + s];
+                    }
                 }
-            } else if (ltid < live) {
-                uint ids[TOPK];
-                for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
-                for (int s = 0; s < TOPK; s++) {
-                    int rank = 0;
-                    for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
-                    order[ltid][rank] = ltid * TOPK + s;
-                    wl_ord[ltid][rank] = wts[ltid * TOPK + s];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                if (ltid < live) {
+                    uint ids[TOPK];
+                    for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
+                    for (int s = 0; s < TOPK; s++) {
+                        int rank = 0;
+                        for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
+                        order[ltid][rank] = ltid * TOPK + s;
+                        wl_ord[ltid][rank] = wts[ltid * TOPK + s];
+                    }
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (e >= H) return;
-            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const int mps1 = int(mp_strides[1]), mps2 = int(mp_strides[2]);
             const device T* ye = y + e;
-            const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
-            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
-            T sh0 = h0, sh1 = h1, sh2 = h2;
-            for (int t = 0; t < live; t++) {
-                if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
-                float sum = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
-                const T h3 = static_cast<T>(sum);
-                float acc = fma(float(h0), c4.x, 0.0f);
-                acc = fma(float(h1), c4.y, acc);
-                acc = fma(float(h2), c4.z, acc);
-                const float now = float(h3);
-                acc = fma(now, c4.w, acc);
-                float yv = (acc + now) * norm;
-                if (RR) yv = float(static_cast<T>(yv));
-                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
-                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
-                const size_t base = size_t(t) * 3;
-                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
-                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
-                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
-                h0 = h1; h1 = h2; h2 = h3;
-                if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+            if constexpr (VEC == 2) {
+                const float4 c4_0 = ((const device float4*)cw)[e];
+                const float4 c4_1 = ((const device float4*)cw)[e + 1];
+                vec<T, 2> h0, h1, h2;
+                if (mps2 == 1) {
+                    h0 = *(const device vec<T, 2>*)(mp + e);
+                    h1 = *(const device vec<T, 2>*)(mp + mps1 + e);
+                    h2 = *(const device vec<T, 2>*)(mp + 2 * mps1 + e);
+                } else {
+                    h0 = vec<T, 2>(mp[e * mps2], mp[(e + 1) * mps2]);
+                    h1 = vec<T, 2>(mp[mps1 + e * mps2], mp[mps1 + (e + 1) * mps2]);
+                    h2 = vec<T, 2>(mp[2 * mps1 + e * mps2], mp[2 * mps1 + (e + 1) * mps2]);
+                }
+                vec<T, 2> sh0 = h0, sh1 = h1, sh2 = h2;
+                for (int t = 0; t < live; t++) {
+                    if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                    float2 sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) {
+                        const vec<T, 2> yv2 = *(const device vec<T, 2>*)(ye + size_t(order[t][k]) * H);
+                        const float wt = wl_ord[t][k];
+                        sum.x += float(yv2.x) * wt;
+                        sum.y += float(yv2.y) * wt;
+                    }
+                    const vec<T, 2> h3 = vec<T, 2>(static_cast<T>(sum.x), static_cast<T>(sum.y));
+                    float acc0 = fma(float(h0.x), c4_0.x, 0.0f);
+                    acc0 = fma(float(h1.x), c4_0.y, acc0);
+                    acc0 = fma(float(h2.x), c4_0.z, acc0);
+                    const float now0 = float(h3.x);
+                    acc0 = fma(now0, c4_0.w, acc0);
+                    float yv0 = (acc0 + now0) * norm;
+                    if (RR) yv0 = float(static_cast<T>(yv0));
+                    float acc1 = fma(float(h0.y), c4_1.x, 0.0f);
+                    acc1 = fma(float(h1.y), c4_1.y, acc1);
+                    acc1 = fma(float(h2.y), c4_1.z, acc1);
+                    const float now1 = float(h3.y);
+                    acc1 = fma(now1, c4_1.w, acc1);
+                    float yv1 = (acc1 + now1) * norm;
+                    if (RR) yv1 = float(static_cast<T>(yv1));
+                    const float2 rv = *(const device float2*)(res + size_t(t) * H + e);
+                    *(device vec<T, 2>*)(out + size_t(t) * H + e) = vec<T, 2>(static_cast<T>(rv.x + yv0), static_cast<T>(rv.y + yv1));
+                    if constexpr (WRITE_RT) *(device vec<T, 2>*)(rt + size_t(t) * H + e) = h3;
+                    const size_t base = size_t(t) * 3;
+                    *(device vec<T, 2>*)(sn + (base + 0) * (2 * H) + e) = *(const device vec<T, 2>*)(an + (base + 0) * H + e);
+                    *(device vec<T, 2>*)(sn + (base + 0) * (2 * H) + H + e) = h1;
+                    *(device vec<T, 2>*)(sn + (base + 1) * (2 * H) + e) = *(const device vec<T, 2>*)(an + (base + 1) * H + e);
+                    *(device vec<T, 2>*)(sn + (base + 1) * (2 * H) + H + e) = h2;
+                    *(device vec<T, 2>*)(sn + (base + 2) * (2 * H) + e) = *(const device vec<T, 2>*)(an + (base + 2) * H + e);
+                    *(device vec<T, 2>*)(sn + (base + 2) * (2 * H) + H + e) = h3;
+                    h0 = h1; h1 = h2; h2 = h3;
+                    if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+                }
+            } else {
+                const int mpe = e * mps2;
+                const float4 c4 = ((const device float4*)cw)[e];
+                T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+                T sh0 = h0, sh1 = h1, sh2 = h2;
+                for (int t = 0; t < live; t++) {
+                    if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
+                    const T h3 = static_cast<T>(sum);
+                    float acc = fma(float(h0), c4.x, 0.0f);
+                    acc = fma(float(h1), c4.y, acc);
+                    acc = fma(float(h2), c4.z, acc);
+                    const float now = float(h3);
+                    acc = fma(now, c4.w, acc);
+                    float yv = (acc + now) * norm;
+                    if (RR) yv = float(static_cast<T>(yv));
+                    out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                    if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                    const size_t base = size_t(t) * 3;
+                    sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                    sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                    sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    h0 = h1; h1 = h2; h2 = h3;
+                    if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+                }
             }
             """,
         header: rowHeader,
@@ -2849,12 +2910,6 @@ extension Inkling2Kernels {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     @TaskLocal static var postMLPCapture1DOverride: Bool? = nil
-    /// `DARKBLOOM_INKLING2_POSTMLP_PAR_RANK` (default 1): the 1D capture kernel ranks each row's
-    /// TOPK expert slots with one thread per slot (ROWS x TOPK threads, 8 comparisons each) instead
-    /// of one thread per row (TOPK x TOPK comparisons in a chain) before its first barrier. Same
-    /// ranks, same order: same bits. 0 = the record's per-row loop.
-    static let postMLPParallelRank =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POSTMLP_PAR_RANK"] != "0"
     static var postMLPCapture1DActive: Bool { postMLPCapture1DOverride ?? postMLPCapture1DEnabled }
 
     /// Single-batch verify capture `postMLP` (`KS = 4`, `ROWS in 2...8`): dispatches either
@@ -2867,17 +2922,21 @@ extension Inkling2Kernels {
         launchCache: LocalLaunchCache? = nil
     ) -> [MLXArray] {
         let use1D = postMLPCapture1DActive
-        let tg = use1D ? 64 : 128
-        let parRank = use1D && postMLPParallelRank && l * topK <= tg
+        let useVec2 = use1D && h % 2 == 0
+        let vec = useVec2 ? 2 : 1
+        let tg = use1D ? (useVec2 ? 32 : 64) : 128
         var postKey = LaunchKey(kernel: use1D ? 69 : 64, dtype: dtype, a: h, b: l, c: topK)
-        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0) | (parRank ? 4 : 0)
+        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0) | (useVec2 ? 4 : 0)
         let makeLaunch: () -> MLXFast.MLXFastKernel.Launch = {
-            (use1D ? postMLPCapture1DKernel : postMLPCapture2DKernel).prepare(
-                template: [
-                    ("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l),
-                    ("RR", rr), ("WRITE_RT", writeRT),
-                ] + (use1D ? [("PAR_RANK", parRank)] as [(String, any KernelTemplateArg)] : []),
-                grid: ((h + tg - 1) / tg * tg, use1D ? 1 : l, 1),
+            var tmpl: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l),
+                ("RR", rr), ("WRITE_RT", writeRT),
+            ]
+            if use1D { tmpl.append(("TG", tg)); tmpl.append(("VEC", vec)) }
+            let threads = (h + vec - 1) / vec
+            return (use1D ? postMLPCapture1DKernel : postMLPCapture2DKernel).prepare(
+                template: tmpl,
+                grid: ((threads + tg - 1) / tg * tg, use1D ? 1 : l, 1),
                 threadGroup: (tg, 1, 1),
                 outputShapes: [[l, h], writeRT ? [l, h] : [1], [l, 3, 2 * h]],
                 outputDTypes: [dtype, dtype, dtype])
@@ -3489,16 +3548,6 @@ extension Inkling2Kernels {
         }
         let attended: MLXArray
         let convOut: MLXArray
-        var attPregated = false
-        let postAttnPrevEarly = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
-        // Pregate only when the fused oProj below is certain to take it (same predicate).
-        let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && engine != nil
-            && Inkling2Diagnostics.section == nil && convKernel == 4 && dtype == .bfloat16
-            && Inkling2BytesProjection.oProjPostAttnConvBank(
-                rows: rows, k: heads * headDim, products: products, offset: prep.go,
-                weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
-                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l) != nil
-            ? prep.go : nil
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
@@ -3506,17 +3555,13 @@ extension Inkling2Kernels {
             let fusedRes = engine.attendFusedPrep(
                 slot: slot, batch: b, queries: l, queryHeads: heads, kvHeads: kvHeads, headDim: headDim,
                 window: attention.window, scale: attention.scale, relativeProjection: relProj,
-                prep: {
-                    var fp = Inkling2PagedAttention.FusedPrepInputs(
-                        products: products, queryScale: attention.queryClip.scale,
-                        relativeScale: attention.relativeClip.scale, keyStatic: prep.keyStatic,
-                        valueStatic: prep.valueStatic, convPrev: convSlot.conv, params: prep.attnPrepParams,
-                        ntot: ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
-                        kdo: prep.kdo, vdo: prep.vdo, isFull: isFull,
-                        referenceRounding: referenceRounding, capture: capture)
-                    fp.gateOffset = pregateGO
-                    return fp
-                }(),
+                prep: Inkling2PagedAttention.FusedPrepInputs(
+                    products: products, queryScale: attention.queryClip.scale,
+                    relativeScale: attention.relativeClip.scale, keyStatic: prep.keyStatic,
+                    valueStatic: prep.valueStatic, convPrev: convSlot.conv, params: prep.attnPrepParams,
+                    ntot: ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
+                    kdo: prep.kdo, vdo: prep.vdo, isFull: isFull,
+                    referenceRounding: referenceRounding, capture: capture),
                 fallback: {
                     let prepared = runUnfusedPrep()
                     let relativeStates = prepared[3].reshaped(b, l, heads, rel)
@@ -3535,7 +3580,6 @@ extension Inkling2Kernels {
         {
             attended = fusedRes.output
             convOut = fusedRes.convState
-            attPregated = fusedRes.gated
         } else {
             let prepared = runUnfusedPrep()
             if engine == nil {
@@ -3558,7 +3602,7 @@ extension Inkling2Kernels {
 
         let width = heads * headDim, go = prep.go
         let flatAtt = attended.reshaped(rows, width)
-        let postAttnPrev = postAttnPrevEarly
+        let postAttnPrev = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let mlpGate = layer.controllers?.mlp, mlpEps = layer.mlpNorm.eps, router = layer.mlp.router
         let residual: MLXArray, postAttnState: MLXArray, mlpInput: MLXArray
         var mlpTail: [MLXArray]?
@@ -3577,8 +3621,7 @@ extension Inkling2Kernels {
                 boundary: layer.isBlockBoundary,
                 capture: capture,
                 referenceRounding: referenceRounding,
-                allowLiveRowsSkip: b == 1 && l > 1,
-                pregated: attPregated)
+                allowLiveRowsSkip: b == 1 && l > 1)
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
@@ -3631,7 +3674,6 @@ extension Inkling2Kernels {
                 mlpInput = plane(post[0], 0)
             }
         } else {
-            precondition(!attPregated, "Inkling2 fused layer: pregated attention without the fused oProj")
             let fusedProjected = rows == 1
                 ? prep.woSpec.flatMap {
                     transformedProduct(.outputGate(attended: flatAtt, products: products, offset: go),

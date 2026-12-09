@@ -414,52 +414,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             0.1138916015625h, 0.351318359375h, 0.62451171875h, 1.0h,
            -0.1138916015625h,-0.351318359375h,-0.62451171875h,-1.0h
         };
-        // `INK2_LM8_P2[a | b << 3]` = `half2(INK2_LM8_F16[a], INK2_LM8_F16[b])` bits: 1 lookup per 2 3-bit codes.
-        constant uint INK2_LM8_P2[64] = {
-            0x2F4A2F4Au, 0x2F4A359Fu, 0x2F4A38FFu, 0x2F4A3C00u, 0x2F4AAF4Au, 0x2F4AB59Fu, 0x2F4AB8FFu, 0x2F4ABC00u,
-            0x359F2F4Au, 0x359F359Fu, 0x359F38FFu, 0x359F3C00u, 0x359FAF4Au, 0x359FB59Fu, 0x359FB8FFu, 0x359FBC00u,
-            0x38FF2F4Au, 0x38FF359Fu, 0x38FF38FFu, 0x38FF3C00u, 0x38FFAF4Au, 0x38FFB59Fu, 0x38FFB8FFu, 0x38FFBC00u,
-            0x3C002F4Au, 0x3C00359Fu, 0x3C0038FFu, 0x3C003C00u, 0x3C00AF4Au, 0x3C00B59Fu, 0x3C00B8FFu, 0x3C00BC00u,
-            0xAF4A2F4Au, 0xAF4A359Fu, 0xAF4A38FFu, 0xAF4A3C00u, 0xAF4AAF4Au, 0xAF4AB59Fu, 0xAF4AB8FFu, 0xAF4ABC00u,
-            0xB59F2F4Au, 0xB59F359Fu, 0xB59F38FFu, 0xB59F3C00u, 0xB59FAF4Au, 0xB59FB59Fu, 0xB59FB8FFu, 0xB59FBC00u,
-            0xB8FF2F4Au, 0xB8FF359Fu, 0xB8FF38FFu, 0xB8FF3C00u, 0xB8FFAF4Au, 0xB8FFB59Fu, 0xB8FFB8FFu, 0xB8FFBC00u,
-            0xBC002F4Au, 0xBC00359Fu, 0xBC0038FFu, 0xBC003C00u, 0xBC00AF4Au, 0xBC00B59Fu, 0xBC00B8FFu, 0xBC00BC00u
-        };
-        // `INK2_LM16_P2[a | b << 4]` = `half2(INK2_LM16_F16[a], INK2_LM16_F16[b])` bits: 1 lookup per 2 4-bit codes.
-        constant uint INK2_LM16_P2[256] = {
-            0x2A002A00u, 0x2A003088u, 0x2A0033B0u, 0x2A003588u, 0x2A003758u, 0x2A0038C0u, 0x2A003A10u, 0x2A003C00u,
-            0x2A00AA00u, 0x2A00B088u, 0x2A00B3B0u, 0x2A00B588u, 0x2A00B758u, 0x2A00B8C0u, 0x2A00BA10u, 0x2A00BC00u,
-            0x30882A00u, 0x30883088u, 0x308833B0u, 0x30883588u, 0x30883758u, 0x308838C0u, 0x30883A10u, 0x30883C00u,
-            0x3088AA00u, 0x3088B088u, 0x3088B3B0u, 0x3088B588u, 0x3088B758u, 0x3088B8C0u, 0x3088BA10u, 0x3088BC00u,
-            0x33B02A00u, 0x33B03088u, 0x33B033B0u, 0x33B03588u, 0x33B03758u, 0x33B038C0u, 0x33B03A10u, 0x33B03C00u,
-            0x33B0AA00u, 0x33B0B088u, 0x33B0B3B0u, 0x33B0B588u, 0x33B0B758u, 0x33B0B8C0u, 0x33B0BA10u, 0x33B0BC00u,
-            0x35882A00u, 0x35883088u, 0x358833B0u, 0x35883588u, 0x35883758u, 0x358838C0u, 0x35883A10u, 0x35883C00u,
-            0x3588AA00u, 0x3588B088u, 0x3588B3B0u, 0x3588B588u, 0x3588B758u, 0x3588B8C0u, 0x3588BA10u, 0x3588BC00u,
-            0x37582A00u, 0x37583088u, 0x375833B0u, 0x37583588u, 0x37583758u, 0x375838C0u, 0x37583A10u, 0x37583C00u,
-            0x3758AA00u, 0x3758B088u, 0x3758B3B0u, 0x3758B588u, 0x3758B758u, 0x3758B8C0u, 0x3758BA10u, 0x3758BC00u,
-            0x38C02A00u, 0x38C03088u, 0x38C033B0u, 0x38C03588u, 0x38C03758u, 0x38C038C0u, 0x38C03A10u, 0x38C03C00u,
-            0x38C0AA00u, 0x38C0B088u, 0x38C0B3B0u, 0x38C0B588u, 0x38C0B758u, 0x38C0B8C0u, 0x38C0BA10u, 0x38C0BC00u,
-            0x3A102A00u, 0x3A103088u, 0x3A1033B0u, 0x3A103588u, 0x3A103758u, 0x3A1038C0u, 0x3A103A10u, 0x3A103C00u,
-            0x3A10AA00u, 0x3A10B088u, 0x3A10B3B0u, 0x3A10B588u, 0x3A10B758u, 0x3A10B8C0u, 0x3A10BA10u, 0x3A10BC00u,
-            0x3C002A00u, 0x3C003088u, 0x3C0033B0u, 0x3C003588u, 0x3C003758u, 0x3C0038C0u, 0x3C003A10u, 0x3C003C00u,
-            0x3C00AA00u, 0x3C00B088u, 0x3C00B3B0u, 0x3C00B588u, 0x3C00B758u, 0x3C00B8C0u, 0x3C00BA10u, 0x3C00BC00u,
-            0xAA002A00u, 0xAA003088u, 0xAA0033B0u, 0xAA003588u, 0xAA003758u, 0xAA0038C0u, 0xAA003A10u, 0xAA003C00u,
-            0xAA00AA00u, 0xAA00B088u, 0xAA00B3B0u, 0xAA00B588u, 0xAA00B758u, 0xAA00B8C0u, 0xAA00BA10u, 0xAA00BC00u,
-            0xB0882A00u, 0xB0883088u, 0xB08833B0u, 0xB0883588u, 0xB0883758u, 0xB08838C0u, 0xB0883A10u, 0xB0883C00u,
-            0xB088AA00u, 0xB088B088u, 0xB088B3B0u, 0xB088B588u, 0xB088B758u, 0xB088B8C0u, 0xB088BA10u, 0xB088BC00u,
-            0xB3B02A00u, 0xB3B03088u, 0xB3B033B0u, 0xB3B03588u, 0xB3B03758u, 0xB3B038C0u, 0xB3B03A10u, 0xB3B03C00u,
-            0xB3B0AA00u, 0xB3B0B088u, 0xB3B0B3B0u, 0xB3B0B588u, 0xB3B0B758u, 0xB3B0B8C0u, 0xB3B0BA10u, 0xB3B0BC00u,
-            0xB5882A00u, 0xB5883088u, 0xB58833B0u, 0xB5883588u, 0xB5883758u, 0xB58838C0u, 0xB5883A10u, 0xB5883C00u,
-            0xB588AA00u, 0xB588B088u, 0xB588B3B0u, 0xB588B588u, 0xB588B758u, 0xB588B8C0u, 0xB588BA10u, 0xB588BC00u,
-            0xB7582A00u, 0xB7583088u, 0xB75833B0u, 0xB7583588u, 0xB7583758u, 0xB75838C0u, 0xB7583A10u, 0xB7583C00u,
-            0xB758AA00u, 0xB758B088u, 0xB758B3B0u, 0xB758B588u, 0xB758B758u, 0xB758B8C0u, 0xB758BA10u, 0xB758BC00u,
-            0xB8C02A00u, 0xB8C03088u, 0xB8C033B0u, 0xB8C03588u, 0xB8C03758u, 0xB8C038C0u, 0xB8C03A10u, 0xB8C03C00u,
-            0xB8C0AA00u, 0xB8C0B088u, 0xB8C0B3B0u, 0xB8C0B588u, 0xB8C0B758u, 0xB8C0B8C0u, 0xB8C0BA10u, 0xB8C0BC00u,
-            0xBA102A00u, 0xBA103088u, 0xBA1033B0u, 0xBA103588u, 0xBA103758u, 0xBA1038C0u, 0xBA103A10u, 0xBA103C00u,
-            0xBA10AA00u, 0xBA10B088u, 0xBA10B3B0u, 0xBA10B588u, 0xBA10B758u, 0xBA10B8C0u, 0xBA10BA10u, 0xBA10BC00u,
-            0xBC002A00u, 0xBC003088u, 0xBC0033B0u, 0xBC003588u, 0xBC003758u, 0xBC0038C0u, 0xBC003A10u, 0xBC003C00u,
-            0xBC00AA00u, 0xBC00B088u, 0xBC00B3B0u, 0xBC00B588u, 0xBC00B758u, 0xBC00B8C0u, 0xBC00BA10u, 0xBC00BC00u
-        };
         static inline __attribute__((always_inline)) void ink2_u4_f16(
             uint4 u, thread half4& lo, thread half4& hi) {
             lo = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xFFFF0000u),
@@ -573,7 +527,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                                    INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
             return dot(float4(w0), xv0) + dot(float4(w1), xv1);
         }
-        template <int RC, int TM, int K, int N, int ACC_R, bool P2 = false>
+        template <int RC, int TM, int K, int N, int ACC_R>
         static inline __attribute__((always_inline)) void ink2_lm16_kloop(
             const device uint* codes, const device uint* scales, const device bfloat* x,
             uint base, uint lane, thread float (&acc)[TM][ACC_R]) {
@@ -595,41 +549,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                         for (int t = 0; t < TM; t++) { nus[t] = cbase[t * CW + offC]; nsws[t] = sbase[t * SW4 + uint(i + 1)]; }
                     }
                     const uint idx = uint(i) * 32u + lane;
-                    if constexpr (RC <= 2 && P2) {
-                        float4 xv0[RC], xv1[RC];
+                    #pragma unroll
+                    for (int t = 0; t < TM; t++) {
+                        const uint u = us[t];
+                        const float sc = INK2_S4_LUT[(sws[t] >> gShift) & 15u];
+                        const half4 w0 = half4(INK2_LM16_F16[u & 15u], INK2_LM16_F16[(u >> 4) & 15u],
+                                               INK2_LM16_F16[(u >> 8) & 15u], INK2_LM16_F16[(u >> 12) & 15u]);
+                        const half4 w1 = half4(INK2_LM16_F16[(u >> 16) & 15u], INK2_LM16_F16[(u >> 20) & 15u],
+                                               INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
                         #pragma unroll
-                        for (int r = 0; r < RC; r++) ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0[r], xv1[r]);
-                        #pragma unroll
-                        for (int t = 0; t < TM; t++) {
-                            const uint u = us[t];
-                            const float sc = INK2_S4_LUT[(sws[t] >> gShift) & 15u];
-                            const half4 w0 = half4(as_type<half2>(INK2_LM16_P2[u & 255u]), as_type<half2>(INK2_LM16_P2[(u >> 8) & 255u]));
-                            const half4 w1 = half4(as_type<half2>(INK2_LM16_P2[(u >> 16) & 255u]), as_type<half2>(INK2_LM16_P2[u >> 24]));
-                            #pragma unroll
-                            for (int r = 0; r < RC; r++) {
-                                acc[t][r] = fma(sc, dot(float4(w0), xv0[r]) + dot(float4(w1), xv1[r]), acc[t][r]);
-                            }
-                        }
-                    } else {
-                        #pragma unroll
-                        for (int t = 0; t < TM; t++) {
-                            const uint u = us[t];
-                            const float sc = INK2_S4_LUT[(sws[t] >> gShift) & 15u];
-                            half4 w0, w1;
-                            if constexpr (P2) {
-                                w0 = half4(as_type<half2>(INK2_LM16_P2[u & 255u]), as_type<half2>(INK2_LM16_P2[(u >> 8) & 255u]));
-                                w1 = half4(as_type<half2>(INK2_LM16_P2[(u >> 16) & 255u]), as_type<half2>(INK2_LM16_P2[u >> 24]));
-                            } else {
-                                w0 = half4(INK2_LM16_F16[u & 15u], INK2_LM16_F16[(u >> 4) & 15u],
-                                           INK2_LM16_F16[(u >> 8) & 15u], INK2_LM16_F16[(u >> 12) & 15u]);
-                                w1 = half4(INK2_LM16_F16[(u >> 16) & 15u], INK2_LM16_F16[(u >> 20) & 15u],
-                                           INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
-                            }
-                            #pragma unroll
-                            for (int r = 0; r < RC; r++) {
-                                float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0, xv1);
-                                acc[t][r] = fma(sc, dot(float4(w0), xv0) + dot(float4(w1), xv1), acc[t][r]);
-                            }
+                        for (int r = 0; r < RC; r++) {
+                            float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0, xv1);
+                            acc[t][r] = fma(sc, dot(float4(w0), xv0) + dot(float4(w1), xv1), acc[t][r]);
                         }
                     }
                     if (i + 1 < K / 256) {
@@ -652,16 +583,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     for (int t = 0; t < TM; t++) {
                         const uint u = us[t];
                         const float sc = INK2_S4_LUT[(sws[t] >> gShift) & 15u];
-                        half4 w0, w1;
-                        if constexpr (P2) {
-                            w0 = half4(as_type<half2>(INK2_LM16_P2[u & 255u]), as_type<half2>(INK2_LM16_P2[(u >> 8) & 255u]));
-                            w1 = half4(as_type<half2>(INK2_LM16_P2[(u >> 16) & 255u]), as_type<half2>(INK2_LM16_P2[u >> 24]));
-                        } else {
-                            w0 = half4(INK2_LM16_F16[u & 15u], INK2_LM16_F16[(u >> 4) & 15u],
-                                       INK2_LM16_F16[(u >> 8) & 15u], INK2_LM16_F16[(u >> 12) & 15u]);
-                            w1 = half4(INK2_LM16_F16[(u >> 16) & 15u], INK2_LM16_F16[(u >> 20) & 15u],
-                                       INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
-                        }
+                        const half4 w0 = half4(INK2_LM16_F16[u & 15u], INK2_LM16_F16[(u >> 4) & 15u],
+                                               INK2_LM16_F16[(u >> 8) & 15u], INK2_LM16_F16[(u >> 12) & 15u]);
+                        const half4 w1 = half4(INK2_LM16_F16[(u >> 16) & 15u], INK2_LM16_F16[(u >> 20) & 15u],
+                                               INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
                         #pragma unroll
                         for (int r = 0; r < RC; r++) {
                             float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0, xv1);
@@ -734,7 +659,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         source: "if (threadgroup_position_in_grid.x == 0u && thread_index_in_threadgroup < 192u) tauBits[thread_index_in_threadgroup] = 0u;\n" + upperNormBody,
         header: certifiedHeader)
 
-    /// Coalesced LM16-g32 Stage-1 proxy (`R_CONST = 1...5`, `TM = 4, BM = 8`, double-buffered prefetch,
+    /// Coalesced LM16-g32 Stage-1 proxy (`R_CONST = 1...5`, `TM = 4, BM = 4`, double-buffered prefetch,
     /// packed `float2(rowScale, bound)`, parallel `lane < lr` epilogue, 0 B spill on g17s & g15d).
     private static let proxyGemvMultiKernel = MLXFast.metalKernel(
         name: "inkling2_certified_proxy_gemv_multi",
@@ -748,11 +673,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         #pragma unroll
         for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
         if (base < uint(N)) {
-            if (!HAS_LIVE_ROWS || lr == R_CONST) { ink2_lm16_kloop<R_CONST, TM, K, N, R_CONST, P2_LM16>(codes, scales, x, base, lane, acc); }
-            else if (R_CONST >= 5 && lr == 4) { ink2_lm16_kloop<(R_CONST >= 4 ? 4 : 1), TM, K, N, R_CONST, P2_LM16>(codes, scales, x, base, lane, acc); }
-            else if (R_CONST >= 4 && lr == 3) { ink2_lm16_kloop<(R_CONST >= 3 ? 3 : 1), TM, K, N, R_CONST, P2_LM16>(codes, scales, x, base, lane, acc); }
-            else if (R_CONST >= 3 && lr == 2) { ink2_lm16_kloop<(R_CONST >= 2 ? 2 : 1), TM, K, N, R_CONST, P2_LM16>(codes, scales, x, base, lane, acc); }
-            else { ink2_lm16_kloop<1, TM, K, N, R_CONST, P2_LM16>(codes, scales, x, base, lane, acc); }
+            if (!HAS_LIVE_ROWS || lr == R_CONST) { ink2_lm16_kloop<R_CONST, TM, K, N>(codes, scales, x, base, lane, acc); }
+            else if (R_CONST >= 5 && lr == 4) { ink2_lm16_kloop<(R_CONST >= 4 ? 4 : 1), TM, K, N>(codes, scales, x, base, lane, acc); }
+            else if (R_CONST >= 4 && lr == 3) { ink2_lm16_kloop<(R_CONST >= 3 ? 3 : 1), TM, K, N>(codes, scales, x, base, lane, acc); }
+            else if (R_CONST >= 3 && lr == 2) { ink2_lm16_kloop<(R_CONST >= 2 ? 2 : 1), TM, K, N>(codes, scales, x, base, lane, acc); }
+            else { ink2_lm16_kloop<1, TM, K, N>(codes, scales, x, base, lane, acc); }
             #pragma unroll
             for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) if (!HAS_LIVE_ROWS || r < lr) acc[t][r] = simd_sum(acc[t][r]);
         }
@@ -1565,25 +1490,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         """, header: certifiedHeader)
 
     /// Single-pass 3-bit LM8-g32-s4 DSpark shortlist base unembed (`R_CONST = 1...5`, `BM = 8`,
-    /// coalesced 4-row 96-uint/chunk + FP16 FMA; `P2_LUT` decodes 2 codes/lookup, `LOWREG` drops prefetch at R=3/4).
-    private static let dsparkQ3P2Lut: Bool = {
-        let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_Q3_P2"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    private static let dsparkQ3LowReg: Bool = {
-        let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_Q3_LOWREG"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    private static let certifiedLm16P2: Bool = {
-        let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_LM16_P2"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    private static let certifiedBM: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED_BM"],
-            let v = Int(raw), v == 4 || v == 8
-        else { return 8 }
-        return v
-    }()
+    /// coalesced 4-row 96-uint/chunk + FP16 FMA + double-buffered prefetch; `62 GPR / 0 B spill` on g17s at R=2).
     private static let dsparkBaseQ3GemvKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_base_q3_gemv",
         inputNames: ["codes3", "scales3", "rowScale3", "x"],
@@ -1600,16 +1507,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         float acc[4][R_CONST];
         #pragma unroll
         for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
-        uint w0 = LOWREG ? 0u : cBlk[0], w1 = LOWREG ? 0u : cBlk[32], w2 = LOWREG ? 0u : cBlk[64];
-        uint4 sw = LOWREG ? uint4(0u) : sBlk[0];
+        uint w0 = cBlk[0], w1 = cBlk[32], w2 = cBlk[64];
+        uint4 sw = sBlk[0];
         #pragma clang loop unroll(disable)
         for (int i = 0; i < NI; i++) {
-            if constexpr (LOWREG) {
-                const device uint* cc = cBlk + uint(i) * 96u;
-                w0 = cc[0]; w1 = cc[32]; w2 = cc[64]; sw = sBlk[i];
-            }
             uint nw0 = 0u, nw1 = 0u, nw2 = 0u; uint4 nsw = uint4(0u);
-            if (!LOWREG && i + 1 < NI) {
+            if (i + 1 < NI) {
                 const device uint* cn = cBlk + uint(i + 1) * 96u;
                 nw0 = cn[0]; nw1 = cn[32]; nw2 = cn[64]; nsw = sBlk[i + 1];
             }
@@ -1629,16 +1532,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
                     const uint c = cs[t];
-                    half4 h0, h1;
-                    if constexpr (P2_LUT) {
-                        h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
-                        h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
-                    } else {
-                        h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
-                                   INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
-                        h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
-                                   INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
-                    }
+                    const half4 h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
+                                           INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                    const half4 h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
+                                           INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
                     #pragma unroll
                     for (int r = 0; r < R_CONST; r++) {
                         half4 p = fma(h0, x0[r], h1 * x1[r]);
@@ -1649,16 +1546,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
                     const uint c = cs[t];
-                    half4 h0, h1;
-                    if constexpr (P2_LUT) {
-                        h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
-                        h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
-                    } else {
-                        h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
-                                   INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
-                        h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
-                                   INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
-                    }
+                    const half4 h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
+                                           INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                    const half4 h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
+                                           INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
                     #pragma unroll
                     for (int r = 0; r < R_CONST; r++) {
                         half4 x0, x1; ink2_u4_f16(x4[size_t(r) * CW + idx], x0, x1);
@@ -1667,7 +1558,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     }
                 }
             }
-            if constexpr (!LOWREG) { w0 = nw0; w1 = nw1; w2 = nw2; sw = nsw; }
+            w0 = nw0; w1 = nw1; w2 = nw2; sw = nsw;
         }
         #pragma unroll
         for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
@@ -2800,16 +2691,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     ) -> MLXArray {
         let r = x.dim(0)
         if bits == 4 && !listed && (1 ... 5).contains(r) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
-            let bm = Self.certifiedBM, tm = 4, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
+            let bm = 4, tm = 4, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
             let hasLR = liveRows != nil && r > 1
-            let p2 = Self.certifiedLm16P2
             return Self.launchCache.launch(
-                LaunchKey(kind: 2, a: r, b: columns, c: rows, d: (bm << 2) | (hasLR ? 2 : 0) | (p2 ? 1 : 0))
+                LaunchKey(kind: 2, a: r, b: columns, c: rows, d: (bm << 1) | (hasLR ? 1 : 0))
             ) {
                 Self.proxyGemvMultiKernel.prepare(
                     template: [
                         ("R_CONST", r), ("K", columns), ("N", rows), ("TM", tm), ("BM", bm),
-                        ("HAS_LIVE_ROWS", hasLR), ("P2_LM16", p2),
+                        ("HAS_LIVE_ROWS", hasLR),
                     ],
                     grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
                     outputShapes: [[r, rows]], outputDTypes: [.uint16])
@@ -3313,16 +3203,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         {
             let q3 = shortlistQ3(for: list)
             let blks = (outCols + 3) / 4, bm = 8, groups = (blks + bm - 1) / bm, threads = 32 * bm
-            let p2 = Self.dsparkQ3P2Lut
-            let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
             return Self.launchCache.launch(
-                LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))
+                LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: bm)
             ) {
                 Self.dsparkBaseQ3GemvKernel.prepare(
-                    template: [
-                        ("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v),
-                        ("P2_LUT", p2), ("LOWREG", lowReg),
-                    ],
+                    template: [("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v)],
                     grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
                     outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
             }([q3.codes3, q3.scales3, q3.rowScale3, inputRows])[0]
