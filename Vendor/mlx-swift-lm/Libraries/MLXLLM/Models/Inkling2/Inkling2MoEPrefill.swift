@@ -33,6 +33,7 @@ enum Inkling2MoEPrefill {
 
     /// `DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX=0` falls back to TG-staged `gemmKernel`.
     static let regNaxEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX")
+    static let regNaxPairedUpEnabled = envFlag("DARKBLOOM_INKLING2_REGNAX_PAIRED_UP")
     @TaskLocal static var regNaxOverride: Bool? = nil
     static var regNaxActive: Bool {
         active && (regNaxOverride ?? regNaxEnabled) && tileOverride == nil && envTile == nil && envDownTile == nil
@@ -1960,12 +1961,13 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let nTiles = bank.outputs / 32
         let effLmode = (cfg.lmode == 1 && nTiles % 4 != 0) ? 0 : cfg.lmode
         let effSgN = (effLmode == 1) ? 2 : ((nTiles % cfg.sgN == 0) ? cfg.sgN : 2)
+        let pairedUp = regNaxPairedUpEnabled && up && !isMx && effLmode == 1
         let effThreads = 2 * effSgN * 32
         let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
         let allFit = allFitOverride ?? pack.allFit
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0) + (cfg.gridXY ? 64 : 0)
         let key = Key(
-            kind: kind, format: effLmode * 32 + effSgN * 4,
+            kind: kind, format: (pairedUp ? 128 : 0) + effLmode * 32 + effSgN * 4,
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
             tile: Tile(rows: 64, columns: 32, depth: isMx ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0))
         let gx = cfg.gridXY ? (nGroups * effThreads) : (maxTiles * effThreads)
@@ -1977,6 +1979,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                     ("LMODE", effLmode), ("SGN", effSgN),
                     ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
+                    ("PAIRED_UP", pairedUp),
                 ],
                 grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                 outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -2340,6 +2343,11 @@ const int item = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_posit
 const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
 const int expert = tmeta.x;
 if (expert < 0) return;
+const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
+// Each half of a busy expert formerly occupied a distinct SIMD group for the
+// same 32 weight rows. Both halves use M32 once there are at least 49 rows.
+const bool paired = PAIRED_UP && flag != 0u && cnt > 48u;
+if (paired && flag == 2u) return;
 
 constexpr uint NT = uint(2 * SGN * 32);
 threadgroup vec<bfloat, 2> tg_lut[256];
@@ -2347,11 +2355,14 @@ for (uint i = thread_index_in_threadgroup; i < 256u; i += NT)
     tg_lut[i] = vec<bfloat, 2>(rnax::E2M1_BF[i & 15u], rnax::E2M1_BF[i >> 4u]);
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 if (cnt == 0u) return;
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt, m_off, m_rem;
-if (!rnax::assign_tile<LMODE, SGN, N>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
+if (paired) {
+    nt = xblk * 4u + simdgroup_index_in_threadgroup;
+    m_off = 0u;
+    m_rem = 32u;
+} else if (!rnax::assign_tile<LMODE, SGN, N>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
 
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
@@ -2363,12 +2374,18 @@ const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
 const float inv = gs[expert] / 2688.0f;
 const uint total_rows = uint(x_shape[0]);
 
-auto run_shape = [&](auto tag_m0) {
+auto run_shape = [&](auto tag_m0, auto tag_pair) {
     constexpr int M0 = decltype(tag_m0)::value;
+    constexpr bool PAIR = decltype(tag_pair)::value;
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
     const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
     metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
         const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+        metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
+    const uint tail_start = r_lo + uint(M0);
+    const uint tail_base = min(tail_start, total_rows - uint(M0));
+    metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX1(
+        const_cast<device bfloat*>(x + size_t(tail_base) * uint(K)),
         metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
     constexpr auto desc0 = rnax::matmul2d_descriptor(
         M0, 32, 64, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
@@ -2380,6 +2397,13 @@ auto run_shape = [&](auto tag_m0) {
     #pragma clang loop unroll(full)
     for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
 
+    // The second accumulator and its input slice specialize away on the single-interval route.
+    auto cT1 = op0.template get_destination_cooperative_tensor<
+        rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
+    if constexpr (PAIR) {
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < cT1.get_capacity(); ++i) if (cT1.is_valid_element(i)) cT1[i] = 0.0f;
+    }
     for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
         const ulong ch_off = (nt_ch_base + ch) * 416ul;
         uint4 sc_cur = chunk_buf[ch_off + lane];
@@ -2431,12 +2455,25 @@ auto run_shape = [&](auto tag_m0) {
             rnax::dec_w_bf(hi_1 ? s23a : s23b, w1.z, w1.w, 48u, tg_lut, wCT);
             auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
             op0.run(s0, wCT, cT0);
+            if constexpr (PAIR) {
+                auto s1 = tX1.template slice<64, M0>(int(kt * 64u), 0);
+                op0.run(s1, wCT, cT1);
+            }
         }
     }
     rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+    if constexpr (PAIR) {
+        rnax::store_ct<UP, TABLE, true, N>(cT1, tail_base, tail_start, start + cnt, uint(M0 / 16), nt, inv, caps, out);
+    }
 };
-if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
-else              run_shape(metal::integral_constant<int, 32>{});
+if constexpr (PAIRED_UP) {
+    if (paired) {
+        run_shape(metal::integral_constant<int, 32>{}, metal::integral_constant<bool, true>{});
+        return;
+    }
+}
+if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{}, metal::integral_constant<bool, false>{});
+else              run_shape(metal::integral_constant<int, 32>{}, metal::integral_constant<bool, false>{});
 """#,
         header: activationHeader + "\n" + regNaxHeader)
 
