@@ -1112,7 +1112,10 @@ enum Inkling2PagedAttentionMetal {
             const int base = info[1];
             const int window = info[3];
             const int qpos = qstart + i;
-            const int lo = ink2::lowest_key(qpos, base, window);
+            // The sibling's window starts at its logical position, but its own
+            // key is written at its physical position.
+            const int logical_qpos = qpos - int(SIBLING_TILE && L == 3 && i == 2 && info[7] != 0);
+            const int lo = ink2::lowest_key(logical_qpos, base, window);
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             float m = -FLT_MAX;
             float l = 0.0f;
@@ -1229,7 +1232,28 @@ enum Inkling2PagedAttentionMetal {
     /// relative bias by R x proj on the accelerators), so a query's bits depend
     /// only on its own inputs and position: chunk- and batch-invariant, not
     /// bit-equal to the decode/verify kernels.
-    static let prefillBody = #"""
+    static func prefillSource(reuseRelativeFragment: Bool) -> String {
+        // The next 32-key tile starts its relative product 32 columns earlier.
+        // Its second fragment therefore uses the preceding tile's first fragment.
+        let prior = reuseRelativeFragment ? #"""
+                static_assert(DENSE_PREFILL && TM && QPT == 16 && NS == 1 && GQA == 3 && REL % 4 == 0);
+                vec<float, 8> priorRelative = 0.0f;
+            """# + "\n" : ""
+        let scatterPrior = reuseRelativeFragment ? #"""
+                        if (k0 != k_beg && dspan >= 32 && dbase + 32 < REL) {
+                            const int d0 = dbase + 32 + fc.x;
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                const int kr0 = qpos0 - (d0 + e) - k0;
+                                const int kr1 = qpos1 - (d0 + e) - k0;
+                                if (uint(kr0) < 32u) scratch[fc.y * 32 + kr0] = priorRelative[e];
+                                if (uint(kr1) < 32u) scratch[(fc.y + 8) * 32 + kr1] = priorRelative[4 + e];
+                            }
+                        }
+            """# + "\n" : ""
+        let savePrior = reuseRelativeFragment ? "                priorRelative = a0;\n" : ""
+        let firstTile = reuseRelativeFragment ? "k0 == k_beg && " : ""
+        return #"""
             constexpr int NF = D / 16;          // dim fragments
             constexpr int BK = 32;              // keys per tile
             constexpr int STAGE_NF = (NF <= 4)
@@ -1351,7 +1375,7 @@ enum Inkling2PagedAttentionMetal {
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const int k_beg = (kmin / BK) * BK;
             uint pg_cur = (!DENSE_PREFILL && tlen > 0u) ? ((uint(k_beg) / uint(S)) % tlen) : 0u;
-            for (int k0 = k_beg; k0 <= qlast; k0 += BK) {
+        \#(prior)    for (int k0 = k_beg; k0 <= qlast; k0 += BK) {
                 const uint pg_next = (!DENSE_PREFILL && pg_cur + 1u < tlen) ? (pg_cur + 1u) : 0u;
                 const bool interior = k0 >= kall_lo && (DENSE_PREFILL || k0 >= base) && k0 + BK - 1 <= kall_hi;
                 const int dbase_raw = qfirst - (k0 + BK - 1);
@@ -1375,7 +1399,7 @@ enum Inkling2PagedAttentionMetal {
                             rf[4 + e] = (pres1 && t < DREL) ? rel[(size_t)qr1 * DREL + t] : T(0);
                         }
                     }
-                    if (dbase + 32 > 0) {
+        \#(scatterPrior)            if (dbase + 32 > 0) {
                         vec<float, 8> a0 = 0.0f, a1 = 0.0f;
                         vec<T, 8> p0, p1;
                         _Pragma("clang loop unroll(full)")
@@ -1387,7 +1411,7 @@ enum Inkling2PagedAttentionMetal {
                             for (int e = 0; e < 4; e++) { p0[r * 4 + e] = v0[e]; p1[r * 4 + e] = v1[e]; }
                         }
                         na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
-                        const int d0 = dbase + fc.x;
+        \#(savePrior)                const int d0 = dbase + fc.x;
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) {
                             const int kr0_0 = qpos0 - (d0 + e) - k0;
@@ -1398,7 +1422,7 @@ enum Inkling2PagedAttentionMetal {
                             if (uint(kr0_1 - 16) < 32u) scratch[(fc.y + 8) * 32 + (kr0_1 - 16)] = a1[4 + e];
                         }
                     }
-                    if (dspan >= 32 && dbase + 32 < REL) {
+                    if (\#(firstTile)dspan >= 32 && dbase + 32 < REL) {
                         vec<float, 8> a0 = 0.0f, a1 = 0.0f;
                         vec<T, 8> p0, p1 = vec<T, 8>(T(0));
                         _Pragma("clang loop unroll(full)")
@@ -1685,6 +1709,7 @@ enum Inkling2PagedAttentionMetal {
                 }
             }
         """#
+    }
 
     /// Sequential kernel (prefill chunks). One threadgroup per (row, kv head,
     /// query tile of QPT queries); pages are staged once for all its blocks,
@@ -2151,7 +2176,7 @@ enum Inkling2PagedAttentionMetal {
             if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 
             if ((int)sg < pairs) {
-                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos / PTOK - sg_lo / PTOK + 1;
+                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos_hi / PTOK - sg_lo / PTOK + 1;
                 const size_t s0 = (size_t)sg * maxparts + pbeg;
                 const int own_k = z - pbeg;
                 const float sink_val = float(sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]);
@@ -2400,7 +2425,7 @@ enum Inkling2PagedAttentionMetal {
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (h_idx == 0 && present && lo_row <= (p + 1) * PTOK - 1 && qpos_row >= p * PTOK) {
+                if (h_idx == 0 && present && lo_row <= (p + 1) * PTOK - 1 && qstart + qi_row >= p * PTOK) {
                     threadgroup const float* src = tg_pf + fc.y * (D + 2);
                     threadgroup float* rop = tg_ro + fc.y * D;
                     float ha, hb;
