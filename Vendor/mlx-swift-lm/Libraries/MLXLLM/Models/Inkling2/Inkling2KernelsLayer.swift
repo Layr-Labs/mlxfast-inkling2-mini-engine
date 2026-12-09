@@ -2748,73 +2748,142 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
         ensureRowContiguous: false)
 
     /// 1D single-pass capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...8`,
-    /// `KS == 4`): `tg = 64` (45 TGs at `H = 2880`), each channel thread computes `combineRow(t)` once
-    /// per live row in registers and slides `(h0, h1, h2, h3)` across `t = 0..<live`, eliminating
-    /// redundant expert reads (`45 GPR, 0 B spill` on `applegpu_g17s`, 0-ULP exact with 2D).
+    /// Single-pass 1D verify capture `postMLP` (`KS == 4`): `tg = 32`, `2` channels/thread
+    /// (`bfloat2` = 128 B/simdgroup coalesced, `36` TGs = 1 wave on 40-core M5 Max at `H = 2304`),
+    /// parallel `live * TOPK` rank sort + `simdgroup_barrier`, sliding `(h0, h1, h2, h3)` across
+    /// `t = 0..<live` (`58 GPR, 0 B spill` on `applegpu_g17s`, 0-ULP exact with 2D).
     private static let postMLPCapture1DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap1d",
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag"],
         outputNames: ["out", "rt", "sn"],
         source: """
-            const int e = int(thread_position_in_grid.x);
+            const int e = int(thread_position_in_grid.x) * VEC;
             const int ltid = int(thread_index_in_threadgroup);
             const int live = min(ROWS, max(1, liveRows[0]));
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
             threadgroup int order[ROWS][TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
-            if constexpr (PAR_RANK) {
-                // One thread per (row, slot): the same rank of the same ids, placed in parallel
-                // instead of one thread ranking a row's TOPK slots one after another.
-                if (ltid < live * TOPK) {
-                    const int rr = ltid / TOPK, s = ltid % TOPK;
-                    const uint mine = idx[ltid];
-                    int rank = 0;
-                    for (int u = 0; u < TOPK; u++) {
-                        const uint iu = idx[rr * TOPK + u];
-                        rank += (iu < mine || (iu == mine && u < s)) ? 1 : 0;
+            if constexpr (TG == 32) {
+                if (live * TOPK <= 32) {
+                    if (ltid < live * TOPK) {
+                        const int r = ltid / TOPK, s = ltid % TOPK;
+                        const uint myId = idx[r * TOPK + s];
+                        int rank = 0;
+                        #pragma unroll
+                        for (int u = 0; u < TOPK; u++) {
+                            const uint uid = idx[r * TOPK + u];
+                            rank += (uid < myId || (uid == myId && u < s)) ? 1 : 0;
+                        }
+                        order[r][rank] = r * TOPK + s;
+                        wl_ord[r][rank] = wts[r * TOPK + s];
                     }
-                    order[rr][rank] = ltid;
-                    wl_ord[rr][rank] = wts[ltid];
+                } else if (ltid < live) {
+                    uint ids[TOPK];
+                    for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
+                    for (int s = 0; s < TOPK; s++) {
+                        int rank = 0;
+                        for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
+                        order[ltid][rank] = ltid * TOPK + s;
+                        wl_ord[ltid][rank] = wts[ltid * TOPK + s];
+                    }
                 }
-            } else if (ltid < live) {
-                uint ids[TOPK];
-                for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
-                for (int s = 0; s < TOPK; s++) {
-                    int rank = 0;
-                    for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
-                    order[ltid][rank] = ltid * TOPK + s;
-                    wl_ord[ltid][rank] = wts[ltid * TOPK + s];
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                if (ltid < live) {
+                    uint ids[TOPK];
+                    for (int u = 0; u < TOPK; u++) ids[u] = idx[ltid * TOPK + u];
+                    for (int s = 0; s < TOPK; s++) {
+                        int rank = 0;
+                        for (int u = 0; u < TOPK; u++) rank += (ids[u] < ids[s] || (ids[u] == ids[s] && u < s)) ? 1 : 0;
+                        order[ltid][rank] = ltid * TOPK + s;
+                        wl_ord[ltid][rank] = wts[ltid * TOPK + s];
+                    }
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (e >= H) return;
-            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            const int mps1 = int(mp_strides[1]), mps2 = int(mp_strides[2]);
             const device T* ye = y + e;
-            const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
-            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
-            T sh0 = h0, sh1 = h1, sh2 = h2;
-            for (int t = 0; t < live; t++) {
-                if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
-                float sum = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
-                const T h3 = static_cast<T>(sum);
-                float acc = fma(float(h0), c4.x, 0.0f);
-                acc = fma(float(h1), c4.y, acc);
-                acc = fma(float(h2), c4.z, acc);
-                const float now = float(h3);
-                acc = fma(now, c4.w, acc);
-                float yv = (acc + now) * norm;
-                if (RR) yv = float(static_cast<T>(yv));
-                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
-                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
-                const size_t base = size_t(t) * 3;
-                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
-                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
-                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
-                h0 = h1; h1 = h2; h2 = h3;
-                if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+            if constexpr (VEC == 2) {
+                const float4 c4_0 = ((const device float4*)cw)[e];
+                const float4 c4_1 = ((const device float4*)cw)[e + 1];
+                vec<T, 2> h0, h1, h2;
+                if (mps2 == 1) {
+                    h0 = *(const device vec<T, 2>*)(mp + e);
+                    h1 = *(const device vec<T, 2>*)(mp + mps1 + e);
+                    h2 = *(const device vec<T, 2>*)(mp + 2 * mps1 + e);
+                } else {
+                    h0 = vec<T, 2>(mp[e * mps2], mp[(e + 1) * mps2]);
+                    h1 = vec<T, 2>(mp[mps1 + e * mps2], mp[mps1 + (e + 1) * mps2]);
+                    h2 = vec<T, 2>(mp[2 * mps1 + e * mps2], mp[2 * mps1 + (e + 1) * mps2]);
+                }
+                vec<T, 2> sh0 = h0, sh1 = h1, sh2 = h2;
+                for (int t = 0; t < live; t++) {
+                    if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                    float2 sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) {
+                        const vec<T, 2> yv2 = *(const device vec<T, 2>*)(ye + size_t(order[t][k]) * H);
+                        const float wt = wl_ord[t][k];
+                        sum.x += float(yv2.x) * wt;
+                        sum.y += float(yv2.y) * wt;
+                    }
+                    const vec<T, 2> h3 = vec<T, 2>(static_cast<T>(sum.x), static_cast<T>(sum.y));
+                    float acc0 = fma(float(h0.x), c4_0.x, 0.0f);
+                    acc0 = fma(float(h1.x), c4_0.y, acc0);
+                    acc0 = fma(float(h2.x), c4_0.z, acc0);
+                    const float now0 = float(h3.x);
+                    acc0 = fma(now0, c4_0.w, acc0);
+                    float yv0 = (acc0 + now0) * norm;
+                    if (RR) yv0 = float(static_cast<T>(yv0));
+                    float acc1 = fma(float(h0.y), c4_1.x, 0.0f);
+                    acc1 = fma(float(h1.y), c4_1.y, acc1);
+                    acc1 = fma(float(h2.y), c4_1.z, acc1);
+                    const float now1 = float(h3.y);
+                    acc1 = fma(now1, c4_1.w, acc1);
+                    float yv1 = (acc1 + now1) * norm;
+                    if (RR) yv1 = float(static_cast<T>(yv1));
+                    const float2 rv = *(const device float2*)(res + size_t(t) * H + e);
+                    *(device vec<T, 2>*)(out + size_t(t) * H + e) = vec<T, 2>(static_cast<T>(rv.x + yv0), static_cast<T>(rv.y + yv1));
+                    if constexpr (WRITE_RT) *(device vec<T, 2>*)(rt + size_t(t) * H + e) = h3;
+                    const size_t base = size_t(t) * 3;
+                    *(device vec<T, 2>*)(sn + (base + 0) * (2 * H) + e) = *(const device vec<T, 2>*)(an + (base + 0) * H + e);
+                    *(device vec<T, 2>*)(sn + (base + 0) * (2 * H) + H + e) = h1;
+                    *(device vec<T, 2>*)(sn + (base + 1) * (2 * H) + e) = *(const device vec<T, 2>*)(an + (base + 1) * H + e);
+                    *(device vec<T, 2>*)(sn + (base + 1) * (2 * H) + H + e) = h2;
+                    *(device vec<T, 2>*)(sn + (base + 2) * (2 * H) + e) = *(const device vec<T, 2>*)(an + (base + 2) * H + e);
+                    *(device vec<T, 2>*)(sn + (base + 2) * (2 * H) + H + e) = h3;
+                    h0 = h1; h1 = h2; h2 = h3;
+                    if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+                }
+            } else {
+                const int mpe = e * mps2;
+                const float4 c4 = ((const device float4*)cw)[e];
+                T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+                T sh0 = h0, sh1 = h1, sh2 = h2;
+                for (int t = 0; t < live; t++) {
+                    if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
+                    const T h3 = static_cast<T>(sum);
+                    float acc = fma(float(h0), c4.x, 0.0f);
+                    acc = fma(float(h1), c4.y, acc);
+                    acc = fma(float(h2), c4.z, acc);
+                    const float now = float(h3);
+                    acc = fma(now, c4.w, acc);
+                    float yv = (acc + now) * norm;
+                    if (RR) yv = float(static_cast<T>(yv));
+                    out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                    if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                    const size_t base = size_t(t) * 3;
+                    sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                    sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                    sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    h0 = h1; h1 = h2; h2 = h3;
+                    if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+                }
             }
             """,
         header: rowHeader,
@@ -2867,17 +2936,21 @@ extension Inkling2Kernels {
         launchCache: LocalLaunchCache? = nil
     ) -> [MLXArray] {
         let use1D = postMLPCapture1DActive
-        let tg = use1D ? 64 : 128
-        let parRank = use1D && postMLPParallelRank && l * topK <= tg
+        let useVec2 = use1D && h % 2 == 0
+        let vec = useVec2 ? 2 : 1
+        let tg = use1D ? (useVec2 ? 32 : 64) : 128
         var postKey = LaunchKey(kernel: use1D ? 69 : 64, dtype: dtype, a: h, b: l, c: topK)
-        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0) | (parRank ? 4 : 0)
+        postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0) | (useVec2 ? 4 : 0)
         let makeLaunch: () -> MLXFast.MLXFastKernel.Launch = {
-            (use1D ? postMLPCapture1DKernel : postMLPCapture2DKernel).prepare(
-                template: [
-                    ("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l),
-                    ("RR", rr), ("WRITE_RT", writeRT),
-                ] + (use1D ? [("PAR_RANK", parRank)] as [(String, any KernelTemplateArg)] : []),
-                grid: ((h + tg - 1) / tg * tg, use1D ? 1 : l, 1),
+            var tmpl: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("H", h), ("TOPK", topK), ("ROWS", l),
+                ("RR", rr), ("WRITE_RT", writeRT),
+            ]
+            if use1D { tmpl.append(("TG", tg)); tmpl.append(("VEC", vec)) }
+            let threads = (h + vec - 1) / vec
+            return (use1D ? postMLPCapture1DKernel : postMLPCapture2DKernel).prepare(
+                template: tmpl,
+                grid: ((threads + tg - 1) / tg * tg, use1D ? 1 : l, 1),
                 threadGroup: (tg, 1, 1),
                 outputShapes: [[l, h], writeRT ? [l, h] : [1], [l, 3, 2 * h]],
                 outputDTypes: [dtype, dtype, dtype])
