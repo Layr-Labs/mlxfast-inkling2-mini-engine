@@ -610,6 +610,10 @@ extension Inkling2Kernels {
     /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
     nonisolated(unsafe) static var expertSc5MultiPairOpt: Int = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_SC5_OPT", default: 2)
+    /// NVFP4 packed scales: take the raw-scale fallback once per lane, before the K-loop, instead of
+    /// testing for it in every iteration (`DARKBLOOM_INKLING2_MOE_SC5_SPLIT`, default 1; 0 = in the loop).
+    nonisolated(unsafe) static var expertSc5Split: Bool = expertGroupKnob(
+        "DARKBLOOM_INKLING2_MOE_SC5_SPLIT", default: 1) != 0
     /// Multi-pair (`np == 2, 3`) compile-time decode + contiguous `uint4` load
     /// optimization for MXFP8 grouped GEMV (`DARKBLOOM_INKLING2_MOE_MXFP8_OPT`):
     /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
@@ -645,6 +649,7 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_NVFP4_SC5_UP_PF": 0 ... 2,
         "DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF": 0 ... 2,
         "DARKBLOOM_INKLING2_MOE_SC5_OPT": 0 ... 2,
+        "DARKBLOOM_INKLING2_MOE_SC5_SPLIT": 0 ... 1,
         "DARKBLOOM_INKLING2_MOE_MXFP8_OPT": 0 ... 2,
         "DARKBLOOM_INKLING2_MOE_GROUP_TG": 32 ... 128,
         "DARKBLOOM_INKLING2_MOE_UP_TG": 32 ... 128,
@@ -664,6 +669,138 @@ extension Inkling2Kernels {
         else { return fallback }
         return value
     }
+    /// `DARKBLOOM_INKLING2_DECODE_DEQ_FAST=0` keeps the original decode/verify expert GEMV
+    /// weight-pair extraction. On (default): the same half2 bit patterns with fewer integer ops
+    /// (NVFP4 byte 7 -> 6, J = 0/3 6 -> 5; MXFP8 byte pair 9 -> 7, ushort2 forms ~10-12 -> 7),
+    /// so every dequantized value, FMA and accumulation order is unchanged.
+    static let decodeDeqFast: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DECODE_DEQ_FAST"]?.lowercased()
+        let on = raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+        FileHandle.standardError.write(Data((on ? "deqd on\n" : "deqd off (env)\n").utf8))
+        return on
+    }()
+
+    /// Old and fast forms of the six pair decoders; one set is spliced into `expertsGemvHeader`.
+    struct DecodeDeqSource {
+        let e2m1Byte, e2m1ByteJ, mxfp8Pair, mxfp8PairJ, mxfp8PairJ16, mxfp8HalfPair: String
+    }
+    static let decodeDeqOld = DecodeDeqSource(
+        e2m1Byte: #"""
+            template <int J>
+            inline float2 ink2e_e2m1_byte(uint t) {
+                const uint b = (t >> (8 * J)) & 0xFFu;
+                const uint x = b * 0x00200200u;
+                const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        e2m1ByteJ: #"""
+            inline float2 ink2e_e2m1_byte_j(uint t, int j) {
+                const uint b = (t >> (8 * j)) & 0xFFu;
+                const uint x = b * 0x00200200u;
+                const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        mxfp8Pair: #"""
+            template <int J, int Q, typename WT>
+            inline float2 ink2e_mxfp8_pair(thread const ink2e_sb<WT, 2>& sb) {
+                constexpr int QVEC = Q / 2;
+                constexpr int QCOMP = (Q & 1) * 2 + (J / 2);
+                const uint w = ink2e_word<QCOMP>(sb.q[QVEC]);
+                const uint packed = (J & 1)
+                    ? (((w >> 16) & 0x00FFu) | ((w >> 8) & 0xFF0000u))
+                    : ((w & 0x00FFu) | ((w & 0xFF00u) << 8));
+                return ink2_e4m3_pair(packed);
+            }
+"""#,
+        mxfp8PairJ: #"""
+            template <typename WT>
+            inline float2 ink2e_mxfp8_pair_j(thread const ink2e_sb<WT, 2>& sb, int j, int q) {
+                const uint4 qv = (q < 2) ? sb.q[0] : sb.q[1];
+                const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
+                const uint packed = (j & 1)
+                    ? (((w >> 16) & 0x00FFu) | ((w >> 8) & 0xFF0000u))
+                    : ((w & 0x00FFu) | ((w & 0xFF00u) << 8));
+                return ink2_e4m3_pair(packed);
+            }
+"""#,
+        mxfp8PairJ16: #"""
+inline float2 ink2e_mxfp8_pair_j16(uint4 w0, uint4 w1, int j, int q) {
+    const uint4 qv = (q < 2) ? w0 : w1;
+    const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
+    const uchar4 b = as_type<uchar4>(w);
+    const ushort2 u = (j & 1) ? ushort2(b.z, b.w) : ushort2(b.x, b.y);
+    return float2(as_type<half2>(((u & 0x7Fu) << 7) | ((u & 0x80u) << 8)));
+}
+"""#,
+        mxfp8HalfPair: #"""
+inline float2 ink2e_mxfp8_half_pair(uint w, bool hi) {
+    const uchar4 b = as_type<uchar4>(w);
+    const ushort2 u = hi ? ushort2(b.z, b.w) : ushort2(b.x, b.y);
+    return float2(as_type<half2>(((u & 0x7Fu) << 7) | ((u & 0x80u) << 8)));
+}
+"""#)
+    /// Nibble/byte placed with its sign one bit below bit 15; adding 0x7000 (0x4000) per half
+    /// carries it into bit 15 (or sets bits the mask drops), replacing a separate sign
+    /// shift-and-mask. Halves never carry into each other (max 0x8E00 / 0xBF80).
+    static let decodeDeqFastSource = DecodeDeqSource(
+        e2m1Byte: #"""
+            template <int J>
+            inline float2 ink2e_e2m1_byte(uint t) {
+                const uint b = J == 3 ? (t >> 24) : ((t >> (8 * J)) & 0xFFu);
+                const uint x = b * 0x00200200u;
+                const uint h = ((x & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u;
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        e2m1ByteJ: #"""
+            inline float2 ink2e_e2m1_byte_j(uint t, int j) {
+                const uint b = (t >> (8 * j)) & 0xFFu;
+                const uint x = b * 0x00200200u;
+                const uint h = ((x & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u;
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        mxfp8Pair: #"""
+            template <int J, int Q, typename WT>
+            inline float2 ink2e_mxfp8_pair(thread const ink2e_sb<WT, 2>& sb) {
+                constexpr int QVEC = Q / 2;
+                constexpr int QCOMP = (Q & 1) * 2 + (J / 2);
+                const uint w = ink2e_word<QCOMP>(sb.q[QVEC]);
+                const uint b = (J & 1) ? (w >> 16) : (w & 0xFFFFu);
+                const uint h = ((((b << 7) | (b << 15)) & 0x7F807F80u) + 0x40004000u) & 0xBF80BF80u;
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        mxfp8PairJ: #"""
+            template <typename WT>
+            inline float2 ink2e_mxfp8_pair_j(thread const ink2e_sb<WT, 2>& sb, int j, int q) {
+                const uint4 qv = (q < 2) ? sb.q[0] : sb.q[1];
+                const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
+                const uint b = (j & 1) ? (w >> 16) : (w & 0xFFFFu);
+                const uint h = ((((b << 7) | (b << 15)) & 0x7F807F80u) + 0x40004000u) & 0xBF80BF80u;
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        mxfp8PairJ16: #"""
+inline float2 ink2e_mxfp8_pair_j16(uint4 w0, uint4 w1, int j, int q) {
+    const uint4 qv = (q < 2) ? w0 : w1;
+    const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
+    const uint b = (j & 1) ? (w >> 16) : (w & 0xFFFFu);
+    const uint h = ((((b << 7) | (b << 15)) & 0x7F807F80u) + 0x40004000u) & 0xBF80BF80u;
+    return float2(as_type<half2>(h));
+}
+"""#,
+        mxfp8HalfPair: #"""
+inline float2 ink2e_mxfp8_half_pair(uint w, bool hi) {
+    const uint b = hi ? (w >> 16) : (w & 0xFFFFu);
+    const uint h = ((((b << 7) | (b << 15)) & 0x7F807F80u) + 0x40004000u) & 0xBF80BF80u;
+    return float2(as_type<half2>(h));
+}
+"""#)
+    static var decodeDeqSource: DecodeDeqSource { decodeDeqFast ? decodeDeqFastSource : decodeDeqOld }
+
     /// Helpers of the version-2 one-row kernels. Each lane runs split-K chain
     /// `ks` (superblocks ks, ks + SK, ...) of R weight rows at once: one wide
     /// load per row and superblock, the 32 input values loaded and widened
@@ -845,13 +982,7 @@ extension Inkling2Kernels {
             // The two E2M1 nibbles of byte J of t (elements 2J and 2J + 1) as
             // FP32 times 2^-14 using one 32-bit multiply: x = (b<<21)|(b<<9)
             // places magnitudes at bits 9..11, 25..27 and signs at bits 12, 28.
-            template <int J>
-            inline float2 ink2e_e2m1_byte(uint t) {
-                const uint b = (t >> (8 * J)) & 0xFFu;
-                const uint x = b * 0x00200200u;
-                const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
-                return float2(as_type<half2>(h));
-            }
+            \(decodeDeqSource.e2m1Byte)
 
             // K-slot pair (J, Q) of one NVFP4 superblock for R rows against NB
             // input rows (xr: four raw words per input row): each weight pair is
@@ -909,16 +1040,7 @@ extension Inkling2Kernels {
 
             // Two E4M3 bytes for k-slot pair (J, Q) of one MXFP8 superblock as
             // FP32 times 2^-8 (ink2e_decode's values before the E8M0 block scale).
-            template <int J, int Q, typename WT>
-            inline float2 ink2e_mxfp8_pair(thread const ink2e_sb<WT, 2>& sb) {
-                constexpr int QVEC = Q / 2;
-                constexpr int QCOMP = (Q & 1) * 2 + (J / 2);
-                const uint w = ink2e_word<QCOMP>(sb.q[QVEC]);
-                const uint packed = (J & 1)
-                    ? (((w >> 16) & 0x00FFu) | ((w >> 8) & 0xFF0000u))
-                    : ((w & 0x00FFu) | ((w & 0xFF00u) << 8));
-                return ink2_e4m3_pair(packed);
-            }
+            \(decodeDeqSource.mxfp8Pair)
 
             // K-slot pair (J, Q) of one MXFP8 superblock for R rows against NB
             // input rows in registers: each weight pair decoded once.
@@ -970,22 +1092,9 @@ extension Inkling2Kernels {
 
             // Runtime-j E2M1 byte and MXFP8 pair decoders (bit-identical to the
             // compile-time-J forms above) for the compact multi-pair loop.
-            inline float2 ink2e_e2m1_byte_j(uint t, int j) {
-                const uint b = (t >> (8 * j)) & 0xFFu;
-                const uint x = b * 0x00200200u;
-                const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
-                return float2(as_type<half2>(h));
-            }
+            \(decodeDeqSource.e2m1ByteJ)
 
-            template <typename WT>
-            inline float2 ink2e_mxfp8_pair_j(thread const ink2e_sb<WT, 2>& sb, int j, int q) {
-                const uint4 qv = (q < 2) ? sb.q[0] : sb.q[1];
-                const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
-                const uint packed = (j & 1)
-                    ? (((w >> 16) & 0x00FFu) | ((w >> 8) & 0xFF0000u))
-                    : ((w & 0x00FFu) | ((w & 0xFF00u) << 8));
-                return ink2_e4m3_pair(packed);
-            }
+            \(decodeDeqSource.mxfp8PairJ)
 
             // Sub-block J of one 16-bit superblock dot product in k-slot order
             // (matches ink2_row_chain / ink2_mma_tile bit for bit).
@@ -1699,11 +1808,11 @@ extension Inkling2Kernels {
                 return r;
             }
 
-            template <int MODE>
+            template <int MODE, bool FIT>
             __attribute__((always_inline))
             inline float2 ink2e_sc5_f2(
                 ink2e_sc5_regs sc, const device uchar* srow, int s, uint it) {
-                if (__builtin_expect(sc.baseP1072 != 0u, 1)) {
+                if (FIT || __builtin_expect(sc.baseP1072 != 0u, 1)) {
                     uint pair;
                     if constexpr (MODE == 1) {
                         const uint w = (it < 3u) ? sc.sw0 : (it < 6u) ? sc.sw1 : sc.sw2;
@@ -1780,9 +1889,9 @@ extension Inkling2Kernels {
             // Bit-identical NVFP4 R=1 grouped GEMV loop using preloaded 5-bit scales.
             template <
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
-                int MPOPT, typename PL>
+                int MPOPT, bool FIT, typename PL>
             __attribute__((always_inline))
-            inline void ink2e_group_nvfp4_sc5_r1(
+            inline void ink2e_group_nvfp4_sc5_loop(
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
                 ink2e_sc5_regs sc, int ks, thread float* acc, int accStride) {
                 const device uint4* xb = (const device uint4*)x;
@@ -1807,7 +1916,7 @@ extension Inkling2Kernels {
                                 qw[PF1] = wq[ns];
                             }
                             a0 = ink2e_dot_nvfp4_u4_f2<T>(
-                                qw[0], ink2e_sc5_f2<MODE>(sc, srow, s, it), xp0 + s * 4, a0);
+                                qw[0], ink2e_sc5_f2<MODE, FIT>(sc, srow, s, it), xp0 + s * 4, a0);
                             #pragma unroll
                             for (int p = 0; p < PF1; p++) {
                                 qw[p] = qw[p + 1];
@@ -1817,7 +1926,7 @@ extension Inkling2Kernels {
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             a0 = ink2e_dot_nvfp4_u4_f2<T>(
-                                wq[s], ink2e_sc5_f2<MODE>(sc, srow, s, it), xp0 + s * 4, a0);
+                                wq[s], ink2e_sc5_f2<MODE, FIT>(sc, srow, s, it), xp0 + s * 4, a0);
                         }
                     }
                     acc[0] = a0;
@@ -1835,7 +1944,7 @@ extension Inkling2Kernels {
                             if constexpr (MPOPT == 2) {
                                 nwv = (s + SK < K / 32) ? wq[s + SK] : uint4(0);
                             }
-                            const float2 sab = ink2e_sc5_f2<MODE>(sc, srow, s, it);
+                            const float2 sab = ink2e_sc5_f2<MODE, FIT>(sc, srow, s, it);
                             const float sa = sab.x, sb_ = sab.y;
                             const device uint4* p0 = xb + o0 + s * 4;
                             const device uint4* p1 = xb + o1 + s * 4;
@@ -1853,7 +1962,7 @@ extension Inkling2Kernels {
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             const uint4 wv = wq[s];
-                            const float2 sab = ink2e_sc5_f2<MODE>(sc, srow, s, it);
+                            const float2 sab = ink2e_sc5_f2<MODE, FIT>(sc, srow, s, it);
                             const float sa = sab.x, sb_ = sab.y;
                             const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
                             #pragma clang loop unroll(disable)
@@ -1892,7 +2001,7 @@ extension Inkling2Kernels {
                                 if constexpr (MPOPT == 2) {
                                     nwv = (s + SK < K / 32) ? wq[s + SK] : uint4(0);
                                 }
-                                const float2 sab = ink2e_sc5_f2<MODE>(sc, srow, s, it);
+                                const float2 sab = ink2e_sc5_f2<MODE, FIT>(sc, srow, s, it);
                                 const float sa = sab.x, sb_ = sab.y;
                                 const device uint4* p0 = xb + o0 + s * 4;
                                 const device uint4* p1 = xb + o1 + s * 4;
@@ -1913,7 +2022,7 @@ extension Inkling2Kernels {
                             uint it = 0u;
                             for (int s = ks; s < K / 32; s += SK, it++) {
                                 const uint4 wv = wq[s];
-                                const float2 sab = ink2e_sc5_f2<MODE>(sc, srow, s, it);
+                                const float2 sab = ink2e_sc5_f2<MODE, FIT>(sc, srow, s, it);
                                 const float sa = sab.x, sb_ = sab.y;
                                 const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
                                 #pragma clang loop unroll(disable)
@@ -1945,7 +2054,7 @@ extension Inkling2Kernels {
                     uint it = 0u;
                     for (int s = ks; s < K / 32; s += SK, it++) {
                         const uint4 wv = wq[s];
-                        const float2 sab = ink2e_sc5_f2<MODE>(sc, srow, s, it);
+                        const float2 sab = ink2e_sc5_f2<MODE, FIT>(sc, srow, s, it);
                         const float sa = sab.x, sb_ = sab.y;
                         const uint q0 = wv.x, q1 = wv.y, q2 = wv.z, q3 = wv.w;
                         #pragma clang loop unroll(disable)
@@ -1965,6 +2074,41 @@ extension Inkling2Kernels {
                     acc[0] = a0; acc[accStride] = a1; acc[2 * accStride] = a2; acc[3 * accStride] = a3;
                 }
             }
+
+// SPLIT: one branch per lane before the K-loop. Lanes whose scales fit the 5-bit code run the loop
+// without the raw-scale fallback. The rare others add the same terms in the same order, one pair
+// at a time, from the raw scales.
+template <
+    typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
+    int MPOPT, bool SPLIT, typename PL>
+__attribute__((always_inline))
+inline void ink2e_group_nvfp4_sc5_r1(
+    const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
+    ink2e_sc5_regs sc, int ks, thread float* acc, int accStride) {
+    if constexpr (SPLIT) {
+        if (__builtin_expect(sc.baseP1072 == 0u, 0)) {
+            const device uint4* wq = (const device uint4*)row;
+            #pragma clang loop unroll(disable)
+            for (int p = 0; p < min(np, MAXP); p++) {
+                const device uint4* xp =
+                    (const device uint4*)x + (uint(list[p]) / uint(DIV)) * uint(K / 8);
+                float a = 0.0f;
+                #pragma clang loop unroll(disable)
+                for (int s = ks; s < K / 32; s += SK) {
+                    const uint s16 = uint(((const device ushort*)srow)[s]);
+                    const float2 sab = float2(
+                        ink2_e4m3_shifted(s16 & 0xFFu) * 4194304.0f,
+                        ink2_e4m3_shifted(s16 >> 8) * 4194304.0f);
+                    a = ink2e_dot_nvfp4_u4_f2<T>(wq[s], sab, xp + s * 4, a);
+                }
+                acc[p * accStride] = a;
+            }
+            return;
+        }
+    }
+    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, SPLIT>(
+        x, list, np, row, srow, sc, ks, acc, accStride);
+}
 
 // Preloaded 3-bit packed MXFP8 E8M0 scales (0 K-loop scale loads, -55.6% scale DRAM).
 struct ink2e_mxsc3_regs { uint sw, baseP8; };
@@ -1995,13 +2139,7 @@ inline float ink2e_mxsc3_scale(ink2e_mxsc3_regs sc, const device uchar* srow, in
 }
 
 __attribute__((always_inline))
-inline float2 ink2e_mxfp8_pair_j16(uint4 w0, uint4 w1, int j, int q) {
-    const uint4 qv = (q < 2) ? w0 : w1;
-    const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
-    const uchar4 b = as_type<uchar4>(w);
-    const ushort2 u = (j & 1) ? ushort2(b.z, b.w) : ushort2(b.x, b.y);
-    return float2(as_type<half2>(((u & 0x7Fu) << 7) | ((u & 0x80u) << 8)));
-}
+\(decodeDeqSource.mxfp8PairJ16)
 
 template <typename T>
 __attribute__((always_inline))
@@ -2042,11 +2180,7 @@ inline void ink2e_mxsc3_multi(
     for (int p = 0; p < NP; p++) acc[p * accStride] = a[p];
 }
 
-inline float2 ink2e_mxfp8_half_pair(uint w, bool hi) {
-    const uchar4 b = as_type<uchar4>(w);
-    const ushort2 u = hi ? ushort2(b.z, b.w) : ushort2(b.x, b.y);
-    return float2(as_type<half2>(((u & 0x7Fu) << 7) | ((u & 0x80u) << 8)));
-}
+\(decodeDeqSource.mxfp8HalfPair)
 
 template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF1, bool ALL_FIT, int MXOPT, typename PL>
 __attribute__((always_inline))
@@ -2414,7 +2548,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT, SPLIT>(
                     x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
                 #pragma unroll
@@ -2457,7 +2591,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, SPLIT>(
                     x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
                 #pragma unroll
@@ -3056,13 +3190,15 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let upKey = LaunchKey(
                     kernel: (isMx ? 80 : 78) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
-                        + 10_000 * mpOpt + (isMx && ps.allFit ? 100_000 : 0)
+                        + 10_000 * mpOpt + ((isMx ? ps.allFit : expertSc5Split) ? 100_000 : 0)
                         + 1_000_000 * upThreads,
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
                 let upLaunch = launches.launch(upKey) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf)]
-                        + (isMx ? [("ALL_FIT", ps.allFit), ("MXOPT", mpOpt)] : [("MPOPT", mpOpt)])
+                        + (isMx
+                            ? [("ALL_FIT", ps.allFit), ("MXOPT", mpOpt)]
+                            : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
                     return (isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel).prepare(
                         template: template(
                             gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
@@ -3108,13 +3244,15 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 let downKey = LaunchKey(
                     kernel: (isMx ? 81 : 79) + flags, dtype: x.dtype, weightType: down.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
-                        + 10_000 * mpOpt + (isMx && ps.allFit ? 100_000 : 0)
+                        + 10_000 * mpOpt + ((isMx ? ps.allFit : expertSc5Split) ? 100_000 : 0)
                         + 1_000_000 * downThreads,
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
                 let downLaunch = launches.launch(downKey) {
                     let extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf)]
-                        + (isMx ? [("ALL_FIT", ps.allFit), ("MXOPT", mpOpt)] : [("MPOPT", mpOpt)])
+                        + (isMx
+                            ? [("ALL_FIT", ps.allFit), ("MXOPT", mpOpt)]
+                            : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split)])
                     return (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel).prepare(
                         template: template(
                             down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,

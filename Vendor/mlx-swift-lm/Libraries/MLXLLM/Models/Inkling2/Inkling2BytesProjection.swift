@@ -1532,8 +1532,8 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
         header: transformedHeader)
 
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
-    /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`; `liveRows`-aware; 0 B spill
-    /// on `applegpu_g17s`, zero-copy strided `ap`, zero `coherent`/atomics/`seq_cst`).
+    /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3` with `DPF` pipelining; `liveRows`-aware;
+    /// zero-copy strided `ap`, zero `coherent`/atomics/`seq_cst`).
     fileprivate static let oProjPostAttnConvKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_oproj_post_attn_conv",
         inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows"],
@@ -1564,18 +1564,75 @@ if constexpr (NR == 3) {
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    #pragma clang loop unroll(disable)
-    for (int s = ks; s < NSB; s += SK) {
-        const uint sb0 = sbBase + uint(s) * 12u;
-        uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
-        uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
-        bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
-        const int k0 = s * 32 + sub * 8;
-        bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
-        s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
-        bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
-        bytes_decode_mma_4x_bf16(acc2, s0, c0, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
+    // DPF (DARKBLOOM_INKLING2_DECODE_DENSE_PF) only changes WHEN each read-only weight word is
+    // loaded. Every bytes_decode_mma_4x_bf16 call still gets the same (s, c, row, k0, ub, vb),
+    // in the same s order and the same acc0 -> acc1 -> acc2 order, and the cross-simdgroup
+    // reduction below is unchanged. The MMA sequence is therefore identical, so the output is bit-identical.
+    if constexpr (DPF == 1) {
+        // Full software pipeline, like the NR == 2 path: all three rows of superblock s + SK are
+        // loaded before superblock s is decoded.
+        if (ks < NSB) {
+            const uint sbInit = sbBase + uint(ks) * 12u;
+            uint2 s0 = *((const device uint2*)(packed + sbInit)); uint c0 = packed[sbInit + cOff];
+            uint2 s1 = *((const device uint2*)(packed + sbInit + sbDelta)); uint c1 = packed[sbInit + sbDelta + cOff];
+            uint2 s2 = *((const device uint2*)(packed + sbInit + 2u * sbDelta)); uint c2 = packed[sbInit + 2u * sbDelta + cOff];
+            #pragma clang loop unroll(disable)
+            for (int s = ks; s < NSB; s += SK) {
+                uint2 ns0 = uint2(0u), ns1 = uint2(0u), ns2 = uint2(0u); uint nc0 = 0u, nc1 = 0u, nc2 = 0u;
+                const int sn = s + SK;
+                if (sn < NSB) {
+                    const uint sbn = sbBase + uint(sn) * 12u;
+                    ns0 = *((const device uint2*)(packed + sbn)); nc0 = packed[sbn + cOff];
+                    ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
+                    ns2 = *((const device uint2*)(packed + sbn + 2u * sbDelta)); nc2 = packed[sbn + 2u * sbDelta + cOff];
+                }
+                bfloat4 ub, vb;
+                bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+                const int k0 = s * 32 + sub * 8;
+                bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
+                bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
+                bytes_decode_mma_4x_bf16(acc2, s2, c2, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
+                s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1; s2 = ns2; c2 = nc2;
+            }
+        }
+    } else if constexpr (DPF == 2) {
+        // Staggered pipeline with no extra live weight registers: each row's registers are
+        // reloaded for superblock s + SK right after that row's MMA for superblock s.
+        if (ks < NSB) {
+            uint sb0 = sbBase + uint(ks) * 12u;
+            uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
+            uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
+            uint2 s2 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); uint c2 = packed[sb0 + 2u * sbDelta + cOff];
+            #pragma clang loop unroll(disable)
+            for (int s = ks; s < NSB; s += SK) {
+                const bool more = s + SK < NSB;
+                const uint sbn = sb0 + uint(SK * 12);
+                bfloat4 ub, vb;
+                bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+                const int k0 = s * 32 + sub * 8;
+                bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
+                if (more) { s0 = *((const device uint2*)(packed + sbn)); c0 = packed[sbn + cOff]; }
+                bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
+                if (more) { s1 = *((const device uint2*)(packed + sbn + sbDelta)); c1 = packed[sbn + sbDelta + cOff]; }
+                bytes_decode_mma_4x_bf16(acc2, s2, c2, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
+                if (more) { s2 = *((const device uint2*)(packed + sbn + 2u * sbDelta)); c2 = packed[sbn + 2u * sbDelta + cOff]; }
+                sb0 = sbn;
+            }
+        }
+    } else {
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+            const uint sb0 = sbBase + uint(s) * 12u;
+            uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
+            uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
+            bfloat4 ub, vb;
+            bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+            const int k0 = s * 32 + sub * 8;
+            bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
+            s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
+            bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
+            bytes_decode_mma_4x_bf16(acc2, s0, c0, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
+        }
     }
     threadgroup float* mine = buf + ks * 192;
     simdgroup_store(acc0, mine, 8); simdgroup_store(acc1, mine + 64, 8); simdgroup_store(acc2, mine + 128, 8);
@@ -1622,15 +1679,19 @@ if (tid < 8 * NR) {
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
     const int L = LC > 0 ? LC : int(lp[0]);
+    const bool sib = (L == 3) && (lp[1] != 0.0f);
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
+    bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
     for (int r = 0; r < lr; r++) {
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         if (t == 0) {
             const int64_t eb = b * aps0 + int64_t(n) * aps2;
             h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
+        } else if (sib && t == 2) {
+            h0 = sh0; h1 = sh1; h2 = sh2;
         }
         const int at = baseAt + r;
         float v = buf[at];
@@ -1651,6 +1712,7 @@ if (tid < 8 * NR) {
             an[(base + 2) * N + n] = h3;
         }
         h0 = h1; h1 = h2; h2 = h3;
+        if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
     }
 }
 """,
@@ -1828,11 +1890,12 @@ public enum Inkling2BytesProjection {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// `DARKBLOOM_INKLING2_PREFILL_UNEMBED=0` disables 0-ULP lossless `k4` prefill `lm_head` GEMV.
+    /// `DARKBLOOM_INKLING2_PREFILL_UNEMBED=1` turns on #368's 0-ULP lossless `k4` prefill `lm_head`
+    /// GEMV. Default off = 1017714's prefill unembed.
     static let prefillUnembedEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_UNEMBED"]?
             .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }()
     @TaskLocal public static var override: Bool? = nil
     public static var active: Bool { override ?? enabled }
@@ -1856,6 +1919,18 @@ public enum Inkling2BytesProjection {
             (1 ... 3).contains(v)
         else { return 3 }
         return v
+    }()
+
+    /// Weight-load pipelining of the `NR = 3` coded `oProj` loop in `oProjPostAttnConv`
+    /// (`DARKBLOOM_INKLING2_DECODE_DENSE_PF`): `0` the unpipelined loop, `1` (default) loads all
+    /// three rows of superblock `s + SK` before decoding `s`, `2` reloads each row for `s + SK`
+    /// right after that row's MMA for `s`. Load timing only, so all three are bit-identical.
+    static let decodeDensePF: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DECODE_DENSE_PF"]?
+            .lowercased() ?? ""
+        if ["0", "false", "off", "no"].contains(raw) { return 0 }
+        if let v = Int(raw), (0 ... 2).contains(v) { return v }
+        return 0
     }()
 
     private static let lock = NSLock()
@@ -2299,6 +2374,7 @@ public enum Inkling2BytesProjection {
         let shuf = rows <= 4
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
+        let dpf = nr == 3 ? decodeDensePF : 0
         let flags =
             nr
             | (shuf ? 4 : 0)
@@ -2307,6 +2383,7 @@ public enum Inkling2BytesProjection {
             | (boundary ? 64 : 0)
             | (capture ? 128 : 0)
             | (tokens << 8)
+            | (dpf << 20)
         let key = LaunchKey(
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -2317,7 +2394,7 @@ public enum Inkling2BytesProjection {
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
                     ("LC", lc), ("RR", referenceRounding),
-                    ("BOUNDARY", boundary), ("CAP", capture),
+                    ("BOUNDARY", boundary), ("CAP", capture), ("DPF", dpf),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n], [outStateRows, 3, n]],
