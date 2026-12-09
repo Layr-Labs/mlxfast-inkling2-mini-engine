@@ -221,7 +221,7 @@ public enum Inkling2PagedAttention {
 
         init(
             rows: [Row], queries: Int, window: Int?, scale: Float,
-            workspace: FusedWorkspace?
+            workspace: FusedWorkspace?, siblingFlag: MLXArray? = nil
         ) {
             precondition(!rows.isEmpty && queries > 0, "a plan needs rows and queries")
             precondition((window ?? 1) > 0, "window must be positive")
@@ -241,11 +241,20 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                rowInfo = MLXArray(
-                    [
-                        Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
-                        Int32(windowTokens), scaleBits, Int32(mp), 1, 0,
-                    ], [1, 8])
+                if queries == 3, let sib = siblingFlag {
+                    let baseInfo = MLXArray(
+                        [
+                            Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
+                            Int32(windowTokens), scaleBits, Int32(mp), 1,
+                        ], [1, 7])
+                    rowInfo = concatenated([baseInfo, sib.asType(.int32).reshaped(1, 1)], axis: 1)
+                } else {
+                    rowInfo = MLXArray(
+                        [
+                            Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
+                            Int32(windowTokens), scaleBits, Int32(mp), 1, 0,
+                        ], [1, 8])
+                }
             } else {
                 var mp = 0
                 for row in rows {
@@ -271,8 +280,10 @@ public enum Inkling2PagedAttention {
             }
         }
 
-        public init(rows: [Row], queries: Int, window: Int?, scale: Float) {
-            self.init(rows: rows, queries: queries, window: window, scale: scale, workspace: nil)
+        public init(rows: [Row], queries: Int, window: Int?, scale: Float, siblingFlag: MLXArray? = nil) {
+            self.init(
+                rows: rows, queries: queries, window: window, scale: scale,
+                workspace: nil, siblingFlag: siblingFlag)
         }
     }
 

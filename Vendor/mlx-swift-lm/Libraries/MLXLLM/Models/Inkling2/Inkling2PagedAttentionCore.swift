@@ -279,6 +279,20 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                     workspaces[wsKey] = created
                     return (nil, created)
                 }
+            if queries == 3, let sib = Inkling2SiblingVerify.current {
+                let ws: Inkling2PagedAttention.FusedWorkspace = lock.withLockUnchecked {
+                    if let existing = workspaces[wsKey] { return existing }
+                    if workspaces.count >= Self.planCapacity {
+                        workspaces.removeAll(keepingCapacity: true)
+                    }
+                    let created = Inkling2PagedAttention.FusedWorkspace()
+                    workspaces[wsKey] = created
+                    return created
+                }
+                return Inkling2PagedAttention.Plan(
+                    rows: [.init(queryStart: r0.queryStart, base: r0.base, tableLength: r0.tableLength)],
+                    queries: queries, window: window, scale: scale, workspace: ws, siblingFlag: sib)
+            }
             if let hit { return hit }
             let made = Inkling2PagedAttention.Plan(
                 rows: [.init(queryStart: r0.queryStart, base: r0.base, tableLength: r0.tableLength)],
