@@ -1,3 +1,4 @@
+// Derived from submission 283c8ba1-2c6d-4357-a04c-80488a87713a's CBv2Contracts.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // CBv2Contracts.swift
 //
 // FROZEN INTEGRATION CONTRACT for the ContinuousBatchingV2 engine.
@@ -478,6 +479,9 @@ public protocol CBv2SequenceKV: AnyObject {
     /// Rollback the last `n` tokens (speculative rejection). Must scrub
     /// un-confirmed tail state so it can never be attended to.
     func rollback(_ n: Int)
+    /// Promote W=3 sibling branch 2 (physical slot `offset - 1`) into `offset - 2`
+    /// and retreat cursor by 1, preserving exact KV history when branch 2 wins.
+    func promoteSiblingBranch2()
 
     // MARK: Speculative (MTP) writes
 
@@ -532,6 +536,7 @@ extension CBv2SequenceKV {
     public var supportsSpeculativeWrites: Bool { false }
     /// Default: no-op (rows whose plain rollback is already value-exact).
     public func beginSpeculativeWrite() {}
+    public func promoteSiblingBranch2() { rollback(1) }
     /// Default: no-op.
     public func commitSpeculativeWrite() {}
 }

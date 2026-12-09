@@ -1,3 +1,4 @@
+// Derived from submission 186236d8-392a-4a22-b232-6f93f27f9899's Inkling2ProjectionFusion.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // Inkling 2 attention projection stage after the products, fused for prefill.
 // Reference: transformers PR 51050 `modeling_inkling2_loop.py` (Apache-2.0).
 import Foundation
@@ -18,9 +19,9 @@ enum Inkling2ProjectionFusion {
     }()
     static let prepAllTile = {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREPARE_ALL_BT"]
-            .flatMap(Int.init) ?? 32
+            .flatMap(Int.init) ?? 8
         // Q, relative state and sink work shares one token per lane.
-        return (1 ... 32).contains(value) ? value : 32
+        return (1 ... 32).contains(value) ? value : 8
     }()
     static let packedPrefillKVEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_KV"]?

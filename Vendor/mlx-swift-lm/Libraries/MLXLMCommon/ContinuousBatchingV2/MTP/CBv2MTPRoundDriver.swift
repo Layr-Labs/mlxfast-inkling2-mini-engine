@@ -1,3 +1,4 @@
+// Derived from submission 283c8ba1-2c6d-4357-a04c-80488a87713a's CBv2MTPRoundDriver.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // CBv2MTPRoundDriver.swift
 //
 // ContinuousBatchingV2 — MTP (speculative decoding) round state.
@@ -179,6 +180,8 @@ final class CBv2MTPRoundInFlight {
         var logprobs: CBv2Logprobs.Gathered? = nil
         /// True when prompt lookup bypassed the drafter forward for this round.
         var skippedDrafter = false
+        /// True when the acceptance packet ends with 1 trailing int32 sibling-root-fork flag.
+        var hasSiblingFlag = false
 
     }
 
