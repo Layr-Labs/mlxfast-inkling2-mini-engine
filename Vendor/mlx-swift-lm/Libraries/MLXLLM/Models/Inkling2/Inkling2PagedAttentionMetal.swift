@@ -1981,9 +1981,12 @@ enum Inkling2PagedAttentionMetal {
                     const uchar act = tg_page_act[pg_slot];
                     if (act == 0) continue;
                     const float corr = tg_corr[pg_slot * 8 + fc.y];
-                    const float ps = tg_ps[pg_slot * 8 + fc.y];
-                    half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
-                    half_l = fma(half_l, corr, ps);
+                    // Only d_blk 0 publishes half_m/half_l; skip the other simdgroups' redundant reads.
+                    if (DECATTN_ZS == 0 || d_blk == 0) {
+                        const float ps = tg_ps[pg_slot * 8 + fc.y];
+                        half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
+                        half_l = fma(half_l, corr, ps);
+                    }
                     const float4 pfv = *reinterpret_cast<threadgroup const float4*>(tg_pf + pg_slot * 128 + lane * 4);
                     ink2::frag pf0, pf1;
                     ink2::set_frag(pf0, pfv.x, pfv.y);
@@ -2955,9 +2958,12 @@ enum Inkling2PagedAttentionMetal {
                     const uchar act = tg_page_act[pg_slot];
                     if (act == 0) continue;
                     const float corr = tg_corr[pg_slot * 8 + fc.y];
-                    const float ps = tg_ps[pg_slot * 8 + fc.y];
-                    half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
-                    half_l = fma(half_l, corr, ps);
+                    // Only d_blk 0 publishes half_m/half_l; skip the other simdgroups' redundant reads.
+                    if (DECATTN_ZS == 0 || d_blk == 0) {
+                        const float ps = tg_ps[pg_slot * 8 + fc.y];
+                        half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
+                        half_l = fma(half_l, corr, ps);
+                    }
                     const float4 pfv = *reinterpret_cast<threadgroup const float4*>(tg_pf + pg_slot * 128 + lane * 4);
                     ink2::frag pf0, pf1;
                     ink2::set_frag(pf0, pfv.x, pfv.y);

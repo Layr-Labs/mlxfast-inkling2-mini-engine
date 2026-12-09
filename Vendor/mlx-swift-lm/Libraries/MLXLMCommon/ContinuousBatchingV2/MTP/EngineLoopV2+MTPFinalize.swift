@@ -2,10 +2,39 @@
 //
 // Finalize-time target-authoritative acceptance, streaming, and KV rollback.
 
+import Cmlx
 import Foundation
 import MLX
 
 extension EngineLoopV2 {
+    /// `DARKBLOOM_INKLING2_POLL_READBACK=0` restores the plain blocking read.
+    static let pollsAcceptancePacket: Bool = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POLL_READBACK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(value ?? "")
+    }()
+
+    /// Hard bound on the acceptance-packet poll, in seconds. Past it the
+    /// ordinary blocking read takes over (and reports any GPU error).
+    static let acceptancePollDeadlineSeconds = 0.25
+
+    /// Spins on the packet's completion event instead of sleeping in Metal's
+    /// blocking wait, so the engine thread wakes the instant the verify
+    /// finishes and stays on a clocked-up core. Touches no stream and
+    /// enqueues nothing; the `asArray` that follows returns immediately.
+    /// Only polls a packet whose graph was submitted at launch, and never
+    /// past the deadline, so a never-completing packet degrades to the
+    /// blocking read (an unbounded spin hung a closed track, 7258983c).
+    static func pollAcceptancePacket(_ packet: MLXArray, submitted: Bool) {
+        guard pollsAcceptancePacket, submitted else { return }
+        let deadline = DispatchTime.now().uptimeNanoseconds
+            &+ UInt64(acceptancePollDeadlineSeconds * 1_000_000_000)
+        var available = false
+        while _mlx_array_is_available(&available, packet.ctx) == 0, !available {
+            if DispatchTime.now().uptimeNanoseconds >= deadline { return }
+        }
+    }
+
     /// Runs before ordinary token finalization and any deferred request frees.
     /// Sample-token readback alone need not fence independent assistant roots
     /// submitted later. Only explicitly opted-in drafters pay this extra fence.
@@ -311,6 +340,8 @@ extension EngineLoopV2 {
         }
         guard
             completedNativeReadback({
+                Self.pollAcceptancePacket(
+                    verify.acceptancePacket, submitted: round.acceptancePacketSubmitted)
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2CoreInstrumentation.recordHostSync()
                 if mtp.usesMarginalPolicy {
@@ -333,6 +364,9 @@ extension EngineLoopV2 {
                 }
             })
         else { return false }
+        // The acceptance packet is read back: the host phase (finalize and the
+        // next round's graph build) starts now, on a performance core.
+        engineWorkInterval.hostWorkBegan()
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
                 "v2.mtp.acceptance.readback", seconds: CFAbsoluteTimeGetCurrent() - acceptanceStart)

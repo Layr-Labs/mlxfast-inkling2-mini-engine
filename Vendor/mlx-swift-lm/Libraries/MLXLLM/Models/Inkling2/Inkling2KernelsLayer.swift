@@ -1142,7 +1142,7 @@ extension Inkling2Kernels {
     /// the row mix for `r`, keeps `gsel`'s gate input in threadgroup memory,
     /// and computes `OUTS` down outputs with `SK` lanes each (exact split-GEMV
     /// bits). Threadgroup `grid.x == 0` writes `hg` (and `res`/`an`).
-    private static func mixDownKernel(convolved: Bool) -> MLXFast.MLXFastKernel {
+    private static func mixDownKernel(convolved: Bool, coded: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = ["hg", "dn"] + (convolved ? ["res", "an"] : [])
         var head = replacingOnce(
@@ -1169,7 +1169,7 @@ extension Inkling2Kernels {
             "if (writer) {\n                res[size_t(r) * H + e] = v;\n            }")
         conv = replacingOnce(
             conv, "if (CAP || t == L - 1) {", "if (writer && (CAP || t == L - 1)) {")
-        let mmaFastPath = """
+        var mmaFastPath = """
 if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>) {
     constexpr int TILES = OUTS / 8, NITER = MMA_DOWN ? ((KD / 32) / SK) : 1;
     constexpr int PF = (OUTS == 8 && NITER >= 6) ? 6 : (NITER < 3 ? NITER : 3);
@@ -1320,6 +1320,67 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
     return;
 }
 """
+        if coded {
+            // Lossless coded down banks (`Inkling2BytesRows.packed`, 48-byte superblocks of 32 weights): each lane
+            // loads 12 bytes instead of 16 and rebuilds the same 8 BF16 weights (the `uint4` the raw load returns)
+            // with the GPU-verified `bytes_k4_decode8_u4`; the MMAs, their order and the reductions are unchanged.
+            mmaFastPath = replacingOnce(
+                mmaFastPath,
+                """
+    const device DWT* dw = gsel == 0 ? dw0 : gsel == 1 ? dw1 : dw2;
+    const device uint4* wp = isMMA ? (const device uint4*)(dw + size_t(nbLocal + tileI * 8 + fm) * KD + sub * 8) : nullptr;
+
+""",
+                """
+    const uint cRow = uint(nb0 + tileI * 8 + fm);
+    const uint cBase = cRow * uint((KD / 32) * 12) + uint(sub * 2), cOff = 8u - uint(sub);
+
+""")
+            mmaFastPath = replacingOnce(
+                mmaFastPath,
+                """
+    uint4 wb[PF];
+    if (isMMA) {
+        #pragma unroll
+        for (int p = 0; p < PF; p++) wb[p] = wp[(ks + p * SK) * 4];
+    }
+""",
+                """
+    uint2 wbs[PF];
+    uint wbc[PF];
+    if (isMMA) {
+        #pragma unroll
+        for (int p = 0; p < PF; p++) {
+            const uint sb = cBase + uint(ks + p * SK) * 12u;
+            wbs[p] = *((const device uint2*)(cpk + sb));
+            wbc[p] = cpk[sb + cOff];
+        }
+    }
+""")
+            mmaFastPath = replacingOnce(
+                mmaFastPath,
+                """
+                const uint4 cur = wb[p];
+                if (i + PF < NITER) wb[p] = wp[(ks + (i + PF) * SK) * 4];
+                const int s = ks + i * SK;
+""",
+                """
+                const uint2 cs = wbs[p];
+                const uint cc = wbc[p];
+                if (i + PF < NITER) {
+                    const uint sbn = cBase + uint(ks + (i + PF) * SK) * 12u;
+                    wbs[p] = *((const device uint2*)(cpk + sbn));
+                    wbc[p] = cpk[sbn + cOff];
+                }
+                const int s = ks + i * SK;
+                uint4 cur;
+                if (__builtin_expect(!simd_any(bytes_escape_mask(cc) != 0u), 1)) {
+                    cur = bytes_k4_decode8_fast_u4(cs, cc, uint(BASE));
+                } else {
+                    cur = bytes_k4_decode8_u4(cs, cc, cesc, coffs, cRow, s * 32 + sub * 8, uint(BASE));
+                }
+""")
+        }
         let body = """
 const int tgi = int(threadgroup_position_in_grid.x), gsel = (tgi * OUTS) / RANK, qsel = NQ == 3 ? gsel : 0;
 if (writer) {
@@ -1388,20 +1449,30 @@ if (tid < OUTS * SK) {
             }
             """
         return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")",
+            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")\(coded ? "_coded" : "")",
             inputNames: partialInputs + [
                 "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
-                "dw0", "dw1", "dw2",
+                coded ? "cpk" : "dw0", coded ? "cesc" : "dw1", coded ? "coffs" : "dw2",
             ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
             outputNames: outputs,
-            source: head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mmaFastPath + "\n" + mixBody + "\n" + body,
-            header: rowHeader + stagedLoaderHeader + mmaHelper,
+            source: head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mmaFastPath + "\n" + mixBody
+                + (coded ? "" : "\n" + body),
+            header: rowHeader + stagedLoaderHeader + mmaHelper + (coded ? Inkling2BytesRows.codecHelpers : ""),
             ensureRowContiguous: !convolved)
     }
 
     private static let mixDownKernels = [
         mixDownKernel(convolved: false), mixDownKernel(convolved: true),
     ]
+    private static let mixDownCodedKernels = [
+        mixDownKernel(convolved: false, coded: true), mixDownKernel(convolved: true, coded: true),
+    ]
+
+    /// `DARKBLOOM_INKLING2_CODED_CTRL=0` keeps the raw BF16 message-gate down weights in `rowMixDown`;
+    /// the default reads the lossless coded banks `Inkling2BytesProjection.warm` already builds for them
+    /// (75 % of the bytes, identical decoded weights, same MMAs and reductions).
+    static let codedControllersEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CODED_CTRL"] != "0"
 
     /// Down-projection outputs per threadgroup of the fused mix + down
     /// (`DARKBLOOM_INKLING2_MIXDOWN_OUTS`: 4, 8, 16 or 32; default adaptive
@@ -1462,7 +1533,19 @@ if (tid < OUTS * SK) {
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
         key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0)
-        let kernel = mixDownKernels[convolved == nil ? 0 : 1]
+        // Coded down banks: only the MMA path (BF16 weights and operands, K % 32 == 0) and only when
+        // `warm()` can already have built the bank (same size guard as its candidates).
+        var codedBank: Inkling2BytesRows?
+        if codedControllersEnabled, mmaDown, dwType == .bfloat16, gateInputType == .bfloat16, opt == .bfloat16,
+            Inkling2BytesProjection.active, narrowOperands, (2 * hidden) % 32 == 0,
+            nn * rank * 2 * hidden >= Inkling2BytesProjection.minimumSegmentedElements
+        {
+            let dws = preValidatedDown.map { Array($0.downs3.prefix(nn)) } ?? gates.map(\.down)
+            codedBank = Inkling2BytesProjection.codedBank(dws)
+            if let b = codedBank, b.rows != nn * rank || b.columns != 2 * hidden { codedBank = nil }
+        }
+        if let b = codedBank { key.f += 200_000; key.e += b.base * 10_000_000 }
+        let kernel = codedBank != nil ? mixDownCodedKernels[convolved == nil ? 0 : 1] : mixDownKernels[convolved == nil ? 0 : 1]
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
@@ -1470,6 +1553,7 @@ if (tid < OUTS * SK) {
                 ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt), ("DOT", downType),
                 ("MMA_DOWN", mmaDown),
             ]
+            if let b = codedBank { t.append(("BASE", b.base)) }
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
             let outShapes = [[nn, rows, hidden], [rows, nn * rank]] + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
@@ -1482,7 +1566,8 @@ if (tid < OUTS * SK) {
         inp.reserveCapacity(convolved == nil ? 17 : 21)
         for i in 0 ..< 6 { inp.append(i < blocks.count ? blocks[i] : dT) }
         inp += [queries ?? layerConstants.dummy(.float32), norms[0], norms[min(1, ln)], norms[min(2, ln)], messages, epsParams ?? layerConstants.param(eps)]
-        inp += preValidatedDown?.downs3 ?? [gates[0].down, gates[min(1, ln)].down, gates[min(2, ln)].down]
+        if let b = codedBank { inp += [b.packed, b.escapes, b.rowOffsets] }
+        else { inp += preValidatedDown?.downs3 ?? [gates[0].down, gates[min(1, ln)].down, gates[min(2, ln)].down] }
         if let c = convolved { inp.append(tokensParams ?? layerConstants.tokenCount(c.tokens)) }
         inp.append(liveRowsScalar(allowSkip: rows > 1))
         return launch(inp)

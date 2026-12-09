@@ -112,6 +112,12 @@ struct CBv2MTPCarryObservationForTesting {
 /// rows at the step's one host-sync boundary.
 final class CBv2MTPRoundInFlight {
 
+    /// Set by the launch once `asyncEval` has submitted (committed) this
+    /// round's graph, acceptance packet included. Finalize polls the packet's
+    /// completion only when this is true: a packet nothing was ever
+    /// submitted for would never become available.
+    var acceptancePacketSubmitted = false
+
     struct VerifyRow {
         let id: CBv2RequestID
         /// Storage-owning sequence states at launch, for finalize-time

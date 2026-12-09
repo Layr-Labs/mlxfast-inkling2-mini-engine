@@ -664,6 +664,138 @@ extension Inkling2Kernels {
         else { return fallback }
         return value
     }
+    /// `DARKBLOOM_INKLING2_DECODE_DEQ_FAST=0` keeps the original decode/verify expert GEMV
+    /// weight-pair extraction. On (default): the same half2 bit patterns with fewer integer ops
+    /// (NVFP4 byte 7 -> 6, J = 0/3 6 -> 5; MXFP8 byte pair 9 -> 7, ushort2 forms ~10-12 -> 7),
+    /// so every dequantized value, FMA and accumulation order is unchanged.
+    static let decodeDeqFast: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DECODE_DEQ_FAST"]?.lowercased()
+        let on = raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+        FileHandle.standardError.write(Data((on ? "deqd on\n" : "deqd off (env)\n").utf8))
+        return on
+    }()
+
+    /// Old and fast forms of the six pair decoders; one set is spliced into `expertsGemvHeader`.
+    struct DecodeDeqSource {
+        let e2m1Byte, e2m1ByteJ, mxfp8Pair, mxfp8PairJ, mxfp8PairJ16, mxfp8HalfPair: String
+    }
+    static let decodeDeqOld = DecodeDeqSource(
+        e2m1Byte: #"""
+            template <int J>
+            inline float2 ink2e_e2m1_byte(uint t) {
+                const uint b = (t >> (8 * J)) & 0xFFu;
+                const uint x = b * 0x00200200u;
+                const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        e2m1ByteJ: #"""
+            inline float2 ink2e_e2m1_byte_j(uint t, int j) {
+                const uint b = (t >> (8 * j)) & 0xFFu;
+                const uint x = b * 0x00200200u;
+                const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        mxfp8Pair: #"""
+            template <int J, int Q, typename WT>
+            inline float2 ink2e_mxfp8_pair(thread const ink2e_sb<WT, 2>& sb) {
+                constexpr int QVEC = Q / 2;
+                constexpr int QCOMP = (Q & 1) * 2 + (J / 2);
+                const uint w = ink2e_word<QCOMP>(sb.q[QVEC]);
+                const uint packed = (J & 1)
+                    ? (((w >> 16) & 0x00FFu) | ((w >> 8) & 0xFF0000u))
+                    : ((w & 0x00FFu) | ((w & 0xFF00u) << 8));
+                return ink2_e4m3_pair(packed);
+            }
+"""#,
+        mxfp8PairJ: #"""
+            template <typename WT>
+            inline float2 ink2e_mxfp8_pair_j(thread const ink2e_sb<WT, 2>& sb, int j, int q) {
+                const uint4 qv = (q < 2) ? sb.q[0] : sb.q[1];
+                const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
+                const uint packed = (j & 1)
+                    ? (((w >> 16) & 0x00FFu) | ((w >> 8) & 0xFF0000u))
+                    : ((w & 0x00FFu) | ((w & 0xFF00u) << 8));
+                return ink2_e4m3_pair(packed);
+            }
+"""#,
+        mxfp8PairJ16: #"""
+inline float2 ink2e_mxfp8_pair_j16(uint4 w0, uint4 w1, int j, int q) {
+    const uint4 qv = (q < 2) ? w0 : w1;
+    const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
+    const uchar4 b = as_type<uchar4>(w);
+    const ushort2 u = (j & 1) ? ushort2(b.z, b.w) : ushort2(b.x, b.y);
+    return float2(as_type<half2>(((u & 0x7Fu) << 7) | ((u & 0x80u) << 8)));
+}
+"""#,
+        mxfp8HalfPair: #"""
+inline float2 ink2e_mxfp8_half_pair(uint w, bool hi) {
+    const uchar4 b = as_type<uchar4>(w);
+    const ushort2 u = hi ? ushort2(b.z, b.w) : ushort2(b.x, b.y);
+    return float2(as_type<half2>(((u & 0x7Fu) << 7) | ((u & 0x80u) << 8)));
+}
+"""#)
+    /// Nibble/byte placed with its sign one bit below bit 15; adding 0x7000 (0x4000) per half
+    /// carries it into bit 15 (or sets bits the mask drops), replacing a separate sign
+    /// shift-and-mask. Halves never carry into each other (max 0x8E00 / 0xBF80).
+    static let decodeDeqFastSource = DecodeDeqSource(
+        e2m1Byte: #"""
+            template <int J>
+            inline float2 ink2e_e2m1_byte(uint t) {
+                const uint b = J == 3 ? (t >> 24) : ((t >> (8 * J)) & 0xFFu);
+                const uint x = b * 0x00200200u;
+                const uint h = ((x & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u;
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        e2m1ByteJ: #"""
+            inline float2 ink2e_e2m1_byte_j(uint t, int j) {
+                const uint b = (t >> (8 * j)) & 0xFFu;
+                const uint x = b * 0x00200200u;
+                const uint h = ((x & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u;
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        mxfp8Pair: #"""
+            template <int J, int Q, typename WT>
+            inline float2 ink2e_mxfp8_pair(thread const ink2e_sb<WT, 2>& sb) {
+                constexpr int QVEC = Q / 2;
+                constexpr int QCOMP = (Q & 1) * 2 + (J / 2);
+                const uint w = ink2e_word<QCOMP>(sb.q[QVEC]);
+                const uint b = (J & 1) ? (w >> 16) : (w & 0xFFFFu);
+                const uint h = ((((b << 7) | (b << 15)) & 0x7F807F80u) + 0x40004000u) & 0xBF80BF80u;
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        mxfp8PairJ: #"""
+            template <typename WT>
+            inline float2 ink2e_mxfp8_pair_j(thread const ink2e_sb<WT, 2>& sb, int j, int q) {
+                const uint4 qv = (q < 2) ? sb.q[0] : sb.q[1];
+                const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
+                const uint b = (j & 1) ? (w >> 16) : (w & 0xFFFFu);
+                const uint h = ((((b << 7) | (b << 15)) & 0x7F807F80u) + 0x40004000u) & 0xBF80BF80u;
+                return float2(as_type<half2>(h));
+            }
+"""#,
+        mxfp8PairJ16: #"""
+inline float2 ink2e_mxfp8_pair_j16(uint4 w0, uint4 w1, int j, int q) {
+    const uint4 qv = (q < 2) ? w0 : w1;
+    const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
+    const uint b = (j & 1) ? (w >> 16) : (w & 0xFFFFu);
+    const uint h = ((((b << 7) | (b << 15)) & 0x7F807F80u) + 0x40004000u) & 0xBF80BF80u;
+    return float2(as_type<half2>(h));
+}
+"""#,
+        mxfp8HalfPair: #"""
+inline float2 ink2e_mxfp8_half_pair(uint w, bool hi) {
+    const uint b = hi ? (w >> 16) : (w & 0xFFFFu);
+    const uint h = ((((b << 7) | (b << 15)) & 0x7F807F80u) + 0x40004000u) & 0xBF80BF80u;
+    return float2(as_type<half2>(h));
+}
+"""#)
+    static var decodeDeqSource: DecodeDeqSource { decodeDeqFast ? decodeDeqFastSource : decodeDeqOld }
+
     /// Helpers of the version-2 one-row kernels. Each lane runs split-K chain
     /// `ks` (superblocks ks, ks + SK, ...) of R weight rows at once: one wide
     /// load per row and superblock, the 32 input values loaded and widened
@@ -845,13 +977,7 @@ extension Inkling2Kernels {
             // The two E2M1 nibbles of byte J of t (elements 2J and 2J + 1) as
             // FP32 times 2^-14 using one 32-bit multiply: x = (b<<21)|(b<<9)
             // places magnitudes at bits 9..11, 25..27 and signs at bits 12, 28.
-            template <int J>
-            inline float2 ink2e_e2m1_byte(uint t) {
-                const uint b = (t >> (8 * J)) & 0xFFu;
-                const uint x = b * 0x00200200u;
-                const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
-                return float2(as_type<half2>(h));
-            }
+            \(decodeDeqSource.e2m1Byte)
 
             // K-slot pair (J, Q) of one NVFP4 superblock for R rows against NB
             // input rows (xr: four raw words per input row): each weight pair is
@@ -909,16 +1035,7 @@ extension Inkling2Kernels {
 
             // Two E4M3 bytes for k-slot pair (J, Q) of one MXFP8 superblock as
             // FP32 times 2^-8 (ink2e_decode's values before the E8M0 block scale).
-            template <int J, int Q, typename WT>
-            inline float2 ink2e_mxfp8_pair(thread const ink2e_sb<WT, 2>& sb) {
-                constexpr int QVEC = Q / 2;
-                constexpr int QCOMP = (Q & 1) * 2 + (J / 2);
-                const uint w = ink2e_word<QCOMP>(sb.q[QVEC]);
-                const uint packed = (J & 1)
-                    ? (((w >> 16) & 0x00FFu) | ((w >> 8) & 0xFF0000u))
-                    : ((w & 0x00FFu) | ((w & 0xFF00u) << 8));
-                return ink2_e4m3_pair(packed);
-            }
+            \(decodeDeqSource.mxfp8Pair)
 
             // K-slot pair (J, Q) of one MXFP8 superblock for R rows against NB
             // input rows in registers: each weight pair decoded once.
@@ -970,22 +1087,9 @@ extension Inkling2Kernels {
 
             // Runtime-j E2M1 byte and MXFP8 pair decoders (bit-identical to the
             // compile-time-J forms above) for the compact multi-pair loop.
-            inline float2 ink2e_e2m1_byte_j(uint t, int j) {
-                const uint b = (t >> (8 * j)) & 0xFFu;
-                const uint x = b * 0x00200200u;
-                const uint h = (x & 0x0E000E00u) | ((x << 3) & 0x80008000u);
-                return float2(as_type<half2>(h));
-            }
+            \(decodeDeqSource.e2m1ByteJ)
 
-            template <typename WT>
-            inline float2 ink2e_mxfp8_pair_j(thread const ink2e_sb<WT, 2>& sb, int j, int q) {
-                const uint4 qv = (q < 2) ? sb.q[0] : sb.q[1];
-                const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
-                const uint packed = (j & 1)
-                    ? (((w >> 16) & 0x00FFu) | ((w >> 8) & 0xFF0000u))
-                    : ((w & 0x00FFu) | ((w & 0xFF00u) << 8));
-                return ink2_e4m3_pair(packed);
-            }
+            \(decodeDeqSource.mxfp8PairJ)
 
             // Sub-block J of one 16-bit superblock dot product in k-slot order
             // (matches ink2_row_chain / ink2_mma_tile bit for bit).
@@ -2031,13 +2135,7 @@ inline float ink2e_mxsc3_scale(ink2e_mxsc3_regs sc, const device uchar* srow, in
 }
 
 __attribute__((always_inline))
-inline float2 ink2e_mxfp8_pair_j16(uint4 w0, uint4 w1, int j, int q) {
-    const uint4 qv = (q < 2) ? w0 : w1;
-    const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
-    const uchar4 b = as_type<uchar4>(w);
-    const ushort2 u = (j & 1) ? ushort2(b.z, b.w) : ushort2(b.x, b.y);
-    return float2(as_type<half2>(((u & 0x7Fu) << 7) | ((u & 0x80u) << 8)));
-}
+\(decodeDeqSource.mxfp8PairJ16)
 
 template <typename T>
 __attribute__((always_inline))
@@ -2078,11 +2176,7 @@ inline void ink2e_mxsc3_multi(
     for (int p = 0; p < NP; p++) acc[p * accStride] = a[p];
 }
 
-inline float2 ink2e_mxfp8_half_pair(uint w, bool hi) {
-    const uchar4 b = as_type<uchar4>(w);
-    const ushort2 u = hi ? ushort2(b.z, b.w) : ushort2(b.x, b.y);
-    return float2(as_type<half2>(((u & 0x7Fu) << 7) | ((u & 0x80u) << 8)));
-}
+\(decodeDeqSource.mxfp8HalfPair)
 
 template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF1, bool ALL_FIT, int MXOPT, typename PL>
 __attribute__((always_inline))
@@ -2900,6 +2994,8 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 gateUp: gateUp, down: down)
         else { return nil }
         let (rows, hidden) = (x.dim(0), x.dim(1))
+        // Load-time autotuned geometry of this row count (the env-knob incumbent when off).
+        let tune = Inkling2ExpertAutotune.tune(rows: rows)
         let topK = indices.dim(1)
         let experts = gateUp.experts
         let intermediate = gateUp.outputs / 2
@@ -2927,8 +3023,8 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         }
         func sharedForm(for bank: Inkling2ExpertWeights) -> Int {
             guard bank.format == .mxfp8, blockForm == 2 else { return blockForm }
-            if expertMxfp8MultiPairOpt == 2 { return 6 }
-            if expertMxfp8MultiPairOpt == 1 { return 5 }
+            if tune.mxOpt == 2 { return 6 }
+            if tune.mxOpt == 1 { return 5 }
             return blockForm
         }
         func template(_ bank: Inkling2ExpertWeights, n: Int, k: Int, pf: Int, shared: Bool = false)
@@ -2956,8 +3052,8 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         let oneRow = rows == 1 && upOperand != .float32 && downOperand != .float32
         let gemvUp = oneRow && gemvSite("up")
         let gemvDown = oneRow && gemvSite("down")
-        let rd = expertDownRowsPerLane
-        let gemv2Down = expertGemvVersion == 2 && (rd == 1 || rd == 2) && hidden % rd == 0
+        let rd = tune.rd
+        let gemv2Down = tune.version == 2 && (rd == 1 || rd == 2) && hidden % rd == 0
         func gemvDownProjection(_ activated: MLXArray) -> MLXArray {
             if gemv2Down {
                 let downKey = LaunchKey(
@@ -2989,8 +3085,8 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             return downLaunch([activated, idx] + inputs(down))[0]
         }
         var gemvActivated: MLXArray?
-        let ru = expertUpRowsPerLane == 1 && 2 * expertSK(hidden) <= 32 ? 1 : 2
-        if gemvUp, expertGemvVersion == 2 {
+        let ru = tune.ru == 1 && 2 * expertSK(hidden) <= 32 ? 1 : 2
+        if gemvUp, tune.version == 2 {
             let upKey = LaunchKey(
                 kernel: 50 + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                 a: gateUp.formatCode + 10 * ru, b: gateUp.outputs, c: hidden, d: experts,
@@ -3036,7 +3132,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         if expertGroupGemv, rows >= 2, rows <= groupRows, block > 0 || pairs <= pairsPerChunk,
             upOperand != .float32, downOperand != .float32, gemvSite("up"), gemvSite("down")
         {
-            let gru = expertGroupUpRowsPerLane == 1 && 2 * expertSK(hidden) <= 32 ? 1 : 2
+            let gru = tune.gru == 1 && 2 * expertSK(hidden) <= 32 ? 1 : 2
             // Work items: gathered in every threadgroup, or once by the `plan` launch.
             let groupPlanned = expertGroupPlanned
             // Items of `tileAt` pairs or more as MMA tiles (threadgroups of eight simdgroups).
@@ -3048,8 +3144,8 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 ? min(expertGroupTileAt, 99) : 0
             // 64-thread (2-simdgroup) default TGs for zero-TG-memory planned grouped GEMVs;
             // overrideable via DARKBLOOM_INKLING2_MOE_GROUP_TG (32, 64, 128).
-            let upThreads = (tileAt > 0 || !groupPlanned) ? 256 : expertGroupUpThreads
-            let downThreads = (tileAt > 0 || !groupPlanned) ? 256 : expertGroupDownThreads
+            let upThreads = (tileAt > 0 || !groupPlanned) ? 256 : tune.upThreads
+            let downThreads = (tileAt > 0 || !groupPlanned) ? 256 : tune.downThreads
             let upPerTile = upThreads / expertSK(hidden) / (3 - gru)
             let downPerTile = downThreads / expertSK(intermediate)
             let maxPairs =
@@ -3087,8 +3183,8 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             let activated: MLXArray
             if let ps = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true) {
                 let isMx = ps.mode >= 4
-                let pf = isMx ? expertMxSc3UpPrefetch : expertSc5UpPrefetch
-                let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
+                let pf = isMx ? tune.mxUpPF : tune.sc5UpPF
+                let mpOpt = isMx ? tune.mxOpt : tune.sc5Opt
                 let upKey = LaunchKey(
                     kernel: (isMx ? 80 : 78) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf
@@ -3139,8 +3235,8 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             }
             if let ps = packedScaleBank(down, n: hidden, k: intermediate, needGru1: false) {
                 let isMx = ps.mode >= 4
-                let pf = isMx ? expertMxSc3DownPrefetch : expertSc5DownPrefetch
-                let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
+                let pf = isMx ? tune.mxDownPF : tune.sc5DownPF
+                let mpOpt = isMx ? tune.mxOpt : tune.sc5Opt
                 let downKey = LaunchKey(
                     kernel: (isMx ? 81 : 79) + flags, dtype: x.dtype, weightType: down.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf

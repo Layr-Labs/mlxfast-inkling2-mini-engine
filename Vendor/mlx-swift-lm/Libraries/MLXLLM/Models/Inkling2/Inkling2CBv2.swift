@@ -703,10 +703,10 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     }
 
     static let prefillCommandBufferOperationsKey = "DARKBLOOM_INKLING2_PREFILL_CB_OPS"
-    static let prefillCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey], let v = Int(raw) else { return nil }
-        return v > 0 ? v : nil
-    }()
+    /// Unset: 400 operations per command buffer (the `Inkling2TextModel` default; nil here used to reset the
+    /// limits to MLX's defaults inside `flushEarly` and the CBv2 prefill wrapper). `0` or less keeps MLX's defaults.
+    static let prefillCommandBufferOperations: Int? = commandBufferOperations(
+        ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey])
 
     static var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
         prefillCommandBufferOperations.map { GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20) }

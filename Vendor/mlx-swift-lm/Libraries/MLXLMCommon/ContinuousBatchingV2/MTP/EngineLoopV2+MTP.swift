@@ -141,6 +141,7 @@ extension EngineLoopV2 {
                 asyncEval(evaluationTargets)
                 try fault.check()
             }
+            step.mtpRound?.acceptancePacketSubmitted = true
             evaluationTargets.removeAll(keepingCapacity: false)
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(
