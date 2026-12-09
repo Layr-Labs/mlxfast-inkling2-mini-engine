@@ -256,7 +256,7 @@ extension EngineLoopV2 {
                         start: rec.numComputedTokens, count: 1 + extK)) ?? true,
                 let proposal = Self.mtpPromptLookup(
                     rec.tokens, carry: carry.token, minK: depth, maxK: extK,
-                    requestID: rec.id.raw)
+                    requestID: rec.id.raw, promptCount: rec.request.promptTokens.count)
             {
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,

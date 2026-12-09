@@ -791,6 +791,10 @@ extension EngineLoopV2 {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// A short match in earlier generated text can repeat a phrase with a different continuation.
+    static let mtpPreferDrafterForShortGeneratedMatches =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SHORT_GENERATED_DRAFTER"] != "0"
+
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
@@ -846,7 +850,7 @@ extension EngineLoopV2 {
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
-        requestID: UInt64? = nil
+        requestID: UInt64? = nil, promptCount: Int? = nil
     ) -> [Int]? {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
@@ -885,7 +889,13 @@ extension EngineLoopV2 {
                             }
                         }
                         if ok {
-                            let avail = end - (start + n)
+                            let continuation = start + n
+                            if minK == 2, n < 8, Self.mtpPreferDrafterForShortGeneratedMatches,
+                                let promptCount, continuation >= promptCount
+                            {
+                                return nil
+                            }
+                            let avail = end - continuation
                             let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
                             var out: [Int] = []
                             out.reserveCapacity(take)
@@ -1112,7 +1122,9 @@ extension EngineLoopV2 {
                     carryToken: carry.token, k: k)
                 ?? Self.mtpPromptLookup(
                     verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
-                    requestID: verifyRows[0].rec.id.raw)
+                    requestID: verifyRows[0].rec.id.raw,
+                    promptCount: mtp.drafter is any CBv2MTPExternalDraftBypassing
+                        ? verifyRows[0].rec.request.promptTokens.count : nil)
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
