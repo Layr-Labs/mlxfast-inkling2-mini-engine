@@ -1162,6 +1162,22 @@ public final class PagedKVPool {
         }
     }
 
+    /// Batched in-place 0-ULP copy of one token's K/V per `(srcPage, srcSlot) -> (dstPage, dstSlot)`
+    /// pair across layers sharing `group`. Handles both fixed slabs and segmented pools while
+    /// advancing `group.writeFence`.
+    @discardableResult
+    func copyTokenSlots(
+        group key: PagedKVGroupKey,
+        pairs: [(srcPage: Int32, srcSlot: Int, dstPage: Int32, dstSlot: Int)]
+    ) -> MLXArray {
+        let g = group(key)
+        guard !pairs.isEmpty else { return g.writeFence }
+        if g.segmentLayout != nil {
+            return PagedSegmentTransfers.copySegmentSlots(group: g, pairs: pairs)
+        }
+        return PagedSegmentTransfers.copySlabSlots(group: g, pairs: pairs)
+    }
+
     // MARK: - Reads
 
     /// Gather `count` tokens in temporal order from `pages` (ordered oldest

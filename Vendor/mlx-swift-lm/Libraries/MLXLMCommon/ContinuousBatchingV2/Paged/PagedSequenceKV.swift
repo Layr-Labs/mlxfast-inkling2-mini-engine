@@ -482,6 +482,67 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         rollback(1)
     }
 
+    /// Resolves a written logical position to its physical `(page, slot)` in `table`
+    /// (handling both full tables and windowed rings).
+    func physicalLocation(for position: Int) -> (page: Int32, slot: Int) {
+        precondition(!released, "[PagedSequenceKV] physicalLocation on released row")
+        precondition(
+            position >= baseOffset && position < absoluteOffset,
+            "[PagedSequenceKV] position \(position) outside [\(baseOffset), \(absoluteOffset))")
+        let s = pool.config.pageSize
+        let lp = position / s
+        let idx = ringPages.map { lp % $0 } ?? lp
+        precondition(idx >= 0 && idx < table.count, "[PagedSequenceKV] unallocated page slot \(idx)")
+        return (table[idx], position % s)
+    }
+
+    /// Batched in-place 0-ULP copy of one token's K/V from `fromOffset` to `toOffset` across
+    /// all paged layers of a sequence (`1` Metal launch per `PagedKVGroup` for slabs, or `1` per
+    /// `(srcSeg, dstSeg)` pair for segments — typically 2 launches total for all 48 layers).
+    /// Must be called BEFORE `rollback(_:)` while both `fromOffset` and `toOffset` are
+    /// `< absoluteOffset`.
+    @discardableResult
+    public static func compactTokenSlot(
+        rows: [any CBv2SequenceKV],
+        from fromOffset: Int,
+        to toOffset: Int
+    ) -> [MLXArray] {
+        guard fromOffset != toOffset else { return [] }
+        struct PoolGroupKey: Hashable {
+            let pool: ObjectIdentifier
+            let group: PagedKVGroupKey
+        }
+        var order: [PoolGroupKey] = []
+        var pools: [PoolGroupKey: PagedKVPool] = [:]
+        var pairsByGroup: [PoolGroupKey: [(srcPage: Int32, srcSlot: Int, dstPage: Int32, dstSlot: Int)]] = [:]
+        for item in rows {
+            guard let row = item as? PagedSequenceKV else { continue }
+            precondition(!row.released, "[PagedSequenceKV] compactTokenSlot on released row")
+            precondition(
+                toOffset >= row.frozenHighWater,
+                "[PagedSequenceKV] compactTokenSlot target \(toOffset) inside frozen prefix \(row.frozenHighWater)")
+            let src = row.physicalLocation(for: fromOffset)
+            let dst = row.physicalLocation(for: toOffset)
+            let g = row.pool.group(row.groupKey)
+            precondition(
+                g.refCounts[Int(dst.page)] == 1,
+                "[PagedSequenceKV] compactTokenSlot destination page \(dst.page) is shared")
+            let k = PoolGroupKey(pool: ObjectIdentifier(row.pool), group: row.groupKey)
+            if pairsByGroup[k] == nil {
+                order.append(k)
+                pools[k] = row.pool
+                pairsByGroup[k] = []
+            }
+            pairsByGroup[k]!.append((src.page, src.slot, dst.page, dst.slot))
+        }
+        var fences: [MLXArray] = []
+        fences.reserveCapacity(order.count)
+        for k in order {
+            fences.append(pools[k]!.copyTokenSlots(group: k.group, pairs: pairsByGroup[k]!))
+        }
+        return fences
+    }
+
     // MARK: - Writes
 
     /// Append `keys`/`values` (`[kvHeads, n, headDim]`) at the current

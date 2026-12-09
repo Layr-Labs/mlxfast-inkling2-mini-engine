@@ -13,7 +13,6 @@ enum Inkling2PrefillGEMM {
 
     static let enabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM")
     static let fastEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM")
-    static let alignNPadEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM_ALIGN_N")
     private static let logEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { (override ?? enabled) && Inkling2PagedAttention.neuralAcceleratorsAvailable }
@@ -205,30 +204,27 @@ const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
 const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
 const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
 vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
-vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
-dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+vec<T, 8> a0_0, a0_1, a1_0, a1_1, b0_0, b0_1, b1_0, b1_1;
+dg::load_pair(a0_0, a0_1, ap, ao0, ao1, ao2, ao3);
 dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
 _Pragma("clang loop unroll(disable)")
 for (int k0 = 0; k0 < K - 32; k0 += 32) {
+    dg::load_pair(a1_0, a1_1, ap + 16, ao0, ao1, ao2, ao3);
     dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
-    dg::load_frag(a0, ap + 16, ao0, ao1);
-    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
-    dg::load_frag(a1, ap + 16, ao2, ao3);
+    dg::mma<T>(c00, c01, a0_0, b0_0, b0_1);
+    dg::mma<T>(c10, c11, a0_1, b0_0, b0_1);
     ap += 32; bp += 32;
+    dg::load_pair(a0_0, a0_1, ap, ao0, ao1, ao2, ao3);
     dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-    dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-    dg::load_frag(a0, ap, ao0, ao1);
-    dg::mma<T>(c10, c11, a1, b1_0, b1_1);
-    dg::load_frag(a1, ap, ao2, ao3);
+    dg::mma<T>(c00, c01, a1_0, b1_0, b1_1);
+    dg::mma<T>(c10, c11, a1_1, b1_0, b1_1);
 }
+dg::load_pair(a1_0, a1_1, ap + 16, ao0, ao1, ao2, ao3);
 dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-dg::mma<T>(c00, c01, a0, b0_0, b0_1);
-dg::load_frag(a0, ap + 16, ao0, ao1);
-dg::mma<T>(c10, c11, a1, b0_0, b0_1);
-dg::load_frag(a1, ap + 16, ao2, ao3);
-dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+dg::mma<T>(c00, c01, a0_0, b0_0, b0_1);
+dg::mma<T>(c10, c11, a0_1, b0_0, b0_1);
+dg::mma<T>(c00, c01, a1_0, b1_0, b1_1);
+dg::mma<T>(c10, c11, a1_1, b1_0, b1_1);
 dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
 dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
 """#,

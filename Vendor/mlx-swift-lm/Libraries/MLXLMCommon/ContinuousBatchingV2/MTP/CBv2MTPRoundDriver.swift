@@ -181,6 +181,10 @@ final class CBv2MTPRoundInFlight {
         var skippedDrafter = false
         /// True when the acceptance packet ends with 1 trailing int32 sibling-root-fork flag.
         var hasSiblingFlag = false
+        /// Prompt-lookup suffix match length (> 0 when lookup bypassed or fused this round).
+        var lookupMatchLen: Int = 0
+        /// True when `PL_EXTEND_K` extended this round past the nominal draft depth.
+        var lookupWasExtended = false
 
     }
 
@@ -354,8 +358,8 @@ final class CBv2MTPRoundDriver {
 
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
     private(set) var roundMarks: [CBv2RequestID: Int] = [:]
-    /// Plan-scoped cached prompt-lookup proposal chosen at planning time (when `EXTEND_K` is active).
-    private var plannedLookup: (id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int])?
+    /// Plan-scoped cached prompt-lookup match chosen at planning time (when `EXTEND_K` is active).
+    private var plannedLookup: (id: CBv2RequestID, tokensCount: Int, carryToken: Int, match: CBv2PromptLookupMatch)?
     /// Plan-scoped: eligible rows without a valid carry — their decode step
     /// this plan is a SEED step (eager forwardWithHidden, hidden captured).
     private(set) var seedMarks: Set<CBv2RequestID> = []
@@ -730,16 +734,16 @@ final class CBv2MTPRoundDriver {
         guard !targetOnlyMediaRequests.contains(id) else { return }
         roundMarks[id] = k
     }
-    func storePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, proposal: [Int]) {
-        plannedLookup = (id, tokensCount, carryToken, proposal)
+    func storePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, match: CBv2PromptLookupMatch) {
+        plannedLookup = (id, tokensCount, carryToken, match)
     }
-    func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> [Int]? {
+    func takePlannedLookup(id: CBv2RequestID, tokensCount: Int, carryToken: Int, k: Int) -> CBv2PromptLookupMatch? {
         guard let cached = plannedLookup,
             cached.id == id, cached.tokensCount == tokensCount,
-            cached.carryToken == carryToken, cached.proposal.count == k
+            cached.carryToken == carryToken, cached.match.tokens.count == k
         else { return nil }
         plannedLookup = nil
-        return cached.proposal
+        return cached.match
     }
     func markSeed(_ id: CBv2RequestID) {
         guard !targetOnlyMediaRequests.contains(id) else { return }

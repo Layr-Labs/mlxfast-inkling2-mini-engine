@@ -254,14 +254,16 @@ extension EngineLoopV2 {
                 capacity?.hasHeadroom(
                     additionalTokens: rec.capacityTokensForChunk(
                         start: rec.numComputedTokens, count: 1 + extK)) ?? true,
-                let proposal = Self.mtpPromptLookup(
+                let match = Self.mtpPromptLookupDetailed(
                     rec.tokens, carry: carry.token, minK: depth, maxK: extK,
-                    requestID: rec.id.raw)
+                    minN: Self.mtpLookupExtendMinN,
+                    requestID: rec.id.raw),
+                match.tokens.count > depth
             {
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
-                    proposal: proposal)
-                return .round(k: proposal.count)
+                    match: match)
+                return .round(k: match.tokens.count)
             }
             return .round(k: depth)
         case .stale:

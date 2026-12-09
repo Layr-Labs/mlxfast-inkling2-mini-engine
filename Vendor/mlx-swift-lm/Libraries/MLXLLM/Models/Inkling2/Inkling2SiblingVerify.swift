@@ -35,6 +35,27 @@ public enum Inkling2SiblingVerify {
         return 0.28
     }()
 
+    /// Conditional Short-Conv-Exact 4-Node Tree `[root, A1, B1, A2]` thresholds (active at `d=3`
+    /// only when BOTH `p_B1 >= tree4MinB1` and `cumP2 >= tree4MinCumP2`). Default `2.0` (disabled)
+    /// until validated against `W=3 Sibling + Calibrated Linear W=4`.
+    public static let tree4MinB1: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TREE4_MIN_B1"],
+           let v = Float(raw), v.isFinite
+        {
+            return v
+        }
+        return 2.0
+    }()
+
+    public static let tree4MinCumP2: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TREE4_MIN_CUMP2"],
+           let v = Float(raw), v.isFinite
+        {
+            return v
+        }
+        return 2.0
+    }()
+
     public static func withFlag<T>(_ f: MLXArray?, _ body: () throws -> T) rethrows -> T {
         try CBv2MTPSiblingVerifyFlag.$current.withValue(f.map { .init($0) }, operation: body)
     }

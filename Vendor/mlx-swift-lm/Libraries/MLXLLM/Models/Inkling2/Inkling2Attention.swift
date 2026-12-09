@@ -139,12 +139,6 @@ final class Inkling2DecodeProjections: @unchecked Sendable {
     /// Full layers: `[wk; k_sconv.weight_proj]` and `[wv; v_sconv.weight_proj]`.
     var key: MLXArray?
     var value: MLXArray?
-    /// 128-row-padded backing arrays so `Inkling2PrefillGEMM` runs compile-time `ALIGN_N = true`
-    /// with zero extra weight copy.
-    var sharedPadded: MLXArray?
-    var queryPadded: MLXArray?
-    var keyPadded: MLXArray?
-    var valuePadded: MLXArray?
     /// The projection modules the buffers back; a replaced module disables them.
     var sources: [ObjectIdentifier] = []
 
@@ -153,10 +147,6 @@ final class Inkling2DecodeProjections: @unchecked Sendable {
         query = nil
         key = nil
         value = nil
-        sharedPadded = nil
-        queryPadded = nil
-        keyPadded = nil
-        valuePadded = nil
         sources = []
     }
 }
@@ -288,22 +278,13 @@ final class Inkling2Attention: Module {
             outputGate.weight,
         ]
         let queryRows = queryWeights.map { $0.dim(0) }.reduce(0, +)
-        let padAlign = Inkling2PrefillGEMM.alignNPadEnabled && Inkling2PrefillGEMM.fastActive
-        func concatPadded(_ parts: [MLXArray]) -> (exact: MLXArray, padded: MLXArray?) {
-            let total = parts.reduce(0) { $0 + $1.dim(0) }
-            let pad = padAlign ? ((128 - (total % 128)) % 128) : 0
-            guard pad > 0 else { return (concatenated(parts, axis: 0), nil) }
-            let full = concatenated(
-                parts + [MLXArray.zeros([pad, parts[0].dim(1)], dtype: parts[0].dtype)], axis: 0)
-            return (full[0 ..< total], full)
-        }
         var views: [String: Linear] = [:]
         if isFull {
-            let (query, queryPadded) = concatPadded(queryWeights)
-            let (key, keyPadded) = concatPadded([keyProjection.weight, dynamic[0].weightProjection])
-            let (value, valuePadded) = concatPadded(
-                [valueProjection.weight, dynamic[1].weightProjection])
-            eval(queryPadded ?? query, keyPadded ?? key, valuePadded ?? value)
+            let query = concatenated(queryWeights, axis: 0)
+            let key = concatenated([keyProjection.weight, dynamic[0].weightProjection], axis: 0)
+            let value = concatenated(
+                [valueProjection.weight, dynamic[1].weightProjection], axis: 0)
+            eval(query, key, value)
             let q = rows(query, queryWeights.map { $0.dim(0) })
             let k = rows(key, [keyProjection.weight.dim(0), dynamic[0].weightProjection.dim(0)])
             let v = rows(
@@ -319,13 +300,10 @@ final class Inkling2Attention: Module {
             _decodeProjections.query = query
             _decodeProjections.key = key
             _decodeProjections.value = value
-            _decodeProjections.queryPadded = queryPadded
-            _decodeProjections.keyPadded = keyPadded
-            _decodeProjections.valuePadded = valuePadded
         } else {
             let all = queryWeights + [keyProjection.weight, valueProjection.weight]
-            let (shared, sharedPadded) = concatPadded(all)
-            eval(sharedPadded ?? shared)
+            let shared = concatenated(all, axis: 0)
+            eval(shared)
             let parts = rows(shared, all.map { $0.dim(0) })
             views = [
                 "wq_du": Linear(weight: parts[0]), "wr_du": Linear(weight: parts[1]),
@@ -333,35 +311,22 @@ final class Inkling2Attention: Module {
                 "wk_dv": Linear(weight: parts[4]), "wv_dv": Linear(weight: parts[5]),
             ]
             _decodeProjections.shared = shared
-            _decodeProjections.sharedPadded = sharedPadded
             _decodeProjections.query = shared[0 ..< queryRows]
         }
         let buffers = _decodeProjections
-        let saved = (
-            buffers.shared, buffers.query, buffers.key, buffers.value,
-            buffers.sharedPadded, buffers.queryPadded, buffers.keyPadded, buffers.valuePadded
-        )
+        let saved = (buffers.shared, buffers.query, buffers.key, buffers.value)
         // updateModule clears the buffers; restore them once the views are in.
         try! update(
             modules: ModuleChildren(
                 values: views.mapValues { NestedItem<String, Module>.value($0) }),
             verify: [])
-        (
-            buffers.shared, buffers.query, buffers.key, buffers.value,
-            buffers.sharedPadded, buffers.queryPadded, buffers.keyPadded, buffers.valuePadded
-        ) = saved
+        (buffers.shared, buffers.query, buffers.key, buffers.value) = saved
         eval([buffers.query!] + views.values.map(\.weight))
         buffers.sources = projectionModules.map { ObjectIdentifier($0) }
         if Inkling2PrefillGEMM.fastActive {
-            if let shared = buffers.sharedPadded ?? buffers.shared {
-                Inkling2PrefillGEMM.warmFast(weight: shared)
-            }
-            if buffers.sharedPadded == nil, let query = buffers.queryPadded ?? buffers.query {
-                Inkling2PrefillGEMM.warmFast(weight: query)
-            }
-            if let key = buffers.keyPadded ?? buffers.key {
-                Inkling2PrefillGEMM.warmFast(weight: key)
-            }
+            if let shared = buffers.shared { Inkling2PrefillGEMM.warmFast(weight: shared) }
+            if let query = buffers.query { Inkling2PrefillGEMM.warmFast(weight: query) }
+            if let key = buffers.key { Inkling2PrefillGEMM.warmFast(weight: key) }
             Inkling2PrefillGEMM.warmFast(weight: outputProjection.weight)
         }
     }
@@ -589,11 +554,9 @@ final class Inkling2Attention: Module {
             queryProjection.weight.dim(0), relativeLinear.weight.dim(0),
             sinkProjection.weight.dim(0), outputGate.weight.dim(0),
         ]
-        func matmulProj(
-            _ a: MLXArray, transposedWeight w: MLXArray, paddedWeight wp: MLXArray? = nil
-        ) -> MLXArray {
+        func matmulProj(_ a: MLXArray, transposedWeight w: MLXArray) -> MLXArray {
             if !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
-                let y = Inkling2PrefillGEMM.fastMatmul(a, transposedWeight: wp ?? w)
+                let y = Inkling2PrefillGEMM.fastMatmul(a, transposedWeight: w)
             {
                 return y
             }
@@ -601,26 +564,22 @@ final class Inkling2Attention: Module {
         }
         if let shared = buffers.shared, key === x, value === x {
             let parts = split(
-                matmulProj(x, transposedWeight: shared, paddedWeight: buffers.sharedPadded),
+                matmulProj(x, transposedWeight: shared),
                 querySizes + [keyProjection.weight.dim(0), valueProjection.weight.dim(0)])
             return ConcatenatedProducts(
                 query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
                 key: parts[4], value: parts[5])
         }
-        let q = split(
-            matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded),
-            querySizes)
+        let q = split(matmulProj(x, transposedWeight: queryWeight), querySizes)
         var products = ConcatenatedProducts(query: q[0], relative: q[1], sink: q[2], gate: q[3])
         if let keyWeight = buffers.key, let valueWeight = buffers.value {
-            let kvRows = keyProjection.weight.dim(0), kTotal = keyWeight.dim(0)
-            let vRows = valueProjection.weight.dim(0), vTotal = valueWeight.dim(0)
-            let k = matmulProj(key, transposedWeight: keyWeight, paddedWeight: buffers.keyPadded)
-            let v = matmulProj(
-                value, transposedWeight: valueWeight, paddedWeight: buffers.valuePadded)
+            let kvRows = keyProjection.weight.dim(0)
+            let k = matmulProj(key, transposedWeight: keyWeight)
+            let v = matmulProj(value, transposedWeight: valueWeight)
             products.key = k[.ellipsis, ..<kvRows]
-            products.keyDynamic = k[.ellipsis, kvRows ..< kTotal]
-            products.value = v[.ellipsis, ..<vRows]
-            products.valueDynamic = v[.ellipsis, vRows ..< vTotal]
+            products.keyDynamic = k[.ellipsis, kvRows...]
+            products.value = v[.ellipsis, ..<valueProjection.weight.dim(0)]
+            products.valueDynamic = v[.ellipsis, valueProjection.weight.dim(0)...]
         }
         return products
     }

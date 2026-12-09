@@ -36,17 +36,27 @@ enum Inkling2MoEPrefill {
     static let deqFastEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_DEQ_FAST")
 
     /// Default of `DARKBLOOM_INKLING2_PREFILL_MOE_EARLY_DEQ` (edit here to flip the default).
-    static let earlyDeqDefault = 1
+    /// 0 = off, 1 = gate_up only, 2 = gate_up and down (full), 3 = gate_up (full) + down (half-early).
+    static let earlyDeqDefault = 3
     /// `DARKBLOOM_INKLING2_PREFILL_MOE_EARLY_DEQ`: 0 = dequant after the single-buffer barrier
     /// (original), 1 = gate_up dequantizes the prefetched tile into registers before the
-    /// barrier, 2 = gate_up and down. Only the wide NVFP4 paths (`EXACT_W32`, `EXACT_W32_2`)
+    /// barrier, 2 = gate_up and down (full), 3 = gate_up (full) + down (half-early: `u32[0]`
+    /// before the barrier, `u32[1]` after). Only the wide NVFP4 paths (`EXACT_W32`, `EXACT_W32_2`)
     /// change; the same values reach the same threadgroup slots, so outputs are bit-identical.
     static let earlyDeqMode: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_EARLY_DEQ"],
-            let v = Int(raw.trimmingCharacters(in: .whitespaces)), (0 ... 2).contains(v)
+            let v = Int(raw.trimmingCharacters(in: .whitespaces)), (0 ... 3).contains(v)
         else { return earlyDeqDefault }
         return v
     }()
+    @TaskLocal static var earlyDeqOverride: Int? = nil
+    static var activeEarlyDeqMode: Int { earlyDeqOverride ?? earlyDeqMode }
+
+    /// `DARKBLOOM_INKLING2_PREFILL_MOE_SC5=0` disables reusing the load-time GPU-verified packed
+    /// expert scales (`sc4`/`sc5` NVFP4 and `sc3` MXFP8) in prefill MoE GEMMs (default `1`).
+    static let prefillPackedScalesEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_MOE_SC5")
+    @TaskLocal static var prefillPackedScalesOverride: Bool? = nil
+    static var prefillPackedScalesActive: Bool { prefillPackedScalesOverride ?? prefillPackedScalesEnabled }
 
     /// Resolved once, at the first prefill GEMM; prints one stderr line.
     static let deqFast: Bool = {
@@ -214,6 +224,7 @@ enum Inkling2MoEPrefill {
         let format: Inkling2ExpertFormat
         let weight: MLXArray
         let scales: MLXArray?
+        let packedScales: Inkling2NVFP4Scales5Bank?
         let globalScale: MLXArray?
         let experts: Int
         let outputs: Int
@@ -224,11 +235,13 @@ enum Inkling2MoEPrefill {
                 format = q.format
                 weight = q.weight
                 scales = q.scales
+                packedScales = Inkling2NVFP4Scales5.lookup(q.scales)
                 globalScale = q.globalScale
             } else if let d = bank as? Inkling2DenseExpertBank {
                 format = .dense
                 weight = d.weight
                 scales = nil
+                packedScales = nil
                 globalScale = nil
             } else {
                 return nil
@@ -478,9 +491,44 @@ enum Inkling2MoEPrefill {
             let useWide32 = wide32Active && bank.format == .nvfp4 && effTile.depth % 32 == 0
             let useVF1KK16 = vf1KK16Active
             let deqFastFlag = input.dtype == .bfloat16 && deqFast
-            let earlyDeqFlag = earlyDeqMode >= (up ? 1 : 2)
+            let edMode = activeEarlyDeqMode
+            let earlyDeqLevel: Int = up
+                ? (edMode >= 1 ? 2 : 0)
+                : (edMode == 2 ? 2 : (edMode == 3 ? 1 : 0))
+            let exactW32 = useWide32 && effTile.columns * (effTile.depth / 32) == effTile.threads
+            let wsBytes = (effTile.singleBuffered ? 1 : 2) * effTile.columns * (effTile.depth + effTile.padding) * 2
+            let scMode: Int
+            let scAllFit: Bool
+            let scPacked: MLXArray
+            if prefillPackedScalesActive, let ps = bank.packedScales,
+                ps.experts == experts, ps.outputs == n, ps.inputs == k,
+                effTile.columns % 4 == 0, n % 4 == 0,
+                (bank.format == .nvfp4 && (ps.mode == 1 || ps.mode == 2 || ps.mode == 3)
+                    && effTile.depth % 32 == 0)
+                    || (bank.format == .mxfp8 && (ps.mode == 4 || ps.mode == 5))
+            {
+                let regScUp = exactW32 && effTile.depth == 128 && (ps.mode == 1 || ps.mode == 2)
+                let scTgBytes = regScUp ? 0 : (effTile.columns * (k / 32) * (ps.mode <= 3 ? 2 : 1))
+                if wsBytes + scTgBytes <= 32 * 1024 {
+                    scMode = ps.mode
+                    scAllFit = ps.allFit
+                    scPacked = ps.packed
+                } else {
+                    scMode = 0
+                    scAllFit = false
+                    scPacked = constants.bytes
+                }
+            } else {
+                scMode = 0
+                scAllFit = false
+                scPacked = constants.bytes
+            }
             let baseKind = table ? 5 : (up ? 1 : 2)
-            let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0)
+            let flags = (useWide32 ? 1 : 0)
+                | (useVF1KK16 ? 2 : 0)
+                | (scMode << 2)
+                | (scAllFit ? 32 : 0)
+                | (earlyDeqLevel << 6)
             let key = Key(
                 kind: baseKind + flags * 8, format: bank.formatCode, n: n, k: k, experts: experts,
                 topK: topK, rows: rows, tile: effTile)
@@ -493,7 +541,9 @@ enum Inkling2MoEPrefill {
                         ("PAD", effTile.padding), ("SB", effTile.singleBuffered), ("WIDE32", useWide32),
                         ("VF1_KK16", useVF1KK16), ("RELAX", true), ("UP", up), ("TABLE", table),
                         ("DEQ_FAST", deqFastFlag),
-                        ("EARLY_DEQ", earlyDeqFlag),
+                        ("EARLY_DEQ", earlyDeqLevel),
+                        ("SC_MODE", scMode),
+                        ("SC_ALL_FIT", scAllFit),
                     ],
                     grid: (n / effTile.columns * effTile.threads, maximumTiles, 1),
                     threadGroup: (effTile.threads, 1, 1),
@@ -503,6 +553,7 @@ enum Inkling2MoEPrefill {
                 input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
                 bank.globalScale ?? constants.ones,
                 table ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap),
+                scPacked,
             ])[0]
         }
 
@@ -719,7 +770,7 @@ for (int row = ntiles + tid; row < MAXT; row += nt) {
     /// the pair's index `[P, N]`.
     static let gemmKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_gemm",
-        inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps"], outputNames: ["out"],
+        inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps", "psc"], outputNames: ["out"],
         source: #"""
 constexpr int NSG = WM * WN;
 constexpr int NT = NSG * 32;
@@ -739,7 +790,12 @@ constexpr bool EXACT_W32_2 = (USE_W32 && WPT == 2 && BN * WPR == 2 * NT && (NT %
 constexpr bool EXACT_W32_ANY = EXACT_W32 || EXACT_W32_2;
 constexpr bool EXACT1 = (!USE_W32 && UPT == 1 && BN * UPR == NT);
 constexpr bool SWIZ = (PAD == 0 && (BK % 64 == 0));
+constexpr bool REG_SC_UP = EXACT_W32 && (WPR == 4) && (SC_MODE == 1 || SC_MODE == 2);
+constexpr bool USE_TG_SC16 = (!REG_SC_UP) && (SC_MODE >= 1 && SC_MODE <= 3);
+constexpr bool USE_TG_SC8 = (SC_MODE >= 4);
 threadgroup T ws[(SB ? 1 : 2) * BN * LDW];
+threadgroup ushort tgSc16[USE_TG_SC16 ? (BN * (K / 32)) : 1];
+threadgroup uchar tgSc8[USE_TG_SC8 ? (BN * (K / 32)) : 1];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint tid = thread_index_in_threadgroup;
@@ -750,6 +806,12 @@ if (expert < 0) return;
 const int start = tmeta.y;
 const int count = tmeta.z;
 const int n0 = int(threadgroup_position_in_grid.x) * BN;
+// Pre-decode packed scales into threadgroup SRAM before `acc[TM][TN]` enters live range.
+if constexpr (USE_TG_SC16 || USE_TG_SC8) {
+    moe::predecode_scales<SC_MODE, SC_ALL_FIT, BN, NSG, N, K>(
+        tgSc16, tgSc8, reinterpret_cast<const device uchar*>(psc), sc, expert, n0, sg, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
 const int sm = int(sg) / WN;
 const int sn = int(sg) % WN;
 constexpr int ROW_STRIDE = WM * 16;
@@ -789,41 +851,111 @@ const device uchar* wp_base = EXACT_W32_ANY ? (wb + grow1 * (K / 2) + size_t(wc 
 const device uchar* scp_base = EXACT_W32_ANY ? (sc + grow1 * (K / 16) + size_t(wc * 2))
     : (FMT == 1 ? (sc + grow1 * (K / 16) + size_t(wc))
     : (FMT == 2 ? (sc + grow1 * (K / 32) + size_t((wc * 16) / 32)) : sc));
+// Zero-TG in-register packed scales for NVFP4 UP (EXACT_W32, WPR == 4): keeps 8.5 KiB TG (3 TGs/core).
+uint rscA0 = 0u, rscA1 = 0u, rscA2 = 0u, rscB0 = 0u, rscB1 = 0u, rscB2 = 0u;
+uint rscBaseA = 0u, rscBaseB = 0u;
+if constexpr (REG_SC_UP) {
+    const uint tileIdx = uint(expert) * uint(N >> 2) + uint((n0 + wrow) >> 2);
+    const uint rInTile = uint(wrow) & 3u;
+    const uint laneA = (rInTile << 3) | uint(wc);
+    const uint laneB = laneA | 4u;
+    const device uint* p32 = reinterpret_cast<const device uint*>(psc);
+    if constexpr (SC_MODE == 1) {
+        const device uint* ps = p32 + size_t(tileIdx) * 96u;
+        rscA0 = ps[laneA]; rscA1 = ps[32u + laneA]; rscA2 = ps[64u + laneA];
+        rscB0 = ps[laneB]; rscB1 = ps[32u + laneB]; rscB2 = ps[64u + laneB];
+        rscBaseA = (rscA0 >> 30) | ((rscA1 >> 28) & 0xCu) | ((rscA2 >> 26) & 0x30u);
+        rscBaseB = (rscB0 >> 30) | ((rscB1 >> 28) & 0xCu) | ((rscB2 >> 26) & 0x30u);
+    } else {
+        const device uint* ps = p32 + size_t(tileIdx) * 80u;
+        rscA0 = ps[laneA]; rscA1 = ps[32u + laneA];
+        rscA2 = (ps[64u + (laneA >> 1)] >> ((laneA & 1u) << 4)) & 0xFFFFu;
+        rscB0 = ps[laneB]; rscB1 = ps[32u + laneB];
+        rscB2 = (ps[64u + (laneB >> 1)] >> ((laneB & 1u) << 4)) & 0xFFFFu;
+        rscBaseA = (rscA2 >> 8) & 0x3Fu;
+        rscBaseB = (rscB2 >> 8) & 0x3Fu;
+    }
+}
+auto regScAt = [&](int kbIdx) -> ushort {
+    const bool odd = (kbIdx & 1) != 0;
+    const uint it = uint(kbIdx >> 1);
+    const uint bc = odd ? rscBaseB : rscBaseA;
+    if constexpr (!SC_ALL_FIT) {
+        if (bc == 63u) return *(const device ushort*)(scp_base + size_t(kbIdx * (BK / 16)));
+    }
+    const uint base = bc + 64u;
+    if constexpr (SC_MODE == 1) {
+        const uint wv = odd
+            ? (it < 3u ? rscB0 : (it < 6u ? rscB1 : rscB2))
+            : (it < 3u ? rscA0 : (it < 6u ? rscA1 : rscA2));
+        const uint sh = (it < 3u ? it : (it < 6u ? (it - 3u) : (it - 6u))) * 10u;
+        const uint pair = wv >> sh;
+        return ushort((base + (pair & 31u)) | ((base + ((pair >> 5) & 31u)) << 8));
+    } else {
+        const uint pair = odd
+            ? (it < 4u ? (rscB0 >> (it * 8u)) : (it < 8u ? (rscB1 >> ((it - 4u) * 8u)) : rscB2))
+            : (it < 4u ? (rscA0 >> (it * 8u)) : (it < 8u ? (rscA1 >> ((it - 4u) * 8u)) : rscA2));
+        return ushort((base + (pair & 15u)) | ((base + ((pair >> 4) & 15u)) << 8));
+    }
+};
 constexpr size_t W_HALF_STRIDE = size_t(BN / 2) * size_t(K / 2);
 constexpr size_t SC_HALF_STRIDE = size_t(BN / 2) * size_t(K / 16);
 constexpr int WS_HALF_STRIDE = SWIZ ? ((BN / 2) * (BK / 8)) : ((BN / 2) * LDW);
+constexpr int TG_SC16_STRIDE = K / 32;
 const int sw_w = ((wrow & 3) << 1) | ((wrow >> 2) & 1);
 const int ws_off32 = SWIZ ? (wrow * (BK / 8) + ((wc * 4) ^ sw_w)) : (wrow * LDW + wc * 32);
 const int ws_off = (SWIZ && EXACT1)
     ? (wrow * (BK / 8) + ((wc * 2) ^ sw_w))
     : (wrow * LDW + wc * moe::unit_values<FMT>());
+const threadgroup ushort* tgScPtr = USE_TG_SC16 ? (tgSc16 + wrow * TG_SC16_STRIDE + wc) : tgSc16;
+const threadgroup uchar* tgSc8Ptr = USE_TG_SC8 ? (tgSc8 + wrow * (K / 32) + (wc >> 1)) : tgSc8;
 if constexpr (EXACT_W32) {
     u32[0].d = *(const device uint4*)(wp_base);
-    u32[0].s = *(const device ushort*)(scp_base);
+    u32[0].s = REG_SC_UP ? regScAt(0) : (USE_TG_SC16 ? tgScPtr[0] : *(const device ushort*)(scp_base));
     moe::store32_off<T, SWIZ, DEQ_FAST>(ws, ws_off32, u32[0]);
 } else if constexpr (EXACT_W32_2) {
     u32[0].d = *(const device uint4*)(wp_base);
-    u32[0].s = *(const device ushort*)(scp_base);
+    u32[0].s = USE_TG_SC16 ? tgScPtr[0] : *(const device ushort*)(scp_base);
     u32[1].d = *(const device uint4*)(wp_base + W_HALF_STRIDE);
-    u32[1].s = *(const device ushort*)(scp_base + SC_HALF_STRIDE);
+    u32[1].s = USE_TG_SC16 ? tgScPtr[(BN / 2) * TG_SC16_STRIDE] : *(const device ushort*)(scp_base + SC_HALF_STRIDE);
     moe::store32_off<T, SWIZ, DEQ_FAST>(ws, ws_off32, u32[0]);
     moe::store32_off<T, SWIZ, DEQ_FAST>(ws, ws_off32 + WS_HALF_STRIDE, u32[1]);
 } else if constexpr (USE_W32) {
-    moe::fetch32_at<BN, BK, NT, N, K, WPT>(u32, wb, sc, expert, n0, 0, tid);
+    if constexpr (USE_TG_SC16) {
+        moe::fetch32_tg_at<BN, BK, NT, N, K, WPT>(u32, wb, tgSc16, expert, n0, 0, tid);
+    } else {
+        moe::fetch32_at<BN, BK, NT, N, K, WPT>(u32, wb, sc, expert, n0, 0, tid);
+    }
     moe::store32<T, BN, BK, LDW, NT, WPT, SWIZ, DEQ_FAST>(ws, u32, tid);
 } else if constexpr (SWIZ && EXACT1) {
-    moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
+    if constexpr (USE_TG_SC8 && FMT == 2) {
+        moe::fetch_at_mx_tg<FMT, BK>(u[0], wp_base, tgSc8Ptr, 0);
+    } else {
+        moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
+    }
     threadgroup uint4* ws_u4 = (threadgroup uint4*)ws;
     moe::store_one<T, FMT, DEQ_FAST>(ws_u4 + ws_off, ws_u4 + (ws_off ^ 1), u[0]);
 } else if constexpr (EXACT1) {
-    moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
+    if constexpr (USE_TG_SC8 && FMT == 2) {
+        moe::fetch_at_mx_tg<FMT, BK>(u[0], wp_base, tgSc8Ptr, 0);
+    } else {
+        moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, 0);
+    }
     threadgroup uint4* dst = (threadgroup uint4*)(ws + ws_off);
     moe::store_one<T, FMT, DEQ_FAST>(dst, dst + 1, u[0]);
 } else if constexpr (SWIZ) {
-    moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
+    if constexpr (USE_TG_SC8 && FMT == 2) {
+        moe::fetch_mx_tg<FMT, BN, BK, NT, N, K, UPT>(u, wb, tgSc8, expert, n0, 0, tid);
+    } else {
+        moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
+    }
     moe::store_swiz<T, FMT, BN, BK, NT, UPT, DEQ_FAST>(ws, u, tid);
 } else {
-    moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
+    if constexpr (USE_TG_SC8 && FMT == 2) {
+        moe::fetch_mx_tg<FMT, BN, BK, NT, N, K, UPT>(u, wb, tgSc8, expert, n0, 0, tid);
+    } else {
+        moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, 0, tid);
+    }
     moe::store<T, FMT, BN, BK, LDW, NT, UPT, DEQ_FAST>(ws, u, tid);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -839,20 +971,39 @@ for (int kb = 0; kb < KB; kb++) {
     if (more) {
         if constexpr (EXACT_W32) {
             u32[0].d = *(const device uint4*)(wp_base + size_t((kb + 1) * (BK / 2)));
-            u32[0].s = *(const device ushort*)(scp_base + size_t((kb + 1) * (BK / 16)));
+            u32[0].s = REG_SC_UP ? regScAt(kb + 1)
+                : (USE_TG_SC16 ? tgScPtr[(kb + 1) * WPR] : *(const device ushort*)(scp_base + size_t((kb + 1) * (BK / 16))));
         } else if constexpr (EXACT_W32_2) {
             const device uchar* wpk = wp_base + size_t((kb + 1) * (BK / 2));
-            const device uchar* scpk = scp_base + size_t((kb + 1) * (BK / 16));
             u32[0].d = *(const device uint4*)(wpk);
-            u32[0].s = *(const device ushort*)(scpk);
             u32[1].d = *(const device uint4*)(wpk + W_HALF_STRIDE);
-            u32[1].s = *(const device ushort*)(scpk + SC_HALF_STRIDE);
+            if constexpr (USE_TG_SC16) {
+                const int koff = (kb + 1) * WPR;
+                u32[0].s = tgScPtr[koff];
+                u32[1].s = tgScPtr[koff + (BN / 2) * TG_SC16_STRIDE];
+            } else {
+                const device uchar* scpk = scp_base + size_t((kb + 1) * (BK / 16));
+                u32[0].s = *(const device ushort*)(scpk);
+                u32[1].s = *(const device ushort*)(scpk + SC_HALF_STRIDE);
+            }
         } else if constexpr (USE_W32) {
-            moe::fetch32_at<BN, BK, NT, N, K, WPT>(u32, wb, sc, expert, n0, kb + 1, tid);
+            if constexpr (USE_TG_SC16) {
+                moe::fetch32_tg_at<BN, BK, NT, N, K, WPT>(u32, wb, tgSc16, expert, n0, kb + 1, tid);
+            } else {
+                moe::fetch32_at<BN, BK, NT, N, K, WPT>(u32, wb, sc, expert, n0, kb + 1, tid);
+            }
         } else if constexpr (EXACT1) {
-            moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
+            if constexpr (USE_TG_SC8 && FMT == 2) {
+                moe::fetch_at_mx_tg<FMT, BK>(u[0], wp_base, tgSc8Ptr, kb + 1);
+            } else {
+                moe::fetch_at<FMT, BK>(u[0], wp_base, scp_base, kb + 1);
+            }
         } else {
-            moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
+            if constexpr (USE_TG_SC8 && FMT == 2) {
+                moe::fetch_mx_tg<FMT, BN, BK, NT, N, K, UPT>(u, wb, tgSc8, expert, n0, (kb + 1) * BK, tid);
+            } else {
+                moe::fetch<FMT, BN, BK, NT, N, K, UPT>(u, wb, sc, expert, n0, (kb + 1) * BK, tid);
+            }
         }
     }
     const uint k0 = uint(kb * BK);
@@ -979,21 +1130,25 @@ for (int kb = 0; kb < KB; kb++) {
             }
         }
     }
-    // EARLY_DEQ: decode the prefetched tile into registers before the barrier (same
-    // values, same slots); only the threadgroup stores wait for the other simdgroups' MMAs.
-    constexpr bool EARLY = EARLY_DEQ && EXACT_W32_ANY;
-    uint4 dq[EARLY ? WPT * 4 : 1];
-    if constexpr (EARLY) {
+    // EARLY_DEQ: 2 = full early dequant (all WPT units before barrier),
+    // 1 = half-early dequant on EXACT_W32_2 (u32[0] before barrier, u32[1] after, -4 GPRs).
+    constexpr bool EARLY_FULL = (EARLY_DEQ == 2) && EXACT_W32_ANY;
+    constexpr bool EARLY_HALF = (EARLY_DEQ == 1) && EXACT_W32_2;
+    uint4 dq[EARLY_FULL ? WPT * 4 : (EARLY_HALF ? 4 : 1)];
+    if constexpr (EARLY_FULL || EARLY_HALF) {
         if (more) {
             moe::dequant32_regs<DEQ_FAST>(u32[0], dq);
-            if constexpr (EXACT_W32_2) moe::dequant32_regs<DEQ_FAST>(u32[1], dq + 4);
+            if constexpr (EARLY_FULL && EXACT_W32_2) moe::dequant32_regs<DEQ_FAST>(u32[1], dq + 4);
         }
     }
     if (more) {
         if constexpr (SB) threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (EARLY) {
+        if constexpr (EARLY_FULL) {
             moe::store32_regs<T, SWIZ>(nxt, ws_off32, dq);
             if constexpr (EXACT_W32_2) moe::store32_regs<T, SWIZ>(nxt, ws_off32 + WS_HALF_STRIDE, dq + 4);
+        } else if constexpr (EARLY_HALF) {
+            moe::store32_regs<T, SWIZ>(nxt, ws_off32, dq);
+            moe::store32_off<T, SWIZ, DEQ_FAST>(nxt, ws_off32 + WS_HALF_STRIDE, u32[1]);
         } else if constexpr (EXACT_W32) {
             moe::store32_off<T, SWIZ, DEQ_FAST>(nxt, ws_off32, u32[0]);
         } else if constexpr (EXACT_W32_2) {
@@ -1690,6 +1845,198 @@ inline void store32(threadgroup T* ws, thread const wunit32_t* u, uint tid) {
             store32_off<T, true, FAST>(ws, row * (BK / 8) + ((c * 4) ^ sw), u[j]);
         } else {
             store32_off<T, false, FAST>(ws, row * LDW + c * 32, u[j]);
+        }
+    }
+}
+
+template <int BN, int BK, int NT, int N, int K, int WPT>
+inline void fetch32_tg_at(
+    thread wunit32_t* u, const device uchar* w, const threadgroup ushort* tgSc16,
+    int expert, int n0, int kb, uint tid) {
+    constexpr int WPR = BK / 32;
+    const int k0 = kb * BK;
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < WPT; j++) {
+        const int q = int(tid) + j * NT;
+        if ((BN * WPR) % NT != 0 && q >= BN * WPR) break;
+        const int row = q / WPR;
+        const int c = q % WPR;
+        const size_t grow = size_t(expert) * N + size_t(n0 + row);
+        u[j].d = *(const device uint4*)(w + grow * size_t(K / 2) + size_t(k0 / 2 + c * 16));
+        u[j].s = tgSc16[row * (K / 32) + kb * WPR + c];
+    }
+}
+
+template <int FMT, int BK>
+inline void fetch_at_mx_tg(
+    thread wunit_t<FMT>& u, const device uchar* wp, const threadgroup uchar* tgSc8Ptr, int kb) {
+    if constexpr (FMT == 2) {
+        u.d = *(const device uint4*)(wp + size_t(kb * BK));
+        u.s = uint(tgSc8Ptr[kb * (BK / 32)]);
+    }
+}
+
+template <int FMT, int BN, int BK, int NT, int N, int K, int UPT>
+inline void fetch_mx_tg(
+    thread wunit_t<FMT>* u, const device uchar* w, const threadgroup uchar* tgSc8,
+    int expert, int n0, int k0, uint tid) {
+    if constexpr (FMT == 2) {
+        constexpr int UPR = BK / 16;
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < UPT; j++) {
+            const int q = int(tid) + j * NT;
+            if ((BN * UPR) % NT != 0 && q >= BN * UPR) break;
+            const int row = q / UPR;
+            const int c = q % UPR;
+            const size_t grow = size_t(expert) * N + size_t(n0 + row);
+            u[j].d = *(const device uint4*)(w + grow * K + size_t(k0 + c * 16));
+            u[j].s = uint(tgSc8[row * (K / 32) + ((k0 + c * 16) >> 5)]);
+        }
+    }
+}
+
+// Pre-decode GPU-verified packed expert scales (NVFP4 sc4/sc5 modes 1..3, MXFP8 sc3 modes 4..5)
+// for all BN rows of this tile into threadgroup SRAM, with exact raw fallback for overflow rows.
+template <int SC_MODE, bool SC_ALL_FIT, int BN, int NSG, int N, int K>
+inline void predecode_scales(
+    threadgroup ushort* tgSc16, threadgroup uchar* tgSc8,
+    const device uchar* psc, const device uchar* sc,
+    int expert, int n0, uint sg, uint lane) {
+    constexpr uint TILES_PER_E = uint(N >> 2);
+    const uint tileBase = uint(expert) * TILES_PER_E + uint(n0 >> 2);
+    const uint rInTile = lane >> 3;
+    const uint sub = lane & 7u;
+    constexpr uint NTILES = uint(BN >> 2);
+    if constexpr (SC_MODE == 1) {
+        const device uint* p32 = (const device uint*)psc;
+        for (uint t = sg; t < NTILES; t += uint(NSG)) {
+            const device uint* src = p32 + size_t(tileBase + t) * 96u + lane;
+            const uint w0 = src[0u], w1 = src[32u], w2 = src[64u];
+            const uint bc = (w0 >> 30) | ((w1 >> 28) & 0xCu) | ((w2 >> 26) & 0x30u);
+            const uint lrow = (t << 2) + rInTile;
+            threadgroup ushort* dst = tgSc16 + lrow * 72u;
+            if (!SC_ALL_FIT && bc == 63u) {
+                const device ushort* srow = ((const device ushort*)sc) + (size_t(expert) * N + size_t(n0) + lrow) * 72u;
+                _Pragma("clang loop unroll(full)")
+                for (uint it = 0u; it < 9u; it++) dst[sub + it * 8u] = srow[sub + it * 8u];
+            } else {
+                const uint base = bc + 64u;
+                _Pragma("clang loop unroll(full)")
+                for (uint g = 0u; g < 3u; g++) {
+                    const uint w = (g == 0u) ? w0 : ((g == 1u) ? w1 : w2);
+                    _Pragma("clang loop unroll(full)")
+                    for (uint j = 0u; j < 3u; j++) {
+                        const uint pair = w >> (j * 10u);
+                        dst[sub + (g * 3u + j) * 8u] = ushort((base + (pair & 31u)) | ((base + ((pair >> 5) & 31u)) << 8));
+                    }
+                }
+            }
+        }
+    } else if constexpr (SC_MODE == 2) {
+        const device uint* p32 = (const device uint*)psc;
+        for (uint t = sg; t < NTILES; t += uint(NSG)) {
+            const device uint* src = p32 + size_t(tileBase + t) * 80u;
+            const uint w0 = src[lane];
+            const uint w1 = src[32u + lane];
+            const uint h16 = (src[64u + (lane >> 1)] >> ((lane & 1u) << 4)) & 0xFFFFu;
+            const uint bc = (h16 >> 8) & 0x3Fu;
+            const uint lrow = (t << 2) + rInTile;
+            threadgroup ushort* dst = tgSc16 + lrow * 72u;
+            if (!SC_ALL_FIT && bc == 63u) {
+                const device ushort* srow = ((const device ushort*)sc) + (size_t(expert) * N + size_t(n0) + lrow) * 72u;
+                _Pragma("clang loop unroll(full)")
+                for (uint it = 0u; it < 9u; it++) dst[sub + it * 8u] = srow[sub + it * 8u];
+            } else {
+                const uint base = bc + 64u;
+                _Pragma("clang loop unroll(full)")
+                for (uint it = 0u; it < 4u; it++) {
+                    const uint p0 = w0 >> (it * 8u);
+                    const uint p1 = w1 >> (it * 8u);
+                    dst[sub + it * 8u] = ushort((base + (p0 & 15u)) | ((base + ((p0 >> 4) & 15u)) << 8));
+                    dst[sub + (it + 4u) * 8u] = ushort((base + (p1 & 15u)) | ((base + ((p1 >> 4) & 15u)) << 8));
+                }
+                dst[sub + 64u] = ushort((base + (h16 & 15u)) | ((base + ((h16 >> 4) & 15u)) << 8));
+            }
+        }
+    } else if constexpr (SC_MODE == 3) {
+        const device uint* p32 = (const device uint*)psc;
+        for (uint t = sg; t < NTILES; t += uint(NSG)) {
+            const device uint* src = p32 + size_t(tileBase + t) * 48u;
+            const uint w0 = src[lane];
+            const uint w1 = src[32u + (rInTile << 2) + (sub & 3u)];
+            const uint my = (w0 >> 30) | ((w1 >> 28) & 0xCu);
+            const uint other = simd_shuffle_xor(my, 1u);
+            const uint bc = (sub & 1u)
+                ? ((other & 0xFu) | ((my & 3u) << 4))
+                : ((my & 0xFu) | ((other & 3u) << 4));
+            const uint lrow = (t << 2) + rInTile;
+            threadgroup ushort* dst = tgSc16 + lrow * 36u;
+            if (!SC_ALL_FIT && bc == 63u) {
+                const device ushort* srow = ((const device ushort*)sc) + (size_t(expert) * N + size_t(n0) + lrow) * 36u;
+                _Pragma("clang loop unroll(full)")
+                for (uint it = 0u; it < 5u; it++) {
+                    const uint s = sub + it * 8u;
+                    if (s < 36u) dst[s] = srow[s];
+                }
+            } else {
+                const uint base = bc + 64u;
+                const uint sw1 = (sub < 4u) ? w1 : (w1 >> 20);
+                _Pragma("clang loop unroll(full)")
+                for (uint it = 0u; it < 3u; it++) {
+                    const uint pair = w0 >> (it * 10u);
+                    dst[sub + it * 8u] = ushort((base + (pair & 31u)) | ((base + ((pair >> 5) & 31u)) << 8));
+                }
+                const uint p3 = sw1;
+                dst[sub + 24u] = ushort((base + (p3 & 31u)) | ((base + ((p3 >> 5) & 31u)) << 8));
+                if (sub < 4u) {
+                    const uint p4 = sw1 >> 10;
+                    dst[sub + 32u] = ushort((base + (p4 & 31u)) | ((base + ((p4 >> 5) & 31u)) << 8));
+                }
+            }
+        }
+    } else if constexpr (SC_MODE == 4) {
+        const device uint* p32 = (const device uint*)psc;
+        for (uint t = sg; t < NTILES; t += uint(NSG)) {
+            const uint w = p32[size_t(tileBase + t) * 32u + lane];
+            const uint nib = (w >> 27) & 0xFu;
+            const uint other = simd_shuffle_xor(nib, 1u);
+            const uint base = (sub & 1u) ? (other | (nib << 4)) : (nib | (other << 4));
+            const uint lrow = (t << 2) + rInTile;
+            threadgroup uchar* dst = tgSc8 + lrow * 72u;
+            if (!SC_ALL_FIT && base == 255u) {
+                const device uchar* srow = sc + (size_t(expert) * N + size_t(n0) + lrow) * 72u;
+                _Pragma("clang loop unroll(full)")
+                for (uint it = 0u; it < 9u; it++) dst[sub + it * 8u] = srow[sub + it * 8u];
+            } else {
+                uint sw = w;
+                _Pragma("clang loop unroll(full)")
+                for (uint it = 0u; it < 9u; it++, sw >>= 3) dst[sub + it * 8u] = uchar(base + (sw & 7u));
+            }
+        }
+    } else if constexpr (SC_MODE == 5) {
+        const device ushort* p16 = (const device ushort*)psc;
+        for (uint t = sg; t < NTILES; t += uint(NSG)) {
+            const uint w = uint(p16[size_t(tileBase + t) * 32u + lane]);
+            const uint nib = w >> 12;
+            const uint base = simd_shuffle(nib, ushort((rInTile << 3) | 4u))
+                | (simd_shuffle(nib, ushort((rInTile << 3) | 5u)) << 4);
+            const uint lrow = (t << 2) + rInTile;
+            threadgroup uchar* dst = tgSc8 + lrow * 36u;
+            if (!SC_ALL_FIT && base == 255u) {
+                const device uchar* srow = sc + (size_t(expert) * N + size_t(n0) + lrow) * 36u;
+                _Pragma("clang loop unroll(full)")
+                for (uint it = 0u; it < 5u; it++) {
+                    const uint s = sub + it * 8u;
+                    if (s < 36u) dst[s] = srow[s];
+                }
+            } else {
+                uint sw = w;
+                _Pragma("clang loop unroll(full)")
+                for (uint it = 0u; it < 5u; it++, sw >>= 3) {
+                    const uint s = sub + it * 8u;
+                    if (s < 36u) dst[s] = uchar(base + (sw & 7u));
+                }
+            }
         }
     }
 }
