@@ -113,6 +113,21 @@ extension EngineLoopV2 {
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }()
 
+    /// Stage the next plan's row eligibility before the acceptance readback
+    /// (`DARKBLOOM_INKLING2_BOUNDARY_HOIST`, default on; `0` keeps the record's order).
+    static let mtpBoundaryHoistEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BOUNDARY_HOIST"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// A fast-committed round's finished step and its verify window's input states are released
+    /// after the next launch instead of before it (`DARKBLOOM_INKLING2_BOUNDARY_DEFER`, default on;
+    /// `0` keeps the record's order). Object lifetime only.
+    static let mtpBoundaryDeferEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BOUNDARY_DEFER"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     private typealias MTPPrelaunchRow = (
         id: CBv2RequestID, batchIndex: Int, seed: Int32, hidden: MLXArray,
         state: any CBv2MTPRequestState, committedDrafts: Int, remaining: Int
@@ -295,6 +310,14 @@ extension EngineLoopV2 {
         if nativeCommitHeld {
             nativeShutdownState?.endCommit()
             nativeCommitHeld = false
+        }
+        // Stage the next plan's row eligibility while the window still runs; only a fast commit keeps it.
+        var keepsBoundaryHoist = false
+        defer { if !keepsBoundaryHoist { mtpBoundaryHoist = nil } }
+        if Self.mtpBoundaryHoistEnabled, allowDeferPostFinalize, verify.rows.count == 1,
+            !step.discard.contains(verify.rows[0].id)
+        {
+            mtpStageBoundaryHoist(for: verify.rows[0].id)
         }
         var host: [Int32] = []
         var policyTopTwoHost: [Float]?
@@ -482,7 +505,8 @@ extension EngineLoopV2 {
                         if evaluations.count == 1, evaluations[0].isCaptured {
                             do {
                                 let keepPos = (siblingBranch2 && confirmed == 2) ? 3 : confirmed
-                                try evaluations[0].commit(keepPositions: keepPos)
+                                try evaluations[0].commit(
+                                    keepPositions: keepPos, retainingStates: Self.mtpBoundaryDeferEnabled)
                             } catch {
                                 preconditionFailure(
                                     "CBv2 captured MTP finalization failed for \(id): \(error)")
@@ -579,6 +603,8 @@ extension EngineLoopV2 {
                     let confirmedGenerated = rec.generatedTokenCount
                     let naturalAccepted = accepted
                     let emittedTokens = kept
+                    // The closure below holds the finished step until the flush after the next launch.
+                    let retiredStep = Self.mtpBoundaryDeferEnabled ? step : nil
 
                     let commitRound = { [self] in
                         // Record the round audit strictly BEFORE delta emission so
@@ -634,6 +660,7 @@ extension EngineLoopV2 {
                             computedTokens: confirmedComputed,
                             generatedTokens: confirmedGenerated,
                             now: config.clock.now())
+                        withExtendedLifetime(retiredStep) {}
                         }
                     } else {
                         pendingMTPPostFinalize = { [self] in
@@ -648,8 +675,10 @@ extension EngineLoopV2 {
                             computedTokens: confirmedComputed,
                             generatedTokens: confirmedGenerated,
                             now: config.clock.now())
+                        withExtendedLifetime(retiredStep) {}
                         }
                     }
+                    keepsBoundaryHoist = true
                     deferredPostFinalize = true
                     return true
                 }
@@ -1042,6 +1071,40 @@ extension EngineLoopV2 {
                 finishReason = CBv2NonFiniteLogits.finishReason
             }
 
+            // Hand tokens to the stream before KV/drafter reconciliation when
+            // nothing below can alter what is emitted (no stop strings, no logprobs).
+            let emitFirst =
+                Self.mtpFinalEmitFirstEnabled && !hasStopStrings
+                && rec.request.sampling.topLogprobs == 0
+            if emitFirst {
+                let confirmedEarly = kept.count
+                mtp.recordRound(
+                    drafted: k, accepted: min(accepted, confirmedEarly), emitted: confirmedEarly,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmedEarly))
+                let endsWithStopToken = finishReason == .stop
+                let visibleTokens = outcome.constraintFailure == nil ? kept : Array(kept.dropLast())
+                let pushTokens = endsWithStopToken ? Array(visibleTokens.dropLast()) : visibleTokens
+                let allTokens = visibleTokens
+                let stream = stream(for: id)
+                stream?.reserveEmission()
+                let trackedLoop = nativeShutdownState == nil ? nil : self
+                enqueueDetokenization(owner: detokenizer) {
+                    let text = pushTokens.isEmpty ? "" : (detokenizer?.push(pushTokens) ?? "")
+                    let publish: () -> Void = {
+                        stream?.emit(
+                            .delta(text: text, tokens: allTokens, logprobs: nil),
+                            consumingReservation: true)
+                    }
+                    if let trackedLoop {
+                        _ = trackedLoop.nativeCommit(publish)
+                    } else {
+                        publish()
+                    }
+                }
+            }
+
             // Correct KV and scheduler state before any terminal release.
             let confirmed = kept.count
             round.committedVerifyTokenCount +=
@@ -1151,7 +1214,9 @@ extension EngineLoopV2 {
                 }
                 return (true, entries)
             }
-            if hasStopStrings {
+            if emitFirst {
+                // already emitted above
+            } else if hasStopStrings {
                 // A grammar-failing token is never emitted (ordinary decode
                 // finishes with the error before emitting it).
                 let visibleTokens = keptFailingToken ? Array(kept.dropLast()) : kept
@@ -1202,11 +1267,13 @@ extension EngineLoopV2 {
                 decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
             }
             // engine-local: per-round audit record (benchmark free-run audit)
-            mtp.recordRound(
-                drafted: k, accepted: observedAccepted, emitted: confirmed,
-                audit: CBv2MTPRoundAuditRecord(
-                    requestID: id.raw, drafted: k,
-                    accepted: accepted, committed: confirmed))
+            if !emitFirst {
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+            }
             let rejectionObserved = accepted < k && confirmed > accepted
             let acceptanceTruncated =
                 !rejectionObserved && confirmed <= accepted && confirmed < k
