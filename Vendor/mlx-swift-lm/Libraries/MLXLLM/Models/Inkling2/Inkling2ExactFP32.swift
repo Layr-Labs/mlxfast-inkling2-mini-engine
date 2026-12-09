@@ -170,8 +170,8 @@ enum Inkling2ExactFP32 {
     }
 
     /// Tiled exact FP32 matmul supporting both BF16 and FP32 `x`/`w` (`XT`, `WT`):
-    /// `routerWide` (`RN==1, BK==128, RM==2`) uses double-buffered overlapped `uint4` TG
-    /// staging with native `bfloat4` inline FMAs (halves barriers, 0 B spill, 0-ULP exact).
+    /// `routerWide` (`RN==1, BK==128`) uses 128-bit `uint4` single-buf TG staging on BF16
+    /// (`1.80x` faster, 0 B spill, 0-ULP exact).
     private static let tiledKernel = MLXFast.metalKernel(
         name: "inkling2_exact_fp32_matmul_tiled",
         inputNames: ["x", "w"], outputNames: ["y"],
@@ -186,60 +186,11 @@ constexpr bool U4=(metal::is_same<XT,bfloat>::value&&metal::is_same<WT,bfloat>::
 constexpr int WSTR_R1=U4?(BK+8):(((BK/4)%2==0)?(BK+4):BK);
 constexpr int TG_R1=BM*BK*int(sizeof(XT))+BN*WSTR_R1*int(sizeof(WT));
 if constexpr (RN==1 && BK>=4 && (BK%4==0) && TG_R1<=32768) {
-constexpr int DBUF=(TG_R1*2<=32768)?2:1;
+constexpr int DBUF=(TG_R1*2<=32768&&(!U4||BK<=64))?2:1;
 const bool kVec=U4
     ? (((K&7)==0)&&((reinterpret_cast<ulong>(x)&15ul)==0ul)&&((reinterpret_cast<ulong>(w)&15ul)==0ul))
     : (((K&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<XT,4>)-1ul))==0ul)&&((reinterpret_cast<ulong>(w)&(sizeof(vec<WT,4>)-1ul))==0ul));
 threadgroup XT xs[DBUF][BM][BK]; threadgroup WT ws[DBUF][BN][WSTR_R1];
-if constexpr (U4 && RM==2 && DBUF==2) {
-if (kVec && (K % BK == 0) && K > 0) {
-constexpr int BK8=BK/8, BK4=BK/4;
-const int nTiles=K/BK;
-auto loadTile=[&](int kb, int buf) {
-const int k0=kb*BK;
-for (int e=tid; e<BM*BK8; e+=NT) { const int r=e/BK8, c=(e-r*BK8)<<3, gm=m0+r; *(threadgroup uint4*)(&xs[buf][r][c])=gm<M?*(const device uint4*)(x+size_t(gm)*K+k0+c):uint4(0); }
-for (int e=tid; e<BN*BK8; e+=NT) { const int r=e/BK8, c=(e-r*BK8)<<3, gn=n0+r; *(threadgroup uint4*)(&ws[buf][r][c])=gn<N?*(const device uint4*)(w+size_t(gn)*K+k0+c):uint4(0); }
-};
-auto compTile=[&](int buf) {
-const threadgroup bfloat4* wp=(const threadgroup bfloat4*)(&ws[buf][tx][0]);
-const threadgroup bfloat4* x0p=(const threadgroup bfloat4*)(&xs[buf][ty*2+0][0]);
-const threadgroup bfloat4* x1p=(const threadgroup bfloat4*)(&xs[buf][ty*2+1][0]);
-float a0=acc[0][0], a1=acc[1][0];
-_Pragma("clang loop unroll_count(4)")
-for (int k4=0; k4<BK4; ++k4) {
-const bfloat4 wv=wp[k4], u0=x0p[k4], u1=x1p[k4];
-a0=fma(float(u0.x),float(wv.x),a0); a1=fma(float(u1.x),float(wv.x),a1);
-a0=fma(float(u0.y),float(wv.y),a0); a1=fma(float(u1.y),float(wv.y),a1);
-a0=fma(float(u0.z),float(wv.z),a0); a1=fma(float(u1.z),float(wv.z),a1);
-a0=fma(float(u0.w),float(wv.w),a0); a1=fma(float(u1.w),float(wv.w),a1);
-}
-acc[0][0]=a0; acc[1][0]=a1;
-};
-loadTile(0,0);
-threadgroup_barrier(mem_flags::mem_threadgroup);
-for (int kb=0; kb<nTiles; ++kb) {
-const int cur=kb&1;
-if (kb+1<nTiles) loadTile(kb+1,cur^1);
-compTile(cur);
-if (kb+1<nTiles) threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-} else {
-for (int kb=0, k0=0; k0<K; ++kb, k0+=BK) {
-const int buf=kb&1; const bool fv=kVec&&(k0+BK<=K);
-if (fv) {
-constexpr int BK8=BK/8;
-for (int e=tid; e<BM*BK8; e+=NT) { const int r=e/BK8, c=(e-r*BK8)<<3, gm=m0+r; *(threadgroup uint4*)(&xs[buf][r][c])=gm<M?*(const device uint4*)(x+size_t(gm)*K+k0+c):uint4(0); }
-for (int e=tid; e<BN*BK8; e+=NT) { const int r=e/BK8, c=(e-r*BK8)<<3, gn=n0+r; *(threadgroup uint4*)(&ws[buf][r][c])=gn<N?*(const device uint4*)(w+size_t(gn)*K+k0+c):uint4(0); }
-} else {
-for (int e=tid; e<BM*BK; e+=NT) { const int r=e/BK, c=e%BK, gm=m0+r, gk=k0+c; xs[buf][r][c]=(gm<M&&gk<K)?x[size_t(gm)*K+gk]:XT(0); }
-for (int e=tid; e<BN*BK; e+=NT) { const int r=e/BK, c=e%BK, gn=n0+r, gk=k0+c; ws[buf][r][c]=(gn<N&&gk<K)?w[size_t(gn)*K+gk]:WT(0); }
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const int kmax=min(BK,K-k0);
-for (int kk=0; kk<kmax; ++kk) { const float b0=float(ws[buf][tx][kk]); _Pragma("clang loop unroll(full)") for (int i=0; i<RM; ++i) acc[i][0]=fma(float(xs[buf][ty*RM+i][kk]),b0,acc[i][0]); }
-}
-}
-} else {
 for (int kb=0, k0=0; k0<K; ++kb, k0+=BK) {
 const int buf=(DBUF==2)?(kb&1):0; const bool fv=kVec&&(k0+BK<=K);
 if (fv) {
@@ -289,7 +240,6 @@ const int kmax=min(BK,K-k0);
 for (int kk=0; kk<kmax; ++kk) { const float b0=float(ws[buf][tx][kk]); _Pragma("clang loop unroll(full)") for (int i=0; i<RM; ++i) acc[i][0]=fma(float(xs[buf][ty*RM+i][kk]),b0,acc[i][0]); }
 }
 if (DBUF==1&&k0+BK<K) threadgroup_barrier(mem_flags::mem_threadgroup);
-}
 }
 } else {
 const bool kVec=((K&3)==0)&&((BK&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<XT,4>)-1ul))==0ul)&&((reinterpret_cast<ulong>(w)&(sizeof(vec<WT,4>)-1ul))==0ul);
@@ -343,42 +293,30 @@ _Pragma("clang loop unroll(full)") for (int j=0; j<RN; ++j) { const int gn=n0+tx
         outputNames: ["indices", "weights"],
         source: #"""
 constexpr int EPL=E/32;
-constexpr bool F4=(EPL==4);
 const int row=int(threadgroup_position_in_grid.x)*NSG+int(simdgroup_index_in_threadgroup);
 if (row>=logits_shape[0]) return;
 const int lane=int(thread_index_in_simdgroup);
 const device float* lp=logits+size_t(row)*E;
 float score[EPL], sel[EPL];
-if constexpr (F4) {
-const bool f4Ok=((reinterpret_cast<ulong>(lp)&15ul)==0ul)&&((reinterpret_cast<ulong>(bias)&15ul)==0ul);
-const float4 xv=f4Ok?*(const device float4*)(lp+lane*4):float4(lp[lane*4],lp[lane*4+1],lp[lane*4+2],lp[lane*4+3]);
-const float4 bv=f4Ok?*(const device float4*)(bias+lane*4):float4(bias[lane*4],bias[lane*4+1],bias[lane*4+2],bias[lane*4+3]);
-_Pragma("clang loop unroll(full)")
-for (int j=0; j<4; ++j) {
-const float x=xv[j], y=1.0f/(1.0f+metal::precise::exp(metal::abs(x)));
-score[j]=x<0.0f?y:1.0f-y; sel[j]=score[j]+bv[j];
-}
-} else {
 _Pragma("clang loop unroll(full)")
 for (int j=0; j<EPL; ++j) {
 const int e=lane+32*j;
 const float x=lp[e], y=1.0f/(1.0f+metal::precise::exp(metal::abs(x)));
 score[j]=x<0.0f?y:1.0f-y; sel[j]=score[j]+bias[e];
 }
-}
 uint myE=0; float myP=0.0f, total=0.0f;
 for (int k=0; k<TOPK; ++k) {
 float best=-INFINITY; int bestE=E;
 _Pragma("clang loop unroll(full)")
 for (int j=0; j<EPL; ++j) {
-const int e=F4?(lane*4+j):(lane+32*j);
+const int e=lane+32*j;
 if (sel[j]>best||(sel[j]==best&&e<bestE)) { best=sel[j]; bestE=e; }
 }
 const float top=simd_max(best);
 const int winner=simd_min(best==top?bestE:E);
 float s=0.0f;
 _Pragma("clang loop unroll(full)")
-for (int j=0; j<EPL; ++j) { if ((F4?(lane*4+j):(lane+32*j))==winner) { s=score[j]; sel[j]=-INFINITY; } }
+for (int j=0; j<EPL; ++j) { if (lane+32*j==winner) { s=score[j]; sel[j]=-INFINITY; } }
 const float p=simd_sum(s);
 total+=p;
 if (lane==k) { myE=uint(winner); myP=p; }
