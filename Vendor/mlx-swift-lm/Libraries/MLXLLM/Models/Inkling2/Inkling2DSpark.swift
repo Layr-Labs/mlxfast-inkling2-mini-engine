@@ -491,9 +491,9 @@ public final class Inkling2DSparkModel: Module {
         else { return nil }
         return v
     }()
-    /// Quantization bit-width for DSpark layer-0 MLP weights (`INKLING2_DSPARK_BITS`: 4, 5, 6, 8, or 16; default 6).
-    static let dsparkBits: Int = parseBitsEnv("INKLING2_DSPARK_BITS", allowed: [4, 5, 6, 8, 16], default: 5)
-    /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`INKLING2_DSPARK_DEEP_MLP_BITS`: 4, 5, 6, 8, or 16; default `dsparkBits` = 6).
+    /// Quantization bit-width for DSpark layer-0 MLP weights (`INKLING2_DSPARK_BITS`: 4, 5, 6, 8, or 16; default 4).
+    static let dsparkBits: Int = parseBitsEnv("INKLING2_DSPARK_BITS", allowed: [4, 5, 6, 8, 16], default: 4)
+    /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`INKLING2_DSPARK_DEEP_MLP_BITS`: 4, 5, 6, 8, or 16; default `dsparkBits` = 4).
     static let dsparkDeepMlpBits: Int = parseBitsEnv(
         "INKLING2_DSPARK_DEEP_MLP_BITS", allowed: [4, 5, 6, 8, 16],
         default: dsparkBits)
@@ -505,8 +505,11 @@ public final class Inkling2DSparkModel: Module {
         }
         return explicitDsparkBits == nil ? 4 : nil
     }()
-    /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
+    /// Quantization bit-width for DSpark context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
     static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
+    /// Direct block projections share the attention override and use four bits by default.
+    private static let dsparkDirectAttnBits = parseBitsEnv(
+        "INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 4)
     /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
     static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
     /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 6).
@@ -3532,10 +3535,10 @@ public final class Inkling2DSparkModel: Module {
                 let guBits = Self.dsparkGateUpBits ?? mlpBits
                 let qkvW = concatenated(
                     [attn.qProj.weight, attn.kProj.weight, attn.vProj.weight], axis: 0)
-                let qkvQ = Self.quantizeWeight(qkvW, bits: attnBits, tiled: true)
+                let qkvQ = Self.quantizeWeight(qkvW, bits: Self.dsparkDirectAttnBits, tiled: true)
                 let qOnlyQ: QuantizedLinearWeights? = nil
                 let kvOnlyQ: QuantizedLinearWeights? = nil
-                let oQ = Self.quantizeWeight(attn.oProj.weight, bits: attnBits, tiled: !isLast)
+                let oQ = Self.quantizeWeight(attn.oProj.weight, bits: Self.dsparkDirectAttnBits, tiled: !isLast)
                 let kvCtxW = concatenated(
                     [attn.kProjContext.weight, attn.vProjContext.weight], axis: 0)
                 kvCtxBF16List.append(kvCtxW)
