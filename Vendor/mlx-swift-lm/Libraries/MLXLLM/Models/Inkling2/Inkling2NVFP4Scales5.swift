@@ -33,6 +33,10 @@ enum Inkling2NVFP4Scales5 {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NVFP4_SC5"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    static let sc4Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NVFP4_SC4"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     static let mxSc3Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MXFP8_SC3"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
@@ -108,6 +112,101 @@ enum Inkling2NVFP4Scales5 {
         }
     }
 
+    // Mode 2: NVFP4 4-bit K = 2304 (SB = 72, SK = 8, 9 SBs/lane) -> [E, N/4, 80] uint32 (80 B/row, -16.7% vs SC5).
+    private static let encodeMode2Kernel = MLXFast.metalKernel(
+        name: "inkling2_nvfp4_sc4_encode_m2",
+        inputNames: ["sc", "prm"],
+        outputNames: ["packed"],
+        source: """
+            const uint E = prm[0], N = prm[1];
+            const uint totalWarps = E * (N >> 2);
+            const uint gtid = thread_position_in_grid.x;
+            const uint warpIdx = gtid >> 5;
+            const uint lane32 = gtid & 31u;
+            if (warpIdx >= totalWarps) return;
+            const uint tilesPerE = N >> 2;
+            const uint e = warpIdx / tilesPerE;
+            const uint row = (warpIdx % tilesPerE) * 4u + (lane32 >> 3);
+            const uint ks = lane32 & 7u;
+            const device ushort* srow = ((const device ushort*)sc) + (size_t(e) * N + row) * 72u;
+            uint vals[18];
+            uint mn = 255u, mx = 0u;
+            #pragma unroll
+            for (uint it = 0u; it < 9u; it++) {
+                const uint s16 = uint(srow[ks + it * 8u]);
+                const uint a = s16 & 0xFFu;
+                const uint b = s16 >> 8;
+                vals[it * 2u] = a;
+                vals[it * 2u + 1u] = b;
+                mn = min(mn, min(a, b));
+                mx = max(mx, max(a, b));
+            }
+            uint w0 = 0u, w1 = 0u, h16 = 63u << 8;
+            if (mx - mn <= 15u && mn >= 64u && mx < 127u && mn <= 126u) {
+                const uint bc = mn - 64u;
+                #pragma unroll
+                for (uint i = 0u; i < 8u; i++) {
+                    w0 |= ((vals[i] - mn) & 15u) << (i * 4u);
+                    w1 |= ((vals[8u + i] - mn) & 15u) << (i * 4u);
+                }
+                h16 = ((vals[16] - mn) & 15u)
+                    | (((vals[17] - mn) & 15u) << 4)
+                    | (bc << 8);
+            }
+            const uint oddH16 = simd_shuffle_xor(h16, 1u);
+            device uint* dst = packed + size_t(warpIdx) * 80u;
+            dst[lane32] = w0;
+            dst[32u + lane32] = w1;
+            if ((lane32 & 1u) == 0u) {
+                dst[64u + (lane32 >> 1)] = h16 | (oddH16 << 16);
+            }
+            """)
+
+    private static let verifyMode2Kernel = MLXFast.metalKernel(
+        name: "inkling2_nvfp4_sc4_verify_m2",
+        inputNames: ["packed", "sc", "prm"],
+        outputNames: ["stats"],
+        source: """
+            const uint E = prm[0], N = prm[1];
+            const uint totalWarps = E * (N >> 2);
+            const uint gtid = thread_position_in_grid.x;
+            const uint warpIdx = gtid >> 5;
+            const uint lane32 = gtid & 31u;
+            if (warpIdx >= totalWarps) return;
+            const uint tilesPerE = N >> 2;
+            const uint e = warpIdx / tilesPerE;
+            const uint row = (warpIdx % tilesPerE) * 4u + (lane32 >> 3);
+            const uint ks = lane32 & 7u;
+            const device ushort* srow = ((const device ushort*)sc) + (size_t(e) * N + row) * 72u;
+            const device uint* src = packed + size_t(warpIdx) * 80u;
+            const uint w0 = src[lane32];
+            const uint w1 = src[32u + lane32];
+            const uint h16 = (src[64u + (lane32 >> 1)] >> ((lane32 & 1u) << 4)) & 0xFFFFu;
+            const uint bc = (h16 >> 8) & 0x3Fu;
+            uint rowOvf = (bc == 63u) ? 1u : 0u;
+            rowOvf |= simd_shuffle_xor(rowOvf, 1u);
+            rowOvf |= simd_shuffle_xor(rowOvf, 2u);
+            rowOvf |= simd_shuffle_xor(rowOvf, 4u);
+            if (ks == 0u && rowOvf != 0u) {
+                atomic_fetch_add_explicit((device atomic_uint*)(stats + 1), 1u, memory_order_relaxed);
+            }
+            if (bc == 63u) {
+                return;
+            }
+            const uint base = bc + 64u;
+            uint bad = 0u;
+            #pragma unroll
+            for (uint it = 0u; it < 9u; it++) {
+                const uint s = ks + it * 8u;
+                const uint pair = (it < 4u) ? (w0 >> (it * 8u)) : ((it < 8u) ? (w1 >> ((it - 4u) * 8u)) : h16);
+                const uint dec = (base + (pair & 15u)) | ((base + ((pair >> 4) & 15u)) << 8);
+                if (dec != uint(srow[s])) bad++;
+            }
+            if (bad != 0u) {
+                atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory_order_relaxed);
+            }
+            """)
+
     // Mode 1: K = 2304 (SB = 72, SK = 8, 9 SBs/lane) -> [E, N/4, 3, 32] uint32 (96 B/row).
     private static let encodeMode1Kernel = MLXFast.metalKernel(
         name: "inkling2_nvfp4_sc5_encode_m1",
@@ -180,7 +279,10 @@ enum Inkling2NVFP4Scales5 {
             const device uint* src = packed + size_t(warpIdx) * 96u + lane32;
             const uint sw0 = src[0u], sw1 = src[32u], sw2 = src[64u];
             const uint baseCode = (sw0 >> 30) | ((sw1 >> 28) & 0xCu) | ((sw2 >> 26) & 0x30u);
-            if (baseCode == 63u) return;
+            if (baseCode == 63u) {
+                atomic_fetch_add_explicit((device atomic_uint*)(mismatches + 1), 1u, memory_order_relaxed);
+                return;
+            }
             const uint base = baseCode + 64u;
             const uint ws[3] = {sw0, sw1, sw2};
             uint bad = 0u;
@@ -280,7 +382,10 @@ enum Inkling2NVFP4Scales5 {
             const uint baseCode = (sub & 1u)
                 ? ((other & 0xFu) | ((my & 3u) << 4))
                 : ((my & 0xFu) | ((other & 3u) << 4));
-            if (baseCode == 63u) return;
+            if (baseCode == 63u) {
+                if (sub == 0u) atomic_fetch_add_explicit((device atomic_uint*)(mismatches + 1), 1u, memory_order_relaxed);
+                return;
+            }
             const uint base = baseCode + 64u;
             const uint sw1 = (sub < 4u) ? w1 : (w1 >> 20);
             uint bad = 0u;
@@ -399,6 +504,27 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
         }
         guard sCount == k / 16 else { return nil }
         if k == 2304 {
+            var sc4Candidate: (MLXArray, UInt32)? = nil
+            if sc4Enabled {
+                let p4 = encodeMode2Kernel(
+                    [scales, prm],
+                    grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[e, n / 4, 80]], outputDTypes: [.uint32])[0]
+                let st4 = verifyMode2Kernel(
+                    [p4, scales, prm],
+                    grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
+                eval(p4, st4)
+                let arr = st4.asArray(UInt32.self)
+                let totalRows = UInt64(e) * UInt64(n)
+                if arr[0] == 0 && arr[1] == 0 {
+                    return Inkling2NVFP4Scales5Bank(
+                        experts: e, outputs: n, inputs: k, mode: 2, packed: p4, allFit: true)
+                }
+                if arr[0] == 0 && UInt64(arr[1]) * 32 <= totalRows {
+                    sc4Candidate = (p4, arr[1])
+                }
+            }
             let packed = encodeMode1Kernel(
                 [scales, prm],
                 grid: (grid, 1, 1), threadGroup: (256, 1, 1),
@@ -406,10 +532,20 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
             let mm = verifyMode1Kernel(
                 [packed, scales, prm],
                 grid: (grid, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+                outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
             eval(packed, mm)
-            guard mm.item(UInt32.self) == 0 else { return nil }
-            return Inkling2NVFP4Scales5Bank(experts: e, outputs: n, inputs: k, mode: 1, packed: packed)
+            let st1 = mm.asArray(UInt32.self)
+            guard st1[0] == 0 else { return nil }
+            if st1[1] == 0 {
+                return Inkling2NVFP4Scales5Bank(
+                    experts: e, outputs: n, inputs: k, mode: 1, packed: packed, allFit: true)
+            }
+            if let (p4, _) = sc4Candidate {
+                return Inkling2NVFP4Scales5Bank(
+                    experts: e, outputs: n, inputs: k, mode: 2, packed: p4, allFit: false)
+            }
+            return Inkling2NVFP4Scales5Bank(
+                experts: e, outputs: n, inputs: k, mode: 1, packed: packed, allFit: false)
         } else if k == 1152 {
             let packed = encodeMode3Kernel(
                 [scales, prm],
@@ -418,10 +554,12 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
             let mm = verifyMode3Kernel(
                 [packed, scales, prm],
                 grid: (grid, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+                outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
             eval(packed, mm)
-            guard mm.item(UInt32.self) == 0 else { return nil }
-            return Inkling2NVFP4Scales5Bank(experts: e, outputs: n, inputs: k, mode: 3, packed: packed)
+            let st3 = mm.asArray(UInt32.self)
+            guard st3[0] == 0 else { return nil }
+            return Inkling2NVFP4Scales5Bank(
+                experts: e, outputs: n, inputs: k, mode: 3, packed: packed, allFit: st3[1] == 0)
         }
         return nil
     }
