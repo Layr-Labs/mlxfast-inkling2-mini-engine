@@ -208,7 +208,8 @@ extension EngineLoopV2 {
     ) -> CBv2MTPPlanAction {
         guard let mtp else { return .none }
         guard mtpHistoryEligible(rec) else { return .none }
-        let depth = mtp.planDepth
+        let offeredDepth = mtp.planDepth
+        let depth = Self.mtpDecoupledDSparkDepth(driver: mtp, offered: offeredDepth)
         guard let state = kvStates[rec.id] else { return .none }
         guard mtpCachedStorageEligible(for: rec.id, state: state) else {
             if recordSkips { mtp.recordSkip("kv_unsupported") }
@@ -234,7 +235,7 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
-            let extK = Self.mtpLookupExtendK
+            let extK = min(Self.mtpLookupExtendK, offeredDepth)
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,

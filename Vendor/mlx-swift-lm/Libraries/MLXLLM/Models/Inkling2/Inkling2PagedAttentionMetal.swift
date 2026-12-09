@@ -1114,7 +1114,7 @@ enum Inkling2PagedAttentionMetal {
             const int qpos = qstart + i;
             // The sibling's window starts at its logical position, but its own
             // key is written at its physical position.
-            const int logical_qpos = qpos - int(SIBLING_TILE && L == 3 && i == 2 && info[7] != 0);
+            const int logical_qpos = qpos - int(SIBLING_TILE && (L == 3 || L == 4) && i == 2 && info[7] != 0);
             const int lo = ink2::lowest_key(logical_qpos, base, window);
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             float m = -FLT_MAX;
@@ -1903,7 +1903,7 @@ enum Inkling2PagedAttentionMetal {
                     b, kvh, KVH, L, i0, i1, knew, vnew, table, tlen, qstart, pages, tid);
             }
             DEAD_TILE
-            const bool sib = (L == 3) && (info[7] != 0);
+            const bool sib = (L == 3 || L == 4) && (info[7] != 0);
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             const int p = pfirst + z;
             const int q0 = qstart + ((sib && i0 == 2) ? 1 : i0), q_max = qstart + i1;
@@ -2251,7 +2251,7 @@ enum Inkling2PagedAttentionMetal {
                 ink2::write_new_tokens<T, S, D, 256, TM>(
                     b, kvh, KVH, L, i0, i1, knew, vnew, table, tlen, qstart, pages, tid);
             }
-            const bool sib = (L == 3) && (info[7] != 0);
+            const bool sib = (L == 3 || L == 4) && (info[7] != 0);
             const int q0 = qstart + ((sib && i0 == 2) ? 1 : i0), q_max = qstart + i1;
             const int lo_min = ink2::lowest_key(q0, base, window);
             const int pfirst = lo_min / PTOK;
@@ -2666,7 +2666,7 @@ enum Inkling2PagedAttentionMetal {
             const float sc_l2e = as_type<float>(info[4]);
             const device int32_t* table = tables + (size_t)b * maxp;
             const int live_cap = LIVE_CAP_EXPR;
-            const bool sib = (L == 3) && (info[7] != 0);
+            const bool sib = (L == 3 || L == 4) && (info[7] != 0);
 
             if (i0 >= live_cap) {
                 if (z == 0) {

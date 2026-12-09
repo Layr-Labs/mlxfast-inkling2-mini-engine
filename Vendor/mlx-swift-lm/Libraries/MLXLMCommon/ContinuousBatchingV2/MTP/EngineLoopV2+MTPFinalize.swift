@@ -130,7 +130,7 @@ extension EngineLoopV2 {
             let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter
         else { return false }
         let limit = mtp.maximumAutomaticDepth(plannedDecodeRows: batch)
-        var nextDepth = min(fixedBaseDepth, limit)
+        var nextDepth = min(Self.mtpDecoupledDSparkDepth(driver: mtp, offered: fixedBaseDepth), limit)
         if mtp.usesFastAdaptiveDepth {
             nextDepth =
                 batch == 1
@@ -345,7 +345,7 @@ extension EngineLoopV2 {
         let draftCount = verify.rows.count * k
         let targetWidth = 1 + k
         let isSiblingRound =
-            verify.hasSiblingFlag && verify.rows.count == 1 && k == 2
+            verify.hasSiblingFlag && verify.rows.count == 1 && (k == 2 || k == 3)
             && host.count > draftCount + targetWidth && host[draftCount + targetWidth] != 0
 
         // Fast path for an active single-stream continuing MTP verify round:
@@ -505,6 +505,9 @@ extension EngineLoopV2 {
                         }
                     }
                     if siblingBranch2 && confirmed == 2 {
+                        if targetWidth > 3 {
+                            for sequence in metadata.storageRows { sequence.rollback(targetWidth - 3) }
+                        }
                         for sequence in metadata.storageRows { sequence.promoteSiblingBranch2() }
                     } else if rejected > 0 {
                         for sequence in metadata.storageRows { sequence.rollback(rejected) }
@@ -764,7 +767,7 @@ extension EngineLoopV2 {
             }
             let committed: [Int]
             if siblingBranch2 {
-                committed = [drafts[1], targets[2], targets[2]]
+                committed = [drafts[1], targets[2]] + Array(repeating: targets[2], count: max(0, targetWidth - 2))
             } else {
                 committed = (0 ..< targetWidth).map { $0 < accepted ? drafts[$0] : targets[$0] }
             }
@@ -1044,6 +1047,33 @@ extension EngineLoopV2 {
 
             // Correct KV and scheduler state before any terminal release.
             let confirmed = kept.count
+            let observedAccepted = min(accepted, confirmed)
+            let wantsLogprobs = rec.request.sampling.topLogprobs > 0
+            let emittedFinalEarly =
+                Self.mtpFinalEmitFirstEnabled
+                && finishReason != nil
+                && !hasStopStrings
+                && !wantsLogprobs
+                && outcome.constraintFailure == nil
+                && nativeShutdownState == nil
+            if emittedFinalEarly {
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+                let endsWithStopToken = finishReason == .stop
+                let allTokens = kept
+                let pushTokens = endsWithStopToken ? Array(allTokens.dropLast()) : allTokens
+                let stream = stream(for: id)
+                stream?.reserveEmission()
+                enqueueDetokenization(owner: detokenizer) {
+                    let text = pushTokens.isEmpty ? "" : (detokenizer?.push(pushTokens) ?? "")
+                    stream?.emit(
+                        .delta(text: text, tokens: allTokens, logprobs: nil),
+                        consumingReservation: true)
+                }
+            }
             round.committedVerifyTokenCount +=
                 kept.filter {
                     !rec.request.stopTokens.contains($0)
@@ -1090,6 +1120,9 @@ extension EngineLoopV2 {
                 }
             }
             if outcome.siblingBranch2 && confirmed == 2 {
+                if targetWidth > 3 {
+                    for sequence in metadata.storageRows { sequence.rollback(targetWidth - 3) }
+                }
                 for sequence in metadata.storageRows { sequence.promoteSiblingBranch2() }
                 anyRejected = true
             } else if rejected > 0 {
@@ -1134,7 +1167,6 @@ extension EngineLoopV2 {
             // gather does not cover them (unreachable under the admission
             // gate), the tokens are withheld and the request ends with an
             // error, counted as `logprob_gather_mismatch`.
-            let wantsLogprobs = rec.request.sampling.topLogprobs > 0
             func emittedLogprobs(_ tokens: [Int]) -> (ok: Bool, value: [CBv2TokenLogprob]?) {
                 guard wantsLogprobs, !tokens.isEmpty else { return (true, nil) }
                 let base = batchIndex * (1 + k)
@@ -1151,7 +1183,9 @@ extension EngineLoopV2 {
                 }
                 return (true, entries)
             }
-            if hasStopStrings {
+            if emittedFinalEarly {
+                // Already recorded round audit and enqueued delta emission above.
+            } else if hasStopStrings {
                 // A grammar-failing token is never emitted (ordinary decode
                 // finishes with the error before emitting it).
                 let visibleTokens = keptFailingToken ? Array(kept.dropLast()) : kept
@@ -1188,7 +1222,6 @@ extension EngineLoopV2 {
                 }
             }
 
-            let observedAccepted = min(accepted, confirmed)
             // Per-request timing: this verify row confirmed at the step's
             // readback-done instant (already read by `finalize`).
             rec.recordStepParticipation(step: step, batchRows: step.tokenProducingRows)
@@ -1202,11 +1235,13 @@ extension EngineLoopV2 {
                 decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
             }
             // engine-local: per-round audit record (benchmark free-run audit)
-            mtp.recordRound(
-                drafted: k, accepted: observedAccepted, emitted: confirmed,
-                audit: CBv2MTPRoundAuditRecord(
-                    requestID: id.raw, drafted: k,
-                    accepted: accepted, committed: confirmed))
+            if !emittedFinalEarly {
+                mtp.recordRound(
+                    drafted: k, accepted: observedAccepted, emitted: confirmed,
+                    audit: CBv2MTPRoundAuditRecord(
+                        requestID: id.raw, drafted: k,
+                        accepted: accepted, committed: confirmed))
+            }
             let rejectionObserved = accepted < k && confirmed > accepted
             let acceptanceTruncated =
                 !rejectionObserved && confirmed <= accepted && confirmed < k
@@ -1347,7 +1382,8 @@ extension EngineLoopV2 {
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
-        let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let nextDraftDepth = Self.mtpDecoupledDSparkDepth(
+            driver: mtp, offered: mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens)
         guard nextDraftDepth > 0 else { return }
         let roots = speculator.speculateNextRound(
             targetTokens: targetTokens,
