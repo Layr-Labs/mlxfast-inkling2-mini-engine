@@ -851,7 +851,7 @@ extension EngineLoopV2 {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
-        if mtpSAMLookupEnabled, minN >= 8, let rid = requestID {
+        if mtpSAMLookupEnabled, minN >= 4, let rid = requestID {
             return CBv2PromptSuffixStore.shared.lookup(
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,

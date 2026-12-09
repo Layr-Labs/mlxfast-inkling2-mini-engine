@@ -1581,7 +1581,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private static let certifiedBM: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED_BM"],
             let v = Int(raw), v == 4 || v == 8
-        else { return 8 }
+        else { return 4 }
         return v
     }()
     private static let dsparkBaseQ3GemvKernel = MLXFast.metalKernel(

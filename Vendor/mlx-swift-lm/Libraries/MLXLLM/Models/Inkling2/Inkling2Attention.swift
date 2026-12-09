@@ -335,6 +335,10 @@ final class Inkling2Attention: Module {
             _decodeProjections.shared = shared
             _decodeProjections.sharedPadded = sharedPadded
             _decodeProjections.query = shared[0 ..< queryRows]
+            let queryPaddedRows = ((queryRows + 127) / 128) * 128
+            if let sharedPadded, queryPaddedRows <= sharedPadded.dim(0) {
+                _decodeProjections.queryPadded = sharedPadded[0 ..< queryPaddedRows]
+            }
         }
         let buffers = _decodeProjections
         let saved = (

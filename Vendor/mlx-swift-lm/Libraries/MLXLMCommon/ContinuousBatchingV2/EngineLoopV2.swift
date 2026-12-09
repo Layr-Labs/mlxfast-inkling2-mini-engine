@@ -2857,6 +2857,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         residentPrefixCursorByID.removeValue(forKey: id)
         recurrentCheckpointGeometry.removeValue(forKey: id)
         discardHybridCheckpoints(id)
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
         mtp?.requestDidFinish(id)
     }
 
@@ -6093,8 +6094,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         // expire the new request early).
         leasesByID.removeValue(forKey: id)
         clearUsageSnapshot(id)
-        // MTP: ids are reusable, so every per-id trace (carry, marks) must
+        // MTP: ids are reusable, so every per-id trace (carry, marks, prompt SAM) must
         // go on every finish path.
+        CBv2PromptSuffixStore.shared.remove(requestID: id.raw)
         mtp?.requestDidFinish(id)
         guard let rec = scheduler.finish(id: id, reason: reason) else {
             // A duplicate finish can arrive after the scheduler row was

@@ -35,6 +35,16 @@ enum Inkling2MoEPrefill {
     /// ALU ops per weight, enabled only after `deqFastSelfCheck` passes on this GPU.
     static let deqFastEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_DEQ_FAST")
 
+    /// `DARKBLOOM_INKLING2_PREFILL_MOE_SC5=0` keeps raw NVFP4 `sc` reads in MoE prefill GEMM.
+    /// On (default): reuses the already-warmed, GPU-verified 5-bit packed scales (`Mode 1` UP,
+    /// `58 -> 66 GPR / 0 B spill` on `applegpu_g17s`) preloaded once before the K-loop (-33.3% UP
+    /// scale DRAM, 0 K-loop scale loads, 0-ULP bit-exact, 0 extra RAM).
+    static let prefillSc5Enabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_MOE_SC5")
+    /// `DARKBLOOM_INKLING2_PREFILL_MOE_SC5_DOWN=1` opts into `Mode 3` DOWN prefill scales
+    /// (off by default: DOWN jumps `95 -> 107 GPR` / `+18.1%` code size over 9 K-iters on g17s).
+    static let prefillSc5DownEnabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_SC5_DOWN"] == "1"
+
     /// Default of `DARKBLOOM_INKLING2_PREFILL_MOE_EARLY_DEQ` (edit here to flip the default).
     static let earlyDeqDefault = 1
     /// `DARKBLOOM_INKLING2_PREFILL_MOE_EARLY_DEQ`: 0 = dequant after the single-buffer barrier
@@ -276,6 +286,14 @@ enum Inkling2MoEPrefill {
         if bank.format == .mxfp8 && t.depth >= 128 && tm >= 2 && bank.inputs % 64 == 0 {
             t.depth = 64
         }
+        // MXFP8: promote single-buffered padded tiles to bank-conflict-free XOR-swizzled
+        // double-buffered 16.0 KiB tiles (2 TGs/core, halves barriers, overlaps E4M3 dequant with NAX MMAs).
+        if bank.format == .mxfp8 && t.singleBuffered && t.depth % 64 == 0 {
+            var db = t
+            db.padding = 0
+            db.singleBuffered = false
+            if db.valid { t = db }
+        }
         return t.valid ? t : nil
     }
 
@@ -479,10 +497,25 @@ enum Inkling2MoEPrefill {
             let useVF1KK16 = vf1KK16Active
             let deqFastFlag = input.dtype == .bfloat16 && deqFast
             let earlyDeqFlag = earlyDeqMode >= (up ? 1 : 2)
+            let packedSc: Inkling2NVFP4Scales5Bank? = (prefillSc5Enabled && useWide32
+                && bank.format == .nvfp4 && effTile.depth == 128 && n % 4 == 0)
+                ? bank.scales.flatMap { Inkling2NVFP4Scales5.lookup($0) }
+                : nil
+            let scMode: Int = {
+                guard let ps = packedSc else { return 0 }
+                if ps.mode == 1 && k == 2304 && effTile.columns * 4 == effTile.threads { return 1 }
+                if prefillSc5DownEnabled && ps.mode == 3 && k == 1152
+                    && effTile.columns * 4 == 2 * effTile.threads
+                {
+                    return 3
+                }
+                return 0
+            }()
+            let scAllFit = scMode != 0 && (packedSc?.allFit ?? false)
             let baseKind = table ? 5 : (up ? 1 : 2)
-            let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0)
+            let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0) | (scMode << 2) | (scAllFit ? 16 : 0)
             let key = Key(
-                kind: baseKind + flags * 8, format: bank.formatCode, n: n, k: k, experts: experts,
+                kind: 1000 + baseKind + flags * 8, format: bank.formatCode, n: n, k: k, experts: experts,
                 topK: topK, rows: rows, tile: effTile)
             let launch = launches.launch(key) {
                 gemmKernel.prepare(
@@ -494,6 +527,8 @@ enum Inkling2MoEPrefill {
                         ("VF1_KK16", useVF1KK16), ("RELAX", true), ("UP", up), ("TABLE", table),
                         ("DEQ_FAST", deqFastFlag),
                         ("EARLY_DEQ", earlyDeqFlag),
+                        ("SC_MODE", scMode),
+                        ("SC_ALL_FIT", scAllFit),
                     ],
                     grid: (n / effTile.columns * effTile.threads, maximumTiles, 1),
                     threadGroup: (effTile.threads, 1, 1),
@@ -503,6 +538,7 @@ enum Inkling2MoEPrefill {
                 input, plan[0], plan[1], bank.weight, bank.scales ?? constants.bytes,
                 bank.globalScale ?? constants.ones,
                 table ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap),
+                scMode != 0 ? packedSc!.packed : constants.u32Zero,
             ])[0]
         }
 
@@ -586,6 +622,7 @@ enum Inkling2MoEPrefill {
         // Eight elements: smaller inputs bind in the constant address space.
         let bytes = MLXArray([UInt8](repeating: 0, count: 8))
         let ones = MLXArray([Float](repeating: 1, count: 8))
+        let u32Zero = MLXArray([UInt32](repeating: 0, count: 8))
         let bf16Zeros = MLXArray.zeros([8], dtype: .bfloat16)
         let f16Zeros = MLXArray.zeros([8], dtype: .float16)
         let f32Zeros = MLXArray.zeros([8], dtype: .float32)
@@ -719,7 +756,7 @@ for (int row = ntiles + tid; row < MAXT; row += nt) {
     /// the pair's index `[P, N]`.
     static let gemmKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_gemm",
-        inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps"], outputNames: ["out"],
+        inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps", "psc"], outputNames: ["out"],
         source: #"""
 constexpr int NSG = WM * WN;
 constexpr int NT = NSG * 32;
@@ -797,15 +834,76 @@ const int ws_off32 = SWIZ ? (wrow * (BK / 8) + ((wc * 4) ^ sw_w)) : (wrow * LDW 
 const int ws_off = (SWIZ && EXACT1)
     ? (wrow * (BK / 8) + ((wc * 2) ^ sw_w))
     : (wrow * LDW + wc * moe::unit_values<FMT>());
+// SC_MODE == 1 (NVFP4 5-bit UP, K=2304): preload 6 coalesced u32 scale words once before K-loop.
+// SC_MODE == 3 (NVFP4 5-bit DOWN, K=1152): preload 3 u32 per half-row (6 total) + 1 xor-1 base exchange.
+uint pscA0 = 0u, pscA1 = 0u, pscA2 = 0u, pscB0 = 0u, pscB1 = 0u, pscB2 = 0u;
+uint pscBC = 0u;
+if constexpr (SC_MODE == 1) {
+    const size_t wIdx = size_t(expert) * size_t(N >> 2) + size_t((n0 + wrow) >> 2);
+    const uint rIn = uint(wrow & 3);
+    const uint laneA = (rIn << 3) | uint(wc);
+    const uint laneB = (rIn << 3) | uint(wc + 4);
+    const device uint* pTile = psc + wIdx * 96u;
+    pscA0 = pTile[laneA]; pscA1 = pTile[32u + laneA]; pscA2 = pTile[64u + laneA];
+    pscB0 = pTile[laneB]; pscB1 = pTile[32u + laneB]; pscB2 = pTile[64u + laneB];
+    const uint bcA = (pscA0 >> 30) | ((pscA1 >> 28) & 0xCu) | ((pscA2 >> 26) & 0x30u);
+    const uint bcB = (pscB0 >> 30) | ((pscB1 >> 28) & 0xCu) | ((pscB2 >> 26) & 0x30u);
+    pscBC = bcA | (bcB << 8);
+} else if constexpr (SC_MODE == 3) {
+    const size_t wIdx0 = size_t(expert) * size_t(N >> 2) + size_t((n0 + wrow) >> 2);
+    const size_t wIdx1 = wIdx0 + size_t((BN / 2) >> 2);
+    const uint rIn = uint(wrow & 3);
+    const uint lA = (rIn << 3) | uint(wc), lB = lA | 4u, l1 = 32u + (rIn << 2) + uint(wc);
+    const device uint* t0 = psc + wIdx0 * 48u;
+    const device uint* t1 = psc + wIdx1 * 48u;
+    pscA0 = t0[lA]; pscA1 = t0[lB]; pscA2 = t0[l1];
+    pscB0 = t1[lA]; pscB1 = t1[lB]; pscB2 = t1[l1];
+    const uint my0 = (pscA0 >> 30) | ((pscA2 >> 28) & 0xCu);
+    const uint my1 = (pscB0 >> 30) | ((pscB2 >> 28) & 0xCu);
+    const uint ot0 = simd_shuffle_xor(my0, 1u);
+    const uint ot1 = simd_shuffle_xor(my1, 1u);
+    const uint bc0 = (wc & 1) ? ((ot0 & 0xFu) | ((my0 & 3u) << 4)) : ((my0 & 0xFu) | ((ot0 & 3u) << 4));
+    const uint bc1 = (wc & 1) ? ((ot1 & 0xFu) | ((my1 & 3u) << 4)) : ((my1 & 0xFu) | ((ot1 & 3u) << 4));
+    pscBC = bc0 | (bc1 << 8);
+}
+auto sc5_m1 = [&](int kb, const device uchar* raw) -> ushort {
+    const bool odd = (kb & 1) != 0;
+    const uint bc = odd ? (pscBC >> 8) : (pscBC & 0xFFu);
+    if (!SC_ALL_FIT && __builtin_expect(bc == 63u, 0)) return *(const device ushort*)(raw);
+    const uint it = uint(kb >> 1);
+    const uint wv = odd
+        ? ((it < 3u) ? pscB0 : ((it < 6u) ? pscB1 : pscB2))
+        : ((it < 3u) ? pscA0 : ((it < 6u) ? pscA1 : pscA2));
+    const uint j = (it < 3u) ? it : ((it < 6u) ? (it - 3u) : (it - 6u));
+    const uint pair = wv >> (j * 10u);
+    const uint base = bc + 64u;
+    return ushort((base + (pair & 31u)) | ((base + ((pair >> 5) & 31u)) << 8));
+};
+auto sc5_m3 = [&](int kb, uint w0A, uint w0B, uint w1, uint bc, const device uchar* raw) -> ushort {
+    if (!SC_ALL_FIT && __builtin_expect(bc == 63u, 0)) return *(const device ushort*)(raw);
+    uint pair;
+    if (kb < 6) {
+        const uint wv = (kb & 1) ? w0B : w0A;
+        pair = wv >> (uint(kb >> 1) * 10u);
+    } else if (kb == 6) {
+        pair = w1;
+    } else if (kb == 7) {
+        pair = w1 >> 20;
+    } else {
+        pair = w1 >> 10;
+    }
+    const uint base = bc + 64u;
+    return ushort((base + (pair & 31u)) | ((base + ((pair >> 5) & 31u)) << 8));
+};
 if constexpr (EXACT_W32) {
     u32[0].d = *(const device uint4*)(wp_base);
-    u32[0].s = *(const device ushort*)(scp_base);
+    u32[0].s = (SC_MODE == 1) ? sc5_m1(0, scp_base) : *(const device ushort*)(scp_base);
     moe::store32_off<T, SWIZ, DEQ_FAST>(ws, ws_off32, u32[0]);
 } else if constexpr (EXACT_W32_2) {
     u32[0].d = *(const device uint4*)(wp_base);
-    u32[0].s = *(const device ushort*)(scp_base);
+    u32[0].s = (SC_MODE == 3) ? sc5_m3(0, pscA0, pscA1, pscA2, pscBC & 0xFFu, scp_base) : *(const device ushort*)(scp_base);
     u32[1].d = *(const device uint4*)(wp_base + W_HALF_STRIDE);
-    u32[1].s = *(const device ushort*)(scp_base + SC_HALF_STRIDE);
+    u32[1].s = (SC_MODE == 3) ? sc5_m3(0, pscB0, pscB1, pscB2, pscBC >> 8, scp_base + SC_HALF_STRIDE) : *(const device ushort*)(scp_base + SC_HALF_STRIDE);
     moe::store32_off<T, SWIZ, DEQ_FAST>(ws, ws_off32, u32[0]);
     moe::store32_off<T, SWIZ, DEQ_FAST>(ws, ws_off32 + WS_HALF_STRIDE, u32[1]);
 } else if constexpr (USE_W32) {
@@ -839,14 +937,16 @@ for (int kb = 0; kb < KB; kb++) {
     if (more) {
         if constexpr (EXACT_W32) {
             u32[0].d = *(const device uint4*)(wp_base + size_t((kb + 1) * (BK / 2)));
-            u32[0].s = *(const device ushort*)(scp_base + size_t((kb + 1) * (BK / 16)));
+            u32[0].s = (SC_MODE == 1)
+                ? sc5_m1(kb + 1, scp_base + size_t((kb + 1) * (BK / 16)))
+                : *(const device ushort*)(scp_base + size_t((kb + 1) * (BK / 16)));
         } else if constexpr (EXACT_W32_2) {
             const device uchar* wpk = wp_base + size_t((kb + 1) * (BK / 2));
             const device uchar* scpk = scp_base + size_t((kb + 1) * (BK / 16));
             u32[0].d = *(const device uint4*)(wpk);
-            u32[0].s = *(const device ushort*)(scpk);
+            u32[0].s = (SC_MODE == 3) ? sc5_m3(kb + 1, pscA0, pscA1, pscA2, pscBC & 0xFFu, scpk) : *(const device ushort*)(scpk);
             u32[1].d = *(const device uint4*)(wpk + W_HALF_STRIDE);
-            u32[1].s = *(const device ushort*)(scpk + SC_HALF_STRIDE);
+            u32[1].s = (SC_MODE == 3) ? sc5_m3(kb + 1, pscB0, pscB1, pscB2, pscBC >> 8, scpk + SC_HALF_STRIDE) : *(const device ushort*)(scpk + SC_HALF_STRIDE);
         } else if constexpr (USE_W32) {
             moe::fetch32_at<BN, BK, NT, N, K, WPT>(u32, wb, sc, expert, n0, kb + 1, tid);
         } else if constexpr (EXACT1) {

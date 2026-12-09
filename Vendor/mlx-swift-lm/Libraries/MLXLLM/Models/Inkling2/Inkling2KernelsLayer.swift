@@ -1801,6 +1801,13 @@ for (int r = 0; r < ROWS; r++) {
     /// `DARKBLOOM_INKLING2_FUSED_MLP_ROUTER=0` keeps separate `mix_conv_norms`/`gate_tail_scale` + `router`.
     static let fusedMlpRouterEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_MLP_ROUTER"] != "0"
+    /// Outputs per threadgroup in fused MLP+router kernels (`8`, `16`, or `32`, default `16`: 1-wave on 40-core M5 Max).
+    static let fusedMlpRouterOPG: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_MLP_ROUTER_OPG"],
+            let v = Int(raw), v == 8 || v == 16 || v == 32
+        else { return 16 }
+        return v
+    }()
 
     private static let fusedMlpRouterHeader =
         rowHeader + """
@@ -1842,8 +1849,9 @@ for (int r = 0; r < ROWS; r++) {
             atomic_store_explicit(&mlo[tid], 0u, memory_order_relaxed);
             if constexpr (PAIRS > 32) atomic_store_explicit(&mhi[tid], 0u, memory_order_relaxed);
         }
-        const bool isMMA = (sgi < SK);
-        const int ks = sgi, nb0 = grp * 8;
+        constexpr int NS_OUT = OPG / 8;
+        const bool isMMA = (sgi < SK * NS_OUT);
+        const int ks = sgi % SK, outBlk = sgi / SK, nb0 = grp * OPG + outBlk * 8;
         const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
         const uint sh = (fm & 1) ? 16u : 0u;
         const int sub = fn / 2, xoff = (fm / 2) * 8;
@@ -1869,18 +1877,19 @@ for (int r = 0; r < ROWS; r++) {
                     }
                 }
             }
-            simdgroup_store(acc, mma_buf + ks * 64, 8);
+            simdgroup_store(acc, mma_buf + (outBlk * SK + ks) * 64, 8);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         device atomic_float* scOut = reinterpret_cast<device atomic_float*>(logits);
         device atomic_float* selOut = reinterpret_cast<device atomic_float*>(selection);
-        if (tid < 8) {
-            float xv = mma_buf[tid * 8];
+        if (tid < OPG) {
+            const int blk = tid / 8, jj = tid % 8;
+            float xv = mma_buf[(blk * SK) * 64 + jj * 8];
             #pragma unroll
-            for (int s = 1; s < SK; s++) xv += mma_buf[s * 64 + tid * 8];
+            for (int s = 1; s < SK; s++) xv += mma_buf[(blk * SK + s) * 64 + jj * 8];
             const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
             const float sc = xv < 0.0f ? y : 1.0f - y;
-            const int e = nb0 + tid;
+            const int e = grp * OPG + tid;
             atomic_store_explicit(&scOut[size_t(r) * E + e], sc, memory_order_relaxed);
             atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);
         }
@@ -1981,11 +1990,11 @@ for (int r = 0; r < ROWS; r++) {
         }
         let head = """
             constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
-            constexpr int RSTR = NSGP + 1, G = E / 8, PAIRS = ROWS * TOPK;
+            constexpr int RSTR = NSGP + 1, G = E / OPG, PAIRS = ROWS * TOPK;
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
             threadgroup float red[S * RSTR + S + 4];
-            threadgroup float mma_buf[SK * 64];
+            threadgroup float mma_buf[(OPG / 8) * SK * 64];
             threadgroup uint dev_arr[1];
             threadgroup atomic_uint mlo[E];
             threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
@@ -2126,11 +2135,11 @@ for (int r = 0; r < ROWS; r++) {
         outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
         source: """
             constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
-            constexpr int G = E / 8, PAIRS = ROWS * TOPK;
+            constexpr int G = E / OPG, PAIRS = ROWS * TOPK;
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
             threadgroup float red[NSGP + 1];
-            threadgroup float mma_buf[SK * 64];
+            threadgroup float mma_buf[(OPG / 8) * SK * 64];
             threadgroup uint dev_arr[1];
             threadgroup atomic_uint mlo[E];
             threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
@@ -3046,18 +3055,19 @@ extension Inkling2Kernels {
         else { return nil }
         let s = blocks.count + 1, nq = queries.map { $0.ndim == 1 ? 1 : $0.dim(0) } ?? 0
         guard nq == 0 || nq == 1 else { return nil }
+        let opg = fusedMlpRouterOPG
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
-        key.d = slot
+        key.d = slot + opg * 4
         key.e = experts
         let launch = launchCache.launch(key) {
             mixGivenNormRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
-                    ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                    ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
                 ],
-                grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
+                grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],
                 ],
@@ -3097,11 +3107,12 @@ extension Inkling2Kernels {
         else { return nil }
         let s = blocks.count + 1, nq = queries.map { $0.ndim == 1 ? 1 : $0.dim(0) } ?? 0
         guard nq == 0 || nq == 1 else { return nil }
+        let opg = fusedMlpRouterOPG
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
-            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot
+            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + 64 * opg
         key.e = ks + 100 * experts
         let launch = launchCache.launch(key) {
             mixConvNormRouterKernel.prepare(
@@ -3109,9 +3120,9 @@ extension Inkling2Kernels {
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
                     ("BOUNDARY", convolved.boundary), ("CAP", capture),
-                    ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                    ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
                 ],
-                grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
+                grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, hidden], [capture ? rows : rows / convolved.tokens, convolved.state.dim(1), hidden],
                     [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],
@@ -3175,17 +3186,18 @@ extension Inkling2Kernels {
                 grid: (((2 * hidden + ta - 1) / ta) * ta, 1, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[1, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
+        let opg = fusedMlpRouterOPG
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot
+        rkey.d = slot + opg * 4
         let launch = launchCache.launch(rkey) {
             gateTailScaleRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
-                    ("E", experts), ("TOPK", topK), ("SK", sk), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                    ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
                 ],
-                grid: (rowThreads * (experts / 8), rows, 1), threadGroup: (rowThreads, 1, 1),
+                grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],
                 ],

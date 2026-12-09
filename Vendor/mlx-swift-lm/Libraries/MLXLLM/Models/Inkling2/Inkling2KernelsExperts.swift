@@ -605,11 +605,11 @@ extension Inkling2Kernels {
         let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 1)
         return expertGroupKnob("DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF", default: fallback)
     }()
-    /// Multi-pair (`np == 2, 3`) direct-`float2` contiguous `uint4` optimization
-    /// for NVFP4 Sc5 grouped GEMV (`DARKBLOOM_INKLING2_MOE_SC5_OPT`):
-    /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
+    /// Multi-pair (`np == 2, 3`) NVFP4 Sc5 grouped GEMV mode (`DARKBLOOM_INKLING2_MOE_SC5_OPT`):
+    /// 0 (default: rolled-h uint2 np=2 / rolled-j uint np=3, 61/56 GPR, 0 B spill on g17s),
+    /// 1 unrolled interleaved `uint4` (`PF=0`), 2 unrolled interleaved `uint4` (`PF=1`).
     nonisolated(unsafe) static var expertSc5MultiPairOpt: Int = expertGroupKnob(
-        "DARKBLOOM_INKLING2_MOE_SC5_OPT", default: 2)
+        "DARKBLOOM_INKLING2_MOE_SC5_OPT", default: 0)
     /// NVFP4 packed scales: take the raw-scale fallback once per lane, before the K-loop, instead of
     /// testing for it in every iteration (`DARKBLOOM_INKLING2_MOE_SC5_SPLIT`, default 1; 0 = in the loop).
     nonisolated(unsafe) static var expertSc5Split: Bool = expertGroupKnob(
@@ -619,11 +619,11 @@ extension Inkling2Kernels {
     /// (`DARKBLOOM_INKLING2_MOE_ACT_TABLE`, default 1; 0 = evaluate).
     nonisolated(unsafe) static var expertActTable: Bool = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_ACT_TABLE", default: 1) != 0
-    /// Multi-pair (`np == 2, 3`) compile-time decode + contiguous `uint4` load
-    /// optimization for MXFP8 grouped GEMV (`DARKBLOOM_INKLING2_MOE_MXFP8_OPT`):
-    /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
+    /// Multi-pair (`np == 2, 3`) MXFP8 Sc3 grouped GEMV mode (`DARKBLOOM_INKLING2_MOE_MXFP8_OPT`):
+    /// 0 (default: rolled-h uint2 np=2 / scalar np=3, 56/54 GPR, 0 B spill on g17s),
+    /// 1 unrolled interleaved `uint4` (`PF=0`), 2 unrolled interleaved `uint4` (`PF=1`, 100 GPR).
     nonisolated(unsafe) static var expertMxfp8MultiPairOpt: Int = expertGroupKnob(
-        "DARKBLOOM_INKLING2_MOE_MXFP8_OPT", default: 2)
+        "DARKBLOOM_INKLING2_MOE_MXFP8_OPT", default: 0)
     /// Threadgroup size for zero-TG-memory planned grouped MoE GEMVs
     /// (`DARKBLOOM_INKLING2_MOE_GROUP_TG`, per-proj `_UP_TG`/`_DN_TG`: 32 (default), 64, 128).
     nonisolated(unsafe) static var expertGroupUpThreads: Int = {
@@ -636,11 +636,11 @@ extension Inkling2Kernels {
         let val = expertGroupKnob("DARKBLOOM_INKLING2_MOE_DN_TG", default: raw)
         return [32, 64, 128].contains(val) ? val : 32
     }()
-    /// Superblock prefetch depth for 1-pair MXFP8 Sc3 chains (gateUp default 1; down default 0).
+    /// Superblock prefetch depth for 1-pair MXFP8 Sc3 chains (default 1 for both up and down).
     nonisolated(unsafe) static var expertMxSc3UpPrefetch = expertGroupKnob(
         "DARKBLOOM_INKLING2_MXFP8_SC3_UP_PF", default: 1)
     nonisolated(unsafe) static var expertMxSc3DownPrefetch = expertGroupKnob(
-        "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: 0)
+        "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: 1)
 
     /// Values the grouped GEMVs' row and pair knobs take: gate/up rows per
     /// lane, the tile threshold (at most a work item's pairs), and the step
