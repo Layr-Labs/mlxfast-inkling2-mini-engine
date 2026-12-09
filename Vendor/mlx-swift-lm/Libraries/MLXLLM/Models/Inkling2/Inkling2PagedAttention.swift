@@ -653,7 +653,9 @@ public enum Inkling2PagedAttention {
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
             write: write, psub: passPSUB, densePrefill: densePrefill,
             rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1,
-            hasGate: fusedGate != nil)
+            hasGate: fusedGate != nil,
+            combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
+                && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -1122,6 +1124,9 @@ public enum Inkling2PagedAttention {
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
 
+    private static let densePrefillValueStagesEnabled =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1") == "1"
+
     struct PrepVariant: Hashable {
         let kvHeads: Int
         let ntot: Int
@@ -1159,6 +1164,7 @@ public enum Inkling2PagedAttention {
         var rowLimited: Bool = false
         /// Fuse output-gate sigmoid into prefill/sequential epilogue.
         var hasGate: Bool = false
+        var combinePrefillValueStages: Bool = false
         var prep: PrepVariant? = nil
 
         /// The merge pass depends on the dtype, head dim and layout only.
@@ -1225,7 +1231,7 @@ public enum Inkling2PagedAttention {
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
-                    + (hasGate ? "_og" : "")
+                    + (hasGate ? "_og" : "") + (combinePrefillValueStages ? "_pv_stage" : "")
             }
         }
     }
@@ -1317,7 +1323,9 @@ public enum Inkling2PagedAttention {
                             variant.psub == 8
                             ? Inkling2PagedAttentionMetal.fused8Body
                             : Inkling2PagedAttentionMetal.fusedBody
-                    case .prefill: body = Inkling2PagedAttentionMetal.prefillBody
+                    case .prefill:
+                        body = Inkling2PagedAttentionMetal.prefillSource(
+                            combineValueStages: variant.combinePrefillValueStages)
                     default:
                         body =
                             variant.psub == 8
