@@ -1131,6 +1131,8 @@ public enum Inkling2PagedAttention {
     /// `DARKBLOOM_INKLING2_DENSE_PREFILL=0` disables the dense fresh-prompt NAX prefill specialization.
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
+    private static let prefillBiasCarryEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_BIAS_CARRY"] != "0"
 
     private static let densePrefillValueStagesEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1") == "1"
@@ -1189,6 +1191,11 @@ public enum Inkling2PagedAttention {
         /// Simdgroups of a prefill threadgroup: 1 SG/TG (32 threads) maximizes M5 Max TG-SRAM occupancy.
         var prefillSimdgroups: Int { 1 }
 
+        var carriesPrefillBias: Bool {
+            prefillBiasCarryEnabled && densePrefill && dtype == .bfloat16 && qpt == 16
+                && gqa == 3 && relativeWidth == 16 && extent % 4 == 0
+        }
+
         func template(pass: Pass) -> [(String, any KernelTemplateArg)] {
             if pass == .merge || pass == .mergeAfter {
                 return [
@@ -1201,7 +1208,7 @@ public enum Inkling2PagedAttention {
                     ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
-                    ("DENSE_PREFILL", densePrefill),
+                    ("DENSE_PREFILL", densePrefill), ("REUSE_REL_BIAS", carriesPrefillBias),
                 ]
             }
             if pass == .fusedPrep, let p = prep {
@@ -1245,6 +1252,7 @@ public enum Inkling2PagedAttention {
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
                     + (hasGate ? "_og" : "") + (combinePrefillValueStages ? "_pv_stage" : "")
+                    + (pass == .prefill && carriesPrefillBias ? "_bc" : "")
             }
         }
     }

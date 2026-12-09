@@ -1221,6 +1221,18 @@ enum Inkling2PagedAttentionMetal {
             }
             return v;
         }
+
+        inline void store_proj_tail(threadgroup float* scratch, short2 fc,
+                                    int qpos0, int qpos1, int firstKey, int firstBias,
+                                    thread const vec<float, 8>& values) {
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < 4; e++) {
+                const int at0 = qpos0 - (firstBias + e) - firstKey;
+                const int at1 = qpos1 - (firstBias + e) - firstKey;
+                if (uint(at0) < 32u) scratch[fc.y * 32 + at0] = values[e];
+                if (uint(at1) < 32u) scratch[(fc.y + 8) * 32 + at1] = values[4 + e];
+            }
+        }
         }  // namespace na
 
         """#
@@ -1373,6 +1385,7 @@ enum Inkling2PagedAttentionMetal {
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const int k_beg = (kmin / BK) * BK;
             uint pg_cur = (!DENSE_PREFILL && tlen > 0u) ? ((uint(k_beg) / uint(S)) % tlen) : 0u;
+            vec<float, 8> priorBias = 0.0f;
             for (int k0 = k_beg; k0 <= qlast; k0 += BK) {
                 const uint pg_next = (!DENSE_PREFILL && pg_cur + 1u < tlen) ? (pg_cur + 1u) : 0u;
                 const bool interior = k0 >= kall_lo && (DENSE_PREFILL || k0 >= base) && k0 + BK - 1 <= kall_hi;
@@ -1397,6 +1410,14 @@ enum Inkling2PagedAttentionMetal {
                             rf[4 + e] = (pres1 && t < DREL) ? rel[(size_t)qr1 * DREL + t] : T(0);
                         }
                     }
+                    const bool needsTail = dspan >= 32 && dbase + 32 < REL;
+                    // The preceding tile's first projection starts at this tile's tail.
+                    // Save its values before replacing the register fragment below.
+                    const bool carryTail = REUSE_REL_BIAS && needsTail && k0 != k_beg && dbase + 64 > 0;
+                    const int tailBias = dbase + 32 + fc.x;
+                    if (carryTail) {
+                        na::store_proj_tail(scratch, fc, qpos0, qpos1, k0, tailBias, priorBias);
+                    }
                     if (dbase + 32 > 0) {
                         vec<float, 8> a0 = 0.0f, a1 = 0.0f;
                         vec<T, 8> p0, p1;
@@ -1409,6 +1430,7 @@ enum Inkling2PagedAttentionMetal {
                             for (int e = 0; e < 4; e++) { p0[r * 4 + e] = v0[e]; p1[r * 4 + e] = v1[e]; }
                         }
                         na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
+                        if constexpr (REUSE_REL_BIAS) priorBias = a0;
                         const int d0 = dbase + fc.x;
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < 4; e++) {
@@ -1420,7 +1442,7 @@ enum Inkling2PagedAttentionMetal {
                             if (uint(kr0_1 - 16) < 32u) scratch[(fc.y + 8) * 32 + (kr0_1 - 16)] = a1[4 + e];
                         }
                     }
-                    if (dspan >= 32 && dbase + 32 < REL) {
+                    if (needsTail && !carryTail) {
                         vec<float, 8> a0 = 0.0f, a1 = 0.0f;
                         vec<T, 8> p0, p1 = vec<T, 8>(T(0));
                         _Pragma("clang loop unroll(full)")
@@ -1431,14 +1453,7 @@ enum Inkling2PagedAttentionMetal {
                             for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
                         }
                         na::mma<float, T, T, false>(a0, a1, rf, p0, p1);
-                        const int d0 = dbase + 32 + fc.x;
-                        _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) {
-                            const int kr0_0 = qpos0 - (d0 + e) - k0;
-                            if (uint(kr0_0) < 32u) scratch[fc.y * 32 + kr0_0] = a0[e];
-                            const int kr0_1 = qpos1 - (d0 + e) - k0;
-                            if (uint(kr0_1) < 32u) scratch[(fc.y + 8) * 32 + kr0_1] = a0[4 + e];
-                        }
+                        na::store_proj_tail(scratch, fc, qpos0, qpos1, k0, tailBias, a0);
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
