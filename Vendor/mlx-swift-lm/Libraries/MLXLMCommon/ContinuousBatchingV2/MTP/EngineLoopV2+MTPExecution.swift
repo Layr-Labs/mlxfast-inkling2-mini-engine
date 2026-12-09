@@ -1,3 +1,4 @@
+// Derived from submission 000e11c2-83bd-4beb-b8d7-83ff5fee56c9's EngineLoopV2+MTPExecution.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // EngineLoopV2+MTPExecution.swift
 //
 // MTP row classification and lazy MLX graph construction.
@@ -767,7 +768,8 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `3...4`).
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `8...16`).
+    /// The longest match wins. Shorter matches propose worse tokens than the drafter they replace.
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
             return max(0, v)
@@ -777,7 +779,7 @@ extension EngineLoopV2 {
         {
             return max(0, legacy)
         }
-        return 3
+        return 8
     }()
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
@@ -789,7 +791,7 @@ extension EngineLoopV2 {
         {
             return max(mtpLookupMinN, legacy)
         }
-        return max(mtpLookupMinN, 4)
+        return max(mtpLookupMinN, 16)
     }()
     /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`, default `0` = base depth).
     static let mtpLookupExtendK: Int = {
