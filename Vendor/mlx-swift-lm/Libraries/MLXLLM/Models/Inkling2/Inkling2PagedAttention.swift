@@ -66,7 +66,7 @@ public enum Inkling2PagedAttention {
     nonisolated(unsafe) public static var fused8U4Opt: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED8_U4_OPT"],
             let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-        else { return 1 }
+        else { return 0 }
         return v
     }()
 
