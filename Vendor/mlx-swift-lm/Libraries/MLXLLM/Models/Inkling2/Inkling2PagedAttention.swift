@@ -520,6 +520,9 @@ public enum Inkling2PagedAttention {
             precondition(
                 l <= splitMaximumQueries && kernel != .prefill && kernel != .sequential,
                 "bucketed segments serve decode and verification calls")
+            Inkling2SiblingVerify.attnLog(
+                "attend body=buckets-CLASSIC(\(buckets.count)) q0=\(plan.rows.first?.queryStart ?? -1) "
+                    + "l=\(l) b=\(b) win=\(plan.window ?? 0)")
             return attendBuckets(
                 buckets, queries: queries, relativeStates: relativeStates, proj: proj,
                 sinks: sinks, newKeys: newKeys, newValues: newValues, cache: cache, plan: plan,
@@ -600,6 +603,15 @@ public enum Inkling2PagedAttention {
         }
         let useSeq8 = pass == .sequential && canSplitPhase8
         let useSplit8 = pass == .split && canSplitPhase8 && subPartitions == nil
+        if Inkling2SiblingVerify.attnLogActive {
+            let body =
+                pass == .fused ? (useFused8 ? "fused8" : "fused-CLASSIC")
+                : pass == .split ? (useSplit8 ? "split8" : "split-CLASSIC")
+                : pass == .sequential ? (useSeq8 ? "seq8" : "seq-CLASSIC") : "prefill-CLASSIC"
+            Inkling2SiblingVerify.attnLog(
+                "attend body=\(body) q0=\(plan.rows.first?.queryStart ?? -1) l=\(l) b=\(b) "
+                    + "win=\(plan.window ?? 0) storage=\(segmentList.isEmpty ? "slab" : "segments(\(segmentList.count))")")
+        }
         let qpt: Int
         switch pass {
         case .sequential:

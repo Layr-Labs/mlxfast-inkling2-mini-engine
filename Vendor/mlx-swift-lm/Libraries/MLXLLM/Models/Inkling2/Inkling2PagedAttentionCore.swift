@@ -98,7 +98,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             // kernel (one threadgroup reads a row's pages) take no buckets: past
             // the binding limit they read a gathered copy.
             fusedWriteTokens: inputs.isPrefill ? l : Inkling2PagedAttention.splitMaximumQueries,
-            bucketing: prefillKernel ? nil : bucketing
+            bucketing: (prefillKernel || Inkling2SiblingVerify.current != nil) ? nil : bucketing
         ) { pages in
             precondition(pages.window == inputs.window, "Inkling2 slot \(slot): window mismatch")
             let plan = self.plan(
@@ -166,7 +166,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let output = paged.attendWithLazyKV(
             batch: b, queries: l, kvHeads: kvHeads, headDim: headDim, dtype: dtype,
             fusedWriteTokens: Inkling2PagedAttention.splitMaximumQueries,
-            bucketing: bucketing,
+            bucketing: Inkling2SiblingVerify.current == nil ? bucketing : nil,
             materializeKV: {
                 let fb = materializedFallback()
                 return (fb.inputs.keys, fb.inputs.values)
@@ -193,9 +193,17 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                     prep: prep, proj: relativeProjection, queryHeads: queryHeads, kvHeads: kvHeads,
                     headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr)
             {
+                Inkling2SiblingVerify.attnLog(
+                    "slot=\(slot) prep=fused8Prep q0=\(plan.rows.first?.queryStart ?? -1) l=\(l) b=\(b) "
+                        + "win=\(pages.window ?? 0) storage=\(Inkling2SiblingVerify.storageTag(pagedKV))")
                 convResult = fused.convState
                 return (fused.output, fused.writeFence)
             }
+            Inkling2SiblingVerify.attnLog(
+                "slot=\(slot) prep=FALLBACK q0=\(plan.rows.first?.queryStart ?? -1) l=\(l) b=\(b) "
+                    + "win=\(pages.window ?? 0) storage=\(Inkling2SiblingVerify.storageTag(pagedKV)) "
+                    + "writesTokens=\(pages.writesTokens) gatheredWrite=\(gatheredWrite) "
+                    + "prepActive=\(Inkling2PagedAttention.fusedAttnPrepActive) maxPartitions=\(plan.maxPartitions)")
             let fb = materializedFallback()
             convResult = fb.convState
             let queries = fb.inputs.queries.transposed(0, 2, 1, 3)

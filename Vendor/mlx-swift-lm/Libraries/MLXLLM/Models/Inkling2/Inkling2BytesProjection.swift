@@ -768,21 +768,32 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 }
             };
 
-            template <bool SHUF>
+            // Output-gate sigmoid of one BF16 gate value: read from the exact 65,536-entry table
+            // (filled once by this same `ink2_sigmoid`), or evaluated when OGT is off. Same bits.
+            template <bool OGT>
+            inline float bytes_og_sig(bfloat g, const device float* ogt) {
+                if constexpr (OGT) {
+                    return ogt[as_type<ushort>(g)];
+                } else {
+                    return ink2_sigmoid(float(g));
+                }
+            }
+
+            template <bool SHUF, bool OGT>
             inline void bytes_load_og_bf16(
                 const device bfloat* att, const device bfloat* prod,
                 uint aBase, uint pBase, uint a0Base, uint a1Base, uint p0Base, uint p1Base,
                 bool sameR, uint sh, uint src01, int s,
-                thread bfloat4& ub, thread bfloat4& vb) {
+                thread bfloat4& ub, thread bfloat4& vb, const device float* ogt) {
                 const uint kOff = uint(s) * 32u;
                 if constexpr (SHUF) {
                     const bfloat4 ab = as_type<bfloat4>(ushort4((*((const device uint4*)(att + aBase + kOff))) >> sh));
                     const bfloat4 gb = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + pBase + kOff))) >> sh));
                     const uint2 g2 = as_type<uint2>(bfloat4(
-                        bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))),
-                        bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
-                        bfloat(float(ab.z) * ink2_sigmoid(float(gb.z))),
-                        bfloat(float(ab.w) * ink2_sigmoid(float(gb.w)))));
+                        bfloat(float(ab.x) * bytes_og_sig<OGT>(gb.x, ogt)),
+                        bfloat(float(ab.y) * bytes_og_sig<OGT>(gb.y, ogt)),
+                        bfloat(float(ab.z) * bytes_og_sig<OGT>(gb.z, ogt)),
+                        bfloat(float(ab.w) * bytes_og_sig<OGT>(gb.w, ogt))));
                     const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
                     ub = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s0L), simd_shuffle(g2.y, s0L)));
                     vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
@@ -790,20 +801,20 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     const bfloat4 a0 = as_type<bfloat4>(ushort4((*((const device uint4*)(att + a0Base + kOff))) >> sh));
                     const bfloat4 g0 = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + p0Base + kOff))) >> sh));
                     ub = bfloat4(
-                        bfloat(float(a0.x) * ink2_sigmoid(float(g0.x))),
-                        bfloat(float(a0.y) * ink2_sigmoid(float(g0.y))),
-                        bfloat(float(a0.z) * ink2_sigmoid(float(g0.z))),
-                        bfloat(float(a0.w) * ink2_sigmoid(float(g0.w))));
+                        bfloat(float(a0.x) * bytes_og_sig<OGT>(g0.x, ogt)),
+                        bfloat(float(a0.y) * bytes_og_sig<OGT>(g0.y, ogt)),
+                        bfloat(float(a0.z) * bytes_og_sig<OGT>(g0.z, ogt)),
+                        bfloat(float(a0.w) * bytes_og_sig<OGT>(g0.w, ogt)));
                     if (sameR) {
                         vb = ub;
                     } else {
                         const bfloat4 a1 = as_type<bfloat4>(ushort4((*((const device uint4*)(att + a1Base + kOff))) >> sh));
                         const bfloat4 g1 = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + p1Base + kOff))) >> sh));
                         vb = bfloat4(
-                            bfloat(float(a1.x) * ink2_sigmoid(float(g1.x))),
-                            bfloat(float(a1.y) * ink2_sigmoid(float(g1.y))),
-                            bfloat(float(a1.z) * ink2_sigmoid(float(g1.z))),
-                            bfloat(float(a1.w) * ink2_sigmoid(float(g1.w))));
+                            bfloat(float(a1.x) * bytes_og_sig<OGT>(g1.x, ogt)),
+                            bfloat(float(a1.y) * bytes_og_sig<OGT>(g1.y, ogt)),
+                            bfloat(float(a1.z) * bytes_og_sig<OGT>(g1.z, ogt)),
+                            bfloat(float(a1.w) * bytes_og_sig<OGT>(g1.w, ogt)));
                     }
                 }
             }
@@ -1423,7 +1434,7 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
     /// `SHUF = true` for `1...4` rows at 56 GPR g17s / 50 GPR g15d, direct for `5...8` rows at 57 GPR, 0 B spill).
     fileprivate static let outputGateSegmentedKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_output_gate_product",
-        inputNames: ["att", "prod", "packed", "esc", "offs", "liveRows"],
+        inputNames: ["att", "prod", "packed", "esc", "offs", "liveRows", "ogt"],
         outputNames: ["out"],
         source: """
 constexpr int NSB = K / 32;
@@ -1474,8 +1485,8 @@ if (ks < NSB) {
                 ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
             }
             const uint2 g2 = as_type<uint2>(bfloat4(
-                bfloat(float(ab.x) * ink2_sigmoid(float(gb.x))), bfloat(float(ab.y) * ink2_sigmoid(float(gb.y))),
-                bfloat(float(ab.z) * ink2_sigmoid(float(gb.z))), bfloat(float(ab.w) * ink2_sigmoid(float(gb.w)))));
+                bfloat(float(ab.x) * bytes_og_sig<OGT>(gb.x, ogt)), bfloat(float(ab.y) * bytes_og_sig<OGT>(gb.y, ogt)),
+                bfloat(float(ab.z) * bytes_og_sig<OGT>(gb.z, ogt)), bfloat(float(ab.w) * bytes_og_sig<OGT>(gb.w, ogt))));
             const ushort s0L = ushort(src01), s1L = ushort(src01 >> 16);
             const bfloat4 ub = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s0L), simd_shuffle(g2.y, s0L)));
             const bfloat4 vb = as_type<bfloat4>(uint2(simd_shuffle(g2.x, s1L), simd_shuffle(g2.y, s1L)));
@@ -1499,8 +1510,8 @@ if (ks < NSB) {
                 ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
             }
             const bfloat4 ub = bfloat4(
-                bfloat(float(a0.x) * ink2_sigmoid(float(g0.x))), bfloat(float(a0.y) * ink2_sigmoid(float(g0.y))),
-                bfloat(float(a0.z) * ink2_sigmoid(float(g0.z))), bfloat(float(a0.w) * ink2_sigmoid(float(g0.w))));
+                bfloat(float(a0.x) * bytes_og_sig<OGT>(g0.x, ogt)), bfloat(float(a0.y) * bytes_og_sig<OGT>(g0.y, ogt)),
+                bfloat(float(a0.z) * bytes_og_sig<OGT>(g0.z, ogt)), bfloat(float(a0.w) * bytes_og_sig<OGT>(g0.w, ogt)));
             bfloat4 vb;
             if (sameR) {
                 vb = ub;
@@ -1508,8 +1519,8 @@ if (ks < NSB) {
                 const bfloat4 a1 = as_type<bfloat4>(ushort4((*((const device uint4*)(att + a1Base + kOff))) >> sh));
                 const bfloat4 g1 = as_type<bfloat4>(ushort4((*((const device uint4*)(prod + p1Base + kOff))) >> sh));
                 vb = bfloat4(
-                    bfloat(float(a1.x) * ink2_sigmoid(float(g1.x))), bfloat(float(a1.y) * ink2_sigmoid(float(g1.y))),
-                    bfloat(float(a1.z) * ink2_sigmoid(float(g1.z))), bfloat(float(a1.w) * ink2_sigmoid(float(g1.w))));
+                    bfloat(float(a1.x) * bytes_og_sig<OGT>(g1.x, ogt)), bfloat(float(a1.y) * bytes_og_sig<OGT>(g1.y, ogt)),
+                    bfloat(float(a1.z) * bytes_og_sig<OGT>(g1.z, ogt)), bfloat(float(a1.w) * bytes_og_sig<OGT>(g1.w, ogt)));
             }
             bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + rowDelta, s * 32 + sub * 8, uint(BASE), ub, vb);
             s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1;
@@ -1534,9 +1545,21 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`; `liveRows`-aware; 0 B spill
     /// on `applegpu_g17s`, zero-copy strided `ap`, zero `coherent`/atomics/`seq_cst`).
+    /// Exact output-gate sigmoid table: `out[i] = ink2_sigmoid(float(as_type<bfloat>(ushort(i))))` for
+    /// every BF16 pattern, from the same header text the o_proj kernels evaluate inline (Safe math).
+    fileprivate static let ogateTableKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_ogate_sigmoid_table",
+        inputNames: ["seed"],
+        outputNames: ["out"],
+        source: """
+const uint i = thread_position_in_grid.x;
+out[i] = ink2_sigmoid(float(as_type<bfloat>(ushort(i))));
+""",
+        header: transformedHeader)
+
     fileprivate static let oProjPostAttnConvKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_oproj_post_attn_conv",
-        inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows"],
+        inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows", "ogt"],
         outputNames: ["res", "an"],
         source: """
 constexpr int NSB = K / 32;
@@ -1570,7 +1593,7 @@ if constexpr (NR == 3) {
         uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
         uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
         bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+        bytes_load_og_bf16<SHUF, OGT>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb, ogt);
         const int k0 = s * 32 + sub * 8;
         bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
         s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
@@ -1596,7 +1619,7 @@ if constexpr (NR == 3) {
                 ns1 = *((const device uint2*)(packed + sbn + sbDelta)); nc1 = packed[sbn + sbDelta + cOff];
             }
             bfloat4 ub, vb;
-            bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+            bytes_load_og_bf16<SHUF, OGT>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb, ogt);
             bytes_decode_mma_2x4_bf16(acc0, acc1, s0, c0, s1, c1, esc, offs, wrow0, wrow0 + 8u, s * 32 + sub * 8, uint(BASE), ub, vb);
             s0 = ns0; c0 = nc0; s1 = ns1; c1 = nc1;
         }
@@ -1610,7 +1633,7 @@ if constexpr (NR == 3) {
         const uint sb0 = sbBase + uint(s) * 12u;
         const uint2 s0 = *((const device uint2*)(packed + sb0)); const uint c0 = packed[sb0 + cOff];
         bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+        bytes_load_og_bf16<SHUF, OGT>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb, ogt);
         bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, s * 32 + sub * 8, uint(BASE), ub, vb);
     }
     simdgroup_store(acc0, buf + ks * 64, 8);
@@ -1852,6 +1875,29 @@ public enum Inkling2BytesProjection {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     @TaskLocal static var oProjPostAttnOverride: Bool? = nil
+
+    /// `DARKBLOOM_INKLING2_OGATE_TABLE=0` evaluates the decode output-gate sigmoid inline in the
+    /// o_proj kernels (default on: they read it from the exact 65,536-entry `ogateTable`).
+    static let ogateTableEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OGATE_TABLE"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    private static let ogateTableLock = NSLock()
+    nonisolated(unsafe) private static var ogateTableValues: MLXArray?
+    /// `ink2_sigmoid` of every BF16 pattern (float32, 256 KB), filled once on the GPU.
+    static var ogateTable: MLXArray {
+        guard ogateTableEnabled else { return constants.dummy(.float32) }
+        return ogateTableLock.withLock {
+            if let values = ogateTableValues { return values }
+            let values = Inkling2BytesRows.ogateTableKernel(
+                [constants.dummy(.float32)], grid: (65_536, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[65_536]], outputDTypes: [.float32])[0]
+            eval(values)
+            ogateTableValues = values
+            return values
+        }
+    }
     static var oProjPostAttnActive: Bool { oProjPostAttnOverride ?? oProjPostAttnEnabled }
 
     /// Tile output-group multiplier for `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR`:
@@ -2247,13 +2293,14 @@ public enum Inkling2BytesProjection {
                 template: [
                     ("OT", outType), ("N", n), ("K", k), ("SK", sk),
                     ("BASE", bank.base), ("PNTOT", pntot), ("GO", offset), ("SHUF", shuf),
+                    ("OGT", ogateTableEnabled),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n]], outputDTypes: [outType])
         }
         return launch([
             attended, products, bank.packed, bank.escapes, bank.rowOffsets,
-            Inkling2Kernels.liveRowsScalar(),
+            Inkling2Kernels.liveRowsScalar(), ogateTable,
         ])[0]
     }
 
@@ -2322,7 +2369,7 @@ public enum Inkling2BytesProjection {
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
                     ("LC", lc), ("RR", referenceRounding),
-                    ("BOUNDARY", boundary), ("CAP", capture),
+                    ("BOUNDARY", boundary), ("CAP", capture), ("OGT", ogateTableEnabled),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n], [outStateRows, 3, n]],
@@ -2331,7 +2378,7 @@ public enum Inkling2BytesProjection {
         let res = launch([
             attended, products, bank.packed, bank.escapes, bank.rowOffsets,
             convState, convWeight, hidden, tokensParams,
-            Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
+            Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip), ogateTable,
         ])
         return (res[0], res[1])
     }
