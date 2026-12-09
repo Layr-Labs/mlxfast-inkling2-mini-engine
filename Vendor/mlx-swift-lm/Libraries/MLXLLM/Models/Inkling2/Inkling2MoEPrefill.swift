@@ -29,6 +29,12 @@ enum Inkling2MoEPrefill {
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
 
+    /// Grid-stride execution of the expert tile plan in eligible prefill calls.
+    /// Set `DARKBLOOM_INKLING2_MOE_COMPACT_DISPATCH=0` to restore the original launch.
+    private static let compactDispatchEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_COMPACT_DISPATCH"]
+            .map { $0 == "1" } ?? true
+
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
 
@@ -377,6 +383,7 @@ enum Inkling2MoEPrefill {
         let pairs = rows * topK
         let experts = gateUp.experts
         let maximumTiles = pairs / tile.rows + min(experts, pairs)
+        let minimumTiles = (pairs + tile.rows - 1) / tile.rows
         let downTile: Tile = {
             let explicitDown = envDownTile ?? envDownModeTile
             let defaultDown: Tile? = (tileOverride == nil && envTile == nil && envModeTile == nil
@@ -411,20 +418,27 @@ enum Inkling2MoEPrefill {
             let useWide32 = wide32Active && bank.format == .nvfp4 && effTile.depth % 32 == 0
             let useVF1KK16 = vf1KK16Active
             let baseKind = table ? 5 : (up ? 1 : 2)
-            let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0)
+            let columnTiles = n / effTile.columns
+            let compact = compactDispatchEnabled && Inkling2PrefillStep.active
+                && minimumTiles < maximumTiles && minimumTiles * columnTiles >= 256
+            let tileGroups = compact ? minimumTiles : maximumTiles
+            let flags = (useWide32 ? 1 : 0) | (useVF1KK16 ? 2 : 0) | (compact ? 4 : 0)
             let key = Key(
                 kind: baseKind + flags * 8, format: bank.formatCode, n: n, k: k, experts: experts,
                 topK: topK, rows: rows, tile: effTile)
             let launch = launches.launch(key) {
-                gemmKernel.prepare(
-                    template: [
-                        ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
-                        ("E", experts), ("TOPK", topK), ("BM", effTile.rows), ("BN", effTile.columns),
-                        ("BK", effTile.depth), ("WM", effTile.rowGroups), ("WN", effTile.columnGroups),
-                        ("PAD", effTile.padding), ("SB", effTile.singleBuffered), ("WIDE32", useWide32),
-                        ("VF1_KK16", useVF1KK16), ("RELAX", true), ("UP", up), ("TABLE", table),
-                    ],
-                    grid: (n / effTile.columns * effTile.threads, maximumTiles, 1),
+                var template: [(String, any KernelTemplateArg)] = [
+                    ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
+                    ("E", experts), ("TOPK", topK), ("BM", effTile.rows), ("BN", effTile.columns),
+                    ("BK", effTile.depth), ("WM", effTile.rowGroups), ("WN", effTile.columnGroups),
+                    ("PAD", effTile.padding), ("SB", effTile.singleBuffered), ("WIDE32", useWide32),
+                    ("VF1_KK16", useVF1KK16), ("RELAX", true), ("UP", up), ("TABLE", table),
+                ]
+                if compact { template += [("TILE_LIMIT", maximumTiles), ("TILE_GROUPS", tileGroups)] }
+                let kernel = compact ? compactGemmKernel : gemmKernel
+                return kernel.prepare(
+                    template: template,
+                    grid: (columnTiles * effTile.threads, tileGroups, 1),
                     threadGroup: (effTile.threads, 1, 1),
                     outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
             }
@@ -646,8 +660,27 @@ for (int row = ntiles + tid; row < MAXT; row += nt) {
     /// the softcapped SwiGLU on interleaved gate/up columns, written in plan
     /// order `[P, N/2]`. Down: rows in plan order, each pair's row written at
     /// the pair's index `[P, N]`.
-    static let gemmKernel = MLXFast.metalKernel(
-        name: "inkling2_moe_prefill_gemm",
+    static let gemmKernel = makeGemmKernel(compact: false)
+    private static let compactGemmKernel = makeGemmKernel(compact: true)
+
+    private static func makeGemmKernel(compact: Bool) -> MLXFast.MLXFastKernel {
+        let itemStart = compact ? """
+const int firstItem = int(threadgroup_position_in_grid.y);
+for (int item = firstItem; item < TILE_LIMIT; item += TILE_GROUPS) {
+""" : "const int item = int(threadgroup_position_in_grid.y);"
+        let epilogueStart = compact ? "if (vf > 0) {" : "if (vf == 0) return;"
+        let itemEnd = compact ? """
+
+}
+const int next = item + TILE_GROUPS;
+// Finish reading the current weight tile before any lane writes the next tile.
+if (next < TILE_LIMIT && tiles[next * 4] >= 0) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+}
+""" : ""
+        return MLXFast.metalKernel(
+        name: compact ? "inkling2_moe_prefill_gemm_compact" : "inkling2_moe_prefill_gemm",
         inputNames: ["x", "tiles", "order", "w", "sc", "gs", "caps"], outputNames: ["out"],
         source: #"""
 constexpr int NSG = WM * WN;
@@ -672,7 +705,7 @@ threadgroup T ws[(SB ? 1 : 2) * BN * LDW];
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint tid = thread_index_in_threadgroup;
-const int item = int(threadgroup_position_in_grid.y);
+\#(itemStart)
 const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
 const int expert = tmeta.x;
 if (expert < 0) return;
@@ -931,7 +964,7 @@ for (int kb = 0; kb < KB; kb++) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
-if (vf == 0) return;
+\#(epilogueStart)
 const short2 efc = moe::coord(lane);
 const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
 const float gc = UP && !TABLE ? caps[0] : 1.0f;
@@ -974,9 +1007,10 @@ for (int f = 0; f < TM; f++) {
             }
         }
     }
-}
+}\#(itemEnd)
 """#,
         header: header + "\n" + activationHeader)
+    }
 
     /// Each token's rows times their route weights, summed in FP32 in ascending
     /// expert order from zero, rounded to T. One threadgroup per token sorts
