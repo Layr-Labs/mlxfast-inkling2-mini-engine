@@ -500,6 +500,16 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
         draftDepth: Int, requestState: any CBv2MTPRequestState
     ) -> [MLXArray]
 
+    /// Separates the context write fence from proposals for a lookup candidate.
+    /// Only a drafter with independent, complete context roots may opt in.
+    func splitSpeculationForLookup(
+        _ roots: [MLXArray], requestState: any CBv2MTPRequestState
+    ) -> (context: [MLXArray], proposals: [MLXArray])?
+
+    /// Marks the deferred proposal as scheduled after the ordinary host readback.
+    func didSubmitDeferredSpeculation(
+        _ proposals: MLXArray, requestState: any CBv2MTPRequestState)
+
     /// Confirms the speculated draft once host finalization validates exact acceptance.
     func confirmSpeculation(
         acceptedDrafts: Int, carryTokenIsTarget: Bool, requestState: any CBv2MTPRequestState)
@@ -513,6 +523,14 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
 }
 
 extension CBv2MTPPostVerifySpeculating {
+    public func splitSpeculationForLookup(
+        _ roots: [MLXArray], requestState: any CBv2MTPRequestState
+    ) -> (context: [MLXArray], proposals: [MLXArray])? { nil }
+
+    public func didSubmitDeferredSpeculation(
+        _ proposals: MLXArray, requestState: any CBv2MTPRequestState
+    ) {}
+
     public func hasConfirmedSpeculation(
         requestState: any CBv2MTPRequestState, depth: Int
     ) -> Bool { false }

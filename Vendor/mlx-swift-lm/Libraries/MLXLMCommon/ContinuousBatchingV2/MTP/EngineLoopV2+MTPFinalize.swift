@@ -196,6 +196,10 @@ extension EngineLoopV2 {
         // Assistant history and carries keep views of these arrays after this
         // finished step; they need not keep its Metal event.
         defer {
+            if !round.deferredLookupProposalRoots.isEmpty, let verify = round.verify {
+                mtpResolveDeferredLookupProposals(
+                    round, verify: verify, driver: mtp, outcome: .cancelled)
+            }
             if !deferredPostFinalize {
                 releaseMTPHistoryEvents(
                     round.committedObservationArrays + [round.seedHidden].compactMap { $0 }
@@ -408,6 +412,16 @@ extension EngineLoopV2 {
                     let nextCarryHidden = verify.lastHidden[
                         0 ..< 1, hiddenColumn ..< (hiddenColumn + 1), 0...]
                     let nextRemaining = rec.request.maxTokens - (rec.generatedTokenCount + confirmed)
+                    if !round.deferredLookupProposalRoots.isEmpty {
+                        let canLookupNext = nextRemaining >= k && confirmed == accepted + 1
+                            && hiddenColumn == accepted && !rec.isPaused && !rec.cancelRequested
+                        let willLookup = canLookupNext && Self.mtpCommittedLookupExists(
+                            rec.tokens, targetPrefix: host[k ..< k + confirmed], depth: k,
+                            minMatch: Self.mtpLookupMinN)
+                        mtpResolveDeferredLookupProposals(
+                            round, verify: verify, driver: mtp,
+                            outcome: willLookup ? .lookup : .miss)
+                    }
                     var speculationConfirmed = false
                     if !verify.skippedDrafter,
                         let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
@@ -603,6 +617,13 @@ extension EngineLoopV2 {
                     return true
                 }
             }
+        }
+
+        if !round.deferredLookupProposalRoots.isEmpty {
+            let id = verify.rows[0].id
+            let discarded = step.discard.contains(id) || scheduler.record(for: id) == nil
+            mtpResolveDeferredLookupProposals(
+                round, verify: verify, driver: mtp, outcome: discarded ? .cancelled : .fallback)
         }
 
         // Typical acceptance appends its [B, k] mask after every other part.
@@ -1231,9 +1252,111 @@ extension EngineLoopV2 {
         return false
     }
 
+    static let mtpDeferLookupProposalsEnabled =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEFER_LOOKUP_PROPOSALS"] ?? "1") == "1"
+
+    /// A future length-minMatch hit must match this known suffix before at most
+    /// maxNewTokens unknown committed tokens. Longer hits imply a minMatch hit.
+    static func mtpLookupCouldFollow(
+        _ confirmed: [Int], maxNewTokens: Int, depth: Int, minMatch: Int
+    ) -> Bool {
+        guard maxNewTokens >= 0, minMatch > maxNewTokens, depth > 0 else { return false }
+        let known = minMatch - maxNewTokens
+        guard confirmed.count >= known else { return false }
+        let suffix = confirmed.count - known
+        guard suffix >= depth else { return false }
+        let latest = suffix - depth
+        return confirmed.withUnsafeBufferPointer { tokens in
+            for start in stride(from: latest, through: 0, by: -1) {
+                guard tokens[start] == tokens[suffix]
+                    && tokens[start + known - 1] == tokens[confirmed.count - 1] else { continue }
+                var matched = true
+                if known > 2 {
+                    for j in 1 ..< (known - 1) where tokens[start + j] != tokens[suffix + j] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched { return true }
+            }
+            return false
+        }
+    }
+
+    /// Existence at minMatch is equivalent to existence in the whole cascade.
+    /// The next engine step still selects the original longest and most recent match.
+    static func mtpCommittedLookupExists(
+        _ confirmed: [Int], targetPrefix: ArraySlice<Int32>, depth: Int, minMatch: Int
+    ) -> Bool {
+        guard let carry = targetPrefix.last else { return false }
+        let projectedHistory = confirmed + targetPrefix.map(Int.init)
+        return mtpPromptLookup(
+            projectedHistory, carry: Int(carry), minK: depth, maxK: depth,
+            minN: minMatch, maxN: minMatch) != nil
+    }
+
+    private enum MTPDeferredLookupOutcome { case lookup, miss, fallback, cancelled }
+
+    private func mtpResolveDeferredLookupProposals(
+        _ round: CBv2MTPRoundInFlight, verify: CBv2MTPRoundInFlight.Verify,
+        driver mtp: CBv2MTPRoundDriver, outcome: MTPDeferredLookupOutcome
+    ) {
+        let roots = round.deferredLookupProposalRoots
+        guard let proposal = roots.first else { return }
+        round.deferredLookupProposalRoots = []
+        guard let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
+            let state = verify.rows.first?.assistantState else { return }
+        switch outcome {
+        case .cancelled:
+            speculator.dropSpeculation(requestState: state)
+            CBv2StepProfiler.record("v2.mtp.lookup.defer.cancelled", seconds: 0)
+            return
+        case .lookup:
+            CBv2StepProfiler.record("v2.mtp.lookup.defer.hit", seconds: 0)
+            return
+        case .miss:
+            CBv2StepProfiler.record("v2.mtp.lookup.defer.miss", seconds: 0)
+        case .fallback:
+            CBv2StepProfiler.record("v2.mtp.lookup.defer.resume_fallback", seconds: 0)
+        }
+        do {
+            try withSpeculativeCommandBuffers {
+                try withError { fault in
+                    asyncEval(roots)
+                    try fault.check()
+                }
+            }
+            speculator.didSubmitDeferredSpeculation(proposal, requestState: state)
+        } catch {
+            speculator.dropSpeculation(requestState: state)
+        }
+    }
+
+    private func mtpCanDeferLookupProposals(
+        _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver
+    ) -> Bool {
+        guard Self.mtpDeferLookupProposalsEnabled, Self.mtpPromptLookupEnabled,
+            Self.mtpLookupSkipDSparkEnabled, Self.mtpLookupExtendK == 0,
+            verify.k == 2, mtp.config.fixedDraftTokens == verify.k,
+            mtp.config.acceptance == .exact,
+            mtp.config.verificationMode == .rectangular
+                || mtp.config.verificationMode == .rectangularExact,
+            scheduler.running.count == 1, scheduler.waiting.isEmpty,
+            verify.diagnostics.isEmpty, verify.logprobs == nil, !verify.includesAssistantPrefill,
+            mtp.drafter is any CBv2MTPExternalDraftBypassing,
+            let rec = scheduler.record(for: verify.rows[0].id),
+            rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            rec.request.tokenConstraint == nil, rec.request.stopStrings.isEmpty,
+            rec.request.sampling.topLogprobs == 0, !rec.isPaused, !rec.cancelRequested,
+            rec.request.maxTokens - rec.generatedTokenCount >= 2 * verify.k + 1
+        else { return false }
+        return Self.mtpLookupCouldFollow(
+            rec.tokens, maxNewTokens: verify.k + 1, depth: verify.k, minMatch: Self.mtpLookupMinN)
+    }
+
     func mtpSpeculateAfterVerify(
         _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver
-    ) {
+    ) -> [MLXArray] {
         guard Self.mtpPostVerifySpeculationEnabled,
             !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled),
             nativeShutdownState == nil,
@@ -1245,12 +1368,12 @@ extension EngineLoopV2 {
             verify.rows[0].freeSpan == nil,
             let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
             let state = verify.rows[0].assistantState
-        else { return }
+        else { return [] }
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
         let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
-        guard nextDraftDepth > 0 else { return }
+        guard nextDraftDepth > 0 else { return [] }
         let roots = speculator.speculateNextRound(
             targetTokens: targetTokens,
             targetHidden: verify.lastHidden,
@@ -1258,16 +1381,24 @@ extension EngineLoopV2 {
             depth: k,
             draftDepth: nextDraftDepth,
             requestState: state)
-        guard !roots.isEmpty else { return }
+        guard !roots.isEmpty else { return [] }
+        let candidate = mtpCanDeferLookupProposals(verify, driver: mtp)
+        if candidate { CBv2StepProfiler.record("v2.mtp.lookup.defer.prefix", seconds: 0) }
+        let split = candidate ? speculator.splitSpeculationForLookup(roots, requestState: state) : nil
         do {
             try withSpeculativeCommandBuffers {
                 try withError { fault in
-                    asyncEval(roots)
+                    asyncEval(split?.context ?? roots)
                     try fault.check()
                 }
+            }
+            if let split {
+                CBv2StepProfiler.record("v2.mtp.lookup.defer.context", seconds: 0)
+                return split.proposals
             }
         } catch {
             speculator.dropSpeculation(requestState: state)
         }
+        return []
     }
 }

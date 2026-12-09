@@ -564,6 +564,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let nextContiguousKeys: [MLXArray]?
             let nextContiguousValues: [MLXArray]?
             var confirmedAccepted: Int? = nil
+            var fusedContextFence = false
+            var proposalsDeferred = false
         }
         var paged: PagedState?
         var contiguous: ContiguousState?
@@ -941,6 +943,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 matched = true
             }
             if matched {
+                if spec.proposalsDeferred {
+                    CBv2StepProfiler.record("v2.mtp.lookup.defer.adopt_lazy_draft", seconds: 0)
+                }
                 s.speculation = nil
                 s.rowCount = nil
                 s.promptOnly = false
@@ -1364,7 +1369,8 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount,
-                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs,
+                    fusedContextFence: true)
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
@@ -1448,6 +1454,31 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         return roots
     }
 
+    public func splitSpeculationForLookup(
+        _ roots: [MLXArray], requestState: any CBv2MTPRequestState
+    ) -> (context: [MLXArray], proposals: [MLXArray])? {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            var spec = s.speculation, spec.fusedContextFence, !spec.proposalsDeferred,
+            spec.confirmedAccepted == nil, roots.count == (spec.rowCount == nil ? 4 : 5),
+            roots[0] === spec.ids,
+            roots[1 ..< 4].allSatisfy({ $0.dtype == .int32 && $0.shape == [2] }),
+            spec.rowCount.map({ $0 === roots[4] }) ?? true
+        else { return nil }
+        spec.proposalsDeferred = true
+        s.speculation = spec
+        return (Array(roots[1 ..< 4]), [spec.ids] + (spec.rowCount.map { [$0] } ?? []))
+    }
+
+    public func didSubmitDeferredSpeculation(
+        _ proposals: MLXArray, requestState: any CBv2MTPRequestState
+    ) {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            var spec = s.speculation, spec.ids === proposals
+        else { return }
+        spec.proposalsDeferred = false
+        s.speculation = spec
+    }
+
     public func confirmSpeculation(
         acceptedDrafts: Int, carryTokenIsTarget: Bool, requestState: any CBv2MTPRequestState
     ) {
@@ -1475,7 +1506,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         guard !benchmarkNullDrafts,
             let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
             let spec = s.speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth == depth, s.stagedInputCount == 0,
+            !spec.proposalsDeferred, spec.blockDepth == depth, s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted,
             let contiguous = s.contiguous, contiguous.written == spec.startWritten,
             spec.nextContiguousKeys != nil, spec.nextContiguousValues != nil
@@ -1512,6 +1543,9 @@ extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
         {
             contiguous.installSpeculated(
                 keys: nextKeys, values: nextValues, advanceBy: accepted + 1)
+            if spec.proposalsDeferred {
+                CBv2StepProfiler.record("v2.mtp.lookup.defer.skip_unsubmitted_draft", seconds: 0)
+            }
             s.speculation = nil
             s.rowCount = nil
             s.promptOnly = false

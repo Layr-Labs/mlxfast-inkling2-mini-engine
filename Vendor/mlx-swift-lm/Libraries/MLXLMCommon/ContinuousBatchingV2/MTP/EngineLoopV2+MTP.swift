@@ -148,8 +148,8 @@ extension EngineLoopV2 {
             }
             pagedMTPWork?.publish()
             try nativeWorkSubmitted()
-            if let verify = graph.verify {
-                mtpSpeculateAfterVerify(verify, driver: mtp)
+            if let verify = graph.verify, let round = step.mtpRound {
+                round.deferredLookupProposalRoots = mtpSpeculateAfterVerify(verify, driver: mtp)
             }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(

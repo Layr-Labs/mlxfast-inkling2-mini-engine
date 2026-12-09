@@ -211,6 +211,8 @@ final class CBv2MTPRoundInFlight {
 
     /// Finalization outcomes used by host-only controller attribution. These
     /// are populated at the existing host-sync boundary.
+    /// Still-lazy proposal roots owned by this verify until its acceptance readback.
+    var deferredLookupProposalRoots: [MLXArray] = []
     var finalizedSeedIDs: Set<CBv2RequestID> = []
     var finalizedVerifyIDs: Set<CBv2RequestID> = []
     var claimedSeedCostNanos: UInt64 = 0
