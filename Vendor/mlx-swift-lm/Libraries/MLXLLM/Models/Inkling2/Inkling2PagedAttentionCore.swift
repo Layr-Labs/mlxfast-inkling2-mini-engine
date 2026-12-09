@@ -66,6 +66,55 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         set { lock.withLock { bucketingSetting = newValue } }
     }
 
+    /// The graph builder owns a step. Attentions with matching page geometry
+    /// share its plan even when fused prep falls back to the token-major path.
+    final class Step {
+        private struct Resolved {
+            let engine: ObjectIdentifier
+            let rows: [CBv2ModelAttentionPages.Row]
+            let queries: Int
+            let window: Int?
+            let scale: Float
+            let plan: Inkling2PagedAttention.Plan
+        }
+
+        private let core: Inkling2KernelAttentionCore
+        let bucketing: CBv2ModelAttentionBucketing?
+        private var sliding: Resolved?
+        private var full: Resolved?
+
+        init(_ core: Inkling2KernelAttentionCore) {
+            self.core = core
+            self.bucketing = core.bucketing
+        }
+
+        func plan(
+            engine: ObjectIdentifier, rows: [CBv2ModelAttentionPages.Row],
+            queries: Int, window: Int?, scale: Float
+        ) -> Inkling2PagedAttention.Plan {
+            let cached = window == nil ? full : sliding
+            if let cached, cached.engine == engine, cached.rows == rows,
+                cached.queries == queries, cached.window == window, cached.scale == scale
+            {
+                return cached.plan
+            }
+            let plan = core.plan(engine: engine, rows, queries: queries, window: window, scale: scale)
+            let resolved = Resolved(
+                engine: engine, rows: rows, queries: queries, window: window, scale: scale, plan: plan)
+            if window == nil { full = resolved } else { sliding = resolved }
+            return plan
+        }
+    }
+
+    struct TokenMajorInputs {
+        let queries, keys, values, relativeStates, relativeProjection, sinks: MLXArray
+        let window: Int?
+        let scale: Float
+        var isPrefill = false
+        var outputGate: MLXArray?
+        var outputGateApplied: Inkling2GateApplied?
+    }
+
     public init() {}
 
     public func attend(
@@ -75,34 +124,45 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         guard let paged = cache as? PagedLayerCache else {
             preconditionFailure("Inkling2 slot \(slot): the paged kernel needs a PagedLayerCache")
         }
-        let (b, l) = (inputs.queries.dim(0), inputs.queries.dim(2))
-        let width = inputs.queries.dim(1) * inputs.queries.dim(3)
-        // The call site builds head-major views of token-major tensors;
-        // transposing back gives the original buffers, with no copy.
-        let queries = inputs.queries.transposed(0, 2, 1, 3)
-        let keys = inputs.keys.transposed(0, 2, 1, 3)
-        let values = inputs.values.transposed(0, 2, 1, 3)
-        let sinks = inputs.sinks.transposed(0, 2, 1)
-        // A prompt chunk writes through the cache, so its kernel is known here.
-        let prefillKernel =
-            Self.kernel(
-                queries: l, prefill: inputs.isPrefill, writes: false, dtype: keys.dtype,
-                headDim: keys.dim(3), relativeWidth: inputs.relativeProjection.dim(0),
-                window: inputs.window) == .prefill
-        let bucketing = bucketing
+        return attend(slot: slot, cache: paged, step: Step(self), inputs)
+    }
+
+    func attend(
+        slot: Int, cache: PagedLayerCache, step: Step, _ inputs: Inkling2AttentionInputs
+    ) -> MLXArray {
+        attendTokenMajor(
+            slot: slot, cache: cache, step: step,
+            TokenMajorInputs(
+                queries: inputs.queries.transposed(0, 2, 1, 3),
+                keys: inputs.keys.transposed(0, 2, 1, 3),
+                values: inputs.values.transposed(0, 2, 1, 3),
+                relativeStates: inputs.relativeStates, relativeProjection: inputs.relativeProjection,
+                sinks: inputs.sinks.transposed(0, 2, 1), window: inputs.window, scale: inputs.scale,
+                isPrefill: inputs.isPrefill, outputGate: inputs.outputGate,
+                outputGateApplied: inputs.outputGateApplied),
+            headMajorKV: (inputs.keys, inputs.values))
+    }
+
+    func attendTokenMajor(
+        slot: Int, cache paged: PagedLayerCache, step: Step, _ inputs: TokenMajorInputs,
+        headMajorKV: (MLXArray, MLXArray)? = nil
+    ) -> MLXArray {
+        let (queries, keys, values, sinks) = (inputs.queries, inputs.keys, inputs.values, inputs.sinks)
+        let (b, l) = (queries.dim(0), queries.dim(1))
+        let width = queries.dim(2) * queries.dim(3)
+        let kernel = Self.kernel(
+            queries: l, prefill: inputs.isPrefill, writes: false, dtype: keys.dtype,
+            headDim: keys.dim(3), relativeWidth: inputs.relativeProjection.dim(0),
+            window: inputs.window)
+        let fusedWriteTokens = inputs.isPrefill ? l : Inkling2PagedAttention.splitMaximumQueries
+        // The prefill kernel reads the cache's writes and uses a gathered view
+        // above the segment binding limit.
+        let bucketing = kernel == .prefill ? nil : step.bucketing
         let engine = paged.poolIdentity
-        let output = paged.attendWithModelKernel(
-            keys: inputs.keys, values: inputs.values,
-            // Prompt chunks keep the cache's write path so any chunk length can
-            // take the prefill kernel (which reads only). Calls on the prefill
-            // kernel (one threadgroup reads a row's pages) take no buckets: past
-            // the binding limit they read a gathered copy.
-            fusedWriteTokens: inputs.isPrefill ? l : Inkling2PagedAttention.splitMaximumQueries,
-            bucketing: prefillKernel ? nil : bucketing
-        ) { pages in
+        func compute(_ pages: CBv2ModelAttentionPages) -> (output: MLXArray, writeFence: MLXArray) {
             precondition(pages.window == inputs.window, "Inkling2 slot \(slot): window mismatch")
-            let plan = self.plan(
-                engine: engine, pages.rows, queries: l, window: pages.window,
+            let plan = step.plan(
+                engine: engine, rows: pages.rows, queries: l, window: pages.window,
                 scale: inputs.scale)
             let cache: Inkling2PagedAttention.PagedKV
             switch pages.storage {
@@ -125,10 +185,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 relativeStates: inputs.relativeStates, proj: inputs.relativeProjection,
                 sinks: sinks, cache: cache, plan: plan, write: pages.writesTokens,
                 layout: .tokenMajor,
-                kernel: Self.kernel(
-                    queries: l, prefill: inputs.isPrefill, writes: pages.writesTokens,
-                    dtype: keys.dtype, headDim: keys.dim(3),
-                    relativeWidth: inputs.relativeProjection.dim(0), window: pages.window),
+                kernel: kernel,
                 // Bound (unlimited outside row-limited rounds) for every batch-1 window, so
                 // one pipeline serves both.
                 liveRows: Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
@@ -137,27 +194,35 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             inputs.outputGateApplied?.value = result.outputGateApplied
             return (result.output, result.writeFence)
         }
+        let output: MLXArray?
+        if let (keys, values) = headMajorKV {
+            output = paged.attendWithModelKernel(
+                keys: keys, values: values, fusedWriteTokens: fusedWriteTokens,
+                bucketing: bucketing, compute)
+        } else {
+            output = paged.attendWithLazyKV(
+                batch: b, queries: l, kvHeads: keys.dim(2), headDim: keys.dim(3), dtype: keys.dtype,
+                fusedWriteTokens: fusedWriteTokens, bucketing: bucketing,
+                materializeKV: { (keys.transposed(0, 2, 1, 3), values.transposed(0, 2, 1, 3)) },
+                { pages, _ in compute(pages) })
+        }
         return output ?? MLXArray.zeros([b, l, width], dtype: inputs.queries.dtype)
     }
 
     /// Fused `attentionPrep` + `fused8Body` path for decode/verify steps (`L <= 4`, `KS == 4`).
     /// Falls back transparently to `fallback()` if any cache/segment/partition constraint applies.
     func attendFusedPrep(
-        slot: Int, cache: any CBv2AttendingLayerCache,
+        slot: Int, cache paged: PagedLayerCache, step: Step,
         batch b: Int, queries l: Int, queryHeads: Int, kvHeads: Int, headDim: Int, dtype: DType,
         window: Int?, scale: Float, relativeProjection: MLXArray,
         prep: Inkling2PagedAttention.FusedPrepInputs,
-        fallback: () -> (inputs: Inkling2AttentionInputs, convState: MLXArray)
+        fallback: () -> (inputs: TokenMajorInputs, convState: MLXArray)
     ) -> (output: MLXArray, convState: MLXArray) {
-        guard let paged = cache as? PagedLayerCache else {
-            preconditionFailure("Inkling2 slot \(slot): the paged kernel needs a PagedLayerCache")
-        }
         let width = queryHeads * headDim
         let engine = paged.poolIdentity
-        let bucketing = bucketing
-        var fallbackCache: (inputs: Inkling2AttentionInputs, convState: MLXArray)?
+        var fallbackCache: (inputs: TokenMajorInputs, convState: MLXArray)?
         var convResult: MLXArray?
-        func materializedFallback() -> (inputs: Inkling2AttentionInputs, convState: MLXArray) {
+        func materializedFallback() -> (inputs: TokenMajorInputs, convState: MLXArray) {
             if let cached = fallbackCache { return cached }
             let made = fallback()
             fallbackCache = made
@@ -166,14 +231,14 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let output = paged.attendWithLazyKV(
             batch: b, queries: l, kvHeads: kvHeads, headDim: headDim, dtype: dtype,
             fusedWriteTokens: Inkling2PagedAttention.splitMaximumQueries,
-            bucketing: bucketing,
+            bucketing: step.bucketing,
             materializeKV: {
-                let fb = materializedFallback()
-                return (fb.inputs.keys, fb.inputs.values)
+                let fb = materializedFallback().inputs
+                return (fb.keys.transposed(0, 2, 1, 3), fb.values.transposed(0, 2, 1, 3))
             }
         ) { pages, gatheredWrite in
             precondition(pages.window == window, "Inkling2 slot \(slot): window mismatch")
-            let plan = self.plan(engine: engine, pages.rows, queries: l, window: pages.window, scale: scale)
+            let plan = step.plan(engine: engine, rows: pages.rows, queries: l, window: pages.window, scale: scale)
             let pagedKV: Inkling2PagedAttention.PagedKV
             switch pages.storage {
             case .slab(let k, let v):
@@ -198,14 +263,10 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             }
             let fb = materializedFallback()
             convResult = fb.convState
-            let queries = fb.inputs.queries.transposed(0, 2, 1, 3)
-            let keys = fb.inputs.keys.transposed(0, 2, 1, 3)
-            let values = fb.inputs.values.transposed(0, 2, 1, 3)
-            let sinks = fb.inputs.sinks.transposed(0, 2, 1)
             let result = Inkling2PagedAttention.attend(
-                queries: queries, newKeys: keys, newValues: values,
+                queries: fb.inputs.queries, newKeys: fb.inputs.keys, newValues: fb.inputs.values,
                 relativeStates: fb.inputs.relativeStates, proj: relativeProjection,
-                sinks: sinks, cache: pagedKV, plan: plan, write: pages.writesTokens,
+                sinks: fb.inputs.sinks, cache: pagedKV, plan: plan, write: pages.writesTokens,
                 layout: .tokenMajor,
                 kernel: Self.kernel(
                     queries: l, prefill: false, writes: pages.writesTokens,

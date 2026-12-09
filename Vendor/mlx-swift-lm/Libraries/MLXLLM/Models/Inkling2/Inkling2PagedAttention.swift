@@ -370,6 +370,10 @@ public enum Inkling2PagedAttention {
         private var states: MLXArray?
 
         func buffers(counters needCounters: Int, states needStates: Int) -> (MLXArray, MLXArray) {
+            LocalCache.current.workspace(self, counters: needCounters, states: needStates)
+        }
+
+        fileprivate func sharedBuffers(counters needCounters: Int, states needStates: Int) -> (MLXArray, MLXArray) {
             lock.withLockUnchecked {
                 if let c = counters, c.size >= needCounters, let w = states, w.size >= needStates {
                     return (c, w)
@@ -657,7 +661,7 @@ public enum Inkling2PagedAttention {
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
-            let launch = launches.launch(
+            let launch = LocalCache.current.launch(
                 .init(
                     pass: .fused, variant: variant, b: b, l: l, heads: queryHeads,
                     parts: plan.maxPartitions)
@@ -681,7 +685,7 @@ public enum Inkling2PagedAttention {
             return Output(output: outputs[0], writeFence: outputs[1])
         }
         if pass == .prefill {
-            let launch = launches.launch(
+            let launch = LocalCache.current.launch(
                 .init(pass: .prefill, variant: variant, b: b, l: l, heads: queryHeads, parts: 0)
             ) {
                 $0.prepare(
@@ -702,7 +706,7 @@ public enum Inkling2PagedAttention {
                 output: outputs[0], writeFence: outputs[1], outputGateApplied: fusedGate != nil)
         }
         if pass == .sequential {
-            let launch = launches.launch(
+            let launch = LocalCache.current.launch(
                 .init(pass: .sequential, variant: variant, b: b, l: l, heads: queryHeads, parts: 0)
             ) {
                 $0.prepare(
@@ -724,7 +728,7 @@ public enum Inkling2PagedAttention {
         }
 
         let maxParts = plan.maxPartitions
-        let split = launches.launch(
+        let split = LocalCache.current.launch(
             .init(pass: .split, variant: variant, b: b, l: l, heads: queryHeads, parts: maxParts)
         ) {
             $0.prepare(
@@ -737,7 +741,7 @@ public enum Inkling2PagedAttention {
             [queries, relativeStates, proj, newKeys, newValues] + storageInputs + [
                 cache.tables, plan.rowInfo, cache.writeFence,
             ], stream: stream)
-        let merge = launches.launch(
+        let merge = LocalCache.current.launch(
             .init(
                 pass: .merge, variant: variant.mergeVariant, b: b, l: l, heads: queryHeads, parts: 0
             )
@@ -773,7 +777,7 @@ public enum Inkling2PagedAttention {
                 preconditionFailure("1 segments exceed one dispatch")
             }
             let off = Int64(seg.dim(1) * kvHeads * pageSize * headDim)
-            let offArr = segmentOffsets.singleArray(off, bindings: bindings)
+            let offArr = LocalCache.current.segmentOffsets(off, bindings: bindings)
             if bindings == 2 { return ([seg, seg, offArr], 2) }
             var padded = [MLXArray](repeating: seg, count: bindings + 1)
             padded[bindings] = offArr
@@ -794,7 +798,7 @@ public enum Inkling2PagedAttention {
         let padded = segments + Array(repeating: segments[0], count: bindings - segments.count)
         offsets += Array(repeating: offsets[0], count: bindings - segments.count)
         offsets += Array(repeating: 0, count: max(0, 8 - offsets.count))
-        return (padded + [segmentOffsets.array(offsets)], bindings)
+        return (padded + [LocalCache.current.segmentOffsets(offsets)], bindings)
     }
 
     /// A bucketed call: one split dispatch per bucket (each (row, partition)
@@ -831,7 +835,7 @@ public enum Inkling2PagedAttention {
                 storageBindings: bindings, tokenMajor: base.tokenMajor, extent: base.extent,
                 relativeWidth: base.relativeWidth, write: base.write, psub: base.psub)
             let pass: Pass = partials == nil ? .splitItemsFirst : .splitItems
-            let launch = launches.launch(
+            let launch = LocalCache.current.launch(
                 .init(
                     pass: pass, variant: variant, b: b, l: l, heads: queryHeads,
                     parts: bucket.itemCount << 24 | maxParts)
@@ -856,7 +860,7 @@ public enum Inkling2PagedAttention {
                 fence = outputs[1]
             }
         }
-        let merge = launches.launch(
+        let merge = LocalCache.current.launch(
             .init(
                 pass: .mergeAfter, variant: base.mergeVariant, b: b, l: l, heads: queryHeads,
                 parts: 0)
@@ -935,7 +939,7 @@ public enum Inkling2PagedAttention {
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
-        let launch = launches.launch(
+        let launch = LocalCache.current.launch(
             .init(pass: .fusedPrep, variant: variant, b: b, l: l, heads: queryHeads, parts: plan.maxPartitions)
         ) {
             $0.prepare(
@@ -1504,4 +1508,84 @@ public enum Inkling2PagedAttention {
     }
 
     static let segmentOffsets = SegmentOffsets()
+
+    private final class LocalCache {
+        private static let threadKey = "darkbloom.inkling2.pagedAttention"
+        private final class Weak<T: AnyObject> {
+            weak var value: T?
+            init(_ value: T) { self.value = value }
+        }
+
+        private final class Workspace {
+            weak var owner: FusedWorkspace?
+            weak var counters: MLXArray?
+            weak var states: MLXArray?
+            init(_ owner: FusedWorkspace, _ counters: MLXArray, _ states: MLXArray) {
+                self.owner = owner
+                self.counters = counters
+                self.states = states
+            }
+        }
+
+        private enum OffsetKey: Hashable {
+            case single(Int64, Int)
+            case multiple([Int64])
+        }
+
+        private var workspaces: [ObjectIdentifier: Workspace] = [:]
+        private var launches: [LaunchKey: Weak<MLXFast.MLXFastKernel.Launch>] = [:]
+        private var offsets: [OffsetKey: Weak<MLXArray>] = [:]
+
+        static var current: LocalCache {
+            let dictionary = Thread.current.threadDictionary
+            if let cache = dictionary[threadKey] as? LocalCache { return cache }
+            let cache = LocalCache()
+            dictionary[threadKey] = cache
+            return cache
+        }
+
+        func workspace(
+            _ owner: FusedWorkspace, counters: Int, states: Int
+        ) -> (MLXArray, MLXArray) {
+            let key = ObjectIdentifier(owner)
+            if let cached = workspaces[key], cached.owner === owner,
+                let c = cached.counters, c.size >= counters,
+                let s = cached.states, s.size >= states
+            {
+                return (c, s)
+            }
+            let (c, s) = owner.sharedBuffers(counters: counters, states: states)
+            if workspaces.count >= 32 { workspaces.removeAll(keepingCapacity: true) }
+            workspaces[key] = Workspace(owner, c, s)
+            return (c, s)
+        }
+
+        func launch(
+            _ key: LaunchKey, _ prepare: (MLXFast.MLXFastKernel) -> MLXFast.MLXFastKernel.Launch
+        ) -> MLXFast.MLXFastKernel.Launch {
+            if let hit = launches[key]?.value { return hit }
+            let launch = Inkling2PagedAttention.launches.launch(key, prepare)
+            if launches.count >= LaunchCache.capacity { launches.removeAll(keepingCapacity: true) }
+            launches[key] = Weak(launch)
+            return launch
+        }
+
+        func segmentOffsets(_ offset: Int64, bindings: Int) -> MLXArray {
+            offsetArray(.single(offset, bindings)) {
+                Inkling2PagedAttention.segmentOffsets.singleArray(offset, bindings: bindings)
+            }
+        }
+
+        func segmentOffsets(_ values: [Int64]) -> MLXArray {
+            offsetArray(.multiple(values)) { Inkling2PagedAttention.segmentOffsets.array(values) }
+        }
+
+        private func offsetArray(_ key: OffsetKey, _ make: () -> MLXArray) -> MLXArray {
+            if let hit = offsets[key]?.value { return hit }
+            let array = make()
+            if offsets.count >= 128 { offsets.removeAll(keepingCapacity: true) }
+            offsets[key] = Weak(array)
+            return array
+        }
+    }
 }

@@ -199,13 +199,12 @@ final class Inkling2DecoderLayer: Module {
                 }
                 if let controllers, let factoredMessages, !Inkling2RowExact.active,
                     let mixedFull, Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
-                    let gi3 = Inkling2GateInput.normalized3Factored(
+                    let g = Inkling2GateInput.down3Factored(
                         h: mixedFull, sharedH: false, messages: factoredMessages,
-                        dtype: controllers.query.down.dtype),
+                        weights: (controllers.query.down, controllers.key.down, controllers.value.down),
+                        dtype: dtype),
                     let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
-                        Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
-                        Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
-                        Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down),
+                        g.0, g.1, g.2,
                         gates: (controllers.query, controllers.key, controllers.value),
                         h: mixedFull, sharedH: false, messages: factoredMessages,
                         norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
@@ -266,13 +265,12 @@ final class Inkling2DecoderLayer: Module {
             let norm = inputNorm!
             if let controllers, let factoredMessages, !Inkling2RowExact.active,
                 x.dtype == .float32, Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
-                let gi3 = Inkling2GateInput.normalized3Factored(
+                let g = Inkling2GateInput.down3Factored(
                     h: x, sharedH: true, messages: factoredMessages,
-                    dtype: controllers.query.down.dtype),
+                    weights: (controllers.query.down, controllers.key.down, controllers.value.down),
+                    dtype: dtype),
                 let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
-                    Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
-                    Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
-                    Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down),
+                    g.0, g.1, g.2,
                     gates: (controllers.query, controllers.key, controllers.value),
                     h: x, sharedH: true, messages: factoredMessages,
                     norms: (norm, norm, norm), dtype: dtype)
@@ -353,12 +351,10 @@ final class Inkling2DecoderLayer: Module {
                 let mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
                 if let controllers, let factoredMessages, !Inkling2RowExact.active,
                     Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
-                    let gi = Inkling2GateInput.normalizedFactored(
-                        h: mlpIn, messages: factoredMessages, qIndex: 3,
-                        dtype: controllers.mlp.down.dtype),
+                    let g = Inkling2GateInput.downMLPFactored(
+                        h: mlpIn, messages: factoredMessages, weight: controllers.mlp.down, dtype: dtype),
                     let fused = Inkling2StageFusion.messageGateNormCastFactored(
-                        Inkling2RowExact.matmul(gi, transposedWeight: controllers.mlp.down),
-                        wf: controllers.mlp.forget, wg: controllers.mlp.gain, h: mlpIn,
+                        g, wf: controllers.mlp.forget, wg: controllers.mlp.gain, h: mlpIn,
                         messages: factoredMessages, qIndex: 3, norm: mlpNorm, dtype: dtype)
                 {
                     mlpNormed = fused

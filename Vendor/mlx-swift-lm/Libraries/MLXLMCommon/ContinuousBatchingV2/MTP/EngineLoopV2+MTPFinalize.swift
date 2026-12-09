@@ -5,6 +5,12 @@
 import Foundation
 import MLX
 
+package protocol CBv2MTPHiddenPrefixFinalizing: CBv2MTPRequestStatefulDrafter {
+    func finalizeRoundWithHiddenPrefix(
+        requestState: any CBv2MTPRequestState, confirmedInputTokens: Int,
+        committedDraftTokens: MLXArray, targetHidden: MLXArray, batchIndex: Int)
+}
+
 extension EngineLoopV2 {
     /// Runs before ordinary token finalization and any deferred request frees.
     /// Sample-token readback alone need not fence independent assistant roots
@@ -118,6 +124,22 @@ extension EngineLoopV2 {
         state: any CBv2MTPRequestState, committedDrafts: Int, remaining: Int
     )
 
+    private func mtpFinalizeAssistant(
+        _ drafter: any CBv2MTPRequestStatefulDrafter, state: any CBv2MTPRequestState,
+        drafts: MLXArray, hidden: MLXArray, batchIndex: Int
+    ) {
+        let count = drafts.dim(1)
+        if let prefixFinalizer = drafter as? any CBv2MTPHiddenPrefixFinalizing {
+            prefixFinalizer.finalizeRoundWithHiddenPrefix(
+                requestState: state, confirmedInputTokens: 1 + count, committedDraftTokens: drafts,
+                targetHidden: hidden, batchIndex: batchIndex)
+        } else {
+            drafter.finalizeRound(
+                requestState: state, confirmedInputTokens: 1 + count, committedDraftTokens: drafts,
+                committedTargetHidden: hidden[batchIndex ..< batchIndex + 1, 0 ..< count, 0...])
+        }
+    }
+
     private func mtpTryPrelaunchNextDraft(
         driver mtp: CBv2MTPRoundDriver, verify: CBv2MTPRoundInFlight.Verify,
         rows: [MTPPrelaunchRow]
@@ -150,10 +172,9 @@ extension EngineLoopV2 {
         else { return false }
         for row in rows {
             let b = row.batchIndex, n = row.committedDrafts
-            blockDrafter.finalizeRound(
-                requestState: row.state, confirmedInputTokens: 1 + n,
-                committedDraftTokens: verify.draftIDs[b ..< (b + 1), 0 ..< n],
-                committedTargetHidden: verify.lastHidden[b ..< (b + 1), 0 ..< n, 0...])
+            mtpFinalizeAssistant(
+                blockDrafter, state: row.state, drafts: verify.draftIDs[b ..< (b + 1), 0 ..< n],
+                hidden: verify.lastHidden, batchIndex: b)
         }
         let seedTokens = batch == 1 ? [rows[0].seed] : rows.map(\.seed)
         let seedCol = MLXArray(seedTokens, [batch, 1])
@@ -518,12 +539,9 @@ extension EngineLoopV2 {
                             (siblingBranch2 && committedDraftCount == 1)
                             ? verify.draftIDs[0 ..< 1, 1 ..< 2]
                             : verify.draftIDs[0 ..< 1, 0 ..< committedDraftCount]
-                        stateful.finalizeRound(
-                            requestState: state,
-                            confirmedInputTokens: 1 + committedDraftCount,
-                            committedDraftTokens: draftSlice,
-                            committedTargetHidden: verify.lastHidden[
-                                0 ..< 1, 0 ..< committedDraftCount, 0...])
+                        mtpFinalizeAssistant(
+                            stateful, state: state, drafts: draftSlice, hidden: verify.lastHidden,
+                            batchIndex: 0)
                     }
                     if rejected > 0 {
                         scheduler.discardPendingSamples(id: id, count: rejected)
@@ -1085,14 +1103,9 @@ extension EngineLoopV2 {
                     (outcome.siblingBranch2 && committedDraftCount == 1)
                     ? verify.draftIDs[batchIndex ..< batchIndex + 1, 1 ..< 2]
                     : verify.draftIDs[batchIndex ..< batchIndex + 1, 0 ..< committedDraftCount]
-                stateful.finalizeRound(
-                    requestState: state,
-                    confirmedInputTokens: 1 + committedDraftCount,
-                    committedDraftTokens: draftSlice,
-                    committedTargetHidden: verify.lastHidden[
-                        batchIndex ..< batchIndex + 1,
-                        0 ..< committedDraftCount,
-                        0...])
+                mtpFinalizeAssistant(
+                    stateful, state: state, drafts: draftSlice, hidden: verify.lastHidden,
+                    batchIndex: batchIndex)
             }
             if rejected > 0 {
                 scheduler.discardPendingSamples(id: id, count: rejected)
