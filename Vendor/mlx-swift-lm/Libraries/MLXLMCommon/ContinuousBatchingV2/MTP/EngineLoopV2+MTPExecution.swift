@@ -811,7 +811,7 @@ extension EngineLoopV2 {
         {
             return max(0, legacy)
         }
-        return 4
+        return 6
     }()
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
@@ -847,7 +847,7 @@ extension EngineLoopV2 {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE"],
             let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
             (0 ... 2).contains(v)
-        else { return 0 }
+        else { return 1 }
         return v
     }()
     @TaskLocal public static var mtpLookupAgreeOverride: Int? = nil
