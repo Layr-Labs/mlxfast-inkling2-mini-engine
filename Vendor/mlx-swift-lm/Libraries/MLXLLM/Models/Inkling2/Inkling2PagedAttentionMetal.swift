@@ -1112,7 +1112,10 @@ enum Inkling2PagedAttentionMetal {
             const int base = info[1];
             const int window = info[3];
             const int qpos = qstart + i;
-            const int lo = ink2::lowest_key(qpos, base, window);
+            // The sibling's window starts at its logical position, but its own
+            // key is written at its physical position.
+            const int logical_qpos = qpos - int(SIBLING_TILE && L == 3 && i == 2 && info[7] != 0);
+            const int lo = ink2::lowest_key(logical_qpos, base, window);
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             float m = -FLT_MAX;
             float l = 0.0f;
@@ -1229,7 +1232,45 @@ enum Inkling2PagedAttentionMetal {
     /// relative bias by R x proj on the accelerators), so a query's bits depend
     /// only on its own inputs and position: chunk- and batch-invariant, not
     /// bit-equal to the decode/verify kernels.
-    static let prefillBody = #"""
+    static func prefillSource(registerQueries: Bool) -> String {
+        let queryRegisterLoad = registerQueries ? #"""
+                static_assert(DENSE_PREFILL && NF == 8 && GQA == 3 && NS == 1);
+                const device T* qp0 = q + (size_t)qr0 * D + fc.x;
+                const device T* qp1 = q + (size_t)qr1 * D + fc.x;
+                vec<T, 8> queryFragments[NF];
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; ++c) {
+                    const vec<T, 4> lo = *reinterpret_cast<const device vec<T, 4>*>(qp0 + c * 16);
+                    const vec<T, 4> hi = *reinterpret_cast<const device vec<T, 4>*>(qp1 + c * 16);
+                    queryFragments[c] = vec<T, 8>(lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
+                }
+            """# + "\n" : ""
+        let queryLoopPreamble = registerQueries ? #"""
+                        _Pragma("clang loop unroll(full)")
+            """# : #"""
+                        const device T* qp0 = q + (size_t)qr0 * D + fc.x;
+                        const device T* qp1 = q + (size_t)qr1 * D + fc.x;
+                        _Pragma("clang loop unroll(disable)")
+            """#
+        let queryLoopOperands = registerQueries ? #"""
+                            const vec<T, 8> qc = queryFragments[c];
+                            vec<T, 8> ka, kb;
+                            _Pragma("clang loop unroll(full)")
+                            for (int r = 0; r < 2; r++) {
+            """# : #"""
+                            vec<T, 8> qc, ka, kb;
+                            _Pragma("clang loop unroll(full)")
+                            for (int r = 0; r < 2; r++) {
+                                const vec<T, 4> qv = (r == 0 ? pres0 : pres1)
+                                    ? *reinterpret_cast<const device vec<T, 4>*>((r == 0 ? qp0 : qp1) + co)
+                                    : vec<T, 4>(0);
+            """#
+        let queryLoopPack = registerQueries ? #"""
+                                for (int e = 0; e < 4; e++) { ka[r * 4 + e] = x[e]; kb[r * 4 + e] = y[e]; }
+            """# : #"""
+                                for (int e = 0; e < 4; e++) { qc[r * 4 + e] = qv[e]; ka[r * 4 + e] = x[e]; kb[r * 4 + e] = y[e]; }
+            """#
+        return #"""
             constexpr int NF = D / 16;          // dim fragments
             constexpr int BK = 32;              // keys per tile
             constexpr int STAGE_NF = (NF <= 4)
@@ -1330,7 +1371,7 @@ enum Inkling2PagedAttentionMetal {
             const int qpos0 = pres0 ? (qstart + i0 + pr0 / GQA) : -1;
             const int qpos1 = pres1 ? (qstart + i0 + pr1 / GQA) : -1;
 
-            threadgroup float4 tg_o_all[STAGE_NF > 0 ? (NS * STAGE_NF * 2 * 32) : 1];
+        \#(queryRegisterLoad)    threadgroup float4 tg_o_all[STAGE_NF > 0 ? (NS * STAGE_NF * 2 * 32) : 1];
             threadgroup volatile float4* tg_o = tg_o_all + (STAGE_NF > 0 ? sg * (STAGE_NF * 2 * 32) : 0u);
             vec<float, 8> o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
             if constexpr (STAGE_NF > 0) {
@@ -1441,17 +1482,10 @@ enum Inkling2PagedAttentionMetal {
                 {
                     const device T* kp0 = kpg0 + (size_t)fc.y * kstr + fc.x;
                     const device T* kp2 = kpg1 + (size_t)fc.y * kstr + fc.x;
-                    const device T* qp0 = q + (size_t)qr0 * D + fc.x;
-                    const device T* qp1 = q + (size_t)qr1 * D + fc.x;
-                    _Pragma("clang loop unroll(disable)")
+        \#(queryLoopPreamble)
                     for (int c = 0; c < NF; c++) {
                         const int co = c * 16;
-                        vec<T, 8> qc, ka, kb;
-                        _Pragma("clang loop unroll(full)")
-                        for (int r = 0; r < 2; r++) {
-                            const vec<T, 4> qv = (r == 0 ? pres0 : pres1)
-                                ? *reinterpret_cast<const device vec<T, 4>*>((r == 0 ? qp0 : qp1) + co)
-                                : vec<T, 4>(0);
+        \#(queryLoopOperands)
                             vec<T, 4> x, y;
                             if (uniform_kv) {
                                 x = *reinterpret_cast<const device vec<T, 4>*>(kp0 + r * s8 + co);
@@ -1467,7 +1501,7 @@ enum Inkling2PagedAttentionMetal {
                                     : vec<T, 4>(0);
                             }
                             _Pragma("clang loop unroll(full)")
-                            for (int e = 0; e < 4; e++) { qc[r * 4 + e] = qv[e]; ka[r * 4 + e] = x[e]; kb[r * 4 + e] = y[e]; }
+        \#(queryLoopPack)
                         }
                         na::mma<float, T, T, true>(s0, s1, qc, ka, kb);
                     }
@@ -1685,6 +1719,7 @@ enum Inkling2PagedAttentionMetal {
                 }
             }
         """#
+    }
 
     /// Sequential kernel (prefill chunks). One threadgroup per (row, kv head,
     /// query tile of QPT queries); pages are staged once for all its blocks,
@@ -2151,7 +2186,7 @@ enum Inkling2PagedAttentionMetal {
             if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 
             if ((int)sg < pairs) {
-                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos / PTOK - sg_lo / PTOK + 1;
+                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos_hi / PTOK - sg_lo / PTOK + 1;
                 const size_t s0 = (size_t)sg * maxparts + pbeg;
                 const int own_k = z - pbeg;
                 const float sink_val = float(sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]);
@@ -2400,7 +2435,7 @@ enum Inkling2PagedAttentionMetal {
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (h_idx == 0 && present && lo_row <= (p + 1) * PTOK - 1 && qpos_row >= p * PTOK) {
+                if (h_idx == 0 && present && lo_row <= (p + 1) * PTOK - 1 && qstart + qi_row >= p * PTOK) {
                     threadgroup const float* src = tg_pf + fc.y * (D + 2);
                     threadgroup float* rop = tg_ro + fc.y * D;
                     float ha, hb;
