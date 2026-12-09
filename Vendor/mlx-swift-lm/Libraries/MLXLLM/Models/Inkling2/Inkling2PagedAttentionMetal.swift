@@ -1112,7 +1112,10 @@ enum Inkling2PagedAttentionMetal {
             const int base = info[1];
             const int window = info[3];
             const int qpos = qstart + i;
-            const int lo = ink2::lowest_key(qpos, base, window);
+            // The sibling's window starts at its logical position, but its own
+            // key is written at its physical position.
+            const int logical_qpos = qpos - int(SIBLING_TILE && L == 3 && i == 2 && info[7] != 0);
+            const int lo = ink2::lowest_key(logical_qpos, base, window);
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             float m = -FLT_MAX;
             float l = 0.0f;
@@ -2162,7 +2165,7 @@ enum Inkling2PagedAttentionMetal {
             if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 
             if ((int)sg < pairs) {
-                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos / PTOK - sg_lo / PTOK + 1;
+                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos_hi / PTOK - sg_lo / PTOK + 1;
                 const size_t s0 = (size_t)sg * maxparts + pbeg;
                 const int own_k = z - pbeg;
                 const float sink_val = float(sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]);
@@ -2411,7 +2414,7 @@ enum Inkling2PagedAttentionMetal {
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (h_idx == 0 && present && lo_row <= (p + 1) * PTOK - 1 && qpos_row >= p * PTOK) {
+                if (h_idx == 0 && present && lo_row <= (p + 1) * PTOK - 1 && qstart + qi_row >= p * PTOK) {
                     threadgroup const float* src = tg_pf + fc.y * (D + 2);
                     threadgroup float* rop = tg_ro + fc.y * D;
                     float ha, hb;
