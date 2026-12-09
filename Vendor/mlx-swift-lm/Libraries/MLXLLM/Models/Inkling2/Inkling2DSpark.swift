@@ -530,6 +530,8 @@ public final class Inkling2DSparkModel: Module {
     static let fusedKernelsEnabled: Bool = boolEnvDefaultOn("INKLING2_DSPARK_FUSED_KERNELS")
     /// Trim final-layer Q, SDPA, O, MLP, and final norm to `1 ... activeDepth` (`DARKBLOOM_INKLING2_DSPARK_LAST_TRIM`, default ON).
     static let lastLayerTrimEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_LAST_TRIM")
+    /// Route trimmed Layer-2 `down_proj` (`M = 1...4`) through sym-Q5 GEMV (`DARKBLOOM_INKLING2_DSPARK_L2_DOWN_GEMV`, default ON).
+    static let l2DownGemvEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_L2_DOWN_GEMV")
     /// In-memory quantization of `markovContext` weight (`DARKBLOOM_INKLING2_DSPARK_CTX_Q8`, default ON).
     static let contextQ8Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_CTX_Q8")
     /// Quantization bit-width for `markovContext` weight (`INKLING2_DSPARK_CTX_BITS`: 6, 8, or 16; default 8).
@@ -1907,7 +1909,7 @@ public final class Inkling2DSparkModel: Module {
             SACC(o0,0) SACC(o1,1) SACC(o2,2) SACC(o3,3) SACC(o4,4) SACC(o5,5) SACC(o6,6) SACC(o7,7)
             #undef SACC
             #undef LOAD_PAIR
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t0 + BK < tEnd) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         device float* oDst = pOut + size_t(qh * uint(SPLIT_K) + sp) * uint(Q_ROWS) * uint(D) + dh * 64u;
         if constexpr (Q_ROWS == 8) {
@@ -3429,7 +3431,9 @@ public final class Inkling2DSparkModel: Module {
                 let guW = stacked([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 1)
                     .reshaped(2 * c.intermediateSize, c.hiddenSize)
                 let guQ = Self.quantizeWeight(guW, bits: guBits, tiled: !isLast)
-                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: true)
+                let downQ = Self.quantizeWeight(
+                    layer.mlp.downProj.weight, bits: mlpBits,
+                    tiled: !(Self.l2DownGemvEnabled && isLast && Self.lastLayerTrimEnabled))
                 for q in [qkvQ, qOnlyQ, kvOnlyQ, oQ, guQ, downQ, kvCtxQ].compactMap({ $0 }) {
                     toEval += [q.weight, q.scales, q.biases]
                 }

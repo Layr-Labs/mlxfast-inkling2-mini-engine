@@ -23,6 +23,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     let rowScale4: MLXArray
     let bound4: MLXArray
     let rowMeta4: MLXArray
+    let codes3: MLXArray
+    let scales3: MLXArray
+    let rowScale3: MLXArray
+    let bound3: MLXArray
     let codes8: MLXArray
     let scales8: MLXArray
     let bound8: MLXArray
@@ -41,6 +45,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private let shortlistQ4Lock = NSLock()
     private var cachedShortlistQ4: ShortlistQ4?
     private var cachedShortlistQ3: ShortlistQ3?
+    /// `DARKBLOOM_INKLING2_CERTIFIED_STAGE1_Q3=0` reverts Stage-1 proxy from 3-bit LM8-g32-s4 (`-57.9 MB/rd`) to 4-bit LM16.
+    private static let stage1Q3Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED_STAGE1_Q3"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     private static let dsparkQ4Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_DSPARK_Q4"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
@@ -148,6 +157,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             Self.buildProxies($0, rows: weight.dim(0), columns: weight.dim(1))
         }
         (codes4, scales4, rowScale4, bound4, rowMeta4) = built.p4
+        (codes3, scales3, rowScale3, bound3) = built.p3
         (codes8, scales8, bound8) = built.p8
 
         let envelope = Envelope { softcap($0.asType(.float32)) }
@@ -156,22 +166,27 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         lowerEnvelope = envelope.lower
         upperEnvelope = envelope.upper
         softcapDecreasingSteps = envelope.decreasingSteps
-        eval(codes4, scales4, rowScale4, bound4, rowMeta4, codes8, scales8, bound8, lowerEnvelope, upperEnvelope)
+        eval(codes4, scales4, rowScale4, bound4, rowMeta4, codes3, scales3, rowScale3, bound3, codes8, scales8, bound8, lowerEnvelope, upperEnvelope)
     }
 
     // MARK: Proxies
 
-    /// Stage-1 16-level symmetric Gaussian Lloyd-Max int4 (`G = 32`, packed 4-bit LUT scales + FP32
-    /// `rowScale`, `4.125 bpw`) and Stage-2 symmetric int8 (`G = 64`, FP16 scales) with per-row bound constants.
+    /// Stage-1 16-level LM16-g32-s4, Stage-1 3-bit LM8-g32-s4 (`-25%` codes DRAM), and Stage-2 int8 (`G = 64`).
     static func buildProxies(_ bits: UnsafeBufferPointer<UInt16>, rows n: Int, columns k: Int) -> (
-        p4: (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray), p8: (MLXArray, MLXArray, MLXArray)
+        p4: (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray),
+        p3: (MLXArray, MLXArray, MLXArray, MLXArray),
+        p8: (MLXArray, MLXArray, MLXArray)
     ) {
-        let wordsS4 = k / 256, groups8 = k / group
+        let wordsS4 = k / 256, groups8 = k / group, blks3 = (n + 3) / 4
         var codes4 = [UInt32](repeating: 0, count: n * (k / 8))
         var scales4 = [UInt32](repeating: 0, count: n * wordsS4)
         var rowScale4 = [Float](repeating: 0, count: n)
         var bound4 = [Float](repeating: 0, count: n)
         var rowMeta4 = [Float](repeating: 0, count: n * 2)
+        var codes3 = [UInt32](repeating: 0, count: blks3 * wordsS4 * 96)
+        var scales3 = [UInt32](repeating: 0, count: blks3 * wordsS4 * 4)
+        var rowScale3 = [Float](repeating: 0, count: blks3 * 4)
+        var bound3 = [Float](repeating: 0, count: blks3 * 4)
         var codes8 = [Int8](repeating: 0, count: n * k)
         var scales8 = [Float16](repeating: 1, count: n * groups8)
         var bound8 = [Float](repeating: 0, count: n)
@@ -184,16 +199,26 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 rowScale4.withUnsafeMutableBufferPointer { rs4 in
                     bound4.withUnsafeMutableBufferPointer { b4 in
                         rowMeta4.withUnsafeMutableBufferPointer { rm4 in
-                            codes8.withUnsafeMutableBufferPointer { c8 in
-                                scales8.withUnsafeMutableBufferPointer { s8 in
-                                    bound8.withUnsafeMutableBufferPointer { b8 in
-                                        let pass = ProxyPass(
-                                            bits: bits, rows: n, columns: k, gammaProxy: gammaProxy,
-                                            gammaExact: gammaExact, codes4: c4, scales4: s4,
-                                            rowScale4: rs4, bound4: b4, rowMeta4: rm4, codes8: c8,
-                                            scales8: s8, bound8: b8)
-                                        DispatchQueue.concurrentPerform(iterations: (n + 255) / 256) {
-                                            pass.run(rowsFrom: $0 * 256, to: min(n, $0 * 256 + 256))
+                            codes3.withUnsafeMutableBufferPointer { c3 in
+                                scales3.withUnsafeMutableBufferPointer { s3 in
+                                    rowScale3.withUnsafeMutableBufferPointer { rs3 in
+                                        bound3.withUnsafeMutableBufferPointer { b3 in
+                                            codes8.withUnsafeMutableBufferPointer { c8 in
+                                                scales8.withUnsafeMutableBufferPointer { s8 in
+                                                    bound8.withUnsafeMutableBufferPointer { b8 in
+                                                        let pass = ProxyPass(
+                                                            bits: bits, rows: n, columns: k, gammaProxy: gammaProxy,
+                                                            gammaExact: gammaExact, codes4: c4, scales4: s4,
+                                                            rowScale4: rs4, bound4: b4, rowMeta4: rm4,
+                                                            codes3: c3, scales3: s3, rowScale3: rs3, bound3: b3,
+                                                            codes8: c8, scales8: s8, bound8: b8)
+                                                        DispatchQueue.concurrentPerform(iterations: (blks3 + 63) / 64) {
+                                                            let bStart = $0 * 64, bEnd = min(blks3, bStart + 64)
+                                                            pass.run(blocksFrom: bStart, to: bEnd)
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -207,6 +232,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             (
                 MLXArray(codes4, [n, k / 8]), MLXArray(scales4, [n, wordsS4]),
                 MLXArray(rowScale4, [n]), MLXArray(bound4, [n]), MLXArray(rowMeta4, [n, 2])
+            ),
+            (
+                MLXArray(codes3, [blks3, wordsS4 * 96]), MLXArray(scales3, [blks3, wordsS4 * 4]),
+                MLXArray(rowScale3, [blks3, 4]), MLXArray(bound3, [blks3, 4])
             ),
             (MLXArray(codes8, [n, k]), MLXArray(scales8, [n, groups8]), MLXArray(bound8, [n]))
         )
@@ -223,9 +252,19 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let rowScale4: UnsafeMutableBufferPointer<Float>
         let bound4: UnsafeMutableBufferPointer<Float>
         let rowMeta4: UnsafeMutableBufferPointer<Float>
+        let codes3: UnsafeMutableBufferPointer<UInt32>
+        let scales3: UnsafeMutableBufferPointer<UInt32>
+        let rowScale3: UnsafeMutableBufferPointer<Float>
+        let bound3: UnsafeMutableBufferPointer<Float>
         let codes8: UnsafeMutableBufferPointer<Int8>
         let scales8: UnsafeMutableBufferPointer<Float16>
         let bound8: UnsafeMutableBufferPointer<Float>
+
+        @inline(__always)
+        private static func lm8Index(_ ax: Double) -> Int {
+            if ax < 0.4879150390625 { return ax < 0.23260498046875 ? 0 : 1 }
+            return ax < 0.812255859375 ? 2 : 3
+        }
 
         @inline(__always)
         private static func lm16Index(_ ax: Double) -> Int {
@@ -262,12 +301,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             return r < 0.96142578125 ? 14 : 15
         }
 
-        func run(rowsFrom start: Int, to end: Int) {
-            let k = columns, groups4 = k / 32, groups8 = k / group, wordsPerRow4 = k / 8
+        func run(blocksFrom bStart: Int, to bEnd: Int) {
+            let k = columns, groups4 = k / 32, groups8 = k / group, wordsPerRow4 = k / 8, wordsS4 = k / 256
             let pos: (Double, Double, Double, Double, Double, Double, Double, Double) = (
                 0.046875, 0.1416015625, 0.240234375, 0.345703125,
                 0.458984375, 0.59375, 0.7578125, 1.0
             )
+            let pos8: (Double, Double, Double, Double) = (0.1138916015625, 0.351318359375, 0.62451171875, 1.0)
             @inline(__always)
             func posAt(_ i: Int) -> Double {
                 switch i {
@@ -275,115 +315,204 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 case 4: return pos.4; case 5: return pos.5; case 6: return pos.6; default: return pos.7
                 }
             }
+            @inline(__always)
+            func pos8At(_ i: Int) -> Double {
+                switch i {
+                case 0: return pos8.0; case 1: return pos8.1; case 2: return pos8.2; default: return pos8.3
+                }
+            }
             var w = [Double](repeating: 0, count: k)
             var gs4 = [Double](repeating: 0, count: groups4)
-            for row in start ..< end {
-                var wn = 0.0
-                for i in 0 ..< k {
-                    let value = Double(Float(bitPattern: UInt32(bits[row * k + i]) << 16))
-                    w[i] = value
-                    wn += value * value
-                }
-                var maxS4 = 0.0
-                for g in 0 ..< groups4 {
-                    let gStart = g * 32, gEnd = gStart + 32
-                    var amax = 0.0, ss = 0.0
-                    for i in gStart ..< gEnd { let a = abs(w[i]); amax = max(amax, a); ss += w[i] * w[i] }
-                    var bestS = amax, bestE = Double.infinity
-                    if amax > 0 && amax.isFinite {
-                        for initIdx in 0 ..< 2 {
-                            var s = initIdx == 0 ? amax : (ss / 32.0).squareRoot() * 2.7326
-                            if !(s > 0) || !s.isFinite { continue }
-                            for _ in 0 ..< 2 {
-                                let inv = 1.0 / s
-                                var num = 0.0, den = 0.0
-                                for i in gStart ..< gEnd {
-                                    let a = abs(w[i]), lv = posAt(Self.lm16Index(a * inv))
-                                    num += a * lv; den += lv * lv
-                                }
-                                if den > 0 && num > 0 { let ns = num / den; if ns.isFinite { s = ns } }
-                            }
-                            let inv = 1.0 / s
-                            var e = 0.0
-                            for i in gStart ..< gEnd {
-                                let a = abs(w[i]), df = a - posAt(Self.lm16Index(a * inv)) * s
-                                e += df * df
-                            }
-                            if e < bestE { bestE = e; bestS = s }
-                        }
-                    } else { bestS = 0.0 }
-                    gs4[g] = bestS
-                    if bestS.isFinite { maxS4 = max(maxS4, bestS) }
-                }
-                var rsc: Float = (maxS4 > 0 && maxS4.isFinite) ? Float(maxS4) : 0.0
-                if rsc > 0 && rsc.isFinite {
-                    var numR = 0.0, denR = 0.0
-                    let invMax = 1.0 / maxS4
+            var gs3 = [Double](repeating: 0, count: groups4)
+            var c24 = [UInt32](repeating: 0, count: 4 * wordsS4 * 32)
+            var sw3 = [UInt32](repeating: 0, count: 4 * wordsS4)
+            let c24Stride = wordsS4 * 32
+            for blk in bStart ..< bEnd {
+                for i in 0 ..< c24.count { c24[i] = 0 }
+                for i in 0 ..< sw3.count { sw3[i] = 0 }
+                for t in 0 ..< 4 {
+                    let row = blk * 4 + t
+                    if row >= rows {
+                        rowScale3[blk * 4 + t] = 0
+                        bound3[blk * 4 + t] = 0
+                        continue
+                    }
+                    var wn = 0.0
+                    for i in 0 ..< k {
+                        let value = Double(Float(bitPattern: UInt32(bits[row * k + i]) << 16))
+                        w[i] = value
+                        wn += value * value
+                    }
+                    var maxS4 = 0.0, maxS3 = 0.0
                     for g in 0 ..< groups4 {
-                        let lv = Self.s4Lut[Self.s4Index(gs4[g] * invMax)]
-                        numR += gs4[g] * lv; denR += lv * lv
-                    }
-                    if denR > 0 && numR > 0 {
-                        let opt = Float(numR / denR)
-                        if opt > 0 && opt.isFinite { rsc = opt }
-                    }
-                }
-                rowScale4[row] = rsc
-                var err4 = 0.0, qn4 = 0.0
-                let rowBase4 = row * wordsPerRow4, wordsS4 = k / 256, sBase4 = row * wordsS4
-                for wIdx in 0 ..< wordsS4 { scales4[sBase4 + wIdx] = 0 }
-                for g in 0 ..< groups4 {
-                    let gStart = g * 32
-                    let qi = (rsc > 0 && rsc.isFinite) ? Self.s4Index(gs4[g] / Double(rsc)) : 0
-                    scales4[sBase4 + (g >> 3)] |= UInt32(qi) << (4 * (g & 7))
-                    let sc = Self.s4Lut[qi] * Double(rsc)
-                    if sc > 0 && sc.isFinite {
-                        let inv = 1.0 / sc
-                        for u in 0 ..< 4 {
-                            let b = gStart + u * 8
-                            var word: UInt32 = 0
-                            for t in 0 ..< 8 {
-                                let v = w[b + t], neg = v < 0
-                                let idx = Self.lm16Index(abs(v) * inv)
-                                let code = UInt32(idx | (neg ? 8 : 0))
-                                word |= code << (4 * t)
-                                let d = (neg ? -posAt(idx) : posAt(idx)) * sc
-                                err4 += (v - d) * (v - d); qn4 += d * d
+                        let gStart = g * 32, gEnd = gStart + 32
+                        var amax = 0.0, ss = 0.0
+                        for i in gStart ..< gEnd { let a = abs(w[i]); amax = max(amax, a); ss += w[i] * w[i] }
+                        var bestS4 = amax, bestE4 = Double.infinity
+                        var bestS3 = amax, bestE3 = Double.infinity
+                        if amax > 0 && amax.isFinite {
+                            for initIdx in 0 ..< 2 {
+                                var s = initIdx == 0 ? amax : (ss / 32.0).squareRoot() * 2.7326
+                                if s > 0 && s.isFinite {
+                                    for _ in 0 ..< 2 {
+                                        let inv = 1.0 / s
+                                        var num = 0.0, den = 0.0
+                                        for i in gStart ..< gEnd {
+                                            let a = abs(w[i]), lv = posAt(Self.lm16Index(a * inv))
+                                            num += a * lv; den += lv * lv
+                                        }
+                                        if den > 0 && num > 0 { let ns = num / den; if ns.isFinite { s = ns } }
+                                    }
+                                    let inv = 1.0 / s
+                                    var e = 0.0
+                                    for i in gStart ..< gEnd {
+                                        let a = abs(w[i]), df = a - posAt(Self.lm16Index(a * inv)) * s
+                                        e += df * df
+                                    }
+                                    if e < bestE4 { bestE4 = e; bestS4 = s }
+                                }
+                                var s3 = initIdx == 0 ? amax : (ss / 32.0).squareRoot() * 2.1520
+                                if s3 > 0 && s3.isFinite {
+                                    for _ in 0 ..< 2 {
+                                        let inv = 1.0 / s3
+                                        var num = 0.0, den = 0.0
+                                        for i in gStart ..< gEnd {
+                                            let a = abs(w[i]), lv = pos8At(Self.lm8Index(a * inv))
+                                            num += a * lv; den += lv * lv
+                                        }
+                                        if den > 0 && num > 0 { let ns = num / den; if ns.isFinite { s3 = ns } }
+                                    }
+                                    let inv = 1.0 / s3
+                                    var e = 0.0
+                                    for i in gStart ..< gEnd {
+                                        let a = abs(w[i]), df = a - pos8At(Self.lm8Index(a * inv)) * s3
+                                        e += df * df
+                                    }
+                                    if e < bestE3 { bestE3 = e; bestS3 = s3 }
+                                }
                             }
-                            codes4[rowBase4 + g * 4 + u] = word
+                        } else { bestS4 = 0.0; bestS3 = 0.0 }
+                        gs4[g] = bestS4
+                        if bestS4.isFinite { maxS4 = max(maxS4, bestS4) }
+                        gs3[g] = bestS3
+                        if bestS3.isFinite { maxS3 = max(maxS3, bestS3) }
+                    }
+                    @inline(__always)
+                    func optRowScale(_ gs: [Double], _ maxS: Double) -> Float {
+                        var rsc: Float = (maxS > 0 && maxS.isFinite) ? Float(maxS) : 0.0
+                        if rsc > 0 && rsc.isFinite {
+                            var numR = 0.0, denR = 0.0
+                            let invMax = 1.0 / maxS
+                            for g in 0 ..< groups4 {
+                                let lv = Self.s4Lut[Self.s4Index(gs[g] * invMax)]
+                                numR += gs[g] * lv; denR += lv * lv
+                            }
+                            if denR > 0 && numR > 0 {
+                                let opt = Float(numR / denR)
+                                if opt > 0 && opt.isFinite { rsc = opt }
+                            }
                         }
-                    } else {
-                        for u in 0 ..< 4 { codes4[rowBase4 + g * 4 + u] = 0 }
-                        for i in gStart ..< (gStart + 32) { err4 += w[i] * w[i] }
+                        return rsc
+                    }
+                    let rsc4 = optRowScale(gs4, maxS4)
+                    let rsc3 = optRowScale(gs3, maxS3)
+                    rowScale4[row] = rsc4
+                    rowScale3[blk * 4 + t] = rsc3
+                    var err4 = 0.0, qn4 = 0.0, err3 = 0.0, qn3 = 0.0
+                    let rowBase4 = row * wordsPerRow4, sBase4 = row * wordsS4
+                    for wIdx in 0 ..< wordsS4 { scales4[sBase4 + wIdx] = 0 }
+                    for g in 0 ..< groups4 {
+                        let gStart = g * 32
+                        let qi4 = (rsc4 > 0 && rsc4.isFinite) ? Self.s4Index(gs4[g] / Double(rsc4)) : 0
+                        scales4[sBase4 + (g >> 3)] |= UInt32(qi4) << (4 * (g & 7))
+                        let sc4 = Self.s4Lut[qi4] * Double(rsc4)
+                        if sc4 > 0 && sc4.isFinite {
+                            let inv = 1.0 / sc4
+                            for u in 0 ..< 4 {
+                                let b = gStart + u * 8
+                                var word: UInt32 = 0
+                                for i in 0 ..< 8 {
+                                    let v = w[b + i], neg = v < 0
+                                    let idx = Self.lm16Index(abs(v) * inv)
+                                    let code = UInt32(idx | (neg ? 8 : 0))
+                                    word |= code << (4 * i)
+                                    let d = (neg ? -posAt(idx) : posAt(idx)) * sc4
+                                    err4 += (v - d) * (v - d); qn4 += d * d
+                                }
+                                codes4[rowBase4 + g * 4 + u] = word
+                            }
+                        } else {
+                            for u in 0 ..< 4 { codes4[rowBase4 + g * 4 + u] = 0 }
+                            for i in gStart ..< (gStart + 32) { err4 += w[i] * w[i] }
+                        }
+
+                        let qi3 = (rsc3 > 0 && rsc3.isFinite) ? Self.s4Index(gs3[g] / Double(rsc3)) : 0
+                        sw3[t * wordsS4 + (g >> 3)] |= UInt32(qi3) << (4 * (g & 7))
+                        let sc3 = Self.s4Lut[qi3] * Double(rsc3)
+                        if sc3 > 0 && sc3.isFinite {
+                            let inv = 1.0 / sc3
+                            let ni = g >> 3, gInNi = g & 7
+                            for u in 0 ..< 4 {
+                                let b = gStart + u * 8
+                                var word: UInt32 = 0
+                                for i in 0 ..< 8 {
+                                    let v = w[b + i], neg = v < 0
+                                    let idx = Self.lm8Index(abs(v) * inv)
+                                    let code = UInt32(idx | (neg ? 4 : 0))
+                                    word |= code << (3 * i)
+                                    let d = (neg ? -pos8At(idx) : pos8At(idx)) * sc3
+                                    err3 += (v - d) * (v - d); qn3 += d * d
+                                }
+                                c24[t * c24Stride + ni * 32 + gInNi * 4 + u] = word
+                            }
+                        } else {
+                            for i in gStart ..< (gStart + 32) { err3 += w[i] * w[i] }
+                        }
+                    }
+                    var err8 = 0.0, qn8 = 0.0
+                    for g in 0 ..< groups8 {
+                        let gStart = g * group, gEnd = gStart + group
+                        var amax = 0.0
+                        for i in gStart ..< gEnd { amax = max(amax, abs(w[i])) }
+                        var s8 = Float16(Float(amax / 127.0))
+                        if !(s8 > 0) || !s8.isFinite { s8 = 1 }
+                        let sd8 = Double(s8), inv8 = 1.0 / sd8
+                        for i in gStart ..< gEnd {
+                            let q = max(-127.0, min(127.0, (w[i] * inv8).rounded()))
+                            let iq = q.isFinite ? Int8(q) : 0
+                            let d = Double(iq) * sd8
+                            codes8[row * k + i] = iq; err8 += (w[i] - d) * (w[i] - d); qn8 += d * d
+                        }
+                        scales8[row * groups8 + g] = s8
+                    }
+                    func constant(_ err: Double, _ qn: Double) -> Float {
+                        let c =
+                            (err.squareRoot() + gammaProxy * qn.squareRoot()
+                                + gammaExact * wn.squareRoot()) * (1 + 1e-6)
+                        return c.isFinite ? Float(c).nextUp : .infinity
+                    }
+                    let b4Val = constant(err4, qn4)
+                    bound4[row] = b4Val
+                    rowMeta4[row * 2] = rsc4
+                    rowMeta4[row * 2 + 1] = b4Val
+                    bound3[blk * 4 + t] = constant(err3, qn3)
+                    bound8[row] = constant(err8, qn8)
+                }
+                for ni in 0 ..< wordsS4 {
+                    let sb = blk * wordsS4 * 4 + ni * 4
+                    scales3[sb + 0] = sw3[0 * wordsS4 + ni]
+                    scales3[sb + 1] = sw3[1 * wordsS4 + ni]
+                    scales3[sb + 2] = sw3[2 * wordsS4 + ni]
+                    scales3[sb + 3] = sw3[3 * wordsS4 + ni]
+                    let cb = blk * wordsS4 * 96 + ni * 96
+                    for lane in 0 ..< 32 {
+                        let idx = ni * 32 + lane
+                        let c3w = c24[3 * c24Stride + idx]
+                        codes3[cb + lane + 0]  = c24[0 * c24Stride + idx] | ((c3w & 0xFF) << 24)
+                        codes3[cb + lane + 32] = c24[1 * c24Stride + idx] | (((c3w >> 8) & 0xFF) << 24)
+                        codes3[cb + lane + 64] = c24[2 * c24Stride + idx] | (((c3w >> 16) & 0xFF) << 24)
                     }
                 }
-                var err8 = 0.0, qn8 = 0.0
-                for g in 0 ..< groups8 {
-                    let gStart = g * group, gEnd = gStart + group
-                    var amax = 0.0
-                    for i in gStart ..< gEnd { amax = max(amax, abs(w[i])) }
-                    var s8 = Float16(Float(amax / 127.0))
-                    if !(s8 > 0) || !s8.isFinite { s8 = 1 }
-                    let sd8 = Double(s8), inv8 = 1.0 / sd8
-                    for i in gStart ..< gEnd {
-                        let q = max(-127.0, min(127.0, (w[i] * inv8).rounded()))
-                        let iq = q.isFinite ? Int8(q) : 0
-                        let d = Double(iq) * sd8
-                        codes8[row * k + i] = iq; err8 += (w[i] - d) * (w[i] - d); qn8 += d * d
-                    }
-                    scales8[row * groups8 + g] = s8
-                }
-                func constant(_ err: Double, _ qn: Double) -> Float {
-                    let c =
-                        (err.squareRoot() + gammaProxy * qn.squareRoot()
-                            + gammaExact * wn.squareRoot()) * (1 + 1e-6)
-                    return c.isFinite ? Float(c).nextUp : .infinity
-                }
-                let b4Val = constant(err4, qn4)
-                bound4[row] = b4Val
-                rowMeta4[row * 2] = rsc
-                rowMeta4[row * 2 + 1] = b4Val
-                bound8[row] = constant(err8, qn8)
             }
         }
     }
@@ -596,6 +725,50 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
             }
         }
+        template <int RC, int K, int N, int ACC_R>
+        static inline __attribute__((always_inline)) void ink2_lm8_kloop(
+            const device uint* codes3, const device uint* scales3, const device bfloat* x,
+            uint blk, uint lane, thread float (&acc)[4][ACC_R]) {
+            constexpr int CW = K / 8, NI = K / 256;
+            const device uint* cBlk = codes3 + size_t(blk) * (NI * 96u) + lane;
+            const device uint4* sBlk = ((const device uint4*)scales3) + size_t(blk) * NI;
+            const device uint4* x4 = (const device uint4*)x;
+            const uint gShift = (lane >> 2) * 4u;
+            uint w0 = cBlk[0], w1 = cBlk[32], w2 = cBlk[64];
+            uint4 sw = sBlk[0];
+            #pragma clang loop unroll(disable)
+            for (int i = 0; i < NI; i++) {
+                uint nw0 = 0u, nw1 = 0u, nw2 = 0u; uint4 nsw = uint4(0u);
+                if (i + 1 < NI) {
+                    const device uint* cn = cBlk + uint(i + 1) * 96u;
+                    nw0 = cn[0]; nw1 = cn[32]; nw2 = cn[64]; nsw = sBlk[i + 1];
+                }
+                const uint idx = uint(i) * 32u + lane;
+                const float sc[4] = {
+                    INK2_S4_LUT[(sw.x >> gShift) & 15u], INK2_S4_LUT[(sw.y >> gShift) & 15u],
+                    INK2_S4_LUT[(sw.z >> gShift) & 15u], INK2_S4_LUT[(sw.w >> gShift) & 15u]
+                };
+                const uint cs[4] = {
+                    w0 & 0xFFFFFFu, w1 & 0xFFFFFFu, w2 & 0xFFFFFFu,
+                    (w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u)
+                };
+                #pragma unroll
+                for (int t = 0; t < 4; t++) {
+                    const uint c = cs[t];
+                    const half4 h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
+                                           INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                    const half4 h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
+                                           INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+                    const float s = sc[t];
+                    #pragma unroll
+                    for (int r = 0; r < RC; r++) {
+                        float4 xv0, xv1; ink2_u4_bf16(x4[size_t(r) * CW + idx], xv0, xv1);
+                        acc[t][r] = fma(s, dot(float4(h0), xv0) + dot(float4(h1), xv1), acc[t][r]);
+                    }
+                }
+                w0 = nw0; w1 = nw1; w2 = nw2; sw = nsw;
+            }
+        }
         template <int QB, int K, typename C>
         static inline __attribute__((always_inline)) float ink2_dot_gemv8(
             const device C* codes, uint row, int i, uint lane, float4 xv0, float4 xv1) {
@@ -710,6 +883,72 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             } else {
                 #pragma unroll
                 for (int t = 0; t < TM; t++) if (base + uint(t) < uint(N)) hi[size_t(lane) * N + base + uint(t)] = hOut[t];
+            }
+            tgLbOrd[sg * uint(R_CONST) + lane] = bestLb;
+            tgBest[sg * uint(R_CONST) + lane] = bestPair;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(tid) < lr) {
+            uint mxLb = tgLbOrd[tid]; ulong bp = tgBest[tid];
+            for (int s = 1; s < BM; s++) { mxLb = max(mxLb, tgLbOrd[s * R_CONST + tid]); bp = max(bp, tgBest[s * R_CONST + tid]); }
+            const uint mx = mxLb != 0u ? ink2_float_to_ord(lower[ink2_ord_to_bf16(mxLb)]) : 0u;
+            device atomic_uint* tauA = reinterpret_cast<device atomic_uint*>(tauBits);
+            if (mx > atomic_load_explicit(&tauA[tid], memory_order_relaxed)) atomic_fetch_max_explicit(&tauA[tid], mx, memory_order_relaxed);
+            if (bp > reinterpret_cast<const device ulong*>(tauBits + 64)[tid]) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);
+        }
+        """, header: certifiedHeader, mutableInputs: ["tauBits"])
+
+    /// Coalesced LM8-g32-s4 3-bit Stage-1 proxy (`-57.9 MB/round` DRAM, `R_CONST = 1...5`, `BM = 8`,
+    /// FP32 FMA accumulation matching `gammaProxy`, 0 B spill on g17s & g13x).
+    private static let proxyGemvQ3MultiKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_proxy_gemv_q3_multi",
+        inputNames: ["codes3", "scales3", "rowScale3", "bound3", "x", "norm", "lower", "liveRows", "tauBits"],
+        outputNames: ["hi"],
+        source: """
+        const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const uint blk = threadgroup_position_in_grid.x * uint(BM) + sg, base = blk * 4u;
+        const int lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_CONST) : R_CONST;
+        float acc[4][R_CONST];
+        #pragma unroll
+        for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
+        if (base < uint(N)) {
+            if (!HAS_LIVE_ROWS || lr == R_CONST) { ink2_lm8_kloop<R_CONST, K, N, R_CONST>(codes3, scales3, x, blk, lane, acc); }
+            else if (R_CONST >= 5 && lr == 4) { ink2_lm8_kloop<(R_CONST >= 4 ? 4 : 1), K, N, R_CONST>(codes3, scales3, x, blk, lane, acc); }
+            else if (R_CONST >= 4 && lr == 3) { ink2_lm8_kloop<(R_CONST >= 3 ? 3 : 1), K, N, R_CONST>(codes3, scales3, x, blk, lane, acc); }
+            else if (R_CONST >= 3 && lr == 2) { ink2_lm8_kloop<(R_CONST >= 2 ? 2 : 1), K, N, R_CONST>(codes3, scales3, x, blk, lane, acc); }
+            else { ink2_lm8_kloop<1, K, N, R_CONST>(codes3, scales3, x, blk, lane, acc); }
+            #pragma unroll
+            for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) if (!HAS_LIVE_ROWS || r < lr) acc[t][r] = simd_sum(acc[t][r]);
+        }
+        threadgroup uint tgLbOrd[BM * R_CONST]; threadgroup ulong tgBest[BM * R_CONST];
+        if (int(lane) < lr) {
+            uint bestLb = 0u; ulong bestPair = 0ull;
+            const float hn = norm[lane];
+            const float4 rsc4 = (base < uint(N)) ? ((const device float4*)rowScale3)[blk] : float4(0.0f);
+            const float4 bnd4 = (base < uint(N)) ? ((const device float4*)bound3)[blk] : float4(INFINITY);
+            ushort hOut[4];
+            #pragma unroll
+            for (int t = 0; t < 4; t++) {
+                const uint ri = base + uint(t);
+                if (ri < uint(N)) {
+                    float aSel = acc[t][0];
+                    if constexpr (R_CONST >= 2) if (lane == 1u) aSel = acc[t][1];
+                    if constexpr (R_CONST >= 3) if (lane == 2u) aSel = acc[t][2];
+                    if constexpr (R_CONST >= 4) if (lane == 3u) aSel = acc[t][3];
+                    if constexpr (R_CONST >= 5) if (lane == 4u) aSel = acc[t][4];
+                    const float ai = aSel * rsc4[t];
+                    uint lb, hb; ink2_bound_bits(ai, bnd4[t], hn, lb, hb);
+                    bestLb = max(bestLb, ink2_bf16_to_ord(lb));
+                    const uint oa = ink2_float_to_ord(ai);
+                    if (oa != 0u) bestPair = max(bestPair, (ulong(oa) << 32) | ulong(ri));
+                    hOut[t] = ushort(ink2_bf16_to_ord(hb));
+                } else { hOut[t] = 0u; }
+            }
+            if (base + 4u <= uint(N)) {
+                *((device ushort4*)(hi + size_t(lane) * N + base)) = ushort4(hOut[0], hOut[1], hOut[2], hOut[3]);
+            } else {
+                #pragma unroll
+                for (int t = 0; t < 4; t++) if (base + uint(t) < uint(N)) hi[size_t(lane) * N + base + uint(t)] = hOut[t];
             }
             tgLbOrd[sg * uint(R_CONST) + lane] = bestLb;
             tgBest[sg * uint(R_CONST) + lane] = bestPair;
@@ -1717,13 +1956,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         uint baseOrd = tauBits[r] | ink2_dep_zero(dep[0]);
         const uint jstar = tauBits[64u + 2u * r], ordA = tauBits[64u + 2u * r + 1u];
         const bool doMMA = isfinite(norm[r]) && ordA != 0u && jstar < uint(N);
-        threadgroup float buf[SK * 64];
+        threadgroup float tgAcc[SK];
         threadgroup float tgTau[1];
         threadgroup uint tgMin[8];
         if (doMMA) {
             if (int(sg) < SK) {
                 const int ks = int(sg);
-                threadgroup float* mine = buf + ks * 64;
                 const int qid = int(lane) / 4, fm = (qid & 4) + ((int(lane) / 2) % 4), fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
                 const uint sh = uint(fm & 1) * 16u;
                 const device T* wrow = w + size_t(jstar) * K;
@@ -1759,13 +1997,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     A3.thread_elements()[0] = as_type<T>(ushort(aw.w)); A3.thread_elements()[1] = as_type<T>(ushort(aw.w >> 16));
                     ink2_mma_b4(acc, A0, A1, A2, A3, ux, ux, sh);
                 }
-                simdgroup_store(acc, mine, 8);
+                if (lane == 0u) tgAcc[ks] = acc.thread_elements()[0];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0u) {
-                float v = buf[0];
+                float v = tgAcc[0];
                 #pragma unroll
-                for (int s = 1; s < SK; s++) v += buf[s * 64];
+                for (int s = 1; s < SK; s++) v += tgAcc[s];
                 const float f = table[as_type<ushort>(static_cast<T>(v))];
                 if (!isnan(f)) baseOrd = max(baseOrd, ink2_float_to_ord(f));
                 tauOut[r] = baseOrd;
@@ -2691,8 +2929,23 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     ) -> MLXArray {
         let r = x.dim(0)
         if bits == 4 && !listed && (1 ... 5).contains(r) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
-            let bm = 8, tm = 4, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
+            let bm = 8, tm = 4
             let hasLR = liveRows != nil && r > 1
+            if Self.stage1Q3Enabled {
+                let groups = ((rows + 3) / 4 + bm - 1) / bm, threads = 32 * bm
+                return Self.launchCache.launch(
+                    LaunchKey(kind: 11, a: r, b: columns, c: rows, d: (bm << 1) | (hasLR ? 1 : 0))
+                ) {
+                    Self.proxyGemvQ3MultiKernel.prepare(
+                        template: [
+                            ("R_CONST", r), ("K", columns), ("N", rows), ("BM", bm),
+                            ("HAS_LIVE_ROWS", hasLR),
+                        ],
+                        grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+                        outputShapes: [[r, rows]], outputDTypes: [.uint16])
+                }([codes3, scales3, rowScale3, bound3, x, norm, lowerEnvelope, liveRows ?? Self.emptyI32, tauBits])[0]
+            }
+            let groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
             return Self.launchCache.launch(
                 LaunchKey(kind: 2, a: r, b: columns, c: rows, d: (bm << 1) | (hasLR ? 1 : 0))
             ) {

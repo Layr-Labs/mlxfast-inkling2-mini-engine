@@ -2704,7 +2704,11 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                     wl_ord[ltid][rank] = wts[row * TOPK + s];
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (threads_per_threadgroup.x <= 32) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
             if (e >= H) return;
             const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
             const device T* ye = y + e;
@@ -2764,7 +2768,11 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                     wl_ord[ltid][rank] = wts[ltid * TOPK + s];
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (threads_per_threadgroup.x <= 32) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
             if (e >= H) return;
             const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
             const device T* ye = y + e;
@@ -2820,7 +2828,7 @@ extension Inkling2Kernels {
     }()
 
     /// `DARKBLOOM_INKLING2_POSTMLP_1D=0` keeps 2D-parallel `postMLPCapture2DKernel`
-    /// (default on: 1D single-pass `tg=64`, zero redundant expert combine reads).
+    /// (default on: 1D single-pass `tg=32`, zero redundant expert combine reads).
     static let postMLPCapture1DEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POSTMLP_1D"]?
             .lowercased()
@@ -2830,7 +2838,7 @@ extension Inkling2Kernels {
     static var postMLPCapture1DActive: Bool { postMLPCapture1DOverride ?? postMLPCapture1DEnabled }
 
     /// Single-batch verify capture `postMLP` (`KS = 4`, `ROWS in 2...8`): dispatches either
-    /// 1D single-pass (`tg = 64`, default) or 2D-parallel (`tg = 128`).
+    /// 1D single-pass (`tg = 32`, default) or 2D-parallel (`tg = 128`).
     static func postMLPCapture(
         expertOutputs: MLXArray, indices: MLXArray, routeWeights: MLXArray,
         postMLPPrev: MLXArray, convFlat: MLXArray, residual: MLXArray, postAttnState: MLXArray,
@@ -2839,7 +2847,7 @@ extension Inkling2Kernels {
         launchCache: LocalLaunchCache? = nil
     ) -> [MLXArray] {
         let use1D = postMLPCapture1DActive
-        let tg = use1D ? 64 : 128
+        let tg = use1D ? 32 : 128
         var postKey = LaunchKey(kernel: use1D ? 69 : 64, dtype: dtype, a: h, b: l, c: topK)
         postKey.d = (writeRT ? 1 : 0) | (rr ? 2 : 0)
         let makeLaunch: () -> MLXFast.MLXFastKernel.Launch = {
