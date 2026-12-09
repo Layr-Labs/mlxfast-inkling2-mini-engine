@@ -212,6 +212,7 @@ public final class Inkling2TextModel: Module {
         let isLongPrefill = !rowExact && inputs.dim(1) > 16 && Inkling2Diagnostics.section == nil
         let stepCtx = (rowExact && Inkling2Kernels.fusedLayerActive) ? Inkling2Kernels.StepContext(inputs: inputs, state: state) : nil
         let snap = stepCtx.map { _prepared.snapshot(for: self, dtype: $0.dtype, hidden: $0.h) }
+        var preparedLayers = snap?.layers
         let engine = stepCtx?.engine ?? (state as? Inkling2EngineStepState)
         let totalVisits = c.visitCount
         let dropPrefix =
@@ -231,9 +232,21 @@ public final class Inkling2TextModel: Module {
             if !capture.isEmpty, capture.contains(visit) { captured[visit] = hidden }
             let decoder = layers[layer]
             let slot = c.slot(layer: layer, pass: pass)
+            let prep: Inkling2Kernels.PreparedLayer?
+            if let step = stepCtx, let candidate = preparedLayers?[layer] {
+                if (pass != 0 && visitOutput == nil)
+                    || candidate.matches(decoder, dtype: step.dtype, hidden: step.h)
+                {
+                    prep = candidate
+                } else {
+                    prep = nil
+                    if visitOutput == nil { preparedLayers?[layer] = nil }
+                }
+            } else {
+                prep = nil
+            }
             let next: MLXArray
-            if let step = stepCtx, let snap, let prep = snap.layers[layer],
-                prep.matches(decoder, dtype: step.dtype, hidden: step.h),
+            if let step = stepCtx, let prep,
                 let y = Inkling2Kernels.decoderLayer(
                     decoder, prepared: prep, hidden, blocks: blocks,
                     flatMessages: flatMessages, messages: messages, slot: slot, state: state, step: step)
@@ -393,6 +406,12 @@ public final class Inkling2Model: Module, LLMModel {
                 placeholder = nil
             }
             if let placeholder { return placeholder }
+        }
+        if !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
+            let coded = Inkling2BytesProjection.prefillGemv(hidden, lmHead.weight)
+        {
+            return Inkling2Math.softcap(
+                coded.asType(.float32), configuration.text.finalLogitSoftcap)
         }
         return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
             Inkling2Math.softcap(

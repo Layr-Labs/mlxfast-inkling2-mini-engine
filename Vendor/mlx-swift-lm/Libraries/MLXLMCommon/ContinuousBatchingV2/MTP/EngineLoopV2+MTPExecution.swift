@@ -814,47 +814,49 @@ extension EngineLoopV2 {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
-        let needsCarry = confirmed.last != carry
         let confirmedCount = confirmed.count
+        let needsCarry = confirmed.last != carry
         let end = confirmedCount + (needsCarry ? 1 : 0)
-        @inline(__always)
-        func tokenAt(_ i: Int) -> Int {
-            i < confirmedCount ? confirmed[i] : carry
-        }
         let hiN = min(maxN, end - minK - 1)
         guard hiN >= minN else { return nil }
-        let lastTok = tokenAt(end - 1)
-        for n in stride(from: hiN, through: minN, by: -1) {
-            let firstTok = tokenAt(end - n)
-            var start = end - n - minK
-            while start >= 0 {
-                if tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok {
-                    var ok = true
-                    if n > 2 {
-                        var j = 1
-                        while j < n - 1 {
-                            if tokenAt(start + j) != tokenAt(end - n + j) {
-                                ok = false
-                                break
-                            }
-                            j += 1
-                        }
-                    }
-                    if ok {
-                        let avail = end - (start + n)
-                        let take = (n >= 3 && maxK > minK && avail >= maxK) ? maxK : minK
-                        var out: [Int] = []
-                        out.reserveCapacity(take)
-                        for i in 0 ..< take {
-                            out.append(tokenAt(start + n + i))
-                        }
-                        return out
-                    }
-                }
-                start -= 1
+        return confirmed.withUnsafeBufferPointer { buf in
+            @inline(__always)
+            func tokenAt(_ i: Int) -> Int {
+                i < confirmedCount ? buf[i] : carry
             }
+            let lastTok = tokenAt(end - 1)
+            for n in stride(from: hiN, through: minN, by: -1) {
+                let firstTok = tokenAt(end - n)
+                var start = end - n - minK
+                while start >= 0 {
+                    if tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok {
+                        var ok = true
+                        if n > 2 {
+                            var j = 1
+                            while j < n - 1 {
+                                if tokenAt(start + j) != tokenAt(end - n + j) {
+                                    ok = false
+                                    break
+                                }
+                                j += 1
+                            }
+                        }
+                        if ok {
+                            let avail = end - (start + n)
+                            let take = (n >= 3 && maxK > minK && avail >= maxK) ? maxK : minK
+                            var out: [Int] = []
+                            out.reserveCapacity(take)
+                            for i in 0 ..< take {
+                                out.append(tokenAt(start + n + i))
+                            }
+                            return out
+                        }
+                    }
+                    start -= 1
+                }
+            }
+            return nil
         }
-        return nil
     }
 
     static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
