@@ -1178,6 +1178,13 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// avoid re-scanning all 48 KV layers four times per round.
     var mtpPlanSingleStorageEligible: (id: CBv2RequestID, eligible: Bool)?
     var mtpPlanStorageEligibleByID: [CBv2RequestID: Bool] = [:]
+    /// Next-plan eligibility of a single verify row, staged before the acceptance
+    /// readback (`DARKBLOOM_INKLING2_BOUNDARY_HOIST`); taken by the next `beginMTPPlan`.
+    var mtpBoundaryHoist:
+        (rec: CBv2ScheduledRequest, kvState: [CBv2SequenceKV?], storageEligible: Bool)?
+    /// The row whose basic and history eligibility the hoist established; set by
+    /// `beginMTPPlan`, cleared after `scheduler.plan()`.
+    var mtpPlanHoistedRec: CBv2ScheduledRequest?
 
     func flushPendingMTPPostFinalize() {
         guard let work = pendingMTPPostFinalize else { return }
@@ -3233,6 +3240,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         {
             beginMTPPlan()
             let plan = scheduler.plan()
+            mtpPlanHoistedRec = nil
             if isPureDecodePlan(plan, matching: ids) {
                 if CBv2StepProfiler.enabled {
                     CBv2StepProfiler.record(
@@ -3395,6 +3403,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         let waitingBeforePlan =
             scheduler.waiting.isEmpty ? Set<CBv2RequestID>() : Set(scheduler.waiting.map(\.id))
         let plan = scheduler.plan()
+        mtpPlanHoistedRec = nil
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
