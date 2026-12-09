@@ -507,6 +507,16 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     bytes_mma_1pair(acc, wp.w, ub.w, vb.w);
                 }
             }
+            // Fast-path-only variant of `bytes_decode_mma_4x_bf16`: the caller has already proven
+            // (via one shared simd_any over every row's escape mask) that no lane has an escape.
+            inline void bytes_mma_4x_noesc_bf16(
+                thread simdgroup_float8x8& acc, uint2 s, uint c, uint baseVal, bfloat4 ub, bfloat4 vb) {
+                const uint b2 = (baseVal * 0x10001u) << 7;
+                bytes_mma_1pair(acc, ((s.x << 8) & 0x80008000u) | (s.x & 0x007F007Fu) | (((c & 0x000F000Fu) << 7) + b2), ub.x, vb.x);
+                bytes_mma_1pair(acc, (s.x & 0x80008000u) | ((s.x >> 8) & 0x007F007Fu) | (((c & 0x00F000F0u) << 3) + b2), ub.y, vb.y);
+                bytes_mma_1pair(acc, ((s.y << 8) & 0x80008000u) | (s.y & 0x007F007Fu) | (((c & 0x0F000F00u) >> 1) + b2), ub.z, vb.z);
+                bytes_mma_1pair(acc, (s.y & 0x80008000u) | ((s.y >> 8) & 0x007F007Fu) | (((c & 0xF000F000u) >> 5) + b2), ub.w, vb.w);
+            }
             // Paired 2-row convergent decode + interleaved MMA (1 simd_any instead of 2, 2x MMA ILP).
             inline void bytes_decode_mma_2x4_bf16(
                 thread simdgroup_float8x8& acc0, thread simdgroup_float8x8& acc1,
@@ -1576,18 +1586,43 @@ if constexpr (NR == 3) {
     simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    #pragma clang loop unroll(disable)
-    for (int s = ks; s < NSB; s += SK) {
-        const uint sb0 = sbBase + uint(s) * 12u;
-        uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
-        uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
-        bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
-        const int k0 = s * 32 + sub * 8;
-        bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
-        s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
-        bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
-        bytes_decode_mma_4x_bf16(acc2, s0, c0, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
+    if constexpr (FUSE3) {
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+            const uint sb0 = sbBase + uint(s) * 12u;
+            const uint2 s0 = *((const device uint2*)(packed + sb0)); const uint c0 = packed[sb0 + cOff];
+            const uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); const uint c1 = packed[sb0 + sbDelta + cOff];
+            const uint c2 = packed[sb0 + 2u * sbDelta + cOff];
+            bfloat4 ub, vb;
+            bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+            const int k0 = s * 32 + sub * 8;
+            const uint mAny = bytes_escape_mask(c0) | bytes_escape_mask(c1) | bytes_escape_mask(c2);
+            if (__builtin_expect(!simd_any(mAny != 0u), 1)) {
+                bytes_mma_4x_noesc_bf16(acc0, s0, c0, uint(BASE), ub, vb);
+                const uint2 s2 = *((const device uint2*)(packed + sb0 + 2u * sbDelta));
+                bytes_mma_4x_noesc_bf16(acc1, s1, c1, uint(BASE), ub, vb);
+                bytes_mma_4x_noesc_bf16(acc2, s2, c2, uint(BASE), ub, vb);
+            } else {
+                bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
+                const uint2 s2 = *((const device uint2*)(packed + sb0 + 2u * sbDelta));
+                bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
+                bytes_decode_mma_4x_bf16(acc2, s2, c2, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
+            }
+        }
+    } else {
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+            const uint sb0 = sbBase + uint(s) * 12u;
+            uint2 s0 = *((const device uint2*)(packed + sb0)); uint c0 = packed[sb0 + cOff];
+            uint2 s1 = *((const device uint2*)(packed + sb0 + sbDelta)); uint c1 = packed[sb0 + sbDelta + cOff];
+            bfloat4 ub, vb;
+            bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+            const int k0 = s * 32 + sub * 8;
+            bytes_decode_mma_4x_bf16(acc0, s0, c0, esc, offs, wrow0, k0, uint(BASE), ub, vb);
+            s0 = *((const device uint2*)(packed + sb0 + 2u * sbDelta)); c0 = packed[sb0 + 2u * sbDelta + cOff];
+            bytes_decode_mma_4x_bf16(acc1, s1, c1, esc, offs, wrow0 + 8u, k0, uint(BASE), ub, vb);
+            bytes_decode_mma_4x_bf16(acc2, s0, c0, esc, offs, wrow0 + 16u, k0, uint(BASE), ub, vb);
+        }
     }
     threadgroup float* mine = buf + ks * 192;
     simdgroup_store(acc0, mine, 8); simdgroup_store(acc1, mine + 64, 8); simdgroup_store(acc2, mine + 128, 8);
@@ -1873,6 +1908,14 @@ public enum Inkling2BytesProjection {
             (1 ... 3).contains(v)
         else { return 3 }
         return v
+    }()
+
+    /// `DARKBLOOM_INKLING2_OPROJ_FUSE3=0` restores per-row `simd_any` in the NR=3 oProj loop
+    /// (one shared escape check across the 3 rows; bit-identical either way).
+    static let oProjFuse3Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_FUSE3"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
     private static let lock = NSLock()
@@ -2340,6 +2383,7 @@ public enum Inkling2BytesProjection {
         let reqNR = forceNR ?? oProjPostAttnNR
         let nr = reqNR == 3 && n % 24 == 0 ? 3 : (reqNR >= 2 && n % 16 == 0 ? 2 : 1)
         let shuf = rows <= 4
+        let fuse3 = oProjFuse3Enabled && nr == 3
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
         let flags =
@@ -2351,6 +2395,7 @@ public enum Inkling2BytesProjection {
             | (capture ? 128 : 0)
             | (tokens << 8)
             | (pregated ? 1 << 20 : 0)
+            | (fuse3 ? 1 << 21 : 0)
         let key = LaunchKey(
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -2361,7 +2406,7 @@ public enum Inkling2BytesProjection {
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
                     ("LC", lc), ("RR", referenceRounding),
-                    ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
+                    ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated), ("FUSE3", fuse3),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n], [outStateRows, 3, n]],
