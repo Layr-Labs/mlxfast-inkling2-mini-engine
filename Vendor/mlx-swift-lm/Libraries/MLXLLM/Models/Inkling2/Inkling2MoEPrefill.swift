@@ -309,7 +309,7 @@ enum Inkling2MoEPrefill {
             dtype == .bfloat16, let gateUp = Bank(moe.experts.gateUp), let down = Bank(moe.experts.down)
         else { return nil }
         let (b, l, hidden) = (x.dim(0), x.dim(1), x.dim(2))
-        let (kConv, topK, bt) = (conv.kernel, moe.router.topK, 32)
+        let (kConv, topK, bt) = (conv.kernel, moe.router.topK, 16)
         guard b > 0, l > 0, kConv >= 2, kConv <= 8, topK <= 255, conv.weight.size == hidden * kConv,
             hidden % 4 == 0, (bt + kConv - 1) * topK * 8 <= 16_384,
             !((state as? Inkling2EngineStepState)?.capturesPositions ?? false)
@@ -356,7 +356,7 @@ enum Inkling2MoEPrefill {
                     ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
                     ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                 ],
-                grid: ((hidden / 4 + 31) / 32 * 32, chunks * b, 1), threadGroup: (32, 1, 1),
+                grid: ((hidden / 4 + 63) / 64 * 64, chunks * b, 1), threadGroup: (64, 1, 1),
                 outputShapes: [[b, l, hidden], [b, kConv - 1, hidden]], outputDTypes: [dtype, x.dtype])
         }
         let out = launch([

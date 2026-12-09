@@ -31,14 +31,6 @@ public struct Inkling2AttentionInputs {
     /// A prompt chunk (`Inkling2Model.cbv2RecurrentPrefill`), whatever its
     /// length; false for decode steps and verify windows.
     public var isPrefill: Bool = false
-    /// Optional prefill output-gate logits `[B, L, heads * headDim]` to fuse into the
-    /// paged attention epilogue (0-ULP identical to `Inkling2StageFusion.outputGate`).
-    var outputGate: MLXArray? = nil
-    var outputGateApplied: Inkling2GateApplied? = nil
-}
-
-final class Inkling2GateApplied: @unchecked Sendable {
-    var value = false
 }
 
 /// Set while `cbv2RecurrentPrefill` runs, so every attention call of a
@@ -178,10 +170,6 @@ final class Inkling2Attention: Module {
 
     private let _decodeProjections = Inkling2DecodeProjections()
 
-    /// `DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED=0` disables fusing prefill outputGate into paged attention.
-    static let prefillOutputGateFusedEnabled: Bool =
-        Inkling2StageFusion.envFlag("DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED")
-
     init(_ c: Inkling2TextConfiguration, layer: Int) {
         isFull = !c.isSliding(layer: layer)
         heads = c.attentionHeads
@@ -320,12 +308,6 @@ final class Inkling2Attention: Module {
         (buffers.shared, buffers.query, buffers.key, buffers.value) = saved
         eval([buffers.query!] + views.values.map(\.weight))
         buffers.sources = projectionModules.map { ObjectIdentifier($0) }
-        if Inkling2PrefillGEMM.fastActive {
-            if let shared = buffers.shared { Inkling2PrefillGEMM.warmFast(weight: shared) }
-            if let query = buffers.query { Inkling2PrefillGEMM.warmFast(weight: query) }
-            if let key = buffers.key { Inkling2PrefillGEMM.warmFast(weight: key) }
-            Inkling2PrefillGEMM.warmFast(weight: outputProjection.weight)
-        }
     }
 
     /// The concatenated buffers when they still back this module's projections.
@@ -395,15 +377,7 @@ final class Inkling2Attention: Module {
             return (v.asType(.float32) * tau).asType(v.dtype)
         }
 
-        let project: (Linear, MLXArray) -> MLXArray = { layer, inp in
-            if !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
-                type(of: layer) == Linear.self, layer.bias == nil,
-                let y = Inkling2PrefillGEMM.fastMatmul(inp, transposedWeight: layer.weight)
-            {
-                return y
-            }
-            return Inkling2RowExact.linear(layer, inp)
-        }
+        let project: (Linear, MLXArray) -> MLXArray = { Inkling2RowExact.linear($0, $1) }
         let products = concatenatedProducts(query: x, key: keyInput, value: valueInput)
         // Prefill: Inkling2ProjectionFusion computes the same bits (unified on fresh prefill).
         let queryProducts = products?.query ?? project(queryProjection, x)
@@ -472,48 +446,20 @@ final class Inkling2Attention: Module {
             ).transposed(0, 2, 1, 3)
             : relativeStates
 
-        let prefillFusedGate: MLXArray?
-        let gateApplied: Inkling2GateApplied?
-        var cachedGateLogits: MLXArray? = nil
-        if Self.prefillOutputGateFusedEnabled && Inkling2PrefillStep.active && Inkling2StageFusion.active
-            && (dtype == .bfloat16 || dtype == .float16) && headDim % 32 == 0
-        {
-            let gl = products?.gate ?? project(outputGate, x)
-            cachedGateLogits = gl
-            if gl.ndim == 3 && gl.dtype == dtype && gl.shape == [b, l, heads * headDim]
-                && gl.strides[2] == 1
-            {
-                prefillFusedGate = gl
-                gateApplied = Inkling2GateApplied()
-            } else {
-                prefillFusedGate = nil
-                gateApplied = nil
-            }
-        } else {
-            prefillFusedGate = nil
-            gateApplied = nil
-        }
         let attended = state.attend(
             slot: slot,
             Inkling2AttentionInputs(
                 queries: queries, keys: keys, values: values, relativeLogits: relativeLogits,
                 relativeStates: relativeStates, relativeProjection: relativeProjection.proj,
                 sinks: sinks, positions: state.positions, window: window, scale: scale,
-                isPrefill: Inkling2PrefillStep.active,
-                outputGate: prefillFusedGate,
-                outputGateApplied: gateApplied))
-        let gated: MLXArray
-        if gateApplied?.value == true {
-            gated = attended
-        } else {
-            let gateLogits = cachedGateLogits ?? products?.gate ?? project(outputGate, x)
-            gated =
-                Inkling2StageFusion.outputGate(attended, gate: gateLogits)
-                ?? (Inkling2Fused.active
-                    ? Inkling2Fused.outputGate(attended, gate: gateLogits)
-                    : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
-                        .asType(attended.dtype))
-        }
+                isPrefill: Inkling2PrefillStep.active))
+        let gateLogits = products?.gate ?? project(outputGate, x)
+        let gated =
+            Inkling2StageFusion.outputGate(attended, gate: gateLogits)
+            ?? (Inkling2Fused.active
+                ? Inkling2Fused.outputGate(attended, gate: gateLogits)
+                : (attended.asType(.float32) * sigmoid(gateLogits.asType(.float32)))
+                    .asType(attended.dtype))
         return project(outputProjection, gated)
     }
 
@@ -551,28 +497,20 @@ final class Inkling2Attention: Module {
             queryProjection.weight.dim(0), relativeLinear.weight.dim(0),
             sinkProjection.weight.dim(0), outputGate.weight.dim(0),
         ]
-        func matmulProj(_ a: MLXArray, transposedWeight w: MLXArray) -> MLXArray {
-            if !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
-                let y = Inkling2PrefillGEMM.fastMatmul(a, transposedWeight: w)
-            {
-                return y
-            }
-            return Inkling2RowExact.matmul(a, transposedWeight: w)
-        }
         if let shared = buffers.shared, key === x, value === x {
             let parts = split(
-                matmulProj(x, transposedWeight: shared),
+                Inkling2RowExact.matmul(x, transposedWeight: shared),
                 querySizes + [keyProjection.weight.dim(0), valueProjection.weight.dim(0)])
             return ConcatenatedProducts(
                 query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
                 key: parts[4], value: parts[5])
         }
-        let q = split(matmulProj(x, transposedWeight: queryWeight), querySizes)
+        let q = split(Inkling2RowExact.matmul(x, transposedWeight: queryWeight), querySizes)
         var products = ConcatenatedProducts(query: q[0], relative: q[1], sink: q[2], gate: q[3])
         if let keyWeight = buffers.key, let valueWeight = buffers.value {
             let kvRows = keyProjection.weight.dim(0)
-            let k = matmulProj(key, transposedWeight: keyWeight)
-            let v = matmulProj(value, transposedWeight: valueWeight)
+            let k = Inkling2RowExact.matmul(key, transposedWeight: keyWeight)
+            let v = Inkling2RowExact.matmul(value, transposedWeight: valueWeight)
             products.key = k[.ellipsis, ..<kvRows]
             products.keyDynamic = k[.ellipsis, kvRows...]
             products.value = v[.ellipsis, ..<valueProjection.weight.dim(0)]

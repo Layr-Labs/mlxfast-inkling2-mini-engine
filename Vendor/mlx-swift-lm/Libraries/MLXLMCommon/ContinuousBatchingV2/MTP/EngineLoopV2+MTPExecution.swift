@@ -1,4 +1,3 @@
-// Derived from submission 000e11c2-83bd-4beb-b8d7-83ff5fee56c9's EngineLoopV2+MTPExecution.swift (Apache 2.0). Changed for: none; taken unchanged into terrapinelf's union entry.
 // EngineLoopV2+MTPExecution.swift
 //
 // MTP row classification and lazy MLX graph construction.
@@ -768,8 +767,7 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `8...16`).
-    /// The longest match wins. Shorter matches propose worse tokens than the drafter they replace.
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `3...4`).
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
             return max(0, v)
@@ -779,7 +777,7 @@ extension EngineLoopV2 {
         {
             return max(0, legacy)
         }
-        return 8
+        return 4
     }()
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
@@ -791,7 +789,7 @@ extension EngineLoopV2 {
         {
             return max(mtpLookupMinN, legacy)
         }
-        return max(mtpLookupMinN, 16)
+        return max(mtpLookupMinN, 4)
     }()
     /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`, default `0` = base depth).
     static let mtpLookupExtendK: Int = {
@@ -816,49 +814,47 @@ extension EngineLoopV2 {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
         }
-        let confirmedCount = confirmed.count
         let needsCarry = confirmed.last != carry
+        let confirmedCount = confirmed.count
         let end = confirmedCount + (needsCarry ? 1 : 0)
+        @inline(__always)
+        func tokenAt(_ i: Int) -> Int {
+            i < confirmedCount ? confirmed[i] : carry
+        }
         let hiN = min(maxN, end - minK - 1)
         guard hiN >= minN else { return nil }
-        return confirmed.withUnsafeBufferPointer { buf in
-            @inline(__always)
-            func tokenAt(_ i: Int) -> Int {
-                i < confirmedCount ? buf[i] : carry
-            }
-            let lastTok = tokenAt(end - 1)
-            for n in stride(from: hiN, through: minN, by: -1) {
-                let firstTok = tokenAt(end - n)
-                var start = end - n - minK
-                while start >= 0 {
-                    if tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok {
-                        var ok = true
-                        if n > 2 {
-                            var j = 1
-                            while j < n - 1 {
-                                if tokenAt(start + j) != tokenAt(end - n + j) {
-                                    ok = false
-                                    break
-                                }
-                                j += 1
+        let lastTok = tokenAt(end - 1)
+        for n in stride(from: hiN, through: minN, by: -1) {
+            let firstTok = tokenAt(end - n)
+            var start = end - n - minK
+            while start >= 0 {
+                if tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok {
+                    var ok = true
+                    if n > 2 {
+                        var j = 1
+                        while j < n - 1 {
+                            if tokenAt(start + j) != tokenAt(end - n + j) {
+                                ok = false
+                                break
                             }
-                        }
-                        if ok {
-                            let avail = end - (start + n)
-                            let take = (n >= 3 && maxK > minK && avail >= maxK) ? maxK : minK
-                            var out: [Int] = []
-                            out.reserveCapacity(take)
-                            for i in 0 ..< take {
-                                out.append(tokenAt(start + n + i))
-                            }
-                            return out
+                            j += 1
                         }
                     }
-                    start -= 1
+                    if ok {
+                        let avail = end - (start + n)
+                        let take = (n >= 3 && maxK > minK && avail >= maxK) ? maxK : minK
+                        var out: [Int] = []
+                        out.reserveCapacity(take)
+                        for i in 0 ..< take {
+                            out.append(tokenAt(start + n + i))
+                        }
+                        return out
+                    }
                 }
+                start -= 1
             }
-            return nil
         }
+        return nil
     }
 
     static func mtpPromptLookup(_ confirmed: [Int], carry: Int, k: Int) -> [Int]? {
