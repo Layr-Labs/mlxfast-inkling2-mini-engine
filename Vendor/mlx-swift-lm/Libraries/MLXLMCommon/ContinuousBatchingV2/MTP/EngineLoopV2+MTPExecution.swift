@@ -830,6 +830,12 @@ extension EngineLoopV2 {
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
     /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `8`).
+    /// A lookup match of at most this many tokens is not used when an earlier occurrence of the
+    /// same suffix is followed by a different token (`DARKBLOOM_INKLING2_PL_ABSTAIN_MAX_N`, 0 = off).
+    static let mtpLookupAbstainMaxN: Int = {
+        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_ABSTAIN_MAX_N"].flatMap(Int.init) ?? 7
+        return max(0, v)
+    }()
     static let mtpLookupExtendMinN: Int = {
         let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
         return max(3, v)
@@ -867,6 +873,16 @@ extension EngineLoopV2 {
             func tokenAt(_ i: Int) -> Int {
                 i < confirmedCount ? buf[i] : carry
             }
+            func matches(_ start: Int, _ n: Int, _ firstTok: Int, _ lastTok: Int) -> Bool {
+                guard tokenAt(start + n - 1) == lastTok && tokenAt(start) == firstTok else { return false }
+                var j = 1
+                while j < n - 1 {
+                    if tokenAt(start + j) != tokenAt(end - n + j) { return false }
+                    j += 1
+                }
+                return true
+            }
+            let abstainMaxN = mtpLookupAbstainMaxN
             let lastTok = tokenAt(end - 1)
             for n in stride(from: hiN, through: minN, by: -1) {
                 let firstTok = tokenAt(end - n)
@@ -882,6 +898,16 @@ extension EngineLoopV2 {
                                     break
                                 }
                                 j += 1
+                            }
+                        }
+                        if ok && n <= abstainMaxN {
+                            let next = tokenAt(start + n)
+                            var s2 = start - 1
+                            while s2 >= 0 {
+                                if matches(s2, n, firstTok, lastTok) && tokenAt(s2 + n) != next {
+                                    return nil
+                                }
+                                s2 -= 1
                             }
                         }
                         if ok {
