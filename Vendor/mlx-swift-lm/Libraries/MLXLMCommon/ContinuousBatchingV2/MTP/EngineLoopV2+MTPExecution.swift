@@ -779,7 +779,7 @@ extension EngineLoopV2 {
         {
             return max(0, legacy)
         }
-        return 8
+        return 3
     }()
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
