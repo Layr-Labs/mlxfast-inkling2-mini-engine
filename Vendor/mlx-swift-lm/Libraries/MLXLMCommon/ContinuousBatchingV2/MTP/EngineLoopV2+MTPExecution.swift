@@ -44,25 +44,6 @@ private let cbv2MTPRowLimitedPacketKernel = MLXFast.metalKernel(
         }
         """)
 
-private let cbv2MTPRowLimitedSiblingPacketKernel = MLXFast.metalKernel(
-    name: "cbv2_mtp_row_limited_sib_packet",
-    inputNames: ["drafts", "targets", "flags", "rowLimit", "sibFlag"],
-    outputNames: ["packet"],
-    source: """
-        const uint i = thread_position_in_grid.x;
-        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
-        const uint t = uint(targets_shape[0]);
-        if (i < d) {
-            const int limit = max(rowLimit[0], 1);
-            packet[i] = int(i) + 1 >= limit ? -2 : drafts[i];
-        } else if (i < d + t) {
-            const uint j = i - d;
-            packet[i] = flags[j] != 0 ? -1 : targets[j];
-        } else if (i == d + t) {
-            packet[i] = sibFlag[0];
-        }
-        """)
-
 private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_drafts", inputNames: ["drafts", "rowLimit"],
     outputNames: ["out"], source: """
@@ -812,8 +793,7 @@ extension EngineLoopV2 {
         }
         return max(mtpLookupMinN, 16)
     }()
-    /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`,
-    /// default `0` to preserve `f62c46a`'s W=3 fast path with zero `MAXP=4` MoE or overlap penalty).
+    /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`, default `0` = base depth).
     static let mtpLookupExtendK: Int = {
         let raw =
             ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
@@ -822,33 +802,19 @@ extension EngineLoopV2 {
         guard raw > 0 else { return 0 }
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
-    /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `8`).
-    static let mtpLookupExtendMinN: Int = {
-        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
-        return max(3, v)
-    }()
-    /// `DARKBLOOM_INKLING2_SAM_LOOKUP=0` falls back to linear scan (default on: O(1) suffix index).
-    static let mtpSAMLookupEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_LOOKUP"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
-    /// O(1) recency-indexed suffix lookup (`CBv2PromptSuffixStore`, up to 16-gram longest match)
-    /// with fallback to multi-N recency-first scan when `SAM_LOOKUP=0` or `minN < 3`.
+    /// Multi-N recency-first prompt-lookup over `confirmed + carry` (zero-copy):
+    /// cascades `n` from `maxN` down to `minN`, searching newest-first for an earlier
+    /// occurrence with at least `minK` following tokens. When `maxK > minK` and `n >= 3`
+    /// with at least `maxK` tokens available, returns `maxK` tokens (keeping at most two
+    /// verify widths `minK` and `maxK` to avoid Metal JIT churn); otherwise `minK` tokens.
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
-        minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
-        requestID: UInt64? = nil
+        minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN
     ) -> [Int]? {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
-        }
-        if mtpSAMLookupEnabled, minN >= 8, let rid = requestID {
-            return CBv2PromptSuffixStore.shared.lookup(
-                requestID: rid, confirmed: confirmed, carry: carry,
-                minK: minK, maxK: maxK, minN: minN, maxN: maxN,
-                extendMinN: mtpLookupExtendMinN)
         }
         let confirmedCount = confirmed.count
         let needsCarry = confirmed.last != carry
@@ -879,7 +845,7 @@ extension EngineLoopV2 {
                         }
                         if ok {
                             let avail = end - (start + n)
-                            let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                            let take = (n >= 3 && maxK > minK && avail >= maxK) ? maxK : minK
                             var out: [Int] = []
                             out.reserveCapacity(take)
                             for i in 0 ..< take {
@@ -1104,8 +1070,7 @@ extension EngineLoopV2 {
                     id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
                     carryToken: carry.token, k: k)
                 ?? Self.mtpPromptLookup(
-                    verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
-                    requestID: verifyRows[0].rec.id.raw)
+                    verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k)
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
@@ -1321,23 +1286,9 @@ extension EngineLoopV2 {
         } else {
             rowLimit = nil
         }
-        let siblingFlag: MLXArray?
-        if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
-            logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
-            verifyRows[0].rec.request.tokenConstraint == nil,
-            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
-            let state = rowMetadata[0].assistantState,
-            let sibProvider = mtp.drafter as? any CBv2MTPSiblingFlagProvider
-        {
-            siblingFlag = sibProvider.verificationSiblingFlag(for: state)
-        } else {
-            siblingFlag = nil
-        }
-        let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
-            try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-                try mtpBuildTargetVerification(
-                    columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
-            }
+        let target = try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+            try mtpBuildTargetVerification(
+                columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
         cacheInnerState.append(contentsOf: assistantEvalTargets)
@@ -1346,20 +1297,13 @@ extension EngineLoopV2 {
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
         let acceptancePacket: MLXArray
-        let hasSiblingFlag = siblingFlag != nil && target.shortlist == nil && target.accept == nil
         if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
             draftIDs.ndim == 2, draftIDs.dtype == .int32,
             target.scores.ndim == 1, target.scores.dtype == .int32,
             flags.ndim == 1, flags.dtype == .int32
         {
-            let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0) + (hasSiblingFlag ? 1 : 0)
-            if hasSiblingFlag, let siblingFlag {
-                let lim = rowLimit ?? Self.mtpLookupRowLimit
-                acceptancePacket = cbv2MTPRowLimitedSiblingPacketKernel(
-                    [draftIDs, target.scores, flags, lim, siblingFlag],
-                    grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
-                    outputShapes: [[total]], outputDTypes: [.int32])[0]
-            } else if let rowLimit {
+            let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0)
+            if let rowLimit {
                 acceptancePacket = cbv2MTPRowLimitedPacketKernel(
                     [draftIDs, target.scores, flags, rowLimit],
                     grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
@@ -1390,9 +1334,6 @@ extension EngineLoopV2 {
             if let accept = target.accept {
                 packetParts.append(accept.asType(.int32).reshaped([-1]))
             }
-            if hasSiblingFlag, let siblingFlag {
-                packetParts.append(siblingFlag.asType(.int32).reshaped([1]))
-            }
             acceptancePacket = concatenated(packetParts, axis: 0)
         }
         assistantOwnersTransferred = true
@@ -1411,7 +1352,6 @@ extension EngineLoopV2 {
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
         result.skippedDrafter = skippedDrafter
-        result.hasSiblingFlag = hasSiblingFlag
         return result
     }
 
@@ -1495,14 +1435,7 @@ extension EngineLoopV2 {
                 let pkt = cbv2MTPAcceptancePacketKernel(
                     [d0, t0, f0], grid: (tot, 1, 1), threadGroup: (min(tot, 256), 1, 1),
                     outputShapes: [[tot]], outputDTypes: [.int32])[0]
-                let sibZero = MLXArray([Int32(0)])
-                let sibTot = depth + width + 1
-                let sibPkt = cbv2MTPRowLimitedSiblingPacketKernel(
-                    [d0, t0, f0, Self.mtpLookupRowLimit, sibZero],
-                    grid: (sibTot, 1, 1), threadGroup: (min(sibTot, 256), 1, 1),
-                    outputShapes: [[sibTot]], outputDTypes: [.int32])[0]
                 targets.append(pkt)
-                targets.append(sibPkt)
                 warmedPacketKernel = true
             }
             if let limits = (model as? any CBv2DecodeCommandBufferLimitsProviding)?

@@ -214,7 +214,6 @@ public enum Inkling2PagedAttention {
         /// `[B, 8]` int32: query start, base, table length, window, scale bits,
         /// the plan's partitions per row and its row count.
         let rowInfo: MLXArray
-        private let siblingFlagAnchor: MLXArray?
         let maxPartitions: Int
         /// Arrival counters and partition states of the fused kernel, shared by
         /// the plan's calls (which run one after another on one stream).
@@ -222,7 +221,7 @@ public enum Inkling2PagedAttention {
 
         init(
             rows: [Row], queries: Int, window: Int?, scale: Float,
-            workspace: FusedWorkspace?, siblingFlag: MLXArray? = nil
+            workspace: FusedWorkspace?
         ) {
             precondition(!rows.isEmpty && queries > 0, "a plan needs rows and queries")
             precondition((window ?? 1) > 0, "window must be positive")
@@ -242,24 +241,12 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
-                    self.siblingFlagAnchor = sib
-                    let baseInfo = MLXArray(
-                        [
-                            Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
-                            Int32(windowTokens), scaleBits, Int32(mp), 1,
-                        ], [1, 7])
-                    rowInfo = concatenated([baseInfo, sib.asType(.int32).reshaped(1, 1)], axis: 1)
-                } else {
-                    self.siblingFlagAnchor = nil
-                    rowInfo = MLXArray(
-                        [
-                            Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
-                            Int32(windowTokens), scaleBits, Int32(mp), 1, 0,
-                        ], [1, 8])
-                }
+                rowInfo = MLXArray(
+                    [
+                        Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
+                        Int32(windowTokens), scaleBits, Int32(mp), 1, 0,
+                    ], [1, 8])
             } else {
-                self.siblingFlagAnchor = nil
                 var mp = 0
                 for row in rows {
                     let p = Inkling2PagedAttention.partitionCount(
@@ -284,10 +271,8 @@ public enum Inkling2PagedAttention {
             }
         }
 
-        public init(rows: [Row], queries: Int, window: Int?, scale: Float, siblingFlag: MLXArray? = nil) {
-            self.init(
-                rows: rows, queries: queries, window: window, scale: scale,
-                workspace: nil, siblingFlag: siblingFlag)
+        public init(rows: [Row], queries: Int, window: Int?, scale: Float) {
+            self.init(rows: rows, queries: queries, window: window, scale: scale, workspace: nil)
         }
     }
 

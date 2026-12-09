@@ -816,17 +816,15 @@ extension Inkling2Kernels {
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = LC == 1 ? r : r / L;
             const int t = LC == 1 ? 0 : r % L;
-            const bool sib = (LC != 1 && L == 3 && lp[1] != 0.0f);
-            const int te = (sib && t == 2) ? 1 : t;
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
             const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
             const size_t rH = size_t(r) * H;
             const device T* aNow = a + rH;
             const device T* hidR = hid + rH;
-            const bool u1 = (LC != 1 && te >= 1), u2 = (LC != 1 && te >= 2), u3 = (LC != 1 && te >= 3);
-            const device T* s0 = u3 ? (a + size_t(b * L + te - 3) * H) : (ap + b * aps0 + te * aps1);
-            const device T* s1 = u2 ? (a + size_t(b * L + te - 2) * H) : (ap + b * aps0 + (te + 1) * aps1);
-            const device T* s2 = u1 ? (a + size_t(b * L + te - 1) * H) : (ap + b * aps0 + (te + 2) * aps1);
+            const bool u1 = (LC != 1 && t >= 1), u2 = (LC != 1 && t >= 2), u3 = (LC != 1 && t >= 3);
+            const device T* s0 = u3 ? (a + size_t(b * L + t - 3) * H) : (ap + b * aps0 + t * aps1);
+            const device T* s1 = u2 ? (a + size_t(b * L + t - 2) * H) : (ap + b * aps0 + (t + 1) * aps1);
+            const device T* s2 = u1 ? (a + size_t(b * L + t - 1) * H) : (ap + b * aps0 + (t + 2) * aps1);
             const int64_t st0 = u3 ? 1 : aps2, st1 = u2 ? 1 : aps2, st2 = u1 ? 1 : aps2;
             const device float4* cw4 = (const device float4*)cw;
             #pragma unroll
@@ -853,7 +851,7 @@ extension Inkling2Kernels {
                     acc = fma(now, c4.w, acc);
                 } else {
                     for (int j = 0; j < KS; j++) {
-                        const int src = (j == KS - 1) ? t : (te - (KS - 1) + j);
+                        const int src = t - (KS - 1) + j;
                         const T hv = src >= 0 ? a[size_t(b * L + src) * H + e]
                             : ap[b * aps0 + (KS - 1 + src) * aps1 + e * aps2];
                         hist[j] = hv;
@@ -2271,8 +2269,6 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = LC == 1 ? r : r / L;
             const int t = LC == 1 ? 0 : r % L;
-            const bool sib = (LC != 1 && L == 3 && lp[1] != 0.0f);
-            const int te = (sib && t == 2) ? 1 : t;
             const device T* pr = p + size_t(r) * NTOT;
             if (u < HEADS) {
                 const int h = u;
@@ -2280,7 +2276,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 if constexpr (FULL) {
                     const int pr0 = pos_shape[0] == 1 ? 0 : b;
                     const float ratio =
-                        (float(pos[pr0 * pos_strides[0] + te * pos_strides[1]]) + 1.0f) / prm[3];
+                        (float(pos[pr0 * pos_strides[0] + t * pos_strides[1]]) + 1.0f) / prm[3];
                     tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
                 }
                 const device T* pq = pr + QO + h * D;
@@ -2324,10 +2320,10 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 if constexpr (KS == 4) {
                     const device T* pNow = pr + off + c0;
                     const int64_t pb0 = b * ps0 + c0 * ps2;
-                    const bool u1 = (LC != 1 && te >= 1), u2 = (LC != 1 && te >= 2), u3 = (LC != 1 && te >= 3);
-                    const device T* s1 = u1 ? (p + size_t(b * L + te - 1) * NTOT + off + c0) : (prev + pb0 + (te + 2) * ps1);
-                    const device T* s2 = u2 ? (p + size_t(b * L + te - 2) * NTOT + off + c0) : (prev + pb0 + (te + 1) * ps1);
-                    const device T* s3 = u3 ? (p + size_t(b * L + te - 3) * NTOT + off + c0) : (prev + pb0 + te * ps1);
+                    const bool u1 = (LC != 1 && t >= 1), u2 = (LC != 1 && t >= 2), u3 = (LC != 1 && t >= 3);
+                    const device T* s1 = u1 ? (p + size_t(b * L + t - 1) * NTOT + off + c0) : (prev + pb0 + (t + 2) * ps1);
+                    const device T* s2 = u2 ? (p + size_t(b * L + t - 2) * NTOT + off + c0) : (prev + pb0 + (t + 1) * ps1);
+                    const device T* s3 = u3 ? (p + size_t(b * L + t - 3) * NTOT + off + c0) : (prev + pb0 + t * ps1);
                     const int64_t st1 = u1 ? 1 : ps2, st2 = u2 ? 1 : ps2, st3 = u3 ? 1 : ps2;
                     const size_t cnOff = cnBase + c0;
                     if constexpr (FULL) {
@@ -2400,7 +2396,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                         float acc = 0.0f;
                         if (FULL) {
                             for (int lag = 0; lag < KS; lag++) {
-                                const int src = (lag == 0) ? t : (te - lag);
+                                const int src = t - lag;
                                 const T hv = src >= 0
                                     ? p[size_t(b * L + src) * NTOT + off + c]
                                     : prev[b * ps0 + (KS - 1 + src) * ps1 + c * ps2];
@@ -2412,7 +2408,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                             }
                         } else {
                             for (int j = 0; j < KS; j++) {
-                                const int src = (j == KS - 1) ? t : (te - (KS - 1) + j);
+                                const int src = t - (KS - 1) + j;
                                 const T hv = src >= 0
                                     ? p[size_t(b * L + src) * NTOT + off + c]
                                     : prev[b * ps0 + (KS - 1 + src) * ps1 + c * ps2];
@@ -2445,7 +2441,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 if constexpr (FULL) {
                     const int pr0 = pos_shape[0] == 1 ? 0 : b;
                     const float ratio =
-                        (float(pos[pr0 * pos_strides[0] + te * pos_strides[1]]) + 1.0f) / prm[3];
+                        (float(pos[pr0 * pos_strides[0] + t * pos_strides[1]]) + 1.0f) / prm[3];
                     tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
                 }
                 // Relative-state heads: pack 2 heads per simdgroup when DR <= 16 (identical
@@ -2544,15 +2540,13 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const int L = LC > 0 ? LC : int(lp[0]);
             const int b = r / L;
             const int t = r % L;
-            const bool sib = (LC != 1 && L == 3 && lp[1] != 0.0f);
-            const int te = (sib && t == 2) ? 1 : t;
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
             threadgroup int order[KS][TOPK];
             threadgroup bool live[KS];
             threadgroup float wl_ord[KS][TOPK];
             const int ltid = int(thread_index_in_threadgroup);
             for (int j = ltid; j < KS; j += int(threads_per_threadgroup.x)) {
-                const int src = (j == KS - 1) ? t : (te - (KS - 1) + j);
+                const int src = t - (KS - 1) + j;
                 live[j] = src >= 0;
                 if (src >= 0) {
                     const int row = b * L + src;
@@ -2579,7 +2573,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             float acc = 0.0f;
             float now = 0.0f;
             for (int j = 0; j < KS; j++) {
-                const int src = (j == KS - 1) ? t : (te - (KS - 1) + j);
+                const int src = t - (KS - 1) + j;
                 T hv;
                 if (live[j]) {
                     const int row = b * L + src;
@@ -2680,13 +2674,12 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
     /// branchless combines, sunk `c4` load, and optional `rt` elision (`0 B` spill).
     private static let postMLPCapture2DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap2d",
-        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag"],
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows"],
         outputNames: ["out", "rt", "sn"],
         source: """
             const int e = int(thread_position_in_grid.x);
             const int t = int(threadgroup_position_in_grid.y);
             if (t >= min(ROWS, max(1, liveRows[0]))) return;
-            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
             const int ltid = int(thread_index_in_threadgroup);
             const int startRow = (ROWS <= 4) ? 0 : max(0, t - 3);
             const int nLive = (ROWS <= 4) ? (t + 1) : (t - startRow + 1);
@@ -2717,7 +2710,6 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             T h0, h1, h2, h3;
             if (t == 0) { h0 = mp[mpe]; h1 = mp[mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
             else if (ROWS == 2 || t == 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
-            else if (sib && t == 2) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(2); }
             else if (ROWS == 3 || t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
             else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }
             const float4 c4 = ((const device float4*)cw)[e];
@@ -2745,13 +2737,12 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
     /// redundant expert reads (`45 GPR, 0 B spill` on `applegpu_g17s`, 0-ULP exact with 2D).
     private static let postMLPCapture1DKernel = MLXFast.metalKernel(
         name: "inkling2_post_mlp_cap1d",
-        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag"],
+        inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows"],
         outputNames: ["out", "rt", "sn"],
         source: """
             const int e = int(thread_position_in_grid.x);
             const int ltid = int(thread_index_in_threadgroup);
             const int live = min(ROWS, max(1, liveRows[0]));
-            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
             threadgroup int order[ROWS][TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
             if (ltid < live) {
@@ -2771,9 +2762,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
             T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
-            T sh0 = h0, sh1 = h1, sh2 = h2;
             for (int t = 0; t < live; t++) {
-                if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
                 float sum = 0.0f;
                 #pragma unroll
                 for (int k = 0; k < TOPK; k++) sum += float(ye[size_t(order[t][k]) * H]) * wl_ord[t][k];
@@ -2792,7 +2781,6 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
                 sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
                 h0 = h1; h1 = h2; h2 = h3;
-                if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
             """,
         header: rowHeader,
@@ -2854,8 +2842,7 @@ extension Inkling2Kernels {
                 outputDTypes: [dtype, dtype, dtype])
         }
         let launch = launchCache?.launch(postKey, makeLaunch) ?? Self.launches.launch(postKey, makeLaunch)
-        let sibArr = (l == 3 ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero
-        return launch([expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState, liveRows, sibArr])
+        return launch([expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState, liveRows])
     }
 
     /// Overrides `fusedLayerEnabled` for the current task (tests and benchmarks).
@@ -3197,15 +3184,7 @@ extension Inkling2Kernels {
             let pos = state.positions, eng = state as? Inkling2EngineStepState
             self.launchCache = LocalLaunchCache.current
             self.positionsInt32 = pos.dtype == .int32 ? pos : pos.asType(.int32)
-            if b == 1, l == 3, let sib = Inkling2SiblingVerify.current {
-                self.tokensParams = concatenated([
-                    MLXArray([Float(l)]),
-                    sib.asType(.float32).reshaped(1),
-                    MLXArray.zeros([6], dtype: .float32),
-                ], axis: 0)
-            } else {
-                self.tokensParams = Inkling2Kernels.layerConstants.tokenCount(l)
-            }
+            self.tokensParams = Inkling2Kernels.layerConstants.tokenCount(l)
             self.dummyT = Inkling2Kernels.layerConstants.dummy(dtype)
             self.needsRelativeLogits = state.needsRelativeLogits; self.engine = eng; self.capture = eng?.capturesPositions ?? false
             self.b = b; self.l = l; self.h = h; self.rows = rows; self.dtype = dtype

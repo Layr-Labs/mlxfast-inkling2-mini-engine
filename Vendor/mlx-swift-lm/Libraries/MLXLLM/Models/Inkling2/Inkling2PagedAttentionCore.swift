@@ -45,7 +45,6 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let queries: Int
         let window: Int?
         let scale: Float
-        let siblingFlagID: ObjectIdentifier?
     }
 
     private struct PlanKey: Hashable {
@@ -261,11 +260,9 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let wsKey = WorkspaceKey(engine: engine, isFull: isFull)
         if rows.count == 1 {
             let r0 = rows[0]
-            let sib = queries == 3 ? Inkling2SiblingVerify.current : nil
             let sKey = SinglePlanKey(
                 engine: engine, queryStart: r0.queryStart, base: r0.base,
-                tableLength: r0.tableLength, queries: queries, window: window, scale: scale,
-                siblingFlagID: sib.map(ObjectIdentifier.init))
+                tableLength: r0.tableLength, queries: queries, window: window, scale: scale)
             let (hit, ws): (Inkling2PagedAttention.Plan?, Inkling2PagedAttention.FusedWorkspace) =
                 lock.withLockUnchecked {
                     if isFull, let last = lastSingleFull, last.0 == sKey {
@@ -285,7 +282,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             if let hit { return hit }
             let made = Inkling2PagedAttention.Plan(
                 rows: [.init(queryStart: r0.queryStart, base: r0.base, tableLength: r0.tableLength)],
-                queries: queries, window: window, scale: scale, workspace: ws, siblingFlag: sib)
+                queries: queries, window: window, scale: scale, workspace: ws)
             return lock.withLockUnchecked {
                 if isFull {
                     if let last = lastSingleFull, last.0 == sKey { return last.1 }
