@@ -607,6 +607,70 @@ device Y* op=mlpOut+base;
         state.setConvState(slot: slot, .postAttention, out[1].reshaped(1, 3, s.h), input: attended)
         return (out[0].reshaped(1, s.l, s.h), out[2].reshaped(1, s.l, s.h), out[3].reshaped(1, s.l, 2 * s.h))
     }
+
+    private static func makeAttnMixGate3(states: Int) -> MLXFast.MLXFastKernel {
+        let sNames = (0 ..< states).map { "s\($0)" }
+        let (wLoadsS, fmasS) = fmaSnippet(states)
+        let (wLoadsQ, fmasQ) = fmaSnippet(states, "q*S+")
+        let hDeclS = "float hv=0.0f; if (i<H) { float acc=0.0f; \(fmasS) hv=acc; hOut[base+i]=hv; }"
+        let hDeclQ = "float hv=0.0f; if (i<H) { float acc=0.0f; \(fmasQ) hv=acc; hOut[(size_t(row)*3+q)*H+i]=hv; }"
+        return MLXFast.metalKernel(
+            name: "inkling2_pf_attnmix_gate3_s\(states)",
+            inputNames: sNames + ["queries", "ms0", "ms1", "inv0", "inv1", "mw"],
+            outputNames: ["hOut", "o0", "o1", "o2"],
+            source: """
+constexpr int NQ=SHARED_H?1:3; const int L=int(threadgroups_per_grid.y);
+\(singlePassAndSoftmax(states: states))
+threadgroup float gstat[4*SIMDS];
+const float i0=inv0[row], i1=inv1[row];
+const size_t ob=size_t(row)*2*H;
+float mv0[PER], mv1[PER];
+for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; mv0[j]=i<H?(float(ms0[base+i])*i0):0.0f; mv1[j]=i<H?(float(ms1[base+i])*i1):0.0f; }
+if constexpr (SHARED_H) {
+const float \(wLoadsS);
+\(gate3SharedMetal(hDecl: hDeclS, ms0: "mv0", ms1: "mv1", stat: "gstat"))
+} else {
+device bfloat* outs[3]={o0,o1,o2};
+for (int q=0; q<3; ++q) {
+const int sb=(q&1)*2*SIMDS;
+const float \(wLoadsQ);
+\(gate1Metal(hDecl: hDeclQ, qIdx: "q", ms0: "mv0", ms1: "mv1", mPreloaded: true, giDst: "outs[q]", sb: "sb", stat: "gstat"))
+}
+}
+""",
+            ensureRowContiguous: true)
+    }
+
+    /// 0-ULP fused `attentionInput` residual mix + `Inkling2GateInput.normalized3Factored` (saves 1 launch + FP32 h DRAM read).
+    static func attnMixGate3Factored(
+        queries: MLXArray, states: [MLXArray], sharedH: Bool,
+        messages f: Inkling2FactoredMessages, dtype: DType
+    ) -> (h: MLXArray, gi0: MLXArray, gi1: MLXArray, gi2: MLXArray)? {
+        guard active, Inkling2GateInput.enabled, dtype == .bfloat16, queries.dtype == .float32,
+            (1 ... 5).contains(states.count)
+        else { return nil }
+        let l = f.s0.dim(0), h = f.s0.dim(1), nq = sharedH ? 1 : 3
+        guard h == 2304, l > 0, queries.size == nq * h,
+            states.allSatisfy({
+                $0.ndim == 3 && $0.dim(0) == 1 && $0.dim(1) == l && $0.dim(2) == h
+                    && $0.dtype == states[0].dtype && Inkling2StageFusion.floatTypes.contains($0.dtype)
+            })
+        else { return nil }
+        let inputs = states.map { $0.reshaped(l, h) }
+            + [queries.reshaped(nq, h), f.s0, f.s1, f.inv0, f.inv1, f.weights]
+        let hShape = sharedH ? [l, h] : [l, 3, h]
+        let key = LaunchKey(kind: 90 + (sharedH ? 1 : 0), states: states.count, rows: l, hidden: h, count: nq, outType: .bfloat16, weightType: states[0].dtype, epsBits: 0)
+        let launch = kernels.launch(key) {
+            kernels.kernel(2300 + states.count) { makeAttnMixGate3(states: states.count) }.prepare(
+                template: [("H", h), ("SHARED_H", sharedH)],
+                grid: (threads, l, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [hShape, [l, 2 * h], [l, 2 * h], [l, 2 * h]],
+                outputDTypes: [.float32, .bfloat16, .bfloat16, .bfloat16])
+        }
+        let out = launch(inputs)
+        let hRes = sharedH ? out[0].reshaped(1, l, h) : out[0].reshaped(1, l, 3, h)
+        return (hRes, out[1].reshaped(1, l, 2 * h), out[2].reshaped(1, l, 2 * h), out[3].reshaped(1, l, 2 * h))
+    }
 }
 
 /// A message gate's input for prefill: `[rms(h), rms(m)]` concatenated and

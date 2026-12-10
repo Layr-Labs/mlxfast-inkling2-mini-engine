@@ -1374,7 +1374,7 @@ extension EngineLoopV2 {
             rowLimit = nil
         }
         let siblingFlag: MLXArray?
-        if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
+        if batch == 1, (k == 2 || k == 3), !lookupHit, mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
@@ -1480,7 +1480,8 @@ extension EngineLoopV2 {
             nativeShutdownState == nil,
             let mtp, mtp.drafter is any CBv2MTPExternalDraftBypassing
         else { return }
-        let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let rawBaseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let baseDepth = Self.mtp3DepthCap < 0 ? 0 : (Self.mtp3DepthCap > 0 ? min(rawBaseDepth, Self.mtp3DepthCap) : rawBaseDepth)
         guard extK > baseDepth, baseDepth > 0,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
             recurrentModel.supportsCapturedVerifyWindow,

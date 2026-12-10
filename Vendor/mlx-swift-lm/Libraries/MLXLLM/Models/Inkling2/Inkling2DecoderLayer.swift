@@ -178,6 +178,7 @@ final class Inkling2DecoderLayer: Module {
         let keyInput: MLXArray
         let valueInput: MLXArray
         let noControllers = controllers == nil || (messages == nil && factoredMessages == nil)
+        let useFusedAttnMix = (Inkling2PrefillOpt.ctrlOpt & 1) != 0
         if isFull {
             if let attentionInput, noControllers, !Inkling2RowExact.active,
                 let fused = Inkling2ResidualMix.mixNormCast3(
@@ -185,6 +186,21 @@ final class Inkling2DecoderLayer: Module {
                     norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
             {
                 (queryInput, keyInput, valueInput) = fused
+            } else if useFusedAttnMix, let attentionInput, let controllers, let factoredMessages,
+                !Inkling2RowExact.active, Inkling2StageFusion.active,
+                Inkling2StageFusion.messageGateNormFuseEnabled,
+                let amg = Inkling2ResidualMix.attnMixGate3Factored(
+                    queries: attentionInput.query, states: blocks + [hidden], sharedH: false,
+                    messages: factoredMessages, dtype: controllers.query.down.dtype),
+                let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
+                    Inkling2RowExact.matmul(amg.gi0, transposedWeight: controllers.query.down),
+                    Inkling2RowExact.matmul(amg.gi1, transposedWeight: controllers.key.down),
+                    Inkling2RowExact.matmul(amg.gi2, transposedWeight: controllers.value.down),
+                    gates: (controllers.query, controllers.key, controllers.value),
+                    h: amg.h, sharedH: false, messages: factoredMessages,
+                    norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
+            {
+                (queryInput, keyInput, valueInput) = fused3
             } else {
                 var q = hidden
                 var k = hidden
@@ -259,6 +275,21 @@ final class Inkling2DecoderLayer: Module {
             queryInput = fused
             keyInput = fused
             valueInput = fused
+        } else if useFusedAttnMix, let attentionInput, let controllers, let factoredMessages,
+            !Inkling2RowExact.active, Inkling2StageFusion.active,
+            Inkling2StageFusion.messageGateNormFuseEnabled,
+            let amg = Inkling2ResidualMix.attnMixGate3Factored(
+                queries: attentionInput.query, states: blocks + [hidden], sharedH: true,
+                messages: factoredMessages, dtype: controllers.query.down.dtype),
+            let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
+                Inkling2RowExact.matmul(amg.gi0, transposedWeight: controllers.query.down),
+                Inkling2RowExact.matmul(amg.gi1, transposedWeight: controllers.key.down),
+                Inkling2RowExact.matmul(amg.gi2, transposedWeight: controllers.value.down),
+                gates: (controllers.query, controllers.key, controllers.value),
+                h: amg.h, sharedH: true, messages: factoredMessages,
+                norms: (inputNorm!, inputNorm!, inputNorm!), dtype: dtype)
+        {
+            (queryInput, keyInput, valueInput) = fused3
         } else {
             let x =
                 attentionInput.map { $0(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...] }
