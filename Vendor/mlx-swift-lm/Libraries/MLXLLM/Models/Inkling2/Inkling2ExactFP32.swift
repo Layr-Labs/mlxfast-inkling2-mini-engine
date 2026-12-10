@@ -43,6 +43,8 @@ enum Inkling2ExactFP32 {
     }()
 
     private static let certNaxHeader = #"""
+#include <metal_tensor>
+#include <metal_cooperative_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 namespace certnax {
 using namespace metal;
@@ -519,6 +521,7 @@ const uint tid = thread_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const int r0 = int(threadgroup_position_in_grid.x) * 16;
+if (r0 >= M) return;
 const int ks = int(sg) / WN, wn = int(sg) % WN;
 const short2 fc = certnax::coord(lane);
 const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
@@ -533,7 +536,58 @@ threadgroup uint tg_survMask[16][EPL];
 threadgroup ushort tg_tasks[16 * E];
 threadgroup int tg_rowOff[17];
 \(diagInit)
-// Stage 1: Metal 4.0 NAX approx logits + exact ||x_r||_2^2 in wn==0 (SK=4, 48 GPR, 0 B spill)
+// Stage 1: Metal 4.0 NAX approx logits + exact ||x_r||_2^2 (tensor_inline BK=32 fast path when E==128, WN==4, SK==4, K%256==0)
+if constexpr (E == 128 && WN == 4 && SK == 4 && (K % 256 == 0)) {
+    const int rm = ALIGN_M ? 16 : min(16, M - r0);
+    if (int(sg) < rm) {
+        const int lr = int(sg);
+        const device uint4* xp = (const device uint4*)(x + size_t(r0 + lr) * K);
+        float ss = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < (K / 8) / 32; ++i) {
+            uint4 u = xp[i * 32 + int(lane)];
+            float4 a = float4(as_type<bfloat4>(u.xy)), b = float4(as_type<bfloat4>(u.zw));
+            ss = fma(a.x, a.x, ss); ss = fma(a.y, a.y, ss); ss = fma(a.z, a.z, ss); ss = fma(a.w, a.w, ss);
+            ss = fma(b.x, b.x, ss); ss = fma(b.y, b.y, ss); ss = fma(b.z, b.z, ss); ss = fma(b.w, b.w, ss);
+        }
+        ss = simd_sum(ss);
+        if (lane == 0u) tg_xnorm[lr] = ss;
+    }
+    const int c0 = wn * 32;
+    metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tA(
+        const_cast<device bfloat*>(x + size_t(r0) * K),
+        metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, rm));
+    metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tB(
+        const_cast<device bfloat*>(w + size_t(c0) * K),
+        metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, 32));
+    constexpr auto desc32 = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc32, metal::execution_simdgroup> op32;
+    auto sA0 = tA.template slice<32, 16>(kStart, 0);
+    auto sB0 = tB.template slice<32, 32>(kStart, 0);
+    auto cT = op32.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(sA0)>, metal::remove_addrspace_t<decltype(sB0)>, float>();
+    _Pragma("clang loop unroll(full)")
+    for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    _Pragma("clang loop unroll(disable)")
+    for (int k0 = kStart; k0 < kEnd; k0 += 32) {
+        auto sA = tA.template slice<32, 16>(k0, 0);
+        auto sB = tB.template slice<32, 32>(k0, 0);
+        op32.run(sA, sB, cT);
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < SK; ++s) {
+        if (ks == s) {
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                if (s == 0) tg_logits[int(idx[1])][c0 + int(idx[0])] = cT[i];
+                else        tg_logits[int(idx[1])][c0 + int(idx[0])] += cT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+} else {
 _Pragma("clang loop unroll(full)")
 for (int ni = 0; ni < N_ITERS; ++ni) {
     const int c0 = (wn + ni * WN) * 32;
@@ -584,6 +638,7 @@ for (int ni = 0; ni < N_ITERS; ++ni) {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
 }
 
 // Stage 1b: Certified outward top-K screening + per-row count (row-grouped 8-way L1 x broadcast)
@@ -642,31 +697,62 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-if (sg == 0u) {
-    if (lane == 0u) tg_rowOff[0] = 0;
-    const int v = (lane < 16u) ? tg_rowOff[lane + 1] : 0;
-    const int pfx = simd_prefix_inclusive_sum(v);
-    if (lane < 16u) tg_rowOff[lane + 1] = pfx;
-}
-threadgroup_barrier(mem_flags::mem_threadgroup);
-const int totalTasks = tg_rowOff[16];
-\(diagEmit)
-for (int lr = int(sg); lr < 16; lr += NSG) {
-    if (r0 + lr >= M) continue;
-    int dst = tg_rowOff[lr];
-    _Pragma("clang loop unroll(full)")
-    for (int j = 0; j < EPL; ++j) {
-        const uint mask = tg_survMask[lr][j];
-        if ((mask >> lane) & 1u) {
-            const uint loMask = mask & ((1u << lane) - 1u);
-            tg_tasks[dst + popcount(loMask)] = ushort((lr << 8) | (int(lane) + 32 * j));
+threadgroup ushort tg_expOff[E + 1];
+threadgroup int tg_totalExp;
+int totalTasks = 0;
+if constexpr (E == 128) {
+    if (int(tid) < E) {
+        int c = 0; const int wIdx = int(tid) >> 5; const uint bit = 1u << (int(tid) & 31);
+        _Pragma("clang loop unroll(full)")
+        for (int lr = 0; lr < 16; ++lr) c += ((r0 + lr < M) && ((tg_survMask[lr][wIdx] & bit) != 0u)) ? 1 : 0;
+        tg_expOff[tid] = ushort(c);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        uint c0 = tg_expOff[lane], c1 = tg_expOff[lane + 32u], c2 = tg_expOff[lane + 64u], c3 = tg_expOff[lane + 96u];
+        uint p0 = simd_prefix_exclusive_sum(c0); uint t0 = simd_sum(c0);
+        uint p1 = t0 + simd_prefix_exclusive_sum(c1); uint t1 = t0 + simd_sum(c1);
+        uint p2 = t1 + simd_prefix_exclusive_sum(c2); uint t2 = t1 + simd_sum(c2);
+        uint p3 = t2 + simd_prefix_exclusive_sum(c3); uint t3 = t2 + simd_sum(c3);
+        tg_expOff[lane] = ushort(p0); tg_expOff[lane + 32u] = ushort(p1);
+        tg_expOff[lane + 64u] = ushort(p2); tg_expOff[lane + 96u] = ushort(p3);
+        if (lane == 0u) { tg_expOff[E] = ushort(t3); tg_totalExp = int(t3); }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    totalTasks = tg_totalExp;
+    \(diagEmit)
+    if (int(tid) < E) {
+        int pos = int(tg_expOff[tid]); const int wIdx = int(tid) >> 5; const uint bit = 1u << (int(tid) & 31);
+        _Pragma("clang loop unroll(full)")
+        for (int lr = 0; lr < 16; ++lr) if ((r0 + lr < M) && ((tg_survMask[lr][wIdx] & bit) != 0u)) tg_tasks[pos++] = ushort((lr << 8) | int(tid));
+    }
+} else {
+    if (sg == 0u) {
+        if (lane == 0u) tg_rowOff[0] = 0;
+        const int v = (lane < 16u) ? tg_rowOff[lane + 1] : 0;
+        const int pfx = simd_prefix_inclusive_sum(v);
+        if (lane < 16u) tg_rowOff[lane + 1] = pfx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    totalTasks = tg_rowOff[16];
+    \(diagEmit)
+    for (int lr = int(sg); lr < 16; lr += NSG) {
+        if (r0 + lr >= M) continue;
+        int dst = tg_rowOff[lr];
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < EPL; ++j) {
+            const uint mask = tg_survMask[lr][j];
+            if ((mask >> lane) & 1u) {
+                const uint loMask = mask & ((1u << lane) - 1u);
+                tg_tasks[dst + popcount(loMask)] = ushort((lr << 8) | (int(lane) + 32 * j));
+            }
+            dst += popcount(mask);
         }
-        dst += popcount(mask);
     }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-// Stage 2: ZERO-BARRIER software-pipelined exact FMA directly from L1/L2 (8-way L1 broadcast on x)
+// Stage 2: ZERO-BARRIER software-pipelined exact FMA (expert-sorted L1 W broadcast + unroll_count(4))
 for (int taskIdx = int(tid); taskIdx < totalTasks; taskIdx += NT) {
     const ushort pk = tg_tasks[taskIdx];
     const int tlr = int(pk >> 8), te = int(pk & 0xFFu);
@@ -675,7 +761,7 @@ for (int taskIdx = int(tid); taskIdx < totalTasks; taskIdx += NT) {
     float acc = 0.0f;
     uint4 xu = xp[0], wu = wp[0];
     constexpr int K8 = K / 8;
-    _Pragma("clang loop unroll(disable)")
+    _Pragma("clang loop unroll_count(4)")
     for (int c = 0; c < K8 - 1; ++c) {
         const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
         const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
@@ -781,6 +867,12 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
             }
         }
 
+        private var warmedCertShapes: Set<UInt64> = []
+        func claimCertWarm(experts: Int, k: Int) -> Bool {
+            let key = (UInt64(experts) << 32) | UInt64(k)
+            return lock.withLock { warmedCertShapes.insert(key).inserted }
+        }
+
         func rowNorms(_ w: MLXArray) -> MLXArray {
             let id = ObjectIdentifier(w)
             if let hit = lock.withLock({ norms[id] }) { return hit.norms }
@@ -849,7 +941,38 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
     static func warmRouterWeight(_ w: MLXArray) {
         let exact = exactWeights.copy(w)
         if certRouterMode != 0, exact.dtype == .bfloat16 {
-            _ = exactWeights.rowNorms(exact)
+            let wNorm = exactWeights.rowNorms(exact)
+            let experts = exact.dim(0), k = exact.dim(1)
+            if experts == 128, k >= 256, k % 256 == 0,
+                exactWeights.claimCertWarm(experts: experts, k: k)
+            {
+                let bias = MLXArray.zeros([experts], dtype: .float32)
+                let prm = exactWeights.certParams(routeScale: 1.0, k: k, cSafe: certRouterCSafe)
+                let diag = (certRouterMode == 2)
+                for m in [512, 500] {
+                    let dummyX = MLXArray.zeros([m, k], dtype: .bfloat16)
+                    let key = LaunchKey(
+                        kind: (diag ? 22 : 20) + 1,
+                        tile: Tile(rows: 8, columns: 4, depth: k, threadRows: 4, threadColumns: 1),
+                        rows: m, outputs: experts, inputType: .bfloat16, weightType: .bfloat16)
+                    let launch = launches.launch(key) {
+                        (diag ? routerCertNaxDiagKernel : routerCertNaxKernel).prepare(
+                            template: [
+                                ("K", k), ("E", experts), ("TOPK", 8),
+                                ("WN", 4), ("SK", 4),
+                                ("ALIGN_M", m % 16 == 0), ("SORT_ASC", true),
+                            ],
+                            grid: (((m + 15) / 16) * 512, 1, 1),
+                            threadGroup: (512, 1, 1),
+                            outputShapes: diag ? [[m, 8], [m, 8], [3]] : [[m, 8], [m, 8]],
+                            outputDTypes: diag ? [.uint32, .float32, .uint32] : [.uint32, .float32],
+                            initValue: diag ? 0 : nil)
+                    }
+                    let out = launch([dummyX, exact, bias, wNorm, prm])
+                    eval(out[0], out[1])
+                }
+                Memory.clearCache()
+            }
         }
     }
 
