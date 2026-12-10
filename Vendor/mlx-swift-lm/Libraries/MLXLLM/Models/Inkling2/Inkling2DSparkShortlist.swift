@@ -1,9 +1,7 @@
 import Foundation
 import MLX
 
-/// The vocabulary rows the DSpark drafter may propose. Drafts are only
-/// proposals: the target verifies each one, so a token off this list costs at
-/// most a shorter round and never changes a committed token.
+/// The static vocabulary rows the DSpark drafter screens in every round.
 ///
 /// The list holds 64370 of the 200058 ids: those seen in about 20M tokens of manual
 /// pages, documentation and source code, those whose text is an English
@@ -35,9 +33,16 @@ public struct Inkling2DSparkShortlist {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    private static let bitmap = [UInt8](Data(base64Encoded: bitmapBase64) ?? Data())
+
+    static func isStaticListed(_ id: Int32) -> Bool {
+        guard id >= 0, id < vocabularySize else { return false }
+        let index = Int(id) >> 3
+        return index < bitmap.count && (bitmap[index] & (1 << (id & 7))) != 0
+    }
+
     /// Listed ids below `limit`, ascending; empty when the bitmap does not decode.
     static func listedTokens(below limit: Int) -> [UInt32] {
-        guard let bitmap = Data(base64Encoded: bitmapBase64) else { return [] }
         var ids: [UInt32] = []
         ids.reserveCapacity(bitmap.count)
         var base = 0

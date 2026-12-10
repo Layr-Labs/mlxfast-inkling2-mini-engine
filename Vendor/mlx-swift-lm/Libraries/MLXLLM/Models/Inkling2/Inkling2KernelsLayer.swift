@@ -3865,6 +3865,7 @@ extension Inkling2Kernels {
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: gateModules, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
                 preValidatedDown: prep.attnGateDown, epsParams: prep.epsParams, launchCache: lc)
+            if qkvSlcBytes > 0, let downDep = fusedDown?[1] { qkvSlcOrderDep = downDep }
             let prepOut = fusedDown ?? rowMix(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: true, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
@@ -3874,7 +3875,7 @@ extension Inkling2Kernels {
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
                 epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
-                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil)
+                onVals: qkvSlcBytes > 0 && qkvSlcOrderDep == nil ? { qkvSlcOrderDep = $0 } : nil)
             {
                 normed = flatNormed
             } else {

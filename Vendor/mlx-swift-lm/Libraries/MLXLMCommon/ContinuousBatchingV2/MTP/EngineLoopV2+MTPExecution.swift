@@ -762,7 +762,7 @@ extension EngineLoopV2 {
             mtpHistoryEligible(rec)
                 || range.map({ mtpRecordsPromptHistory(rec, range: $0) }) == true
         else { return nil }
-        return try mtp.takeOrMakeAssistantState(
+        let state = try mtp.takeOrMakeAssistantState(
             for: rec.id,
             maximumSequenceLength: rec.request.promptTokens.count
                 + max(rec.request.maxTokens, 1),
@@ -770,6 +770,8 @@ extension EngineLoopV2 {
                 && completeCheckpointCapture?.codec.assistant
                     is any CBv2HistoricalMTPPrefixCheckpointCoding
                 ? rec.request.promptTokens : nil)
+        (state as? any CBv2MTPHostTokenHistory)?.updateConfirmedTokenHistory(rec.tokens)
+        return state
     }
 
     /// `DARKBLOOM_INKLING2_PROMPT_LOOKUP=0` disables n-gram prompt-lookup drafting (default on).
@@ -1128,6 +1130,8 @@ extension EngineLoopV2 {
                     assistantState, id: row.rec.id,
                     maximumSequenceLength: row.rec.request.promptTokens.count
                         + max(row.rec.request.maxTokens, 1))
+                (assistantState as? any CBv2MTPHostTokenHistory)?
+                    .updateConfirmedTokenHistory(row.rec.tokens)
             }
             seedTokens.append(Int32(carry.token))
             carryHiddens.append(carry.hidden)
@@ -1178,14 +1182,15 @@ extension EngineLoopV2 {
                 let bypassing = blockDrafter as? any CBv2MTPExternalDraftBypassing
             {
                 mtp.discardPrelaunchedDraft(detachedStates: detached)
-                if bypassing.stageExternalDraftRound(
+                let staged = bypassing.stageExternalDraftRound(
                     seedHidden: carryHiddens[0], depth: k, requestState: states[0])
-                {
+                switch staged {
+                case .kvReady, .deferred:
                     bypassedAssistant = true
                     lookupHit = true
                     skippedDrafter = true
                     blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
-                } else {
+                case .rejected:
                     externalBypassRefused = true
                 }
             }

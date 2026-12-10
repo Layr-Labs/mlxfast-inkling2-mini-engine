@@ -248,7 +248,9 @@ enum Inkling2NVFP4Scales5 {
         Memory.clearCache()
         if builtCount > 0 {
             Inkling2MoEPrefill.warm(model)
+            Inkling2Kernels.autoTuneGateUpSc5(model)
         }
+        Inkling2PrefillGEMM.warmGateDown()
         if logEnabled {
             let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
             let msg = String(format: "[ExpertSc] warmed %d banks %.1f->%.1f MB (%.1f%%) in %.1f ms\n",
