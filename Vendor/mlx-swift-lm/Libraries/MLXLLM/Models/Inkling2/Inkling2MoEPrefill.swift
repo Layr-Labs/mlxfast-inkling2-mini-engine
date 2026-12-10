@@ -78,6 +78,9 @@ enum Inkling2MoEPrefill {
     static var regNaxActive: Bool {
         active && (regNaxOverride ?? regNaxEnabled) && tileOverride == nil && envTile == nil && envDownTile == nil
     }
+    private static let bitUnpackUpEnabled = envFlag("DARKBLOOM_INKLING2_NV_UP_BITUNPACK")
+    private static let threeGroupDownEnabled = envFlag("DARKBLOOM_INKLING2_NV_DOWN_THREE_GROUPS")
+
     /// `0` (default) = ADAPT 1x4/2x2 + 3-bucket LPT (`xitem` W13, `xnt` W2, zero-IPF);
     /// `1` = fixed `2x4` (`xitem`) W13 + `2x2` (`xnt`) W2 (zero-IPF).
     static let regNaxMode: Int = {
@@ -2173,14 +2176,15 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 for useTbl in [true, false] {
                     eval(runRegNaxOne(
                         xS, tiles: pl[0], bank: s.up.0, pack: s.up.1, topK: s.topK,
-                        pairs: s.topK, maxTiles: s.topK, up: true, table: useTbl,
+                        pairs: s.topK, maxTiles: s.topK, up: true, table: useTbl, adaptiveTiles: adaptMode > 0,
                         allFitOverride: af, rankCBOverride: rc, directRankOverride: dr,
                         caps: useTbl ? actTable : capsRaw))
                 }
                 eval(runRegNaxOne(
                     mid, tiles: pl[0], bank: s.dn.0, pack: s.dn.1, topK: s.topK,
                     pairs: s.topK, maxTiles: s.topK, up: false, table: false,
-                    allFitOverride: af, rankCBOverride: rc, directRankOverride: dr, caps: capsRaw))
+                    adaptiveTiles: adaptMode > 0, allFitOverride: af, rankCBOverride: rc,
+                    directRankOverride: dr, caps: capsRaw))
             }
         }
         if let s = sampleNV { warmSample(s, variants: nvVariants) }
@@ -2326,7 +2330,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     private static func runRegNaxOne(
         _ input: MLXArray, tiles: MLXArray, bank: Bank, pack: RegNaxBank,
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
-        allFitOverride: Bool? = nil, rankCBOverride: Bool? = nil,
+        adaptiveTiles: Bool = false, allFitOverride: Bool? = nil, rankCBOverride: Bool? = nil,
         directRankOverride: Bool? = nil, caps: MLXArray
     ) -> MLXArray {
         let isMx = bank.format == .mxfp8
@@ -2342,6 +2346,42 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let interleave = (effLmode == 1) && ((opt & 6) != 0)
         let inlineRaw = (opt & 1) != 0
         let rankCB = !isMx && (rankCBOverride ?? (pack.rankLut != nil))
+        if bitUnpackUpEnabled, fastDeq, up, !isMx, !rankCB, adaptiveTiles, (opt & 8) == 0,
+            !cfg.gridXY, effLmode == 1, bank.format == .nvfp4,
+            bank.outputs == 2304, bank.inputs == 2304, input.dim(0) >= 32
+        {
+            let rows = pairs + (pairs < 32 ? 32 : 0)
+            let key = Key(
+                kind: 32769, format: (table ? 1 : 0) + (interleave ? 2 : 0),
+                n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
+                tile: Tile(rows: 32, columns: 128, depth: 64, rowGroups: 2, columnGroups: 2, padding: 0))
+            let launch = launches.launch(key) {
+                regNaxNVUpBitKernel.prepare(
+                    template: [("K", bank.inputs), ("N", bank.outputs), ("TABLE", table),
+                        ("INTERLEAVE_FLAG", interleave)],
+                    grid: (maxTiles * 128, nGroups, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[rows, bank.outputs / 2]], outputDTypes: [.bfloat16])
+            }
+            return launch([input, tiles, pack.chunks, bank.scales ?? constants.bytes,
+                bank.globalScale ?? constants.ones, caps])[0]
+        }
+        if threeGroupDownEnabled, fastDeq, !up, !table, !isMx, !rankCB, adaptiveTiles, (opt & 8) == 0,
+            cfg.gridXY, effLmode == 1, bank.format == .nvfp4,
+            bank.outputs == 2304, bank.inputs == 1152, input.dim(0) >= 32
+        {
+            let key = Key(
+                kind: 32768, format: 3, n: bank.outputs, k: bank.inputs, experts: bank.experts,
+                topK: topK, rows: pairs,
+                tile: Tile(rows: 32, columns: 96, depth: 64, rowGroups: 1, columnGroups: 3, padding: 0))
+            let launch = launches.launch(key) {
+                regNaxNVDownThreeKernel.prepare(
+                    template: [("K", bank.inputs), ("N", bank.outputs)],
+                    grid: ((nTiles / 3) * 96, maxTiles, 1), threadGroup: (96, 1, 1),
+                    outputShapes: [[pairs, bank.outputs]], outputDTypes: [.bfloat16])
+            }
+            return launch([input, tiles, pack.chunks, bank.scales ?? constants.bytes,
+                bank.globalScale ?? constants.ones])[0]
+        }
         let directRank = rankCB && (directRankOverride ?? pack.directRank)
         let mxBK64 = isMx && (opt & 16) != 0 && bank.inputs % 64 == 0 && bank.inputs % 288 == 0
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
@@ -2417,14 +2457,15 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let xSorted = runGatherX(x, order: plan[1], pairs: pairs, topK: topK)
         let activated = runRegNaxOne(
             xSorted, tiles: plan[0], bank: gateUp, pack: upPack,
-            topK: topK, pairs: pairs, maxTiles: maximumTiles, up: true, table: useTable, caps: upCaps)
+            topK: topK, pairs: pairs, maxTiles: maximumTiles, up: true, table: useTable,
+            adaptiveTiles: adaptMode > 0, caps: upCaps)
         if Inkling2Diagnostics.section != nil {
             Inkling2Diagnostics.section?("moe-gate-up+act", [pairs < 32 ? activated[0 ..< pairs] : activated])
         }
         let projected = runRegNaxOne(
             activated, tiles: plan[0], bank: down, pack: dnPack,
             topK: topK, pairs: pairs, maxTiles: maximumTiles, up: false, table: false,
-            caps: constants.caps(gateCap, upCap))
+            adaptiveTiles: adaptMode > 0, caps: constants.caps(gateCap, upCap))
         Inkling2Diagnostics.section?("moe-down", [projected])
         return (projected, plan[2])
     }
@@ -2899,6 +2940,248 @@ for (uint r = 0u; r < 6u; ++r) {
 }
 if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory_order_relaxed);
 """#, header: regNaxPackHeader)
+
+    // Three-SIMD NVFP4 down arithmetic adapted from benbuschmann (cbfbf882).
+    private static let regNaxBitUnpackHeader = #"""
+namespace rnax {
+__attribute__((always_inline))
+inline half4 hw_e4m3x4_h(uchar4 c) {
+#if defined(__HAVE_PACKED_NUMERIC__) && defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 410)
+    return unpack<half>(packed_metal_fp8_e4m3<4>(as_type<packed_vec<uchar, 4>>(c)));
+#else
+    const uint s0 = ((uint(c.x) & 0x7Fu) << 7u) | ((uint(c.x) & 0x80u) << 8u);
+    const uint s1 = ((uint(c.y) & 0x7Fu) << 7u) | ((uint(c.y) & 0x80u) << 8u);
+    const uint s2 = ((uint(c.z) & 0x7Fu) << 7u) | ((uint(c.z) & 0x80u) << 8u);
+    const uint s3 = ((uint(c.w) & 0x7Fu) << 7u) | ((uint(c.w) & 0x80u) << 8u);
+    return half4(as_type<half>(ushort(s0)), as_type<half>(ushort(s1)),
+                 as_type<half>(ushort(s2)), as_type<half>(ushort(s3))) * 256.0h;
+#endif
+}
+
+// Zero-TG exact NVFP4 bit-unpack in FP32 (exact product rounded to bfloat16).
+template <typename WCT>
+__attribute__((always_inline))
+inline void dec_w_bitf8(float4 sc14, uint p0, uint p1, ushort b, thread WCT& wCT) {
+    const float2 s01 = float2(sc14[0], sc14[1]);
+    const float2 s23 = float2(sc14[2], sc14[3]);
+    auto pair = [&](uint t, float2 sf, ushort off) {
+        const float2 v0 = float2(as_type<half2>(((t & 0x00070007u) << 9u) | ((t & 0x00080008u) << 12u))) * sf;
+        const float2 v1 = float2(as_type<half2>(((t & 0x00700070u) << 5u) | ((t & 0x00800080u) << 8u)))  * sf;
+        const float2 v2 = float2(as_type<half2>(((t & 0x07000700u) << 1u) | ((t & 0x08000800u) << 4u)))  * sf;
+        const float2 v3 = float2(as_type<half2>(((t & 0x70007000u) >> 3u) | (t & 0x80008000u)))          * sf;
+        wCT[off + 0u] = bfloat(v0.x); wCT[off + 4u] = bfloat(v0.y);
+        wCT[off + 1u] = bfloat(v1.x); wCT[off + 5u] = bfloat(v1.y);
+        wCT[off + 2u] = bfloat(v2.x); wCT[off + 6u] = bfloat(v2.y);
+        wCT[off + 3u] = bfloat(v3.x); wCT[off + 7u] = bfloat(v3.y);
+    };
+    pair(p0, s01, b);
+    pair(p1, s23, b + 8u);
+}
+
+}  // namespace rnax
+
+"""#
+
+    private static let regNaxNVDownThreeKernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_nvdown_three",
+        inputNames: ["x", "tiles", "chunks", "raw_s", "gs"],
+        outputNames: ["out"],
+        source: #"""
+const int item = int(threadgroup_position_in_grid.y);
+const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
+const int expert = tmeta.x;
+const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
+if (expert < 0 || cnt == 0u) return;
+
+const uint xblk = threadgroup_position_in_grid.x;
+const uint nt = xblk * 3u + simdgroup_index_in_threadgroup;
+const uint m_off = flag == 2u ? 32u : 0u;
+if (m_off >= cnt || nt >= uint(N >> 5)) return;
+const uint m_rem = min(32u, cnt - m_off);
+
+const uint lane = thread_index_in_simdgroup;
+const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
+const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
+const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u), sh_b = k_slot * 2u;
+constexpr uint N_CHUNKS = uint(K / 384);
+const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
+const float inv = gs[expert] / 2688.0f;
+const uint total_rows = uint(x_shape[0]);
+
+auto run_shape = [&](auto tag_m0) {
+    constexpr int M0 = decltype(tag_m0)::value;
+    const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
+    const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
+    metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
+        const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+        metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
+    constexpr auto desc0 = rnax::matmul2d_descriptor(
+        M0, 32, 64, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+    rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
+    auto wCT = op0.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto sX0 = tX0.template slice<64, M0>(0, 0);
+    auto cT0 = op0.template get_destination_cooperative_tensor<
+        rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+
+    ulong ch_off = nt_ch_base * 416ul;
+    uint4 sc_cur = chunk_buf[ch_off + lane];
+    uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
+    uint4 w1_cur = chunk_buf[ch_off + 32ul + lane * 2u + 1u];
+
+    for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+        const uint bp = ((sc_cur.x >> 30u) << sh_b) | (((sc_cur.y >> 30u) << sh_b) << 8u) |
+                        (((sc_cur.z >> 30u) << sh_b) << 16u) | (((sc_cur.w >> 30u) << sh_b) << 24u);
+        uint bases = bp | simd_shuffle_xor(bp, 1u);
+        bases |= simd_shuffle_xor(bases, 8u);
+        const uchar4 b_u4 = as_type<uchar4>(bases);
+        const bool any_raw = (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+
+        #pragma clang loop unroll(disable)
+        for (uint r = 0u; r < 6u; ++r) {
+            const uint kt = ch * 6u + r;
+            const uint4 w0 = w0_cur, w1 = w1_cur;
+            uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u),
+                                        uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
+            sc_cur >>= 5u;
+            if (r + 1u < 6u) {
+                const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
+                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+            } else if (ch + 1u < N_CHUNKS) {
+                const ulong nco = ch_off + 416ul;
+                sc_cur = chunk_buf[nco + lane];
+                w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
+                w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+            }
+            if (__builtin_expect(any_raw, 0)) {
+                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                const uint r0 = nt * 32u + n_base;
+                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
+                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
+                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
+                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+            }
+            const uint2 sc_self = as_type<uint2>(rnax::hw_e4m3x4_h(s_u4));
+            const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
+            const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
+            const uint2 s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
+            rnax::dec_w_bitf8(float4(as_type<half4>(hi_1 ? s01b : s01a)) * 16384.0f, w0.x, w0.y, 0u,  wCT);
+            rnax::dec_w_bitf8(float4(as_type<half4>(hi_1 ? s01a : s01b)) * 16384.0f, w0.z, w0.w, 16u, wCT);
+            rnax::dec_w_bitf8(float4(as_type<half4>(hi_1 ? s23b : s23a)) * 16384.0f, w1.x, w1.y, 32u, wCT);
+            rnax::dec_w_bitf8(float4(as_type<half4>(hi_1 ? s23a : s23b)) * 16384.0f, w1.z, w1.w, 48u, wCT);
+            auto s0t = tX0.template slice<64, M0>(int(kt * 64u), 0);
+            op0.run(s0t, wCT, cT0);
+        }
+        ch_off += 416ul;
+    }
+    rnax::store_ct<false, false, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, gs, out);
+};
+if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
+else              run_shape(metal::integral_constant<int, 32>{});
+"""#,
+        header: activationHeader + "\n" + regNaxHeader + "\n" + regNaxBitUnpackHeader)
+
+    // Prompt gate/up retains the promoted plan and changes the SC5 byte expansion.
+    private static let regNaxNVUpBitKernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_nvup_bit",
+        inputNames: ["x", "tiles", "chunks", "raw_s", "gs", "caps"],
+        outputNames: ["out"],
+        source: #"""
+const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + threadgroup_position_in_grid.x * 4u);
+const int expert = tmeta.x;
+const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
+if (expert < 0 || cnt == 0u) return;
+uint nt, m_off, m_rem;
+if (!rnax::assign_tile<1, 2, N, INTERLEAVE_FLAG>(
+        cnt, flag, simdgroup_index_in_threadgroup, threadgroup_position_in_grid.y, nt, m_off, m_rem)) return;
+
+const uint lane = thread_index_in_simdgroup;
+const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
+const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
+const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u), sh_b = k_slot * 2u;
+constexpr uint N_CHUNKS = uint(K / 384);
+const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
+const float inv = gs[expert] / 2688.0f;
+const uint total_rows = uint(x_shape[0]);
+
+auto run_shape = [&](auto tag_m0) {
+    constexpr int M0 = decltype(tag_m0)::value;
+    const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
+    const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
+    metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
+        const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+        metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
+    constexpr auto desc0 = rnax::matmul2d_descriptor(
+        M0, 32, 64, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+    rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
+    auto wCT = op0.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto sX0 = tX0.template slice<64, M0>(0, 0);
+    auto cT0 = op0.template get_destination_cooperative_tensor<
+        rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+
+    ulong ch_off = nt_ch_base * 416ul;
+    uint4 sc_cur = chunk_buf[ch_off + lane];
+    uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
+    uint4 w1_cur = chunk_buf[ch_off + 32ul + lane * 2u + 1u];
+
+    for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+        const uint bp = ((sc_cur.x >> 30u) << sh_b) | (((sc_cur.y >> 30u) << sh_b) << 8u) |
+                        (((sc_cur.z >> 30u) << sh_b) << 16u) | (((sc_cur.w >> 30u) << sh_b) << 24u);
+        uint bases = bp | simd_shuffle_xor(bp, 1u);
+        bases |= simd_shuffle_xor(bases, 8u);
+        const uchar4 b_u4 = as_type<uchar4>(bases);
+        const bool any_raw = (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+
+        #pragma clang loop unroll(disable)
+        for (uint r = 0u; r < 6u; ++r) {
+            const uint kt = ch * 6u + r;
+            const uint4 w0 = w0_cur, w1 = w1_cur;
+            uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u),
+                                        uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
+            sc_cur >>= 5u;
+            if (r + 1u < 6u) {
+                const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
+                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+            } else if (ch + 1u < N_CHUNKS) {
+                const ulong nco = ch_off + 416ul;
+                sc_cur = chunk_buf[nco + lane];
+                w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
+                w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+            }
+            if (__builtin_expect(any_raw, 0)) {
+                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                const uint g0 = nt * 16u + n_base;
+                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
+                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
+                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
+                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
+            }
+            const uint2 sc_self = as_type<uint2>(rnax::hw_e4m3x4_h(s_u4));
+            const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
+            const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
+            const uint2 s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
+            rnax::dec_w_bitf8(float4(as_type<half4>(hi_1 ? s01b : s01a)) * 16384.0f, w0.x, w0.y, 0u,  wCT);
+            rnax::dec_w_bitf8(float4(as_type<half4>(hi_1 ? s01a : s01b)) * 16384.0f, w0.z, w0.w, 16u, wCT);
+            rnax::dec_w_bitf8(float4(as_type<half4>(hi_1 ? s23b : s23a)) * 16384.0f, w1.x, w1.y, 32u, wCT);
+            rnax::dec_w_bitf8(float4(as_type<half4>(hi_1 ? s23a : s23b)) * 16384.0f, w1.z, w1.w, 48u, wCT);
+            auto s0t = tX0.template slice<64, M0>(int(kt * 64u), 0);
+            op0.run(s0t, wCT, cT0);
+        }
+        ch_off += 416ul;
+    }
+    rnax::store_ct<true, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+};
+if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
+else              run_shape(metal::integral_constant<int, 32>{});
+"""#,
+        header: activationHeader + "\n" + regNaxHeader + "\n" + regNaxBitUnpackHeader)
 
     // Runtime Register-to-NAX cap64 1-dispatch NVFP4-sc5 kernel (ADAPT 1x4/2x2, BK=64, zero-IPF)
     private static let regNaxNVFP4Kernel = MLXFast.metalKernel(
