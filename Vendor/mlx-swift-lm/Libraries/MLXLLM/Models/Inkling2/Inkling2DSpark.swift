@@ -1569,15 +1569,11 @@ public final class Inkling2DSparkModel: Module {
 
     /// Carry-free signed-SWAR symmetric int5 tiled GEMM (`group_size = 64`, bfloat MMA, optional
     /// 3-layer `BATCHED` grid.z, `42-46 GPR`, 0 B spill on `g17s` & `g15d`).
-    private static let symQ5GemmKernel = makeSymQ5GemmKernel(withTouch: false)
-    private static let symQ5GemmTouchKernel = makeSymQ5GemmKernel(withTouch: true)
-
-    private static func makeSymQ5GemmKernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
-        MLXFast.metalKernel(
-            name: withTouch ? "inkling2_dspark_sym_q5_gemm_touch" : "inkling2_dspark_sym_q5_gemm",
-            inputNames: withTouch ? ["x", "wq", "scales", "slcDep"] : ["x", "wq", "scales"],
-            outputNames: ["out"],
-            source: (withTouch ? "(void)slcDep;\n" : "") + """
+    private static let symQ5GemmKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_sym_q5_gemm",
+        inputNames: ["x", "wq", "scales"],
+        outputNames: ["out"],
+        source: """
         constexpr uint NG = uint(K / 64), STRIDE = 80u;
         const int layer = BATCHED ? int(threadgroup_position_in_grid.z) : 0;
         const int M = BATCHED ? int(x_shape[1]) : int(x_shape[0]), m0 = int(threadgroup_position_in_grid.y) * 8, mRem = min(8, M - m0);
@@ -1668,7 +1664,6 @@ public final class Inkling2DSparkModel: Module {
         }
         """,
         header: metalHeader)
-    }
 
     /// Carry-free signed-SWAR symmetric int5 GEMV (`M = 1...4`, 0 B spill on `g17s` & `g15d`).
     private static let symQ5GemvKernel = MLXFast.metalKernel(
@@ -4145,11 +4140,8 @@ public final class Inkling2DSparkModel: Module {
                 let groups = (q.outFeatures + 8 * nsg - 1) / (8 * nsg), threads = 32 * sk * nsg
                 let mTiles = (m + 7) / 8
                 let flags = (nsg << 6) | (sk << 2) | (siluMul ? 2 : 0)
-                let hasTouch = slcDep != nil
-                var q5Args = [flat, q.weight, q.scales]
-                if let slcDep { q5Args.append(slcDep) }
-                outFlat = Self.runCached(hasTouch ? 229 : 29, m, k, q.outFeatures, flags, q5Args) {
-                    (hasTouch ? Self.symQ5GemmTouchKernel : Self.symQ5GemmKernel).prepare(
+                outFlat = Self.runCached(29, m, k, q.outFeatures, flags, [flat, q.weight, q.scales]) {
+                    Self.symQ5GemmKernel.prepare(
                         template: [
                             ("K", k), ("N", q.outFeatures), ("NSG", nsg), ("SK", sk),
                             ("SILU_MUL", siluMul), ("BATCHED", false),
@@ -4483,15 +4475,15 @@ public final class Inkling2DSparkModel: Module {
             useDeviceOffsets: useDeviceOffsets)
     }
 
-    private func projectO(layer index: Int, _ attendedFlat: MLXArray, slcDep: MLXArray? = nil) -> MLXArray {
+    private func projectO(layer index: Int, _ attendedFlat: MLXArray) -> MLXArray {
         if index < derivedLayers.count, let oQ = derivedLayers[index].o {
-            return quantizedLinear(attendedFlat, oQ, slcDep: slcDep)
+            return quantizedLinear(attendedFlat, oQ)
         }
         return layers[index].attention.oProj(attendedFlat)
     }
 
     private func forwardPostAttentionMLP(
-        layer index: Int, attended: MLXArray, residual: MLXArray, dsparkSlcBytes: Int = 0
+        layer index: Int, attended: MLXArray, residual: MLXArray
     ) -> (output: MLXArray, residual: MLXArray) {
         let weight = layers[index].postAttentionNorm.weight
         let k = configuration.hiddenSize
@@ -4512,32 +4504,17 @@ public final class Inkling2DSparkModel: Module {
                     outputShapes: [[ng * 512], [ng * 8], [m, k]],
                     outputDTypes: [.float16, .float16, .bfloat16])
             }
-            var p0 = prep[0]
-            if dsparkSlcBytes > 0,
-                let touch = Inkling2BytesProjection.slcTouch(
-                    gateUp.weight, byteCount: dsparkSlcBytes, orderDep: attended,
-                    tgsOverride: 16, strideOverride: 8)
-            {
-                p0 = depends(input: p0, dependencies: [touch])
-            }
-            let mid = Self.preparedAffQ4(p0, prep[1], gateUp, rows: m, splitK: 1, outputGroups: 8, siluMul: true)
+            let mid = Self.preparedAffQ4(prep[0], prep[1], gateUp, rows: m, splitK: 1, outputGroups: 8, siluMul: true)
             return (quantizedLinear(mid.reshaped(1, m, gateUp.outFeatures / 2), down), prep[2].reshaped(attended.shape))
         }
         let (h, sum) = addNorm(attended, residual, weight)
         guard index < derivedLayers.count, let gateUp = derivedLayers[index].gateUp,
             let down = derivedLayers[index].down
         else { return (layers[index].mlp(h), sum) }
-        let slcDep: MLXArray?
-        if dsparkSlcBytes > 0 {
-            slcDep = Inkling2BytesProjection.slcTouch(
-                gateUp.weight, byteCount: dsparkSlcBytes, orderDep: attended,
-                tgsOverride: 16, strideOverride: 8)
-        } else {
-            slcDep =
-                index == 2 && gateUp.fastKind == 4 && canTouch(attended, rows: 2)
-                ? Inkling2BytesProjection.slcTouch(gateUp.weight, byteCount: 415 * 1024, orderDep: attended)
-                : nil
-        }
+        let slcDep =
+            index == 2 && gateUp.fastKind == 4 && canTouch(attended, rows: 2)
+            ? Inkling2BytesProjection.slcTouch(gateUp.weight, byteCount: 415 * 1024, orderDep: attended)
+            : nil
         let mid = quantizedLinear(h, gateUp, siluMul: true, slcDep: slcDep)
         return (quantizedLinear(mid, down), sum)
     }
@@ -4660,7 +4637,6 @@ public final class Inkling2DSparkModel: Module {
         var (h, residual) = preInit ?? initBlockNorm(anchors: anchor)
         var x = residual
         let offsets = devicePositions?.reshaped(1).asType(.int32) ?? MLXArray([Int32(position)])
-        let dsparkSlcBytes = Inkling2BytesProjection.slcDsparkMB * 1024 * 1024
         for (index, layer) in layers.enumerated() {
             if index > 0 { (h, residual) = addNorm(x, residual, layer.inputNorm.weight) }
             let slcDep = qkvTouch(layer: index, after: x)
@@ -4716,16 +4692,9 @@ public final class Inkling2DSparkModel: Module {
                     outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
                     outputDTypes: [.bfloat16])
             }[0]
-            var dsparkODep: MLXArray? = nil
-            if dsparkSlcBytes > 0, index < derivedLayers.count, let w = derivedLayers[index].o?.weight {
-                dsparkODep = Inkling2BytesProjection.slcTouch(
-                    w, byteCount: dsparkSlcBytes, orderDep: part[0],
-                    tgsOverride: 16, strideOverride: 8)
-            }
-            let attended = projectO(layer: index, attendedFlat, slcDep: dsparkODep)
+            let attended = projectO(layer: index, attendedFlat)
             let resCur = isTrim ? residual[0..., 1 ... qRows, 0...] : residual
-            (x, residual) = forwardPostAttentionMLP(
-                layer: index, attended: attended, residual: resCur, dsparkSlcBytes: dsparkSlcBytes)
+            (x, residual) = forwardPostAttentionMLP(layer: index, attended: attended, residual: resCur)
         }
         let out = finalNorm(x, residual: residual)
         return (trimActive == nil && activeDepth != nil) ? out[0..., 1 ... activeDepth!, 0...] : out
