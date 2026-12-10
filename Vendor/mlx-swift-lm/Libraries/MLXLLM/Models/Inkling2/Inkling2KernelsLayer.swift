@@ -153,6 +153,38 @@ extension Inkling2Kernels {
                 }
             }
 
+            // ink2_row_sums whose finishing thread k also takes precise::rsqrt(sum * mul + add):
+            // the same value every thread would compute from the shared sum, computed once.
+            template <int NV, int NSG>
+            inline void ink2_row_rsqrt(
+                thread float* v, threadgroup float* red, int lane, int sgi, float mul, float add) {
+                #pragma unroll
+                for (int k = 0; k < NV; k++) {
+                    v[k] = ink2_simd_total(v[k]);
+                }
+                if (lane == 0) {
+                    #pragma unroll
+                    for (int k = 0; k < NV; k++) {
+                        red[k * NSG + sgi] = v[k];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const int tid = sgi * 32 + lane;
+                if (tid < NV) {
+                    float t = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < NSG; s++) {
+                        t += red[tid * NSG + s];
+                    }
+                    red[NV * NSG + tid] = metal::precise::rsqrt(t * mul + add);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (int k = 0; k < NV; k++) {
+                    v[k] = red[NV * NSG + k];
+                }
+            }
+
             inline float ink2_sigmoid(float x) {
                 const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
                 return x < 0.0f ? y : 1.0f - y;
@@ -980,6 +1012,111 @@ extension Inkling2Kernels {
         }
         """
 
+    /// `DARKBLOOM_INKLING2_MIX_ONCE` (default 1; 0 = record): in the generic mix
+    /// (`inkling2_layer_mix_*`, `inkling2_loop_messages`) the per-state RMS scales, the softmax
+    /// over states and the output norm scales are computed once per threadgroup, one lane per
+    /// value in parallel (the lanes that already finish each sum before the barrier), instead of
+    /// identically by all 32 simdgroups after it. The record's mix-down and mix-router paths
+    /// already do exactly this. Same expressions on the same values: same bits.
+    static let mixOnceEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIX_ONCE"] != "0"
+
+    private static let mixBodyOnce: String = {
+        var s = replacingOnce(mixBody, """
+            ink2_row_sums<S, NSGP, false>(ss, red, lane, sgi);
+            #pragma unroll
+            for (int s = 0; s < S; s++) {
+                const float scale = metal::precise::rsqrt(ss[s] * rinv + 1e-6f);
+        """, """
+            ink2_row_rsqrt<S, NSGP>(ss, red, lane, sgi, rinv, 1e-6f);
+            #pragma unroll
+            for (int s = 0; s < S; s++) {
+                const float scale = ss[s];
+        """)
+        s = replacingOnce(s, """
+            ink2_row_sums<MQ * S, NSGP, false>(sc, red + RED_OFF, lane, sgi);
+            const float qscale = metal::precise::rsqrt(float(H));
+            #pragma unroll
+            for (int q = 0; q < MQ; q++) {
+                float mx = -INFINITY;
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    sc[q * S + s] *= qscale;
+                    mx = max(mx, sc[q * S + s]);
+                }
+                float total = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    sc[q * S + s] = metal::precise::exp(sc[q * S + s] - mx);
+                    total += sc[q * S + s];
+                }
+                float ws[S];
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    ws[s] = sc[q * S + s] / total;
+                }
+        """, """
+            // The finishing lanes of simdgroup 0 (one per (q, s), MQ * S <= 24) take the scores,
+            // the max, the exps, the in-order total and the weights; all threads read the weights.
+            static_assert(MQ * S <= 32, "mix once: one lane per score");
+            {
+                threadgroup float* rr = red + RED_OFF;
+                #pragma unroll
+                for (int k = 0; k < MQ * S; k++) {
+                    sc[k] = ink2_simd_total(sc[k]);
+                }
+                if (lane == 0) {
+                    #pragma unroll
+                    for (int k = 0; k < MQ * S; k++) {
+                        rr[k * NSGP + sgi] = sc[k];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < MQ * S) {
+                    float t = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < NSGP; s++) {
+                        t += rr[tid * NSGP + s];
+                    }
+                    const float qscale = metal::precise::rsqrt(float(H));
+                    const int q0 = (tid / S) * S;
+                    t *= qscale;
+                    float mx = -INFINITY;
+                    #pragma unroll
+                    for (int s = 0; s < S; s++) {
+                        mx = max(mx, simd_shuffle(t, ushort(q0 + s)));
+                    }
+                    const float ex = metal::precise::exp(t - mx);
+                    float total = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < S; s++) {
+                        total += simd_shuffle(ex, ushort(q0 + s));
+                    }
+                    rr[MQ * S * NSGP + tid] = ex / total;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            #pragma unroll
+            for (int q = 0; q < MQ; q++) {
+                float ws[S];
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    ws[s] = red[RED_OFF + MQ * S * NSGP + q * S + s];
+                }
+        """)
+        return s
+    }()
+
+    private static let mixNormsOnce: String = {
+        var s = replacingOnce(mixNorms, """
+        ink2_row_sums<NN, NSGP, false>(nss, red, lane, sgi);
+        """, """
+        ink2_row_rsqrt<NN, NSGP>(nss, red, lane, sgi, rinv, eps);
+        """)
+        s = replacingOnce(s, "const float scale = metal::precise::rsqrt(nss[n] * rinv + eps);", "const float scale = nss[n];")
+        return s
+    }()
+
     /// NN weighted RMS norms (weights nw0..2) of the mix outputs, in T.
     private static let mixNorms = """
         float nss[NN];
@@ -1051,7 +1188,7 @@ extension Inkling2Kernels {
         source: mixPartial + mixPartialGiven + """
             const int layer = int(threadgroup_position_in_grid.y);
             const device float* qy = qall + size_t(layer) * NQ * H;
-            """ + mixBody + """
+            """ + (mixOnceEnabled ? mixBodyOnce : mixBody) + """
                 for (int q = 0; q < NQ; q++) {
                     for (int i = 0; i < EPT; i++) {
                         const int e = tid + NT * i;
@@ -1115,8 +1252,8 @@ extension Inkling2Kernels {
     private static func mixKernel(convolved: Bool, gates: Bool, projectionPairs: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = (gates ? ["pre", "hg"] : ["out"]) + (convolved ? ["res", "an"] : []) + (projectionPairs ? ["packedX"] : [])
-        var body = mixBody
-        var tail = gates ? mixGatePrep : mixNorms
+        var body = mixOnceEnabled ? mixBodyOnce : mixBody
+        var tail = gates ? mixGatePrep : (mixOnceEnabled ? mixNormsOnce : mixNorms)
         if !convolved && !gates {
             body = replacingOnce(
                 body, "qy[q * H + e]",
@@ -1813,6 +1950,31 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
         for (int r = 0; r < ROWS; r++) if (r < lr) acc[r] = fma(dv[r * RANK + j], wv, acc[r]);
     }
 }
+if constexpr (ROWSPLIT) {
+    // Both lanes of a pair finish rows (forget lane: 0, 2, ...; gain lane: 1, 3, ...) with the
+    // same expression on the same two tanh values (forget, gain), selected by lane instead of
+    // branched: the per-row hg/m loads and vals store chain halves. Same values, same bits.
+    float tf[ROWS], tgn[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) { tf[r] = 0.0f; tgn[r] = 0.0f; }
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        if (r >= lr) break;
+        const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, ushort(1));
+        tf[r] = isG ? other : tv;
+        tgn[r] = isG ? tv : other;
+    }
+    #pragma unroll
+    for (int j = 0; j < (ROWS + 1) / 2; j++) {
+        const int r = 2 * j + isG;
+        if (r < lr) {
+            const float fv = isG ? tf[min(2 * j + 1, ROWS - 1)] : tf[2 * j];
+            const float gv = isG ? tgn[min(2 * j + 1, ROWS - 1)] : tgn[2 * j];
+            const size_t base = (size_t(g) * ROWS + r) * H;
+            vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+        }
+    }
+} else {
 #pragma unroll
 for (int r = 0; r < ROWS; r++) {
     if (r >= lr) break;
@@ -1822,8 +1984,15 @@ for (int r = 0; r < ROWS; r++) {
         vals[base + e] = (1.0f - tv) * hg[base + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
     }
 }
+}
 """,
         header: rowHeader)
+
+    /// `DARKBLOOM_INKLING2_GATE_TAIL_ROWSPLIT` (default 1): in `inkling2_gate_tail_flat` the gain
+    /// lane of each (forget, gain) pair finishes the odd rows instead of idling while the forget lane
+    /// finishes every row in a chain. Same expression on the same values: same bits. 0 = record.
+    static let gateTailRowSplit =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_ROWSPLIT"] != "0"
 
     /// `DARKBLOOM_INKLING2_FUSED_MLP_ROUTER=0` keeps separate `mix_conv_norms`/`gate_tail_scale` + `router`.
     static let fusedMlpRouterEnabled =
@@ -3087,11 +3256,11 @@ extension Inkling2Kernels {
         let ta = nn == 1 ? 64 : gateTailFlatThreads
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = nn * 100 + msg0; key.d = rank
-        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta
+        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0)
         let lrScalar = liveRowsScalar(allowSkip: rows > 1)
         let vals = lc.launch(key) {
             gateTailFlatKernel.prepare(
-                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows)],
+                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
                 grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
@@ -3254,11 +3423,11 @@ extension Inkling2Kernels {
         let ta = 64
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = 100 + msg0; key.d = rank
-        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta
+        key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0)
         let lrScalar = liveRowsScalar(allowSkip: true)
         let vals = launchCache.launch(key) {
             gateTailFlatKernel.prepare(
-                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows)],
+                template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
                 grid: (((2 * hidden + ta - 1) / ta) * ta, 1, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[1, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
@@ -3839,10 +4008,10 @@ extension Inkling2Kernels {
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil
+        let postMLPGated = (b == 1 && capture && convKernel == 4 && (2 ... 8).contains(l))
         // Capture verify visits: let the NVFP4 down launch fold in the 1D capture post-MLP.
         let fusedPost: FusedPostRequest? =
-            fusedDownPostEnabled && b == 1 && capture && convKernel == 4 && (2 ... 8).contains(l)
-                && postMLPCapture1DActive
+            fusedDownPostEnabled && postMLPGated && postMLPCapture1DActive
             ? FusedPostRequest(
                 indices: indices, routeWeights: routeWeights, postMLPPrev: postMLPPrev,
                 convFlat: prep.postMLPConvFlat, residual: residual, postAttnState: postAttnState,
@@ -3851,7 +4020,10 @@ extension Inkling2Kernels {
                 rows: l, writeRT: writeRT, referenceRounding: referenceRounding)
             : nil
         guard let expertOutputs = Self.$fusedPostRequest.withValue(fusedPost, operation: {
-            expertsUpDown(mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
+            expertsUpDown(
+                mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank,
+                gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap,
+                skipDeadZero: postMLPGated && Inkling2Diagnostics.section == nil)
         })
         else { preconditionFailure("Inkling2 fused layer: experts not covered") }
 

@@ -16,6 +16,83 @@ enum Inkling2ExactFP32 {
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { override ?? enabled }
 
+    /// Certified NAX top-K screening for prefill `routePrefill` (`DARKBLOOM_INKLING2_CERT_ROUTER`):
+    /// - `0`: exact `origin/main` dense FP32 matmul + `routerSelectKernel`
+    /// - `1` (default when NAX available): 0-ULP certified Metal 4.0 NAX screen + exact FMA survivor recompute
+    /// - `2`: diagnostic verify mode (runs both certified and exact dense on every visit, logs stats & verifies 0 mismatches)
+    static let certRouterEnv: Int = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_ROUTER"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 2).contains(v)
+        {
+            return v
+        }
+        return ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_1"] == "0" ? 0 : 1
+    }()
+    @TaskLocal static var certRouterOverride: Int? = nil
+    static var certRouterMode: Int {
+        guard Inkling2PagedAttention.neuralAcceleratorsAvailable else { return 0 }
+        return certRouterOverride ?? certRouterEnv
+    }
+
+    /// Outward safety multiplier on `gamma_K * ||x_r||_2 * ||w_e||_2` (`DARKBLOOM_INKLING2_CERT_ROUTER_CSAFE`, default `2.0`).
+    static let certRouterCSafe: Float = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_ROUTER_CSAFE"],
+            let v = Float(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite, v >= 1.0
+        else { return 2.0 }
+        return v
+    }()
+
+    private static let certNaxHeader = #"""
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+namespace certnax {
+using namespace metal;
+inline short2 coord(uint lane) {
+    const short qid = short(lane >> 2);
+    const short fm = (qid & 4) | short((lane >> 1) & 3);
+    const short fn = short(((qid & 2) | short(lane & 1)) * 4);
+    return short2(fn, fm);
+}
+template <typename T>
+__attribute__((always_inline))
+inline void load_frag(thread vec<T, 8>& out, const device T* base, int o0, int o1) {
+    const vec<T, 4> v0 = *(const device vec<T, 4>*)(base + o0);
+    const vec<T, 4> v1 = *(const device vec<T, 4>*)(base + o1);
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < 4; j++) { out[j] = v0[j]; out[4 + j] = v1[j]; }
+}
+template <typename T>
+__attribute__((always_inline))
+inline void load_pair(
+    thread vec<T, 8>& out0, thread vec<T, 8>& out1,
+    const device T* base, int o0, int o1, int o2, int o3) {
+    load_frag(out0, base, o0, o1);
+    load_frag(out1, base, o2, o3);
+}
+template <typename AT>
+__attribute__((always_inline))
+inline void mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const vec<AT, 8>& a,
+                thread const vec<AT, 8>& b0, thread const vec<AT, 8>& b1) {
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ta = op.template get_left_input_cooperative_tensor<AT, AT, float>();
+    auto tb = op.template get_right_input_cooperative_tensor<AT, AT, float>();
+    auto tc = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ta)>, metal::remove_addrspace_t<decltype(tb)>, float>();
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 8; i++) { ta[i] = a[i]; tb[i] = b0[i]; tb[8 + i] = b1[i]; tc[i] = c0[i]; tc[8 + i] = c1[i]; }
+    op.run(ta, tb, tc);
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 8; i++) { c0[i] = tc[i]; c1[i] = tc[8 + i]; }
+}
+inline float exact_sigmoid(float x) {
+    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    return x < 0.0f ? y : 1.0f - y;
+}
+}  // namespace certnax
+
+"""#
+
     /// `y[m, n] = sum_k x[m, k] * w[n, k]`, FP32 in and out. Each thread owns a
     /// 4 x 4 block of outputs and folds k = 0, 1, ..., K - 1 in order with one
     /// `fma` per term, so an output depends only on its own row of `x` and of
@@ -416,6 +493,265 @@ weights[size_t(row)*TOPK+dst]=wt;
         ensureRowContiguous: true
     )
 
+    private static func makeRouterCertNaxKernel(diag: Bool) -> MLXFast.MLXFastKernel {
+        let diagInit = diag ? "threadgroup atomic_uint tg_badRows;\nif (tid == 0u) atomic_store_explicit(&tg_badRows, 0u, memory_order_relaxed);\n" : ""
+        let diagBad = diag ? "if (rowBad && lane == 0u) atomic_fetch_add_explicit(&tg_badRows, 1u, memory_order_relaxed);\n" : ""
+        let diagEmit = diag ? """
+if (tid == 0u) {
+    atomic_fetch_add_explicit((device atomic_uint*)(diagStats + 0), uint(totalTasks), memory_order_relaxed);
+    atomic_fetch_max_explicit((device atomic_uint*)(diagStats + 1), uint(totalTasks), memory_order_relaxed);
+    const uint br = atomic_load_explicit(&tg_badRows, memory_order_relaxed);
+    if (br != 0u) atomic_fetch_add_explicit((device atomic_uint*)(diagStats + 2), br, memory_order_relaxed);
+}
+""" : ""
+        return MLXFast.metalKernel(
+            name: diag ? "inkling2_cert_router_nax_diag" : "inkling2_cert_router_nax",
+            inputNames: ["x", "w", "bias", "wNorm", "params"],
+            outputNames: diag ? ["indices", "weights", "diagStats"] : ["indices", "weights"],
+            source: """
+constexpr int NSG = WN * SK;
+constexpr int NT = NSG * 32;
+constexpr int EPL = E / 32;
+constexpr int N_ITERS = (E / 32) / WN;
+constexpr int LSTR = E + 4;
+const int M = x_shape[0];
+const uint tid = thread_index_in_threadgroup;
+const uint lane = thread_index_in_simdgroup;
+const uint sg = simdgroup_index_in_threadgroup;
+const int r0 = int(threadgroup_position_in_grid.x) * 16;
+const int ks = int(sg) / WN, wn = int(sg) % WN;
+const short2 fc = certnax::coord(lane);
+const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+constexpr int K_STEPS = (K / 32) / SK;
+const int kStart = ks * K_STEPS * 32;
+const int kEnd = (ks + 1 == SK) ? K : (ks + 1) * K_STEPS * 32;
+
+threadgroup float tg_logits[16][LSTR];
+threadgroup float tg_xnorm[16];
+threadgroup uint tg_survMask[16][EPL];
+threadgroup ushort tg_tasks[16 * E];
+threadgroup int tg_rowOff[17];
+\(diagInit)
+// Stage 1: Metal 4.0 NAX approx logits + exact ||x_r||_2^2 in wn==0 (SK=4, 48 GPR, 0 B spill)
+_Pragma("clang loop unroll(full)")
+for (int ni = 0; ni < N_ITERS; ++ni) {
+    const int c0 = (wn + ni * WN) * 32;
+    const device bfloat* ap = (ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K) : (x + size_t(r0) * K)) + int(fc.x) + kStart;
+    const device bfloat* bp = w + size_t(c0 + int(fc.y)) * K + int(fc.x) + kStart;
+    vec<float, 8> acc0 = 0.0f, acc1 = 0.0f;
+    float sq0 = 0.0f, sq1 = 0.0f;
+    const bool trackNorm = (wn == 0 && ni == 0);
+    _Pragma("clang loop unroll(disable)")
+    for (int k0 = kStart; k0 < kEnd; k0 += 16) {
+        vec<bfloat, 8> a0, b0, b1;
+        certnax::load_frag(a0, ap, ao0, ao1);
+        certnax::load_pair(b0, b1, bp, 0, 8 * K, 16 * K, 24 * K);
+        if (trackNorm) {
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                const float u0 = float(a0[j]), u1 = float(a0[4 + j]);
+                sq0 = fma(u0, u0, sq0); sq1 = fma(u1, u1, sq1);
+            }
+        }
+        certnax::mma<bfloat>(acc0, acc1, a0, b0, b1);
+        ap += 16; bp += 16;
+    }
+    if (trackNorm) {
+        sq0 += simd_shuffle_xor(sq0, ushort(1)); sq0 += simd_shuffle_xor(sq0, ushort(8));
+        sq1 += simd_shuffle_xor(sq1, ushort(1)); sq1 += simd_shuffle_xor(sq1, ushort(8));
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < SK; ++s) {
+        if (ks == s) {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 2; ++i) {
+                const int lr = int(fc.y) + i * 8;
+                const float4 v0 = float4(acc0[i * 4], acc0[i * 4 + 1], acc0[i * 4 + 2], acc0[i * 4 + 3]);
+                const float4 v1 = float4(acc1[i * 4], acc1[i * 4 + 1], acc1[i * 4 + 2], acc1[i * 4 + 3]);
+                if (s == 0) {
+                    *(threadgroup float4*)(&tg_logits[lr][c0 + int(fc.x)]) = v0;
+                    *(threadgroup float4*)(&tg_logits[lr][c0 + 16 + int(fc.x)]) = v1;
+                } else {
+                    *(threadgroup float4*)(&tg_logits[lr][c0 + int(fc.x)]) += v0;
+                    *(threadgroup float4*)(&tg_logits[lr][c0 + 16 + int(fc.x)]) += v1;
+                }
+            }
+            if (trackNorm && fc.x == 0) {
+                if (s == 0) { tg_xnorm[int(fc.y)] = sq0; tg_xnorm[int(fc.y) + 8] = sq1; }
+                else { tg_xnorm[int(fc.y)] += sq0; tg_xnorm[int(fc.y) + 8] += sq1; }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Stage 1b: Certified outward top-K screening + per-row count (row-grouped 8-way L1 x broadcast)
+const float gammaScale = params[2];
+const float selEps = params[3];
+for (int lr = int(sg); lr < 16; lr += NSG) {
+    if (r0 + lr >= M) {
+        if (lane == 0u) tg_rowOff[lr + 1] = 0;
+        continue;
+    }
+    const float xNorm = metal::sqrt(tg_xnorm[lr]) * 1.001f;
+    const float gScale = gammaScale * xNorm;
+    const threadgroup float* lp = &tg_logits[lr][0];
+    float sLo[EPL], sHi[EPL];
+    bool anyBad = !isfinite(xNorm) || !isfinite(gScale);
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < EPL; ++j) {
+        const int e = int(lane) + 32 * j;
+        const float z = lp[e], d = gScale * wNorm[e], b = bias[e];
+        if (!isfinite(z) || !isfinite(d) || !isfinite(b)) {
+            anyBad = true;
+            sLo[j] = -INFINITY;
+            sHi[j] = INFINITY;
+        } else {
+            sLo[j] = certnax::exact_sigmoid(z - d) + b - selEps;
+            sHi[j] = certnax::exact_sigmoid(z + d) + b + selEps;
+        }
+    }
+    const bool rowBad = simd_any(anyBad);
+    \(diagBad)float tau = -INFINITY;
+    if (!rowBad) {
+        for (int k = 0; k < TOPK; ++k) {
+            float best = -INFINITY; int bestE = E;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < EPL; ++j) {
+                const int e = int(lane) + 32 * j;
+                if (sLo[j] > best || (sLo[j] == best && e < bestE)) { best = sLo[j]; bestE = e; }
+            }
+            const float top = simd_max(best);
+            const int winner = simd_min(best == top ? bestE : E);
+            if (k == TOPK - 1) tau = top;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < EPL; ++j) {
+                if (int(lane) + 32 * j == winner) sLo[j] = -INFINITY;
+            }
+        }
+    }
+    int rowCnt = 0;
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < EPL; ++j) {
+        const uint mask = uint(simd_vote::vote_t(simd_ballot(rowBad || (sHi[j] >= tau))));
+        if (lane == 0u) tg_survMask[lr][j] = mask;
+        rowCnt += popcount(mask);
+    }
+    if (lane == 0u) tg_rowOff[lr + 1] = rowCnt;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (sg == 0u) {
+    if (lane == 0u) tg_rowOff[0] = 0;
+    const int v = (lane < 16u) ? tg_rowOff[lane + 1] : 0;
+    const int pfx = simd_prefix_inclusive_sum(v);
+    if (lane < 16u) tg_rowOff[lane + 1] = pfx;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const int totalTasks = tg_rowOff[16];
+\(diagEmit)
+for (int lr = int(sg); lr < 16; lr += NSG) {
+    if (r0 + lr >= M) continue;
+    int dst = tg_rowOff[lr];
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < EPL; ++j) {
+        const uint mask = tg_survMask[lr][j];
+        if ((mask >> lane) & 1u) {
+            const uint loMask = mask & ((1u << lane) - 1u);
+            tg_tasks[dst + popcount(loMask)] = ushort((lr << 8) | (int(lane) + 32 * j));
+        }
+        dst += popcount(mask);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Stage 2: ZERO-BARRIER software-pipelined exact FMA directly from L1/L2 (8-way L1 broadcast on x)
+for (int taskIdx = int(tid); taskIdx < totalTasks; taskIdx += NT) {
+    const ushort pk = tg_tasks[taskIdx];
+    const int tlr = int(pk >> 8), te = int(pk & 0xFFu);
+    const device uint4* xp = (const device uint4*)(x + size_t(r0 + tlr) * K);
+    const device uint4* wp = (const device uint4*)(w + size_t(te) * K);
+    float acc = 0.0f;
+    uint4 xu = xp[0], wu = wp[0];
+    constexpr int K8 = K / 8;
+    _Pragma("clang loop unroll(disable)")
+    for (int c = 0; c < K8 - 1; ++c) {
+        const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
+        const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+        acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+        acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+        const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+        acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+        acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+        xu = xn; wu = wn_;
+    }
+    const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+    acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+    acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+    const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+    acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+    acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+    tg_logits[tlr][te] = acc;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+// Stage 3: Exact reference top-K selection over exact survivor logits
+for (int lr = int(sg); lr < 16; lr += NSG) {
+    const int row = r0 + lr;
+    if (row >= M) break;
+    const threadgroup float* lp = &tg_logits[lr][0];
+    float score[EPL], sel[EPL];
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < EPL; ++j) {
+        if ((tg_survMask[lr][j] >> lane) & 1u) {
+            const int e = int(lane) + 32 * j;
+            score[j] = certnax::exact_sigmoid(lp[e]);
+            sel[j] = score[j] + bias[e];
+        } else {
+            score[j] = 0.0f;
+            sel[j] = -INFINITY;
+        }
+    }
+    uint myE = 0u; float myP = 0.0f, total = 0.0f;
+    for (int k = 0; k < TOPK; ++k) {
+        float best = -INFINITY; int bestE = E;
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < EPL; ++j) {
+            const int e = int(lane) + 32 * j;
+            if (sel[j] > best || (sel[j] == best && e < bestE)) { best = sel[j]; bestE = e; }
+        }
+        const float top = simd_max(best);
+        const int winner = simd_min(best == top ? bestE : E);
+        float s = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < EPL; ++j) {
+            if (int(lane) + 32 * j == winner) { s = score[j]; sel[j] = -INFINITY; }
+        }
+        const float p = simd_sum(s);
+        total += p;
+        if (int(lane) == k) { myE = uint(winner); myP = p; }
+    }
+    if (int(lane) < TOPK) {
+        const float wt = myP / (total + params[1]) * params[0];
+        int dst = int(lane);
+        if constexpr (SORT_ASC) {
+            dst = 0;
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < TOPK; ++q) dst += (simd_shuffle(myE, ushort(q)) < myE) ? 1 : 0;
+        }
+        indices[size_t(row) * TOPK + dst] = myE;
+        weights[size_t(row) * TOPK + dst] = wt;
+    }
+}
+""",
+            header: certNaxHeader,
+            ensureRowContiguous: true)
+    }
+
+    private static let routerCertNaxKernel = makeRouterCertNaxKernel(diag: false)
+    private static let routerCertNaxDiagKernel = makeRouterCertNaxKernel(diag: true)
+
     private struct LaunchKey: Hashable {
         let kind: Int
         let tile: Tile
@@ -432,8 +768,45 @@ weights[size_t(row)*TOPK+dst]=wt;
     private final class ExactWeightCache: @unchecked Sendable {
         private let lock = NSLock()
         private var entries: [ObjectIdentifier: (source: MLXArray, copy: MLXArray)] = [:]
+        private var norms: [ObjectIdentifier: (source: MLXArray, norms: MLXArray)] = [:]
         private var selectParams: [UInt32: MLXArray] = [:]
+        private var certSelectParams: [UInt64: MLXArray] = [:]
+        private var diagVisitCount = 0
         static let capacity = 512
+
+        func nextDiagVisit() -> Int {
+            lock.withLock {
+                diagVisitCount += 1
+                return diagVisitCount
+            }
+        }
+
+        func rowNorms(_ w: MLXArray) -> MLXArray {
+            let id = ObjectIdentifier(w)
+            if let hit = lock.withLock({ norms[id] }) { return hit.norms }
+            let wf = w.dtype == .float32 ? w : w.asType(.float32)
+            let n = (sqrt(sum(wf * wf, axis: -1)) * Float(1.001)).asType(.float32)
+            eval(n)
+            lock.withLock {
+                if norms.count >= Self.capacity { norms.removeAll() }
+                norms[id] = (w, n)
+            }
+            return n
+        }
+
+        func certParams(routeScale: Float, k: Int, cSafe: Float) -> MLXArray {
+            let key = (UInt64(routeScale.bitPattern) << 32) ^ UInt64(cSafe.bitPattern) ^ (UInt64(k) &* 0x9E37_79B9_7F4A_7C15)
+            return lock.withLock {
+                if let hit = certSelectParams[key] { return hit }
+                let ku = Double(k) * (1.0 / 16_777_216.0)
+                let gammaK = ku / max(1e-6, 1.0 - ku)
+                let gammaScale = Float(Double(cSafe) * gammaK * 1.001)
+                let a = MLXArray([routeScale, 1e-20, gammaScale, 1e-5, 0, 0, 0, 0])
+                eval(a)
+                certSelectParams[key] = a
+                return a
+            }
+        }
 
         func copy(_ w: MLXArray) -> MLXArray {
             guard w.dtype == .float32 else { return w }
@@ -471,6 +844,13 @@ weights[size_t(row)*TOPK+dst]=wt;
     /// when `w` is already `.bfloat16`).
     static func exactWeight(_ w: MLXArray) -> MLXArray {
         exactWeights.copy(w)
+    }
+
+    static func warmRouterWeight(_ w: MLXArray) {
+        let exact = exactWeights.copy(w)
+        if certRouterMode != 0, exact.dtype == .bfloat16 {
+            _ = exactWeights.rowNorms(exact)
+        }
     }
 
     private final class Launches: @unchecked Sendable {
@@ -554,10 +934,78 @@ weights[size_t(row)*TOPK+dst]=wt;
             router.bias.dtype == .float32,
             (router.weight.dtype == .float32 || router.weight.dtype == .bfloat16)
         else { return nil }
-        let m = x.dim(0), experts = router.weight.dim(0), topK = router.topK
+        let m = x.dim(0), k = x.dim(1), experts = router.weight.dim(0), topK = router.topK
         guard m > 0, experts >= 32, experts <= 256, experts % 32 == 0,
             topK > 0, topK <= 32, topK <= experts, router.bias.dim(0) == experts
         else { return nil }
+        let certMode = certRouterMode
+        if certMode != 0, x.dtype == .bfloat16, k >= 64, k % 64 == 0 {
+            let weight = exactWeight(router.weight)
+            if weight.dtype == .bfloat16 {
+                let nBlocks = experts / 32
+                let wn = (nBlocks % 4 == 0) ? 4 : ((nBlocks % 2 == 0) ? 2 : 1)
+                let sk = (k >= 128 && k % 128 == 0 && (32 * wn * 4) <= 1024) ? 4 : 2
+                let threads = 32 * wn * sk
+                if experts <= threads {
+                    let wNorm = exactWeights.rowNorms(weight)
+                    let cSafe = certRouterCSafe
+                    let prm = exactWeights.certParams(routeScale: router.routeScale, k: k, cSafe: cSafe)
+                    let diag = (certMode == 2)
+                    let key = LaunchKey(
+                        kind: (diag ? 22 : 20) + (sortAscending ? 1 : 0),
+                        tile: Tile(rows: topK, columns: wn, depth: k, threadRows: sk, threadColumns: 1),
+                        rows: m, outputs: experts, inputType: .bfloat16, weightType: .bfloat16)
+                    let launch = launches.launch(key) {
+                        (diag ? routerCertNaxDiagKernel : routerCertNaxKernel).prepare(
+                            template: [
+                                ("K", k), ("E", experts), ("TOPK", topK),
+                                ("WN", wn), ("SK", sk),
+                                ("ALIGN_M", m % 16 == 0), ("SORT_ASC", sortAscending),
+                            ],
+                            grid: (((m + 15) / 16) * threads, 1, 1),
+                            threadGroup: (threads, 1, 1),
+                            outputShapes: diag ? [[m, topK], [m, topK], [3]] : [[m, topK], [m, topK]],
+                            outputDTypes: diag ? [.uint32, .float32, .uint32] : [.uint32, .float32],
+                            initValue: diag ? 0 : nil)
+                    }
+                    let out = launch([x, weight, router.bias, wNorm, prm])
+                    if diag {
+                        let refLogits = matmul(x, transposedWeight: router.weight)
+                        let nsg = 4
+                        let rkey = LaunchKey(
+                            kind: sortAscending ? 2 : 1,
+                            tile: Tile(rows: topK, columns: nsg, depth: 1, threadRows: 1, threadColumns: 1),
+                            rows: m, outputs: experts, inputType: .float32, weightType: .float32)
+                        let rlaunch = launches.launch(rkey) {
+                            routerSelectKernel.prepare(
+                                template: [
+                                    ("E", experts), ("TOPK", topK), ("NSG", nsg), ("SORT_ASC", sortAscending),
+                                ],
+                                grid: (((m + nsg - 1) / nsg) * nsg * 32, 1, 1),
+                                threadGroup: (nsg * 32, 1, 1),
+                                outputShapes: [[m, topK], [m, topK]],
+                                outputDTypes: [.uint32, .float32])
+                        }
+                        let refOut = rlaunch([refLogits, router.bias, exactWeights.routerParams(routeScale: router.routeScale)])
+                        let idxOk = arrayEqual(out[0], refOut[0])
+                        let wtOk = arrayEqual(out[1], refOut[1])
+                        eval(out[2], idxOk, wtOk)
+                        let st = out[2].asArray(UInt32.self)
+                        let visit = exactWeights.nextDiagVisit()
+                        let avgSurv = Double(st[0]) / Double(m)
+                        let iOk = idxOk.item(Bool.self)
+                        let wOk = wtOk.item(Bool.self)
+                        fputs(String(
+                            format: "[CertRouter] visit=%d M=%d E=%d csafe=%.2f avg_surv=%.2f/%d max_tg_tasks=%u bad_rows=%u idx_ok=%@ wt_ok=%@%@\n",
+                            visit, m, experts, cSafe, avgSurv, experts, st[1], st[2],
+                            iOk ? "true" : "false", wOk ? "true" : "false",
+                            (iOk && wOk) ? "" : " MISMATCH!"), stderr)
+                    }
+                    Inkling2Diagnostics.routerIndices?(out[0])
+                    return (out[0], out[1])
+                }
+            }
+        }
         let logits = matmul(x, transposedWeight: router.weight)
         let nsg = 4
         let key = LaunchKey(

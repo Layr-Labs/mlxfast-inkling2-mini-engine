@@ -1635,7 +1635,62 @@ if constexpr (NR == 3) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int tid = int(thread_index_in_threadgroup);
-if (tid < 8 * NR) {
+if constexpr (PAREPI) {
+    // PAREPI: one thread per (live row, output) instead of one thread per output walking the
+    // live rows one after another. A row's conv inputs are the conv state or the earlier rows'
+    // h3, each the same fixed-order sum of the same SK partials, so each thread re-sums the (at
+    // most three) earlier rows it needs: same sums, same conv chain, same stores, same bits.
+    constexpr int NC = 8 * NR;
+    if (tid < NC * lr) {
+        const int r = tid / NC, cl = tid - r * NC;
+        const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
+        const int L = LC > 0 ? LC : int(lp[0]);
+        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const int b = LC == 1 ? r : (r / L);
+        const int t = LC == 1 ? 0 : (r % L);
+        const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
+        const float4 c4 = ((const device float4*)cw)[n];
+        const float norm = 1.0f / metal::precise::sqrt(5.0f);
+        const float hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
+        const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
+        const int64_t eb = b * aps0 + int64_t(n) * aps2;
+        // The batch's sequence is [ap0, ap1, ap2, h3(row b*L), h3(row b*L + 1), ...]; row t
+        // convolves entries q0 .. q0 + 2 with its own h3: q0 = t, or 1 for a sibling third row
+        // (the state after the batch's first row), as the record's shift and sibling copies do.
+        const int q0 = (sib && t == 2) ? 1 : t;
+        bfloat hh[3];
+        #pragma unroll
+        for (int j = 0; j < 3; j++) {
+            const int q = q0 + j;
+            if (q < 3) {
+                hh[j] = ap[eb + q * aps1];
+            } else {
+                const int atq = baseAt + (r - t) + (q - 3);
+                float vq = buf[atq];
+                for (int s = 1; s < SK; s++) vq += buf[s * stride + atq];
+                hh[j] = static_cast<bfloat>(vq);
+            }
+        }
+        const int at = baseAt + r;
+        float v = buf[at];
+        for (int s = 1; s < SK; s++) v += buf[s * stride + at];
+        const bfloat h3 = static_cast<bfloat>(v);
+        float acc = fma(float(hh[0]), c4.x, 0.0f);
+        acc = fma(float(hh[1]), c4.y, acc);
+        acc = fma(float(hh[2]), c4.z, acc);
+        const float now = float(h3);
+        acc = fma(now, c4.w, acc);
+        float y = (acc + now) * norm;
+        if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+        res[size_t(r) * N + n] = BOUNDARY ? y : hv + y;
+        if (CAP || t == L - 1) {
+            const size_t base = size_t(CAP ? r : b) * 3;
+            an[(base + 0) * N + n] = hh[1];
+            an[(base + 1) * N + n] = hh[2];
+            an[(base + 2) * N + n] = h3;
+        }
+    }
+} else if (tid < 8 * NR) {
     const int h = tid >> 3, nl = tid & 7, n = first0 + tid;
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
@@ -1882,6 +1937,11 @@ public enum Inkling2BytesProjection {
     @TaskLocal static var oProjPostAttnOverride: Bool? = nil
     static var oProjPostAttnActive: Bool { oProjPostAttnOverride ?? oProjPostAttnEnabled }
 
+    /// `oProjPostAttnConv` epilogue: one thread per (live row, output) instead of one thread per
+    /// output walking the live rows in a chain (`DARKBLOOM_INKLING2_OPROJ_PAR_ROWS`, default 1;
+    /// 0 = record). Each thread re-sums the earlier rows' partials its conv needs. Same bits.
+    static let oProjParallelRows =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PAR_ROWS"] != "0"
     /// Tile output-group multiplier for `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR`:
     /// `1`, `2`, or `3` (default)).
     static let oProjPostAttnNR: Int = {
@@ -2368,6 +2428,7 @@ public enum Inkling2BytesProjection {
         let shuf = rows <= 4
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
+        let parRows = oProjParallelRows && 8 * nr * rows <= 32 * sk
         let flags =
             nr
             | (shuf ? 4 : 0)
@@ -2377,6 +2438,7 @@ public enum Inkling2BytesProjection {
             | (capture ? 128 : 0)
             | (tokens << 8)
             | (pregated ? 1 << 20 : 0)
+            | (parRows ? 1 << 23 : 0)
         let key = LaunchKey(
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -2386,7 +2448,7 @@ public enum Inkling2BytesProjection {
                 template: [
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
-                    ("LC", lc), ("RR", referenceRounding),
+                    ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
                     ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),

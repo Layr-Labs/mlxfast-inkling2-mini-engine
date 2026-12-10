@@ -67,7 +67,7 @@ extension Inkling2Kernels {
 
     private static func rowLimitedKernel(
         name: String, inputNames: [String], outputNames: [String], source: String,
-        header: String = "", mutableInputs: [String] = []
+        header: String = "", mutableInputs: [String] = [], skipZeroParam: Bool = false
     ) -> MLXFast.MLXFastKernel {
         guard Inkling2RowSkip.enabled else {
             return MLXFast.metalKernel(
@@ -92,7 +92,7 @@ extension Inkling2Kernels {
             with: "const int myE = (lane < (min(ROWS, max(1, liveRows[0])) * TOPK)) ?")
         if name.contains("_down") {
             // Exactly one y work item initializes omitted pair outputs for rows `_lr ..< ROWS`.
-            let zero = """
+            let zeroInner = """
                 const int _lr_z = min(ROWS, max(1, liveRows[0]));
                 if (_lr_z < ROWS && threadgroup_position_in_grid.y == 0) {
                     const uint _zOff = uint(_lr_z * TOPK * N);
@@ -113,6 +113,7 @@ extension Inkling2Kernels {
                 }
 
                 """
+            let zero = skipZeroParam ? "if constexpr (!SKIP_ZERO) {\n" + zeroInner + "}\n" : zeroInner
             body = zero + body
         }
         return MLXFast.metalKernel(
@@ -671,6 +672,12 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MOE_R3_OPT", default: 4)
     @TaskLocal static var expertMoeR3OptOverride: Int? = nil
     static var expertMoeR3Opt: Int { expertMoeR3OptOverride ?? expertMoeR3OptEnv }
+    /// `DARKBLOOM_INKLING2_MOE_SKIP_ZERO=0` keeps dead-row global zeroing on capture-gated unfused down launches.
+    /// Default ON: `postMLPCapture1D/2D` strictly gates on `liveRows[0]` and never reads omitted rows (0-ULP).
+    static let expertSkipDeadZeroEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_SKIP_ZERO"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     /// Values the grouped GEMVs' row and pair knobs take: gate/up rows per
     /// lane, the tile threshold (at most a work item's pairs), and the step
@@ -2973,7 +2980,8 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             """,
-        header: expertsGemvHeader)
+        header: expertsGemvHeader,
+        skipZeroParam: true)
 
     /// NVFP4 sc5 grouped down fused with the 1D capture post-MLP (`inkling2_post_mlp_cap1d`).
     /// One threadgroup per output tile of `PT` elements holds one `DT`-thread simdgroup per work item:
@@ -3028,7 +3036,7 @@ inline void ink2e_mxp6_dot_r1(
                 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                     float acc[MAXP];
-                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT>(
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT>(
                         x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
                         sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
                     #pragma unroll
@@ -3044,6 +3052,54 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            if constexpr (PARTAIL) {
+                // One thread per (live row, element) instead of one thread per element walking the
+                // live rows in a chain. Row t convolves entries q0 .. q0 + 2 of the sequence
+                // [mp0, mp1, mp2, h3(0), h3(1), h3(2)] with its own h3 (q0 = t, or 1 for a sibling
+                // third row: the state after row 0), as the chain's shift and sibling copies do; each
+                // earlier h3 it needs is re-summed from `ysh` in the same order with the same weights.
+                // Same sums, same conv chain, same stores: same bits.
+                if (int(gtid) >= PT * live) return;
+                const int t = int(gtid) / PT, j = int(gtid) - t * PT;
+                const int e = int(threadgroup_position_in_grid.x) * PT + j;
+                if (e >= H) return;
+                const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                const float4 c4 = ((const device float4*)cw)[e];
+                const float norm = 1.0f / metal::precise::sqrt(float(5));
+                const int q0 = (sib && t == 2) ? 1 : t;
+                T hh[3];
+                #pragma unroll
+                for (int u = 0; u < 3; u++) {
+                    const int q = q0 + u;
+                    if (q < 3) {
+                        hh[u] = mp[q * mps1 + mpe];
+                    } else {
+                        const int tq = q - 3;
+                        float sq = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < TOPK; k++) sq += float(ysh[rk_order[tq][k]][j]) * wl_ord[tq][k];
+                        hh[u] = static_cast<T>(sq);
+                    }
+                }
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < TOPK; k++) sum += float(ysh[rk_order[t][k]][j]) * wl_ord[t][k];
+                const T h3 = static_cast<T>(sum);
+                float acc = fma(float(hh[0]), c4.x, 0.0f);
+                acc = fma(float(hh[1]), c4.y, acc);
+                acc = fma(float(hh[2]), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) yv = float(static_cast<T>(yv));
+                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                const size_t base = size_t(t) * 3;
+                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
+                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
+                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                return;
+            }
             // The 1D capture post-MLP for this tile's elements.
             if (int(gtid) >= PT) return;
             const int e = int(threadgroup_position_in_grid.x) * PT + int(gtid);
@@ -3100,6 +3156,12 @@ inline void ink2e_mxp6_dot_r1(
     /// `DARKBLOOM_INKLING2_FUSED_DOWN_POST=0` keeps the separate down and capture post-MLP launches.
     static let fusedDownPostEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST"] != "0"
+    /// `DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS` (default 1): the fused down + capture post-MLP
+    /// tail runs one thread per (live row, element) instead of `PT` threads each walking the live
+    /// rows in a chain; each thread re-sums the earlier rows' combines its conv needs from `ysh`.
+    /// Same sums, same conv chain, same stores: same bits. 0 = the record's chain.
+    static let fusedDownPostParallelRows =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS"] != "0"
 
     /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksMxSc3Kernel = rowLimitedKernel(
@@ -3167,7 +3229,8 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     }
 }
 """,
-        header: expertsGemvHeader)
+        header: expertsGemvHeader,
+        skipZeroParam: true)
 
     private static func gemv2Pre(up: Bool) -> String {
         up
@@ -3605,7 +3668,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
     /// `r * topK + s` (no combine).
     static func expertsUpDown(
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
-        down: Inkling2ExpertWeights, gateCap: Float, upCap: Float
+        down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
+        skipDeadZero: Bool = false
     ) -> MLXArray? {
         guard active, x.ndim == 2, indices.ndim == 2, indices.dim(0) == x.dim(0),
             covers(
@@ -3906,17 +3970,20 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
                 let p6 = (isMx && expertMxPair6MaxB >= 1 && expertMxPair6Down) ? Inkling2MX8Pair6.lookup(down.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
+                let skipZ = skipDeadZero && Self.expertSkipDeadZeroEnabled && Inkling2RowSkip.enabled && p6 == nil
                 let downKey = LaunchKey(
                     kernel: (p6 != nil ? 89 : (isMx ? 81 : 79)) + flags, dtype: x.dtype, weightType: down.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
-                        + 1_000_000 * downThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0),
+                        + 1_000_000 * downThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
+                        + (skipZ ? 8_000_000_000 : 0),
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
                 let downLaunch = launches.launch(downKey) {
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit)]
                         + (isMx ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
+                    else if Inkling2RowSkip.enabled { extra.append(("SKIP_ZERO", skipZ)) }
                     let kern = p6 != nil ? plannedDownGroupBlocksMxP6Kernel : (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel)
                     return kern.prepare(template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                         grid: ((hidden + downPerTile - 1) / downPerTile * downThreads, slots, 1),
@@ -3932,13 +3999,16 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     let fusedKey = LaunchKey(
                         kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a, b: hidden, c: intermediate, d: experts, e: topK,
-                        f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0))
+                        f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
+                            + 40_000 * (fusedDownPostParallelRows ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf),
                              ("ALL_FIT", ps.allFit), ("MPOPT", mpOpt), ("SPLIT", expertSc5Split),
+                             ("NP4_OPT", moeBit4),
                              ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
-                             ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT)]
+                             ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
+                             ("PARTAIL", fusedDownPostParallelRows)]
                         return fusedDownPostSc5Kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / downPerTile * slots * downThreads, 1, 1),

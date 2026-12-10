@@ -2215,13 +2215,53 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 tgTauOrd[rr] = baseOrd;
                 if constexpr (PRE_SEED) { tgPreIdx[rr] = preIdx; tgPreVal[rr] = preVal; }
-                const float tau = ink2_read_tau(baseOrd);
+                if constexpr (!SPEC_SEARCH) {
+                    const float tau = ink2_read_tau(baseOrd);
+                    uint lo_o = 0x007Fu, hi_o = 0xFF81u;
+                    while (lo_o < hi_o) {
+                        const uint mid = (lo_o + hi_o) >> 1;
+                        if (upper[ink2_ord_to_bf16(mid)] >= tau) hi_o = mid; else lo_o = mid + 1u;
+                    }
+                    tgMinHb[rr] = lo_o;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if constexpr (SPEC_SEARCH) {
+            // The same binary search, one simdgroup per live row, all rows at once: each round,
+            // lanes 0..30 take the nodes of the next five levels of the search tree (BFS order;
+            // the bits of lane + 1 below its leading 1 are the outcomes on the way, 0 = upper >=
+            // tau = left), each derives its node's range from those outcomes and reads its probe,
+            // then the actual path is walked through the probes by shuffle. Every probe on the
+            // path is the probe the serial loop reads, with the same range: same lo_o, same bits.
+            // Five dependent reads per round instead of one: 4 rounds instead of 16 reads per row.
+            if (int(sg) < lr) {
+                const int rr = int(sg);
+                const float tau = ink2_read_tau(tgTauOrd[rr]);
+                const uint node1 = lane + 1u, lv = 31u - clz(node1);
                 uint lo_o = 0x007Fu, hi_o = 0xFF81u;
                 while (lo_o < hi_o) {
-                    const uint mid = (lo_o + hi_o) >> 1;
-                    if (upper[ink2_ord_to_bf16(mid)] >= tau) hi_o = mid; else lo_o = mid + 1u;
+                    uint lo = lo_o, hi = hi_o;
+                    for (uint b = lv; b > 0u; b--) {
+                        if (lo < hi) {
+                            const uint mid = (lo + hi) >> 1;
+                            if (((node1 >> (b - 1u)) & 1u) == 0u) hi = mid; else lo = mid + 1u;
+                        }
+                    }
+                    uint pred = 0u;
+                    if (lane < 31u && lo < hi) {
+                        const uint mid = (lo + hi) >> 1;
+                        pred = (upper[ink2_ord_to_bf16(mid)] >= tau) ? 1u : 0u;
+                    }
+                    uint node = 0u;
+                    for (int level = 0; level < 5; level++) {
+                        if (lo_o >= hi_o) break;
+                        const uint p = simd_shuffle(pred, ushort(node));
+                        const uint mid = (lo_o + hi_o) >> 1;
+                        if (p != 0u) { hi_o = mid; node = 2u * node + 1u; } else { lo_o = mid + 1u; node = 2u * node + 2u; }
+                    }
                 }
-                tgMinHb[rr] = lo_o;
+                if (lane == 0u) tgMinHb[rr] = lo_o;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -3066,6 +3106,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }([codes8, scales8, bound8, hidden, norm, lowerEnvelope, upperEnvelope, list1, state, liveRows ?? Self.emptyI32, tau1])[1]
     }
 
+    /// `DARKBLOOM_INKLING2_TAU_SPEC_SEARCH` (default 1): `fused_exact_tau_compact` runs each live
+    /// row's threshold binary search on its own simdgroup, all rows at once, five tree levels per
+    /// dependent read (lanes probe the next five levels' nodes, the path is walked by shuffle)
+    /// instead of one thread per row reading sixteen probes in a chain inside the row loop. Same
+    /// probes on the path, same result: same bits. 0 = the record's serial search.
+    static let tauSpeculativeSearch =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAU_SPEC_SEARCH"] != "0"
+
     private func fusedExactTauCompact(
         _ hidden: MLXArray, norm: MLXArray, tauBits: MLXArray, hi4: MLXArray, state: MLXArray,
         preSeed: Bool, liveRows: MLXArray? = nil
@@ -3075,12 +3123,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let out = Self.launchCache.launch(
             LaunchKey(
                 kind: 13, a: r, b: columns, c: rows,
-                d: (tgCount << 5) | (sk << 2) | (hasLR ? 2 : 0) | (preSeed ? 1 : 0))
+                d: (tgCount << 5) | (sk << 2) | (hasLR ? 2 : 0) | (preSeed ? 1 : 0)
+                    | (Self.tauSpeculativeSearch ? 1 << 16 : 0))
         ) {
             Self.fusedExactTauCompactKernel.prepare(
                 template: [
                     ("T", DType.bfloat16), ("K", columns), ("N", rows), ("SK", sk),
                     ("TILEGROUPS", tgCount), ("HAS_LIVE_ROWS", hasLR), ("PRE_SEED", preSeed),
+                    ("SPEC_SEARCH", Self.tauSpeculativeSearch),
                 ],
                 grid: (tgCount * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[64], [rows]], outputDTypes: [.uint32, .uint32])
