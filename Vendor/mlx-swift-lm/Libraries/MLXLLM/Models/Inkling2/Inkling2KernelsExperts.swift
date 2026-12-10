@@ -299,6 +299,28 @@ extension Inkling2Kernels {
         const int pairs = items[int(threadgroup_position_in_grid.y) * 3 + 2];
         """
 
+    /// `plannedGroupPreamble` for `FOLD_NY` threadgroup rows over `2 * FOLD_NY` item slots:
+    /// threadgroup row `y` runs slot `y`, then slot `y + FOLD_NY`, each exactly as the record's
+    /// threadgroup of that slot would (an empty slot, `expert < 0`, is skipped). Both slots'
+    /// `expert` words are read up front. The body must have no `return`, barrier or threadgroup
+    /// memory, and close with `plannedGroupFoldSuffix`.
+    private static let plannedGroupFoldPreamble = """
+        const uint tid = thread_index_in_threadgroup;
+        const uint nt = threads_per_threadgroup.x;
+        const int ink2_y0 = int(threadgroup_position_in_grid.y);
+        const int ink2_e0 = items[ink2_y0 * 3];
+        const int ink2_e1 = items[(ink2_y0 + FOLD_NY) * 3];
+        for (int ink2_h = 0; ink2_h < 2; ink2_h++) {
+        const int ink2_slot = ink2_y0 + ink2_h * FOLD_NY;
+        const int expert = (ink2_h == 0) ? ink2_e0 : ink2_e1;
+        if (expert < 0) {
+            continue;
+        }
+        const auto ink2_list = order + items[ink2_slot * 3 + 1];
+        const int pairs = items[ink2_slot * 3 + 2];
+        """
+    private static let plannedGroupFoldSuffix = "\n}\n"
+
     /// One simdgroup's MMA product of a work item's tile with RB blocks of
     /// eight pair columns, guarded by `if constexpr (MAXRB ...)` so small row
     /// counts never compile or allocate registers for larger RB tiles.
@@ -671,6 +693,16 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MOE_R3_OPT", default: 4)
     @TaskLocal static var expertMoeR3OptOverride: Int? = nil
     static var expertMoeR3Opt: Int { expertMoeR3OptOverride ?? expertMoeR3OptEnv }
+    /// `0-ULP` decode MoE planned grouped gate/up (sc5 / mxsc3, verify windows of 2..4 rows) on
+    /// `slots / 2` threadgroup rows, each taking work items `y` and `y + slots / 2`: the record
+    /// starts one threadgroup row per item slot, and the slots past the step's distinct experts
+    /// (`expert < 0`) start, read `items` and return. Each item runs the record's body unchanged
+    /// (same lanes, same chains, same output address); only the hosting threadgroup changes.
+    /// (`DARKBLOOM_INKLING2_MOE_UP_FOLD`, default `1` = ON; set `0` for A/B).
+    nonisolated(unsafe) static var expertMoeUpFoldEnv = expertGroupKnob(
+        "DARKBLOOM_INKLING2_MOE_UP_FOLD", default: 1)
+    @TaskLocal static var expertMoeUpFoldOverride: Int? = nil
+    static var expertMoeUpFold: Bool { (expertMoeUpFoldOverride ?? expertMoeUpFoldEnv) != 0 }
 
     /// Values the grouped GEMVs' row and pair knobs take: gate/up rows per
     /// lane, the tile threshold (at most a work item's pairs), and the step
@@ -694,6 +726,7 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF": 0 ... 1,
         "DARKBLOOM_INKLING2_MOE_R2_OPT": 0 ... 7,
         "DARKBLOOM_INKLING2_MOE_R3_OPT": 0 ... 15,
+        "DARKBLOOM_INKLING2_MOE_UP_FOLD": 0 ... 1,
     ]
 
     /// The knob `name` from `environment`, or `fallback` when it is unset,
@@ -2886,12 +2919,8 @@ inline void ink2e_mxp6_dot_r1(
         source: plannedGroupPreamble + downGroupBlocksBody,
         header: expertsGemvHeader)
 
-    /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
-    private static let plannedGateUpGroupBlocksSc5Kernel = rowLimitedKernel(
-        name: "inkling2_experts_gate_up_group_blocks_sc5",
-        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
-        outputNames: ["out"],
-        source: plannedGroupPreamble + """
+    /// The body of `plannedGateUpGroupBlocksSc5Kernel` (after `plannedGroupPreamble`).
+    private static let plannedGateUpGroupBlocksSc5Body = """
 
             const int sub = int(tid) % SK;
             const int local = int(tid) / SK;
@@ -2935,7 +2964,22 @@ inline void ink2e_mxp6_dot_r1(
                     }
                 }
             }
-            """,
+            """
+
+    /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
+    private static let plannedGateUpGroupBlocksSc5Kernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_group_blocks_sc5",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
+        outputNames: ["out"],
+        source: plannedGroupPreamble + plannedGateUpGroupBlocksSc5Body,
+        header: expertsGemvHeader)
+
+    /// `plannedGateUpGroupBlocksSc5Kernel` on `FOLD_NY` threadgroup rows (`expertMoeUpFold`).
+    private static let plannedGateUpGroupBlocksSc5FoldKernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_group_blocks_sc5_fold",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
+        outputNames: ["out"],
+        source: plannedGroupFoldPreamble + plannedGateUpGroupBlocksSc5Body + plannedGroupFoldSuffix,
         header: expertsGemvHeader)
 
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
@@ -3101,12 +3145,7 @@ inline void ink2e_mxp6_dot_r1(
     static let fusedDownPostEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST"] != "0"
 
-    /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
-    private static let plannedGateUpGroupBlocksMxSc3Kernel = rowLimitedKernel(
-        name: "inkling2_experts_gate_up_group_blocks_mxsc3",
-        inputNames: ["x", "items", "order", "w", "sc3", "sc", "caps"],
-        outputNames: ["out"],
-        source: plannedGroupPreamble + """
+    private static let plannedGateUpGroupBlocksMxSc3Body = """
 
 const int sub = int(tid) % SK, local = int(tid) / SK, hsel = local % 2, perTile = int(nt) / SK / 2;
 const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
@@ -3137,7 +3176,22 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         }
     }
 }
-""",
+"""
+
+    /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
+    private static let plannedGateUpGroupBlocksMxSc3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_group_blocks_mxsc3",
+        inputNames: ["x", "items", "order", "w", "sc3", "sc", "caps"],
+        outputNames: ["out"],
+        source: plannedGroupPreamble + plannedGateUpGroupBlocksMxSc3Body,
+        header: expertsGemvHeader)
+
+    /// `plannedGateUpGroupBlocksMxSc3Kernel` on `FOLD_NY` threadgroup rows (`expertMoeUpFold`).
+    private static let plannedGateUpGroupBlocksMxSc3FoldKernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_group_blocks_mxsc3_fold",
+        inputNames: ["x", "items", "order", "w", "sc3", "sc", "caps"],
+        outputNames: ["out"],
+        source: plannedGroupFoldPreamble + plannedGateUpGroupBlocksMxSc3Body + plannedGroupFoldSuffix,
         header: expertsGemvHeader)
 
     /// MXFP8 planned grouped down using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
@@ -3849,8 +3903,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
+                let upFold = expertMoeUpFold && p6 == nil && rows <= 4 && slots >= 2 && slots % 2 == 0
                 let upKey = LaunchKey(
-                    kernel: (p6 != nil ? 88 : (isMx ? 80 : 78)) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                    kernel: (p6 != nil ? 88 : (isMx ? 80 : 78)) + flags + (upFold ? 20_000_000 : 0), dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0),
@@ -3861,9 +3916,12 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                          ("ACT_TABLE", actTable)]
                         + (isMx ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
-                    let kern = p6 != nil ? plannedGateUpGroupBlocksMxP6Kernel : (isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel)
-                    return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
+                    let foldArgs: [(String, any KernelTemplateArg)] = upFold ? [("FOLD_NY", slots / 2)] : []
+                    let kern = p6 != nil ? plannedGateUpGroupBlocksMxP6Kernel
+                        : isMx ? (upFold ? plannedGateUpGroupBlocksMxSc3FoldKernel : plannedGateUpGroupBlocksMxSc3Kernel)
+                        : (upFold ? plannedGateUpGroupBlocksSc5FoldKernel : plannedGateUpGroupBlocksSc5Kernel)
+                    return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra + foldArgs,
+                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, upFold ? slots / 2 : slots, 1),
                         threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let pIn = expertRoutingInputs(
