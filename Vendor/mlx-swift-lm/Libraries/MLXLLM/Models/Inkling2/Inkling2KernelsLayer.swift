@@ -1979,36 +1979,13 @@ for (int r = 0; r < ROWS; r++) {
         const uint m0 = tid < E ? atomic_load_explicit(&mlo[tid], memory_order_relaxed) : 0u;
         const uint m1 = (PAIRS > 32 && tid < E) ? atomic_load_explicit(&mhi[tid], memory_order_relaxed) : 0u;
         const int cnt = int(popcount(m0)) + (PAIRS > 32 ? int(popcount(m1)) : 0);
-        const int p_ex = simd_prefix_exclusive_sum(cnt);
-        int p_off = p_ex, i_off = 0, nitems = 0;
-        if constexpr (DESC_ITEMS) {
-            const int bkt = (cnt >= 4) ? 0 : (cnt == 3 ? 1 : (cnt == 2 ? 2 : 3));
-            const uint bmask = (tid < E && cnt > 0) ? (1u << uint(bkt * 8)) : 0u;
-            const uint bex = simd_prefix_exclusive_sum(bmask);
-            if (sgi < 4 && lane == 31) { sgp[sgi] = p_ex + cnt; sgi_cnt[sgi] = int(bex + bmask); }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint bprev = 0u, btot = 0u;
-            #pragma unroll
-            for (int s = 0; s < 4; s++) {
-                p_off += (s < sgi) ? sgp[s] : 0;
-                const uint sv = uint(sgi_cnt[s]);
-                bprev += (s < sgi) ? sv : 0u;
-                btot += sv;
-            }
-            const uint c0 = btot & 0xFFu, c1 = (btot >> 8) & 0xFFu;
-            const uint c2 = (btot >> 16) & 0xFFu, c3 = (btot >> 24) & 0xFFu;
-            nitems = int(c0 + c1 + c2 + c3);
-            const uint bbase = (bkt == 0) ? 0u : (bkt == 1 ? c0 : (bkt == 2 ? (c0 + c1) : (c0 + c1 + c2)));
-            i_off = int(bbase + (((bprev + bex) >> uint(bkt * 8)) & 0xFFu));
-        } else {
-            const int act = cnt > 0 ? 1 : 0;
-            const int i_ex = simd_prefix_exclusive_sum(act);
-            if (sgi < 4 && lane == 31) { sgp[sgi] = p_ex + cnt; sgi_cnt[sgi] = i_ex + act; }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            i_off = i_ex;
-            #pragma unroll
-            for (int s = 0; s < 4; s++) { p_off += (s < sgi) ? sgp[s] : 0; i_off += (s < sgi) ? sgi_cnt[s] : 0; nitems += sgi_cnt[s]; }
-        }
+        const int act = cnt > 0 ? 1 : 0;
+        const int p_ex = simd_prefix_exclusive_sum(cnt), i_ex = simd_prefix_exclusive_sum(act);
+        if (sgi < 4 && lane == 31) { sgp[sgi] = p_ex + cnt; sgi_cnt[sgi] = i_ex + act; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int p_off = p_ex, i_off = i_ex, nitems = 0;
+        #pragma unroll
+        for (int s = 0; s < 4; s++) { p_off += (s < sgi) ? sgp[s] : 0; i_off += (s < sgi) ? sgi_cnt[s] : 0; nitems += sgi_cnt[s]; }
         if (tid < E && cnt > 0) {
             items[i_off * 3 + 0] = tid; items[i_off * 3 + 1] = p_off; items[i_off * 3 + 2] = cnt;
             int at = p_off;
@@ -3129,17 +3106,15 @@ extension Inkling2Kernels {
         guard nq == 0 || nq == 1 else { return nil }
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
-        let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
-        key.d = slot + (descItems ? 4 : 0)
+        key.d = slot
         key.e = experts + 1000 * opg
         let launch = launchCache.launch(key) {
             mixGivenNormRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3183,11 +3158,10 @@ extension Inkling2Kernels {
         guard nq == 0 || nq == 1 else { return nil }
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
-        let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
-            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0)
+            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot
         key.e = ks + 100 * experts + 100_000 * opg
         let launch = launchCache.launch(key) {
             mixConvNormRouterKernel.prepare(
@@ -3196,7 +3170,6 @@ extension Inkling2Kernels {
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
                     ("BOUNDARY", convolved.boundary), ("CAP", capture),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3264,17 +3237,15 @@ extension Inkling2Kernels {
         }([down, hg, messages] + fg + [lrScalar])[0]
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
-        let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot + (descItems ? 4 : 0)
+        rkey.d = slot
         rkey.e = opg
         let launch = launchCache.launch(rkey) {
             gateTailScaleRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
