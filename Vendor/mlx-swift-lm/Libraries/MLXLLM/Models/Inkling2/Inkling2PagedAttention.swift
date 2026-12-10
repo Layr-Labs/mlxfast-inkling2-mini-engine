@@ -62,11 +62,11 @@ public enum Inkling2PagedAttention {
     public static var fusedAttnPrepActive: Bool { fusedAttnPrepOverride ?? fusedAttnPrepEnabled }
 
     /// Coalesced `uint4` K/Q in-warp transpose for `fused8Body`/`fused8PrepBody`/`split8Core`
-    /// (`DARKBLOOM_INKLING2_FUSED8_U4_OPT`, default `1` = K/Q `uint4` ON; set `0` for A/B).
+    /// (`DARKBLOOM_INKLING2_FUSED8_U4_OPT`, default `0` = OFF (decode-side, not taken in U30); set `0` for A/B).
     nonisolated(unsafe) public static var fused8U4Opt: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED8_U4_OPT"],
             let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-        else { return 1 }
+        else { return 0 }
         return v
     }()
 

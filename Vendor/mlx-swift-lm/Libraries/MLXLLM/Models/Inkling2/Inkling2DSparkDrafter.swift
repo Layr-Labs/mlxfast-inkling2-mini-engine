@@ -157,7 +157,6 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         self.target = target
         let rowSkipParameters: MLXArray?
         if Inkling2RowSkip.enabled {
-            let siblingActive = Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
             let values: [Float] = [
                 model.configuration.finalLogitSoftcapping,
                 Inkling2RowSkip.threshold1, Inkling2RowSkip.threshold2,
@@ -165,9 +164,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 Inkling2RowSkip.marginal1, Inkling2RowSkip.marginal2,
                 Inkling2RowSkip.marginal3, Inkling2RowSkip.marginal4,
                 Inkling2RowSkip.tailAlpha,
-                siblingActive ? Inkling2SiblingVerify.minSecondProb : 2.0,
-                siblingActive ? Inkling2SiblingVerify.upgradeThreshold : 2.0,
-                siblingActive ? Inkling2SiblingVerify.p1ForkGate : 0.0,
+                (Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive)
+                    ? Inkling2SiblingVerify.minSecondProb : 2.0,
+                (Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive)
+                    ? Inkling2SiblingVerify.upgradeThreshold : 2.0,
             ]
             let params = MLXArray(values)
             eval(params)
