@@ -45,18 +45,27 @@ enum Inkling2PrefillGEMM {
     struct FastConfig: Hashable, Sendable {
         let name: String
         let bm: Int; let bn: Int; let bk: Int; let wm: Int; let wn: Int; let swizMax: Int
+        let useTin: Bool
         var threads: Int { 32 * wm * wn }
     }
 
     private static let pp64x128 = FastConfig(
-        name: "pp_64x128_2x4", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 2)
+        name: "pp_64x128_2x4", bm: 64, bn: 128, bk: 32, wm: 2, wn: 4, swizMax: 2, useTin: false)
     private static let pp64x64 = FastConfig(
-        name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
+        name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3, useTin: false)
     private static let pp32x128 = FastConfig(
-        name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3)
+        name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3, useTin: false)
+    private static let tin64x64 = FastConfig(
+        name: "tin_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3, useTin: true)
 
-    /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
-    static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
+    /// Proven zero-spill barrier-free NAX configs (`pp_32x128_1x4` + `tin_64x64_2x2`).
+    static let fastCandidates: [FastConfig] = [pp32x128, tin64x64, pp64x64, pp64x128]
+
+    private static let tinEnabled = envFlag("DARKBLOOM_INKLING2_PREFILL_TIN")
+
+    private static func prefersTin(n: Int) -> Bool {
+        tinEnabled && n >= 64 && n <= 3072 && n % 64 == 0
+    }
 
     private static let envFastConfig: (forced: Bool, config: FastConfig?) = {
         let env = ProcessInfo.processInfo.environment
@@ -102,6 +111,16 @@ enum Inkling2PrefillGEMM {
         ) {
             let span = 1 << swiz
             let gx = (tilesN * span) * config.threads, gy = (tilesM + span - 1) / span
+            if config.useTin {
+                return tinFastKernel.prepare(
+                    template: [
+                        ("T", xFlat.dtype), ("N", n), ("K", k), ("BK", config.bk), ("SWIZ", swiz),
+                        ("WM", config.wm), ("WN", config.wn),
+                        ("ALIGN_M", m % config.bm == 0), ("ALIGN_N", n % config.bn == 0),
+                    ],
+                    grid: (gx, gy, 1), threadGroup: (config.threads, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
+            }
             return ppFastKernel.prepare(
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
@@ -116,48 +135,64 @@ enum Inkling2PrefillGEMM {
 
     /// Deterministic pinned selection with one-shot 0-ULP parity guard + pipeline warm per shape.
     private final class FastResolver: @unchecked Sendable {
-        struct ShapeKey: Hashable { let n: Int; let k: Int; let dtype: DType }
+        struct ShapeKey: Hashable { let n: Int; let k: Int; let dtype: DType; let compact: Bool }
         private let lock = NSLock()
         private var cache: [ShapeKey: FastConfig?] = [:]
-
         func resolve(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
-            let key = ShapeKey(n: w.dim(0), k: w.dim(1), dtype: dtype)
+            let n = w.dim(0), k = w.dim(1)
+            let wantTin = !Inkling2PrefillGEMM.envFastConfig.forced
+                && m % 32 == 0 && Inkling2PrefillGEMM.prefersTin(n: n)
+            let key = ShapeKey(n: n, k: k, dtype: dtype, compact: wantTin)
             if let hit = lock.withLock({ cache[key] }) { return hit }
-            let chosen = verifyAndWarm(m: m, weight: w, dtype: dtype)
+            let chosen = verifyAndWarm(m: m, weight: w, dtype: dtype, wantTin: wantTin)
             return lock.withLock {
                 if let existing = cache[key] { return existing }
                 cache[key] = chosen; return chosen
             }
         }
 
-        private func verifyAndWarm(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
+        private func verifyAndWarm(m: Int, weight w: MLXArray, dtype: DType, wantTin: Bool) -> FastConfig? {
             let n = w.dim(0), k = w.dim(1), max512 = max(512, n)
             let benchM = (k < 3 * max512) ? 512 : m
-            let candidate: FastConfig? = Inkling2PrefillGEMM.envFastConfig.forced
-                ? Inkling2PrefillGEMM.envFastConfig.config
-                : Inkling2PrefillGEMM.pp32x128
-            guard let cfg = candidate, k % cfg.bk == 0 else { return nil }
+            let candidates: [FastConfig]
+            if Inkling2PrefillGEMM.envFastConfig.forced {
+                guard let forced = Inkling2PrefillGEMM.envFastConfig.config else { return nil }
+                candidates = [forced]
+            } else {
+                candidates = wantTin ? [Inkling2PrefillGEMM.tin64x64, Inkling2PrefillGEMM.pp32x128]
+                    : [Inkling2PrefillGEMM.pp32x128]
+            }
             let xSynth = sin((MLXArray(0 ..< (benchM * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
                 .asType(dtype).reshaped(benchM, k)
             eval(xSynth, w)
-            let out = Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: cfg)
-            let ok: Bool
-            if Inkling2PrefillGEMM.envFastConfig.forced {
-                eval(out); ok = true
-            } else {
-                let maxBM = max(benchM, n)
-                // Batch=2 bypasses MLX's batch_size==1 split-K heuristic so parity verifies exact linear-K NAX.
-                let ref = (maxBM <= 1024 && k > 2 * maxBM)
-                    ? MLX.matmul(stacked([xSynth, xSynth], axis: 0), w.T)[0]
-                    : MLX.matmul(xSynth, w.T)
-                eval(out, ref)
-                ok = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
-            }
-            if Inkling2PrefillGEMM.logEnabled {
-                fputs("[prefill-gemm] \(benchM)x\(n)x\(k) pinned=\(ok ? cfg.name : "mlx") parity=\(ok ? "ok" : "fallback")\n", stderr)
+            var ref: MLXArray? = nil
+            var chosen: FastConfig? = nil
+            for cfg in candidates {
+                guard k % cfg.bk == 0 else { continue }
+                let out = Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: cfg)
+                let ok: Bool
+                if Inkling2PrefillGEMM.envFastConfig.forced {
+                    eval(out); ok = true
+                } else {
+                    if ref == nil {
+                        let maxBM = max(benchM, n)
+                        // Batch=2 bypasses MLX's batch_size==1 split-K heuristic so parity verifies exact linear-K NAX.
+                        let r = (maxBM <= 1024 && k > 2 * maxBM)
+                            ? MLX.matmul(stacked([xSynth, xSynth], axis: 0), w.T)[0]
+                            : MLX.matmul(xSynth, w.T)
+                        eval(out, r); ref = r
+                    } else {
+                        eval(out)
+                    }
+                    ok = (out.view(dtype: .uint16) .== ref!.view(dtype: .uint16)).all().item(Bool.self)
+                }
+                if Inkling2PrefillGEMM.logEnabled {
+                    fputs("[prefill-gemm] \(benchM)x\(n)x\(k) try=\(cfg.name) parity=\(ok ? "ok" : "fallback")\n", stderr)
+                }
+                if ok { chosen = cfg; break }
             }
             Memory.clearCache()
-            return ok ? cfg : nil
+            return chosen
         }
     }
 
@@ -268,6 +303,63 @@ enum Inkling2PrefillGEMM {
         }
     }
     private static let splitResolver = SplitResolver()
+
+    private static let tinFastKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_tin64x64",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32, c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
+if (r0 >= M || c0 >= N) return;
+const int rm = ALIGN_M ? 32 : min(32, M - r0);
+const int cn = ALIGN_N ? 32 : min(32, N - c0);
+metal::tensor<device T, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tA(
+    const_cast<device T*>(x + size_t(r0) * K),
+    metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, rm));
+metal::tensor<device T, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tB(
+    const_cast<device T*>(w + size_t(c0) * K),
+    metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, cn));
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    32, 32, BK, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+auto sA0 = tA.template slice<BK, 32>(0, 0);
+auto sB0 = tB.template slice<BK, 32>(0, 0);
+auto cT = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(sA0)>, metal::remove_addrspace_t<decltype(sB0)>, float>();
+_Pragma("clang loop unroll(full)")
+for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < K; k0 += BK) {
+    auto sA = tA.template slice<BK, 32>(k0, 0);
+    auto sB = tB.template slice<BK, 32>(k0, 0);
+    op.run(sA, sB, cT);
+}
+if (ALIGN_N && (N % 4 == 0) && (ALIGN_M || (r0 + 32 <= M))) {
+    _Pragma("clang loop unroll(full)")
+    for (ushort i = 0; i < cT.get_capacity(); i += 4) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            vec<T, 4> v = vec<T, 4>(
+                static_cast<T>(cT[i]), static_cast<T>(cT[i + 1]),
+                static_cast<T>(cT[i + 2]), static_cast<T>(cT[i + 3]));
+            *(device vec<T, 4>*)(y + size_t(r0 + int(idx[1])) * N + c0 + int(idx[0])) = v;
+        }
+    }
+} else {
+    _Pragma("clang loop unroll(full)")
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            const int rr = r0 + int(idx[1]), cc = c0 + int(idx[0]);
+            if (rr < M && cc < N) y[size_t(rr) * N + cc] = static_cast<T>(cT[i]);
+        }
+    }
+}
+"""#,
+        header: header, ensureRowContiguous: true)
 
     private static let ppSplitKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_splitk",
