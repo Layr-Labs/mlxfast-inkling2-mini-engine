@@ -234,7 +234,7 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
-            let extK = Self.mtpLookupExtendK
+            let extK = Self.mtpLookupExtendK ?? mtp.longCopyDepth
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
@@ -256,6 +256,7 @@ extension EngineLoopV2 {
                         start: rec.numComputedTokens, count: 1 + extK)) ?? true,
                 let proposal = Self.mtpPromptLookup(
                     rec.tokens, carry: carry.token, minK: depth, maxK: extK,
+                    extendMinN: mtp.longCopyDepth > 0 ? max(12, Self.mtpLookupExtendMinN) : Self.mtpLookupExtendMinN,
                     requestID: rec.id.raw)
             {
                 mtp.storePlannedLookup(
