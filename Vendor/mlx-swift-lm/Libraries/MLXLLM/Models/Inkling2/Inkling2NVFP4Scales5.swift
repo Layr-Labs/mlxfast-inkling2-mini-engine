@@ -11,7 +11,25 @@ import MLX
 
 enum Inkling2ExpertWeightTiles {
     static let downEnabled = enabled("DOWN", default: true)
-    static let upEnabled = enabled("UP", default: false)
+    static let tileUpEnabled = enabled("UP", default: false)
+    /// `0-ULP` NVFP4 `BITREV_PACK` (`DARKBLOOM_INKLING2_DEC_BITREV=0|1|2`, default `2`):
+    /// - `0`: off (raw NVFP4 words).
+    /// - `1`: bitrev-pack both `gateUp` (row-major unless `EXPERT_WTILE_UP=1`, auto `slcTouch` via `upEnabled`)
+    ///        and `down` (folded into `WTILE_DOWN` for `0 B` extra RAM).
+    /// - `2`: bitrev-pack `down` only (`0 B` extra wired RAM).
+    static let bitrevMode: Int = {
+        guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEC_BITREV"] ?? ""),
+            (0 ... 2).contains(v)
+        else { return 2 }
+        return v
+    }()
+    static var upEnabled: Bool { tileUpEnabled || bitrevMode == 1 }
+
+    struct WeightEntry {
+        let packed: MLXArray
+        let isTiled: Bool
+        let isBitrev: Bool
+    }
 
     private static func enabled(_ projection: String, default fallback: Bool) -> Bool {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_WTILE_" + projection]?.lowercased()
@@ -23,6 +41,8 @@ enum Inkling2ExpertWeightTiles {
         weak var owner: MLXArray?
         let source: MLXArray  // Retains the descriptor while its identity is a cache key.
         let packed: MLXArray
+        let isTiled: Bool
+        let isBitrev: Bool
     }
 
     private static let lock = NSLock()
@@ -41,10 +61,18 @@ enum Inkling2ExpertWeightTiles {
         return lock.withLock { entries[id]?.packed }
     }
 
+    static func lookupEntry(_ weight: MLXArray) -> WeightEntry? {
+        guard let id = identity(weight) else { return nil }
+        return lock.withLock {
+            entries[id].map { WeightEntry(packed: $0.packed, isTiled: $0.isTiled, isBitrev: $0.isBitrev) }
+        }
+    }
+
     @discardableResult
-    static func warm(_ weight: MLXArray) -> MLXArray? {
-        guard Device.defaultDevice().deviceType == .gpu, weight.dtype == .uint32,
-            weight.ndim == 3, weight.dim(0) > 0, weight.dim(1) > 0, weight.dim(1) % 4 == 0,
+    static func warm(_ weight: MLXArray, tiled: Bool = true, bitrev: Bool = false) -> MLXArray? {
+        guard tiled || bitrev,
+            Device.defaultDevice().deviceType == .gpu, weight.dtype == .uint32,
+            weight.ndim == 3, weight.dim(0) > 0, weight.dim(1) > 0, (!tiled || weight.dim(1) % 4 == 0),
             weight.dim(2) > 0, weight.dim(2) % 4 == 0, weight.size / 4 <= Int(Int32.max)
         else { return nil }
 
@@ -55,10 +83,13 @@ enum Inkling2ExpertWeightTiles {
             entries = entries.filter { key, entry in
                 entry.owner != nil && (entry.owner !== weight || key == id)
             }
-            if let hit = entries[id] { return hit.packed }
+            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev {
+                return hit.packed
+            }
 
             let template: [(String, any KernelTemplateArg)] = [
                 ("SB", source.dim(2) / 4), ("COUNT", source.size / 4),
+                ("TILED", tiled), ("BITREV", bitrev),
             ]
             let grid = (source.size / 4, 1, 1)
             let packed = packKernel(
@@ -68,28 +99,43 @@ enum Inkling2ExpertWeightTiles {
                 [source, packed], template: template, grid: grid, threadGroup: (256, 1, 1),
                 outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
             guard errors.item(UInt32.self) == 0 else { return nil }
-            entries[id] = Entry(owner: weight, source: source, packed: packed)
+            entries[id] = Entry(
+                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev)
             return packed
         }
     }
 
     // A tile stores four rows, in 8-vector groups followed by a compact tail.
+    // When BITREV is enabled, each uint32 word (8 E2M1 nibbles) is bijectively bitrev-packed
+    // via E(t) | reverse_bits(E(t >> 4)) using reverse_bits(0x8E8E8E8Eu) == ~0x8E8E8E8Eu.
     private static let packKernel = MLXFast.metalKernel(
         name: "inkling2_expert_wtile_pack", inputNames: ["raw"], outputNames: ["packed"],
         source: """
             const uint i = thread_position_in_grid.x;
             if (i >= COUNT) return;
-            constexpr uint FULL = SB / 8 * 32;
-            const uint tile = i / (4 * SB), offset = i % (4 * SB);
-            uint row = (offset % 32) / 8;
-            uint s = (offset / 32) * 8 + offset % 8;
-            if constexpr (SB % 8 != 0) {
-                if (offset >= FULL) {
-                    row = (offset - FULL) / (SB % 8);
-                    s = SB / 8 * 8 + (offset - FULL) % (SB % 8);
+            uint4 v;
+            if constexpr (TILED) {
+                constexpr uint FULL = SB / 8 * 32;
+                const uint tile = i / (4 * SB), offset = i % (4 * SB);
+                uint row = (offset % 32) / 8;
+                uint s = (offset / 32) * 8 + offset % 8;
+                if constexpr (SB % 8 != 0) {
+                    if (offset >= FULL) {
+                        row = (offset - FULL) / (SB % 8);
+                        s = SB / 8 * 8 + (offset - FULL) % (SB % 8);
+                    }
                 }
+                v = ((const device uint4*)raw)[(tile * 4 + row) * SB + s];
+            } else {
+                v = ((const device uint4*)raw)[i];
             }
-            ((device uint4*)packed)[i] = ((const device uint4*)raw)[(tile * 4 + row) * SB + s];
+            if constexpr (BITREV) {
+                const uint4 e_lo = ((v & 0x07070707u) << 1u) | ((v & 0x08080808u) << 4u);
+                const uint4 hi = v >> 4u;
+                const uint4 e_hi = ((hi & 0x07070707u) << 1u) | ((hi & 0x08080808u) << 4u);
+                v = e_lo | metal::reverse_bits(e_hi);
+            }
+            ((device uint4*)packed)[i] = v;
             """)
 
     private static let verifyKernel = MLXFast.metalKernel(
@@ -97,10 +143,21 @@ enum Inkling2ExpertWeightTiles {
         source: """
             const uint i = thread_position_in_grid.x;
             if (i >= COUNT) return;
-            const uint row = i / SB, s = i % SB;
-            const uint step = s / 8, width = min(8u, uint(SB) - step * 8);
-            const uint offset = (row / 4) * (4 * SB) + step * 32 + (row % 4) * width + s % 8;
-            if (any(((const device uint4*)raw)[i] != ((const device uint4*)packed)[offset])) {
+            uint offset = i;
+            if constexpr (TILED) {
+                const uint row = i / SB, s = i % SB;
+                const uint step = s / 8, width = min(8u, uint(SB) - step * 8);
+                offset = (row / 4) * (4 * SB) + step * 32 + (row % 4) * width + s % 8;
+            }
+            uint4 got = ((const device uint4*)packed)[offset];
+            if constexpr (BITREV) {
+                const uint4 u = got & 0x8e8e8e8eu;
+                const uint4 v = metal::reverse_bits(got) & 0x8e8e8e8eu;
+                const uint4 lo = ((u >> 1u) & 0x07070707u) | ((u >> 4u) & 0x08080808u);
+                const uint4 hi = ((v >> 1u) & 0x07070707u) | ((v >> 4u) & 0x08080808u);
+                got = lo | (hi << 4u);
+            }
+            if (any(((const device uint4*)raw)[i] != got)) {
                 atomic_fetch_or_explicit((device atomic_uint*)errors, 1u, memory_order_relaxed);
             }
             """)
@@ -208,15 +265,24 @@ enum Inkling2NVFP4Scales5 {
         var builtCount = 0
         var totalRaw = 0
         var totalPack = 0
-        let tileUp = Inkling2ExpertWeightTiles.upEnabled
+        let tileUp = Inkling2ExpertWeightTiles.tileUpEnabled
         let tileDown = Inkling2ExpertWeightTiles.downEnabled
+        let bitrevUp = Inkling2ExpertWeightTiles.bitrevMode == 1
+        let bitrevDown = Inkling2ExpertWeightTiles.bitrevMode >= 1
+        var bitrevCount = 0
         for (li, layer) in model.model.layers.enumerated() {
             for (bi, bank) in [layer.mlp.experts.gateUp, layer.mlp.experts.down].enumerated() {
                 guard let q = bank as? Inkling2QuantizedExpertBank,
                     (q.format == .nvfp4 && enabled) || (q.format == .mxfp8 && mxSc3Enabled)
                 else { continue }
-                if q.format == .nvfp4, bi == 0 ? tileUp : tileDown {
-                    Inkling2ExpertWeightTiles.warm(q.weight)
+                if q.format == .nvfp4 {
+                    let doTile = bi == 0 ? tileUp : tileDown
+                    let doBitrev = bi == 0 ? bitrevUp : bitrevDown
+                    if doTile || doBitrev {
+                        if Inkling2ExpertWeightTiles.warm(q.weight, tiled: doTile, bitrev: doBitrev) != nil, doBitrev {
+                            bitrevCount += 1
+                        }
+                    }
                 }
                 let sc = q.scales.sharingArray()
                 guard let id = scaleIdentity(sc) else { continue }
@@ -241,19 +307,20 @@ enum Inkling2NVFP4Scales5 {
                     FileHandle.standardError.write(Data(msg.utf8))
                 }
             }
-            if li % 4 == 3, tileUp || tileDown {
+            if li % 4 == 3, tileUp || tileDown || bitrevUp || bitrevDown {
                 Memory.clearCache()
             }
         }
         Memory.clearCache()
         if builtCount > 0 {
             Inkling2MoEPrefill.warm(model)
+            Inkling2PrefillGEMM.warmGate3(model)
         }
         if logEnabled {
             let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-            let msg = String(format: "[ExpertSc] warmed %d banks %.1f->%.1f MB (%.1f%%) in %.1f ms\n",
+            let msg = String(format: "[ExpertSc] warmed %d banks %.1f->%.1f MB (%.1f%%) bitrev=%d in %.1f ms\n",
                 builtCount, Double(totalRaw) / 1e6, Double(totalPack) / 1e6,
-                totalRaw > 0 ? Double(totalPack) * 100.0 / Double(totalRaw) : 0.0, ms)
+                totalRaw > 0 ? Double(totalPack) * 100.0 / Double(totalRaw) : 0.0, bitrevCount, ms)
             FileHandle.standardError.write(Data(msg.utf8))
         }
     }

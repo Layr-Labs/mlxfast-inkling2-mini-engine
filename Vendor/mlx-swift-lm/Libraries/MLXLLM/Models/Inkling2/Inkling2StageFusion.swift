@@ -58,6 +58,13 @@ enum Inkling2StageFusion {
         return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }()
     static var rmsNormSimds18: Bool { rmsNormSimds18Enabled || !Inkling2PrefillStep.active }
+    /// `DARKBLOOM_INKLING2_MG_REINDEX=0` disables reindexed `makeFactoredStagedBody` threadgroup tiles
+    /// (`sg[k8][row]` and `swf/swg[k8][j][tx]`; same footprint & `uint4` loads, 0-ULP, default ON).
+    static let mgReindexEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MG_REINDEX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     /// `DARKBLOOM_INKLING2_MSGGATE_QFAST=0` disables `q = tgid.x % 3` in `msggate_fact3`
     /// so the 3 gates share `(h, s0, s1)` in L2 (default ON when `DARKBLOOM_INKLING2_D7_5 != 0`, 0-ULP).
     static let msgGateQFastEnabled: Bool = {
@@ -1118,7 +1125,7 @@ else { device Y* yp=y+base+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3
 """#,
         ensureRowContiguous: true)
 
-    private static func makeFactoredStagedBody(threeGates: Bool) -> String {
+    private static func makeFactoredStagedBody(threeGates: Bool, reindex: Bool = false) -> String {
         let sel = threeGates ? """
 const int M=g0_shape[0], gx=int(threadgroup_position_in_grid.x);
 const int q=QFAST?(gx%3):int(threadgroup_position_in_grid.z), nblk=QFAST?(gx/3):gx;
@@ -1132,6 +1139,18 @@ const device bfloat *gq=g, *wfp=wf, *wgp=wg;
 device float *tp=tmp;
 const size_t hrow_stride=size_t(C), hq_off=0;
 """
+        let stageSg = reindex
+            ? "for (int e=tid; e<BM*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, gm=m0+r; sg[k8*BM+r]=gm<M?*(const device uint4*)(gq+size_t(gm)*K+(k8<<3)):uint4(0); }"
+            : "for (int e=tid; e<BM*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, gm=m0+r; sg[r*K8+k8]=gm<M?*(const device uint4*)(gq+size_t(gm)*K+(k8<<3)):uint4(0); }"
+        let stageW = reindex
+            ? "for (int e=tid; e<BN*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, col=n0+r, dst=(k8*RN+(r&1))*TX+(r>>1); swf[dst]=col<C?*(const device uint4*)(wfp+size_t(col)*K+(k8<<3)):uint4(0); swg[dst]=col<C?*(const device uint4*)(wgp+size_t(col)*K+(k8<<3)):uint4(0); }"
+            : "for (int e=tid; e<BN*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, col=n0+r; swf[k8*BN+r]=col<C?*(const device uint4*)(wfp+size_t(col)*K+(k8<<3)):uint4(0); swg[k8*BN+r]=col<C?*(const device uint4*)(wgp+size_t(col)*K+(k8<<3)):uint4(0); }"
+        let loadW = reindex
+            ? "const uint4 fu=swf[(k8*RN+j)*TX+tx], gu=swg[(k8*RN+j)*TX+tx];"
+            : "const uint4 fu=swf[k8*BN+tx*RN+j], gu=swg[k8*BN+tx*RN+j];"
+        let loadSg = reindex
+            ? "const uint4 xu=sg[k8*BM+ty*RM+i];"
+            : "const uint4 xu=sg[(ty*RM+i)*K8+k8];"
         return """
 #pragma clang fp contract(off)
 constexpr int K=64, K8=8, BM=64, BN=32, RM=4, RN=2, TX=16, NT=256;
@@ -1139,8 +1158,8 @@ constexpr int K=64, K8=8, BM=64, BN=32, RM=4, RN=2, TX=16, NT=256;
 const int tx=int(thread_position_in_threadgroup.x), ty=int(thread_position_in_threadgroup.y);
 const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=nblk*BN, gn0=n0+tx*RN;
 threadgroup uint4 sg[BM*K8], swf[K8*BN], swg[K8*BN];
-for (int e=tid; e<BM*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, gm=m0+r; sg[r*K8+k8]=gm<M?*(const device uint4*)(gq+size_t(gm)*K+(k8<<3)):uint4(0); }
-for (int e=tid; e<BN*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, col=n0+r; swf[k8*BN+r]=col<C?*(const device uint4*)(wfp+size_t(col)*K+(k8<<3)):uint4(0); swg[k8*BN+r]=col<C?*(const device uint4*)(wgp+size_t(col)*K+(k8<<3)):uint4(0); }
+\(stageSg)
+\(stageW)
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (gn0>=C) return;
 float af[RM][RN]={{0,0},{0,0},{0,0},{0,0}}, ag[RM][RN]={{0,0},{0,0},{0,0},{0,0}};
@@ -1149,13 +1168,13 @@ for (int k8=0; k8<K8; ++k8) {
     float4 flo[RN], fhi[RN], glo[RN], ghi[RN];
     _Pragma("clang loop unroll(full)")
     for (int j=0; j<RN; ++j) {
-        const uint4 fu=swf[k8*BN+tx*RN+j], gu=swg[k8*BN+tx*RN+j];
+        \(loadW)
         flo[j]=float4(as_type<bfloat4>(fu.xy)); fhi[j]=float4(as_type<bfloat4>(fu.zw));
         glo[j]=float4(as_type<bfloat4>(gu.xy)); ghi[j]=float4(as_type<bfloat4>(gu.zw));
     }
     _Pragma("clang loop unroll(full)")
     for (int i=0; i<RM; ++i) {
-        const uint4 xu=sg[(ty*RM+i)*K8+k8];
+        \(loadSg)
         const float4 xlo=float4(as_type<bfloat4>(xu.xy)), xhi=float4(as_type<bfloat4>(xu.zw));
         _Pragma("clang loop unroll(full)")
         for (int j=0; j<RN; ++j) {
@@ -1189,13 +1208,13 @@ for (int i=0; i<RM; ++i) {
         name: "inkling2_stage_msggate_fact1",
         inputNames: ["g", "wf", "wg", "h", "s0", "s1", "inv0", "inv1", "mw"],
         outputNames: ["tmp"],
-        source: makeFactoredStagedBody(threeGates: false),
+        source: makeFactoredStagedBody(threeGates: false, reindex: mgReindexEnabled),
         ensureRowContiguous: true)
 
     static let messageGateFactored3Kernel = MLXFast.metalKernel(
         name: "inkling2_stage_msggate_fact3",
         inputNames: ["g0", "g1", "g2", "wf0", "wg0", "wf1", "wg1", "wf2", "wg2", "h", "s0", "s1", "inv0", "inv1", "mw"],
         outputNames: ["t0", "t1", "t2"],
-        source: makeFactoredStagedBody(threeGates: true),
+        source: makeFactoredStagedBody(threeGates: true, reindex: mgReindexEnabled),
         ensureRowContiguous: true)
 }

@@ -420,7 +420,8 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             }
             """)
 
-    static let codecHelpers = """
+    static let codecHelpers: String =
+        "\n#define INK2_QKV_Q67_ROT \(Inkling2BytesProjection.qkvQ67RotEnabled ? 1 : 0)\n" + """
 
             // Exponent of row `row`, column `col` from its sorted escape list.
             inline uint bytes_escape(
@@ -539,8 +540,13 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 }
             }
             inline uint bytes_pre_q67(uint u0, uint u1, uint u2) {
+            #if INK2_QKV_Q67_ROT
+                return ((u0 & 0x78007800u) >> 4) | ((u1 & 0x78007800u) >> 8)
+                    | rotate(u2 & 0x78007800u, 4u);
+            #else
                 return ((u0 & 0x78007800u) >> 4) | ((u1 & 0x78007800u) >> 8)
                     | ((u2 & 0x40004000u) << 1) | ((u2 & 0x38003800u) >> 11);
+            #endif
             }
             inline void bytes_pre_mma_esc_row(
                 thread simdgroup_float8x8& acc, uint u0, uint u1, uint u2, uint b2,
@@ -954,8 +960,24 @@ inline void bytes_pack_pre8(uint2 s, uint cd, thread uint& u0, thread uint& u1, 
     const uint Q01 = q[0]|(q[1]<<16), Q23 = q[2]|(q[3]<<16), Q45 = q[4]|(q[5]<<16), Q67 = q[6]|(q[7]<<16);
     u0 = Q01 | ((Q67 & 0x07800780u) << 4);
     u1 = Q23 | ((Q67 & 0x00780078u) << 8);
+#if INK2_QKV_Q67_ROT
+    u2 = Q45 | rotate(Q67 & 0x80078007u, 28u);
+#else
     u2 = Q45 | ((Q67 >> 1) & 0x40004000u) | ((Q67 & 0x00070007u) << 11);
+#endif
 }
+#if INK2_QKV_Q67_ROT
+inline bool bytes_verify_pre8_decode(uint2 s, uint cd, uint u0, uint u1, uint u2) {
+    uint q[8];
+    const uint b[8] = {s.x&0xFFu,(s.x>>16)&0xFFu,(s.x>>8)&0xFFu,s.x>>24,s.y&0xFFu,(s.y>>16)&0xFFu,(s.y>>8)&0xFFu,s.y>>24};
+    const uint c[8] = {cd&0xFu,(cd>>16)&0xFu,(cd>>4)&0xFu,(cd>>20)&0xFu,(cd>>8)&0xFu,(cd>>24)&0xFu,(cd>>12)&0xFu,cd>>28};
+    #pragma unroll
+    for (int t = 0; t < 8; t++) q[t] = ((b[t] & 0x80u) << 8) | (c[t] << 7) | (b[t] & 0x7Fu);
+    const uint Q01 = q[0]|(q[1]<<16), Q23 = q[2]|(q[3]<<16), Q45 = q[4]|(q[5]<<16), Q67 = q[6]|(q[7]<<16);
+    return ((u0 & 0x87FF87FFu) == Q01) && ((u1 & 0x87FF87FFu) == Q23)
+        && ((u2 & 0x87FF87FFu) == Q45) && (bytes_pre_q67(u0, u1, u2) == Q67);
+}
+#endif
 inline bool bytes_pack_pre2_lane(
     const device uint* packed, const device uint* tileRows, uint nsb, uint tile, uint s, uint lane,
     thread uint4& a, thread uint2& b) {
@@ -1000,6 +1022,17 @@ const bool anyE = bytes_pack_pre2_lane(packed, tileRows, nsb, tile, s, lane, ea,
 const device uint* tp = tiled + size_t(step) * 192u;
 const uint4 a = ((const device uint4*)tp)[lane]; const uint2 b = ((const device uint2*)(tp + 128u))[lane];
 bool bad = (any(a != ea) || any(b != eb));
+#if INK2_QKV_Q67_ROT
+{
+    const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), sub = (qid & 2u) | (lane & 1u);
+    const device uint* s0 = packed + (size_t(tileRows[tile * 2u] + fm) * nsb + s) * 12u;
+    const device uint* s1 = packed + (size_t(tileRows[tile * 2u + 1u] + fm) * nsb + s) * 12u;
+    if (!bytes_verify_pre8_decode(*((const device uint2*)(s0 + sub * 2u)), s0[8u + sub], a.x, a.y, a.z)
+        || !bytes_verify_pre8_decode(*((const device uint2*)(s1 + sub * 2u)), s1[8u + sub], a.w, b.x, b.y)) {
+        bad = true;
+    }
+}
+#endif
 if (lane == 0u && anyE != (((escMask[tile * sk + (s % sk)] >> (s / sk)) & 1u) != 0u)) bad = true;
 if (bad) atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
 """,
@@ -2198,6 +2231,13 @@ public enum Inkling2BytesProjection {
     static let segPreEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SEG_PRE"]?
             .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_QKV_Q67_ROT=0` disables Q67 sign+mantissa rotation in pre8 pack/unpack
+    /// (`rotate(u2 & 0x78007800u, 4u)`, 11->8 ops, 0-ULP, default ON).
+    static let qkvQ67RotEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_QKV_Q67_ROT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     /// `DARKBLOOM_INKLING2_CODEC_LOG=1` logs expert codec choices (diagnostics; read by the expert kernels' load path).
