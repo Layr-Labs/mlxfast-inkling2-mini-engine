@@ -620,6 +620,13 @@ extension Inkling2Kernels {
     /// (`DARKBLOOM_INKLING2_MOE_ACT_TABLE`, default 1; 0 = evaluate).
     nonisolated(unsafe) static var expertActTable: Bool = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_ACT_TABLE", default: 1) != 0
+    /// `DARKBLOOM_INKLING2_UP_EPI_PAR` (default 1): in the planned sc5 / mxsc3 grouped gate/up
+    /// kernels each pair of a work item finishes on its own lane (lane `sub == p` of the gate
+    /// group) instead of lane 0 finishing the pairs one after another, where every pair's table
+    /// reads waited behind the previous pair's store. Same totals, same rounding: same bits.
+    /// 0 = the record's epilogue.
+    static let expertUpEpiloguePar =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_UP_EPI_PAR"] != "0"
     /// Multi-pair (`np == 2, 3`) compile-time decode + contiguous `uint4` load
     /// optimization for MXFP8 grouped GEMV (`DARKBLOOM_INKLING2_MOE_MXFP8_OPT`):
     /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
@@ -2919,6 +2926,41 @@ inline void ink2e_mxp6_dot_r1(
                 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT>(
                     x, ink2_list + first, nb, w + r0 * ink2_row_stride<1, K>(),
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                if constexpr (EPI_PAR) {
+                    // Pair p's epilogue on lane sub == p of the gate group (MAXP <= 4 < SK): the
+                    // gate/up totals of lane sub == 0 are moved there unchanged, so the table reads
+                    // and the store of every pair go out at once instead of one pair after another
+                    // on lane 0 (each pair's table reads waited behind the previous pair's store).
+                    static_assert(MAXP <= SK, "one epilogue lane per pair");
+                    float eg = 0.0f, eu = 0.0f;
+                    const ushort lead = ushort(int(thread_index_in_simdgroup) - sub);
+                    #pragma unroll
+                    for (int p = 0; p < MAXP; p++) {
+                        if (p >= nb) {
+                            break;
+                        }
+                        const float g = ink2e_chain_total<SK>(acc[p]);
+                        const float u = simd_shuffle_down(g, ushort(SK));
+                        const float gl = simd_shuffle(g, lead), ul = simd_shuffle(u, lead);
+                        if (sub == p) {
+                            eg = gl;
+                            eu = ul;
+                        }
+                    }
+                    if (valid && hsel == 0 && sub < nb) {
+                        const T gT = static_cast<T>(eg * inv), uT = static_cast<T>(eu * inv);
+                        if constexpr (ACT_TABLE) {
+                            out[size_t(ink2_list[first + sub]) * (N / 2) + i] = static_cast<T>(
+                                caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
+                        } else {
+                            const float g = float(gT), u = float(uT);
+                            const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
+                                * (1.0f / (1.0f + metal::precise::exp(-g)));
+                            const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
+                            out[size_t(ink2_list[first + sub]) * (N / 2) + i] = static_cast<T>(a);
+                        }
+                    }
+                } else {
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -2940,6 +2982,7 @@ inline void ink2e_mxp6_dot_r1(
                             out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(a);
                         }
                     }
+                }
                 }
             }
             """,
@@ -3183,6 +3226,29 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, TOPK, PF1, ALL_FIT, MXOPT, MX_U4>(
         x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
         sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+    if constexpr (EPI_PAR) {
+        // Pair p's epilogue on lane sub == p (see the sc5 gate/up kernel): same totals, same bits.
+        static_assert(MAXP <= SK, "one epilogue lane per pair");
+        float eg = 0.0f, eu = 0.0f;
+        const ushort lead = ushort(int(thread_index_in_simdgroup) - sub);
+        #pragma unroll
+        for (int p = 0; p < MAXP; p++) {
+            if (p >= nb) break;
+            const float g = ink2e_chain_total<SK>(acc[p]), u = simd_shuffle_down(g, ushort(SK));
+            const float gl = simd_shuffle(g, lead), ul = simd_shuffle(u, lead);
+            if (sub == p) { eg = gl; eu = ul; }
+        }
+        if (valid && hsel == 0 && sub < nb) {
+            if constexpr (ACT_TABLE) {
+                out[size_t(ink2_list[first + sub]) * (N / 2) + i] = static_cast<T>(
+                    caps[as_type<ushort>(static_cast<T>(eg))] * caps[65536u + as_type<ushort>(static_cast<T>(eu))]);
+            } else {
+            const float g = float(static_cast<T>(eg)), u = float(static_cast<T>(eu));
+            const float gated = (metal::precise::tanh(g / caps[0]) * caps[0]) * (1.0f / (1.0f + metal::precise::exp(-g)));
+            out[size_t(ink2_list[first + sub]) * (N / 2) + i] = static_cast<T>(gated * (metal::precise::tanh(u / caps[1]) * caps[1]));
+            }
+        }
+    } else {
     #pragma unroll
     for (int p = 0; p < MAXP; p++) {
         if (p >= nb) break;
@@ -3197,6 +3263,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
             out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(gated * (metal::precise::tanh(u / caps[1]) * caps[1]));
             }
         }
+    }
     }
 }
 """,
@@ -3923,6 +3990,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
                          ("ACT_TABLE", actTable)]
+                        + (p6 == nil ? [("EPI_PAR", Self.expertUpEpiloguePar)] : [])
                         + (isMx ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)] : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     let kern = p6 != nil ? plannedGateUpGroupBlocksMxP6Kernel : (isMx ? plannedGateUpGroupBlocksMxSc3Kernel : plannedGateUpGroupBlocksSc5Kernel)

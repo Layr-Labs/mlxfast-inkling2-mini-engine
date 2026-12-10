@@ -2280,11 +2280,39 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const uint base8 = (chunk * 256u + tid) * 8u;
             uint keepMask = 0u;
             if (base8 + 7u < uint(N)) {
+                // ROW_PRE: the first three live rows' eight entries are read before any is tested
+                // (the `break` below made each row's read wait for the previous row's test). Rows
+                // are still OR-ed in order; the break only skips rows once all eight bits are set,
+                // which the later rows cannot change: the same mask.
+                ushort4 preLo[ROW_PRE ? 3 : 1], preHi[ROW_PRE ? 3 : 1];
+                if constexpr (ROW_PRE) {
+                    #pragma unroll
+                    for (int r = 0; r < 3; r++) {
+                        if (r < lr) {
+                            const device ushort* row = hi + size_t(r) * N + base8;
+                            if constexpr (N % 8 == 0) {
+                                const uint4 raw = *reinterpret_cast<const device uint4*>(row);
+                                preLo[r] = as_type<ushort4>(raw.xy); preHi[r] = as_type<ushort4>(raw.zw);
+                            } else if constexpr (N % 4 == 0) {
+                                const device ushort4* p4 = reinterpret_cast<const device ushort4*>(row);
+                                preLo[r] = p4[0]; preHi[r] = p4[1];
+                            } else if constexpr (N % 2 == 0) {
+                                const device ushort2* p2 = reinterpret_cast<const device ushort2*>(row);
+                                preLo[r] = ushort4(p2[0], p2[1]); preHi[r] = ushort4(p2[2], p2[3]);
+                            } else {
+                                preLo[r] = ushort4(row[0], row[1], row[2], row[3]);
+                                preHi[r] = ushort4(row[4], row[5], row[6], row[7]);
+                            }
+                        }
+                    }
+                }
                 for (int r = 0; r < lr; r++) {
                     const uint thr = tgMinHb[r];
                     const device ushort* row = hi + size_t(r) * N + base8;
                     ushort4 lo4, hi4v;
-                    if constexpr (N % 8 == 0) {
+                    if (ROW_PRE && r < 3) {
+                        lo4 = preLo[ROW_PRE ? min(r, 2) : 0]; hi4v = preHi[ROW_PRE ? min(r, 2) : 0];
+                    } else if constexpr (N % 8 == 0) {
                         const uint4 raw = *reinterpret_cast<const device uint4*>(row);
                         lo4 = as_type<ushort4>(raw.xy); hi4v = as_type<ushort4>(raw.zw);
                     } else if constexpr (N % 4 == 0) {
@@ -3114,6 +3142,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     static let tauSpeculativeSearch =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAU_SPEC_SEARCH"] != "0"
 
+    /// `DARKBLOOM_INKLING2_TAU_COMPACT_ROW_PRE` (default 1): the Stage-1 compaction of
+    /// `fused_exact_tau_compact` reads the first three live rows' eight `hi` entries of a chunk
+    /// before testing any of them, instead of one row's read after the previous row's test (the
+    /// early `break` kept the reads apart). Same rows OR-ed in the same order: same mask, same bits.
+    /// 0 = the record's loop.
+    static let tauCompactRowPreload =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAU_COMPACT_ROW_PRE"] != "0"
+
     private func fusedExactTauCompact(
         _ hidden: MLXArray, norm: MLXArray, tauBits: MLXArray, hi4: MLXArray, state: MLXArray,
         preSeed: Bool, liveRows: MLXArray? = nil
@@ -3130,7 +3166,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 template: [
                     ("T", DType.bfloat16), ("K", columns), ("N", rows), ("SK", sk),
                     ("TILEGROUPS", tgCount), ("HAS_LIVE_ROWS", hasLR), ("PRE_SEED", preSeed),
-                    ("SPEC_SEARCH", Self.tauSpeculativeSearch),
+                    ("SPEC_SEARCH", Self.tauSpeculativeSearch), ("ROW_PRE", Self.tauCompactRowPreload),
                 ],
                 grid: (tgCount * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[64], [rows]], outputDTypes: [.uint32, .uint32])
