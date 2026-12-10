@@ -2340,7 +2340,7 @@ public enum Inkling2BytesProjection {
     static let slcMoeExp: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_EXP"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(Int.init).map { max(0, min($0, 32)) } ?? (d76Enabled ? 6 : 0)
+        return raw.flatMap(Int.init).map { max(0, min($0, 32)) } ?? (d76Enabled ? 8 : 0)
     }()
 
     private struct BankEntry {
