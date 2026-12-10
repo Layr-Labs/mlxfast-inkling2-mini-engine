@@ -3299,11 +3299,10 @@ inline void ink2e_mxp6_dot_r1(
         source: """
             const uint gtid = thread_index_in_threadgroup;
             const uint tid = gtid % uint(DT);
-            const uint nt = uint(DT);
-            const int item = int(gtid / uint(DT));
+            const int group = int(gtid / uint(DT));
             const int live = min(ROWS, max(1, liveRows[0]));
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
-            threadgroup T ysh[ROWS * TOPK][PT];
+            threadgroup T ysh[ROWS * TOPK][PT * OUTPUT_TILES];
             threadgroup int rk_order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
             if constexpr (PACK_PLAN) {
@@ -3327,65 +3326,77 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             // The down work item of this simdgroup (the sc5 down kernel's body, y index -> item).
-            uint ink2_pw = 0u;
-            int expert = -1, pairs = 0, ink2_off = 0;
-            if constexpr (PACK_PLAN) {
-                ink2_pw = uint(items[item]);
-                pairs = int((ink2_pw >> 7u) & 3u);
-                expert = (pairs > 0) ? int(ink2_pw & 127u) : -1;
-            } else {
-                expert = items[item * 3];
-                if (expert >= 0) {
-                    ink2_off = items[item * 3 + 1];
-                    pairs = items[item * 3 + 2];
+            // Packed plans end in zero words. Each SIMD group handles live (expert, output tile)
+            // pairs in order; all groups rendezvous once for the original post-MLP computation.
+            constexpr int passes = OUTPUT_TILES == 1 ? 1 : (ROWS * TOPK * OUTPUT_TILES) / WORK_GROUPS;
+            for (int pass = 0; pass < passes; pass++) {
+                const int job = group + pass * WORK_GROUPS;
+                const int item = job / OUTPUT_TILES, tile = job % OUTPUT_TILES;
+                uint ink2_pw = 0u;
+                int expert = -1, pairs = 0, ink2_off = 0;
+                if constexpr (PACK_PLAN) {
+                    ink2_pw = uint(items[item]);
+                    pairs = int((ink2_pw >> 7u) & 3u);
+                    if constexpr (OUTPUT_TILES > 1) { if (pairs == 0) break; }
+                    expert = (pairs > 0) ? int(ink2_pw & 127u) : -1;
+                } else {
+                    expert = items[item * 3];
+                    if (expert >= 0) {
+                        ink2_off = items[item * 3 + 1];
+                        pairs = items[item * 3 + 2];
+                    }
                 }
-            }
-            if (expert >= 0) {
-                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off);
-                const int sub = int(tid) % SK;
-                const int nl = int(tid) / SK;
-                const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
-                const bool valid = n < N;
-                const uint row = valid ? uint(n) : 0u;
-                const size_t r0 = size_t(expert) * uint(N) + row;
-                const float inv = gs[expert] / 2688.0f;
-                constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
-                const device uint* tileBase = sc5
-                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
-                const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
-                const uint4 firstWeight = WTILE && sub < K / 32
-                    ? *((const device uint4*)wBase) : uint4(0);
-                const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
-                for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
-                    const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
-                    float acc[MAXP];
-                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV>(
-                        x, ink2_list + first, nb, wBase,
-                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row & 3u, firstWeight);
-                    #pragma unroll
-                    for (int p = 0; p < MAXP; p++) {
-                        if (p >= nb) {
-                            break;
-                        }
-                        const float v = ink2e_chain_total<SK>(acc[p]);
-                        if (valid && sub == 0) {
-                            ysh[ink2_list[first + p]][nl] = static_cast<T>(v * inv);
+                if (expert >= 0) {
+                    const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off);
+                    const int sub = int(tid) % SK;
+                    const int nl = int(tid) / SK;
+                    const int n = (int(threadgroup_position_in_grid.x) * OUTPUT_TILES + tile) * PT + nl;
+                    const bool valid = n < N;
+                    const uint row = valid ? uint(n) : 0u;
+                    const size_t r0 = size_t(expert) * uint(N) + row;
+                    const float inv = gs[expert] / 2688.0f;
+                    constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+                    const device uint* tileBase = sc5
+                        + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                    const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
+                    const uint4 firstWeight = WTILE && sub < K / 32
+                        ? *((const device uint4*)wBase) : uint4(0);
+                    const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+                    for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
+                        const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+                        float acc[MAXP];
+                        ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV>(
+                            x, ink2_list + first, nb, wBase,
+                            sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row & 3u, firstWeight);
+                        #pragma unroll
+                        for (int p = 0; p < MAXP; p++) {
+                            if (p >= nb) {
+                                break;
+                            }
+                            const float v = ink2e_chain_total<SK>(acc[p]);
+                            if (valid && sub == 0) {
+                                ysh[ink2_list[first + p]][tile * PT + nl] = static_cast<T>(v * inv);
+                            }
                         }
                     }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint tailTile = OUTPUT_TILES == 1 ? 0u : gtid / 32u;
+            if constexpr (OUTPUT_TILES > 1) { if (tailTile >= OUTPUT_TILES) return; }
+            const uint tailTid = OUTPUT_TILES == 1 ? gtid : gtid % 32u;
+            const int outputTile = int(threadgroup_position_in_grid.x) * OUTPUT_TILES + int(tailTile);
             if constexpr (PARTAIL) {
                 // One thread per (live row, element) instead of one thread per element walking the
                 // live rows in a chain. Row t convolves entries q0 .. q0 + 2 of the sequence
                 // [mp0, mp1, mp2, h3(0), h3(1), h3(2)] with its own h3 (q0 = t, or 1 for a sibling
                 // third row: the state after row 0), as the chain's shift and sibling copies do.
                 if constexpr (PARTAIL_SHUF && PT * ROWS <= 32 && sizeof(T) == 2) {
-                    if (gtid >= 32u) return;
-                    const bool active = int(gtid) < PT * live;
-                    const int t = active ? (int(gtid) / PT) : 0;
-                    const int j = active ? (int(gtid) - t * PT) : 0;
-                    const int e = int(threadgroup_position_in_grid.x) * PT + j;
+                    if (tailTid >= 32u) return;
+                    const bool active = int(tailTid) < PT * live;
+                    const int t = active ? (int(tailTid) / PT) : 0;
+                    const int j = active ? (int(tailTid) - t * PT) : 0;
+                    const int e = outputTile * PT + j;
                     const bool valid_lane = active && (e < H);
                     T h3 = T(0);
                     if (valid_lane) {
@@ -3393,7 +3404,7 @@ inline void ink2e_mxp6_dot_r1(
                         #pragma unroll
                         for (int k = 0; k < TOPK; k++) {
                             const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
-                            sum += float(ysh[slot][j]) * wl_ord[t][k];
+                            sum += float(ysh[slot][tailTile * PT + j]) * wl_ord[t][k];
                         }
                         h3 = static_cast<T>(sum);
                     }
@@ -3440,9 +3451,9 @@ inline void ink2e_mxp6_dot_r1(
                     sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
                     return;
                 }
-                if (int(gtid) >= PT * live) return;
-                const int t = int(gtid) / PT, j = int(gtid) - t * PT;
-                const int e = int(threadgroup_position_in_grid.x) * PT + j;
+                if (int(tailTid) >= PT * live) return;
+                const int t = int(tailTid) / PT, j = int(tailTid) - t * PT;
+                const int e = outputTile * PT + j;
                 if (e >= H) return;
                 const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
                 const float4 c4 = ((const device float4*)cw)[e];
@@ -3460,7 +3471,7 @@ inline void ink2e_mxp6_dot_r1(
                         #pragma unroll
                         for (int k = 0; k < TOPK; k++) {
                             const int slot = PACK_PLAN ? (tq * TOPK + k) : rk_order[tq][k];
-                            sq += float(ysh[slot][j]) * wl_ord[tq][k];
+                            sq += float(ysh[slot][tailTile * PT + j]) * wl_ord[tq][k];
                         }
                         hh[u] = static_cast<T>(sq);
                     }
@@ -3469,7 +3480,7 @@ inline void ink2e_mxp6_dot_r1(
                 #pragma unroll
                 for (int k = 0; k < TOPK; k++) {
                     const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
-                    sum += float(ysh[slot][j]) * wl_ord[t][k];
+                    sum += float(ysh[slot][tailTile * PT + j]) * wl_ord[t][k];
                 }
                 const T h3 = static_cast<T>(sum);
                 float acc = fma(float(hh[0]), c4.x, 0.0f);
@@ -3488,8 +3499,8 @@ inline void ink2e_mxp6_dot_r1(
                 return;
             }
             // The 1D capture post-MLP for this tile's elements.
-            if (int(gtid) >= PT) return;
-            const int e = int(threadgroup_position_in_grid.x) * PT + int(gtid);
+            if (int(tailTid) >= PT) return;
+            const int e = outputTile * PT + int(tailTid);
             if (e >= H) return;
             const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
             const float4 c4 = ((const device float4*)cw)[e];
@@ -3502,7 +3513,7 @@ inline void ink2e_mxp6_dot_r1(
                 #pragma unroll
                 for (int k = 0; k < TOPK; k++) {
                     const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
-                    sum += float(ysh[slot][gtid]) * wl_ord[t][k];
+                    sum += float(ysh[slot][tailTile * PT + tailTid]) * wl_ord[t][k];
                 }
                 const T h3 = static_cast<T>(sum);
                 float acc = fma(float(h0), c4.x, 0.0f);
@@ -3524,6 +3535,9 @@ inline void ink2e_mxp6_dot_r1(
             """,
         header: expertsGemvHeader,
         ensureRowContiguous: false)
+
+    private static let compactDownTiles =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_COMPACT_DOWN_TILES"] != "0"
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
     /// launch of `expertsUpDown` runs `fusedDownPostSc5Kernel` instead and stores its three
@@ -4468,13 +4482,18 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     let fOpt = fusedDownSc5Opt
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
                         && downPerTile * rows <= 32
+                    let compactTiles = compactDownTiles && packedPlan && useWTile && useBitrev && parTailShuf
+                        && rows == 3 && topK == 8 && slots == 24 && downThreads == 32 && downPerTile == 4
+                        && hidden % 16 == 0
+                    let outputTiles = compactTiles ? 4 : 1
+                    let workGroups = compactTiles ? 16 : slots
                     let fusedKey = LaunchKey(
                         kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a + 16_000_000_000 * fPf + 64_000_000_000 * fOpt,
                         b: hidden, c: intermediate, d: experts, e: topK,
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
-                            + 80_000 * (parTailShuf ? 1 : 0))
+                            + 80_000 * (parTailShuf ? 1 : 0) + 160_000 * (compactTiles ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
@@ -4482,12 +4501,13 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("NP4_OPT", moeBit4), ("WTILE", useWTile), ("PACK_PLAN", packedPlan),
                              ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev),
                              ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
+                             ("OUTPUT_TILES", outputTiles), ("WORK_GROUPS", workGroups),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
                         return fusedDownPostSc5Kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
-                            grid: (hidden / downPerTile * slots * downThreads, 1, 1),
-                            threadGroup: (slots * downThreads, 1, 1),
+                            grid: (hidden / (downPerTile * outputTiles) * workGroups * downThreads, 1, 1),
+                            threadGroup: (workGroups * downThreads, 1, 1),
                             outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
                             outputDTypes: [x.dtype, x.dtype, x.dtype])
                     }
