@@ -34,7 +34,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let scales4: MLXArray
         let rowScale4: MLXArray
     }
-    private struct ShortlistQ3 {
+    struct ShortlistQ3 {
         let list: MLXArray
         let codes3: MLXArray
         let scales3: MLXArray
@@ -868,11 +868,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Coalesced LM16-g32 Stage-1 proxy (`R_CONST = 1...5`, `TM = 4, BM = 8`, double-buffered prefetch,
     /// packed `float2(rowScale, bound)`, parallel `lane < lr` epilogue, 0 B spill on g17s & g15d).
-    private static let proxyGemvMultiKernel = MLXFast.metalKernel(
-        name: "inkling2_certified_proxy_gemv_multi",
-        inputNames: ["codes", "scales", "meta", "x", "norm", "lower", "liveRows", "tauBits"],
-        outputNames: ["hi"],
-        source: """
+    private static let proxyGemvMultiKernel = makeProxyGemvMultiKernel(touch: false)
+    private static let proxyGemvMultiTouchKernel = makeProxyGemvMultiKernel(touch: true)
+
+    private static func makeProxyGemvMultiKernel(touch: Bool) -> MLXFast.MLXFastKernel {
+        let source = """
         const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const uint base = (threadgroup_position_in_grid.x * uint(BM) + sg) * uint(TM);
         const int lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_CONST) : R_CONST;
@@ -930,7 +930,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             if (mx > atomic_load_explicit(&tauA[tid], memory_order_relaxed)) atomic_fetch_max_explicit(&tauA[tid], mx, memory_order_relaxed);
             if (bp > reinterpret_cast<const device ulong*>(tauBits + 64)[tid]) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);
         }
-        """, header: certifiedHeader, mutableInputs: ["tauBits"])
+        """
+        return MLXFast.metalKernel(
+            name: touch ? "inkling2_certified_proxy_gemv_multi_touch" : "inkling2_certified_proxy_gemv_multi",
+            inputNames: ["codes", "scales", "meta", "x", "norm", "lower", "liveRows", "tauBits"]
+                + (touch ? ["slcDep"] : []),
+            outputNames: ["hi"],
+            source: (touch ? "(void)slcDep;\n" : "") + source,
+            header: certifiedHeader, mutableInputs: ["tauBits"])
+    }
 
     /// Bounds from a proxy (`V == 1`): all rows (LIST 0) or device list (LIST 1). When
     /// `tauBits_shape[0] == 64` (greedy path), skips `lo` writes, fuses `tau = max(lo)` via
@@ -1797,6 +1805,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     }()
     @TaskLocal static var lm16WarpBlkOverride: Bool? = nil
     static var lm16WarpBlkActive: Bool { lm16WarpBlkOverride ?? lm16WarpBlkEnabled }
+    private static let lm16SlcTouch =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LM16_SLC_TOUCH"] == "1"
+
     /// `DARKBLOOM_INKLING2_CERT_TAIL_OPT` (bitmask, default `6`: `fusedExactTauCompact` + `PRE_SEED`; override `0/1/2/6`).
     static let certTailOpt: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_TAIL_OPT"],
@@ -3002,9 +3013,17 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         if hidden.dim(0) <= 5 && (tailOpt & 2) != 0 {
             let preSeed = (tailOpt & 4) != 0
             let (norm, tauBits, state) = Self.upperNormWithTauState(hidden, liveRows: lr)
+            let slcDep: MLXArray?
+            if Self.lm16SlcTouch, Self.lm16WarpBlkActive, !Inkling2PrefillStep.active,
+                hidden.dim(0) <= 3, let codes4WarpBlk, scales4WarpBlk != nil
+            {
+                slcDep = Inkling2BytesProjection.slcTouch(codes4WarpBlk, byteCount: 1536 * 1024, orderDep: hidden)
+            } else {
+                slcDep = nil
+            }
             let hi4 = boundsTau(
                 codes4, scales4, rowScale4, bound4, bits: 4, hidden, norm, list: empty, count: empty,
-                listed: false, tauBits: tauBits, liveRows: lr)
+                listed: false, tauBits: tauBits, liveRows: lr, slcDep: slcDep)
             let (tau1, list1) = fusedExactTauCompact(
                 hidden, norm: norm, tauBits: tauBits, hi4: hi4, state: state,
                 preSeed: preSeed, liveRows: lr)
@@ -3319,7 +3338,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private func boundsTau(
         _ codes: MLXArray, _ scales: MLXArray, _ rowScale: MLXArray, _ bound: MLXArray, bits: Int,
         _ x: MLXArray, _ norm: MLXArray, list: MLXArray, count: MLXArray, listed: Bool,
-        tauBits: MLXArray, liveRows: MLXArray? = nil
+        tauBits: MLXArray, liveRows: MLXArray? = nil, slcDep: MLXArray? = nil
     ) -> MLXArray {
         let r = x.dim(0)
         if bits == 4 && !listed && (1 ... 5).contains(r) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
@@ -3330,19 +3349,23 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 && codes4WarpBlk != nil && scales4WarpBlk != nil
             let cIn = useWarpBlk ? codes4WarpBlk! : codes
             let sIn = useWarpBlk ? scales4WarpBlk! : scales
+            let hasTouch = slcDep != nil
+            let inputs = [cIn, sIn, rowMeta4, x, norm, lowerEnvelope, liveRows ?? Self.emptyI32, tauBits]
+                + (slcDep.map { [$0] } ?? [])
             return Self.launchCache.launch(
                 LaunchKey(
                     kind: 2, a: r, b: columns, c: rows,
-                    d: (bm << 2) | (useWarpBlk ? 64 : 0) | (hasLR ? 2 : 0) | (p2 ? 1 : 0))
+                    d: (bm << 2) | (hasTouch ? 128 : 0) | (useWarpBlk ? 64 : 0) | (hasLR ? 2 : 0) | (p2 ? 1 : 0))
             ) {
-                Self.proxyGemvMultiKernel.prepare(
+                let kernel = hasTouch ? Self.proxyGemvMultiTouchKernel : Self.proxyGemvMultiKernel
+                return kernel.prepare(
                     template: [
                         ("R_CONST", r), ("K", columns), ("N", rows), ("TM", tm), ("BM", bm),
                         ("HAS_LIVE_ROWS", hasLR), ("P2_LM16", p2), ("WARPBLK", useWarpBlk),
                     ],
                     grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
                     outputShapes: [[r, rows]], outputDTypes: [.uint16])
-            }([cIn, sIn, rowMeta4, x, norm, lowerEnvelope, liveRows ?? Self.emptyI32, tauBits])[0]
+            }(inputs)[0]
         }
         if r == 1 {
             return gemvBounds(
@@ -3839,6 +3862,75 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }
     }
 
+    func prepareDSparkShortlistQ3(bits: Int, list: MLXArray) -> ShortlistQ3? {
+        guard bits != 8, Self.dsparkQ4Enabled, Self.dsparkShortlistBits == 3, columns % 256 == 0
+        else { return nil }
+        return shortlistQ3(for: list)
+    }
+
+    private static let shortlistTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_q3_slc_touch",
+        inputNames: ["codes", "scales", "orderDep"],
+        outputNames: ["out"],
+        source: """
+        (void)orderDep;
+        const bool isScale = threadgroup_position_in_grid.x == 15u;
+        const device uint4* src = (const device uint4*)(isScale ? scales : codes);
+        const uint stride = (isScale ? 1u : 15u) * 256u;
+        const uint end = isScale ? SCALE_VECS : CODE_VECS;
+        uint i = isScale ? thread_index_in_threadgroup : thread_position_in_grid.x;
+        uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+        for (; i + 3u * stride < end; i += 4u * stride) {
+            const uint4 v0 = src[i], v1 = src[i + stride];
+            const uint4 v2 = src[i + 2u * stride], v3 = src[i + 3u * stride];
+            acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+            acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+            acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+            acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+        }
+        for (; i < end; i += stride) {
+            const uint4 v = src[i];
+            acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+        }
+        const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+        if (thread_index_in_simdgroup == 0u) {
+            out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
+        }
+        """, ensureRowContiguous: false)
+
+    static func touchDSparkShortlist(
+        _ weights: ShortlistQ3, after down: MLXArray
+    ) -> MLXArray {
+        let totalVecs = 512 * 1024 / 16
+        // Each Q3 block has 24 code vectors per scale vector.
+        let scaleVecs = min(weights.scales3.nbytes / 16, totalVecs / 25)
+        let codeVecs = min(weights.codes3.nbytes / 16, totalVecs - scaleVecs)
+        return Self.launchCache.launch(LaunchKey(kind: 14, a: codeVecs, b: scaleVecs, c: 0, d: 0)) {
+            Self.shortlistTouchKernel.prepare(
+                template: [("CODE_VECS", codeVecs), ("SCALE_VECS", scaleVecs)],
+                grid: (16 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[16 * 8]], outputDTypes: [.uint32])
+        }([weights.codes3, weights.scales3, down])[0]
+    }
+
+    func dsparkShortlistQ3Logits(_ inputRows: MLXArray, weights q3: ShortlistQ3) -> MLXArray {
+        let v = inputRows.dim(0), outCols = q3.list.dim(0)
+        let blks = (outCols + 3) / 4, p2 = Self.dsparkQ3P2Lut
+        let bm = 8, groups = (blks + bm - 1) / bm, threads = 32 * bm
+        let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
+        return Self.launchCache.launch(
+            LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))
+        ) {
+            Self.dsparkBaseQ3GemvKernel.prepare(
+                template: [
+                    ("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v),
+                    ("P2_LUT", p2), ("LOWREG", lowReg),
+                ],
+                grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
+        }([q3.codes3, q3.scales3, q3.rowScale3, inputRows])[0]
+    }
+
     /// Single-pass approximate unembedding `rows @ W_q^T` (`[V, N]` or `[V, M]` bf16) for DSpark.
     /// Listed non-8-bit calls default to contiguous 3-bit LM8-g32-s4 (`58.2 MB`, `-24%` DRAM vs Q4)
     /// when `V <= 5`; `INKLING2_CERTIFIED_DSPARK_BITS=4` or `V > 5` uses LM16-g32 int4.
@@ -3854,21 +3946,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         if bits != 8, let list, Self.dsparkQ4Enabled, Self.dsparkShortlistBits == 3,
             v <= 5, columns % 256 == 0
         {
-            let q3 = shortlistQ3(for: list)
-            let blks = (outCols + 3) / 4, p2 = Self.dsparkQ3P2Lut
-            let bm = 8, groups = (blks + bm - 1) / bm, threads = 32 * bm
-            let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
-            return Self.launchCache.launch(
-                LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))
-            ) {
-                Self.dsparkBaseQ3GemvKernel.prepare(
-                    template: [
-                        ("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v),
-                        ("P2_LUT", p2), ("LOWREG", lowReg),
-                    ],
-                    grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
-                    outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
-            }([q3.codes3, q3.scales3, q3.rowScale3, inputRows])[0]
+            return dsparkShortlistQ3Logits(inputRows, weights: shortlistQ3(for: list))
         }
         let (codes, scales, rsc, effectiveBits, listed, listInput): (MLXArray, MLXArray, MLXArray, Int, Bool, MLXArray)
         let empty = Self.emptyU32
