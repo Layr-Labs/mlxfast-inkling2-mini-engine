@@ -14,6 +14,9 @@ enum Inkling2PrefillGEMM {
     static let enabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM")
     static let fastEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM")
     static let alignNPadEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM_ALIGN_N")
+    /// `DARKBLOOM_INKLING2_PREFILL_TIN=0` keeps `pp_32x128_1x4` manual ping-pong NAX GEMM.
+    /// Default ON: shape-aware native `tensor_inline` `matmul2d(32, 32, 32)` with vectorized store.
+    static let tinEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_TIN")
     private static let logEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { (override ?? enabled) && Inkling2PagedAttention.neuralAcceleratorsAvailable }
@@ -52,9 +55,30 @@ enum Inkling2PrefillGEMM {
         name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
     private static let pp32x128 = FastConfig(
         name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3)
+    private static let tin64x64 = FastConfig(
+        name: "tin_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
+    private static let tin32x128 = FastConfig(
+        name: "tin_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3)
+    private static let tin128x32 = FastConfig(
+        name: "tin_128x32_4x1", bm: 128, bn: 32, bk: 32, wm: 4, wn: 1, swizMax: 2)
 
-    /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
-    static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
+    /// Proven zero-spill barrier-free ping-pong & native `tensor_inline` NAX configs.
+    static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128, tin64x64, tin32x128, tin128x32]
+
+    private static func isTinConfig(_ c: FastConfig) -> Bool {
+        c.name.hasPrefix("tin_")
+    }
+
+    /// Shape-aware 0-ULP `tensor_inline` tile selector verified on M5 Max across Inkling2 prefill shapes.
+    private static func tinConfigFor(m: Int, n: Int) -> FastConfig {
+        if m >= 128, m % 128 == 0, (m / 64) % 4 != 0 {
+            return tin128x32
+        }
+        if n > 4608 && n < 8192 {
+            return tin32x128
+        }
+        return tin64x64
+    }
 
     private static let envFastConfig: (forced: Bool, config: FastConfig?) = {
         let env = ProcessInfo.processInfo.environment
@@ -86,9 +110,19 @@ enum Inkling2PrefillGEMM {
 
     private static func runFast(_ xFlat: MLXArray, weight w: MLXArray, config: FastConfig) -> MLXArray {
         let m = xFlat.dim(0), k = xFlat.dim(1), n = w.dim(0)
-        let tilesM = (m + config.bm - 1) / config.bm, tilesN = (n + config.bn - 1) / config.bn
+        let useTin = isTinConfig(config) && m >= 32 && n >= 32
+        let effConfig = useTin ? config : (isTinConfig(config) ? pp32x128 : config)
+        let tilesM = (m + effConfig.bm - 1) / effConfig.bm, tilesN = (n + effConfig.bn - 1) / effConfig.bn
         let swiz: Int
-        if config.swizMax >= 3 && tilesM >= 8 && tilesN >= 2 {
+        if useTin {
+            if effConfig.swizMax >= 3 && tilesM >= 8 && tilesN >= 2 && (tilesM % 8 == 0 || tilesM >= 24) {
+                swiz = 3
+            } else if effConfig.swizMax >= 2 && tilesM >= 4 && tilesN >= 4 && (tilesM % 4 == 0 || tilesM >= 12) {
+                swiz = 2
+            } else {
+                swiz = 0
+            }
+        } else if effConfig.swizMax >= 3 && tilesM >= 8 && tilesN >= 2 {
             swiz = 3
         } else if tilesM >= 4 && tilesN >= 4 {
             swiz = 2
@@ -96,17 +130,18 @@ enum Inkling2PrefillGEMM {
             swiz = 0
         }
         let launch = fastLaunches.launch(
-            FastLaunchKey(config: config, m: m, n: n, k: k, swiz: swiz, dtype: xFlat.dtype)
+            FastLaunchKey(config: effConfig, m: m, n: n, k: k, swiz: swiz, dtype: xFlat.dtype)
         ) {
             let span = 1 << swiz
-            let gx = (tilesN * span) * config.threads, gy = (tilesM + span - 1) / span
-            return ppFastKernel.prepare(
+            let gx = (tilesN * span) * effConfig.threads, gy = (tilesM + span - 1) / span
+            let kern = useTin ? tinFastKernel : ppFastKernel
+            return kern.prepare(
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
-                    ("WM", config.wm), ("WN", config.wn),
-                    ("ALIGN_M", m % config.bm == 0), ("ALIGN_N", n % config.bn == 0),
+                    ("WM", effConfig.wm), ("WN", effConfig.wn),
+                    ("ALIGN_M", m % effConfig.bm == 0), ("ALIGN_N", n % effConfig.bn == 0),
                 ],
-                grid: (gx, gy, 1), threadGroup: (config.threads, 1, 1),
+                grid: (gx, gy, 1), threadGroup: (effConfig.threads, 1, 1),
                 outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
         }
         return launch([xFlat, w])[0]
@@ -120,12 +155,25 @@ enum Inkling2PrefillGEMM {
 
         func resolve(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
             let key = ShapeKey(n: w.dim(0), k: w.dim(1), dtype: dtype)
-            if let hit = lock.withLock({ cache[key] }) { return hit }
+            if let hit = lock.withLock({ cache[key] }) {
+                if let cfg = hit, !Inkling2PrefillGEMM.envFastConfig.forced,
+                    Inkling2PrefillGEMM.isTinConfig(cfg)
+                {
+                    return Inkling2PrefillGEMM.tinConfigFor(m: m, n: w.dim(0))
+                }
+                return hit
+            }
             let chosen = verifyAndWarm(m: m, weight: w, dtype: dtype)
-            return lock.withLock {
+            let stored = lock.withLock { () -> FastConfig? in
                 if let existing = cache[key] { return existing }
                 cache[key] = chosen; return chosen
             }
+            if let cfg = stored, !Inkling2PrefillGEMM.envFastConfig.forced,
+                Inkling2PrefillGEMM.isTinConfig(cfg)
+            {
+                return Inkling2PrefillGEMM.tinConfigFor(m: m, n: w.dim(0))
+            }
+            return stored
         }
 
         private func verifyAndWarm(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
@@ -133,7 +181,9 @@ enum Inkling2PrefillGEMM {
             let benchM = (k < 3 * max512) ? 512 : m
             let candidate: FastConfig? = Inkling2PrefillGEMM.envFastConfig.forced
                 ? Inkling2PrefillGEMM.envFastConfig.config
-                : Inkling2PrefillGEMM.pp32x128
+                : (Inkling2PrefillGEMM.tinEnabled
+                    ? Inkling2PrefillGEMM.tinConfigFor(m: benchM, n: n)
+                    : Inkling2PrefillGEMM.pp32x128)
             guard let cfg = candidate, k % cfg.bk == 0 else { return nil }
             let xSynth = sin((MLXArray(0 ..< (benchM * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
                 .asType(dtype).reshaped(benchM, k)
@@ -150,6 +200,13 @@ enum Inkling2PrefillGEMM {
                     : MLX.matmul(xSynth, w.T)
                 eval(out, ref)
                 ok = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
+                if !ok && Inkling2PrefillGEMM.isTinConfig(cfg) {
+                    let fb = Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: Inkling2PrefillGEMM.pp32x128)
+                    eval(fb)
+                    let fbOk = (fb.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
+                    Memory.clearCache()
+                    return fbOk ? Inkling2PrefillGEMM.pp32x128 : nil
+                }
             }
             if Inkling2PrefillGEMM.logEnabled {
                 fputs("[prefill-gemm] \(benchM)x\(n)x\(k) pinned=\(ok ? cfg.name : "mlx") parity=\(ok ? "ok" : "fallback")\n", stderr)
@@ -187,6 +244,91 @@ enum Inkling2PrefillGEMM {
     }
 
     // MARK: - Kernel
+
+    /// Native `metal::tensor_inline` `matmul2d(32, 32, 32)` NAX GEMM with vectorized 64-bit store.
+    private static let tinFastKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_tin",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32;
+const int c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
+if (r0 >= M || c0 >= N) return;
+const int rBase = ALIGN_M ? r0 : ((r0 + 32 <= M) ? r0 : max(0, M - 32));
+const int cBase = ALIGN_N ? c0 : ((c0 + 32 <= N) ? c0 : max(0, N - 32));
+metal::tensor<device T, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tA(
+    const_cast<device T*>(x + size_t(rBase) * K),
+    metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, 32));
+metal::tensor<device T, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tB(
+    const_cast<device T*>(w + size_t(cBase) * K),
+    metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, 32));
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    32, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+auto sA0 = tA.template slice<32, 32>(0, 0);
+auto sB0 = tB.template slice<32, 32>(0, 0);
+auto cT = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(sA0)>, metal::remove_addrspace_t<decltype(sB0)>, float>();
+_Pragma("clang loop unroll(full)")
+for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < K; k0 += 32) {
+    auto sA = tA.template slice<32, 32>(k0, 0);
+    auto sB = tB.template slice<32, 32>(k0, 0);
+    op.run(sA, sB, cT);
+}
+const int col0 = cBase + int(cT.get_multidimensional_index(ushort(0))[0]);
+if constexpr (ALIGN_M && ALIGN_N && (N % 4 == 0)) {
+    _Pragma("clang loop unroll(full)")
+    for (int mb = 0; mb < 2; ++mb) {
+        _Pragma("clang loop unroll(full)")
+        for (int hi = 0; hi < 2; ++hi) {
+            const ushort off = ushort(mb * 16 + hi * 4);
+            const int gr = rBase + int(cT.get_multidimensional_index(off)[1]);
+            device T* dst = y + size_t(gr) * N + col0;
+            vec<T, 4> o0, o1;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                o0[j] = static_cast<T>(cT[off + j]);
+                o1[j] = static_cast<T>(cT[off + 8 + j]);
+            }
+            *(device vec<T, 4>*)(dst) = o0;
+            *(device vec<T, 4>*)(dst + 16) = o1;
+        }
+    }
+} else {
+    const int rEnd = min(r0 + 32, M);
+    const int cEnd = min(c0 + 32, N);
+    _Pragma("clang loop unroll(full)")
+    for (int mb = 0; mb < 2; ++mb) {
+        _Pragma("clang loop unroll(full)")
+        for (int hi = 0; hi < 2; ++hi) {
+            const ushort off = ushort(mb * 16 + hi * 4);
+            const int gr = rBase + int(cT.get_multidimensional_index(off)[1]);
+            if (gr < r0 || gr >= rEnd) continue;
+            device T* dr = y + size_t(gr) * N;
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                const int gc0 = col0 + j;
+                if (gc0 >= c0 && gc0 < cEnd) dr[gc0] = static_cast<T>(cT[off + j]);
+                const int gc1 = col0 + 16 + j;
+                if (gc1 >= c0 && gc1 < cEnd) dr[gc1] = static_cast<T>(cT[off + 8 + j]);
+            }
+        }
+    }
+}
+"""#,
+        header: tinHeader, ensureRowContiguous: true)
+
+    private static let tinHeader = #"""
+#include <metal_tensor>
+#include <metal_cooperative_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+"""#
 
     private static let ppFastKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_pp64x128",
