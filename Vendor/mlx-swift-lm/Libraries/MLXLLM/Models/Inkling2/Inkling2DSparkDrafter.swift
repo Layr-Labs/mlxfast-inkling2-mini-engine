@@ -247,6 +247,12 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     let ws0 = model.markovStep(state: wf, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...], zeroState: true)
                     let ws = model.markovStep(state: ws0.state, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
                     var warmStep: [MLXArray] = [wi.h, wi.residual, wc, wc3, wc4, ws0.state, ws0.latent, ws.state, ws.latent]
+                    // Terminal plans: the last context row skips its gate/candidate columns.
+                    for wk in [1, 2, 3, 4] {
+                        warmStep.append(model.markovContext(
+                            rows: MLXArray.zeros([1, wk, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf,
+                            terminal: true))
+                    }
                     if Inkling2RowSkip.enabled && Inkling2RowSkip.gateDeadSteps, let rowSkipParameters {
                         for gs in [1, 2, 3] {
                             let wsg = model.markovStep(
@@ -1068,10 +1074,12 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             batch == 1
             ? hidden[0].reshaped(1, c.featureWidth)
             : concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth)
+        // Every chain below discards its Markov state after the last step (its last context
+        // row only feeds a latent-only step), so the plan's last row is TERMINAL.
         let plan = model.markovPlan(
             rows: maskRows,
             markovFeatures: model.markovFeatures(hiddenFlat),
-            head: head)
+            head: head, terminal: true)
         if Self.pipelinedSubmission {
             // The engine's round submission joins these; nothing waits here.
             asyncEval(
@@ -1097,7 +1105,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 let sr = step ..< (step + 1)
                 let next = model.markovStep(
                     state: markov, previous: previous,
-                    context: plan.context[0..., sr, 0...].squeezed(axis: 1))
+                    context: plan.context[0..., sr, 0...].squeezed(axis: 1),
+                    needNextState: step < depth - 1)
                 markov = next.state
                 let logits = model.draftLogits(
                     base: base[0..., sr, 0...].squeezed(axis: 1), latent: next.latent, head: head)
@@ -1335,7 +1344,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         var nextRowCount: MLXArray?
         var nextSiblingFlag: MLXArray?
         func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
-            let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head)
+            let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head, terminal: true)
             var markov: MLXArray? = nil
             var previous = seed.reshaped(1)
             var proposals: [MLXArray] = []

@@ -14,6 +14,8 @@ enum Inkling2PrefillGEMM {
     static let enabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM")
     static let fastEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM")
     static let alignNPadEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM_ALIGN_N")
+    static let kvSplitEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_KVSPLIT")
+    private static var kvSplitActive: Bool { kvSplitEnabled }
     private static let logEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { (override ?? enabled) && Inkling2PagedAttention.neuralAcceleratorsAvailable }
@@ -179,12 +181,171 @@ enum Inkling2PrefillGEMM {
             x.dtype == .bfloat16 || x.dtype == .float16
         else { return nil }
         let shape = x.shape, k = shape.last!, rows = x.size / max(k, 1), n = w.dim(0)
-        guard k == w.dim(1), matchesRegularNAX(rows: rows, n: n, k: k),
+        guard k == w.dim(1) else { return nil }
+        if matchesRegularNAX(rows: rows, n: n, k: k),
             let config = fastResolver.resolve(m: rows, weight: w, dtype: x.dtype)
-        else { return nil }
-        return runFast(x.reshaped(rows, k), weight: w, config: config)
-            .reshaped(Array(shape.dropLast()) + [n])
+        {
+            return runFast(x.reshaped(rows, k), weight: w, config: config)
+                .reshaped(Array(shape.dropLast()) + [n])
+        }
+        // pp parity rejected (MLX uses NAX split-K for this shape): reproduce MLX's split-K bits in one launch.
+        if kvSplitActive, let np = splitPartitions(rows: rows, n: n, k: k),
+            splitResolver.ok(m: rows, weight: w, dtype: x.dtype, partitions: np)
+        {
+            return runSplit(x.reshaped(rows, k), weight: w, partitions: np)
+                .reshaped(Array(shape.dropLast()) + [n])
+        }
+        return nil
     }
+
+    // MARK: - Exact split-K (mirrors MLX steel_gemm_splitk_nax: bm64 bn64 bk256, 2x2 SGs)
+
+    /// Number of K partitions MLX's NAX split-K uses for batch-1 `x @ w.T`, or nil if not covered here.
+    static func splitPartitions(rows: Int, n: Int, k: Int) -> Int? {
+        let maxMN = max(rows, n)
+        guard rows > 64, n > 64, k % 32 == 0, k <= 4096,
+            k >= 3 * maxMN || (maxMN <= 1024 && k > 2 * maxMN)
+        else { return nil }
+        let psz = splitPartitionSize(k: k)
+        let np = (k + psz - 1) / psz
+        return (psz % 32 == 0 && np == 2) ? np : nil
+    }
+
+    static func splitPartitionSize(k: Int) -> Int { k <= 1024 ? k / 2 : (k <= 2048 ? 1024 : 2048) }
+
+    private struct SplitKey: Hashable { let m: Int; let n: Int; let k: Int; let np: Int; let dtype: DType }
+    private final class SplitLaunchCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [SplitKey: MLXFast.MLXFastKernel.Launch] = [:]
+        func launch(_ key: SplitKey, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
+            lock.withLock {
+                if let hit = cache[key] { return hit }
+                let built = make(); cache[key] = built; return built
+            }
+        }
+    }
+    private static let splitLaunches = SplitLaunchCache()
+
+    private static func runSplit(_ xFlat: MLXArray, weight w: MLXArray, partitions np: Int) -> MLXArray {
+        let m = xFlat.dim(0), k = xFlat.dim(1), n = w.dim(0)
+        let psz = splitPartitionSize(k: k)
+        let tilesM = (m + 63) / 64, tilesN = (n + 63) / 64
+        let swiz = (tilesM >= 4 && tilesN >= 4) ? 2 : 0
+        let launch = splitLaunches.launch(SplitKey(m: m, n: n, k: k, np: np, dtype: xFlat.dtype)) {
+            let span = 1 << swiz
+            let threads = 128 * np
+            return ppSplitKernel.prepare(
+                template: [
+                    ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz), ("NP", np), ("PSZ", psz), ("WM", 2), ("WN", 2),
+                    ("ALIGN_M", m % 64 == 0), ("ALIGN_N", n % 64 == 0),
+                ],
+                grid: ((tilesN * span) * threads, (tilesM + span - 1) / span, 1),
+                threadGroup: (threads, 1, 1),
+                outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
+        }
+        return launch([xFlat, w])[0]
+    }
+
+    private final class SplitResolver: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [SplitKey: Bool] = [:]
+        func ok(m: Int, weight w: MLXArray, dtype: DType, partitions np: Int) -> Bool {
+            let key = SplitKey(m: m, n: w.dim(0), k: w.dim(1), np: np, dtype: dtype)
+            if let hit = lock.withLock({ cache[key] }) { return hit }
+            let n = key.n, k = key.k
+            let xSynth = sin((MLXArray(0 ..< (m * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
+                .asType(dtype).reshaped(m, k)
+            eval(xSynth, w)
+            let out = Inkling2PrefillGEMM.runSplit(xSynth, weight: w, partitions: np)
+            let ref = MLX.matmul(xSynth, w.T)
+            eval(out, ref)
+            let good = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
+            if Inkling2PrefillGEMM.logEnabled || !good {
+                fputs("[prefill-gemm] splitk \(m)x\(n)x\(k) np=\(np) parity=\(good ? "ok" : "fallback")\n", stderr)
+            }
+            Memory.clearCache()
+            return lock.withLock { cache[key] = good; return good }
+        }
+    }
+    private static let splitResolver = SplitResolver()
+
+    private static let ppSplitKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_splitk",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sgAll = simdgroup_index_in_threadgroup;
+const int part = int(sgAll) / (WM * WN), sg = int(sgAll) % (WM * WN);
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+if (ty * (WM * 32) >= M || tx * (WN * 32) >= N) return;
+const int r0 = ty * (WM * 32) + (sg / WN) * 32, c0 = tx * (WN * 32) + (sg % WN) * 32;
+const bool valid = (r0 < M && c0 < N);
+threadgroup float tgbuf[(NP - 1) * 4096];
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+const short2 fc = dg::coord(lane);
+if (valid) {
+const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+const device T* bp = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+ap += part * PSZ; bp += part * PSZ;
+const int plen = min(PSZ, K - part * PSZ);
+vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < plen - 32; k0 += 32) {
+    dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+    dg::load_frag(a0, ap + 16, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+    dg::load_frag(a1, ap + 16, ao2, ao3);
+    ap += 32; bp += 32;
+    dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+    dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+    dg::load_frag(a0, ap, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+    dg::load_frag(a1, ap, ao2, ao3);
+}
+dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+dg::load_frag(a0, ap + 16, ao0, ao1);
+dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+dg::load_frag(a1, ap + 16, ao2, ao3);
+dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+}
+if (part > 0) {
+    threadgroup float* dst = tgbuf + (part - 1) * 4096 + sg * 1024 + lane;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 8; i++) {
+        dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
+        dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (part == 0 && valid) {
+    _Pragma("clang loop unroll(disable)")
+    for (int p = 1; p < NP; p++) {
+        threadgroup float* src = tgbuf + (p - 1) * 4096 + sg * 1024 + lane;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 8; i++) {
+            c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
+            c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
+        }
+    }
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+}
+"""#,
+        header: header, ensureRowContiguous: true)
 
     // MARK: - Kernel
 
