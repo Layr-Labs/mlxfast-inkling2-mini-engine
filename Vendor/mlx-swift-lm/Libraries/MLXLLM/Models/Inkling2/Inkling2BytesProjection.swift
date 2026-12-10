@@ -2561,7 +2561,7 @@ public enum Inkling2BytesProjection {
         let bytesPerExpert = weights.nbytes / experts
         guard bytesPerExpert >= 16, weights.nbytes % (experts * 16) == 0 else { return nil }
         let expV4 = bytesPerExpert / 16
-        let touchV4 = min(expV4, (1024 * 1024) / 16)
+        let touchV4 = min(expV4, (512 * 1024) / 16)
         let effStride = 8
         let stepsPerExp = touchV4 / effStride
         guard stepsPerExp > 0 else { return nil }
