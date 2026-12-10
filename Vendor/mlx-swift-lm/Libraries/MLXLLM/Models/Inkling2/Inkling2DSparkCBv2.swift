@@ -35,13 +35,59 @@ extension Inkling2Model {
     }
 
     func dsparkFeatures(_ captured: Inkling2CapturedHidden) -> MLXArray {
-        concatenated(
-            dsparkVisits.map { visit in
-                guard let row = captured[visit] else {
-                    preconditionFailure("Inkling2 DSpark: visit \(visit) was not captured")
-                }
-                return row
-            }, axis: -1)
+        let rows = dsparkVisits.map { visit in
+            guard let row = captured[visit] else {
+                preconditionFailure("Inkling2 DSpark: visit \(visit) was not captured")
+            }
+            return row
+        }
+        if Self.featuresOneCopyEnabled, let one = Self.featuresOneCopy(rows) { return one }
+        return concatenated(rows, axis: -1)
+    }
+
+    /// `DARKBLOOM_INKLING2_FEATURES_ONE_COPY` (default 1): the four captured rows are copied into
+    /// the `[..., 4 * hidden]` feature array by ONE launch instead of `concatenated`'s four general
+    /// copies (one per piece). Element `(row, q, e)` of the output is element `(row, e)` of piece
+    /// `q`, read through the piece's own strides: the same bytes. 0 = `concatenated`.
+    static let featuresOneCopyEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FEATURES_ONE_COPY"] != "0"
+
+    private static let featuresOneCopyKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_features_one_copy",
+        inputNames: ["a0", "a1", "a2", "a3"],
+        outputNames: ["out"],
+        source: """
+            const uint gid = thread_position_in_grid.x;
+            if (gid >= uint(R * 4 * H)) return;
+            const uint e = gid % uint(H), q = (gid / uint(H)) % 4u, r = gid / uint(4 * H);
+            const device T* src = q == 0u ? a0 : q == 1u ? a1 : q == 2u ? a2 : a3;
+            const int nd = q == 0u ? a0_ndim : q == 1u ? a1_ndim : q == 2u ? a2_ndim : a3_ndim;
+            const auto sh = q == 0u ? a0_shape : q == 1u ? a1_shape : q == 2u ? a2_shape : a3_shape;
+            const auto st = q == 0u ? a0_strides : q == 1u ? a1_strides : q == 2u ? a2_strides : a3_strides;
+            int64_t off = int64_t(e) * st[nd - 1];
+            uint rem = r;
+            for (int d = nd - 2; d >= 0; d--) {
+                const uint n = uint(sh[d]);
+                off += int64_t(rem % n) * st[d];
+                rem /= n;
+            }
+            out[gid] = src[off];
+            """,
+        ensureRowContiguous: false)
+
+    private static func featuresOneCopy(_ rows: [MLXArray]) -> MLXArray? {
+        guard rows.count == 4, let a = rows.first, a.ndim >= 1, a.ndim <= 4,
+            rows.allSatisfy({ $0.shape == a.shape && $0.dtype == a.dtype })
+        else { return nil }
+        let h = a.dim(-1), r = a.size / max(h, 1)
+        guard h > 0, r > 0, r * 4 * h < Int(Int32.max) else { return nil }
+        let total = r * 4 * h
+        let outShape = Array(a.shape.dropLast()) + [4 * h]
+        return featuresOneCopyKernel(
+            rows,
+            template: [("T", a.dtype), ("R", r), ("H", h)],
+            grid: ((total + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [outShape], outputDTypes: [a.dtype])[0]
     }
 }
 

@@ -1822,11 +1822,7 @@ if (tid < OUTS * SK) {
             """,
         header: rowHeader)
 
-    private static let gateTailFlatKernel = MLXFast.metalKernel(
-        name: "inkling2_gate_tail_flat",
-        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
-        outputNames: ["vals"],
-        source: """
+    private static let gateTailFlatSource = """
 alignas(16) threadgroup float dv[ROWS * RANK];
 const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
 const int e = gid >> 1, isG = gid & 1, g = int(threadgroup_position_in_grid.y);
@@ -1985,8 +1981,183 @@ for (int r = 0; r < ROWS; r++) {
     }
 }
 }
-""",
+"""
+
+    private static let gateTailFlatKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_flat",
+        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
+        outputNames: ["vals"],
+        source: gateTailFlatSource,
         header: rowHeader)
+
+    /// `inkling2_gate_tail_flat` + `inkling2_gate_tail_scale_reduce_pairs` in ONE launch for the
+    /// 3-row attention gate tail (`DARKBLOOM_INKLING2_FLAT_SCALE`, default 1; 0 = the record's two
+    /// launches). Every threadgroup runs the flat kernel's body unchanged (same element per thread
+    /// pair, same FMA chains, same `vals` store), then counts itself in on a device counter of its
+    /// gate. The last threadgroup of a gate to arrive (every `vals` of that gate is then written)
+    /// runs the scale-reduce for the gate's live rows exactly as the 1024-thread scale kernel does:
+    /// a virtual thread `t` (0..1023) folds `fma(v, v, .)` over `e = t, t + 1024, t + 2048` in that
+    /// order, the 32 virtual threads of virtual simdgroup `s` are summed by the same lane ladder
+    /// (`ink2_simd_total`, run on a real simdgroup holding them in lanes 0..31), the 32 simdgroup
+    /// totals are added in index order by one thread, and `rsqrt(sum / H + eps)` scales
+    /// `nw[e] * (v * scale)` into `out` and the projection pairs. The last threadgroup then zeroes
+    /// its counter for the next launch. Removes one dependent launch per gated visit.
+    private static let gateTailFlatScalePairsKernel: MLXFast.MLXFastKernel = {
+        precondition(gateTailFlatSource.components(separatedBy: "if (e >= H) return;").count == 2,
+            "flat scale: flat early return not found once")
+        let body = "threadgroup uint ink2_fs_last[1];\nthreadgroup float ink2_fs_red[ROWS * 33];\n"
+            + gateTailFlatSource.replacingOccurrences(of: "if (e >= H) return;", with: "if (e < H) {") + "\n}\n"
+        let tail = """
+if constexpr (FS_MODE == 0) return;
+if constexpr (FS_MODE == 1) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+if (local == 0) {
+    device atomic_uint* cnt = reinterpret_cast<device atomic_uint*>(counters);
+    const uint total = uint(threadgroups_per_grid.x);
+    if constexpr (FS_MODE == 2) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    const uint arr = atomic_fetch_add_explicit(&cnt[SLOT * 4 + g], 1u, memory_order_relaxed);
+    ink2_fs_last[0] = arr == total - 1u ? 1u : 0u;
+    if (arr == total - 1u) {
+        atomic_store_explicit(&cnt[SLOT * 4 + g], 0u, memory_order_relaxed);
+        if constexpr (FS_MODE == 2) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    }
+}
+threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+if (ink2_fs_last[0] == 0u) return;
+if constexpr (FS_MODE == 1) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+{
+    // A real thread holds virtual threads t = local + TA * k (k < VPER), i.e. the elements
+    // local + TA * k + 1024 * i: every value it needs is loaded once, before any reduction or store.
+    constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT, RSG = TA / 32, VPER = NSGP / RSG;
+    constexpr int PER = VPER * EPT;
+    const int lane = int(thread_index_in_simdgroup), sgi = int(simdgroup_index_in_threadgroup);
+    const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
+    float vv[ROWS * PER];
+    float wv[PER];
+    #pragma unroll
+    for (int q = 0; q < PER; q++) {
+        const int ee = local + TA * (q / EPT) + NT * (q % EPT);
+        wv[q] = ee < H ? float(nw[ee]) : 0.0f;
+    }
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        const size_t rb = (size_t(g) * ROWS + r) * H;
+        #pragma unroll
+        for (int q = 0; q < PER; q++) {
+            const int ee = local + TA * (q / EPT) + NT * (q % EPT);
+            vv[r * PER + q] = (r < lr && ee < H) ? vals[rb + ee] : 0.0f;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        if (r < lr) {
+            #pragma unroll
+            for (int k = 0; k < VPER; k++) {
+                float ss = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) {
+                    const int ee = local + TA * k + NT * i;
+                    if (ee < H) { const float v = vv[r * PER + k * EPT + i]; ss = fma(v, v, ss); }
+                }
+                ss = ink2_simd_total(ss);
+                if (lane == 0) ink2_fs_red[r * 33 + sgi + RSG * k] = ss;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local < lr) {
+        float t = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < NSGP; s++) t += ink2_fs_red[local * 33 + s];
+        ink2_fs_red[local * 33 + 32] = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        if (r < lr) {
+            const size_t rb = (size_t(g) * ROWS + r) * H;
+            const float scale = metal::precise::rsqrt(ink2_fs_red[r * 33 + 32] / float(H) + prm[0]);
+            #pragma unroll
+            for (int q = 0; q < PER; q++) {
+                const int ee = local + TA * (q / EPT) + NT * (q % EPT);
+                if (ee < H) {
+                    const T value = static_cast<T>(wv[q] * (vv[r * PER + q] * scale));
+                    out[rb + ee] = value;
+                    ink2_store_projection_pair(packedX, size_t(g), H, r, lr, ee, value);
+                }
+            }
+        }
+    }
+}
+"""
+        return MLXFast.metalKernel(
+            name: "inkling2_gate_tail_flat_scale_pairs",
+            inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows",
+                         "nw0", "nw1", "nw2", "prm", "counters"],
+            outputNames: ["vals", "out", "packedX"],
+            source: body + tail,
+            header: rowHeader + "\n" + projectionPairHeader,
+            mutableInputs: ["counters"])
+    }()
+    /// The 3-row sibling verify's `tokensParams` `[l, float(sib), 0 x 6]` written by ONE launch
+    /// (`DARKBLOOM_INKLING2_TOKENS_PARAMS_ONE`, default 1) instead of `concatenated` of a host
+    /// constant, `sib.asType(.float32)` and `zeros(6)` (a fill, a cast and three copies). The same
+    /// conversion (`static_cast<float>`) and the same eight floats. 0 = `concatenated`.
+    static let tokensParamsOneLaunch =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TOKENS_PARAMS_ONE"] != "0"
+    static let tokensParamsSibKernel = MLXFast.metalKernel(
+        name: "inkling2_tokens_params_sib",
+        inputNames: ["sib"],
+        outputNames: ["out"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i < 8u) out[i] = i == 0u ? float(L) : (i == 1u ? static_cast<float>(sib[0]) : 0.0f);
+            """)
+
+    /// `DARKBLOOM_INKLING2_FLAT_SCALE` (default 1): see `gateTailFlatScalePairsKernel`. 0 = record.
+    static let flatScaleFusedEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FLAT_SCALE"] != "0"
+    /// Threadgroup size of the fused flat + scale launch (`DARKBLOOM_INKLING2_FLAT_SCALE_TA`: 128,
+    /// 256 or 512; default 512). Only which thread pair computes an element changes, not its chain;
+    /// the last threadgroup keeps `3 * 32 * 3 / (TA / 32)` values in registers (M4 profile: fused
+    /// launch 32.8 / 24.1 / 20.2 us at 128 / 256 / 512 against 12.2 + 5.3 us for the two launches).
+    static let flatScaleThreads: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FLAT_SCALE_TA"] ?? "") ?? 512
+        return [128, 256, 512].contains(v) ? v : 512
+    }()
+    /// Publication of a threadgroup's `vals` before it counts itself in
+    /// (`DARKBLOOM_INKLING2_FLAT_SCALE_FENCE`): 1 = a device-scope fence in every thread (and again
+    /// in every thread of the last threadgroup), 2 = a device-memory threadgroup barrier and one
+    /// fence by the counting thread on each side (default). 0 is a timing probe only: no tail, no
+    /// `out` (wrong results).
+    static let flatScaleFenceMode: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FLAT_SCALE_FENCE"] ?? "") ?? 2
+        return [0, 1, 2].contains(v) ? v : 2
+    }()
+    private static let flatScaleCounters = FlatScaleCounters()
+    private final class FlatScaleCounters: @unchecked Sendable {
+        private let lock = NSLock()
+        private struct Key: Hashable { let owner: ObjectIdentifier; let stream: ObjectIdentifier }
+        private var entries: [Key: (counters: MLXArray, launches: UInt64, stream: MLX.Stream)] = [:]
+        /// Eight zeroed counters per (gate, stream); launches alternate between counters 0..3 and
+        /// 4..7. Each launch's last threadgroup re-zeroes the counter it used.
+        func next(_ owner: AnyObject, stream: MLX.Stream) -> (MLXArray, Int) {
+            let key = Key(owner: ObjectIdentifier(owner), stream: ObjectIdentifier(stream))
+            let (c, slot, fresh): (MLXArray, Int, Bool) = lock.withLock {
+                if entries.count > 4096, entries[key] == nil { entries.removeAll() }
+                if var en = entries[key] {
+                    en.launches &+= 1
+                    entries[key] = en
+                    return (en.counters, Int(en.launches & 1), false)
+                }
+                let c = MLXArray([UInt32](repeating: 0, count: 8))
+                entries[key] = (c, 1, stream)
+                return (c, 1, true)
+            }
+            if fresh { eval(c) }
+            return (c, slot)
+        }
+    }
 
     /// `DARKBLOOM_INKLING2_GATE_TAIL_ROWSPLIT` (default 1): in `inkling2_gate_tail_flat` the gain
     /// lane of each (forget, gain) pair finishes the odd rows instead of idling while the forget lane
@@ -3258,6 +3429,26 @@ extension Inkling2Kernels {
         key.c = nn * 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0)
         let lrScalar = liveRowsScalar(allowSkip: rows > 1)
+        if flatScaleFusedEnabled, nn > 1, nn <= 3, rows == 3, onProjectionPairs != nil,
+            dtype == .bfloat16, hidden % 32 == 0, let owner = gates.first
+        {
+            let fta = flatScaleThreads, ln = nn - 1
+            let (counters, slot) = flatScaleCounters.next(owner, stream: MLX.Stream.defaultStream)
+            var fkey = LaunchKey(kernel: 71, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
+            fkey.c = nn * 100 + msg0; fkey.d = rank + 100_000 * slot
+            fkey.e = (gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0) + 10 * (norms[0].dtype == .float32 ? 1 : norms[0].dtype == .float16 ? 2 : 0)
+            fkey.f = mf + 4 * fta + (gateTailRowSplit ? 4096 : 0) + 10_000 * flatScaleFenceMode
+            let outs = lc.launch(fkey) {
+                gateTailFlatScalePairsKernel.prepare(
+                    template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", fta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit),
+                               ("NWT", norms[0].dtype), ("SLOT", slot), ("FS_MODE", flatScaleFenceMode)],
+                    grid: (((2 * hidden + fta - 1) / fta) * fta, nn, 1), threadGroup: (fta, 1, 1),
+                    outputShapes: [[nn, rows, hidden], [nn, rows, hidden], [nn, 4, hidden]],
+                    outputDTypes: [.float32, dtype, dtype])
+            }([down, hg, messages] + fg + [lrScalar, norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), counters])
+            onProjectionPairs?(outs[2])
+            return outs[1]
+        }
         let vals = lc.launch(key) {
             gateTailFlatKernel.prepare(
                 template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
@@ -3486,7 +3677,14 @@ extension Inkling2Kernels {
             let pos = state.positions, eng = state as? Inkling2EngineStepState
             self.launchCache = LocalLaunchCache.current
             self.positionsInt32 = pos.dtype == .int32 ? pos : pos.asType(.int32)
-            if b == 1, l == 3, let sib = Inkling2SiblingVerify.current {
+            if b == 1, l == 3, let sib = Inkling2SiblingVerify.current, Inkling2Kernels.tokensParamsOneLaunch,
+                sib.size == 1
+            {
+                self.tokensParams = Inkling2Kernels.tokensParamsSibKernel(
+                    [sib], template: [("ST", sib.dtype), ("L", l)],
+                    grid: (32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[8]], outputDTypes: [.float32])[0]
+            } else if b == 1, l == 3, let sib = Inkling2SiblingVerify.current {
                 self.tokensParams = concatenated([
                     MLXArray([Float(l)]),
                     sib.asType(.float32).reshaped(1),
