@@ -171,8 +171,13 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
     let packed: MLXArray   // uint32 (modes 1, 3, 4) or uint16 (mode 5)
     let allFit: Bool       // true when 0 rows overflowed to raw fallback (verified on GPU)
 
+    // Each published copy is immutable and keeps the existing packed buffer alive.
+    private(set) weak var plane3Weight: MLXArray?
+    let plane3Enabled: Bool
+
     init(
-        experts: Int, outputs: Int, inputs: Int, mode: Int, packed: MLXArray, allFit: Bool = false
+        experts: Int, outputs: Int, inputs: Int, mode: Int, packed: MLXArray, allFit: Bool = false,
+        plane3Weight: MLXArray? = nil, plane3Enabled: Bool = false
     ) {
         self.experts = experts
         self.outputs = outputs
@@ -180,6 +185,8 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
         self.mode = mode
         self.packed = packed
         self.allFit = allFit
+        self.plane3Weight = plane3Weight
+        self.plane3Enabled = plane3Enabled
     }
 }
 
@@ -213,6 +220,17 @@ enum Inkling2NVFP4Scales5 {
         guard enabled || mxSc3Enabled, let id = scaleIdentity(scales) else { return nil }
         guard let bank = lock.withLock({ banks[id]?.1 }) else { return nil }
         return (bank.mode >= 4 ? mxSc3Enabled : enabled) ? bank : nil
+    }
+
+    static func recordPlane3(_ enabled: Bool, weight: MLXArray, scales: MLXArray, bank: Inkling2NVFP4Scales5Bank) {
+        guard let id = scaleIdentity(scales) else { return }
+        lock.withLock {
+            guard let (owner, current) = banks[id], current === bank else { return }
+            let chosen = Inkling2NVFP4Scales5Bank(
+                experts: bank.experts, outputs: bank.outputs, inputs: bank.inputs, mode: bank.mode,
+                packed: bank.packed, allFit: bank.allFit, plane3Weight: weight, plane3Enabled: enabled)
+            banks[id] = (owner, chosen)
+        }
     }
 
     static func lookupNVFP4(_ scales: MLXArray, k: Int? = nil) -> Inkling2NVFP4Scales5Bank? {
