@@ -2746,6 +2746,34 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 for (int grp = ks; grp < K / 64; grp += SK) {
                     const float sc = float(scales8[size_t(row) * (K / 64) + grp]);
                     simdgroup_float8x8 part0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    if constexpr (S2_UNROLL) {
+                        // Both halves' code and activation reads go out before the first half's
+                        // MMAs (each half was a dependent read -> MMA step); same MMAs, same order.
+                        const int kx0 = (grp * 2) * 32 + (fm / 2) * 8, kx1 = kx0 + 32;
+                        const size_t cb = size_t(row) * (K / 8) + (grp * 2) * 4 + q;
+                        const uint2 u0 = ((const device uint2*)codes8)[cb];
+                        const uint2 u1 = ((const device uint2*)codes8)[cb + 4];
+                        const uint4 xa0 = *((const device uint4*)(x + xo0 + kx0)), xb0 = *((const device uint4*)(x + xo1 + kx0));
+                        const uint4 xa1 = *((const device uint4*)(x + xo0 + kx1)), xb1 = *((const device uint4*)(x + xo1 + kx1));
+                        {
+                            const char4 c0 = as_type<char4>(u0.x), c1 = as_type<char4>(u0.y);
+                            simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
+                            A0.thread_elements()[0] = static_cast<T>(c0.x); A0.thread_elements()[1] = static_cast<T>(c0.y);
+                            A1.thread_elements()[0] = static_cast<T>(c0.z); A1.thread_elements()[1] = static_cast<T>(c0.w);
+                            A2.thread_elements()[0] = static_cast<T>(c1.x); A2.thread_elements()[1] = static_cast<T>(c1.y);
+                            A3.thread_elements()[0] = static_cast<T>(c1.z); A3.thread_elements()[1] = static_cast<T>(c1.w);
+                            ink2_mma_b4(part0, A0, A1, A2, A3, xa0, xb0, sh);
+                        }
+                        {
+                            const char4 c0 = as_type<char4>(u1.x), c1 = as_type<char4>(u1.y);
+                            simdgroup_matrix<T, 8, 8> A0, A1, A2, A3;
+                            A0.thread_elements()[0] = static_cast<T>(c0.x); A0.thread_elements()[1] = static_cast<T>(c0.y);
+                            A1.thread_elements()[0] = static_cast<T>(c0.z); A1.thread_elements()[1] = static_cast<T>(c0.w);
+                            A2.thread_elements()[0] = static_cast<T>(c1.x); A2.thread_elements()[1] = static_cast<T>(c1.y);
+                            A3.thread_elements()[0] = static_cast<T>(c1.z); A3.thread_elements()[1] = static_cast<T>(c1.w);
+                            ink2_mma_b4(part0, A0, A1, A2, A3, xa1, xb1, sh);
+                        }
+                    } else {
                     #pragma clang loop unroll(disable)
                     for (int half_ = 0; half_ < 2; half_++) {
                         const int kx = (grp * 2 + half_) * 32 + (fm / 2) * 8;
@@ -2757,6 +2785,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                         A2.thread_elements()[0] = static_cast<T>(c1.x); A2.thread_elements()[1] = static_cast<T>(c1.y);
                         A3.thread_elements()[0] = static_cast<T>(c1.z); A3.thread_elements()[1] = static_cast<T>(c1.w);
                         ink2_mma_b4(part0, A0, A1, A2, A3, *((const device uint4*)(x + xo0 + kx)), *((const device uint4*)(x + xo1 + kx)), sh);
+                    }
                     }
                     acc8.thread_elements()[0] = fma(sc, part0.thread_elements()[0], acc8.thread_elements()[0]);
                     acc8.thread_elements()[1] = fma(sc, part0.thread_elements()[1], acc8.thread_elements()[1]);
@@ -3141,24 +3170,49 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         return (out[0], out[1])
     }
 
+    /// `DARKBLOOM_INKLING2_EXACT_TG` (default 256; the record's 64): threadgroups of
+    /// `adaptive_exact_select`. The kernel walks the candidate tiles `tg, tg + TILEGROUPS, ...` one
+    /// after another per threadgroup, so in the rounds with many candidates (2% of rounds carry about
+    /// 70% of this kernel's time on M4, about 2.4 ms each) 64 two-simdgroup threadgroups leave most of
+    /// the GPU idle while each walks ten or more tiles in a chain. The per-threadgroup bests are merged
+    /// by a total order (value, then lowest index; NaN index by min; counts by integer sum), so the
+    /// result does not depend on which threadgroup took which tile: same token, flag and counts.
+    /// Threadgroups past the tile count return after one read, as before.
+    /// `DARKBLOOM_INKLING2_EXACT_S2_UNROLL` (default 1): the int8 Stage-2 bound inside
+    /// `adaptive_exact_select` reads both 32-wide halves of a 64-group (codes and activations) before
+    /// the first half's MMAs instead of read -> MMA, read -> MMA (the loop was `unroll(disable)`), so a
+    /// tile's 36 dependent read steps per simdgroup become 18. Same MMAs in the same order: same bits.
+    /// 0 = the record's loop.
+    static let adaptiveStage2Unroll =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXACT_S2_UNROLL"] != "0"
+
+    static let adaptiveExactThreadgroups: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXACT_TG"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), [64, 128, 256, 512].contains(v)
+        else { return 256 }
+        return v
+    }()
+
     private func adaptiveExactSelect(
         _ hidden: MLXArray, norm: MLXArray, list1: MLXArray, state: MLXArray, tau1: MLXArray,
         preSeed: Bool = false, liveRows: MLXArray? = nil
     ) -> (tokens: MLXArray, flags: MLXArray, countsOut: MLXArray) {
         let r = hidden.dim(0), sk = Inkling2Kernels.splitK(columns), hasLR = liveRows != nil
         let slimUnr = (Self.certOpt & 2) != 0
+        let tgs = Self.adaptiveExactThreadgroups
         let out = Self.launchCache.launch(
             LaunchKey(
                 kind: 9, a: r, b: columns, c: rows,
-                d: (sk << 2) | (preSeed ? 2 : 0) | (hasLR ? 1 : 0) | (slimUnr ? 128 : 0))
+                d: (sk << 2) | (preSeed ? 2 : 0) | (hasLR ? 1 : 0) | (slimUnr ? 128 : 0) | (tgs << 8))
         ) {
             Self.adaptiveExactSelectKernel.prepare(
                 template: [
                     ("T", DType.bfloat16), ("K", columns),
-                    ("SK", sk), ("TILEGROUPS", Self.exactThreadgroups),
+                    ("SK", sk), ("TILEGROUPS", tgs),
                     ("HAS_LIVE_ROWS", hasLR), ("PRE_SEED", preSeed), ("SLIM_UNR", slimUnr),
+                    ("S2_UNROLL", Self.adaptiveStage2Unroll),
                 ],
-                grid: (Self.exactThreadgroups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+                grid: (tgs * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[r], [r], [2]], outputDTypes: [.int32, .int32, .uint32])
         }([
             hidden, weight, softcapTable, list1, state, codes8, scales8, bound8, norm,

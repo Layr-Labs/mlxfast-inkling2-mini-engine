@@ -1906,6 +1906,12 @@ public final class Inkling2DSparkModel: Module {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SEPARATE_PROBABILITIES"]
             .map { $0 == "1" } ?? true
 
+    /// `DARKBLOOM_INKLING2_DSPARK_MERGE_BATCH` (default 1): the FlashDecoding merge reads four
+    /// splits' partial outputs before adding them (same order, same `wsp != 0` guard) instead of
+    /// one dependent read per split. Same bits. 0 = the record's loop.
+    static let sdpaMergeBatchEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_MERGE_BATCH"] != "0"
+
     private static let sdpaLaneOperandsEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_LANE_OPERANDS"] != "0"
 
@@ -2218,9 +2224,32 @@ public final class Inkling2DSparkModel: Module {
         if (lane < uint(SPLIT_K)) { const size_t sIdx = size_t(qh * uint(SPLIT_K) + lane) * Q_ROWS + tok; m = pMax[sIdx]; l = pSum[sIdx]; }
         const float mMax = simd_max(m), w = (lane < uint(SPLIT_K) && l > 0.0f) ? exp(m - mMax) : 0.0f, lTot = simd_sum(l * w), myW = lTot > 0.0f ? (w / lTot) : 0.0f;
         float4 acc = float4(0.0f);
+        if constexpr (MB) {
+            // Four splits' partial outputs are read before any of them is added (the reads were
+            // inside the `wsp != 0` branch, so each waited for the previous one); the adds keep the
+            // same order and the same `wsp != 0` guard, so a skipped split's value is never used.
+            const device float4* pb = (const device float4*)(pOut + (size_t(qh * uint(SPLIT_K)) * Q_ROWS + tok) * 128u + lane * 4u);
+            const size_t sps = size_t(Q_ROWS) * 32u;
+            #pragma unroll
+            for (int sp0 = 0; sp0 < SPLIT_K; sp0 += 4) {
+                float4 pv[4];
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (sp0 + j < SPLIT_K) pv[j] = pb[size_t(sp0 + j) * sps];
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    if (sp0 + j < SPLIT_K) {
+                        const float wsp = simd_shuffle(myW, ushort(sp0 + j));
+                        if (wsp != 0.0f) acc = fma(pv[j], float4(wsp), acc);
+                    }
+                }
+            }
+        } else {
         for (int sp = 0; sp < SPLIT_K; sp++) {
             const float wsp = simd_shuffle(myW, ushort(sp));
             if (wsp != 0.0f) acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)), float4(wsp), acc);
+        }
         }
         ((device uint2*)(out + size_t(tok * uint(QH) + qh) * 128u))[lane] = uint2(dspark_pack2(acc.x, acc.y), dspark_pack2(acc.z, acc.w));
         """, header: metalHeader)
@@ -4423,7 +4452,7 @@ public final class Inkling2DSparkModel: Module {
             let mergeSG = qRows * c.numAttentionHeads
             let attendedFlat = Self.runCached(9, qRows, c.numAttentionHeads, c.headDim, sk, part) {
                 Self.sdpaMergeKernel.prepare(
-                    template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk)],
+                    template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk), ("MB", Self.sdpaMergeBatchEnabled)],
                     grid: (((mergeSG + 3) / 4) * 128, 1, 1), threadGroup: (128, 1, 1),
                     outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
                     outputDTypes: [.bfloat16])
