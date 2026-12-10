@@ -78,6 +78,7 @@ enum Inkling2PrefillOpt {
     /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT` (default `1` when `D7_4 != 0`, else `0`):
     /// - `1`: mid-`r` deferred weight prefetch + split `s01`/`s23` shuffle (`-6..-8` live GPRs in `GATHER_BK > 0`).
     /// - `2`: `TIGHT=1` + dual-`16x32x16` (`aCT16` shared across `cT0`/`cT1` for `M0=32`, `-10..-12` live GPRs in `BK=16` `aCT`).
+    static let pairFullRows = envInt("DARKBLOOM_INKLING2_PAIR_M32", default: 1) != 0
     static let moeBK16Tight: Int = envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT", default: d74Enabled ? 1 : 0)
     static let moeUpGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: d74Enabled ? 1 : 0) != 0
     static let moeDownGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY", default: 1) != 0
@@ -2927,6 +2928,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
                         ("INLINE_RAW", inlineRaw), ("RANK_CB", rankCB), ("DIRECT_RANK", directRank),
+                        ("PAIR_M32", Inkling2PrefillOpt.pairFullRows),
                         ("REGISTER_UNPACK", registerUnpack), ("UNPACK_12OP", nvUnpack12Op), ("NARROW_MUL", nvNarrowMul),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
                         ("COMPACT_GRID", compactGrid),
@@ -3628,7 +3630,18 @@ if (expert < 0) break;
 const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt = 0u, m_off = 0u, m_rem = 0u;
-if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
+constexpr bool canPair = PAIR_M32 && LMODE == 1 && INTERLEAVE_FLAG &&
+                         GATHER_BK == 16 && USE_ACT && TIGHT == 1;
+const bool paired = canPair && cnt > 48u && cnt <= 64u && flag != 0u;
+bool assigned;
+if (paired) {
+    nt = xblk * 4u + simdgroup_index_in_threadgroup;
+    m_rem = cnt;
+    assigned = flag == 1u && nt < uint(N / 32);
+} else {
+    assigned = cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem);
+}
+if (assigned) {
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
 const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
@@ -3643,7 +3656,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
     if constexpr (GATHER_BK > 0) {
         constexpr bool DUAL16 = (TIGHT == 2 && GATHER_BK == 16 && USE_ACT);
-        constexpr int OP_M = DUAL16 ? 16 : M0;
+        constexpr bool DUAL32 = M0 == 64;
+        constexpr int OP_M = DUAL32 ? 32 : (DUAL16 ? 16 : M0);
         constexpr auto desc0 = rnax::matmul2d_descriptor(
             OP_M, 32, GATHER_BK, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
         rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
@@ -3673,6 +3687,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     ao2 = rnax::a_group_off<0u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
                     ao3 = rnax::a_group_off<4u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
                 }
+            } else if constexpr (DUAL32) {
+                ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                ao4 = rnax::a_group_off<0u, UP>(aCT, order, r_lo + 32u, r_hi, uint(K), uint(TOPK));
+                ao5 = rnax::a_group_off<4u, UP>(aCT, order, r_lo + 32u, r_hi, uint(K), uint(TOPK));
+                ao6 = rnax::a_group_off<8u, UP>(aCT, order, r_lo + 32u, r_hi, uint(K), uint(TOPK));
+                ao7 = rnax::a_group_off<12u, UP>(aCT, order, r_lo + 32u, r_hi, uint(K), uint(TOPK));
             } else {
                 if constexpr (M0 == 32) {
                     ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
@@ -3797,12 +3818,20 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                             op0.run(aCT, wCT, cT1_ref);
                         }
                     } else {
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 0u,  ao0, ao1, ao2, ao3);
+                        rnax::load_act_bk16<OP_M>(aCT, x + kt * 64u + 0u,  ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 16u, ao0, ao1, ao2, ao3);
+                        if constexpr (DUAL32) {
+                            rnax::load_act_bk16<32>(aCT, x + kt * 64u + 0u, ao4, ao5, ao6, ao7);
+                            op0.run(aCT, wCT, cT1_ref);
+                        }
+                        rnax::load_act_bk16<OP_M>(aCT, x + kt * 64u + 16u, ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
+                        if constexpr (DUAL32) {
+                            rnax::load_act_bk16<32>(aCT, x + kt * 64u + 16u, ao4, ao5, ao6, ao7);
+                            op0.run(aCT, wCT, cT1_ref);
+                        }
                     }
                     if constexpr (TIGHT >= 1) {
                         w1 = w1_cur;
@@ -3839,12 +3868,20 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                             op0.run(aCT, wCT, cT1_ref);
                         }
                     } else {
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3);
+                        rnax::load_act_bk16<OP_M>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 48u, ao0, ao1, ao2, ao3);
+                        if constexpr (DUAL32) {
+                            rnax::load_act_bk16<32>(aCT, x + kt * 64u + 32u, ao4, ao5, ao6, ao7);
+                            op0.run(aCT, wCT, cT1_ref);
+                        }
+                        rnax::load_act_bk16<OP_M>(aCT, x + kt * 64u + 48u, ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
+                        if constexpr (DUAL32) {
+                            rnax::load_act_bk16<32>(aCT, x + kt * 64u + 48u, ao4, ao5, ao6, ao7);
+                            op0.run(aCT, wCT, cT1_ref);
+                        }
                     }
                 }
                 ch_off += 416ul;
@@ -3854,11 +3891,14 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 if constexpr (M0 == 32) {
                     rnax::store_ct<UP, TABLE, true, N>(cT1_ref, r_lo + 16u, r_lo, r_hi, 1u, nt, inv, caps, out);
                 }
+            } else if constexpr (DUAL32) {
+                rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, 2u, nt, inv, caps, out);
+                rnax::store_ct<UP, TABLE, true, N>(cT1_ref, r_lo + 32u, r_lo, r_hi, 2u, nt, inv, caps, out);
             } else {
                 rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
             }
             };
-            if constexpr (DUAL16 && M0 == 32) {
+            if constexpr ((DUAL16 && M0 == 32) || DUAL32) {
                 auto cT1 = op0.template get_destination_cooperative_tensor<
                     rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
                 #pragma clang loop unroll(full)
@@ -4230,8 +4270,14 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
     }
 };
-if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
-else              run_shape(metal::integral_constant<int, 32>{});
+if constexpr (canPair) {
+    if (paired) run_shape(metal::integral_constant<int, 64>{});
+    else if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
+    else run_shape(metal::integral_constant<int, 32>{});
+} else {
+    if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
+    else run_shape(metal::integral_constant<int, 32>{});
+}
 }
 if constexpr (!COMPACT_GRID) {
     break;
