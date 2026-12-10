@@ -33,7 +33,8 @@ extension Inkling2Kernels {
     /// `DARKBLOOM_INKLING2_GATE_TAIL_COALESCED=0` keeps the partial+scale path.
     static let gateTailCoalescedEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_COALESCED"] != "0"
-    static let gateTailFlatThreads = 128
+    /// Threadgroup size of the fused `gate_tail_flat` kernel (`NN = 3`: 256 -> 54 TGs vs 108 TGs at 128).
+    static let gateTailFlatThreads = 256
 
     fileprivate final class LayerConstants: @unchecked Sendable {
         private let lock = NSLock()
@@ -1860,7 +1861,11 @@ if (tid < OUTS * SK) {
         source: """
 alignas(16) threadgroup float dv[ROWS * RANK];
 const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
-const int e = gid >> 1, isG = gid & 1, g = int(threadgroup_position_in_grid.y);
+constexpr bool hwLayout = (H % 16 == 0) && (TA % 32 == 0);
+const int e = hwLayout ? (((gid >> 5) << 4) | (gid & 15)) : (gid >> 1);
+const int isG = hwLayout ? ((gid >> 4) & 1) : (gid & 1);
+constexpr ushort xorMask = hwLayout ? ushort(16) : ushort(1);
+const int g = int(threadgroup_position_in_grid.y);
 const int lr = min(ROWS, max(1, liveRows[0]));
 const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
 for (int idx = local; idx < lr * RANK; idx += TA)
@@ -1892,9 +1897,11 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
                 }
             }
         } else {
+            uint4 wcur = wp[0];
             #pragma unroll
             for (int c = 0; c < RANK / 8; c++) {
-                const uint4 wu = wp[c];
+                const uint4 wu = wcur;
+                if (c + 1 < RANK / 8) wcur = wp[c + 1];
                 const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
                 const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
                 #pragma unroll
@@ -1991,7 +1998,7 @@ if constexpr (ROWSPLIT) {
     #pragma unroll
     for (int r = 0; r < ROWS; r++) {
         if (r >= lr) break;
-        const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, ushort(1));
+        const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, xorMask);
         tf[r] = isG ? other : tv;
         tgn[r] = isG ? tv : other;
     }
@@ -2009,7 +2016,7 @@ if constexpr (ROWSPLIT) {
 #pragma unroll
 for (int r = 0; r < ROWS; r++) {
     if (r >= lr) break;
-    const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, ushort(1));
+    const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, xorMask);
     if (!isG) {
         const size_t base = (size_t(g) * ROWS + r) * H;
         vals[base + e] = (1.0f - tv) * hg[base + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
@@ -2072,7 +2079,7 @@ for (int r = 0; r < ROWS; r++) {
             }
             """
 
-    private static let fusedRouterTail = """
+    private static let fusedRouterPrefetchDecl = """
         if (tid < E) {
             atomic_store_explicit(&mlo[tid], 0u, memory_order_relaxed);
             if constexpr (PAIRS > 32) atomic_store_explicit(&mhi[tid], 0u, memory_order_relaxed);
@@ -2088,6 +2095,9 @@ for (int r = 0; r < ROWS; r++) {
             #pragma unroll
             for (int p = 0; p < PF; p++) wb[p] = wp[(ks + p * SK) * 4];
         }
+        """
+
+    private static let fusedRouterTail = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (isMMA) {
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2333,20 +2343,21 @@ for (int r = 0; r < ROWS; r++) {
                     mv[i] = v;
                 }
             }
+            """ + "\n" + fusedRouterPrefetchDecl + "\n" + """
             float ns = 0.0f;
             #pragma unroll
             for (int i = 0; i < EPT; i++) ns = fma(mv[i], mv[i], ns);
             ns = ink2_simd_total(ns);
             if (lane == 0) red[sgi] = ns;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0) {
+            float nscale = 0.0f;
+            if (lane == 0) {
                 float t = 0.0f;
                 #pragma unroll
                 for (int s = 0; s < NSGP; s++) t += red[s];
-                red[NSGP] = metal::precise::rsqrt(t * rinv + eps);
+                nscale = metal::precise::rsqrt(t * rinv + eps);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const float nscale = red[NSGP];
+            nscale = simd_broadcast_first(nscale);
             #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
@@ -2430,7 +2441,7 @@ for (int r = 0; r < ROWS; r++) {
                     if (writer) mlpOut[rH + e] = xv;
                 }
             }
-            """ + "\n" + fusedRouterTail,
+            """ + "\n" + fusedRouterPrefetchDecl + "\n" + fusedRouterTail,
         header: fusedMlpRouterHeader,
         mutableInputs: ["counters"])
 
@@ -2448,17 +2459,27 @@ threadgroup float red[NSGP + 1];
 const int tid = int(thread_index_in_threadgroup), lane = int(thread_index_in_simdgroup);
 const int sgi = int(simdgroup_index_in_threadgroup), r = int(threadgroup_position_in_grid.x);
 const int g = int(threadgroup_position_in_grid.y), rowsTotal = int(threadgroups_per_grid.x);
-if (r >= min(rowsTotal, max(1, liveRows[0]))) return;
+const int live = min(rowsTotal, max(1, liveRows[0]));
+if (r >= live) return;
 const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
 const size_t row = size_t(g) * rowsTotal + r;
-float vs[EPT], ss[1] = {0.0f};
+float vs[EPT], ss = 0.0f;
 #pragma unroll
 for (int i = 0; i < EPT; i++) {
     const int e = tid + NT * i;
-    if (e < H) { const float v = vals[row * H + e]; vs[i] = v; ss[0] = fma(v, v, ss[0]); } else vs[i] = 0.0f;
+    if (e < H) { const float v = vals[row * H + e]; vs[i] = v; ss = fma(v, v, ss); } else vs[i] = 0.0f;
 }
-ink2_row_sums<1, NSGP, false>(ss, red, lane, sgi);
-const float scale = metal::precise::rsqrt(ss[0] / float(H) + prm[0]);
+ss = ink2_simd_total(ss);
+if (lane == 0) red[sgi] = ss;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float scale = 0.0f;
+if (lane == 0) {
+    float t = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < NSGP; s++) t += red[s];
+    scale = metal::precise::rsqrt(t / float(H) + prm[0]);
+}
+scale = simd_broadcast_first(scale);
 #pragma unroll
 for (int i = 0; i < EPT; i++) {
     const int e = tid + NT * i;
@@ -2466,7 +2487,7 @@ for (int i = 0; i < EPT; i++) {
         const T value = static_cast<T>(float(nw[e]) * (vs[i] * scale));
         out[row * H + e] = value;
 #ifdef INK2_PROJECTION_PAIRS
-        ink2_store_projection_pair(packedX, size_t(g), H, r, min(rowsTotal, max(1, liveRows[0])), e, value);
+        ink2_store_projection_pair(packedX, size_t(g), H, r, live, e, value);
 #endif
     }
 }
@@ -3285,7 +3306,7 @@ extension Inkling2Kernels {
         }) else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
-        let ta = nn == 1 ? 64 : gateTailFlatThreads
+        let ta = nn == 1 ? 128 : gateTailFlatThreads
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = nn * 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0)
@@ -3453,7 +3474,7 @@ extension Inkling2Kernels {
             segmentedProduct([plane(pre, 0)], [Segment(input: 0, weight: gate.down)], outType: referenceRounding ? dtype : .float32)
         }) else { return nil }
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
-        let ta = 64
+        let ta = 128
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0)

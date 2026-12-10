@@ -2,7 +2,24 @@
 //
 // Target-authoritative scoring strategies for one known MTP draft chain.
 
+import Foundation
 import MLX
+import MLXFast
+
+private let cbv2MTPJoinTokensEnabled: Bool = {
+    let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP_JOIN_TOKENS"]?.lowercased()
+    return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+}()
+
+/// Fuses `[seed (1,1), drafts (1,k)]` int32 concat into a single tiny kernel (saves 1 `gg1_copyint32int32`/round).
+private let cbv2MTPJoinSeedDraftKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_join_seed_draft",
+    inputNames: ["seed", "drafts"],
+    outputNames: ["tokens"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        tokens[i] = (i == 0u) ? seed[0] : drafts[i - 1u];
+        """)
 
 extension EngineLoopV2 {
 
@@ -387,9 +404,20 @@ extension EngineLoopV2 {
                     cache.mtpBatchesRectangularAttention = false
                 }
             }
-            let tokens =
-                draftBlock.map { concatenated([columns[0], $0], axis: 1) }
-                ?? concatenated(columns, axis: 1)
+            let tokens: MLXArray
+            if let db = draftBlock, cbv2MTPJoinTokensEnabled,
+                columns[0].ndim == 2, columns[0].dim(0) == 1, columns[0].dim(1) == 1,
+                columns[0].dtype == .int32, db.ndim == 2, db.dim(0) == 1, db.dtype == .int32
+            {
+                let w = 1 + db.dim(1)
+                tokens = cbv2MTPJoinSeedDraftKernel(
+                    [columns[0], db], grid: (w, 1, 1), threadGroup: (min(w, 32), 1, 1),
+                    outputShapes: [[1, w]], outputDTypes: [.int32])[0]
+            } else {
+                tokens =
+                    draftBlock.map { concatenated([columns[0], $0], axis: 1) }
+                    ?? concatenated(columns, axis: 1)
+            }
             // A native paged rectangular step plans the whole window as one
             // attention owner; its reads must finish construction before sealing.
             let nativePagedWork = CBv2NativePagedMTPWork.current
