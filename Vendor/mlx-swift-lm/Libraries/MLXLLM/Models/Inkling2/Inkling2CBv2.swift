@@ -399,7 +399,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
             } else { asyncEval(roots) }
         }
         if isLongPrefill && Inkling2Model.prefillCommandBufferOperations == nil {
-            GPU.withCommandBufferLimits(GPU.CommandBufferLimits(operations: 0, megabytes: 0), submit)
+            GPU.withCommandBufferLimits(Inkling2Model.defaultPrefillFlushLimits, submit)
         } else {
             submit()
         }
@@ -507,7 +507,7 @@ extension Inkling2Model {
                 return GPU.withCommandBufferLimits(limits, flushRemaining)
             }
             return GPU.withCommandBufferLimits(
-                GPU.CommandBufferLimits(operations: 0, megabytes: 0), flushRemaining)
+                Self.defaultPrefillFlushLimits, flushRemaining)
         }
         return runModel()
     }
@@ -712,6 +712,15 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     }
 
     static let prefillCommandBufferOperationsKey = "DARKBLOOM_INKLING2_PREFILL_CB_OPS"
+    // Keep the device's operation cap. A packed prompt expert bank can exceed the
+    // device size budget by itself. Explicit PREFILL_CB_OPS retains legacy behavior.
+    static let defaultPrefillFlushLimits: GPU.CommandBufferLimits = {
+        let env = ProcessInfo.processInfo.environment
+        let megabytes = env[prefillCommandBufferOperationsKey] == nil
+            ? env["DARKBLOOM_INKLING2_PREFILL_CB_MB"].flatMap(Int.init) ?? (1 << 20) : 0
+        return GPU.CommandBufferLimits(operations: 0, megabytes: max(0, megabytes))
+    }()
+
     static let prefillCommandBufferOperations: Int? = {
         guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey], let v = Int(raw) else { return nil }
         return v > 0 ? v : nil
