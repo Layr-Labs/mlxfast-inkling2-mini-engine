@@ -1,3 +1,5 @@
+// Derived from submission f1c65c3e-2e6a-43a2-a996-22721ea93869's Inkling2DSpark.swift (Apache 2.0). Changed for: merged by hand with the other source's changes (conflict resolution).
+// Derived from submission fa64dd43-e975-4600-bb3f-202ed64584fd's Inkling2DSpark.swift (Apache 2.0). Changed for: merged by hand with the other source's changes (conflict resolution).
 import Foundation
 import MLX
 import MLXLMCommon
@@ -446,6 +448,7 @@ public final class Inkling2DSparkModel: Module {
     private var kvCtxAllKind: Int = 0
     private var featureNormAll: MLXArray?
     private var kNormCtxAll: MLXArray?
+    private var shortlistTouchWeights: (head: Inkling2CertifiedHead, weights: Inkling2CertifiedHead.ShortlistQ3)?
 
     /// In-memory quantized linear projection (group_size = 64): `fastKind == 4` (2-step LS affine Q4),
     /// `fastKind == 8` (zero-shuffle symmetric int8), or `fastKind == 0` (MLX affine Q4/Q8).
@@ -553,6 +556,17 @@ public final class Inkling2DSparkModel: Module {
     /// Pre-convert bf16 activations to `half4` and precompute per-group `half2` sums once per
     /// `affQ4Gemm` call (`DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4`, default ON).
     static let prepAffQ4Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4")
+    /// Fuse `addNorm` + `prepareAffQ4InputKernel` on `M=8` layers (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP`, default ON).
+    static let fuseAddNormPrepEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP")
+    /// Fuse DSpark L0/L1 post-attention add-norm with affine Q4 activation packing
+    /// (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4=0` restores separate add-norm + Q4 prep).
+    private static let fuseAddNormQ4 =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4"] != "0"
+
+    private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
+    private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
+    private static let slcTouchQKV =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV"] == "1"
 
     // MARK: Custom Metal kernels
 
@@ -882,6 +896,85 @@ public final class Inkling2DSparkModel: Module {
         """,
         header: metalHeader)
 
+    /// 0-ULP fused `addNorm` + `prepareAffQ4Input` for `M = 8` (`4` TGs × `256` threads, 1 row-pair per TG,
+    /// `9 KB` TG SRAM): writes `newResidual`, lane-aligned `xPrep`, and exact FP16 `gSums` in 1 launch.
+    private static let addNormPrepAffQ4Kernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_add_norm_prep_aff_q4",
+        inputNames: ["x", "residual", "weight"],
+        outputNames: ["newResidual", "xPrep", "gSums"],
+        source: """
+        constexpr uint D8 = uint(D / 8), NG = uint(D / 64);
+        const uint q = threadgroup_position_in_grid.x;
+        const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        const device uint4* w4 = (const device uint4*)weight;
+        threadgroup half tgH0[D], tgH1[D];
+        threadgroup float smem[8];
+        #define RUN_ROW(ROW_IDX, TGH) { \
+            const size_t base8 = size_t(ROW_IDX) * D8; \
+            const device uint4* x4 = (const device uint4*)x + base8; \
+            const device uint4* r4 = (const device uint4*)residual + base8; \
+            device uint4* nr4 = (device uint4*)newResidual + base8; \
+            float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f); \
+            float ss = 0.0f; \
+            if (tid < D8) { \
+                float4 x0, x1, r0, r1; \
+                dspark_u4_bf16(x4[tid], x0, x1); dspark_u4_bf16(r4[tid], r0, r1); \
+                a0 = r0 + x0; a1 = r1 + x1; \
+                nr4[tid] = dspark_pack8(a0, a1); \
+                ss += dot(a0, a0) + dot(a1, a1); \
+            } \
+            if (tid + 256u < D8) { \
+                const uint i1 = tid + 256u; \
+                float4 x0, x1, r0, r1; \
+                dspark_u4_bf16(x4[i1], x0, x1); dspark_u4_bf16(r4[i1], r0, r1); \
+                b0 = r0 + x0; b1 = r1 + x1; \
+                nr4[i1] = dspark_pack8(b0, b1); \
+                ss += dot(b0, b0) + dot(b1, b1); \
+            } \
+            const float inv = dspark_inv_rms(ss, sg, lane, D, as_type<float>(uint(EPS_BITS)), smem); \
+            if (tid < D8) { \
+                float4 w0, w1; dspark_u4_bf16(w4[tid], w0, w1); \
+                const uint4 p = dspark_pack8(a0 * inv * w0, a1 * inv * w1); \
+                *((threadgroup half4*)(TGH + tid * 8u)) = half4(as_type<bfloat4>(p.xy)); \
+                *((threadgroup half4*)(TGH + tid * 8u + 4u)) = half4(as_type<bfloat4>(p.zw)); \
+            } \
+            if (tid + 256u < D8) { \
+                const uint i1 = tid + 256u; \
+                float4 w0, w1; dspark_u4_bf16(w4[i1], w0, w1); \
+                const uint4 p = dspark_pack8(b0 * inv * w0, b1 * inv * w1); \
+                *((threadgroup half4*)(TGH + i1 * 8u)) = half4(as_type<bfloat4>(p.xy)); \
+                *((threadgroup half4*)(TGH + i1 * 8u + 4u)) = half4(as_type<bfloat4>(p.zw)); \
+            } \
+        }
+        RUN_ROW(2u * q, tgH0)
+        RUN_ROW(2u * q + 1u, tgH1)
+        #undef RUN_ROW
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device half4* xp4 = (device half4*)xPrep;
+        device half2* gs2 = (device half2*)gSums;
+        for (uint idx = tid; idx < NG * 8u; idx += 256u) {
+            const uint g = idx >> 3, fm = idx & 7u;
+            const uint laneOut = ((fm & 4u) << 2) | ((q & 2u) << 2) | ((fm & 3u) << 1) | (q & 1u);
+            const uint odd = fm & 1u;
+            half2 sx = half2(0.0h);
+            #pragma unroll
+            for (uint half_ = 0u; half_ < 2u; half_++) {
+                const uint kb = (g * 2u + half_) * 32u + (fm >> 1) * 8u + odd;
+                const half2 b0 = half2(tgH0[kb + 0u], tgH1[kb + 0u]);
+                const half2 b1 = half2(tgH0[kb + 2u], tgH1[kb + 2u]);
+                const half2 b2 = half2(tgH0[kb + 4u], tgH1[kb + 4u]);
+                const half2 b3 = half2(tgH0[kb + 6u], tgH1[kb + 6u]);
+                sx += (b0 + b1) + (b2 + b3);
+                const size_t base = (size_t(g) * 2u + half_) * 64u + size_t(laneOut) * 2u;
+                xp4[base + 0u] = half4(b0.x, b0.y, b1.x, b1.y);
+                xp4[base + 1u] = half4(b2.x, b2.y, b3.x, b3.y);
+            }
+            sx += simd_shuffle_xor(sx, 1); sx += simd_shuffle_xor(sx, 2); sx += simd_shuffle_xor(sx, 4);
+            if (fm == 0u) gs2[size_t(g) * 4u + q] = sx;
+        }
+        """,
+        header: metalHeader)
+
     /// Prepared-input tiled affine int4 GEMM: consumes pre-packed `half4` tiles and `gSums` from
     /// `prepareAffQ4InputKernel`, removing per-TG bf16->half unpacking and `simd_shuffle_xor` sums.
     private static let affQ4GemmPreparedKernel = MLXFast.metalKernel(
@@ -978,11 +1071,11 @@ public final class Inkling2DSparkModel: Module {
         header: metalHeader)
 
     /// Coalesced `uint` 128B-burst affine int4 GEMV (`M = 1...4`, hoisted `half4` unpack, 0 B TG/spill).
-    private static let affQ4GemvKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_aff_q4_gemv",
-        inputNames: ["x", "wq", "scales"],
-        outputNames: ["out"],
-        source: """
+    private static let affQ4GemvKernel = makeAffQ4GemvKernel(touch: false)
+    private static let affQ4GemvTouchKernel = makeAffQ4GemvKernel(touch: true)
+
+    private static func makeAffQ4GemvKernel(touch: Bool) -> MLXFast.MLXFastKernel {
+        let source = """
         const int rBase = (int(threadgroup_position_in_grid.x) * 4 + int(simdgroup_index_in_threadgroup)) * 2;
         if (rBase >= N) return;
         const uint lane = thread_index_in_simdgroup;
@@ -1032,8 +1125,14 @@ public final class Inkling2DSparkModel: Module {
                 else { out[size_t(m) * outCols + r0] = static_cast<bfloat16_t>(v0); if (rBase + 1 < N) out[size_t(m) * outCols + r1] = static_cast<bfloat16_t>(v1); }
             }
         }
-        """,
-        header: metalHeader)
+        """
+        return MLXFast.metalKernel(
+            name: touch ? "inkling2_dspark_aff_q4_gemv_touch" : "inkling2_dspark_aff_q4_gemv",
+            inputNames: ["x", "wq", "scales"] + (touch ? ["slcDep"] : []),
+            outputNames: ["out"],
+            source: (touch ? "(void)slcDep;\n" : "") + source,
+            header: metalHeader)
+    }
 
     /// Load-time GPU packer: symmetric int8 (`-127...127`, `group_size = 64`, FP16 scale) in either
     /// row-major (`TILED == false`) or 8-row MMA tile-contiguous (`TILED == true`, 100% coalesced 256B bursts) layout.
@@ -1239,11 +1338,11 @@ public final class Inkling2DSparkModel: Module {
 
     /// Carry-free signed-SWAR symmetric int6 tiled GEMM (`group_size = 64`, bfloat MMA, optional
     /// 3-layer `BATCHED` grid.z, `43-46 GPR`, 0 B spill on `g17s` & `g15d`).
-    private static let symQ6GemmKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_sym_q6_gemm",
-        inputNames: ["x", "wq", "scales"],
-        outputNames: ["out"],
-        source: """
+    private static let symQ6GemmKernel = makeSymQ6GemmKernel(touch: false)
+    private static let symQ6GemmTouchKernel = makeSymQ6GemmKernel(touch: true)
+
+    private static func makeSymQ6GemmKernel(touch: Bool) -> MLXFast.MLXFastKernel {
+        let source = """
         constexpr uint NG = uint(K / 64), STRIDE = 96u;
         const int layer = BATCHED ? int(threadgroup_position_in_grid.z) : 0;
         const int M = BATCHED ? int(x_shape[1]) : int(x_shape[0]), m0 = int(threadgroup_position_in_grid.y) * 8, mRem = min(8, M - m0);
@@ -1332,20 +1431,29 @@ public final class Inkling2DSparkModel: Module {
                 oBase[size_t(m0 + c) * N + orow] = static_cast<bfloat16_t>(val);
             }
         }
-        """,
-        header: metalHeader)
+        """
+        return MLXFast.metalKernel(
+            name: touch ? "inkling2_dspark_sym_q6_gemm_touch" : "inkling2_dspark_sym_q6_gemm",
+            inputNames: ["x", "wq", "scales"] + (touch ? ["slcDep"] : []),
+            outputNames: ["out"],
+            source: (touch ? "(void)slcDep;\n" : "") + source,
+            header: metalHeader)
+    }
 
-    /// Carry-free signed-SWAR symmetric int6 GEMV (`M = 1...4`, 0 B spill on `g17s` & `g15d`).
+    /// Carry-free signed-SWAR symmetric int6 GEMV (`M = 1...4`, optional `BATCHED` grid.z, 0 B spill).
     private static let symQ6GemvKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_sym_q6_gemv", inputNames: ["x", "wq", "scales"], outputNames: ["out"],
         source: """
         constexpr uint NG = uint(K / 64);
+        const int layer = BATCHED ? int(threadgroup_position_in_grid.z) : 0;
         const int rBase = (int(threadgroup_position_in_grid.x) * 4 + int(simdgroup_index_in_threadgroup)) * 2;
         if (rBase >= N) return;
         const uint lane = thread_index_in_simdgroup; const int r0 = rBase, r1 = min(rBase + 1, N - 1);
-        const device uint *w0p = wq + size_t(r0) * NG * 12u, *w1p = wq + size_t(r1) * NG * 12u;
-        const device half *s0p = scales + size_t(r0) * NG, *s1p = scales + size_t(r1) * NG;
-        const device uint4* x4 = (const device uint4*)x;
+        const size_t wOffL = BATCHED ? size_t(layer) * uint(N) * NG * 12u : 0;
+        const size_t sOffL = BATCHED ? size_t(layer) * uint(N) * NG : 0;
+        const device uint *w0p = wq + wOffL + size_t(r0) * NG * 12u, *w1p = wq + wOffL + size_t(r1) * NG * 12u;
+        const device half *s0p = scales + sOffL + size_t(r0) * NG, *s1p = scales + sOffL + size_t(r1) * NG;
+        const device uint4* x4 = (const device uint4*)(x + (BATCHED ? size_t(layer) * uint(M_CONST) * uint(K) : 0));
         float acc0[M_CONST], acc1[M_CONST];
         for (int m = 0; m < M_CONST; m++) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
         constexpr int K8 = K / 8;
@@ -1379,11 +1487,12 @@ public final class Inkling2DSparkModel: Module {
             }
         }
         const size_t outCols = SILU_MUL ? size_t(N / 2) : size_t(N);
+        device bfloat16_t* oBase = out + (BATCHED ? size_t(layer) * uint(M_CONST) * outCols : 0);
         for (int m = 0; m < M_CONST; m++) {
             const float v0 = simd_sum(acc0[m]), v1 = simd_sum(acc1[m]);
             if (lane == 0u) {
-                if constexpr (SILU_MUL) out[size_t(m) * outCols + (rBase >> 1)] = static_cast<bfloat16_t>((v0 / (1.0f + exp(-v0))) * v1);
-                else { out[size_t(m) * outCols + r0] = static_cast<bfloat16_t>(v0); if (rBase + 1 < N) out[size_t(m) * outCols + r1] = static_cast<bfloat16_t>(v1); }
+                if constexpr (SILU_MUL) oBase[size_t(m) * outCols + (rBase >> 1)] = static_cast<bfloat16_t>((v0 / (1.0f + exp(-v0))) * v1);
+                else { oBase[size_t(m) * outCols + r0] = static_cast<bfloat16_t>(v0); if (rBase + 1 < N) oBase[size_t(m) * outCols + r1] = static_cast<bfloat16_t>(v1); }
             }
         }
         """, header: metalHeader)
@@ -1651,14 +1760,21 @@ public final class Inkling2DSparkModel: Module {
         name: "inkling2_dspark_add_norm",
         inputNames: ["x", "residual", "weight"],
         outputNames: ["normed", "newResidual"],
-        source: """
+        source: addNormBody + """
+
+        const device uint4* w4 = (const device uint4*)weight;
+        device uint4* no4 = (device uint4*)normed + base8;
+        if (tid < D8) dspark_write_norm(tid, w4, no4, a0, a1, inv);
+        if (tid + 256u < D8) dspark_write_norm(tid + 256u, w4, no4, b0, b1, inv);
+        """,
+        header: metalHeader)
+
+    private static let addNormBody = """
         constexpr uint D8 = uint(D / 8);
         const uint tid = thread_index_in_threadgroup;
         const size_t base8 = size_t(threadgroup_position_in_grid.x) * D8;
         const device uint4* x4 = (const device uint4*)x + base8;
         const device uint4* r4 = (const device uint4*)residual + base8;
-        const device uint4* w4 = (const device uint4*)weight;
-        device uint4* no4 = (device uint4*)normed + base8;
         float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f);
         float ss = 0.0f;
         if (tid < D8) {
@@ -1679,8 +1795,49 @@ public final class Inkling2DSparkModel: Module {
         threadgroup float smem[8];
         const float inv = dspark_inv_rms(ss, simdgroup_index_in_threadgroup,
             thread_index_in_simdgroup, D, as_type<float>(uint(EPS_BITS)), smem);
-        if (tid < D8) dspark_write_norm(tid, w4, no4, a0, a1, inv);
-        if (tid + 256u < D8) dspark_write_norm(tid + 256u, w4, no4, b0, b1, inv);
+        """
+
+    /// One threadgroup per row of the eight-row tile. Each row owns disjoint half slots.
+    private static let addNormPrepareAffQ4Kernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_add_norm_prep_aff_q4",
+        inputNames: ["x", "residual", "weight"],
+        outputNames: ["xPrep", "gSums", "newResidual"],
+        source: addNormBody + """
+
+        const device uint4* w4 = (const device uint4*)weight;
+        const uint row = threadgroup_position_in_grid.x;
+        const uint laneRow = ((row & 2u) >> 1u) | ((row & 4u) << 1u);
+        for (uint i = tid; i < D8; i += 256u) {
+            float4 w0, w1;
+            dspark_u4_bf16(w4[i], w0, w1);
+            const float4 lo = i == tid ? a0 : b0, hi = i == tid ? a1 : b1;
+            const uint4 rounded = dspark_pack8(lo * inv * w0, hi * inv * w1);
+            const half4 even = half4(as_type<bfloat4>(ushort4(rounded)));
+            const half4 odd = half4(as_type<bfloat4>(ushort4(rounded >> 16u)));
+
+            const uint g = i / 8u, kHalf = (i >> 2u) & 1u;
+            const uint laneFM = ((i & 1u) << 2u) | ((i & 2u) << 3u);
+            const size_t base = (g * 2u + kHalf) * 256u + (laneFM | laneRow) * 8u + (row & 1u);
+            xPrep[base] = even.x;
+            xPrep[base + 2u] = even.y;
+            xPrep[base + 4u] = even.z;
+            xPrep[base + 6u] = even.w;
+            xPrep[base + 16u] = odd.x;
+            xPrep[base + 18u] = odd.y;
+            xPrep[base + 20u] = odd.z;
+            xPrep[base + 22u] = odd.w;
+
+            // Combine the two K halves, then reduce in the prepare kernel's fm-bit order.
+            const half2 sums = half2((even.x + even.y) + (even.z + even.w),
+                                     (odd.x + odd.y) + (odd.z + odd.w));
+            const half2 other = simd_shuffle_xor(sums, 4);
+            half2 sx = half2(0.0h) + (kHalf == 0u ? sums : other);
+            sx += (kHalf == 0u ? other : sums);
+            sx += sx.yx;
+            sx += simd_shuffle_xor(sx, 1);
+            sx += simd_shuffle_xor(sx, 2);
+            if (i % 8u == 0u) gSums[g * 8u + row] = sx.x;
+        }
         """,
         header: metalHeader)
 
@@ -2226,7 +2383,7 @@ public final class Inkling2DSparkModel: Module {
         """, header: metalHeader)
 
     private static let specPreambleMixBody = """
-        const bool sib = (K == 2) && (params_shape[0] > 4) && (params[4] != 0);
+        const bool sib = (K == 2) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
         const bool isM = (tg >= 3u * uint(N));
         uint row;
         if (isM) {
@@ -2266,7 +2423,7 @@ public final class Inkling2DSparkModel: Module {
     /// Fused post-verify speculation preamble + 4-way feature mix & RMSNorm (fallback when embed params absent).
     private static let specPreambleMixAll4Kernel = MLXFast.metalKernel(
         name: "inkling2_dspark_spec_preamble_mix_all4",
-        inputNames: ["targets", "drafts", "params", "features", "fuseAlpha", "weightsAll"],
+        inputNames: ["targets", "drafts", "params", "sibFlag", "features", "fuseAlpha", "weightsAll"],
         outputNames: ["ctxAll", "markovFeat", "seedToken", "position", "meta0", "meta1", "meta2"],
         source: """
         constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
@@ -2278,7 +2435,7 @@ public final class Inkling2DSparkModel: Module {
     /// + layer-0 block init (eliminates 3 serial dispatches; separate kernel so embed buffers are always device-space).
     private static let specPreambleMixAll4EmbedKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_spec_preamble_mix_all4_embed",
-        inputNames: ["targets", "drafts", "params", "features", "fuseAlpha", "weightsAll", "embedWeight", "embedNormW", "maskEmbed", "inputNormW"],
+        inputNames: ["targets", "drafts", "params", "sibFlag", "features", "fuseAlpha", "weightsAll", "embedWeight", "embedNormW", "maskEmbed", "inputNormW"],
         outputNames: ["ctxAll", "markovFeat", "seedToken", "position", "meta0", "meta1", "meta2", "blockNormed", "blockResidual"],
         source: """
         constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
@@ -2290,7 +2447,7 @@ public final class Inkling2DSparkModel: Module {
             const device uint4* inW4 = (const device uint4*)inputNormW;
             float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f); float ss = 0.0f;
             if (pos == 0u) {
-                const bool sib = (K == 2) && (params_shape[0] > 4) && (params[4] != 0);
+                const bool sib = (K == 2) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
                 int col = 0;
                 if (sib) {
                     if (drafts[0] == targets[0]) col = 1;
@@ -2596,19 +2753,48 @@ public final class Inkling2DSparkModel: Module {
     const device uint4* r4 = (const device uint4*)(rows + size_t(b) * S * uint(H));
     if (S == 2u) {
         float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f;
-        for (uint i = lane; i < H8; i += 32u) {
-            const uint g = i >> 3, sub = i & 7u;
-            const float fsc = float(fs[g]), rsc = float(rs[g]);
-            const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
-            const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
-            float4 x0, x1;
-            dspark_u4_bf16(f4[i], x0, x1);
-            fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
-                          + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
-            const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
-            const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
-            dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
-            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+        if constexpr (PREFETCH) {
+            if (lane < H8) {
+                uint gC = lane >> 3, subC = lane & 7u;
+                half fscC = fs[gC], rscC = rs[gC];
+                uint floC = fw[gC * 12u + subC], fhiC = uint(((const device ushort*)(fw + gC * 12u + 8u))[subC]);
+                uint rloC = rw[gC * 12u + subC], rhiC = uint(((const device ushort*)(rw + gC * 12u + 8u))[subC]);
+                #pragma clang loop unroll(disable)
+                for (uint i = lane; i < H8; i += 32u) {
+                    const float fsc = float(fscC), rsc = float(rscC);
+                    const uint flo = floC, fhi = fhiC, rlo = rloC, rhi = rhiC;
+                    const uint iN = i + 32u;
+                    if (iN < H8) {
+                        const uint gN = iN >> 3, subN = iN & 7u;
+                        fscC = fs[gN]; rscC = rs[gN];
+                        floC = fw[gN * 12u + subN]; fhiC = uint(((const device ushort*)(fw + gN * 12u + 8u))[subN]);
+                        rloC = rw[gN * 12u + subN]; rhiC = uint(((const device ushort*)(rw + gN * 12u + 8u))[subN]);
+                    }
+                    float4 x0, x1;
+                    dspark_u4_bf16(f4[i], x0, x1);
+                    fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                                  + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+                    const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                    const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                    dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+                    dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+                }
+            }
+        } else {
+            for (uint i = lane; i < H8; i += 32u) {
+                const uint g = i >> 3, sub = i & 7u;
+                const float fsc = float(fs[g]), rsc = float(rs[g]);
+                const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
+                const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
+                float4 x0, x1;
+                dspark_u4_bf16(f4[i], x0, x1);
+                fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                              + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+                const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+                dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+            }
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1);
@@ -2866,6 +3052,12 @@ public final class Inkling2DSparkModel: Module {
         const uint tgAll = threadgroup_position_in_grid.x, b = tgAll / uint(GROUPS), gIdx = tgAll % uint(GROUPS);
         if constexpr (GATE_STEP > 0) { if (prevRowCount[b] <= GATE_STEP || prevProb[b] < rowSkipParams[GATE_STEP + 1]) return; }
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, tid = thread_index_in_threadgroup;
+        const uint firstBlk = gIdx * 4u + sg;
+        const device uint4* fw4 = (const device uint4*)foldW;
+        uint4 firstWeight;
+        if constexpr (BITS == 2 && HOIST) {
+            if ((firstBlk << 5) + lane < uint(V)) firstWeight = fw4[size_t(firstBlk) * 128u + lane];
+        }
         threadgroup half4 tgX[64];
         if (tid < 64u) {
             const uint k = tid * 4u;
@@ -2876,11 +3068,10 @@ public final class Inkling2DSparkModel: Module {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint totalBlks = (uint(V) + 31u) >> 5, totalSGs = uint(GROUPS) * 4u;
         const device bfloat16_t* baseRow = base + size_t(b) * uint(N_PAD);
-        const device uint4* fw4 = (const device uint4*)foldW;
         const device half4* sc4 = (const device half4*)foldScales;
         float bestVal = -INFINITY, secVal = -INFINITY;
         uint bestIdx = 0xFFFFFFFFu, secIdx = 0xFFFFFFFFu;
-        for (uint blk = gIdx * 4u + sg; blk < totalBlks; blk += totalSGs) {
+        for (uint blk = firstBlk; blk < totalBlks; blk += totalSGs) {
             const uint row = (blk << 5) + lane;
             if (row < uint(V)) {
                 const float4 sc = float4(sc4[row]);
@@ -2889,7 +3080,8 @@ public final class Inkling2DSparkModel: Module {
                     const size_t baseG = size_t(blk) * 128u + lane;
                     #pragma unroll
                     for (uint g = 0u; g < 4u; g++) {
-                        const uint4 w = fw4[baseG + g * 32u];
+                        const uint4 w = HOIST && g == 0u && blk == firstBlk
+                            ? firstWeight : fw4[baseG + g * 32u];
                         const threadgroup half4* xg = tgX + g * 16u;
                         half4 a = half4(0.0h);
                         a = dspark_fma16_q2_h4(w.x, xg, a);      a = dspark_fma16_q2_h4(w.y, xg + 4u, a);
@@ -3720,12 +3912,12 @@ public final class Inkling2DSparkModel: Module {
                 kvCtxBF16List.append(kvCtxW)
                 let kvCtxQ = Self.quantizeWeight(kvCtxW, bits: attnBits, tiled: true)
                 // Interleave [gate[0], up[0], gate[1], up[1], ...] for single-pass fused SwiGLU.
-                // Pre-tile all M=8 projections (`qkv`, `o` L0/L1, `gateUp` L0/L1, `down` L0..L2, `kvContext` L0..L2)
-                // for 100% coalesced 256B MMA bursts; keep L2 `o` & `gateUp` row-major for fast M<=4 GEMV.
+                // Pre-tile all M=8 projections (`qkv`, `o` L0/L1, `gateUp` L0/L1, `down` L0..L1, `kvContext` L0..L2)
+                // for 100% coalesced 256B MMA bursts; keep L2 `o`, `gateUp`, and (when Q5_OPT>0) `down` row-major for fast M<=4 GEMV.
                 let guW = stacked([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 1)
                     .reshaped(2 * c.intermediateSize, c.hiddenSize)
                 let guQ = Self.quantizeWeight(guW, bits: guBits, tiled: !isLast)
-                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: true)
+                let downQ = Self.quantizeWeight(layer.mlp.downProj.weight, bits: mlpBits, tiled: !isLast)
                 for q in [qkvQ, qOnlyQ, kvOnlyQ, oQ, guQ, downQ, kvCtxQ].compactMap({ $0 }) {
                     toEval += [q.weight, q.scales, q.biases]
                 }
@@ -3737,7 +3929,7 @@ public final class Inkling2DSparkModel: Module {
             derivedLayers = built
             if c.numHiddenLayers == 3, built.count == 3,
                 let kv0 = built[0].kvContext, let kv1 = built[1].kvContext, let kv2 = built[2].kvContext,
-                (kv0.fastKind == 9 || kv0.fastKind == 7),
+                (kv0.fastKind == 9 || kv0.fastKind == 7 || kv0.fastKind == 6),
                 kv1.fastKind == kv0.fastKind, kv2.fastKind == kv0.fastKind,
                 layers.allSatisfy({ $0.featureNorm.weight.dtype == .bfloat16 && $0.attention.kNormContext.weight.dtype == .bfloat16 }),
                 markovHead.featureNorm.weight.dtype == .bfloat16
@@ -3830,8 +4022,27 @@ public final class Inkling2DSparkModel: Module {
 
     // MARK: Quantized linear helper
 
+    private static func preparedAffQ4(
+        _ packed: MLXArray, _ sums: MLXArray, _ q: QuantizedLinearWeights,
+        rows: Int, splitK: Int, outputGroups: Int, siluMul: Bool
+    ) -> MLXArray {
+        let k = q.inFeatures, n = q.outFeatures
+        let threads = 32 * splitK * outputGroups
+        let groups = (n + 8 * outputGroups - 1) / (8 * outputGroups)
+        let flags = (outputGroups << 6) | (splitK << 2) | (siluMul ? 2 : 0) | 1
+        return runCached(123, rows, k, n, flags, [packed, sums, q.weight, q.scales]) {
+            affQ4GemmPreparedKernel.prepare(
+                template: [
+                    ("K", k), ("N", n), ("NSG", outputGroups), ("SK", splitK),
+                    ("SILU_MUL", siluMul), ("M_VAL", rows),
+                ],
+                grid: (groups * threads, (rows + 7) / 8, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[rows, siluMul ? n / 2 : n]], outputDTypes: [.bfloat16])
+        }[0]
+    }
+
     private func quantizedLinear(
-        _ x: MLXArray, _ q: QuantizedLinearWeights, siluMul: Bool = false
+        _ x: MLXArray, _ q: QuantizedLinearWeights, siluMul: Bool = false, slcDep: MLXArray? = nil
     ) -> MLXArray {
         let shape = x.shape
         let k = q.inFeatures
@@ -3849,8 +4060,11 @@ public final class Inkling2DSparkModel: Module {
                     let chunk = min(4, m - row)
                     let sub = (row == 0 && chunk == m) ? flat : flat[row ..< (row + chunk), 0...]
                     let flags = (chunk << 1) | (siluMul ? 1 : 0)
-                    parts.append(Self.runCached(15, chunk, k, q.outFeatures, flags, [sub, q.weight, q.scales]) {
-                        Self.affQ4GemvKernel.prepare(
+                    let dep = row == 0 ? slcDep : nil
+                    let inputs = [sub, q.weight, q.scales] + (dep.map { [$0] } ?? [])
+                    parts.append(Self.runCached(15, chunk, k, q.outFeatures, flags | (dep == nil ? 0 : 1 << 16), inputs) {
+                        let kernel = dep == nil ? Self.affQ4GemvKernel : Self.affQ4GemvTouchKernel
+                        return kernel.prepare(
                             template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul)],
                             grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
                             outputShapes: [[chunk, outCols]], outputDTypes: [.bfloat16])
@@ -3861,7 +4075,7 @@ public final class Inkling2DSparkModel: Module {
             } else {
                 let sk: Int, nsg: Int
                 if siluMul || q.outFeatures >= 8192 || m >= 32 {
-                    sk = 1; nsg = 8
+                    sk = 1; nsg = 1
                 } else if q.outFeatures >= 4096 {
                     sk = 2; nsg = 2
                 } else if k >= 4096 {
@@ -3882,15 +4096,8 @@ public final class Inkling2DSparkModel: Module {
                             outputShapes: [[mTiles * ng * 512], [mTiles * ng * 8]],
                             outputDTypes: [.float16, .float16])
                     }
-                    outFlat = Self.runCached(123, m, k, q.outFeatures, flags, [prep[0], prep[1], q.weight, q.scales]) {
-                        Self.affQ4GemmPreparedKernel.prepare(
-                            template: [
-                                ("K", k), ("N", q.outFeatures), ("NSG", nsg), ("SK", sk),
-                                ("SILU_MUL", siluMul), ("M_VAL", m),
-                            ],
-                            grid: (groups * threads, mTiles, 1), threadGroup: (threads, 1, 1),
-                            outputShapes: [[m, outCols]], outputDTypes: [.bfloat16])
-                    }[0]
+                    outFlat = Self.preparedAffQ4(
+                        prep[0], prep[1], q, rows: m, splitK: sk, outputGroups: nsg, siluMul: siluMul)
                 } else {
                     outFlat = Self.runCached(16, m, k, q.outFeatures, flags, [flat, q.weight, q.scales]) {
                         Self.affQ4GemmKernel.prepare(
@@ -3928,7 +4135,7 @@ public final class Inkling2DSparkModel: Module {
                 } else if q.outFeatures >= 4096 {
                     sk = 2; nsg = 2
                 } else if k >= 4096 {
-                    sk = 8; nsg = 1
+                    sk = 4; nsg = 1
                 } else {
                     sk = k >= 2048 ? 4 : 2; nsg = 1
                 }
@@ -3956,7 +4163,7 @@ public final class Inkling2DSparkModel: Module {
                     let flags = (chunk << 1) | (siluMul ? 1 : 0)
                     parts.append(Self.runCached(25, chunk, k, q.outFeatures, flags, [sub, q.weight, q.scales]) {
                         Self.symQ6GemvKernel.prepare(
-                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul)],
+                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul), ("BATCHED", false)],
                             grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
                             outputShapes: [[chunk, outCols]], outputDTypes: [.bfloat16])
                     }[0])
@@ -3977,8 +4184,10 @@ public final class Inkling2DSparkModel: Module {
                 let groups = (q.outFeatures + 8 * nsg - 1) / (8 * nsg), threads = 32 * sk * nsg
                 let mTiles = (m + 7) / 8
                 let flags = (nsg << 6) | (sk << 2) | (siluMul ? 2 : 0)
-                outFlat = Self.runCached(26, m, k, q.outFeatures, flags, [flat, q.weight, q.scales]) {
-                    Self.symQ6GemmKernel.prepare(
+                let inputs = [flat, q.weight, q.scales] + (slcDep.map { [$0] } ?? [])
+                outFlat = Self.runCached(26, m, k, q.outFeatures, flags | (slcDep == nil ? 0 : 1 << 16), inputs) {
+                    let kernel = slcDep == nil ? Self.symQ6GemmKernel : Self.symQ6GemmTouchKernel
+                    return kernel.prepare(
                         template: [
                             ("K", k), ("N", q.outFeatures), ("NSG", nsg), ("SK", sk),
                             ("SILU_MUL", siluMul), ("BATCHED", false),
@@ -4191,7 +4400,8 @@ public final class Inkling2DSparkModel: Module {
 
     private func projectQKV(
         layer index: Int, _ hFull: MLXArray, hTrim: MLXArray? = nil, qRowsOverride: Int? = nil,
-        qOffset: Int = 0, positions: [Int], offsets: MLXArray, useDeviceOffsets: Bool = false
+        qOffset: Int = 0, positions: [Int], offsets: MLXArray, useDeviceOffsets: Bool = false,
+        slcDep: MLXArray? = nil
     ) -> (q: MLXArray, k: MLXArray, v: MLXArray) {
         let c = configuration
         let attention = layers[index].attention
@@ -4242,7 +4452,7 @@ public final class Inkling2DSparkModel: Module {
                     useDeviceOffsets: useDeviceOffsets)
             }
             if let qkvQ = d.qkv {
-                let qkv = quantizedLinear(hFull, qkvQ)
+                let qkv = quantizedLinear(hFull, qkvQ, slcDep: slcDep)
                 if canFused, qkv.dtype == .bfloat16 {
                     return launchFused(qkv, qkv, split: false)
                 }
@@ -4274,15 +4484,70 @@ public final class Inkling2DSparkModel: Module {
         return layers[index].attention.oProj(attendedFlat)
     }
 
-    private func forwardMLP(layer index: Int, _ h: MLXArray) -> MLXArray {
-        if index < derivedLayers.count,
-            let guQ = derivedLayers[index].gateUp,
-            let downQ = derivedLayers[index].down
+    private func forwardPostAttentionMLP(
+        layer index: Int, attended: MLXArray, residual: MLXArray
+    ) -> (output: MLXArray, residual: MLXArray) {
+        let weight = layers[index].postAttentionNorm.weight
+        let k = configuration.hiddenSize
+        if Self.fuseAddNormQ4, Self.fusedKernelsEnabled, Self.prepAffQ4Enabled,
+            index < 2, index < derivedLayers.count,
+            let gateUp = derivedLayers[index].gateUp, let down = derivedLayers[index].down,
+            gateUp.fastKind == 3, gateUp.inFeatures == k, gateUp.outFeatures >= 4096,
+            dtype == .bfloat16, attended.dtype == .bfloat16, residual.dtype == .bfloat16,
+            weight.dtype == .bfloat16, k == 2304, attended.dim(0) == 1, attended.dim(1) == 8
         {
-            let mid = quantizedLinear(h, guQ, siluMul: true)
-            return quantizedLinear(mid, downQ)
+            let m = attended.dim(1), ng = k / 64, eb = Int(eps.bitPattern)
+            let prep = Self.runCached(124, m, k, eb, 0, [
+                attended.reshaped(m, k), residual.reshaped(m, k), weight,
+            ]) {
+                Self.addNormPrepareAffQ4Kernel.prepare(
+                    template: [("D", k), ("EPS_BITS", eb), ("WRITE_SUM", true)],
+                    grid: (m * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[ng * 512], [ng * 8], [m, k]],
+                    outputDTypes: [.float16, .float16, .bfloat16])
+            }
+            let mid = Self.preparedAffQ4(prep[0], prep[1], gateUp, rows: m, splitK: 1, outputGroups: 8, siluMul: true)
+            return (quantizedLinear(mid.reshaped(1, m, gateUp.outFeatures / 2), down), prep[2].reshaped(attended.shape))
         }
-        return layers[index].mlp(h)
+        let (h, sum) = addNorm(attended, residual, weight)
+        guard index < derivedLayers.count, let gateUp = derivedLayers[index].gateUp,
+            let down = derivedLayers[index].down
+        else { return (layers[index].mlp(h), sum) }
+        let slcDep =
+            index == 2 && gateUp.fastKind == 4 && canTouch(attended, rows: 2)
+            ? Inkling2BytesProjection.slcTouch(gateUp.weight, byteCount: 415 * 1024, orderDep: attended)
+            : nil
+        let mid = quantizedLinear(h, gateUp, siluMul: true, slcDep: slcDep)
+        return (quantizedLinear(mid, down), sum)
+    }
+
+    func prepareShortlistTouch(head: Inkling2DSparkFoldedHead) {
+        guard Self.slcTouch, head.certified == nil, let shortlist = head.shortlist,
+            let approx = head.approxBaseHead,
+            let weights = approx.prepareDSparkShortlistQ3(bits: Self.dsparkBaseBits, list: shortlist.rows)
+        else { return }
+        shortlistTouchWeights = (approx, weights)
+    }
+
+    private func finalNorm(_ down: MLXArray, residual: MLXArray) -> MLXArray {
+        let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
+        guard canTouch(down, rows: 2), let prepared = shortlistTouchWeights else { return hidden }
+        let touch = Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: down)
+        // The hidden input carries the touch into Q3 without a dispatch. The normal
+        // norm-to-consumer buffer barrier covers both producers on the concurrent encoder.
+        return depends(input: hidden, dependencies: [touch])
+    }
+
+    private func canTouch(_ input: MLXArray, rows: Int) -> Bool {
+        Self.slcTouch && Self.fusedKernelsEnabled && !Inkling2PrefillStep.active
+            && input.dtype == .bfloat16 && input.shape == [1, rows, 2304]
+    }
+
+    private func qkvTouch(layer index: Int, after down: MLXArray) -> MLXArray? {
+        guard canTouch(down, rows: 8), Self.slcTouchQKV, (1 ... 2).contains(index), index < derivedLayers.count,
+            let qkv = derivedLayers[index].qkv, qkv.fastKind == 7, derivedLayers[index].q == nil
+        else { return nil }
+        return Inkling2BytesProjection.slcTouch(qkv.weight, byteCount: 1024 * 1024, orderDep: down)
     }
 
     /// Final draft hidden (`[B, block, hidden]` when `activeDepth == nil`, or `[B, activeDepth, hidden]`
@@ -4307,13 +4572,14 @@ public final class Inkling2DSparkModel: Module {
         let scale = 1 / Float(c.headDim).squareRoot()
         for (index, layer) in layers.enumerated() {
             if index > 0 { (h, residual) = addNorm(x, residual, layer.inputNorm.weight) }
+            let slcDep = qkvTouch(layer: index, after: x)
             let context = contexts[index]
             let isTrim = index == layers.count - 1 && trimActive != nil
             let qRows = isTrim ? trimActive! : block
             let (q, k, v) = projectQKV(
                 layer: index, h, hTrim: isTrim ? h[0..., 1 ... qRows, 0...] : nil,
                 qOffset: isTrim ? 1 : 0, positions: positions, offsets: offsets,
-                useDeviceOffsets: devicePositions != nil)
+                useDeviceOffsets: devicePositions != nil, slcDep: slcDep)
             let keys = concatenated([context.keys, k], axis: 2)
             let values = concatenated([context.values, v], axis: 2)
             let mask =
@@ -4324,10 +4590,9 @@ public final class Inkling2DSparkModel: Module {
             let attended = projectO(
                 layer: index, output.transposed(0, 2, 1, 3).reshaped(batch, qRows, -1))
             let resCur = isTrim ? residual[0..., 1 ... qRows, 0...] : residual
-            (h, residual) = addNorm(attended, resCur, layer.postAttentionNorm.weight)
-            x = forwardMLP(layer: index, h)
+            (x, residual) = forwardPostAttentionMLP(layer: index, attended: attended, residual: resCur)
         }
-        let out = addNorm(x, residual, norm.weight, writeSum: false).0
+        let out = finalNorm(x, residual: residual)
         return (trimActive == nil && activeDepth != nil) ? out[0..., 1 ... activeDepth!, 0...] : out
     }
 
@@ -4376,6 +4641,7 @@ public final class Inkling2DSparkModel: Module {
         let offsets = devicePositions?.reshaped(1).asType(.int32) ?? MLXArray([Int32(position)])
         for (index, layer) in layers.enumerated() {
             if index > 0 { (h, residual) = addNorm(x, residual, layer.inputNorm.weight) }
+            let slcDep = qkvTouch(layer: index, after: x)
             let ctx = contexts[index]
             let meta = contextMetas?[index] ?? MLXArray([Int32(ctx.startSlot), Int32(ctx.ctxLen)])
             let isTrim = index == layers.count - 1 && trimActive != nil
@@ -4388,7 +4654,7 @@ public final class Inkling2DSparkModel: Module {
                 layer: index, h, hTrim: isTrim ? h[0..., 1 ... qRows, 0...] : nil,
                 qRowsOverride: isTrim ? qRows : nil,
                 qOffset: isTrim ? 1 : 0, positions: [position], offsets: offsets,
-                useDeviceOffsets: devicePositions != nil)
+                useDeviceOffsets: devicePositions != nil, slcDep: slcDep)
             let directKV = Self.sdpaDirectKVEnabled
             let separateProbabilities =
                 useMMA && directKV && gqa == 3 && Self.sdpaSeparateProbabilitiesEnabled
@@ -4430,10 +4696,44 @@ public final class Inkling2DSparkModel: Module {
             }[0]
             let attended = projectO(layer: index, attendedFlat)
             let resCur = isTrim ? residual[0..., 1 ... qRows, 0...] : residual
-            (h, residual) = addNorm(attended, resCur, layer.postAttentionNorm.weight)
-            x = forwardMLP(layer: index, h)
+            if Self.fuseAddNormPrepEnabled && Self.prepAffQ4Enabled && !isTrim && qRows == 8
+                && attended.dtype == .bfloat16 && resCur.dtype == .bfloat16
+                && c.hiddenSize % 64 == 0 && c.hiddenSize <= 4096
+                && index < derivedLayers.count,
+                let guQ = derivedLayers[index].gateUp, let downQ = derivedLayers[index].down,
+                guQ.fastKind == 3, guQ.outFeatures >= 4096, guQ.inFeatures == c.hiddenSize
+            {
+                let k = c.hiddenSize, ng = k / 64, eb = Int(eps.bitPattern)
+                let fusedOut = Self.runCached(
+                    124, qRows, k, eb, 0, [attended, resCur, layer.postAttentionNorm.weight]
+                ) {
+                    Self.addNormPrepAffQ4Kernel.prepare(
+                        template: [("D", k), ("EPS_BITS", eb)],
+                        grid: (4 * 256, 1, 1), threadGroup: (256, 1, 1),
+                        outputShapes: [[1, 8, k], [ng * 512], [ng * 8]],
+                        outputDTypes: [.bfloat16, .float16, .float16])
+                }
+                residual = fusedOut[0]
+                let nsg = 1
+                let groups = (guQ.outFeatures + 8 * nsg - 1) / (8 * nsg), threads = 32 * nsg
+                let flags = (nsg << 6) | (1 << 2) | 2 | 1
+                let mid = Self.runCached(
+                    123, 8, k, guQ.outFeatures, flags, [fusedOut[1], fusedOut[2], guQ.weight, guQ.scales]
+                ) {
+                    Self.affQ4GemmPreparedKernel.prepare(
+                        template: [
+                            ("K", k), ("N", guQ.outFeatures), ("NSG", nsg), ("SK", 1),
+                            ("SILU_MUL", true), ("M_VAL", 8),
+                        ],
+                        grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
+                        outputShapes: [[8, guQ.outFeatures / 2]], outputDTypes: [.bfloat16])
+                }[0].reshaped(1, 8, guQ.outFeatures / 2)
+                x = quantizedLinear(mid, downQ)
+            } else {
+                (x, residual) = forwardPostAttentionMLP(layer: index, attended: attended, residual: resCur)
+            }
         }
-        let out = addNorm(x, residual, norm.weight, writeSum: false).0
+        let out = finalNorm(x, residual: residual)
         return (trimActive == nil && activeDepth != nil) ? out[0..., 1 ... activeDepth!, 0...] : out
     }
 
@@ -4453,9 +4753,10 @@ public final class Inkling2DSparkModel: Module {
         {
             let tgsPerB = (outCols + 3) / 4
             if q.fastKind == 6 {
-                return Self.runCached(30, batch, steps, hidden, outCols, [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
+                let pf = true
+                return Self.runCached(30, batch, steps, hidden, (outCols << 1) | (pf ? 1 : 0), [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
                     Self.markovContextSymQ6Kernel.prepare(
-                        template: [("H", hidden), ("C", outCols)], grid: (batch * tgsPerB * 128, 1, 1),
+                        template: [("H", hidden), ("C", outCols), ("PREFETCH", pf)], grid: (batch * tgsPerB * 128, 1, 1),
                         threadGroup: (128, 1, 1), outputShapes: [[batch, steps, outCols]], outputDTypes: [.float32])
                 }[0]
             }
@@ -4512,13 +4813,17 @@ public final class Inkling2DSparkModel: Module {
             approx.columns == hidden, approx.rows == head.unembedding.dim(0)
         {
             if let shortlist = head.shortlist {
-                // Shortlist approximate path: single-pass int6/int8 read over listed rows only.
-                let listed = approx.approximateBaseLogits(
-                    flat, bits: Self.dsparkBaseBits, rows: shortlist.rows
-                ).reshaped(batch, steps, -1)
+                let listed: MLXArray
+                if batch * steps <= 5, let prepared = shortlistTouchWeights,
+                    prepared.head === approx, prepared.weights.list === shortlist.rows
+                {
+                    listed = approx.dsparkShortlistQ3Logits(flat, weights: prepared.weights)
+                } else {
+                    listed = approx.approximateBaseLogits(flat, bits: Self.dsparkBaseBits, rows: shortlist.rows)
+                }
                 return .init(
                     baseLogits: nil, context: context, rows: Self.topKRefine > 0 ? rows : nil,
-                    listedLogits: listed)
+                    listedLogits: listed.reshaped(batch, steps, -1))
             }
             // Fast approximate path: single-pass int6/int8 read over shared codes6/codes8 (zero extra weights).
             let base = approx.approximateBaseLogits(flat, bits: Self.dsparkBaseBits)
@@ -4587,7 +4892,7 @@ public final class Inkling2DSparkModel: Module {
             && c.hiddenSize % 8 == 0 && c.hiddenSize <= 4096 && c.headDim % 64 == 0 && c.headDim <= 256
             && fuseAlpha != nil && ropeFrequencies != nil
             && kvCtxAllWeight != nil && kvCtxAllScales != nil
-            && (kvCtxAllKind == 9 || kvCtxAllKind == 7)
+            && (kvCtxAllKind == 9 || kvCtxAllKind == 7 || kvCtxAllKind == 6)
             && featureNormAll != nil && kNormCtxAll != nil
     }
 
@@ -4603,11 +4908,20 @@ public final class Inkling2DSparkModel: Module {
         blockInit: (h: MLXArray, residual: MLXArray)?
     ) {
         let c = configuration, n = k + 1, eb = Int(eps.bitPattern), block = c.blockSize
-        let baseParams = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
-        let params: MLXArray =
-            (k == 2 && siblingFlag != nil)
-            ? concatenated([baseParams, siblingFlag!.asType(.int32).reshaped([1])], axis: 0)
-            : MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2), 0], [5])
+        let directSib = k == 2 && siblingFlag != nil
+        let params: MLXArray
+        let sibIn: MLXArray
+        if directSib {
+            params = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
+            sibIn = siblingFlag!
+        } else if k == 2, let sf = siblingFlag {
+            let baseParams = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
+            params = concatenated([baseParams, sf.asType(.int32).reshaped([1])], axis: 0)
+            sibIn = Self.dummyI32
+        } else {
+            params = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2), 0], [5])
+            sibIn = Self.dummyI32
+        }
         let locMask = (c.isLocal(layer: 0) ? 1 : 0) | (c.isLocal(layer: 1) ? 2 : 0) | (c.isLocal(layer: 2) ? 4 : 0)
         let epValid: (weight: MLXArray, normWeight: MLXArray, eps: Float)? = {
             guard let ep = embedParams, ep.weight.ndim == 2, ep.weight.dim(1) == c.hiddenSize,
@@ -4623,10 +4937,10 @@ public final class Inkling2DSparkModel: Module {
             let embEps = Int(ep.eps.bitPattern), embF32 = (ep.normWeight.dtype == .float32)
             pre = Self.runCached(
                 35, (k << 16) | c.slidingWindowSize,
-                (c.featureCount << 8) | (block << 4) | (embF32 ? 8 : 0) | locMask,
+                (c.featureCount << 9) | (block << 5) | (directSib ? 16 : 0) | (embF32 ? 8 : 0) | locMask,
                 c.hiddenSize, eb ^ (embEps &* 31),
                 [
-                    targets, drafts, params, features, fuseAlpha!, featureNormAll!,
+                    targets, drafts, params, sibIn, features, fuseAlpha!, featureNormAll!,
                     ep.weight, ep.normWeight, maskEmbedding, layers[0].inputNorm.weight,
                 ]
             ) {
@@ -4635,7 +4949,7 @@ public final class Inkling2DSparkModel: Module {
                         ("K", k), ("WIN", c.slidingWindowSize),
                         ("LOC0", c.isLocal(layer: 0)), ("LOC1", c.isLocal(layer: 1)), ("LOC2", c.isLocal(layer: 2)),
                         ("F", c.featureCount), ("D", c.hiddenSize), ("N", n), ("EPS_BITS", eb),
-                        ("EMB_EPS_BITS", embEps), ("EMB_W_F32", embF32),
+                        ("EMB_EPS_BITS", embEps), ("EMB_W_F32", embF32), ("HAS_SIB", directSib),
                     ],
                     grid: ((3 * n + 1 + block) * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [
@@ -4647,14 +4961,14 @@ public final class Inkling2DSparkModel: Module {
             blockInit = (pre[7], pre[8])
         } else {
             pre = Self.runCached(
-                20, (k << 16) | c.slidingWindowSize, (c.featureCount << 4) | locMask, c.hiddenSize, eb,
-                [targets, drafts, params, features, fuseAlpha!, featureNormAll!]
+                20, (k << 16) | c.slidingWindowSize, (c.featureCount << 5) | (directSib ? 16 : 0) | locMask, c.hiddenSize, eb,
+                [targets, drafts, params, sibIn, features, fuseAlpha!, featureNormAll!]
             ) {
                 Self.specPreambleMixAll4Kernel.prepare(
                     template: [
                         ("K", k), ("WIN", c.slidingWindowSize),
                         ("LOC0", c.isLocal(layer: 0)), ("LOC1", c.isLocal(layer: 1)), ("LOC2", c.isLocal(layer: 2)),
-                        ("F", c.featureCount), ("D", c.hiddenSize), ("N", n), ("EPS_BITS", eb),
+                        ("F", c.featureCount), ("D", c.hiddenSize), ("N", n), ("EPS_BITS", eb), ("HAS_SIB", directSib),
                     ],
                     grid: ((3 * n + 1) * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[3, n, c.hiddenSize], [1, c.hiddenSize], [1, 1], [1], [2], [2], [2]],
@@ -4663,11 +4977,11 @@ public final class Inkling2DSparkModel: Module {
             blockInit = nil
         }
         let kvOutCols = 2 * c.numKeyValueHeads * c.headDim
-        let nsg = 2, sk = 2, threads = 32 * sk * nsg
-        let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
         let kvAll: MLXArray
         if kvCtxAllKind == 7 {
-            kvAll = Self.runCached(27, n, c.hiddenSize, kvOutCols, 1, [
+            let nsg = 2, sk = 2, threads = 32 * sk * nsg
+            let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
+            kvAll = Self.runCached(27, n, c.hiddenSize, kvOutCols, 2, [
                 pre[0], kvCtxAllWeight!, kvCtxAllScales!,
             ]) {
                 Self.symQ6GemmKernel.prepare(
@@ -4679,6 +4993,8 @@ public final class Inkling2DSparkModel: Module {
                     outputShapes: [[3, n, kvOutCols]], outputDTypes: [.bfloat16])
             }[0]
         } else {
+            let nsg = 2, sk = 2, threads = 32 * sk * nsg
+            let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
             kvAll = Self.runCached(21, n, c.hiddenSize, kvOutCols, 2, [
                 pre[0], kvCtxAllWeight!, kvCtxAllScales!,
             ]) {
@@ -4870,7 +5186,7 @@ public final class Inkling2DSparkModel: Module {
                         Self.foldArgmax1TPRKernel.prepare(
                             template: [
                                 ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groupsTopK),
-                                ("BITS", fBits), ("GATE_STEP", 0),
+                                ("BITS", fBits), ("GATE_STEP", 0), ("HOIST", Self.q2Hoist),
                             ],
                             grid: (batch * groupsTopK * 128, 1, 1), threadGroup: (128, 1, 1),
                             outputShapes: [[batch * totalCands], [batch * totalCands]],
@@ -5011,7 +5327,7 @@ public final class Inkling2DSparkModel: Module {
                 Self.foldArgmax1TPRKernel.prepare(
                     template: [
                         ("V", vocabCount), ("N_PAD", nPad), ("GROUPS", groupsUsed),
-                        ("BITS", fBits), ("GATE_STEP", activeGate),
+                        ("BITS", fBits), ("GATE_STEP", activeGate), ("HOIST", Self.q2Hoist),
                     ],
                     grid: (groupsUsed * 128, 1, 1), threadGroup: (128, 1, 1),
                     outputShapes: [[totalCands], [totalCands]], outputDTypes: [.float32, .uint32])
