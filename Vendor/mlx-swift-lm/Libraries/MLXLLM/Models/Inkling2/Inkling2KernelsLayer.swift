@@ -1853,11 +1853,7 @@ if (tid < OUTS * SK) {
             """,
         header: rowHeader)
 
-    private static let gateTailFlatKernel = MLXFast.metalKernel(
-        name: "inkling2_gate_tail_flat",
-        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
-        outputNames: ["vals"],
-        source: """
+    private static let gateTailFlatSource = """
 alignas(16) threadgroup float dv[ROWS * RANK];
 const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
 const int e = gid >> 1, isG = gid & 1, g = int(threadgroup_position_in_grid.y);
@@ -2016,8 +2012,111 @@ for (int r = 0; r < ROWS; r++) {
     }
 }
 }
-""",
+"""
+
+    private static let gateTailFlatKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_flat",
+        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
+        outputNames: ["vals"],
+        source: gateTailFlatSource,
         header: rowHeader)
+
+    /// Identical to `gateTailFlatKernel` with an unused `slcDep` binding, so MLX orders it after the
+    /// SLC touch of its forget / gain weights (`SLC_TOUCH_GT`; 0 extra instructions, 0-ULP).
+    private static let gateTailFlatTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_tail_flat_touch",
+        inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows", "slcDep"],
+        outputNames: ["vals"],
+        source: "(void)slcDep;\n" + gateTailFlatSource,
+        header: rowHeader)
+
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_GT` (default 1; 0 = off): on decode verify visits (rows 1...4) the
+    /// message-gate tail's forget / gain weights are streamed into the SLC concurrently with the small
+    /// kernel that precedes the tail (`rowMixDown`, or the gate-down product when the tail computes it),
+    /// the same concurrent touch as the record's QKV `SLC_TOUCH_QKV_MB`, and the tail kernel runs after
+    /// the touch. 0-ULP: the touch writes only a dummy output.
+    static let slcTouchGateTail: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_GT"] != "0"
+
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_QKV2_MB` (default 4, 0 = off, at most 32): MB of the QKV
+    /// `packedPreTile` after the record's `SLC_TOUCH_QKV_MB` range, streamed into the SLC alongside the
+    /// attention-side `rowMixDown` in the same touch as the attention gate tail's weights (decode verify
+    /// rows 1...4, only while the record's QKV touch is on). 0-ULP: a read into a dummy output.
+    static let slcTouchQkv2MB: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_QKV2_MB"],
+            let v = Int(raw)
+        else { return 4 }
+        return max(0, min(32, v))
+    }()
+
+    /// The record's `inkling2_bytes_slc_touch` streaming read (XOR into a dummy output) over the first
+    /// `NB` of six buffers (`NVEC4` uint4 each) and over `XN4` uint4 of `x` from uint4 `XOFF4`.
+    private static let slcTouchGTXKernel = MLXFast.metalKernel(
+        name: "inkling2_slc_touch_gt_x",
+        inputNames: ["b0", "b1", "b2", "b3", "b4", "b5", "x", "orderDep"],
+        outputNames: ["out"],
+        source: """
+(void)orderDep;
+const uint gid = thread_position_in_grid.x;
+const uint stride = threads_per_grid.x;
+uint acc = 0u;
+const device uint4* srcs[6] = { (const device uint4*)b0, (const device uint4*)b1, (const device uint4*)b2,
+                                (const device uint4*)b3, (const device uint4*)b4, (const device uint4*)b5 };
+for (uint s = 0u; s < uint(NB); s++) {
+    const device uint4* src = srcs[s];
+    for (uint i = gid; i < uint(NVEC4); i += stride) {
+        const uint4 v = src[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+}
+const device uint4* xs = (const device uint4*)x + uint(XOFF4);
+for (uint i = gid; i < uint(XN4); i += stride) {
+    const uint4 v = xs[i];
+    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+}
+acc = simd_xor(acc);
+if (thread_index_in_simdgroup == 0u) {
+    out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
+}
+""",
+        ensureRowContiguous: false)
+
+    /// One SLC touch for a message-gate tail: its distinct forget / gain buffers (while `SLC_TOUCH_GT` is
+    /// on) and an optional extra byte range (`offset` and `bytes` in bytes); `nil` when nothing is left.
+    static func slcTouchGT(
+        _ fg: [MLXArray], extra: (buf: MLXArray, offset: Int, bytes: Int)?, orderDep: MLXArray,
+        launchCache lc: LocalLaunchCache
+    ) -> MLXArray? {
+        guard fg.count == 6 else { return nil }
+        // The MLP tail binds (forget, gain) three times: each distinct buffer is read once.
+        var uniq: [MLXArray] = []
+        if slcTouchGateTail {
+            for a in fg where !uniq.contains(where: { $0 === a }) { uniq.append(a) }
+            let nb0 = uniq[0].nbytes
+            if nb0 < 16 || !uniq.allSatisfy({ $0.nbytes == nb0 && $0.dtype == uniq[0].dtype }) { uniq = [] }
+        }
+        let nVec4 = uniq.isEmpty ? 0 : uniq[0].nbytes / 16
+        var xOff4 = 0, xN4 = 0
+        if let e = extra, e.bytes > 0, e.offset >= 0, e.offset % 16 == 0, e.offset < e.buf.nbytes {
+            xOff4 = e.offset / 16
+            xN4 = min(e.bytes, e.buf.nbytes - e.offset) / 16
+        }
+        guard nVec4 > 0 || xN4 > 0 else { return nil }
+        let bufs = (0 ..< 6).map { uniq.isEmpty ? fg[$0] : uniq[$0 % uniq.count] }
+        let x = extra?.buf ?? fg[0]
+        let tgs = Inkling2BytesProjection.slcTouchTGs
+        var key = LaunchKey(kernel: 97, dtype: bufs[0].dtype, weightType: x.dtype, a: nVec4, b: tgs)
+        key.c = uniq.count; key.d = xOff4; key.e = xN4
+        key.f = orderDep.dtype == .bfloat16 ? 0 : orderDep.dtype == .float16 ? 1 : orderDep.dtype == .float32 ? 2 : 3
+        let launch = lc.launch(key) {
+            slcTouchGTXKernel.prepare(
+                template: [("NVEC4", nVec4), ("NB", uniq.count), ("XOFF4", xOff4), ("XN4", xN4)],
+                grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+        }
+        return launch(bufs + [x, orderDep])[0]
+    }
+
 
     /// `DARKBLOOM_INKLING2_GATE_TAIL_ROWSPLIT` (default 1): in `inkling2_gate_tail_flat` the gain
     /// lane of each (forget, gain) pair finishes the odd rows instead of idling while the forget lane
@@ -3268,7 +3367,8 @@ extension Inkling2Kernels {
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)? = nil,
         epsParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
         onProjectionPairs: ((MLXArray) -> Void)? = nil,
-        onVals: ((MLXArray) -> Void)? = nil
+        onVals: ((MLXArray) -> Void)? = nil,
+        slcOrderDep: MLXArray? = nil, slcExtra: (buf: MLXArray, offset: Int, bytes: Int)? = nil
     ) -> MLXArray? {
         guard gateTailCoalescedEnabled, rows >= 1, rows <= 8, (rows == 1 || gateTailSharedEnabled) else { return nil }
         let nn = gates.count, rank: Int, fg: [MLXArray], gateType: DType
@@ -3290,12 +3390,18 @@ extension Inkling2Kernels {
         key.c = nn * 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0)
         let lrScalar = liveRowsScalar(allowSkip: rows > 1)
+        // SLC_TOUCH_GT / QKV2: the touch's order dependency is the input of the small kernel before the
+        // tail (`pre` when the gate-down product is computed here, else the caller's `rowMixDown` input),
+        // so it runs alongside that kernel; decode verify rows only.
+        let gtTouch: MLXArray? = (rows >= 1 && rows <= 4 && Inkling2Diagnostics.section == nil)
+            ? (precomputed == nil ? pre : slcOrderDep).flatMap { slcTouchGT(fg, extra: slcExtra, orderDep: $0, launchCache: lc) } : nil
+        if gtTouch != nil { key.f += 8192 }
         let vals = lc.launch(key) {
-            gateTailFlatKernel.prepare(
+            (gtTouch != nil ? gateTailFlatTouchKernel : gateTailFlatKernel).prepare(
                 template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
                 grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
-        }([down, hg, messages] + fg + [lrScalar])[0]
+        }([down, hg, messages] + fg + [lrScalar] + (gtTouch.map { [$0] } ?? []))[0]
         onVals?(vals)
         let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
@@ -3427,7 +3533,8 @@ extension Inkling2Kernels {
         router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
         dtype: DType, rows: Int, hidden: Int,
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)?,
-        epsParams: MLXArray, launchCache: LocalLaunchCache
+        epsParams: MLXArray, launchCache: LocalLaunchCache,
+        slcOrderDep: MLXArray? = nil, slcExtra: (buf: MLXArray, offset: Int, bytes: Int)? = nil
     ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
     {
         guard fusedMlpRouterEnabled, gateTailCoalescedEnabled, gateTailSharedEnabled,
@@ -3458,12 +3565,15 @@ extension Inkling2Kernels {
         key.c = 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0)
         let lrScalar = liveRowsScalar(allowSkip: true)
+        let gtTouch: MLXArray? = (rows >= 1 && rows <= 4 && Inkling2Diagnostics.section == nil)
+            ? (precomputed == nil ? pre : slcOrderDep).flatMap { slcTouchGT(fg, extra: slcExtra, orderDep: $0, launchCache: launchCache) } : nil
+        if gtTouch != nil { key.f += 8192 }
         let vals = launchCache.launch(key) {
-            gateTailFlatKernel.prepare(
+            (gtTouch != nil ? gateTailFlatTouchKernel : gateTailFlatKernel).prepare(
                 template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
                 grid: (((2 * hidden + ta - 1) / ta) * ta, 1, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[1, rows, hidden]], outputDTypes: [.float32])
-        }([down, hg, messages] + fg + [lrScalar])[0]
+        }([down, hg, messages] + fg + [lrScalar] + (gtTouch.map { [$0] } ?? []))[0]
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
@@ -3718,6 +3828,10 @@ extension Inkling2Kernels {
             && Inkling2BytesProjection.slcTouchQkvMB > 0)
             ? (Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024) : 0
         var qkvSlcOrderDep: MLXArray? = nil
+        // SLC_TOUCH_QKV2: the QKV tile bytes after the record's touched range, streamed alongside the
+        // attention-side rowMixDown in the attention gate tail's touch.
+        let qkv2Extra: (buf: MLXArray, offset: Int, bytes: Int)? = (qkvSlcBytes > 0 && slcTouchQkv2MB > 0)
+            ? prep.qkvPreTileForTouch().map { (buf: $0, offset: qkvSlcBytes, bytes: slcTouchQkv2MB * 1024 * 1024) } : nil
 
         var projectionPairs: MLXArray?
         let keepPairs: ((MLXArray) -> Void)?
@@ -3743,7 +3857,8 @@ extension Inkling2Kernels {
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
                 epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
-                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil)
+                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil,
+                slcOrderDep: flat, slcExtra: qkv2Extra)
             {
                 normed = flatNormed
             } else {
@@ -3933,7 +4048,9 @@ extension Inkling2Kernels {
                     hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norm: prep.mlpNorms[0],
                     router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
-                    epsParams: prep.mlpEpsParams, launchCache: lc)
+                    epsParams: prep.mlpEpsParams, launchCache: lc,
+                    slcOrderDep: residual,
+                    slcExtra: (buf: prep.routerHalfWeight, offset: 0, bytes: prep.routerHalfWeight.nbytes))
                 {
                     mlpInput = fr.mlpInput
                     fusedRoute = (fr.indices, fr.weights, fr.selection)
@@ -3941,7 +4058,7 @@ extension Inkling2Kernels {
                     [mlpGate], pre: postDown == nil ? post[0] : nil, down: postDown?[1],
                     hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norms: prep.mlpNorms, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
-                    epsParams: prep.mlpEpsParams, launchCache: lc)
+                    epsParams: prep.mlpEpsParams, launchCache: lc, slcOrderDep: residual)
                 {
                     mlpInput = plane(flatMlp, 0)
                 } else {
