@@ -3817,12 +3817,14 @@ extension Inkling2Kernels {
         var attPregated = false
         let postAttnPrevEarly = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         // Pregate only when the fused oProj below is certain to take it (same predicate).
-        let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && engine != nil
-            && Inkling2Diagnostics.section == nil && convKernel == 4 && dtype == .bfloat16
-            && Inkling2BytesProjection.oProjPostAttnConvBank(
+        let cachedOProjBank = (engine != nil && Inkling2Diagnostics.section == nil
+            && convKernel == 4 && dtype == .bfloat16)
+            ? Inkling2BytesProjection.oProjPostAttnConvBank(
                 rows: rows, k: heads * headDim, products: products, offset: prep.go,
                 weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
-                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l) != nil
+                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l)
+            : nil
+        let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && cachedOProjBank != nil
             ? prep.go : nil
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
@@ -3888,6 +3890,14 @@ extension Inkling2Kernels {
         let residual: MLXArray, postAttnState: MLXArray, mlpInput: MLXArray
         var mlpTail: [MLXArray]?
         var fusedRoute: (indices: MLXArray, weights: MLXArray, selection: MLXArray)?
+        let oProjSlcBytes = (rows >= 1 && rows <= 4 && engine != nil && Inkling2Diagnostics.section == nil
+            && Inkling2BytesProjection.slcTouchOProjMB > 0)
+            ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
+        let oProjSlcDep: MLXArray? = (oProjSlcBytes > 0)
+            ? cachedOProjBank?.packedPreTile.flatMap {
+                Inkling2BytesProjection.slcTouch($0, byteCount: oProjSlcBytes, orderDep: products)
+            }
+            : nil
         if engine != nil, Inkling2Diagnostics.section == nil, convKernel == 4,
             let fusedPost = Inkling2BytesProjection.oProjPostAttnConv(
                 attended: flatAtt,
@@ -3903,7 +3913,9 @@ extension Inkling2Kernels {
                 capture: capture,
                 referenceRounding: referenceRounding,
                 allowLiveRowsSkip: b == 1 && l > 1,
-                pregated: attPregated)
+                pregated: attPregated,
+                preResolvedBank: cachedOProjBank,
+                slcDep: oProjSlcDep)
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
