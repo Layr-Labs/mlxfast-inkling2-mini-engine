@@ -2335,6 +2335,9 @@ public enum Inkling2BytesProjection {
         return raw.flatMap(Int.init).map { max(0, min($0, 16)) } ?? (d76Enabled ? 4 : 0)
     }()
 
+    static let touchPriorRoundW3 =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TOUCH_PRIOR_W3"] == "1"
+
     /// `DARKBLOOM_INKLING2_SLC_MOE_EXP`: number of live-row support-ranked predicted experts to
     /// pre-load into SLC (`1024 KB`/expert, `STRIDE=8`, `TGS=8`; default `6` when `D7_6` ON, else `0`).
     static let slcMoeExp: Int = {

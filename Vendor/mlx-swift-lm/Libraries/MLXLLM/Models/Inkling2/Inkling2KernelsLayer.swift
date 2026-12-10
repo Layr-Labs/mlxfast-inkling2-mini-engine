@@ -4236,6 +4236,7 @@ extension Inkling2Kernels {
         if moeSlcActive {
             let curLiveRows = liveRowsScalar(allowSkip: true)
             if let dep = moeSlcOrderDep,
+                rows != 3 || msg != nil || prep.gateUp.format != .nvfp4 || Inkling2BytesProjection.touchPriorRoundW3,
                 let pred = prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil)
             {
                 let moeTouchW = (prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)

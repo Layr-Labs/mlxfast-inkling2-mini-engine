@@ -677,6 +677,9 @@ extension Inkling2Kernels {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MX8_PAIR6_DOWN"]?.lowercased()
         return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }()
+    private static let shareWideInputLoads =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SHARE_WIDE_INPUTS"] != "0"
+
     /// Low-GPR `fusedDownPostSc5` (`TG=768`) prefetch (`0` default: avoids 64-GPR cliff in 24-SG TG).
     static let fusedDownSc5PF: Int = {
         guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_SC5_PF"] ?? ""),
@@ -2137,6 +2140,21 @@ extension Inkling2Kernels {
             }
 
             // Bit-identical NVFP4 R=1 grouped GEMV loop using preloaded 5-bit scales.
+            template <bool COOPERATE>
+            inline void ink2e_up_x4(const device uint4* src, ushort id, thread uint4& x0, thread uint4& x1,
+                                    thread uint4& x2, thread uint4& x3) {
+                if constexpr (COOPERATE) {
+                    const ushort lane = id & 7;
+                    const uint4 word = src[id >> 3];
+                    x0 = simd_shuffle(word, lane);
+                    x1 = simd_shuffle(word, ushort(lane + 8));
+                    x2 = simd_shuffle(word, ushort(lane + 16));
+                    x3 = simd_shuffle(word, ushort(lane + 24));
+                } else {
+                    x0 = src[0]; x1 = src[1]; x2 = src[2]; x3 = src[3];
+                }
+            }
+
             template <
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
                 int MPOPT, bool ALL_FIT = false, bool NP4_OPT = false, bool WTILE = false,
@@ -2187,12 +2205,12 @@ extension Inkling2Kernels {
                 if (MAXP == 2 || np == 2) {
                     float a0 = 0.0f, a1 = 0.0f;
                     if constexpr (MPOPT >= 1) {
-                        uint4 wv = (MPOPT == 2 && ks < K / 32) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
+                        uint4 wv = ((MPOPT & 3) == 2 && ks < K / 32) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             if constexpr (MPOPT == 1) { wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile); }
                             uint4 nwv;
-                            if constexpr (MPOPT == 2) {
+                            if constexpr ((MPOPT & 3) == 2) {
                                 nwv = (s + SK < K / 32) ? ink2e_sc5_weight<K, WTILE>(wq, s + SK, it + 1, rowInTile) : uint4(0);
                             }
                             const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it);
@@ -2214,7 +2232,7 @@ extension Inkling2Kernels {
                                 ink2e_nvfp4_dot2_j<2, T>(wv, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, a0, a1);
                                 ink2e_nvfp4_dot2_j<3, T>(wv, sa, sb_, x00.w, x01.w, x02.w, x03.w, x10.w, x11.w, x12.w, x13.w, a0, a1);
                             }
-                            if constexpr (MPOPT == 2) { wv = nwv; }
+                            if constexpr ((MPOPT & 3) == 2) { wv = nwv; }
                         }
                     } else {
                         const device uint2* x2_0 = (const device uint2*)(xb + o0);
@@ -2269,12 +2287,12 @@ extension Inkling2Kernels {
                     if (MAXP == 3 || np == 3) {
                         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
                         if constexpr (MPOPT >= 1) {
-                            uint4 wv = (MPOPT == 2 && ks < K / 32) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
+                            uint4 wv = ((MPOPT & 3) == 2 && ks < K / 32) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
                             uint it = 0u;
                             for (int s = ks; s < K / 32; s += SK, it++) {
                                 if constexpr (MPOPT == 1) { wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile); }
                                 uint4 nwv;
-                                if constexpr (MPOPT == 2) {
+                                if constexpr ((MPOPT & 3) == 2) {
                                     nwv = (s + SK < K / 32) ? ink2e_sc5_weight<K, WTILE>(wq, s + SK, it + 1, rowInTile) : uint4(0);
                                 }
                                 const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT>(sc, srow, s, it);
@@ -2282,9 +2300,12 @@ extension Inkling2Kernels {
                                 const device uint4* p0 = xb + o0 + s * 4;
                                 const device uint4* p1 = xb + o1 + s * 4;
                                 const device uint4* p2 = xb + o2 + s * 4;
-                                const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
-                                const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
-                                const uint4 x20 = p2[0], x21 = p2[1], x22 = p2[2], x23 = p2[3];
+                                uint4 x00, x01, x02, x03;
+                                ink2e_up_x4<(MPOPT == 6 && SK == 8)>(p0, ushort((rowInTile & 3u) * 8u + uint(ks)), x00, x01, x02, x03);
+                                uint4 x10, x11, x12, x13;
+                                ink2e_up_x4<(MPOPT == 6 && SK == 8)>(p1, ushort((rowInTile & 3u) * 8u + uint(ks)), x10, x11, x12, x13);
+                                uint4 x20, x21, x22, x23;
+                                ink2e_up_x4<(MPOPT == 6 && SK == 8)>(p2, ushort((rowInTile & 3u) * 8u + uint(ks)), x20, x21, x22, x23);
                                 if constexpr (DEC_UNPACK >= 1 || DEC_BITREV) {
                                     const ink2e_e2m1_h8 h0 = ink2e_unpack_h8<DEC_BITREV>(wv.x), h1 = ink2e_unpack_h8<DEC_BITREV>(wv.y);
                                     const ink2e_e2m1_h8 h2 = ink2e_unpack_h8<DEC_BITREV>(wv.z), h3 = ink2e_unpack_h8<DEC_BITREV>(wv.w);
@@ -2298,7 +2319,7 @@ extension Inkling2Kernels {
                                     ink2e_nvfp4_dot3_j<2, T>(wv, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, x20.z, x21.z, x22.z, x23.z, a0, a1, a2);
                                     ink2e_nvfp4_dot3_j<3, T>(wv, sa, sb_, x00.w, x01.w, x02.w, x03.w, x10.w, x11.w, x12.w, x13.w, x20.w, x21.w, x22.w, x23.w, a0, a1, a2);
                                 }
-                                if constexpr (MPOPT == 2) { wv = nwv; }
+                                if constexpr ((MPOPT & 3) == 2) { wv = nwv; }
                             }
                         } else {
                             const device uint* x1_0 = (const device uint*)(xb + o0);
@@ -2356,10 +2377,14 @@ extension Inkling2Kernels {
                             const device uint4* p1 = xb + o1 + s * 4;
                             const device uint4* p2 = xb + o2 + s * 4;
                             const device uint4* p3 = xb + o3 + s * 4;
-                            const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
-                            const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
-                            const uint4 x20 = p2[0], x21 = p2[1], x22 = p2[2], x23 = p2[3];
-                            const uint4 x30 = p3[0], x31 = p3[1], x32 = p3[2], x33 = p3[3];
+                            uint4 x00, x01, x02, x03;
+                                ink2e_up_x4<(MPOPT == 6 && SK == 8)>(p0, ushort((rowInTile & 3u) * 8u + uint(ks)), x00, x01, x02, x03);
+                            uint4 x10, x11, x12, x13;
+                                ink2e_up_x4<(MPOPT == 6 && SK == 8)>(p1, ushort((rowInTile & 3u) * 8u + uint(ks)), x10, x11, x12, x13);
+                            uint4 x20, x21, x22, x23;
+                                ink2e_up_x4<(MPOPT == 6 && SK == 8)>(p2, ushort((rowInTile & 3u) * 8u + uint(ks)), x20, x21, x22, x23);
+                            uint4 x30, x31, x32, x33;
+                                ink2e_up_x4<(MPOPT == 6 && SK == 8)>(p3, ushort((rowInTile & 3u) * 8u + uint(ks)), x30, x31, x32, x33);
                             if constexpr (DEC_UNPACK >= 1 || DEC_BITREV) {
                                 const ink2e_e2m1_h8 h0 = ink2e_unpack_h8<DEC_BITREV>(wv.x), h1 = ink2e_unpack_h8<DEC_BITREV>(wv.y);
                                 const ink2e_e2m1_h8 h2 = ink2e_unpack_h8<DEC_BITREV>(wv.z), h3 = ink2e_unpack_h8<DEC_BITREV>(wv.w);
@@ -2427,6 +2452,13 @@ __attribute__((always_inline))
 inline void ink2e_group_nvfp4_sc5_r1(
     const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
     ink2e_sc5_regs sc, int ks, thread float* acc, int accStride, uint rowInTile = 0, uint4 firstWeight = uint4(0)) {
+    if constexpr (MPOPT == 6 && SPLIT && !ALL_FIT) {
+        if (simd_any(sc.baseP1072 == 0u)) {
+            ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, DIV, MODE, PF1, 2, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV>(
+                x, list, np, row, srow, sc, ks, acc, accStride, rowInTile, firstWeight);
+            return;
+        }
+    }
     if constexpr (SPLIT && !ALL_FIT) {
         if (__builtin_expect(sc.baseP1072 == 0u, 0)) {
             const device uint4* wq = (const device uint4*)row;
@@ -4356,7 +4388,12 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let actTable = expertActTable && x.dtype == .bfloat16
                     && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
                 let pf = isMx ? expertMxSc3UpPrefetch : expertSc5UpPrefetch
-                let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
+                let shareWideInputs = Self.shareWideInputLoads && !isMx && rows == 8 && maxPairs == 4 && gru == 1
+                    && expertSK(hidden) == 8 && expertSc5MultiPairOpt == 2
+                    && upThreads >= 32 && upThreads % 32 == 0 && upPerTile > 0
+                    && upPerTile % 2 == 0 && intermediate % upPerTile == 0
+                    && (ps.allFit || expertSc5Split)
+                let mpOpt = shareWideInputs ? 6 : (isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt)
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let hasTouch = slcDep != nil

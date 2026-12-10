@@ -306,6 +306,8 @@ struct CBv2MTPSeedCostLedger {
 final class CBv2MTPRoundDriver {
 
     let config: CBv2MTPConfig
+    let reservationConfig: CBv2MTPConfig
+    let longCopyDepth: Int
     let drafter: any CBv2MTPDrafter
     /// The engine's model, downcast once at build (verify forwards go
     /// through `forwardWithHidden`).
@@ -450,6 +452,18 @@ final class CBv2MTPRoundDriver {
                 // recurrent target transaction per column.
                 config.maxSpeculativeBatch = 1
             }
+        }
+        // The declared seven-token window is useful for exact text copies. Keep the
+        // ordinary neural proposal at its shorter execution width between copies.
+        self.reservationConfig = config
+        let longCopy = config.fixedDraftTokens == 7 && config.maxDraftTokens == 7
+            && config.maxSpeculativeBatch == 1 && config.verificationMode == .rectangularExact
+            && config.fixedDraftTokensByDecodeRows?.isEmpty != false
+            && drafter is any CBv2MTPExternalDraftBypassing
+        self.longCopyDepth = longCopy ? 7 : 0
+        if longCopy {
+            config.maxDraftTokens = 2
+            config.fixedDraftTokens = 2
         }
         self.targetPrefixAcceptance = drafter.supportsTargetPrefixAcceptance
         // Ordinary steps have no committed-observation fence (only MTP steps
@@ -675,8 +689,9 @@ final class CBv2MTPRoundDriver {
     /// zero beyond the batch gate, otherwise the automatic envelope. Deadline
     /// projection mirrors it without touching controller state.
     func speculationDepthCeiling(decodeRows: Int) -> Int {
-        decodeRows > config.maxSpeculativeBatch
-            ? 0 : maximumAutomaticDepth(plannedDecodeRows: decodeRows)
+        guard decodeRows <= config.maxSpeculativeBatch else { return 0 }
+        let neural = maximumAutomaticDepth(plannedDecodeRows: decodeRows)
+        return decodeRows == 1 ? max(neural, longCopyDepth) : neural
     }
 
     private func verificationLimitedDecision(

@@ -66,6 +66,8 @@ public final class CBv2ScheduledRequest {
 
     /// Prompt + confirmed generated tokens.
     public internal(set) var tokens: [Int]
+    /// Created only for a request with a seven-token suffix-copy opportunity.
+    internal var copyCalibration: CBv2CopyCalibration?
     /// Tokens fed through the model (optimistically advanced at plan time).
     public internal(set) var numComputedTokens: Int = 0
     /// Samples launched but not yet confirmed on the host.
