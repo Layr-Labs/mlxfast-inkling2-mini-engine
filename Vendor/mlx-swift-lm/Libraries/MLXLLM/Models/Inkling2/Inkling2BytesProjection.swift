@@ -1600,11 +1600,7 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`; `liveRows`-aware; 0 B spill
     /// on `applegpu_g17s`, zero-copy strided `ap`, zero `coherent`/atomics/`seq_cst`).
-    fileprivate static let oProjPostAttnConvKernel = MLXFast.metalKernel(
-        name: "inkling2_bytes_oproj_post_attn_conv",
-        inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows"],
-        outputNames: ["res", "an"],
-        source: """
+    fileprivate static let oProjPostAttnConvSource = """
 constexpr int NSB = K / 32;
 const uint lane = thread_index_in_simdgroup;
 const int ks = int(simdgroup_index_in_threadgroup), count = att_shape[0];
@@ -1779,7 +1775,23 @@ if constexpr (PAREPI) {
         if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
     }
 }
-""",
+"""
+
+    fileprivate static let oProjPostAttnConvKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_oproj_post_attn_conv",
+        inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows"],
+        outputNames: ["res", "an"],
+        source: oProjPostAttnConvSource,
+        header: transformedHeader,
+        ensureRowContiguous: false)
+
+    /// Identical to `oProjPostAttnConvKernel` with an unused `slcDep` binding to anchor a concurrent
+    /// `slcTouchKernel` launch (0 extra instructions, 0-ULP).
+    fileprivate static let oProjPostAttnConvTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_oproj_post_attn_conv_touch",
+        inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows", "slcDep"],
+        outputNames: ["res", "an"],
+        source: "(void)slcDep;\n" + oProjPostAttnConvSource,
         header: transformedHeader,
         ensureRowContiguous: false)
 
@@ -2012,6 +2024,22 @@ public enum Inkling2BytesProjection {
         return Inkling2PrefillOpt.d75Enabled ? 4 : 0
     }()
 
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_<SITE>_MB`: MB of the next weight stream to pre-load
+    /// (`0` = off; default `def` when `DARKBLOOM_INKLING2_D7_5 != 0`, else `0`; 0-ULP).
+    static func slcTouchSiteMB(_ site: String, default def: Int) -> Int {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_\(site)_MB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw)
+        {
+            return max(0, min(v, 64))
+        }
+        return Inkling2PrefillOpt.d75Enabled ? def : 0
+    }
+
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB` (default `4`): coded `oProj` bank bytes streamed
+    /// alongside the attention kernel that precedes `oProjPostAttnConv`.
+    static let slcTouchOProjMB: Int = slcTouchSiteMB("OPROJ", default: 4)
+
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_TGS`: threadgroups (256 threads each) for `slcTouchKernel`
     /// (default `16`).
     static let slcTouchTGs: Int = {
@@ -2163,6 +2191,10 @@ public enum Inkling2BytesProjection {
         case .float16: return 2
         case .float32: return 3
         case .uint32: return 4
+        case .uint8: return 5
+        case .uint16: return 6
+        case .int32: return 7
+        case .int8: return 8
         default: return 0
         }
     }
@@ -2519,7 +2551,8 @@ public enum Inkling2BytesProjection {
         referenceRounding: Bool,
         allowLiveRowsSkip: Bool = true,
         forceNR: Int? = nil,
-        pregated: Bool = false
+        pregated: Bool = false,
+        slcOrderDep: MLXArray? = nil
     ) -> (residual: MLXArray, convState: MLXArray)? {
         guard attended.ndim == 2, attended.dtype == .bfloat16,
             let bank = oProjPostAttnConvBank(
@@ -2547,12 +2580,20 @@ public enum Inkling2BytesProjection {
             | (tokens << 8)
             | (pregated ? 1 << 20 : 0)
             | (parRows ? 1 << 23 : 0)
+        let slcDep: MLXArray? = (rows <= 4 && slcTouchOProjMB > 0)
+            ? slcOrderDep.flatMap {
+                slcTouch(bank.packed, byteCount: slcTouchOProjMB * 1024 * 1024, orderDep: $0)
+            }
+            : nil
+        let hasTouch = slcDep != nil
         let key = LaunchKey(
-            kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
+            kind: hasTouch ? 25 : 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
         let outStateRows = capture ? rows : rows / tokens
         let launch = launches.launch(key) {
-            Inkling2BytesRows.oProjPostAttnConvKernel.prepare(
+            (hasTouch
+                ? Inkling2BytesRows.oProjPostAttnConvTouchKernel
+                : Inkling2BytesRows.oProjPostAttnConvKernel).prepare(
                 template: [
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
@@ -2563,11 +2604,13 @@ public enum Inkling2BytesProjection {
                 outputShapes: [[rows, n], [outStateRows, 3, n]],
                 outputDTypes: [.float32, .bfloat16])
         }
-        let res = launch([
+        var args = [
             attended, products, bank.packed, bank.escapes, bank.rowOffsets,
             convState, convWeight, hidden, tokensParams,
             Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
-        ])
+        ]
+        if let slcDep { args.append(slcDep) }
+        let res = launch(args)
         return (res[0], res[1])
     }
 
