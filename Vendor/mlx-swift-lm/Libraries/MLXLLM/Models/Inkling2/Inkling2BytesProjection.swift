@@ -2482,6 +2482,12 @@ public enum Inkling2BytesProjection {
         }
     }
 
+    /// Number of 16-byte elements between prefetch reads in a target attention weight bank.
+    static let attentionTouchStride: Int = {
+        let value = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_STRIDE"]
+        return max(1, min(16, value.flatMap(Int.init) ?? 8))
+    }()
+
     /// Issues `slcTouchKernel` to stream the first `byteCount` bytes of static `buffer` into SLC
     /// concurrently with the partner kernel after `orderDep`.
     static func slcTouch(
@@ -2727,7 +2733,8 @@ public enum Inkling2BytesProjection {
             }
             guard let bound else { return nil }
             var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
-            if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
+            if let touch, let dep = slcTouch(
+                bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep, strideOverride: attentionTouchStride) {
                 args.append(dep)
                 return bound.launchWithTouch(args)[0]
             }
