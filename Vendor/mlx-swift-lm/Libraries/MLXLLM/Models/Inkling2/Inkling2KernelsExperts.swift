@@ -2992,12 +2992,7 @@ inline void ink2e_mxp6_dot_r1(
     /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
     /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
     /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
-    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
-        name: "inkling2_experts_down_post_sc5",
-        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
-                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
-        outputNames: ["out", "rt", "sn"],
-        source: """
+    private static let fusedDownPostSc5Source = """
             const uint gtid = thread_index_in_threadgroup;
             const uint tid = gtid % uint(DT);
             const uint nt = uint(DT);
@@ -3133,9 +3128,105 @@ inline void ink2e_mxp6_dot_r1(
                 h0 = h1; h1 = h2; h2 = h3;
                 if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
-            """,
+            """
+
+    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
+        name: "inkling2_experts_down_post_sc5",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+        outputNames: ["out", "rt", "sn"],
+        source: fusedDownPostSc5Source,
         header: expertsGemvHeader,
         ensureRowContiguous: false)
+
+    /// Same as `fusedDownPostSc5Kernel` with an unused `slcDep` binding anchoring `expertsDownTouchKernel` (0-ULP).
+    private static let fusedDownPostSc5TouchKernel = MLXFast.metalKernel(
+        name: "inkling2_experts_down_post_sc5_touch",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag", "slcDep"],
+        outputNames: ["out", "rt", "sn"],
+        source: "(void)slcDep;\n" + fusedDownPostSc5Source,
+        header: expertsGemvHeader,
+        ensureRowContiguous: false)
+
+
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_DOWN_KB`: KB per selected expert of the down bank (weights, sc5, scales)
+    /// pre-loaded into SLC during the gate/up -> down gap of a fused verify visit (0 disables; 0-ULP).
+    static let slcTouchDownKB: Int = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_DOWN_KB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), let v = Int(raw)
+        { return max(0, min(v, 4096)) }
+        return Inkling2PrefillOpt.d75Enabled ? 640 : 0
+    }()
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_DOWN_SPLIT`: threadgroups (256 threads) per expert item (default 2).
+    static let slcTouchDownSplit: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_DOWN_SPLIT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return max(1, min(raw.flatMap(Int.init) ?? 2, 16))
+    }()
+
+    /// Streams the first `KB` kilobytes of every planned work item's expert slice of three static banks.
+    private static let expertsDownTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_experts_down_slc_touch",
+        inputNames: ["items", "wa", "wb", "wc"],
+        outputNames: ["out"],
+        source: """
+            const uint g = threadgroup_position_in_grid.x;
+            const uint tid = thread_index_in_threadgroup;
+            const uint item = g / uint(SPLIT), part = g % uint(SPLIT);
+            const int expert = items[item * 3];
+            uint acc = 0u;
+            if (expert >= 0) {
+                #pragma unroll
+                for (int b = 0; b < 3; b++) {
+                    const uint nv = (b == 0) ? uint(NA) : ((b == 1) ? uint(NB) : uint(NC));
+                    const uint st = (b == 0) ? uint(SA) : ((b == 1) ? uint(SB) : uint(SC));
+                    const device uint4* base = (b == 0) ? (const device uint4*)wa : ((b == 1) ? (const device uint4*)wb : (const device uint4*)wc);
+                    const uint chunk = (nv + uint(SPLIT) - 1u) / uint(SPLIT);
+                    const uint lo = part * chunk, hi = min(nv, lo + chunk);
+                    const device uint4* src = base + size_t(expert) * st;
+                    for (uint i = lo + tid; i < hi; i += 1024u) {
+                        const uint4 v0 = src[i];
+                        const uint4 v1 = (i + 256u < hi) ? src[i + 256u] : uint4(0);
+                        const uint4 v2 = (i + 512u < hi) ? src[i + 512u] : uint4(0);
+                        const uint4 v3 = (i + 768u < hi) ? src[i + 768u] : uint4(0);
+                        acc ^= (v0.x ^ v0.y ^ v0.z ^ v0.w) ^ (v1.x ^ v1.y ^ v1.z ^ v1.w)
+                            ^ (v2.x ^ v2.y ^ v2.z ^ v2.w) ^ (v3.x ^ v3.y ^ v3.z ^ v3.w);
+                    }
+                }
+            }
+            const uint r = simd_xor(acc);
+            if (thread_index_in_simdgroup == 0u) {
+                out[g * 8u + simdgroup_index_in_threadgroup] = r;
+            }
+            """,
+        ensureRowContiguous: false)
+
+    /// Touch launch for the down bank's selected experts (`nil` when off / not tileable).
+    private static func downSlcTouch(
+        items: MLXArray, slots: Int, experts: Int, wa: MLXArray, wb: MLXArray, wc: MLXArray
+    ) -> MLXArray? {
+        let kb = slcTouchDownKB
+        guard kb > 0, experts > 0, items.size >= slots * 3 else { return nil }
+        let split = slcTouchDownSplit
+        func dims(_ a: MLXArray) -> (stride: Int, n: Int)? {
+            let per = a.nbytes / experts
+            guard per >= 16, per % 16 == 0, a.nbytes == per * experts else { return nil }
+            return (per / 16, min(per, kb * 1024) / 16)
+        }
+        guard let da = dims(wa), let db = dims(wb), let dc = dims(wc) else { return nil }
+        let key = LaunchKey(
+            kernel: 7777, dtype: .int32, a: da.stride, b: da.n, c: db.stride * 4096 + db.n,
+            d: dc.stride * 4096 + dc.n, e: split, f: slots)
+        let launch = launches.launch(key) {
+            expertsDownTouchKernel.prepare(
+                template: [("SPLIT", split), ("NA", da.n), ("NB", db.n), ("NC", dc.n),
+                           ("SA", da.stride), ("SB", db.stride), ("SC", dc.stride)],
+                grid: (slots * split * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[slots * split * 8]], outputDTypes: [.uint32])
+        }
+        return launch([items, wa, wb, wc])[0]
+    }
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
     /// launch of `expertsUpDown` runs `fusedDownPostSc5Kernel` instead and stores its three
@@ -3998,11 +4089,16 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
-                    let fusedKey = LaunchKey(
+                    let baseFusedKey = LaunchKey(
                         kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a, b: hidden, c: intermediate, d: experts, e: topK,
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0))
+                    let touchDep = downSlcTouch(
+                        items: groupRouting[0], slots: slots, experts: experts, wa: down.weight,
+                        wb: ps.packed, wc: down.scales!)
+                    var fusedKey = baseFusedKey
+                    if touchDep != nil { fusedKey.kernel = 6180 + flags }
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf),
@@ -4011,17 +4107,18 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows)]
-                        return fusedDownPostSc5Kernel.prepare(
+                        return (touchDep != nil ? fusedDownPostSc5TouchKernel : fusedDownPostSc5Kernel).prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / downPerTile * slots * downThreads, 1, 1),
                             threadGroup: (slots * downThreads, 1, 1),
                             outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
                             outputDTypes: [x.dtype, x.dtype, x.dtype])
                     }
-                    let outs = fusedLaunch(
-                        [activated] + groupRouting + pIn
-                            + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
-                               req.postAttnState, req.sibling])
+                    var fusedArgs = [activated] + groupRouting + pIn
+                        + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
+                           req.postAttnState, req.sibling]
+                    if let touchDep { fusedArgs.append(touchDep) }
+                    let outs = fusedLaunch(fusedArgs)
                     req.result = outs
                     return outs[0]
                 }
