@@ -2332,7 +2332,7 @@ public enum Inkling2BytesProjection {
     static let slcDsparkMB: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_DSPARK_MB"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(Int.init).map { max(0, min($0, 16)) } ?? (d76Enabled ? 4 : 0)
+        return raw.flatMap(Int.init).map { max(0, min($0, 16)) } ?? (d76Enabled ? 8 : 0)
     }()
 
     /// `DARKBLOOM_INKLING2_SLC_MOE_EXP`: number of live-row support-ranked predicted experts to
@@ -2565,7 +2565,7 @@ public enum Inkling2BytesProjection {
         let effStride = 8
         let stepsPerExp = touchV4 / effStride
         guard stepsPerExp > 0 else { return nil }
-        let tgs = 8
+        let tgs = 4
         let key = LaunchKey(
             kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
