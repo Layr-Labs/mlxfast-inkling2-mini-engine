@@ -1,4 +1,5 @@
 // Lossless 4-bit-exponent BF16 weights inside rowProduct and fused segmented/transformed decode/verify kernels (1 to 8 rows).
+import Cmlx
 import Foundation
 import MLX
 
@@ -1368,7 +1369,8 @@ const uint sh = (fm & 1u) ? 16u : 0u;
 const uint sub = fn >> 1, xoff = (fm >> 1) * 8u;
 const uint wrow0 = uint(col + nb0) + fm;
 const int srcId = sources[seg];
-const device T* xsel = srcId == 0 ? x0 : srcId == 1 ? x1 : x2;
+const device T* xsel = FLAT_PAIRS ? x0 + size_t(srcId) * 4u * uint(K)
+    : (srcId == 0 ? x0 : srcId == 1 ? x1 : x2);
 const device T* xP = xsel + min(sub, uint(lr - 1)) * uint(K) + xoff + uint(ks) * 32u;
 const uint baseLane = lane & ~9u;
 const uint src01 = uint(bytes_shuf_lane(baseLane, min(int(fn), lr - 1)))
@@ -1953,9 +1955,28 @@ public enum Inkling2BytesProjection {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var codes:
-        [ObjectIdentifier: (MLXArray, Inkling2BytesRows?)] = [:]
+        [UInt: (MLXArray, Inkling2BytesRows?)] = [:]
     nonisolated(unsafe) private static var banks:
-        [[ObjectIdentifier]: ([MLXArray], Inkling2BytesRows?)] = [:]
+        [[UInt]: ([MLXArray], Inkling2BytesRows?)] = [:]
+
+    private static func descriptorID(_ w: MLXArray) -> UInt? {
+        var id: UInt = 0
+        var cacheable = false
+        guard _mlx_array_constant_cache_identity(&id, &cacheable, w.ctx) == 0, cacheable else {
+            return nil
+        }
+        return id
+    }
+
+    private static func bankCacheKey(_ weights: [MLXArray]) -> [UInt]? {
+        var key: [UInt] = []
+        key.reserveCapacity(weights.count)
+        for w in weights {
+            guard let id = descriptorID(w) else { return nil }
+            key.append(id)
+        }
+        return key
+    }
 
     private struct LaunchKey: Hashable {
         let kind: Int
@@ -2058,26 +2079,28 @@ public enum Inkling2BytesProjection {
     }
 
     private static func coded(_ w: MLXArray, buildTile: Bool) -> Inkling2BytesRows? {
-        lock.withLock {
-            let id = ObjectIdentifier(w)
+        let snap = w.sharingArray()
+        guard let id = descriptorID(snap) else { return nil }
+        return lock.withLock {
             if let entry = codes[id] { return entry.1 }
-            let built = try? Inkling2BytesRows(w, buildTile: buildTile)
-            codes[id] = (w, built)
+            let built = try? Inkling2BytesRows(snap, buildTile: buildTile)
+            codes[id] = (snap, built)
             return built
         }
     }
 
     /// Concatenated coded bank for `weights` (1 ... 8 BF16 `[N_i, K]` matrices sharing `K`),
-    /// keyed by the sequence of weight object identities. Built once and retained alongside the
-    /// source weights.
+    /// keyed by backing descriptor identities. Built once and retained alongside snapshots of
+    /// the source descriptors so `Module.update` cannot return stale banks or reuse identities.
     static func codedBank(_ weights: [MLXArray], preSizes: [Int]? = nil) -> Inkling2BytesRows? {
-        let key = weights.map { ObjectIdentifier($0) }
+        let snaps = weights.map { $0.sharingArray() }
+        guard let key = bankCacheKey(snaps) else { return nil }
         if let hit = lock.withLock({ banks[key] }) { return hit.1 }
-        let combined = weights.count == 1 ? weights[0] : concatenated(weights, axis: 0)
+        let combined = snaps.count == 1 ? snaps[0] : concatenated(snaps, axis: 0)
         let built = try? Inkling2BytesRows(combined, buildTile: true, preSizes: preSizes)
         return lock.withLock {
             if let hit = banks[key] { return hit.1 }
-            banks[key] = (weights, built)
+            banks[key] = (snaps, built)
             return built
         }
     }
@@ -2149,16 +2172,17 @@ public enum Inkling2BytesProjection {
             let end = min(idx + 12, candidates.count)
             do {
                 var pending:
-                    [(key: [ObjectIdentifier], weights: [MLXArray], combined: MLXArray, preSizes: [Int]?)] =
+                    [(key: [UInt], weights: [MLXArray], combined: MLXArray, preSizes: [Int]?)] =
                         []
                 pending.reserveCapacity(end - idx)
                 for cand in candidates[idx ..< end] {
-                    let key = cand.weights.map { ObjectIdentifier($0) }
+                    let snaps = cand.weights.map { $0.sharingArray() }
+                    guard let key = bankCacheKey(snaps) else { continue }
                     if lock.withLock({ banks[key] != nil }) { continue }
                     let combined =
-                        cand.weights.count == 1
-                        ? cand.weights[0] : concatenated(cand.weights, axis: 0)
-                    pending.append((key, cand.weights, combined, cand.preSizes))
+                        snaps.count == 1
+                        ? snaps[0] : concatenated(snaps, axis: 0)
+                    pending.append((key, snaps, combined, cand.preSizes))
                 }
                 if !pending.isEmpty {
                     let built = Inkling2BytesRows.encodeBatch(
@@ -2180,6 +2204,79 @@ public enum Inkling2BytesProjection {
             }
         }
         Memory.clearCache()
+    }
+
+    private static let flatProjectionPairs = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FLAT_PROJECTION_PAIRS"] != "0"
+
+    private static func preparePreProduct(
+        segments: [Inkling2Kernels.Segment], sizes: [Int], k: Int, sk: Int, rows: Int, total: Int,
+        base: Int, tiles: Int, outType: DType, shuf: Bool, paired: Bool, flatPairs: Bool
+    ) -> MLXFast.MLXFastKernel.Launch {
+        var template: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
+            ("NSEG", segments.count), ("NTOT", total), ("BASE", base),
+            ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs),
+        ]
+        for i in 0 ..< 8 {
+            template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
+            template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
+        }
+        return Inkling2BytesRows.segmentedPreKernel.prepare(
+            template: template, grid: (tiles * 32 * sk, 1, 1),
+            threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]],
+            outputDTypes: [outType])
+    }
+
+    /// Owned by one prepared segment specification, whose weight objects, input map and shape are fixed.
+    final class PairedProjectionPlan: @unchecked Sendable {
+        private struct Binding {
+            let ids: [UInt]
+            let launch: MLXFast.MLXFastKernel.Launch
+            let bankInputs: [MLXArray]
+
+            func matches(_ segments: [Inkling2Kernels.Segment]) -> Bool {
+                guard ids.count == segments.count else { return false }
+                for i in 0 ..< ids.count {
+                    guard descriptorID(segments[i].weight) == ids[i] else { return false }
+                }
+                return true
+            }
+        }
+
+        private let lock = NSLock()
+        private var binding: Binding?
+
+        func product(_ pairs: MLXArray, spec: Inkling2Kernels.PreparedSegments, planes: Int) -> MLXArray? {
+            guard flatProjectionPairs, projectionPairsEnabled, Inkling2Kernels.narrowOperands,
+                spec.weightType == .bfloat16, spec.total >= 4096, spec.total * spec.k >= minimumSegmentedElements,
+                maxRows >= 3, pairs.dtype == .bfloat16, pairs.ndim == 3,
+                pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
+            else { return nil }
+            let bound: Binding? = lock.withLock {
+                if let binding, binding.matches(spec.segments) { return binding }
+                guard spec.segments.allSatisfy({ (0 ..< planes).contains($0.input) }) else { return nil }
+                let snaps = spec.segments.map { $0.weight.sharingArray() }
+                guard let ids = bankCacheKey(snaps) else { return nil }
+                guard let bank = Inkling2BytesProjection.lock.withLock({ banks[ids]?.1 }),
+                    bank.preTileSK == spec.sk, bank.preTileSizes == spec.sizes,
+                    let tile = bank.packedPreTile, let mask = bank.preEscMask
+                else {
+                    binding = nil
+                    return nil
+                }
+                let result = Binding(
+                    ids: ids,
+                    launch: preparePreProduct(
+                        segments: spec.segments, sizes: spec.sizes, k: spec.k, sk: spec.sk,
+                        rows: 3, total: spec.total, base: bank.base, tiles: bank.preTileCount,
+                        outType: .bfloat16, shuf: true, paired: true, flatPairs: true),
+                    bankInputs: [tile, bank.escapes, bank.rowOffsets, mask])
+                binding = result
+                return result
+            }
+            guard let bound else { return nil }
+            return bound.launch([pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()])[0]
+        }
     }
 
     /// Coded replacement for `Inkling2Kernels.segmentedProduct` (1 ... 8 BF16 rows, BF16 weights).
@@ -2258,19 +2355,9 @@ public enum Inkling2BytesProjection {
                 sizesHash: sizesHash, sourcesHash: sourcesHash,
                 flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12))
             let launch = launches.launch(key) {
-                var template: [(String, any KernelTemplateArg)] = [
-                    ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
-                    ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-                    ("SHUF", shuf), ("PAIRED_X", paired),
-                ]
-                for i in 0 ..< 8 {
-                    template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
-                    template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
-                }
-                return Inkling2BytesRows.segmentedPreKernel.prepare(
-                    template: template, grid: (tiles * 32 * sk, 1, 1),
-                    threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]],
-                    outputDTypes: [outType])
+                preparePreProduct(
+                    segments: segments, sizes: sizes, k: k, sk: sk, rows: rows, total: total,
+                    base: bank.base, tiles: tiles, outType: outType, shuf: shuf, paired: paired, flatPairs: false)
             }
             let operands: [MLXArray]
             if paired, let projectionPairs {

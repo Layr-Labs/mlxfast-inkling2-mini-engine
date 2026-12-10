@@ -174,6 +174,17 @@ final class Inkling2DecoderLayer: Module {
             return Inkling2StageFusion.rmsNormCast(norm, gate(h, message: m), dtype: dtype)
         }
 
+        func qkvGateDown(
+            _ inputs: (MLXArray, MLXArray, MLXArray), _ gates: Inkling2Controllers
+        ) -> (MLXArray, MLXArray, MLXArray) {
+            let weights = (gates.query.down, gates.key.down, gates.value.down)
+            return Inkling2PrefillGEMM.qkvGateDown(inputs, weights: weights) ?? (
+                Inkling2RowExact.matmul(inputs.0, transposedWeight: weights.0),
+                Inkling2RowExact.matmul(inputs.1, transposedWeight: weights.1),
+                Inkling2RowExact.matmul(inputs.2, transposedWeight: weights.2)
+            )
+        }
+
         let queryInput: MLXArray
         let keyInput: MLXArray
         let valueInput: MLXArray
@@ -192,10 +203,9 @@ final class Inkling2DecoderLayer: Module {
                 let amg = Inkling2ResidualMix.attnMixGate3Factored(
                     queries: attentionInput.query, states: blocks + [hidden], sharedH: false,
                     messages: factoredMessages, dtype: controllers.query.down.dtype),
+                case let (g0, g1, g2) = qkvGateDown((amg.gi0, amg.gi1, amg.gi2), controllers),
                 let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
-                    Inkling2RowExact.matmul(amg.gi0, transposedWeight: controllers.query.down),
-                    Inkling2RowExact.matmul(amg.gi1, transposedWeight: controllers.key.down),
-                    Inkling2RowExact.matmul(amg.gi2, transposedWeight: controllers.value.down),
+                    g0, g1, g2,
                     gates: (controllers.query, controllers.key, controllers.value),
                     h: amg.h, sharedH: false, messages: factoredMessages,
                     norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
@@ -218,10 +228,9 @@ final class Inkling2DecoderLayer: Module {
                     let gi3 = Inkling2GateInput.normalized3Factored(
                         h: mixedFull, sharedH: false, messages: factoredMessages,
                         dtype: controllers.query.down.dtype),
+                    case let (g0, g1, g2) = qkvGateDown(gi3, controllers),
                     let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
-                        Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
-                        Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
-                        Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down),
+                        g0, g1, g2,
                         gates: (controllers.query, controllers.key, controllers.value),
                         h: mixedFull, sharedH: false, messages: factoredMessages,
                         norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
@@ -237,9 +246,7 @@ final class Inkling2DecoderLayer: Module {
                     if let gi3, let mixedFull, Inkling2StageFusion.active,
                         Inkling2StageFusion.messageGateNormFuseEnabled
                     {
-                        let g0 = Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down)
-                        let g1 = Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down)
-                        let g2 = Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down)
+                        let (g0, g1, g2) = qkvGateDown(gi3, controllers)
                         if let fused3 = Inkling2StageFusion.messageGateNormCast3(
                             g0, g1, g2,
                             gates: (controllers.query, controllers.key, controllers.value),
@@ -281,10 +288,9 @@ final class Inkling2DecoderLayer: Module {
             let amg = Inkling2ResidualMix.attnMixGate3Factored(
                 queries: attentionInput.query, states: blocks + [hidden], sharedH: true,
                 messages: factoredMessages, dtype: controllers.query.down.dtype),
+            case let (g0, g1, g2) = qkvGateDown((amg.gi0, amg.gi1, amg.gi2), controllers),
             let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
-                Inkling2RowExact.matmul(amg.gi0, transposedWeight: controllers.query.down),
-                Inkling2RowExact.matmul(amg.gi1, transposedWeight: controllers.key.down),
-                Inkling2RowExact.matmul(amg.gi2, transposedWeight: controllers.value.down),
+                g0, g1, g2,
                 gates: (controllers.query, controllers.key, controllers.value),
                 h: amg.h, sharedH: true, messages: factoredMessages,
                 norms: (inputNorm!, inputNorm!, inputNorm!), dtype: dtype)
@@ -300,10 +306,9 @@ final class Inkling2DecoderLayer: Module {
                 let gi3 = Inkling2GateInput.normalized3Factored(
                     h: x, sharedH: true, messages: factoredMessages,
                     dtype: controllers.query.down.dtype),
+                case let (g0, g1, g2) = qkvGateDown(gi3, controllers),
                 let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
-                    Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
-                    Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
-                    Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down),
+                    g0, g1, g2,
                     gates: (controllers.query, controllers.key, controllers.value),
                     h: x, sharedH: true, messages: factoredMessages,
                     norms: (norm, norm, norm), dtype: dtype)
@@ -317,9 +322,7 @@ final class Inkling2DecoderLayer: Module {
                         dtype: controllers.query.down.dtype)
                     : nil
                 if let gi3, Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled {
-                    let g0 = Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down)
-                    let g1 = Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down)
-                    let g2 = Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down)
+                    let (g0, g1, g2) = qkvGateDown(gi3, controllers)
                     if let fused3 = Inkling2StageFusion.messageGateNormCast3(
                         g0, g1, g2,
                         gates: (controllers.query, controllers.key, controllers.value),

@@ -553,6 +553,10 @@ public final class Inkling2DSparkModel: Module {
     /// Pre-convert bf16 activations to `half4` and precompute per-group `half2` sums once per
     /// `affQ4Gemm` call (`DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4`, default ON).
     static let prepAffQ4Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4")
+    /// Fuse DSpark L0/L1 post-attention add-norm with affine Q4 activation packing
+    /// (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4=0` restores separate add-norm + Q4 prep).
+    private static let fuseAddNormQ4 =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4"] != "0"
 
     // MARK: Custom Metal kernels
 
@@ -1651,14 +1655,21 @@ public final class Inkling2DSparkModel: Module {
         name: "inkling2_dspark_add_norm",
         inputNames: ["x", "residual", "weight"],
         outputNames: ["normed", "newResidual"],
-        source: """
+        source: addNormBody + """
+
+        const device uint4* w4 = (const device uint4*)weight;
+        device uint4* no4 = (device uint4*)normed + base8;
+        if (tid < D8) dspark_write_norm(tid, w4, no4, a0, a1, inv);
+        if (tid + 256u < D8) dspark_write_norm(tid + 256u, w4, no4, b0, b1, inv);
+        """,
+        header: metalHeader)
+
+    private static let addNormBody = """
         constexpr uint D8 = uint(D / 8);
         const uint tid = thread_index_in_threadgroup;
         const size_t base8 = size_t(threadgroup_position_in_grid.x) * D8;
         const device uint4* x4 = (const device uint4*)x + base8;
         const device uint4* r4 = (const device uint4*)residual + base8;
-        const device uint4* w4 = (const device uint4*)weight;
-        device uint4* no4 = (device uint4*)normed + base8;
         float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f);
         float ss = 0.0f;
         if (tid < D8) {
@@ -1679,8 +1690,49 @@ public final class Inkling2DSparkModel: Module {
         threadgroup float smem[8];
         const float inv = dspark_inv_rms(ss, simdgroup_index_in_threadgroup,
             thread_index_in_simdgroup, D, as_type<float>(uint(EPS_BITS)), smem);
-        if (tid < D8) dspark_write_norm(tid, w4, no4, a0, a1, inv);
-        if (tid + 256u < D8) dspark_write_norm(tid + 256u, w4, no4, b0, b1, inv);
+        """
+
+    /// One threadgroup per row of the eight-row tile. Each row owns disjoint half slots.
+    private static let addNormPrepareAffQ4Kernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_add_norm_prep_aff_q4",
+        inputNames: ["x", "residual", "weight"],
+        outputNames: ["xPrep", "gSums", "newResidual"],
+        source: addNormBody + """
+
+        const device uint4* w4 = (const device uint4*)weight;
+        const uint row = threadgroup_position_in_grid.x;
+        const uint laneRow = ((row & 2u) >> 1u) | ((row & 4u) << 1u);
+        for (uint i = tid; i < D8; i += 256u) {
+            float4 w0, w1;
+            dspark_u4_bf16(w4[i], w0, w1);
+            const float4 lo = i == tid ? a0 : b0, hi = i == tid ? a1 : b1;
+            const uint4 rounded = dspark_pack8(lo * inv * w0, hi * inv * w1);
+            const half4 even = half4(as_type<bfloat4>(ushort4(rounded)));
+            const half4 odd = half4(as_type<bfloat4>(ushort4(rounded >> 16u)));
+
+            const uint g = i / 8u, kHalf = (i >> 2u) & 1u;
+            const uint laneFM = ((i & 1u) << 2u) | ((i & 2u) << 3u);
+            const size_t base = (g * 2u + kHalf) * 256u + (laneFM | laneRow) * 8u + (row & 1u);
+            xPrep[base] = even.x;
+            xPrep[base + 2u] = even.y;
+            xPrep[base + 4u] = even.z;
+            xPrep[base + 6u] = even.w;
+            xPrep[base + 16u] = odd.x;
+            xPrep[base + 18u] = odd.y;
+            xPrep[base + 20u] = odd.z;
+            xPrep[base + 22u] = odd.w;
+
+            // Combine the two K halves, then reduce in the prepare kernel's fm-bit order.
+            const half2 sums = half2((even.x + even.y) + (even.z + even.w),
+                                     (odd.x + odd.y) + (odd.z + odd.w));
+            const half2 other = simd_shuffle_xor(sums, 4);
+            half2 sx = half2(0.0h) + (kHalf == 0u ? sums : other);
+            sx += (kHalf == 0u ? other : sums);
+            sx += sx.yx;
+            sx += simd_shuffle_xor(sx, 1);
+            sx += simd_shuffle_xor(sx, 2);
+            if (i % 8u == 0u) gSums[g * 8u + row] = sx.x;
+        }
         """,
         header: metalHeader)
 
@@ -3830,6 +3882,25 @@ public final class Inkling2DSparkModel: Module {
 
     // MARK: Quantized linear helper
 
+    private static func preparedAffQ4(
+        _ packed: MLXArray, _ sums: MLXArray, _ q: QuantizedLinearWeights,
+        rows: Int, splitK: Int, outputGroups: Int, siluMul: Bool
+    ) -> MLXArray {
+        let k = q.inFeatures, n = q.outFeatures
+        let threads = 32 * splitK * outputGroups
+        let groups = (n + 8 * outputGroups - 1) / (8 * outputGroups)
+        let flags = (outputGroups << 6) | (splitK << 2) | (siluMul ? 2 : 0) | 1
+        return runCached(123, rows, k, n, flags, [packed, sums, q.weight, q.scales]) {
+            affQ4GemmPreparedKernel.prepare(
+                template: [
+                    ("K", k), ("N", n), ("NSG", outputGroups), ("SK", splitK),
+                    ("SILU_MUL", siluMul), ("M_VAL", rows),
+                ],
+                grid: (groups * threads, (rows + 7) / 8, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[rows, siluMul ? n / 2 : n]], outputDTypes: [.bfloat16])
+        }[0]
+    }
+
     private func quantizedLinear(
         _ x: MLXArray, _ q: QuantizedLinearWeights, siluMul: Bool = false
     ) -> MLXArray {
@@ -3882,15 +3953,8 @@ public final class Inkling2DSparkModel: Module {
                             outputShapes: [[mTiles * ng * 512], [mTiles * ng * 8]],
                             outputDTypes: [.float16, .float16])
                     }
-                    outFlat = Self.runCached(123, m, k, q.outFeatures, flags, [prep[0], prep[1], q.weight, q.scales]) {
-                        Self.affQ4GemmPreparedKernel.prepare(
-                            template: [
-                                ("K", k), ("N", q.outFeatures), ("NSG", nsg), ("SK", sk),
-                                ("SILU_MUL", siluMul), ("M_VAL", m),
-                            ],
-                            grid: (groups * threads, mTiles, 1), threadGroup: (threads, 1, 1),
-                            outputShapes: [[m, outCols]], outputDTypes: [.bfloat16])
-                    }[0]
+                    outFlat = Self.preparedAffQ4(
+                        prep[0], prep[1], q, rows: m, splitK: sk, outputGroups: nsg, siluMul: siluMul)
                 } else {
                     outFlat = Self.runCached(16, m, k, q.outFeatures, flags, [flat, q.weight, q.scales]) {
                         Self.affQ4GemmKernel.prepare(
@@ -4285,6 +4349,35 @@ public final class Inkling2DSparkModel: Module {
         return layers[index].mlp(h)
     }
 
+    private func forwardPostAttentionMLP(
+        layer index: Int, attended: MLXArray, residual: MLXArray
+    ) -> (output: MLXArray, residual: MLXArray) {
+        let weight = layers[index].postAttentionNorm.weight
+        let k = configuration.hiddenSize
+        if Self.fuseAddNormQ4, Self.fusedKernelsEnabled, Self.prepAffQ4Enabled,
+            index < 2, index < derivedLayers.count,
+            let gateUp = derivedLayers[index].gateUp, let down = derivedLayers[index].down,
+            gateUp.fastKind == 3, gateUp.inFeatures == k, gateUp.outFeatures >= 4096,
+            dtype == .bfloat16, attended.dtype == .bfloat16, residual.dtype == .bfloat16,
+            weight.dtype == .bfloat16, k == 2304, attended.dim(0) == 1, attended.dim(1) == 8
+        {
+            let m = attended.dim(1), ng = k / 64, eb = Int(eps.bitPattern)
+            let prep = Self.runCached(124, m, k, eb, 0, [
+                attended.reshaped(m, k), residual.reshaped(m, k), weight,
+            ]) {
+                Self.addNormPrepareAffQ4Kernel.prepare(
+                    template: [("D", k), ("EPS_BITS", eb), ("WRITE_SUM", true)],
+                    grid: (m * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[ng * 512], [ng * 8], [m, k]],
+                    outputDTypes: [.float16, .float16, .bfloat16])
+            }
+            let mid = Self.preparedAffQ4(prep[0], prep[1], gateUp, rows: m, splitK: 1, outputGroups: 8, siluMul: true)
+            return (quantizedLinear(mid.reshaped(1, m, gateUp.outFeatures / 2), down), prep[2].reshaped(attended.shape))
+        }
+        let (h, sum) = addNorm(attended, residual, weight)
+        return (forwardMLP(layer: index, h), sum)
+    }
+
     /// Final draft hidden (`[B, block, hidden]` when `activeDepth == nil`, or `[B, activeDepth, hidden]`
     /// mask rows `1 ... activeDepth` when non-nil, trimming the final layer for `activeDepth < block - 1`).
     /// `devicePositions` `[B]` int32 replaces `positions` for post-verify device-side speculation.
@@ -4324,8 +4417,7 @@ public final class Inkling2DSparkModel: Module {
             let attended = projectO(
                 layer: index, output.transposed(0, 2, 1, 3).reshaped(batch, qRows, -1))
             let resCur = isTrim ? residual[0..., 1 ... qRows, 0...] : residual
-            (h, residual) = addNorm(attended, resCur, layer.postAttentionNorm.weight)
-            x = forwardMLP(layer: index, h)
+            (x, residual) = forwardPostAttentionMLP(layer: index, attended: attended, residual: resCur)
         }
         let out = addNorm(x, residual, norm.weight, writeSum: false).0
         return (trimActive == nil && activeDepth != nil) ? out[0..., 1 ... activeDepth!, 0...] : out
@@ -4430,8 +4522,7 @@ public final class Inkling2DSparkModel: Module {
             }[0]
             let attended = projectO(layer: index, attendedFlat)
             let resCur = isTrim ? residual[0..., 1 ... qRows, 0...] : residual
-            (h, residual) = addNorm(attended, resCur, layer.postAttentionNorm.weight)
-            x = forwardMLP(layer: index, h)
+            (x, residual) = forwardPostAttentionMLP(layer: index, attended: attended, residual: resCur)
         }
         let out = addNorm(x, residual, norm.weight, writeSum: false).0
         return (trimActive == nil && activeDepth != nil) ? out[0..., 1 ... activeDepth!, 0...] : out

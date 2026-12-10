@@ -3502,6 +3502,8 @@ extension Inkling2Kernels {
     }
 
     final class PreparedLayer: @unchecked Sendable {
+        let pairedShared = Inkling2BytesProjection.PairedProjectionPlan()
+        let pairedDistinct = Inkling2BytesProjection.PairedProjectionPlan()
         let dtype, queryClipScaleDType: DType
         let hidden, rel, convKernel, ro, so, go, ko, kdo, vo, vdo, ntot, prepKeyDBase, prepKeyE, prepKeyF: Int
         let gateUp, downBank: Inkling2ExpertWeights
@@ -3724,7 +3726,12 @@ extension Inkling2Kernels {
         }
         let products: MLXArray
         if let transformed { products = transformed }
-        else {
+        else if let projectionPairs, let projSpec,
+            let paired = (distinct ? prep.pairedDistinct : prep.pairedShared).product(
+                projectionPairs, spec: projSpec, planes: distinct ? 3 : 1)
+        {
+            products = paired
+        } else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed
             let inputs = distinct ? [plane(viaScale, 0), plane(viaScale, 1), plane(viaScale, 2)] : [plane(viaScale, 0)]
             guard let projSpec else { preconditionFailure("Inkling2 fused layer: projection shapes changed after the check") }
