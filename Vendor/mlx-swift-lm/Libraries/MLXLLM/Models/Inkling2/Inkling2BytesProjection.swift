@@ -1350,7 +1350,7 @@ if constexpr (NR == 2) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
+const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? PAIRED_ROWS : x0_shape[0];
 const int lr = min(count, max(1, liveRows[0]));
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
@@ -1376,7 +1376,10 @@ const uint src01 = uint(bytes_shuf_lane(baseLane, min(int(fn), lr - 1)))
 const uint xo0 = uint(min(int(fn), lr - 1) * K), xo1 = uint(min(int(fn + 1u), lr - 1) * K);
 const device T* xp0 = xsel + xo0 + xoff + uint(ks) * 32u;
 const uint xDelta = xo1 - xo0;
-const device uint4* pairInput = (const device uint4*)(xsel + (PAIRED_X && fn != 0u ? 2u * K : 0u))
+const uint pairRowOff = PAIRED_X
+    ? ((PAIRED_ROWS > 4 ? min(fn, 4u) : (fn != 0u ? 2u : 0u)) * uint(K))
+    : 0u;
+const device uint4* pairInput = (const device uint4*)(xsel + pairRowOff)
     + uint(ks) * 8u + fm;
 uint em = escMask[gtile * SK + ks];
 threadgroup float buf[SK * 128];
@@ -1416,7 +1419,7 @@ if (ks < NSB) {
 threadgroup float* mine = buf + ks * 128;
 simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int countE = min(PAIRED_X ? 3 : int(x0_shape[0]), max(1, liveRows[0]));
+const int countE = min(PAIRED_X ? PAIRED_ROWS : int(x0_shape[0]), max(1, liveRows[0]));
 int tileE = int(threadgroup_position_in_grid.x), segE = 0, colE = 0;
 for (; segE < NSEG - 1; segE++) {
     const int tiles = (sizes[segE] + 15) / 16;
@@ -1549,6 +1552,60 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
 """,
         header: transformedHeader)
 
+    private static let postAttnConvEpilogue = """
+const int tid = int(thread_index_in_threadgroup);
+if (tid < 8 * NR) {
+    const int h = tid >> 3, nl = tid & 7, n = first0 + tid;
+    const float4 c4 = ((const device float4*)cw)[n];
+    const float norm = 1.0f / metal::precise::sqrt(5.0f);
+    const int L = LC > 0 ? LC : int(lp[0]);
+    const bool treeMode = (LC == 0) && (lp[1] == 2.0f);
+    const bool sib = (LC == 0) && (L >= 3 && L <= 5) && (lp[1] != 0.0f) && !treeMode;
+    const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
+    const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
+    bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
+    bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
+    bfloat ap0 = bfloat(0), ap1 = bfloat(0), ap2 = bfloat(0);
+    for (int r = 0; r < lr; r++) {
+        const int b = LC == 1 ? r : (r / L);
+        const int t = LC == 1 ? 0 : (r % L);
+        if (LC == 0 && treeMode) {
+            if (t == 0) {
+                const int64_t eb = b * aps0 + int64_t(n) * aps2;
+                ap0 = ap[eb]; ap1 = ap[eb + aps1]; ap2 = ap[eb + 2 * aps1];
+            }
+            const int i0 = int(lp[8 + 4 * t + 0]), i1 = int(lp[8 + 4 * t + 1]), i2 = int(lp[8 + 4 * t + 2]);
+            h0 = i0 < 0 ? (i0 == -3 ? ap0 : (i0 == -2 ? ap1 : ap2)) : static_cast<bfloat>(buf[baseAt + i0]);
+            h1 = i1 < 0 ? (i1 == -3 ? ap0 : (i1 == -2 ? ap1 : ap2)) : static_cast<bfloat>(buf[baseAt + i1]);
+            h2 = i2 < 0 ? (i2 == -3 ? ap0 : (i2 == -2 ? ap1 : ap2)) : static_cast<bfloat>(buf[baseAt + i2]);
+        } else if (t == 0) {
+            const int64_t eb = b * aps0 + int64_t(n) * aps2;
+            h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
+        } else if (LC == 0 && sib && t == 2) {
+            h0 = sh0; h1 = sh1; h2 = sh2;
+        }
+        const int at = baseAt + r;
+        float v = buf[at];
+        for (int s = 1; s < SK; s++) v += buf[s * stride + at];
+        const bfloat h3 = static_cast<bfloat>(v);
+        if (LC == 0 && treeMode && t < 8) buf[baseAt + t] = float(h3);
+        float acc = fma(float(h2), c4.z, fma(float(h1), c4.y, fma(float(h0), c4.x, 0.0f)));
+        const float now = float(h3);
+        float y = (fma(now, c4.w, acc) + now) * norm;
+        if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+        res[size_t(r) * N + n] = BOUNDARY ? y : float(hid[size_t(r) * N + n]) + y;
+        if (CAP || t == L - 1) {
+            const size_t base = size_t(CAP ? r : b) * 3;
+            an[(base + 0) * N + n] = h1; an[(base + 1) * N + n] = h2; an[(base + 2) * N + n] = h3;
+        }
+        if (LC == 1 || !treeMode) {
+            h0 = h1; h1 = h2; h2 = h3;
+            if (LC == 0 && sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+        }
+    }
+}
+"""
+
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`; `liveRows`-aware; 0 B spill
     /// on `applegpu_g17s`, zero-copy strided `ap`, zero `coherent`/atomics/`seq_cst`).
@@ -1634,49 +1691,7 @@ if constexpr (NR == 3) {
     simdgroup_store(acc0, buf + ks * 64, 8);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int tid = int(thread_index_in_threadgroup);
-if (tid < 8 * NR) {
-    const int h = tid >> 3, nl = tid & 7, n = first0 + tid;
-    const float4 c4 = ((const device float4*)cw)[n];
-    const float norm = 1.0f / metal::precise::sqrt(5.0f);
-    const int L = LC > 0 ? LC : int(lp[0]);
-    const bool sib = (L == 3) && (lp[1] != 0.0f);
-    const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
-    const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
-    bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
-    bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
-    for (int r = 0; r < lr; r++) {
-        const int b = LC == 1 ? r : (r / L);
-        const int t = LC == 1 ? 0 : (r % L);
-        if (t == 0) {
-            const int64_t eb = b * aps0 + int64_t(n) * aps2;
-            h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
-        } else if (sib && t == 2) {
-            h0 = sh0; h1 = sh1; h2 = sh2;
-        }
-        const int at = baseAt + r;
-        float v = buf[at];
-        for (int s = 1; s < SK; s++) v += buf[s * stride + at];
-        const bfloat h3 = static_cast<bfloat>(v);
-        float acc = fma(float(h0), c4.x, 0.0f);
-        acc = fma(float(h1), c4.y, acc);
-        acc = fma(float(h2), c4.z, acc);
-        const float now = float(h3);
-        acc = fma(now, c4.w, acc);
-        float y = (acc + now) * norm;
-        if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
-        res[size_t(r) * N + n] = BOUNDARY ? y : float(hid[size_t(r) * N + n]) + y;
-        if (CAP || t == L - 1) {
-            const size_t base = size_t(CAP ? r : b) * 3;
-            an[(base + 0) * N + n] = h1;
-            an[(base + 1) * N + n] = h2;
-            an[(base + 2) * N + n] = h3;
-        }
-        h0 = h1; h1 = h2; h2 = h3;
-        if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
-    }
-}
-""",
+""" + postAttnConvEpilogue,
         header: transformedHeader,
         ensureRowContiguous: false)
 
@@ -2190,7 +2205,8 @@ public enum Inkling2BytesProjection {
             bank.preTileSK == sk, bank.preTileSizes == sizes,
             let preTile = bank.packedPreTile, let escMask = bank.preEscMask
         {
-            let paired = rows == 3 && projectionPairs?.shape == [inputs.count, 4, k]
+            let pairRows = rows <= 4 ? 4 : 6
+            let paired = (rows >= 3 && rows <= 5) && projectionPairs?.shape == [inputs.count, pairRows, k]
                 && projectionPairs?.dtype == .bfloat16
             let tiles = bank.preTileCount
             let key = LaunchKey(
@@ -2201,7 +2217,7 @@ public enum Inkling2BytesProjection {
                 var template: [(String, any KernelTemplateArg)] = [
                     ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
                     ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-                    ("SHUF", shuf), ("PAIRED_X", paired),
+                    ("SHUF", shuf), ("PAIRED_X", paired), ("PAIRED_ROWS", rows),
                 ]
                 for i in 0 ..< 8 {
                     template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -2331,6 +2347,60 @@ public enum Inkling2BytesProjection {
         guard opt == .bfloat16 else { return nil }
         return codedBank([weight])
     }
+
+    private static let postAttnConvEpilogue = """
+const int tid = int(thread_index_in_threadgroup);
+if (tid < 8 * NR) {
+    const int h = tid >> 3, nl = tid & 7, n = first0 + tid;
+    const float4 c4 = ((const device float4*)cw)[n];
+    const float norm = 1.0f / metal::precise::sqrt(5.0f);
+    const int L = LC > 0 ? LC : int(lp[0]);
+    const bool treeMode = (LC == 0) && (lp[1] == 2.0f);
+    const bool sib = (LC == 0) && (L >= 3 && L <= 5) && (lp[1] != 0.0f) && !treeMode;
+    const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
+    const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
+    bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
+    bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
+    bfloat ap0 = bfloat(0), ap1 = bfloat(0), ap2 = bfloat(0);
+    for (int r = 0; r < lr; r++) {
+        const int b = LC == 1 ? r : (r / L);
+        const int t = LC == 1 ? 0 : (r % L);
+        if (LC == 0 && treeMode) {
+            if (t == 0) {
+                const int64_t eb = b * aps0 + int64_t(n) * aps2;
+                ap0 = ap[eb]; ap1 = ap[eb + aps1]; ap2 = ap[eb + 2 * aps1];
+            }
+            const int i0 = int(lp[8 + 4 * t + 0]), i1 = int(lp[8 + 4 * t + 1]), i2 = int(lp[8 + 4 * t + 2]);
+            h0 = i0 < 0 ? (i0 == -3 ? ap0 : (i0 == -2 ? ap1 : ap2)) : static_cast<bfloat>(buf[baseAt + i0]);
+            h1 = i1 < 0 ? (i1 == -3 ? ap0 : (i1 == -2 ? ap1 : ap2)) : static_cast<bfloat>(buf[baseAt + i1]);
+            h2 = i2 < 0 ? (i2 == -3 ? ap0 : (i2 == -2 ? ap1 : ap2)) : static_cast<bfloat>(buf[baseAt + i2]);
+        } else if (t == 0) {
+            const int64_t eb = b * aps0 + int64_t(n) * aps2;
+            h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
+        } else if (LC == 0 && sib && t == 2) {
+            h0 = sh0; h1 = sh1; h2 = sh2;
+        }
+        const int at = baseAt + r;
+        float v = buf[at];
+        for (int s = 1; s < SK; s++) v += buf[s * stride + at];
+        const bfloat h3 = static_cast<bfloat>(v);
+        if (LC == 0 && treeMode && t < 8) buf[baseAt + t] = float(h3);
+        float acc = fma(float(h2), c4.z, fma(float(h1), c4.y, fma(float(h0), c4.x, 0.0f)));
+        const float now = float(h3);
+        float y = (fma(now, c4.w, acc) + now) * norm;
+        if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+        res[size_t(r) * N + n] = BOUNDARY ? y : float(hid[size_t(r) * N + n]) + y;
+        if (CAP || t == L - 1) {
+            const size_t base = size_t(CAP ? r : b) * 3;
+            an[(base + 0) * N + n] = h1; an[(base + 1) * N + n] = h2; an[(base + 2) * N + n] = h3;
+        }
+        if (LC == 1 || !treeMode) {
+            h0 = h1; h1 = h2; h2 = h3;
+            if (LC == 0 && sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+        }
+    }
+}
+"""
 
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`, `liveRows`-aware).

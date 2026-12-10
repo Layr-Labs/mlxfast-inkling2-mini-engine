@@ -26,6 +26,34 @@ public enum CBv2MTPSiblingVerifyFlag {
     @TaskLocal public static var current: Value? = nil
 }
 
+/// Drafter opt-in provider for multi-level BFS-ordered speculative trees (`M <= 8`, `MoE-EcoTree v3`).
+/// `treeMeta` is `[56]` int32: `[0..7] parents`, `[8..15] depths`, `[16..23] ancMask`, `[24..55] treeHist[8*4]`.
+/// `treeProbs` is `[8]` float32 (conditional draft probabilities per BFS node for online Wald calibration).
+public protocol CBv2MTPTreeVerifyProvider: AnyObject {
+    func verificationTreeMeta(for state: any CBv2MTPRequestState) -> (meta: MLXArray, probs: MLXArray)?
+    func speculationSupportsTree(requestState: any CBv2MTPRequestState) -> Bool
+    func recordTreeRoundOutcome(
+        accepted: Int, emitted: Int, sumP: Float, wallSeconds: Double,
+        activeRows: Int, requestState: any CBv2MTPRequestState)
+}
+
+/// Device-resident `[56]` int32 BFS tree descriptor for `M <= 8` target verification.
+public enum CBv2MTPTreeVerifyMeta {
+    public struct Value: @unchecked Sendable {
+        public let array: MLXArray
+        public init(_ array: MLXArray) { self.array = array }
+    }
+    @TaskLocal public static var current: Value? = nil
+}
+
+/// Optional paged KV compaction for non-identity accepted paths in `M <= 8` speculative trees.
+public protocol CBv2SequenceKVTreeCompacting: AnyObject {
+    /// Compacts accepted tree path `path` (`0 = path[0] < path[1] < ... < path[k-1] < width`)
+    /// from `[absoluteOffset - width ..< absoluteOffset]` into `[absoluteOffset - width ..< absoluteOffset - width + path.count]`
+    /// and retreats `absoluteOffset` by `width - path.count`.
+    func compactTreePrefix(width: Int, path: [Int])
+}
+
 /// Incremental per-request O(1) 4-gram & 8-gram Recency-Indexed Suffix Matcher.
 /// Lazily indexes 4-gram (`minN < 8`) and 8-gram (`minN >= 8`) endpoints into recency-ordered
 /// linked lists so any `minN >= 4` longest exact suffix match (`minN ... maxN`, tie-broken by

@@ -229,6 +229,8 @@ public enum Inkling2PagedAttention {
         /// the plan's partitions per row and its row count.
         let rowInfo: MLXArray
         private let siblingFlagAnchor: MLXArray?
+        let treeMeta: MLXArray?
+        var treeMetaBuffer: MLXArray { treeMeta ?? Inkling2SiblingVerify.linearTreeMeta }
         let maxPartitions: Int
         /// Arrival counters and partition states of the fused kernel, shared by
         /// the plan's calls (which run one after another on one stream).
@@ -236,7 +238,7 @@ public enum Inkling2PagedAttention {
 
         init(
             rows: [Row], queries: Int, window: Int?, scale: Float,
-            workspace: FusedWorkspace?, siblingFlag: MLXArray? = nil
+            workspace: FusedWorkspace?, siblingFlag: MLXArray? = nil, treeMeta: MLXArray? = nil
         ) {
             precondition(!rows.isEmpty && queries > 0, "a plan needs rows and queries")
             precondition((window ?? 1) > 0, "window must be positive")
@@ -256,8 +258,17 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
+                if (2 ... 8).contains(queries), let tm = treeMeta {
+                    self.siblingFlagAnchor = nil
+                    self.treeMeta = tm
+                    rowInfo = MLXArray(
+                        [
+                            Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
+                            Int32(windowTokens), scaleBits, Int32(mp), 1, 2,
+                        ], [1, 8])
+                } else if queries == 3, let sib = siblingFlag {
                     self.siblingFlagAnchor = sib
+                    self.treeMeta = nil
                     let baseInfo = MLXArray(
                         [
                             Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
@@ -266,6 +277,7 @@ public enum Inkling2PagedAttention {
                     rowInfo = concatenated([baseInfo, sib.asType(.int32).reshaped(1, 1)], axis: 1)
                 } else {
                     self.siblingFlagAnchor = nil
+                    self.treeMeta = nil
                     rowInfo = MLXArray(
                         [
                             Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
@@ -274,6 +286,7 @@ public enum Inkling2PagedAttention {
                 }
             } else {
                 self.siblingFlagAnchor = nil
+                self.treeMeta = nil
                 var mp = 0
                 for row in rows {
                     let p = Inkling2PagedAttention.partitionCount(
@@ -298,10 +311,13 @@ public enum Inkling2PagedAttention {
             }
         }
 
-        public init(rows: [Row], queries: Int, window: Int?, scale: Float, siblingFlag: MLXArray? = nil) {
+        public init(
+            rows: [Row], queries: Int, window: Int?, scale: Float,
+            siblingFlag: MLXArray? = nil, treeMeta: MLXArray? = nil
+        ) {
             self.init(
                 rows: rows, queries: queries, window: window, scale: scale,
-                workspace: nil, siblingFlag: siblingFlag)
+                workspace: nil, siblingFlag: siblingFlag, treeMeta: treeMeta)
         }
     }
 
@@ -665,7 +681,10 @@ public enum Inkling2PagedAttention {
         let hasGateLut = fusedGate != nil && pass == .prefill && dtype == .bfloat16
             && Inkling2PrefillOpt.prefillAttnOgateLut && Inkling2StageFusion.sigmoidLutEnabled
         let prefillReg8 = pass == .prefill && densePrefill && headDim == 128 && gqa <= 3
-            && Inkling2PrefillOpt.prefillAttnReg8
+            && prefillSimdgroupsConfig == 1 && Inkling2PrefillOpt.prefillAttnReg8
+        let hasTree =
+            plan.treeMeta != nil && storageBindings <= Self.fusedMaximumSegmentBindings
+            && ((pass == .fused && useFused8) || useSplit8 || useSeq8)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
@@ -675,8 +694,10 @@ public enum Inkling2PagedAttention {
             hasGateLut: hasGateLut,
             prefillReg8: prefillReg8,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
-                && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
-            u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0)
+                && headDim == 128 && gqa == 3 && prefillSimdgroupsConfig == 1
+                && densePrefillValueStagesEnabled,
+            u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0,
+            hasTree: hasTree)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -693,23 +714,26 @@ public enum Inkling2PagedAttention {
                     outputDTypes: [dtype, .int32])
             }
             var args = [MLXArray]()
-            args.reserveCapacity(12 + storageInputs.count)
+            args.reserveCapacity(13 + storageInputs.count)
             args.append(queries); args.append(relativeStates); args.append(proj)
             args.append(sinks); args.append(newKeys); args.append(newValues)
             args.append(contentsOf: storageInputs)
             args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
             args.append(counters); args.append(states)
             if variant.rowLimited, let liveRows { args.append(liveRows) }
+            if variant.hasTree { args.append(plan.treeMetaBuffer) }
             let outputs = launch(args, stream: stream)
             return Output(output: outputs[0], writeFence: outputs[1])
         }
         if pass == .prefill {
+            let ns = variant.prefillSimdgroups
+            let tgBlocks = (blocks + ns - 1) / ns
             let launch = launches.launch(
                 .init(pass: .prefill, variant: variant, b: b, l: l, heads: queryHeads, parts: 0)
             ) {
                 $0.prepare(
                     template: variant.template(pass: .prefill),
-                    grid: (kvHeads * groups * blocks * 32, b, 1), threadGroup: (32, 1, 1),
+                    grid: (kvHeads * groups * tgBlocks * ns * 32, b, 1), threadGroup: (ns * 32, 1, 1),
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
@@ -738,7 +762,7 @@ public enum Inkling2PagedAttention {
                     outputDTypes: [dtype, .int32])
             }
             var args = [MLXArray]()
-            args.reserveCapacity(12 + storageInputs.count)
+            args.reserveCapacity(13 + storageInputs.count)
             args.append(queries); args.append(relativeStates); args.append(proj)
             args.append(sinks); args.append(newKeys); args.append(newValues)
             args.append(contentsOf: storageInputs)
@@ -747,6 +771,7 @@ public enum Inkling2PagedAttention {
                 args.append(fusedGate)
                 if variant.hasGateLut { args.append(Inkling2StageFusion.sigmoidTable) }
             }
+            if variant.hasTree { args.append(plan.treeMetaBuffer) }
             let outputs = launch(args, stream: stream)
             return Output(
                 output: outputs[0], writeFence: outputs[1], outputGateApplied: fusedGate != nil)
@@ -762,10 +787,12 @@ public enum Inkling2PagedAttention {
                 outputShapes: [[b, queryHeads, l, maxParts, headDim + 2], [1]],
                 outputDTypes: [.float32, .int32])
         }
-        let parts = split(
+        var splitArgs =
             [queries, relativeStates, proj, newKeys, newValues] + storageInputs + [
                 cache.tables, plan.rowInfo, cache.writeFence,
-            ], stream: stream)
+            ]
+        if variant.hasTree { splitArgs.append(plan.treeMetaBuffer) }
+        let parts = split(splitArgs, stream: stream)
         let merge = launches.launch(
             .init(
                 pass: .merge, variant: variant.mergeVariant, b: b, l: l, heads: queryHeads, parts: 0
@@ -776,7 +803,9 @@ public enum Inkling2PagedAttention {
                 grid: (queryHeads * 32, l, b), threadGroup: (32, 1, 1),
                 outputShapes: [[b, l, queryHeads * headDim]], outputDTypes: [dtype])
         }
-        let output = merge([parts[0], plan.rowInfo, sinks], stream: stream)
+        var mergeArgs = [parts[0], plan.rowInfo, sinks]
+        if variant.hasTree { mergeArgs.append(plan.treeMetaBuffer) }
+        let output = merge(mergeArgs, stream: stream)
         return Output(output: output[0], writeFence: parts[1])
     }
 
@@ -916,7 +945,7 @@ public enum Inkling2PagedAttention {
     ) -> FusedPrepOutput? {
         guard fusedAttnPrepActive else { return nil }
         let b = plan.rows.count, l = plan.queries, dtype = cache.dtype
-        guard b >= 1, b <= fusedMaximumBatch, l >= 1, l <= 4,
+        guard b >= 1, b <= fusedMaximumBatch, l >= 1, l <= 8,
             supportedHeadDims.contains(headDim), headDim % 32 == 0,
             kvHeads > 0, queryHeads % kvHeads == 0,
             plan.maxPartitions <= fusedMaximumPartitions,
@@ -979,7 +1008,7 @@ public enum Inkling2PagedAttention {
                 outputDTypes: [dtype, .int32, dtype])
         }
         var args = [MLXArray]()
-        args.reserveCapacity(14 + storageInputs.count)
+        args.reserveCapacity(15 + storageInputs.count)
         args.append(proj); args.append(prep.products); args.append(prep.queryScale)
         args.append(prep.relativeScale); args.append(prep.keyStatic); args.append(prep.valueStatic)
         args.append(prep.convPrev); args.append(prep.params)
@@ -987,6 +1016,7 @@ public enum Inkling2PagedAttention {
         args.append(cache.tables); args.append(plan.rowInfo); args.append(cache.writeFence)
         args.append(counters); args.append(states)
         if rowLimited, let liveRows { args.append(liveRows) }
+        args.append(plan.treeMetaBuffer)
         let outputs = launch(args, stream: stream)
         return FusedPrepOutput(
             output: outputs[0], convState: outputs[2], writeFence: outputs[1],
@@ -1147,8 +1177,16 @@ public enum Inkling2PagedAttention {
         case prefill
     }
 
-    /// Queries per prefill threadgroup (16 x GQA rows, three simdgroups at GQA 3).
-    static let prefillQueriesPerThreadgroup = 16
+    /// Simdgroups per prefill threadgroup (`DARKBLOOM_INKLING2_PREFILL_NS`: 1, 2, or 3; default 1 -> enables `combinePrefillValueStages`).
+    static let prefillSimdgroupsConfig: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_NS"],
+            let v = Int(raw), [1, 2, 3].contains(v)
+        else { return 1 }
+        return v
+    }()
+
+    /// Queries per prefill threadgroup (`32` for `NS=2` L1 K/V sharing, `16` for `NS=1`/`NS=3`).
+    static let prefillQueriesPerThreadgroup = prefillSimdgroupsConfig == 2 ? 32 : 16
 
     /// `DARKBLOOM_INKLING2_DENSE_PREFILL=0` disables the dense fresh-prompt NAX prefill specialization.
     static let densePrefillEnabled =
@@ -1202,19 +1240,21 @@ public enum Inkling2PagedAttention {
         var prefillReg8: Bool = false
         var combinePrefillValueStages: Bool = false
         var u4Opt: Int = 0
+        /// Bind `[56]` int32 `treeMeta` into 8-SG decode/verify kernels (`MoE-EcoTree v3`).
+        var hasTree: Bool = false
         var prep: PrepVariant? = nil
 
-        /// The merge pass also uses the split8 writer's sibling bounds.
+        /// The merge pass uses the split8 writer's sibling bounds and tree-meta binding.
         var mergeVariant: Variant {
             Variant(
                 dtype: dtype, headDim: headDim, gqa: 1, qpt: 1, storageBindings: 0,
                 tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false,
-                psub: psub == 8 ? 8 : 1)
+                psub: psub == 8 ? 8 : 1, hasTree: hasTree)
         }
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
-        /// Simdgroups of a prefill threadgroup: 1 SG/TG (32 threads) maximizes M5 Max TG-SRAM occupancy.
-        var prefillSimdgroups: Int { 1 }
+        /// Simdgroups per prefill threadgroup (`NS=2` with `BQ=32` shares L1 K/V across 2 SGs).
+        var prefillSimdgroups: Int { Inkling2PagedAttention.prefillSimdgroupsConfig }
 
         func template(pass: Pass) -> [(String, any KernelTemplateArg)] {
             if pass == .merge || pass == .mergeAfter {
@@ -1262,6 +1302,7 @@ public enum Inkling2PagedAttention {
             case .merge, .mergeAfter:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_"
                     + (tokenMajor ? "tm" : "hm") + (psub == 8 ? "_sib" : "")
+                    + (hasTree ? "_tr" : "")
             case .fusedPrep:
                 let p = prep!
                 return "inkling2_paged_fusedprep_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_k\(p.kvHeads)_q\(qpt)_"
@@ -1280,6 +1321,7 @@ public enum Inkling2PagedAttention {
                     + (prefillReg8 ? "_r8" : "")
                     + (combinePrefillValueStages ? "_pv_stage" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
+                    + (hasTree ? "_tr" : "")
             }
         }
     }
@@ -1343,7 +1385,7 @@ public enum Inkling2PagedAttention {
                 case .fusedPrep:
                     let binding = storageBinding(variant.storageBindings, mapped: false)
                     let pageInputs = binding.names.filter { $0 != "segoff" }
-                    let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
+                    let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : []) + ["treeMeta"]
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
@@ -1414,6 +1456,7 @@ public enum Inkling2PagedAttention {
                     } else {
                         extraGate = []
                     }
+                    let extraTree = variant.hasTree ? ["treeMeta"] : []
                     let prefillGateCode: String
                     let seqGateCode: String
                     let seq8GateCode: String
@@ -1475,10 +1518,13 @@ public enum Inkling2PagedAttention {
                         .replacingOccurrences(of: "PREFILL_OGATE_EPILOGUE", with: prefillGateCode)
                         .replacingOccurrences(of: "SEQ8_OGATE_EPILOGUE", with: seq8GateCode)
                         .replacingOccurrences(of: "SEQ_OGATE_EPILOGUE", with: seqGateCode)
+                        .replacingOccurrences(
+                            of: "TREE_META_PTR",
+                            with: variant.hasTree ? "treeMeta" : "(const device int32_t*)nullptr")
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: perQuery + binding.names
-                            + ["tables", "rowinfo", "wfence"] + extra + extraGate,
+                            + ["tables", "rowinfo", "wfence"] + extra + extraGate + extraTree,
                         outputNames: outputs,
                         source: kernelSource,
                         header: Inkling2PagedAttentionMetal.header
@@ -1488,11 +1534,15 @@ public enum Inkling2PagedAttention {
                 case .merge, .mergeAfter:
                     // `wfence` only orders the merge behind a bucketed call's
                     // split dispatches, which write the partials in place.
+                    let mergeSource = Inkling2PagedAttentionMetal.mergeBody.replacingOccurrences(
+                        of: "TREE_META_PTR",
+                        with: variant.hasTree ? "treeMeta" : "(const device int32_t*)nullptr")
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["partials", "rowinfo", "sinks"]
-                            + (pass == .mergeAfter ? ["wfence"] : []),
-                        outputNames: ["out"], source: Inkling2PagedAttentionMetal.mergeBody,
+                            + (pass == .mergeAfter ? ["wfence"] : [])
+                            + (variant.hasTree ? ["treeMeta"] : []),
+                        outputNames: ["out"], source: mergeSource,
                         header: Inkling2PagedAttentionMetal.header)
                 }
                 kernels[name] = made

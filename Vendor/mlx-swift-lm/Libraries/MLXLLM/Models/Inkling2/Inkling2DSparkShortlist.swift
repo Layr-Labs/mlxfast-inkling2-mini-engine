@@ -21,6 +21,11 @@ public struct Inkling2DSparkShortlist {
     /// The same ids as int32, for mapping a position back to its token.
     let tokens: MLXArray
     let count: Int
+    let vocabularySize: Int
+    /// Fast O(1) CPU membership table (`1` = in base 64.4K curated shortlist, `0` = OOV tail candidate).
+    let inBase: [UInt8]
+    /// Untouched BF16 gathered unembedding `[M, K]` (populated only when `keepBF16Unembed` is true).
+    let unembedBF16: MLXArray?
     let foldBias: MLXArray
     let foldWeight: MLXArray
     let foldScales: MLXArray
@@ -28,12 +33,21 @@ public struct Inkling2DSparkShortlist {
     let groupSize: Int
     let bits: Int
 
+    /// Maximum dynamic per-request OOV prompt/history tokens scored alongside the curated 64.4K shortlist
+    /// (strict superset `64,370 ∪ Prompt/History`).
+    static let maxPromptTail = 512
+
     /// `DARKBLOOM_INKLING2_DSPARK_SHORTLIST=0` drafts from the full vocabulary.
     static let enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SHORTLIST"]?
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+
+    @inline(__always)
+    func isInBase(_ token: Int) -> Bool {
+        token >= 0 && token < inBase.count && inBase[token] != 0
+    }
 
     /// Listed ids below `limit`, ascending; empty when the bitmap does not decode.
     static func listedTokens(below limit: Int) -> [UInt32] {
@@ -55,12 +69,20 @@ public struct Inkling2DSparkShortlist {
         return ids
     }
 
-    /// Nil unless the folded head matches the vocabulary the list was made for.
-    init?(head: Inkling2DSparkFoldedHead, vocabularySize: Int) {
+    /// Nil unless the folded head matches the vocabulary the curated 64,370-token list was made for.
+    init?(
+        head: Inkling2DSparkFoldedHead,
+        markovTokenEmbedding: MLXArray? = nil,
+        vocabularySize: Int,
+        keepBF16Unembed: Bool = false
+    ) {
+        _ = markovTokenEmbedding
         guard vocabularySize == Self.vocabularySize, head.foldBias.dim(0) >= vocabularySize
         else { return nil }
         let ids = Self.listedTokens(below: vocabularySize)
         guard !ids.isEmpty else { return nil }
+        var membership = [UInt8](repeating: 0, count: vocabularySize)
+        for id in ids { membership[Int(id)] = 1 }
         let rows = MLXArray(ids, [ids.count])
         let gatheredBias = take(head.foldBias, rows, axis: 0)
         if let wq = head.foldWeightQ, let scales = head.foldScalesQ, let biases = head.foldBiasesQ,
@@ -78,12 +100,26 @@ public struct Inkling2DSparkShortlist {
         } else {
             return nil
         }
+        let gatheredUnembed: MLXArray? =
+            (keepBF16Unembed && head.unembedding.dtype == .bfloat16 && head.unembedding.dim(0) >= vocabularySize)
+            ? take(head.unembedding, rows, axis: 0) : nil
         self.rows = rows
         self.tokens = rows.asType(.int32)
         self.count = ids.count
+        self.vocabularySize = vocabularySize
+        self.inBase = membership
+        self.unembedBF16 = gatheredUnembed
         self.foldBias = gatheredBias
         self.groupSize = 64
-        eval(self.rows, self.tokens, foldBias, foldWeight, foldScales, foldBiases)
+        var toEval: [MLXArray] = [self.rows, self.tokens, foldBias, foldWeight, foldScales, foldBiases]
+        if let gatheredUnembed { toEval.append(gatheredUnembed) }
+        eval(toEval)
+    }
+
+    /// Exact untouched BF16 base logits over the shortlist rows (for Track A / non-approx fallback).
+    func baseLogitsBF16(_ hidden: MLXArray) -> MLXArray? {
+        guard let u = unembedBF16 else { return nil }
+        return matmul(hidden.asType(.bfloat16), u.transposed())
     }
 
     /// Fallback greedy draft ids [B] int32 when custom fused kernels are disabled.

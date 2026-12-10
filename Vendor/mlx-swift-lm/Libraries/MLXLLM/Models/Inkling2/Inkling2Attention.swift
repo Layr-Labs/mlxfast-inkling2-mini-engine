@@ -342,9 +342,12 @@ final class Inkling2Attention: Module {
             _decodeProjections.shared = shared
             _decodeProjections.sharedPadded = sharedPadded
             _decodeProjections.query = shared[0 ..< queryRows]
-            let queryAligned = ((queryRows + 127) / 128) * 128
-            if let sp = sharedPadded, queryAligned <= sp.dim(0) {
-                _decodeProjections.queryPadded = sp[0 ..< queryAligned]
+            if padAlign, queryRows % 128 != 0 {
+                let queryAligned = ((queryRows + 127) / 128) * 128
+                let base = sharedPadded ?? shared
+                if queryAligned <= base.dim(0) {
+                    _decodeProjections.queryPadded = base[0 ..< queryAligned]
+                }
             }
         }
         let buffers = _decodeProjections
@@ -367,11 +370,13 @@ final class Inkling2Attention: Module {
             if let shared = buffers.sharedPadded ?? buffers.shared {
                 Inkling2PrefillGEMM.warmFast(weight: shared)
             }
-            if buffers.sharedPadded == nil, let query = buffers.queryPadded ?? buffers.query {
+            if let query = buffers.queryPadded ?? buffers.query {
                 Inkling2PrefillGEMM.warmFast(weight: query)
             }
             if let key = buffers.keyPadded ?? buffers.key {
                 Inkling2PrefillGEMM.warmFast(weight: key)
+            } else {
+                Inkling2PrefillGEMM.warmFast(weight: keyProjection.weight)
             }
             Inkling2PrefillGEMM.warmFast(weight: outputProjection.weight)
         }

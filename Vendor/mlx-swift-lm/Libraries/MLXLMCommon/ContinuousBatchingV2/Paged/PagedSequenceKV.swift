@@ -34,7 +34,7 @@
 import Foundation
 import MLX
 
-public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv2Qwen4IndexerRow {
+public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv2Qwen4IndexerRow, CBv2SequenceKVTreeCompacting {
     let pool: PagedKVPool
     let groupKey: PagedKVGroupKey
     /// Pool-issued monotonic identity (never reused, unlike a heap address).
@@ -480,6 +480,56 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
             group: groupKey, slots: [dstSlot],
             keys: kSrc.squeezed(axis: 0), values: vSrc.squeezed(axis: 0))
         rollback(1)
+    }
+
+    /// General BFS-tree KV prefix compaction (`M <= 8`, SWA-wrap and segment-pool safe):
+    /// compacts accepted nodes `path` (`0 = path[0] < path[1] < ... < width`) into
+    /// `[absoluteOffset - width ..< absoluteOffset - width + path.count]`, then rolls back
+    /// `width - path.count`. Identity prefixes (`path[k] == k`) do zero GPU work (rollback only).
+    public func compactTreePrefix(width: Int, path: [Int]) {
+        precondition(
+            width >= 1 && !path.isEmpty && path.count <= width && absoluteOffset >= width,
+            "[PagedSequenceKV] compactTreePrefix invalid width=\(width) path=\(path) offset=\(absoluteOffset)")
+        let basePos = absoluteOffset - width
+        var moved: [(dst: Int, src: Int)] = []
+        for (k, node) in path.enumerated() {
+            precondition(node >= k && node < width, "[PagedSequenceKV] compactTreePrefix non-monotonic path=\(path)")
+            if node != k {
+                moved.append((dst: basePos + k, src: basePos + node))
+            }
+        }
+        if !moved.isEmpty {
+            let minSrc = moved.first!.src
+            let maxSrc = moved.last!.src
+            let spanCount = maxSrc - minSrc + 1
+            let (kSpan, vSpan) = gatherRange(start: minSrc, count: spanCount)
+            let kSq = kSpan.squeezed(axis: 0)
+            let vSq = vSpan.squeezed(axis: 0)
+            let kWrite: MLXArray
+            let vWrite: MLXArray
+            if moved.count == spanCount {
+                kWrite = kSq
+                vWrite = vSq
+            } else {
+                kWrite = concatenated(
+                    moved.map { let o = $0.src - minSrc; return kSq[0..., o ..< (o + 1), 0...] },
+                    axis: 1)
+                vWrite = concatenated(
+                    moved.map { let o = $0.src - minSrc; return vSq[0..., o ..< (o + 1), 0...] },
+                    axis: 1)
+            }
+            let s = pool.config.pageSize
+            var dstSlots: [Int32] = []
+            dstSlots.reserveCapacity(moved.count)
+            for m in moved {
+                let dstLogical = m.dst / s
+                let dstPage = ringPages.map { table[dstLogical % $0] } ?? table[dstLogical]
+                dstSlots.append(dstPage * Int32(s) + Int32(m.dst % s))
+            }
+            pool.writeTokens(group: groupKey, slots: dstSlots, keys: kWrite, values: vWrite)
+        }
+        let drop = width - path.count
+        if drop > 0 { rollback(drop) }
     }
 
     // MARK: - Writes
