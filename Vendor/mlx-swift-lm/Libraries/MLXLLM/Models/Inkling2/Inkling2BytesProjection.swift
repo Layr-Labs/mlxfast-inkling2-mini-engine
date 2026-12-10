@@ -1,4 +1,5 @@
 // Lossless 4-bit-exponent BF16 weights inside rowProduct and fused segmented/transformed decode/verify kernels (1 to 8 rows).
+import Cmlx
 import Foundation
 import MLX
 
@@ -1345,7 +1346,7 @@ constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
 const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
-const int lr = min(count, max(1, liveRows[0]));
+const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
 const int gtile = int(threadgroup_position_in_grid.x);
@@ -1362,7 +1363,8 @@ const uint sh = (fm & 1u) ? 16u : 0u;
 const uint sub = fn >> 1, xoff = (fm >> 1) * 8u;
 const uint wrow0 = uint(col + nb0) + fm;
 const int srcId = sources[seg];
-const device T* xsel = srcId == 0 ? x0 : srcId == 1 ? x1 : x2;
+const device T* xsel = FLAT_PAIRS ? x0 + size_t(srcId) * 4u * uint(K)
+    : (srcId == 0 ? x0 : srcId == 1 ? x1 : x2);
 const device T* xP = xsel + min(sub, uint(lr - 1)) * uint(K) + xoff + uint(ks) * 32u;
 const uint baseLane = lane & ~9u;
 const uint src01 = uint(bytes_shuf_lane(baseLane, min(int(fn), lr - 1)))
@@ -1437,7 +1439,7 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
         inputNames: ["x0", "x1", "x2", "packed", "esc", "offs", "escMask", "liveRows"],
         outputNames: ["out"],
         source: segmentedPreSource,
-        header: header)
+        header: header + "\n" + Inkling2Kernels.liveRowsLoadHeader)
 
     /// Identical to `segmentedPreKernel` with an unused `slcDep` binding to anchor a concurrent
     /// `slcTouchKernel` launch in MLX's scheduler (0 extra instructions, 0-ULP).
@@ -1446,7 +1448,7 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
         inputNames: ["x0", "x1", "x2", "packed", "esc", "offs", "escMask", "liveRows", "slcDep"],
         outputNames: ["out"],
         source: "(void)slcDep;\n" + segmentedPreSource,
-        header: header)
+        header: header + "\n" + Inkling2Kernels.liveRowsLoadHeader)
 
     /// Concurrent SLC weight pre-load touch kernel: streams `[0, NVEC4)` `uint4` elements in
     /// 4x-unrolled coalesced 128-byte bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle
@@ -2108,6 +2110,8 @@ public enum Inkling2BytesProjection {
     }()
     /// Pack normalized W3 activations once for the segmented attention projections.
     static var projectionPairsEnabled: Bool { active && segPreEnabled && tileEnabled && pairInputs }
+    private static let flatProjectionPairs =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FLAT_PROJECTION_PAIRS"] != "0"
     private static let pairInputs = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROJECTION_PAIRS"] != "0"
 
     /// `DARKBLOOM_INKLING2_SEG_PRE=0` disables tile-interleaved Pre-Add NR=2/PF=1 `segmentedPreKernel`.
@@ -2196,11 +2200,128 @@ public enum Inkling2BytesProjection {
         return max(1, min(raw.flatMap(Int.init) ?? 16, 128))
     }()
 
+    private struct BankEntry {
+        let snapshots: [MLXArray]
+        let bank: Inkling2BytesRows?
+    }
+
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var codes:
-        [ObjectIdentifier: (MLXArray, Inkling2BytesRows?)] = [:]
-    nonisolated(unsafe) private static var banks:
-        [[ObjectIdentifier]: ([MLXArray], Inkling2BytesRows?)] = [:]
+    // Retain descriptor snapshots because Module.update can replace a weight's context in place.
+    nonisolated(unsafe) private static var codes: [UInt: (MLXArray, Inkling2BytesRows?)] = [:]
+    nonisolated(unsafe) private static var banks: [[UInt]: BankEntry] = [:]
+
+    enum GateTailFG {
+        case packed(MLXArray, raw: [MLXArray])
+        case separate([MLXArray])
+        case unsupported
+
+        var raw: (arrays: [MLXArray], dtype: DType)? {
+            switch self {
+            case .packed(_, let arrays), .separate(let arrays): return (arrays, arrays[0].dtype)
+            case .unsupported: return nil
+            }
+        }
+    }
+
+    /// Coalesced BF16 gate-tail packing (`DARKBLOOM_INKLING2_GATETAIL_COALESCED=0` restores raw F/G).
+    static let gateTailPackingEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATETAIL_COALESCED"] != "0"
+    static let gateTailTileRows = 32
+    nonisolated(unsafe) private static var gateTailBanks:
+        [[UInt]: (snapshots: [MLXArray], weights: GateTailFG)] = [:]
+
+    static func gateTailPackingCovers(hidden: Int, rank: Int) -> Bool {
+        gateTailPackingEnabled && Inkling2Kernels.gateTailCoalescedEnabled
+            && hidden == 2304 && rank == 64
+    }
+
+    static func gateTailFG(_ gates: [Inkling2MessageGate], hidden: Int, rank: Int) -> GateTailFG? {
+        guard gateTailPackingCovers(hidden: hidden, rank: rank),
+            gates.count == 1 || gates.count == 3
+        else { return nil }
+        let sources = gates.flatMap { [$0.forget, $0.gain] }
+        guard let key = weightIdentities(sources) else {
+            return separateGateTailFG(sources, hidden: hidden, rank: rank)
+        }
+        if let entry = lock.withLock({ gateTailBanks[key] }) { return entry.weights }
+
+        let snapshots = sources.map { $0.sharingArray() }
+        guard weightIdentities(snapshots) == key else {
+            return separateGateTailFG(snapshots, hidden: hidden, rank: rank)
+        }
+        let weights = packGateTailFG(snapshots, gates: gates.count, hidden: hidden, rank: rank)
+        return lock.withLock {
+            if let entry = gateTailBanks[key] { return entry.weights }
+            if gateTailBanks.count >= 128 { gateTailBanks.removeAll(keepingCapacity: true) }
+            gateTailBanks[key] = (snapshots, weights)
+            return weights
+        }
+    }
+
+    private static func packGateTailFG(
+        _ sources: [MLXArray], gates: Int, hidden: Int, rank: Int
+    ) -> GateTailFG {
+        guard gateTailShapesMatch(sources, hidden: hidden, rank: rank) else { return .unsupported }
+        let narrow = sources.map { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 }
+        let packed: MLXArray?, unpacked: [MLXArray]
+        if narrow.allSatisfy({ $0.dtype == .bfloat16 }) {
+            // One uint4 per (gate, tile, rank chunk, output, forget/gain).
+            let bank = stacked(narrow)
+                .reshaped(gates, 2, hidden / gateTailTileRows, gateTailTileRows, rank / 8, 8)
+                .transposed(0, 2, 4, 3, 1, 5).contiguous()
+            let rows = bank.transposed(0, 4, 1, 3, 2, 5).reshaped(2 * gates, hidden, rank)
+            packed = bank
+            unpacked = sources.indices.map { rows[$0] }
+        } else {
+            packed = nil
+            unpacked = narrow
+        }
+        let matches = sources.enumerated().map { i, source in
+            let bits: DType = source.dtype == .float32 ? .uint32 : .uint16
+            return arrayEqual(unpacked[i].asType(source.dtype).view(dtype: bits), source.view(dtype: bits))
+        }
+        eval(matches)
+        let exact = matches.map { $0.item(Bool.self) }
+        if let packed, exact.allSatisfy({ $0 }) {
+            return .packed(packed, raw: gates == 1 ? narrow + narrow + narrow : narrow)
+        }
+        let raw = sources.indices.map { exact[$0] ? narrow[$0] : sources[$0] }
+        return separateGateTailFG(raw, hidden: hidden, rank: rank)
+    }
+
+    private static func gateTailShapesMatch(_ sources: [MLXArray], hidden: Int, rank: Int) -> Bool {
+        sources.allSatisfy {
+            $0.shape == [hidden, rank]
+                && ($0.dtype == .bfloat16 || $0.dtype == .float32 || $0.dtype == .float16)
+        }
+    }
+
+    private static func separateGateTailFG(
+        _ sources: [MLXArray], hidden: Int, rank: Int
+    ) -> GateTailFG {
+        guard gateTailShapesMatch(sources, hidden: hidden, rank: rank) else { return .unsupported }
+        // The raw kernel takes one weight type. Widen exactly if an update left mixed types.
+        let raw = sources.allSatisfy({ $0.dtype == sources[0].dtype })
+            ? sources : sources.map { $0.asType(.float32) }
+        return .separate(raw.count == 2 ? raw + raw + raw : raw)
+    }
+
+    private static func weightIdentity(_ weight: MLXArray) -> UInt? {
+        var id: UInt = 0
+        var canCache = false
+        guard _mlx_array_constant_cache_identity(&id, &canCache, weight.ctx) == 0, canCache else { return nil }
+        return id
+    }
+
+    private static func weightIdentities(_ weights: [MLXArray]) -> [UInt]? {
+        var ids: [UInt] = []
+        ids.reserveCapacity(weights.count)
+        for weight in weights {
+            guard let id = weightIdentity(weight) else { return nil }
+            ids.append(id)
+        }
+        return ids
+    }
 
     private struct LaunchKey: Hashable {
         let kind: Int
@@ -2304,33 +2425,41 @@ public enum Inkling2BytesProjection {
 
     private static func coded(_ w: MLXArray, buildTile: Bool) -> Inkling2BytesRows? {
         lock.withLock {
-            let id = ObjectIdentifier(w)
+            guard let id = weightIdentity(w) else { return nil }
             if let entry = codes[id] { return entry.1 }
-            let built = try? Inkling2BytesRows(w, buildTile: buildTile)
-            codes[id] = (w, built)
+            let snapshot = w.sharingArray()
+            guard let snapshotID = weightIdentity(snapshot) else { return nil }
+            if let entry = codes[snapshotID] { return entry.1 }
+            let built = try? Inkling2BytesRows(snapshot, buildTile: buildTile)
+            codes[snapshotID] = (snapshot, built)
             return built
         }
     }
 
-    /// Concatenated coded bank for `weights` (1 ... 8 BF16 `[N_i, K]` matrices sharing `K`),
-    /// keyed by the sequence of weight object identities. Built once and retained alongside the
-    /// source weights.
+    /// Concatenated coded bank for BF16 matrices sharing K, keyed by ordered weight descriptors.
     static func codedBank(_ weights: [MLXArray], preSizes: [Int]? = nil) -> Inkling2BytesRows? {
-        let key = weights.map { ObjectIdentifier($0) }
-        if let hit = lock.withLock({ banks[key] }) { return hit.1 }
-        let combined = weights.count == 1 ? weights[0] : concatenated(weights, axis: 0)
+        bankEntry(weights, preSizes: preSizes)?.bank
+    }
+
+    private static func bankEntry(_ weights: [MLXArray], preSizes: [Int]?) -> BankEntry? {
+        guard let ids = weightIdentities(weights) else { return nil }
+        if let hit = lock.withLock({ banks[ids] }) { return hit }
+        let snapshots = weights.map { $0.sharingArray() }
+        guard let key = weightIdentities(snapshots) else { return nil }
+        let combined = snapshots.count == 1 ? snapshots[0] : concatenated(snapshots, axis: 0)
         let built = try? Inkling2BytesRows(combined, buildTile: true, preSizes: preSizes)
         return lock.withLock {
-            if let hit = banks[key] { return hit.1 }
-            banks[key] = (weights, built)
-            return built
+            if let hit = banks[key] { return hit }
+            let entry = BankEntry(snapshots: snapshots, bank: built)
+            banks[key] = entry
+            return entry
         }
     }
 
     /// Returns the cached `packedPreTile` for `weights` without encoding on miss.
     static func cachedPreTile(_ weights: [MLXArray]) -> MLXArray? {
-        let key = weights.map { ObjectIdentifier($0) }
-        return lock.withLock { banks[key]?.1?.packedPreTile }
+        guard let key = weightIdentities(weights) else { return nil }
+        return lock.withLock { banks[key]?.bank?.packedPreTile }
     }
 
     private static func dtypeCode(_ dtype: DType) -> Int {
@@ -2365,6 +2494,15 @@ public enum Inkling2BytesProjection {
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`
     /// on the GPU during `LanguageModel.prepare()` with batched bit-exact verification.
     static func warm(_ model: Inkling2Model) {
+        if gateTailPackingEnabled && Inkling2Kernels.gateTailCoalescedEnabled {
+            for layer in model.model.layers {
+                guard let gates = layer.controllers else { continue }
+                _ = gateTailFG([gates.query, gates.key, gates.value],
+                    hidden: gates.query.forget.dim(0), rank: gates.query.down.dim(0))
+                _ = gateTailFG([gates.mlp],
+                    hidden: gates.mlp.forget.dim(0), rank: gates.mlp.down.dim(0))
+            }
+        }
         guard active, Inkling2Kernels.narrowOperands else { return }
         var candidates: [(weights: [MLXArray], preSizes: [Int]?)] = []
         candidates.reserveCapacity(model.model.layers.count * 4)
@@ -2430,23 +2568,24 @@ public enum Inkling2BytesProjection {
             let end = min(idx + 12, candidates.count)
             do {
                 var pending:
-                    [(key: [ObjectIdentifier], weights: [MLXArray], combined: MLXArray, preSizes: [Int]?)] =
+                    [(key: [UInt], weights: [MLXArray], combined: MLXArray, preSizes: [Int]?)] =
                         []
                 pending.reserveCapacity(end - idx)
                 for cand in candidates[idx ..< end] {
-                    let key = cand.weights.map { ObjectIdentifier($0) }
-                    if lock.withLock({ banks[key] != nil }) { continue }
+                    let snapshots = cand.weights.map { $0.sharingArray() }
+                    guard let key = weightIdentities(snapshots),
+                        lock.withLock({ banks[key] == nil })
+                    else { continue }
                     let combined =
-                        cand.weights.count == 1
-                        ? cand.weights[0] : concatenated(cand.weights, axis: 0)
-                    pending.append((key, cand.weights, combined, cand.preSizes))
+                        snapshots.count == 1 ? snapshots[0] : concatenated(snapshots, axis: 0)
+                    pending.append((key, snapshots, combined, cand.preSizes))
                 }
                 if !pending.isEmpty {
                     let built = Inkling2BytesRows.encodeBatch(
                         pending.map(\.combined), preSizesList: pending.map(\.preSizes))
                     lock.withLock {
                         for (entry, bank) in zip(pending, built) where banks[entry.key] == nil {
-                            banks[entry.key] = (entry.weights, bank)
+                            banks[entry.key] = BankEntry(snapshots: entry.weights, bank: bank)
                         }
                     }
                 }
@@ -2461,6 +2600,97 @@ public enum Inkling2BytesProjection {
             }
         }
         Memory.clearCache()
+    }
+
+    private static func preparePreProduct(
+        segments: [Inkling2Kernels.Segment], sizes: [Int], k: Int, sk: Int, rows: Int, total: Int,
+        bank: Inkling2BytesRows, outType: DType, shuf: Bool, paired: Bool, flatPairs: Bool, touch: Bool
+    ) -> MLXFast.MLXFastKernel.Launch {
+        var template: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
+            ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
+            ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs),
+        ]
+        for i in 0 ..< 8 {
+            template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
+            template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
+        }
+        let kernel = touch ? Inkling2BytesRows.segmentedPreTouchKernel : Inkling2BytesRows.segmentedPreKernel
+        return kernel.prepare(
+            template: template, grid: (bank.preTileCount * 32 * sk, 1, 1),
+            threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]], outputDTypes: [outType])
+    }
+
+    final class PairedProjectionPlan: @unchecked Sendable {
+        private struct Binding {
+            let ids: [UInt]
+            let entry: BankEntry
+            let tile: MLXArray
+            let bankInputs: [MLXArray]
+            let launch, launchWithTouch: MLXFast.MLXFastKernel.Launch
+
+            func matches(_ segments: [Inkling2Kernels.Segment]) -> Bool {
+                for i in 0 ..< ids.count {
+                    if weightIdentity(segments[i].weight) != ids[i] { return false }
+                }
+                return true
+            }
+        }
+
+        private let spec: Inkling2Kernels.PreparedSegments
+        private let planes: Int
+        private let lock = NSLock()
+        private var binding: Binding?
+
+        init?(spec: Inkling2Kernels.PreparedSegments?, planes: Int) {
+            guard flatProjectionPairs, projectionPairsEnabled, Inkling2Kernels.narrowOperands,
+                let spec, spec.weightType == .bfloat16, spec.total >= 4096,
+                spec.total * spec.k >= minimumSegmentedElements,
+                spec.segments.allSatisfy({ (0 ..< planes).contains($0.input) }),
+                Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true) == .bfloat16
+            else { return nil }
+            self.spec = spec
+            self.planes = planes
+        }
+
+        func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
+            guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
+                pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
+            else { return nil }
+            let bound: Binding? = lock.withLock {
+                if let binding, binding.matches(spec.segments) { return binding }
+                binding = nil
+                for i in spec.segments.indices {
+                    let weight = spec.segments[i].weight
+                    guard weight.dtype == spec.weightType, weight.ndim == 2,
+                        weight.dim(0) == spec.sizes[i], weight.dim(1) == spec.k
+                    else { return nil }
+                }
+                guard let entry = bankEntry(spec.segments.map(\.weight), preSizes: spec.sizes),
+                    let ids = weightIdentities(entry.snapshots), let bank = entry.bank,
+                    bank.preTileSK == spec.sk, bank.preTileSizes == spec.sizes,
+                    let tile = bank.packedPreTile, let mask = bank.preEscMask
+                else { return nil }
+                func prepare(touch: Bool) -> MLXFast.MLXFastKernel.Launch {
+                    preparePreProduct(
+                        segments: spec.segments, sizes: spec.sizes, k: spec.k, sk: spec.sk,
+                        rows: 3, total: spec.total, bank: bank, outType: .bfloat16,
+                        shuf: true, paired: true, flatPairs: true, touch: touch)
+                }
+                let result = Binding(
+                    ids: ids, entry: entry, tile: tile, bankInputs: [tile, bank.escapes, bank.rowOffsets, mask],
+                    launch: prepare(touch: false), launchWithTouch: prepare(touch: true))
+                binding = result
+                return result
+            }
+            guard let bound else { return nil }
+            var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
+            if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
+                args.append(dep)
+                return bound.launchWithTouch(args)[0]
+            }
+            return bound.launch(args)[0]
+        }
     }
 
     /// Coded replacement for `Inkling2Kernels.segmentedProduct` (1 ... 8 BF16 rows, BF16 weights).
@@ -2533,29 +2763,15 @@ public enum Inkling2BytesProjection {
         {
             let paired = rows == 3 && projectionPairs?.shape == [inputs.count, 4, k]
                 && projectionPairs?.dtype == .bfloat16
-            let tiles = bank.preTileCount
             let hasTouch = slcDep != nil
             let key = LaunchKey(
                 kind: hasTouch ? 17 : 7, k: k, rows: rows, total: total, base: bank.base, sk: sk,
                 sizesHash: sizesHash, sourcesHash: sourcesHash,
                 flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12))
             let launch = launches.launch(key) {
-                var template: [(String, any KernelTemplateArg)] = [
-                    ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
-                    ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-                    ("SHUF", shuf), ("PAIRED_X", paired),
-                ]
-                for i in 0 ..< 8 {
-                    template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
-                    template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
-                }
-                let kernel = hasTouch
-                    ? Inkling2BytesRows.segmentedPreTouchKernel
-                    : Inkling2BytesRows.segmentedPreKernel
-                return kernel.prepare(
-                    template: template, grid: (tiles * 32 * sk, 1, 1),
-                    threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]],
-                    outputDTypes: [outType])
+                preparePreProduct(
+                    segments: segments, sizes: sizes, k: k, sk: sk, rows: rows, total: total,
+                    bank: bank, outType: outType, shuf: shuf, paired: paired, flatPairs: false, touch: hasTouch)
             }
             let operands: [MLXArray]
             if paired, let projectionPairs {
