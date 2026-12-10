@@ -192,10 +192,16 @@ final class Inkling2DecoderLayer: Module {
                 let amg = Inkling2ResidualMix.attnMixGate3Factored(
                     queries: attentionInput.query, states: blocks + [hidden], sharedH: false,
                     messages: factoredMessages, dtype: controllers.query.down.dtype),
+                let (g0, g1, g2) = Inkling2PrefillGEMM.matmulGate3(
+                    amg.gi0, amg.gi1, amg.gi2,
+                    w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down)
+                    ?? Optional((
+                        Inkling2RowExact.matmul(amg.gi0, transposedWeight: controllers.query.down),
+                        Inkling2RowExact.matmul(amg.gi1, transposedWeight: controllers.key.down),
+                        Inkling2RowExact.matmul(amg.gi2, transposedWeight: controllers.value.down)
+                    )),
                 let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
-                    Inkling2RowExact.matmul(amg.gi0, transposedWeight: controllers.query.down),
-                    Inkling2RowExact.matmul(amg.gi1, transposedWeight: controllers.key.down),
-                    Inkling2RowExact.matmul(amg.gi2, transposedWeight: controllers.value.down),
+                    g0, g1, g2,
                     gates: (controllers.query, controllers.key, controllers.value),
                     h: amg.h, sharedH: false, messages: factoredMessages,
                     norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
@@ -281,10 +287,16 @@ final class Inkling2DecoderLayer: Module {
             let amg = Inkling2ResidualMix.attnMixGate3Factored(
                 queries: attentionInput.query, states: blocks + [hidden], sharedH: true,
                 messages: factoredMessages, dtype: controllers.query.down.dtype),
+            let (g0, g1, g2) = Inkling2PrefillGEMM.matmulGate3(
+                amg.gi0, amg.gi1, amg.gi2,
+                w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down)
+                ?? Optional((
+                    Inkling2RowExact.matmul(amg.gi0, transposedWeight: controllers.query.down),
+                    Inkling2RowExact.matmul(amg.gi1, transposedWeight: controllers.key.down),
+                    Inkling2RowExact.matmul(amg.gi2, transposedWeight: controllers.value.down)
+                )),
             let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
-                Inkling2RowExact.matmul(amg.gi0, transposedWeight: controllers.query.down),
-                Inkling2RowExact.matmul(amg.gi1, transposedWeight: controllers.key.down),
-                Inkling2RowExact.matmul(amg.gi2, transposedWeight: controllers.value.down),
+                g0, g1, g2,
                 gates: (controllers.query, controllers.key, controllers.value),
                 h: amg.h, sharedH: true, messages: factoredMessages,
                 norms: (inputNorm!, inputNorm!, inputNorm!), dtype: dtype)
