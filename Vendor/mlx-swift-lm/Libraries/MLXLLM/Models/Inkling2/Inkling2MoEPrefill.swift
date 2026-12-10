@@ -73,10 +73,10 @@ enum Inkling2PrefillOpt {
     static let moeBK16Tight: Int = envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT", default: d74Enabled ? 1 : 0)
     static let moeUpGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: d74Enabled ? 1 : 0) != 0
     static let moeDownGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY", default: 1) != 0
-    /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `0` = baseline 1-TG 1024t `planKernel`):
+    /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `1`; `0` = baseline 1-TG 1024t `planKernel`):
     /// - `1`: 1-TG 512t (16-SG) privatized histogram + register-cached `uint4` + zero-atomic Phase-3 scatter (`planFastKernel`).
     /// - `2`: router-epilogue per-TG histogram (`Inkling2ExactFP32`) + multi-TG zero-atomic parallel scatter (`planParKernel`).
-    static let moePlanPar: Int = envInt("DARKBLOOM_INKLING2_MOE_PLAN_PAR", default: 0)
+    static let moePlanPar: Int = envInt("DARKBLOOM_INKLING2_MOE_PLAN_PAR", default: 1)
 }
 
 enum Inkling2MoEPrefill {
@@ -3031,14 +3031,37 @@ inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
     return nt < N_TILES;
 }
 
+#if defined(__HAVE_PACKED_NUMERIC__) && defined(__HAVE_PACKED_NUMERIC_TYPE_PACK_UNPACK__) && defined(__HAVE_METAL_FP4_E2M1_FORMAT_TYPE__) && defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 410)
+#define RNAX_E2M1_NATIVE 1
+#else
+#define RNAX_E2M1_NATIVE 0
+#endif
+
+#if RNAX_E2M1_NATIVE
+// Eight E2M1 nibbles (low nibble first) to BF16 in registers; same values as the E2M1_BF pair table.
+__attribute__((always_inline))
+inline vec<bfloat, 8> e2m1x8_bf(uint p) {
+    return unpack<bfloat>(packed_metal_fp4_e2m1<8>(as_type<packed_vec<uchar, 4>>(p)));
+}
+#define RNAX_DEC_PAIRS(P0, P1, SC)                                                                              \
+    const vec<bfloat, 8> u0 = e2m1x8_bf(P0), u1 = e2m1x8_bf(P1);                                                \
+    const vec<bfloat, 2> l0 = vec<bfloat, 2>(u0[0], u0[1]) * SC[0], h0 = vec<bfloat, 2>(u0[2], u0[3]) * SC[0]; \
+    const vec<bfloat, 2> l1 = vec<bfloat, 2>(u0[4], u0[5]) * SC[1], h1 = vec<bfloat, 2>(u0[6], u0[7]) * SC[1]; \
+    const vec<bfloat, 2> l2 = vec<bfloat, 2>(u1[0], u1[1]) * SC[2], h2 = vec<bfloat, 2>(u1[2], u1[3]) * SC[2]; \
+    const vec<bfloat, 2> l3 = vec<bfloat, 2>(u1[4], u1[5]) * SC[3], h3 = vec<bfloat, 2>(u1[6], u1[7]) * SC[3];
+#else
+#define RNAX_DEC_PAIRS(P0, P1, SC)                                                                              \
+    const vec<bfloat, 2> l0 = tg_lut[P0 & 255u] * SC[0],         h0 = tg_lut[(P0 >> 8u) & 255u] * SC[0];        \
+    const vec<bfloat, 2> l1 = tg_lut[(P0 >> 16u) & 255u] * SC[1], h1 = tg_lut[(P0 >> 24u) & 255u] * SC[1];       \
+    const vec<bfloat, 2> l2 = tg_lut[P1 & 255u] * SC[2],         h2 = tg_lut[(P1 >> 8u) & 255u] * SC[2];        \
+    const vec<bfloat, 2> l3 = tg_lut[(P1 >> 16u) & 255u] * SC[3], h3 = tg_lut[(P1 >> 24u) & 255u] * SC[3];
+#endif
+
 template <typename WCT>
 __attribute__((always_inline))
 inline void dec_w_bf_sc(vec<bfloat, 4> sc, uint p0, uint p1, ushort b,
                         threadgroup const vec<bfloat, 2>* tg_lut, thread WCT& wCT) {
-    const vec<bfloat, 2> l0 = tg_lut[p0 & 255u] * sc[0],        h0 = tg_lut[(p0 >> 8u) & 255u] * sc[0];
-    const vec<bfloat, 2> l1 = tg_lut[(p0 >> 16u) & 255u] * sc[1], h1 = tg_lut[(p0 >> 24u) & 255u] * sc[1];
-    const vec<bfloat, 2> l2 = tg_lut[p1 & 255u] * sc[2],        h2 = tg_lut[(p1 >> 8u) & 255u] * sc[2];
-    const vec<bfloat, 2> l3 = tg_lut[(p1 >> 16u) & 255u] * sc[3], h3 = tg_lut[(p1 >> 24u) & 255u] * sc[3];
+    RNAX_DEC_PAIRS(p0, p1, sc)
     wCT[b+0u]=l0[0]; wCT[b+1u]=l0[1]; wCT[b+2u]=h0[0]; wCT[b+3u]=h0[1];
     wCT[b+4u]=l1[0]; wCT[b+5u]=l1[1]; wCT[b+6u]=h1[0]; wCT[b+7u]=h1[1];
     wCT[b+8u]=l2[0]; wCT[b+9u]=l2[1]; wCT[b+10u]=h2[0]; wCT[b+11u]=h2[1];
@@ -3050,10 +3073,7 @@ __attribute__((always_inline))
 inline void dec_w_bf(uint s, uint p0, uint p1, ushort b,
                      threadgroup const vec<bfloat, 2>* tg_lut, thread WCT& wCT) {
     const vec<bfloat, 4> sc = hw_e4m3x4_bf(as_type<uchar4>(s));
-    const vec<bfloat, 2> l0 = tg_lut[p0 & 255u] * sc[0],        h0 = tg_lut[(p0 >> 8u) & 255u] * sc[0];
-    const vec<bfloat, 2> l1 = tg_lut[(p0 >> 16u) & 255u] * sc[1], h1 = tg_lut[p0 >> 24u] * sc[1];
-    const vec<bfloat, 2> l2 = tg_lut[p1 & 255u] * sc[2],        h2 = tg_lut[(p1 >> 8u) & 255u] * sc[2];
-    const vec<bfloat, 2> l3 = tg_lut[(p1 >> 16u) & 255u] * sc[3], h3 = tg_lut[p1 >> 24u] * sc[3];
+    RNAX_DEC_PAIRS(p0, p1, sc)
     wCT[b+0u]=l0[0]; wCT[b+1u]=l0[1]; wCT[b+2u]=h0[0]; wCT[b+3u]=h0[1];
     wCT[b+4u]=l1[0]; wCT[b+5u]=l1[1]; wCT[b+6u]=h1[0]; wCT[b+7u]=h1[1];
     wCT[b+8u]=l2[0]; wCT[b+9u]=l2[1]; wCT[b+10u]=h2[0]; wCT[b+11u]=h2[1];
@@ -3476,14 +3496,22 @@ const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 if constexpr (FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0) { if (cnt == 0u) return; }
 
 constexpr uint NT = uint(2 * SGN * 32);
+#if RNAX_E2M1_NATIVE
+threadgroup const vec<bfloat, 2>* tg_lut = nullptr;
+#else
 threadgroup vec<bfloat, 2> tg_lut[256];
 for (uint i = thread_index_in_threadgroup; i < 256u; i += NT)
     tg_lut[i] = vec<bfloat, 2>(rnax::E2M1_BF[i & 15u], rnax::E2M1_BF[i >> 4u]);
+#endif
 threadgroup bfloat tg_sc[RANK_CB ? 64 : 1];
 if constexpr (RANK_CB) {
     if (thread_index_in_threadgroup < 64u) tg_sc[thread_index_in_threadgroup] = sc_lut[thread_index_in_threadgroup];
 }
+#if RNAX_E2M1_NATIVE
+if constexpr (RANK_CB) threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
 threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
 if constexpr (!(FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0)) { if (cnt == 0u) return; }
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
