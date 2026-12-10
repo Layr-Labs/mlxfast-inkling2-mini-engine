@@ -234,7 +234,9 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
-            let extK = Self.mtpLookupExtendK
+            let extK = Self.mtpLookupExtendK ?? mtp.longCopyDepth
+            let calibrated = mtp.longCopyDepth == 7 && Self.mtpLookupExtendK == nil
+                && Self.mtpLookupMinN == 4 && Self.mtpLookupMaxN == 16
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
@@ -254,10 +256,19 @@ extension EngineLoopV2 {
                 capacity?.hasHeadroom(
                     additionalTokens: rec.capacityTokensForChunk(
                         start: rec.numComputedTokens, count: 1 + extK)) ?? true,
-                let proposal = Self.mtpPromptLookup(
+                let matched = Self.mtpPromptLookup(
                     rec.tokens, carry: carry.token, minK: depth, maxK: extK,
+                    extendMinN: calibrated ? Self.mtpLookupMinN : Self.mtpLookupExtendMinN,
                     requestID: rec.id.raw)
             {
+                var proposal = matched
+                if calibrated, matched.count == 7 {
+                    let calibration = rec.copyCalibration ?? CBv2CopyCalibration()
+                    rec.copyCalibration = calibration
+                    if !calibration.selectsLongCopy(rec.tokens) {
+                        proposal = Array(matched.prefix(depth))
+                    }
+                }
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
                     proposal: proposal)
