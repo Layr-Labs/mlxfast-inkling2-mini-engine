@@ -248,6 +248,7 @@ enum Inkling2NVFP4Scales5 {
         Memory.clearCache()
         if builtCount > 0 {
             Inkling2MoEPrefill.warm(model)
+            Inkling2PrefillGEMM.warmGate3(model)
         }
         if logEnabled {
             let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
