@@ -626,9 +626,11 @@ extension Inkling2Kernels {
     nonisolated(unsafe) static var expertMxfp8MultiPairOpt: Int = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_MXFP8_OPT", default: 2)
     /// Threadgroup size for zero-TG-memory planned grouped MoE GEMVs
-    /// (`DARKBLOOM_INKLING2_MOE_GROUP_TG`, per-proj `_UP_TG`/`_DN_TG`: 32 (default), 64, 128).
+    /// (`DARKBLOOM_INKLING2_MOE_GROUP_TG`, per-proj `_UP_TG`/`_DN_TG`: 32, 64, 128;
+    /// `_UP_TG` defaults to 64 when `DARKBLOOM_INKLING2_D7_4 != 0`, else 32).
     nonisolated(unsafe) static var expertGroupUpThreads: Int = {
-        let raw = expertGroupKnob("DARKBLOOM_INKLING2_MOE_GROUP_TG", default: 32)
+        let d74 = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
+        let raw = expertGroupKnob("DARKBLOOM_INKLING2_MOE_GROUP_TG", default: d74 ? 64 : 32)
         let val = expertGroupKnob("DARKBLOOM_INKLING2_MOE_UP_TG", default: raw)
         return [32, 64, 128].contains(val) ? val : 32
     }()

@@ -41,19 +41,42 @@ enum Inkling2PrefillOpt {
 
     private static let d71Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_1"] != "0"
+    private static let d74Enabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
     static let regNaxOpt: Int = envInt(
         "DARKBLOOM_INKLING2_PREFILL_REGNAX_OPT", default: d71Enabled ? 3 : 0)
     static let ctrlOpt: Int = envInt(
         "DARKBLOOM_INKLING2_PREFILL_CTRL_OPT", default: d71Enabled ? 1 : 0)
-    /// `DARKBLOOM_INKLING2_MOE_PREFILL_OPT` bitmask (default `18` = `PLAN_CONTIG | MX_BK64` when `D7_1 != 0`, else `0`):
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_OPT` bitmask (default `18` = `PLAN_CONTIG | MX_BK64` when `D7_4 != 0`, else `0`):
     /// - `1`: `INLINE_RAW` (single-loop inline raw fallback, fixes outlined-lambda `alloca 57->22` spill).
     /// - `2`: `PLAN_CONTIG` (4-tier expert-contiguous LPT `ADAPT=2` + interleaved `flag=1/2` `nt=4*xblk+{0,1}/{2,3}`).
     /// - `4`: `PLAN_HYBRID32` (expert-contiguous LPT `ADAPT=3`: `>48 -> 2x2`, `33..48 -> lockstep 1x4 32+(1..16)`).
     /// - `8`: `CB5_RANK` (5-bit E4M3 rank-codebook NVFP4 scale packing, `D<=64`, `tg_sc[64]` BF16 LUT, `DIRECT_RANK` for `D<=32`).
     /// - `16`: `MX_BK64` (`BK=64` NAX loop for `regNaxMXFP8` over unchanged `584 u4` chunks).
     /// - `32`: `ACT_ALU` (bypass 512 KiB `activationFactors` L2-thrashing LUT, exact `0-ULP` ALU SwiGLU).
-    static let moePrefillOpt: Int = envInt(
-        "DARKBLOOM_INKLING2_MOE_PREFILL_OPT", default: d71Enabled ? 18 : 0)
+    static let moePrefillOpt: Int = envInt("DARKBLOOM_INKLING2_MOE_PREFILL_OPT", default: 18)
+    /// `DARKBLOOM_INKLING2_MOE_GATHER_REG` (default `2` when `D7_4 != 0`, else `0` = baseline `runGatherX`):
+    /// - `1`: zero-`tgX` register-direct indexed gather (`BK=32` NAX `aCT+wCT`) on NVFP4 & MXFP8 `UP` (skips `runGatherX`).
+    /// - `2`: zero-`tgX` register-direct indexed gather (`BK=16` NAX `aCT+wCT`, lower GPR pressure) on NVFP4 & MXFP8 `UP`.
+    /// - `3`: zero-`tgX` register-direct indexed gather (`BK=32`) on NVFP4 `UP` only (keeps `runGatherX` + `BK=64` on MXFP8).
+    /// - `4`: zero-`tgX` register-direct indexed gather (`BK=16`) on NVFP4 `UP` only (keeps `runGatherX` + `BK=64` on MXFP8).
+    static let moeGatherReg: Int = envInt("DARKBLOOM_INKLING2_MOE_GATHER_REG", default: d74Enabled ? 2 : 0)
+    /// `DARKBLOOM_INKLING2_MOE_DOWN_BK` (default `316` when `D7_4 != 0`, else `0` = baseline `BK=64` `tX0` on `DOWN`):
+    /// - `16` / `32`: contiguous `aCT+wCT` `BK=16` / `BK=32` on NVFP4 & MXFP8 `DOWN` (`lambdas=0`, `other_allocas=0`).
+    /// - `116` / `132`: `tX0.slice<16|32>+wCT` on NVFP4 & MXFP8 `DOWN` (`0` `aCT`/`ao` regs, `-24/-16` GPRs vs `BK=64`).
+    /// - `216` / `232`: `tX0.slice<16|32>+wCT` on NVFP4 `DOWN` only (keeps `MX_BK64` on MXFP8 `DOWN`).
+    /// - `316`: contiguous `aCT+wCT` `BK=16` on NVFP4 `DOWN` only (keeps `MX_BK64` on MXFP8 `DOWN`).
+    static let moeDownBK: Int = envInt("DARKBLOOM_INKLING2_MOE_DOWN_BK", default: d74Enabled ? 316 : 0)
+    /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT` (default `1` when `D7_4 != 0`, else `0`):
+    /// - `1`: mid-`r` deferred weight prefetch + split `s01`/`s23` shuffle (`-6..-8` live GPRs in `GATHER_BK > 0`).
+    /// - `2`: `TIGHT=1` + dual-`16x32x16` (`aCT16` shared across `cT0`/`cT1` for `M0=32`, `-10..-12` live GPRs in `BK=16` `aCT`).
+    static let moeBK16Tight: Int = envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT", default: d74Enabled ? 1 : 0)
+    static let moeUpGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: d74Enabled ? 1 : 0) != 0
+    static let moeDownGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY", default: 1) != 0
+    /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `0` = baseline 1-TG 1024t `planKernel`):
+    /// - `1`: 1-TG 512t (16-SG) privatized histogram + register-cached `uint4` + zero-atomic Phase-3 scatter (`planFastKernel`).
+    /// - `2`: router-epilogue per-TG histogram (`Inkling2ExactFP32`) + multi-TG zero-atomic parallel scatter (`planParKernel`).
+    static let moePlanPar: Int = envInt("DARKBLOOM_INKLING2_MOE_PLAN_PAR", default: 0)
 }
 
 enum Inkling2MoEPrefill {
@@ -379,6 +402,7 @@ enum Inkling2MoEPrefill {
         let presorted: Bool
         let indices: MLXArray
         let weights: MLXArray
+        let routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
         if let routed = Inkling2ExactFP32.routePrefill(
             moe.router, flat, sortAscending: Inkling2Diagnostics.routerIndices == nil)
         {
@@ -391,7 +415,8 @@ enum Inkling2MoEPrefill {
         Inkling2Diagnostics.section?("router", [indices, weights])
         return experts(
             flat, indices: indices, weights: weights, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, presorted: presorted
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, presorted: presorted,
+            routerHist: routerHist
         ).reshaped(shape)
     }
 
@@ -424,6 +449,7 @@ enum Inkling2MoEPrefill {
         let presorted: Bool
         let indices: MLXArray
         let weights: MLXArray
+        let routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
         if let routed = Inkling2ExactFP32.routePrefill(
             moe.router, flat, sortAscending: Inkling2Diagnostics.routerIndices == nil)
         {
@@ -438,7 +464,7 @@ enum Inkling2MoEPrefill {
         let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32)).reshaped(pairs)
         let (projected, invOrder) = expertsProjected(
             flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile)
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, routerHist: routerHist)
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
@@ -504,7 +530,8 @@ enum Inkling2MoEPrefill {
     /// expert order plus `invOrder` mapping token-pair index `i` -> sorted row `slot`.
     static func expertsProjected(
         _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
-        gateCap: Float, upCap: Float, tile: Tile
+        gateCap: Float, upCap: Float, tile: Tile,
+        routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
     ) -> (projected: MLXArray, invOrder: MLXArray) {
         let rows = x.dim(0)
         let pairs = rows * topK
@@ -516,7 +543,8 @@ enum Inkling2MoEPrefill {
         {
             return expertsProjectedRegNax(
                 x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-                upPack: upPack, dnPack: dnPack, gateCap: gateCap, upCap: upCap)
+                upPack: upPack, dnPack: dnPack, gateCap: gateCap, upCap: upCap,
+                routerHist: routerHist)
         }
         let maximumTiles = pairs / tile.rows + min(experts, pairs)
         let downTile: Tile = {
@@ -531,18 +559,9 @@ enum Inkling2MoEPrefill {
             return tile
         }()
 
-        let plan = launches.launch(
-            Key(
-                kind: 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
-                tile: Tile(rows: tile.rows, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
-            )
-        ) {
-            planKernel.prepare(
-                template: [("E", experts), ("BM", tile.rows), ("ADAPT", 0)],
-                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-                outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
-                outputDTypes: [.int32, .int32, .int32])
-        }([flatIndices])
+        let plan = runPlan(
+            flatIndices: flatIndices, rows: rows, pairs: pairs, experts: experts, topK: topK,
+            bm: tile.rows, adaptMode: 0, maximumTiles: maximumTiles, routerHist: routerHist)
         Inkling2Diagnostics.section?("moe-sort", plan)
 
         func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
@@ -593,7 +612,8 @@ enum Inkling2MoEPrefill {
     /// The caller checks `covers`.
     static func experts(
         _ x: MLXArray, indices: MLXArray, weights: MLXArray, gateUp: Bank, down: Bank,
-        gateCap: Float, upCap: Float, tile: Tile, presorted: Bool = false
+        gateCap: Float, upCap: Float, tile: Tile, presorted: Bool = false,
+        routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
     ) -> MLXArray {
         let (rows, hidden, topK) = (x.dim(0), x.dim(1), indices.dim(1))
         let pairs = rows * topK
@@ -601,7 +621,7 @@ enum Inkling2MoEPrefill {
             .reshaped(pairs)
         let (projected, invOrder) = expertsProjected(
             x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-            gateCap: gateCap, upCap: upCap, tile: tile)
+            gateCap: gateCap, upCap: upCap, tile: tile, routerHist: routerHist)
 
         let tg = min(512, max(32, ((hidden / 8 + 31) / 32) * 32))
         let combine = launches.launch(
@@ -883,6 +903,391 @@ for (int i = tid; i < P; i += nt) {
 const int maxt = (ADAPT > 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
 for (int row = ntiles + tid; row < maxt; row += nt) {
     *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
+}
+"""#)
+
+    /// Single-TG 512t (16-SG) privatized planner (`DARKBLOOM_INKLING2_MOE_PLAN_PAR=1`):
+    /// 16x lower TG atomic contention, single register-cached `uint4` read of `idx`,
+    /// zero Phase-3 atomics, and coalesced `int4` `inv` stores (`49 GPR, 0 B spill`).
+    private static let planFastKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_plan_fast", inputNames: ["idx"],
+        outputNames: ["tiles", "order", "inv"],
+        source: #"""
+constexpr int NT = NSG * 32;
+constexpr int EPL = (E + 31) / 32;
+threadgroup atomic_uint sg_cnt[NSG][E];
+threadgroup ushort sg_base[NSG][E];
+threadgroup int tot_cnt[E];
+threadgroup int exp_base[E];
+threadgroup int ntiles;
+const int tid = int(thread_index_in_threadgroup);
+const int sg = int(simdgroup_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup);
+const int P = int(idx_shape[0]);
+const int P4 = P >> 2;
+for (int i = tid; i < NSG * E; i += NT)
+    atomic_store_explicit(&sg_cnt[i / E][i % E], 0u, memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const device uint4* idx4 = reinterpret_cast<const device uint4*>(idx);
+uint4 ev[MAX_U4];
+uint4 rv[MAX_U4];
+#pragma clang loop unroll(full)
+for (int it = 0; it < MAX_U4; ++it) {
+    const int p4 = it * NT + tid;
+    if (p4 < P4) {
+        const uint4 e = idx4[p4];
+        ev[it] = e;
+        rv[it] = uint4(
+            atomic_fetch_add_explicit(&sg_cnt[sg][e.x], 1u, memory_order_relaxed),
+            atomic_fetch_add_explicit(&sg_cnt[sg][e.y], 1u, memory_order_relaxed),
+            atomic_fetch_add_explicit(&sg_cnt[sg][e.z], 1u, memory_order_relaxed),
+            atomic_fetch_add_explicit(&sg_cnt[sg][e.w], 1u, memory_order_relaxed)
+        );
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (tid < E) {
+    int acc = 0;
+    #pragma clang loop unroll(full)
+    for (int s = 0; s < NSG; ++s) {
+        sg_base[s][tid] = ushort(acc);
+        acc += int(atomic_load_explicit(&sg_cnt[s][tid], memory_order_relaxed));
+    }
+    tot_cnt[tid] = acc;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (sg == 0) {
+    int tot[EPL];
+    int pairs = 0, h_cnt = 0, b_cnt = 0, m_cnt = 0, s_cnt = 0;
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < EPL; ++j) {
+        const int x = lane * EPL + j;
+        const int c = x < E ? tot_cnt[x] : 0;
+        tot[j] = c;
+        pairs += c;
+        if constexpr (ADAPT == 1) {
+            for (int q = 0; q * BM < c; q++) {
+                const int rem = min(BM, c - q * BM);
+                if (rem > 32) b_cnt += 2;
+                else if (rem > 16) m_cnt += 1;
+                else s_cnt += 1;
+            }
+        } else if constexpr (ADAPT >= 2) {
+            if (c > 0) {
+                const int tc = (c + 31) / 32;
+                if (c > 64) h_cnt += tc;
+                else if (c > 32) b_cnt += tc;
+                else if (c > 16) m_cnt += tc;
+                else s_cnt += tc;
+            }
+        } else {
+            b_cnt += (c + BM - 1) / BM;
+        }
+    }
+    int at = simd_prefix_exclusive_sum(pairs);
+    if constexpr (ADAPT == 1) {
+        int ob = simd_prefix_exclusive_sum(b_cnt);
+        const int tot_b = simd_sum(b_cnt);
+        const int tot_m = simd_sum(m_cnt);
+        int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
+        int os = tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+        for (int j = 0; j < EPL; ++j) {
+            const int x = lane * EPL + j;
+            if (x < E) {
+                exp_base[x] = at;
+                for (int q = 0; q * BM < tot[j]; ++q) {
+                    const int rem = min(BM, tot[j] - q * BM);
+                    const int fst = at + q * BM;
+                    if (rem > 32) {
+                        *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
+                        *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
+                        ob += 2;
+                    } else if (rem > 16) {
+                        *reinterpret_cast<device int4*>(tiles + om * 4) = int4(x, fst, rem, 0);
+                        om += 1;
+                    } else {
+                        *reinterpret_cast<device int4*>(tiles + os * 4) = int4(x, fst, rem, 0);
+                        os += 1;
+                    }
+                }
+                at += tot[j];
+            }
+        }
+        if (lane == 31) ntiles = os;
+    } else if constexpr (ADAPT >= 2) {
+        int oh = simd_prefix_exclusive_sum(h_cnt);
+        const int tot_h = simd_sum(h_cnt);
+        int ob = tot_h + simd_prefix_exclusive_sum(b_cnt);
+        const int tot_b = simd_sum(b_cnt);
+        int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
+        const int tot_m = simd_sum(m_cnt);
+        int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+        for (int j = 0; j < EPL; ++j) {
+            const int x = lane * EPL + j;
+            if (x < E) {
+                exp_base[x] = at;
+                const int c = tot[j];
+                if (c > 0) {
+                    int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
+                    for (int q = 0; q * 64 < c; ++q) {
+                        const int rem = min(64, c - q * 64);
+                        const int fst = at + q * 64;
+                        if constexpr (ADAPT == 3) {
+                            if (rem > 48) {
+                                *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
+                                *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
+                                dst += 2;
+                            } else if (rem > 32) {
+                                *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, 32, 0);
+                                *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst + 32, rem - 32, 0);
+                                dst += 2;
+                            } else {
+                                *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                                dst += 1;
+                            }
+                        } else {
+                            if (rem > 32) {
+                                *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
+                                *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
+                                dst += 2;
+                            } else {
+                                *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                                dst += 1;
+                            }
+                        }
+                    }
+                    if (c > 64) oh = dst;
+                    else if (c > 32) ob = dst;
+                    else if (c > 16) om = dst;
+                    else os = dst;
+                }
+                at += c;
+            }
+        }
+        if (lane == 31) ntiles = os;
+    } else {
+        int ob = simd_prefix_exclusive_sum(b_cnt);
+        for (int j = 0; j < EPL; ++j) {
+            const int x = lane * EPL + j;
+            if (x < E) {
+                exp_base[x] = at;
+                for (int q = 0; q * BM < tot[j]; ++q) {
+                    *reinterpret_cast<device int4*>(tiles + ob * 4) =
+                        int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
+                    ob += 1;
+                }
+                at += tot[j];
+            }
+        }
+        if (lane == 31) ntiles = ob;
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+device int4* inv4 = reinterpret_cast<device int4*>(inv);
+#pragma clang loop unroll(full)
+for (int it = 0; it < MAX_U4; ++it) {
+    const int p4 = it * NT + tid;
+    if (p4 < P4) {
+        const uint4 e = ev[it], r = rv[it];
+        const int s0 = exp_base[e.x] + int(sg_base[sg][e.x]) + int(r.x);
+        const int s1 = exp_base[e.y] + int(sg_base[sg][e.y]) + int(r.y);
+        const int s2 = exp_base[e.z] + int(sg_base[sg][e.z]) + int(r.z);
+        const int s3 = exp_base[e.w] + int(sg_base[sg][e.w]) + int(r.w);
+        const int base_i = p4 << 2;
+        order[s0] = base_i + 0;
+        order[s1] = base_i + 1;
+        order[s2] = base_i + 2;
+        order[s3] = base_i + 3;
+        inv4[p4] = int4(s0, s1, s2, s3);
+    }
+}
+const int maxt = (ADAPT > 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
+for (int row = ntiles + tid; row < maxt; row += NT)
+    *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
+"""#)
+
+    /// Multi-TG zero-atomic parallel planner (`DARKBLOOM_INKLING2_MOE_PLAN_PAR=2`):
+    /// consumes router-epilogue `blk_cnt[NB, E]` + `loc_rank[P]` across `NB = (M+15)/16`
+    /// threadgroups (32 cores at M=512, 28 GPR, 0 B spill, 1028 B TG, zero atomics).
+    private static let planParKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_plan_par", inputNames: ["idx", "blk_cnt", "loc_rank"],
+        outputNames: ["tiles", "order", "inv"],
+        source: #"""
+constexpr int NT = E;
+constexpr int EPL = (E + 31) / 32;
+threadgroup int tot_cnt[E];
+threadgroup int my_base[E];
+threadgroup int ntiles;
+const int b = int(threadgroup_position_in_grid.x);
+const int NB = int(blk_cnt_shape[0]);
+const int tid = int(thread_index_in_threadgroup);
+const int sg = int(simdgroup_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup);
+const int P = int(idx_shape[0]);
+
+int pre = 0, tot_e = 0;
+for (int k = 0; k < NB; ++k) {
+    const int c = int(blk_cnt[k * E + tid]);
+    if (k < b) pre += c;
+    tot_e += c;
+}
+tot_cnt[tid] = tot_e;
+my_base[tid] = pre;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (sg == 0) {
+    int tot[EPL];
+    int pairs = 0, h_cnt = 0, b_cnt = 0, m_cnt = 0, s_cnt = 0;
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < EPL; ++j) {
+        const int x = lane * EPL + j;
+        const int c = x < E ? tot_cnt[x] : 0;
+        tot[j] = c;
+        pairs += c;
+        if (b == 0) {
+            if constexpr (ADAPT == 1) {
+                for (int q = 0; q * BM < c; ++q) {
+                    const int rem = min(BM, c - q * BM);
+                    if (rem > 32) b_cnt += 2;
+                    else if (rem > 16) m_cnt += 1;
+                    else s_cnt += 1;
+                }
+            } else if constexpr (ADAPT >= 2) {
+                if (c > 0) {
+                    const int tc = (c + 31) / 32;
+                    if (c > 64) h_cnt += tc;
+                    else if (c > 32) b_cnt += tc;
+                    else if (c > 16) m_cnt += tc;
+                    else s_cnt += tc;
+                }
+            } else {
+                b_cnt += (c + BM - 1) / BM;
+            }
+        }
+    }
+    int at = simd_prefix_exclusive_sum(pairs);
+    if (b == 0) {
+        if constexpr (ADAPT == 1) {
+            int ob = simd_prefix_exclusive_sum(b_cnt);
+            const int tot_b = simd_sum(b_cnt);
+            const int tot_m = simd_sum(m_cnt);
+            int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
+            int os = tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+            for (int j = 0; j < EPL; ++j) {
+                const int x = lane * EPL + j;
+                if (x < E) {
+                    my_base[x] += at;
+                    for (int q = 0; q * BM < tot[j]; ++q) {
+                        const int rem = min(BM, tot[j] - q * BM);
+                        const int fst = at + q * BM;
+                        if (rem > 32) {
+                            *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
+                            *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
+                            ob += 2;
+                        } else if (rem > 16) {
+                            *reinterpret_cast<device int4*>(tiles + om * 4) = int4(x, fst, rem, 0);
+                            om += 1;
+                        } else {
+                            *reinterpret_cast<device int4*>(tiles + os * 4) = int4(x, fst, rem, 0);
+                            os += 1;
+                        }
+                    }
+                    at += tot[j];
+                }
+            }
+            if (lane == 31) ntiles = os;
+        } else if constexpr (ADAPT >= 2) {
+            int oh = simd_prefix_exclusive_sum(h_cnt);
+            const int tot_h = simd_sum(h_cnt);
+            int ob = tot_h + simd_prefix_exclusive_sum(b_cnt);
+            const int tot_b = simd_sum(b_cnt);
+            int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
+            const int tot_m = simd_sum(m_cnt);
+            int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+            for (int j = 0; j < EPL; ++j) {
+                const int x = lane * EPL + j;
+                if (x < E) {
+                    my_base[x] += at;
+                    const int c = tot[j];
+                    if (c > 0) {
+                        int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
+                        for (int q = 0; q * 64 < c; ++q) {
+                            const int rem = min(64, c - q * 64);
+                            const int fst = at + q * 64;
+                            if constexpr (ADAPT == 3) {
+                                if (rem > 48) {
+                                    *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
+                                    *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
+                                    dst += 2;
+                                } else if (rem > 32) {
+                                    *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, 32, 0);
+                                    *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst + 32, rem - 32, 0);
+                                    dst += 2;
+                                } else {
+                                    *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                                    dst += 1;
+                                }
+                            } else {
+                                if (rem > 32) {
+                                    *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
+                                    *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
+                                    dst += 2;
+                                } else {
+                                    *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                                    dst += 1;
+                                }
+                            }
+                        }
+                        if (c > 64) oh = dst;
+                        else if (c > 32) ob = dst;
+                        else if (c > 16) om = dst;
+                        else os = dst;
+                    }
+                    at += c;
+                }
+            }
+            if (lane == 31) ntiles = os;
+        } else {
+            int ob = simd_prefix_exclusive_sum(b_cnt);
+            for (int j = 0; j < EPL; ++j) {
+                const int x = lane * EPL + j;
+                if (x < E) {
+                    my_base[x] += at;
+                    for (int q = 0; q * BM < tot[j]; ++q) {
+                        *reinterpret_cast<device int4*>(tiles + ob * 4) =
+                            int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
+                        ob += 1;
+                    }
+                    at += tot[j];
+                }
+            }
+            if (lane == 31) ntiles = ob;
+        }
+    } else {
+        for (int j = 0; j < EPL; ++j) {
+            const int x = lane * EPL + j;
+            if (x < E) { my_base[x] += at; at += tot[j]; }
+        }
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const int p0 = b * (16 * TOPK);
+const int p1 = min(P, p0 + 16 * TOPK);
+for (int i = p0 + tid; i < p1; i += NT) {
+    const uint e = idx[i];
+    const int slot = my_base[e] + int(loc_rank[i]);
+    order[slot] = i;
+    inv[i] = slot;
+}
+if (b == 0) {
+    const int maxt = (ADAPT > 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
+    for (int row = ntiles + tid; row < maxt; row += NT)
+        *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
 }
 """#)
 
@@ -2163,23 +2568,41 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[s.topK * 4], [s.topK], [s.topK]],
                 outputDTypes: [.int32, .int32, .int32])
-            let xS = runGatherX(dummyX, order: pl[1], pairs: s.topK, topK: s.topK)
+            if Inkling2PrefillOpt.moePlanPar == 1, s.up.0.experts <= 128, s.up.0.experts % 32 == 0, s.topK % 4 == 0 {
+                let pf = runPlan(
+                    flatIndices: dummyIdx, rows: 1, pairs: s.topK, experts: s.up.0.experts,
+                    topK: s.topK, bm: 64, adaptMode: adaptMode, maximumTiles: s.topK, routerHist: nil)
+                eval(pf[0])
+            } else if Inkling2PrefillOpt.moePlanPar == 2, s.up.0.experts >= 32, s.up.0.experts <= 256, s.up.0.experts % 32 == 0 {
+                let dBc = MLXArray.zeros([1, s.up.0.experts], dtype: .uint8)
+                let dLr = MLXArray.zeros([1, s.topK], dtype: .uint8)
+                let pp = runPlan(
+                    flatIndices: dummyIdx, rows: 1, pairs: s.topK, experts: s.up.0.experts,
+                    topK: s.topK, bm: 64, adaptMode: adaptMode, maximumTiles: s.topK,
+                    routerHist: (dBc, dLr))
+                eval(pp[0])
+            }
+            let upGatherBK = gatherRegBK(for: s.up.0)
+            let dnSpec = downBKSpec(for: s.dn.0)
+            let upIn = upGatherBK > 0 ? dummyX : runGatherX(dummyX, order: pl[1], pairs: s.topK, topK: s.topK)
             let mid = MLXArray.zeros([s.topK + (s.topK < 32 ? 32 : 0), s.dn.0.inputs], dtype: .bfloat16)
-            eval(xS)
+            eval(upIn, pl[1])
             for v in variants {
                 let af = (v & 1) != 0
                 let rc = (v & 2) != 0
                 let dr = (v & 4) != 0
                 for useTbl in [true, false] {
                     eval(runRegNaxOne(
-                        xS, tiles: pl[0], bank: s.up.0, pack: s.up.1, topK: s.topK,
+                        upIn, tiles: pl[0], order: pl[1], bank: s.up.0, pack: s.up.1, topK: s.topK,
                         pairs: s.topK, maxTiles: s.topK, up: true, table: useTbl,
+                        gatherBK: upGatherBK, useACT: upGatherBK > 0,
                         allFitOverride: af, rankCBOverride: rc, directRankOverride: dr,
                         caps: useTbl ? actTable : capsRaw))
                 }
                 eval(runRegNaxOne(
-                    mid, tiles: pl[0], bank: s.dn.0, pack: s.dn.1, topK: s.topK,
+                    mid, tiles: pl[0], order: pl[1], bank: s.dn.0, pack: s.dn.1, topK: s.topK,
                     pairs: s.topK, maxTiles: s.topK, up: false, table: false,
+                    gatherBK: dnSpec.bk, useACT: dnSpec.useACT,
                     allFitOverride: af, rankCBOverride: rc, directRankOverride: dr, caps: capsRaw))
             }
         }
@@ -2306,7 +2729,82 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     }
 
     private static func regNaxConfig(up: Bool) -> (lmode: Int, sgN: Int, gridXY: Bool) {
-        regNaxMode == 0 ? (1, 2, !up) : (0, up ? 4 : 2, !up)
+        let baseGrid = up ? Inkling2PrefillOpt.moeUpGridXY : Inkling2PrefillOpt.moeDownGridXY
+        return regNaxMode == 0 ? (1, 2, baseGrid) : (0, up ? 4 : 2, baseGrid)
+    }
+
+    private static func gatherRegBK(for bank: Bank) -> Int {
+        switch Inkling2PrefillOpt.moeGatherReg {
+        case 1: return 32
+        case 2: return 16
+        case 3: return bank.format == .nvfp4 ? 32 : 0
+        case 4: return bank.format == .nvfp4 ? 16 : 0
+        default: return 0
+        }
+    }
+
+    private static func downBKSpec(for bank: Bank) -> (bk: Int, useACT: Bool) {
+        switch Inkling2PrefillOpt.moeDownBK {
+        case 16: return (16, true)
+        case 32: return (32, true)
+        case 116: return (16, false)
+        case 132: return (32, false)
+        case 216: return bank.format == .nvfp4 ? (16, false) : (0, false)
+        case 232: return bank.format == .nvfp4 ? (32, false) : (0, false)
+        case 316: return bank.format == .nvfp4 ? (16, true) : (0, false)
+        default: return (0, false)
+        }
+    }
+
+    private static func runPlan(
+        flatIndices: MLXArray, rows: Int, pairs: Int, experts: Int, topK: Int,
+        bm: Int, adaptMode: Int, maximumTiles: Int,
+        routerHist: (blkCnt: MLXArray, locRank: MLXArray)?
+    ) -> [MLXArray] {
+        let parMode = Inkling2PrefillOpt.moePlanPar
+        let baseTile = Tile(rows: bm, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
+        if parMode == 2, let hist = routerHist,
+            experts >= 32, experts <= 256, experts % 32 == 0,
+            hist.blkCnt.dim(0) == (rows + 15) / 16, hist.blkCnt.dim(1) == experts
+        {
+            let nb = hist.blkCnt.dim(0)
+            let flatRank = hist.locRank.reshaped(pairs)
+            return launches.launch(
+                Key(kind: 500 + adaptMode, format: nb, n: maximumTiles, k: 0,
+                    experts: experts, topK: topK, rows: rows, tile: baseTile)
+            ) {
+                planParKernel.prepare(
+                    template: [("E", experts), ("BM", bm), ("ADAPT", adaptMode), ("TOPK", topK)],
+                    grid: (nb * experts, 1, 1), threadGroup: (experts, 1, 1),
+                    outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
+                    outputDTypes: [.int32, .int32, .int32])
+            }([flatIndices, hist.blkCnt, flatRank])
+        }
+        if parMode >= 1, pairs > 0, pairs % 4 == 0, pairs <= 8192, experts <= 128, experts % 32 == 0 {
+            let nsg = 16
+            let nt = nsg * 32
+            let maxU4 = max(1, (pairs + nt * 4 - 1) / (nt * 4))
+            return launches.launch(
+                Key(kind: 400 + adaptMode, format: maxU4, n: maximumTiles, k: 0,
+                    experts: experts, topK: topK, rows: rows, tile: baseTile)
+            ) {
+                planFastKernel.prepare(
+                    template: [("E", experts), ("BM", bm), ("ADAPT", adaptMode), ("NSG", nsg), ("MAX_U4", maxU4)],
+                    grid: (nt, 1, 1), threadGroup: (nt, 1, 1),
+                    outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
+                    outputDTypes: [.int32, .int32, .int32])
+            }([flatIndices])
+        }
+        return launches.launch(
+            Key(kind: adaptMode == 0 ? 0 : (adaptMode == 1 ? 26 : (26 + adaptMode)),
+                format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows, tile: baseTile)
+        ) {
+            planKernel.prepare(
+                template: [("E", experts), ("BM", bm), ("ADAPT", adaptMode)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
+                outputDTypes: [.int32, .int32, .int32])
+        }([flatIndices])
     }
 
     private static func runGatherX(_ x: MLXArray, order: MLXArray, pairs: Int, topK: Int) -> MLXArray {
@@ -2324,8 +2822,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     }
 
     private static func runRegNaxOne(
-        _ input: MLXArray, tiles: MLXArray, bank: Bank, pack: RegNaxBank,
+        _ input: MLXArray, tiles: MLXArray, order: MLXArray, bank: Bank, pack: RegNaxBank,
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
+        gatherBK: Int = 0, useACT: Bool = false,
         allFitOverride: Bool? = nil, rankCBOverride: Bool? = nil,
         directRankOverride: Bool? = nil, caps: MLXArray
     ) -> MLXArray {
@@ -2343,15 +2842,24 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let inlineRaw = (opt & 1) != 0
         let rankCB = !isMx && (rankCBOverride ?? (pack.rankLut != nil))
         let directRank = rankCB && (directRankOverride ?? pack.directRank)
-        let mxBK64 = isMx && (opt & 16) != 0 && bank.inputs % 64 == 0 && bank.inputs % 288 == 0
+        let effGatherBK = (gatherBK == 16 || gatherBK == 32) ? gatherBK : 0
+        let effUseACT = effGatherBK > 0 && (up || useACT)
+        let rawTight = max(0, min(2, Inkling2PrefillOpt.moeBK16Tight))
+        let effTight = effGatherBK > 0
+            ? ((rawTight == 2 && (effGatherBK != 16 || !effUseACT)) ? 1 : rawTight)
+            : 0
+        let mxBK64 = isMx && effGatherBK == 0 && (opt & 16) != 0 && bank.inputs % 64 == 0 && bank.inputs % 288 == 0
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
             + (cfg.gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
             + (interleave ? 256 : 0) + (inlineRaw ? 512 : 0)
             + (rankCB ? 1024 : 0) + (directRank ? 2048 : 0) + (mxBK64 ? 4096 : 0)
+            + (effGatherBK == 32 ? 8192 : (effGatherBK == 16 ? 16384 : 0))
+            + (effUseACT ? 32768 : 0) + (effTight << 16)
+        let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4,
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
-            tile: Tile(rows: 64, columns: 32, depth: (isMx && !mxBK64) ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0))
+            tile: Tile(rows: 64, columns: 32, depth: tileDepth, rowGroups: 2, columnGroups: effSgN, padding: 0))
         let gx = cfg.gridXY ? (nGroups * effThreads) : (maxTiles * effThreads)
         let gy = cfg.gridXY ? maxTiles : nGroups
         let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
@@ -2360,10 +2868,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 return regNaxMXFP8Kernel.prepare(
                     template: [
                         ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
-                        ("LMODE", effLmode), ("SGN", effSgN),
+                        ("TOPK", topK), ("LMODE", effLmode), ("SGN", effSgN),
                         ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
                         ("INLINE_RAW", inlineRaw), ("BK64", mxBK64),
+                        ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -2372,10 +2881,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 return regNaxNVFP4Kernel.prepare(
                     template: [
                         ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
-                        ("LMODE", effLmode), ("SGN", effSgN),
+                        ("TOPK", topK), ("LMODE", effLmode), ("SGN", effSgN),
                         ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
                         ("INLINE_RAW", inlineRaw), ("RANK_CB", rankCB), ("DIRECT_RANK", directRank),
+                        ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -2383,48 +2893,51 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             }
         }
         return isMx
-            ? launch([input, tiles, pack.chunks, bank.scales ?? constants.bytes, caps])[0]
+            ? launch([input, tiles, order, pack.chunks, bank.scales ?? constants.bytes, caps])[0]
             : launch([
-                input, tiles, pack.chunks, bank.scales ?? constants.bytes,
+                input, tiles, order, pack.chunks, bank.scales ?? constants.bytes,
                 bank.globalScale ?? constants.ones, caps, pack.rankLut ?? constants.bf16Zeros64,
             ])[0]
     }
 
     private static func expertsProjectedRegNax(
         _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
-        upPack: RegNaxBank, dnPack: RegNaxBank, gateCap: Float, upCap: Float
+        upPack: RegNaxBank, dnPack: RegNaxBank, gateCap: Float, upCap: Float,
+        routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
     ) -> (projected: MLXArray, invOrder: MLXArray) {
         let rows = x.dim(0), pairs = rows * topK, experts = gateUp.experts, bm = 64
         let adaptOk = regNaxUsesAdapt && gateUp.outputs % 128 == 0 && down.outputs % 128 == 0
         let adaptMode = adaptOk ? regNaxAdaptMode : 0
         let maximumTiles = adaptMode > 0 ? (pairs / 32 + min(experts, pairs)) : (pairs / bm + min(experts, pairs))
-        let plan = launches.launch(
-            Key(kind: adaptMode == 0 ? 0 : (adaptMode == 1 ? 26 : (26 + adaptMode)),
-                format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
-                tile: Tile(rows: bm, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16))
-        ) {
-            planKernel.prepare(
-                template: [("E", experts), ("BM", bm), ("ADAPT", adaptMode)],
-                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
-                outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
-                outputDTypes: [.int32, .int32, .int32])
-        }([flatIndices])
+        let plan = runPlan(
+            flatIndices: flatIndices, rows: rows, pairs: pairs, experts: experts, topK: topK,
+            bm: bm, adaptMode: adaptMode, maximumTiles: maximumTiles, routerHist: routerHist)
         Inkling2Diagnostics.section?("moe-sort", plan)
 
         let useTable = useActivationFactors && (Inkling2PrefillOpt.moePrefillOpt & 32) == 0
             && pairs >= 1024 && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
         let upCaps = useTable ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap)
-        let xSorted = runGatherX(x, order: plan[1], pairs: pairs, topK: topK)
+        let upGatherBK = gatherRegBK(for: gateUp)
+        let upInput: MLXArray
+        if upGatherBK > 0 {
+            upInput = x
+        } else {
+            let xSorted = runGatherX(x, order: plan[1], pairs: pairs, topK: topK)
+            Inkling2Diagnostics.section?("moe-gather", [xSorted])
+            upInput = xSorted
+        }
         let activated = runRegNaxOne(
-            xSorted, tiles: plan[0], bank: gateUp, pack: upPack,
-            topK: topK, pairs: pairs, maxTiles: maximumTiles, up: true, table: useTable, caps: upCaps)
+            upInput, tiles: plan[0], order: plan[1], bank: gateUp, pack: upPack,
+            topK: topK, pairs: pairs, maxTiles: maximumTiles, up: true, table: useTable,
+            gatherBK: upGatherBK, useACT: upGatherBK > 0, caps: upCaps)
         if Inkling2Diagnostics.section != nil {
             Inkling2Diagnostics.section?("moe-gate-up+act", [pairs < 32 ? activated[0 ..< pairs] : activated])
         }
+        let dnSpec = downBKSpec(for: down)
         let projected = runRegNaxOne(
-            activated, tiles: plan[0], bank: down, pack: dnPack,
+            activated, tiles: plan[0], order: plan[1], bank: down, pack: dnPack,
             topK: topK, pairs: pairs, maxTiles: maximumTiles, up: false, table: false,
-            caps: constants.caps(gateCap, upCap))
+            gatherBK: dnSpec.bk, useACT: dnSpec.useACT, caps: constants.caps(gateCap, upCap))
         Inkling2Diagnostics.section?("moe-down", [projected])
         return (projected, plan[2])
     }
@@ -2586,6 +3099,54 @@ inline void store_ct(
                 *(device vec<bfloat, 4>*)(dst + 16) = o1;
             }
         }
+    }
+}
+
+template <ushort BASE, bool USE_ORDER, typename ACT>
+__attribute__((always_inline))
+inline uint a_group_off(
+    thread const ACT& aCT, const device int* order,
+    uint r_lo, uint r_hi, uint K_dim, uint topk
+) {
+    const auto c = aCT.get_multidimensional_index(BASE);
+    const uint gr = min(r_lo + uint(c[1]), r_hi - 1u);
+    const uint row = USE_ORDER ? (uint(order[gr]) / topk) : gr;
+    return row * K_dim + uint(c[0]);
+}
+
+template <ushort BASE, typename ACT>
+__attribute__((always_inline))
+inline void load_a4(thread ACT& aCT, const device bfloat* xk, uint off) {
+    const vec<bfloat, 4> v = *reinterpret_cast<const device vec<bfloat, 4>*>(xk + off);
+    aCT[BASE + 0u] = v[0];
+    aCT[BASE + 1u] = v[1];
+    aCT[BASE + 2u] = v[2];
+    aCT[BASE + 3u] = v[3];
+}
+
+template <int M0, typename ACT>
+__attribute__((always_inline))
+inline void load_act_bk32(
+    thread ACT& aCT, const device bfloat* xk,
+    uint o0, uint o1, uint o2, uint o3, uint o4, uint o5, uint o6, uint o7
+) {
+    load_a4<0u>(aCT, xk, o0);  load_a4<4u>(aCT, xk, o1);
+    load_a4<8u>(aCT, xk, o2);  load_a4<12u>(aCT, xk, o3);
+    if constexpr (M0 == 32) {
+        load_a4<16u>(aCT, xk, o4); load_a4<20u>(aCT, xk, o5);
+        load_a4<24u>(aCT, xk, o6); load_a4<28u>(aCT, xk, o7);
+    }
+}
+
+template <int M0, typename ACT>
+__attribute__((always_inline))
+inline void load_act_bk16(
+    thread ACT& aCT, const device bfloat* xk,
+    uint o0, uint o1, uint o2, uint o3
+) {
+    load_a4<0u>(aCT, xk, o0); load_a4<4u>(aCT, xk, o1);
+    if constexpr (M0 == 32) {
+        load_a4<8u>(aCT, xk, o2); load_a4<12u>(aCT, xk, o3);
     }
 }
 }  // namespace rnax
@@ -2900,10 +3461,10 @@ for (uint r = 0u; r < 6u; ++r) {
 if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory_order_relaxed);
 """#, header: regNaxPackHeader)
 
-    // Runtime Register-to-NAX cap64 1-dispatch NVFP4-sc5 kernel (ADAPT 1x4/2x2, BK=64, zero-IPF)
+    // Runtime Register-to-NAX cap64 1-dispatch NVFP4-sc5 kernel (ADAPT 1x4/2x2, BK=64 or zero-tgX GATHER_BK=32/16, zero-IPF)
     private static let regNaxNVFP4Kernel = MLXFast.metalKernel(
         name: "inkling2_regnax_nvfp4",
-        inputNames: ["x", "tiles", "chunks", "raw_s", "gs", "caps", "sc_lut"],
+        inputNames: ["x", "tiles", "order", "chunks", "raw_s", "gs", "caps", "sc_lut"],
         outputNames: ["out"],
         source: #"""
 const int item = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
@@ -2912,7 +3473,7 @@ const int expert = tmeta.x;
 if (expert < 0) return;
 
 const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
-if constexpr (FAST_DEQ || INLINE_RAW || RANK_CB) { if (cnt == 0u) return; }
+if constexpr (FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0) { if (cnt == 0u) return; }
 
 constexpr uint NT = uint(2 * SGN * 32);
 threadgroup vec<bfloat, 2> tg_lut[256];
@@ -2924,7 +3485,7 @@ if constexpr (RANK_CB) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-if constexpr (!(FAST_DEQ || INLINE_RAW || RANK_CB)) { if (cnt == 0u) return; }
+if constexpr (!(FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0)) { if (cnt == 0u) return; }
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt, m_off, m_rem;
 if (!rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
@@ -2937,11 +3498,361 @@ const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u), sh_b = k_slot * 2
 constexpr uint N_CHUNKS = uint(K / 384);
 const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
 const float inv = gs[expert] / 2688.0f;
-const uint total_rows = uint(x_shape[0]);
 
-auto run_shape = [&](auto tag_m0) {
+auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     constexpr int M0 = decltype(tag_m0)::value;
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
+    if constexpr (GATHER_BK > 0) {
+        constexpr bool DUAL16 = (TIGHT == 2 && GATHER_BK == 16 && USE_ACT);
+        constexpr int OP_M = DUAL16 ? 16 : M0;
+        constexpr auto desc0 = rnax::matmul2d_descriptor(
+            OP_M, 32, GATHER_BK, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+        rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
+        auto wCT = op0.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+
+        if constexpr (USE_ACT) {
+            auto aCT = op0.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+            auto cT0 = op0.template get_destination_cooperative_tensor<
+                rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+
+            const uint ao0 = rnax::a_group_off<0u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+            const uint ao1 = rnax::a_group_off<4u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+            uint ao2 = 0u, ao3 = 0u, ao4 = 0u, ao5 = 0u, ao6 = 0u, ao7 = 0u;
+            if constexpr (GATHER_BK == 32) {
+                ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                if constexpr (M0 == 32) {
+                    ao4 = rnax::a_group_off<16u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao5 = rnax::a_group_off<20u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao6 = rnax::a_group_off<24u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao7 = rnax::a_group_off<28u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                }
+            } else if constexpr (DUAL16) {
+                if constexpr (M0 == 32) {
+                    ao2 = rnax::a_group_off<0u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
+                    ao3 = rnax::a_group_off<4u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
+                }
+            } else {
+                if constexpr (M0 == 32) {
+                    ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                }
+            }
+
+            auto run_nv_act = [&](thread auto& cT1_ref) __attribute__((always_inline)) {
+            ulong ch_off = nt_ch_base * 416ul;
+            uint4 sc_cur = chunk_buf[ch_off + lane];
+            uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
+            uint4 w1_cur = chunk_buf[ch_off + 32ul + lane * 2u + 1u];
+
+            for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+                uchar4 b_u4 = uchar4(0u);
+                bool any_raw = false;
+                if constexpr (!DIRECT_RANK) {
+                    const uint bp = ((sc_cur.x >> 30u) << sh_b) | (((sc_cur.y >> 30u) << sh_b) << 8u) |
+                                    (((sc_cur.z >> 30u) << sh_b) << 16u) | (((sc_cur.w >> 30u) << sh_b) << 24u);
+                    uint bases = bp | simd_shuffle_xor(bp, 1u);
+                    bases |= simd_shuffle_xor(bases, 8u);
+                    b_u4 = as_type<uchar4>(bases);
+                    any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+                }
+                #pragma clang loop unroll(disable)
+                for (uint r = 0u; r < 6u; ++r) {
+                    const uint kt = ch * 6u + r;
+                    uchar4 s_u4 = DIRECT_RANK
+                        ? uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u))
+                        : (b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u)));
+                    sc_cur >>= 5u;
+                    uint4 w0 = uint4(0u), w1 = uint4(0u);
+                    if constexpr (TIGHT == 0) {
+                        w0 = w0_cur; w1 = w1_cur;
+                        if (r + 1u < 6u) {
+                            const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
+                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        } else if (ch + 1u < N_CHUNKS) {
+                            const ulong nco = ch_off + 416ul;
+                            sc_cur = chunk_buf[nco + lane];
+                            w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
+                            w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                        }
+                    }
+                    uint2 sc_self;
+                    if constexpr (RANK_CB) {
+                        if constexpr (!ALL_FIT) {
+                            if (__builtin_expect(any_raw, 0)) {
+                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                                vec<bfloat, 4> sf;
+                                if constexpr (UP) {
+                                    const uint g0 = nt * 16u + n_base;
+                                    sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + g0 * 2u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
+                                    sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
+                                    sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + g0 * 2u + 1u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
+                                    sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
+                                } else {
+                                    const uint r0 = nt * 32u + n_base;
+                                    sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
+                                    sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 8u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
+                                    sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 16u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
+                                    sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 24u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
+                                }
+                                sc_self = as_type<uint2>(sf);
+                            } else {
+                                sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
+                            }
+                        } else {
+                            sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
+                        }
+                    } else {
+                        if constexpr (!ALL_FIT) {
+                            if (__builtin_expect(any_raw, 0)) {
+                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                                if constexpr (UP) {
+                                    const uint g0 = nt * 16u + n_base;
+                                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
+                                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
+                                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
+                                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
+                                } else {
+                                    const uint r0 = nt * 32u + n_base;
+                                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
+                                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
+                                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
+                                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+                                }
+                            }
+                        }
+                        sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                    }
+                    const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
+                    const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
+                    const uint2 s01b = simd_shuffle_xor(s01a, 1u);
+                    const uint4 w0_use = (TIGHT == 0) ? w0 : w0_cur;
+                    if constexpr (GATHER_BK == 32) {
+                        rnax::load_act_bk32<M0>(aCT, x + kt * 64u, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0_use.z, w0_use.w, 16u, tg_lut, wCT);
+                        op0.run(aCT, wCT, cT0);
+                    } else if constexpr (DUAL16) {
+                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao0, ao1, 0u, 0u);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                        op0.run(aCT, wCT, cT0);
+                        if constexpr (M0 == 32) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao2, ao3, 0u, 0u);
+                            op0.run(aCT, wCT, cT1_ref);
+                        }
+                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao0, ao1, 0u, 0u);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                        op0.run(aCT, wCT, cT0);
+                        if constexpr (M0 == 32) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao2, ao3, 0u, 0u);
+                            op0.run(aCT, wCT, cT1_ref);
+                        }
+                    } else {
+                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 0u,  ao0, ao1, ao2, ao3);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                        op0.run(aCT, wCT, cT0);
+                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 16u, ao0, ao1, ao2, ao3);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                        op0.run(aCT, wCT, cT0);
+                    }
+                    if constexpr (TIGHT >= 1) {
+                        w1 = w1_cur;
+                        if (r + 1u < 6u) {
+                            const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
+                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        } else if (ch + 1u < N_CHUNKS) {
+                            const ulong nco = ch_off + 416ul;
+                            sc_cur = chunk_buf[nco + lane];
+                            w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
+                            w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                        }
+                    }
+                    const uint2 s23b = simd_shuffle_xor(s23a, 1u);
+                    if constexpr (GATHER_BK == 32) {
+                        rnax::load_act_bk32<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 0u,  tg_lut, wCT);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 16u, tg_lut, wCT);
+                        op0.run(aCT, wCT, cT0);
+                    } else if constexpr (DUAL16) {
+                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao0, ao1, 0u, 0u);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 0u, tg_lut, wCT);
+                        op0.run(aCT, wCT, cT0);
+                        if constexpr (M0 == 32) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao2, ao3, 0u, 0u);
+                            op0.run(aCT, wCT, cT1_ref);
+                        }
+                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao0, ao1, 0u, 0u);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 0u, tg_lut, wCT);
+                        op0.run(aCT, wCT, cT0);
+                        if constexpr (M0 == 32) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao2, ao3, 0u, 0u);
+                            op0.run(aCT, wCT, cT1_ref);
+                        }
+                    } else {
+                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 0u, tg_lut, wCT);
+                        op0.run(aCT, wCT, cT0);
+                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 48u, ao0, ao1, ao2, ao3);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 0u, tg_lut, wCT);
+                        op0.run(aCT, wCT, cT0);
+                    }
+                }
+                ch_off += 416ul;
+            }
+            if constexpr (DUAL16) {
+                rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, 1u, nt, inv, caps, out);
+                if constexpr (M0 == 32) {
+                    rnax::store_ct<UP, TABLE, true, N>(cT1_ref, r_lo + 16u, r_lo, r_hi, 1u, nt, inv, caps, out);
+                }
+            } else {
+                rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+            }
+            };
+            if constexpr (DUAL16 && M0 == 32) {
+                auto cT1 = op0.template get_destination_cooperative_tensor<
+                    rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
+                #pragma clang loop unroll(full)
+                for (ushort i = 0; i < cT1.get_capacity(); ++i) if (cT1.is_valid_element(i)) cT1[i] = 0.0f;
+                run_nv_act(cT1);
+            } else {
+                int dummy_ct1 = 0;
+                run_nv_act(dummy_ct1);
+            }
+        } else {
+            const uint total_rows = uint(x_shape[0]);
+            const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
+            metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
+                const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+                metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
+            auto sX0 = tX0.template slice<GATHER_BK, M0>(0, 0);
+            auto cT0 = op0.template get_destination_cooperative_tensor<
+                rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+
+            ulong ch_off = nt_ch_base * 416ul;
+            uint4 sc_cur = chunk_buf[ch_off + lane];
+            uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
+            uint4 w1_cur = chunk_buf[ch_off + 32ul + lane * 2u + 1u];
+
+            for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+                uchar4 b_u4 = uchar4(0u);
+                bool any_raw = false;
+                if constexpr (!DIRECT_RANK) {
+                    const uint bp = ((sc_cur.x >> 30u) << sh_b) | (((sc_cur.y >> 30u) << sh_b) << 8u) |
+                                    (((sc_cur.z >> 30u) << sh_b) << 16u) | (((sc_cur.w >> 30u) << sh_b) << 24u);
+                    uint bases = bp | simd_shuffle_xor(bp, 1u);
+                    bases |= simd_shuffle_xor(bases, 8u);
+                    b_u4 = as_type<uchar4>(bases);
+                    any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+                }
+                #pragma clang loop unroll(disable)
+                for (uint r = 0u; r < 6u; ++r) {
+                    const uint kt = ch * 6u + r;
+                    uchar4 s_u4 = DIRECT_RANK
+                        ? uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u))
+                        : (b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u)));
+                    sc_cur >>= 5u;
+                    uint4 w0 = uint4(0u), w1 = uint4(0u);
+                    if constexpr (TIGHT == 0) {
+                        w0 = w0_cur; w1 = w1_cur;
+                        if (r + 1u < 6u) {
+                            const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
+                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        } else if (ch + 1u < N_CHUNKS) {
+                            const ulong nco = ch_off + 416ul;
+                            sc_cur = chunk_buf[nco + lane];
+                            w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
+                            w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                        }
+                    }
+                    uint2 sc_self;
+                    if constexpr (RANK_CB) {
+                        if constexpr (!ALL_FIT) {
+                            if (__builtin_expect(any_raw, 0)) {
+                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                                vec<bfloat, 4> sf;
+                                const uint r0 = nt * 32u + n_base;
+                                sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
+                                sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 8u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
+                                sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 16u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
+                                sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 24u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
+                                sc_self = as_type<uint2>(sf);
+                            } else {
+                                sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
+                            }
+                        } else {
+                            sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
+                        }
+                    } else {
+                        if constexpr (!ALL_FIT) {
+                            if (__builtin_expect(any_raw, 0)) {
+                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                                const uint r0 = nt * 32u + n_base;
+                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
+                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
+                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
+                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+                            }
+                        }
+                        sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                    }
+                    const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
+                    const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
+                    const uint2 s01b = simd_shuffle_xor(s01a, 1u);
+                    const uint4 w0_use = (TIGHT == 0) ? w0 : w0_cur;
+                    if constexpr (GATHER_BK == 32) {
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0_use.z, w0_use.w, 16u, tg_lut, wCT);
+                        auto sa0 = tX0.template slice<32, M0>(int(kt * 64u), 0);
+                        op0.run(sa0, wCT, cT0);
+                    } else {
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                        auto sa0 = tX0.template slice<16, M0>(int(kt * 64u + 0u), 0);
+                        op0.run(sa0, wCT, cT0);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                        auto sa1 = tX0.template slice<16, M0>(int(kt * 64u + 16u), 0);
+                        op0.run(sa1, wCT, cT0);
+                    }
+                    if constexpr (TIGHT >= 1) {
+                        w1 = w1_cur;
+                        if (r + 1u < 6u) {
+                            const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
+                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        } else if (ch + 1u < N_CHUNKS) {
+                            const ulong nco = ch_off + 416ul;
+                            sc_cur = chunk_buf[nco + lane];
+                            w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
+                            w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                        }
+                    }
+                    const uint2 s23b = simd_shuffle_xor(s23a, 1u);
+                    if constexpr (GATHER_BK == 32) {
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 0u,  tg_lut, wCT);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 16u, tg_lut, wCT);
+                        auto sa2 = tX0.template slice<32, M0>(int(kt * 64u + 32u), 0);
+                        op0.run(sa2, wCT, cT0);
+                    } else {
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 0u, tg_lut, wCT);
+                        auto sa2 = tX0.template slice<16, M0>(int(kt * 64u + 32u), 0);
+                        op0.run(sa2, wCT, cT0);
+                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 0u, tg_lut, wCT);
+                        auto sa3 = tX0.template slice<16, M0>(int(kt * 64u + 48u), 0);
+                        op0.run(sa3, wCT, cT0);
+                    }
+                }
+                ch_off += 416ul;
+            }
+            rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+        }
+    } else {
+    const uint total_rows = uint(x_shape[0]);
     const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
     metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
         const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
@@ -3164,6 +4075,7 @@ auto run_shape = [&](auto tag_m0) {
         ch_off += 416ul;
     }
     rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+    }
 };
 if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
 else              run_shape(metal::integral_constant<int, 32>{});
@@ -3173,7 +4085,7 @@ else              run_shape(metal::integral_constant<int, 32>{});
     // Runtime Register-to-NAX cap64 1-dispatch MXFP8-UE3 + HW FP8 kernel (0 B TG, 0 barriers, zero-IPF)
     private static let regNaxMXFP8Kernel = MLXFast.metalKernel(
         name: "inkling2_regnax_mxfp8",
-        inputNames: ["x", "tiles", "chunks", "raw_s", "caps"],
+        inputNames: ["x", "tiles", "order", "chunks", "raw_s", "caps"],
         outputNames: ["out"],
         source: #"""
 const int item = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
@@ -3194,12 +4106,286 @@ const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
 const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
 constexpr uint N_CHUNKS = uint(K / 288);
 const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
-const uint total_rows = uint(x_shape[0]);
 
-auto run_shape = [&](auto tag_m0) {
+auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     constexpr int M0 = decltype(tag_m0)::value;
-    constexpr int BK_EFF = BK64 ? 64 : 32;
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
+    if constexpr (GATHER_BK > 0) {
+        constexpr bool DUAL16 = (TIGHT == 2 && GATHER_BK == 16 && USE_ACT);
+        constexpr int OP_M = DUAL16 ? 16 : M0;
+        constexpr auto desc0 = rnax::matmul2d_descriptor(
+            OP_M, 32, GATHER_BK, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+        rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
+        auto wCT = op0.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+
+        if constexpr (USE_ACT) {
+            auto aCT = op0.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+            auto cT0 = op0.template get_destination_cooperative_tensor<
+                rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+
+            const uint ao0 = rnax::a_group_off<0u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+            const uint ao1 = rnax::a_group_off<4u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+            uint ao2 = 0u, ao3 = 0u, ao4 = 0u, ao5 = 0u, ao6 = 0u, ao7 = 0u;
+            if constexpr (GATHER_BK == 32) {
+                ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                if constexpr (M0 == 32) {
+                    ao4 = rnax::a_group_off<16u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao5 = rnax::a_group_off<20u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao6 = rnax::a_group_off<24u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao7 = rnax::a_group_off<28u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                }
+            } else if constexpr (DUAL16) {
+                if constexpr (M0 == 32) {
+                    ao2 = rnax::a_group_off<0u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
+                    ao3 = rnax::a_group_off<4u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
+                }
+            } else {
+                if constexpr (M0 == 32) {
+                    ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                }
+            }
+
+            auto run_mx_act = [&](thread auto& cT1_ref) __attribute__((always_inline)) {
+            ulong ch_off = nt_ch_base * 584ul;
+            uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
+            uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
+            uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+
+            for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+                const uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
+                #pragma clang loop unroll(disable)
+                for (uint r = 0u; r < 9u; ++r) {
+                    const uint kt = ch * 9u + r;
+                    uint e_u8 = sbase + (sc_cur & 7u);
+                    sc_cur >>= 3u;
+                    uint4 w0 = uint4(0u), w1 = uint4(0u);
+                    if constexpr (TIGHT == 0 || GATHER_BK == 32) {
+                        w0 = w0_cur; w1 = w1_cur;
+                        if (r + 1u < 9u) {
+                            const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
+                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        } else if (ch + 1u < N_CHUNKS) {
+                            const ulong nco = ch_off + 584ul;
+                            sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
+                            w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
+                            w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                        }
+                    }
+                    if constexpr (!ALL_FIT) {
+                        if (__builtin_expect(bcode >= 31u, 0)) {
+                            const uint row_idx = UP
+                                ? (((nt * 16u + n_base + ((k_slot & 1u) << 3)) << 1) | (k_slot >> 1))
+                                : (nt * 32u + n_base + (k_slot << 3));
+                            e_u8 = uint(raw_s[(ulong(expert) * ulong(N) + row_idx) * ulong(K >> 5) + kt]);
+                        }
+                    }
+                    const ushort sm = ushort(e_u8 << 7u), sx8 = simd_shuffle_xor(sm, 8u);
+                    const ushort s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
+                    const ushort s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
+                    const bfloat bsc0 = as_type<bfloat>(hi_1 ? s01b : s01a), bsc1 = as_type<bfloat>(hi_1 ? s01a : s01b);
+                    const bfloat bsc2 = as_type<bfloat>(hi_1 ? s23b : s23a), bsc3 = as_type<bfloat>(hi_1 ? s23a : s23b);
+
+                    if constexpr (GATHER_BK == 32) {
+                        rnax::load_act_bk32<M0>(aCT, x + kt * 32u, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
+                        vec<bfloat, 4> l0, h0, l1, h1, l2, h2, l3, h3;
+                        rnax::hw_e4m3x8_bf(w0.xy, l0, h0); l0 *= bsc0; h0 *= bsc0;
+                        rnax::hw_e4m3x8_bf(w0.zw, l1, h1); l1 *= bsc1; h1 *= bsc1;
+                        rnax::hw_e4m3x8_bf(w1.xy, l2, h2); l2 *= bsc2; h2 *= bsc2;
+                        rnax::hw_e4m3x8_bf(w1.zw, l3, h3); l3 *= bsc3; h3 *= bsc3;
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                            wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                        }
+                        op0.run(aCT, wCT, cT0);
+                    } else {
+                        const uint4 w0u = (TIGHT == 0) ? w0 : w0_cur;
+                        const uint4 w1u = (TIGHT == 0) ? w1 : w1_cur;
+                        if constexpr (DUAL16) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 32u, ao0, ao1, 0u, 0u);
+                        } else {
+                            rnax::load_act_bk16<M0>(aCT, x + kt * 32u, ao0, ao1, ao2, ao3);
+                        }
+                        const vec<bfloat, 4> l0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w0u.x)) * bsc0;
+                        const vec<bfloat, 4> l1 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w0u.z)) * bsc1;
+                        const vec<bfloat, 4> l2 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w1u.x)) * bsc2;
+                        const vec<bfloat, 4> l3 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w1u.z)) * bsc3;
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                        }
+                        op0.run(aCT, wCT, cT0);
+                        if constexpr (DUAL16 && M0 == 32) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 32u, ao2, ao3, 0u, 0u);
+                            op0.run(aCT, wCT, cT1_ref);
+                        }
+                        uint4 wh = uint4(w0u.y, w0u.w, w1u.y, w1u.w);
+                        if constexpr (TIGHT >= 1) {
+                            if (r + 1u < 9u) {
+                                const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
+                                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            } else if (ch + 1u < N_CHUNKS) {
+                                const ulong nco = ch_off + 584ul;
+                                sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
+                                w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
+                                w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                            }
+                        }
+                        if constexpr (DUAL16) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 32u + 16u, ao0, ao1, 0u, 0u);
+                        } else {
+                            rnax::load_act_bk16<M0>(aCT, x + kt * 32u + 16u, ao0, ao1, ao2, ao3);
+                        }
+                        const vec<bfloat, 4> h0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.x)) * bsc0;
+                        const vec<bfloat, 4> h1 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.y)) * bsc1;
+                        const vec<bfloat, 4> h2 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.z)) * bsc2;
+                        const vec<bfloat, 4> h3 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.w)) * bsc3;
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            wCT[j] = h0[j]; wCT[4+j] = h1[j]; wCT[8+j] = h2[j]; wCT[12+j] = h3[j];
+                        }
+                        op0.run(aCT, wCT, cT0);
+                        if constexpr (DUAL16 && M0 == 32) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 32u + 16u, ao2, ao3, 0u, 0u);
+                            op0.run(aCT, wCT, cT1_ref);
+                        }
+                    }
+                }
+                ch_off += 584ul;
+            }
+            if constexpr (DUAL16) {
+                rnax::store_ct<UP, TABLE, false, N>(cT0, r_lo, r_lo, r_hi, 1u, nt, 1.0f, caps, out);
+                if constexpr (M0 == 32) {
+                    rnax::store_ct<UP, TABLE, false, N>(cT1_ref, r_lo + 16u, r_lo, r_hi, 1u, nt, 1.0f, caps, out);
+                }
+            } else {
+                rnax::store_ct<UP, TABLE, false, N>(cT0, r_lo, r_lo, r_hi, uint(M0 / 16), nt, 1.0f, caps, out);
+            }
+            };
+            if constexpr (DUAL16 && M0 == 32) {
+                auto cT1 = op0.template get_destination_cooperative_tensor<
+                    rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
+                #pragma clang loop unroll(full)
+                for (ushort i = 0; i < cT1.get_capacity(); ++i) if (cT1.is_valid_element(i)) cT1[i] = 0.0f;
+                run_mx_act(cT1);
+            } else {
+                int dummy_ct1 = 0;
+                run_mx_act(dummy_ct1);
+            }
+        } else {
+            const uint total_rows = uint(x_shape[0]);
+            const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
+            metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
+                const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+                metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
+            auto sX0 = tX0.template slice<GATHER_BK, M0>(0, 0);
+            auto cT0 = op0.template get_destination_cooperative_tensor<
+                rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+
+            ulong ch_off = nt_ch_base * 584ul;
+            uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
+            uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
+            uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+
+            for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+                const uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
+                #pragma clang loop unroll(disable)
+                for (uint r = 0u; r < 9u; ++r) {
+                    const uint kt = ch * 9u + r;
+                    uint e_u8 = sbase + (sc_cur & 7u);
+                    sc_cur >>= 3u;
+                    uint4 w0 = uint4(0u), w1 = uint4(0u);
+                    if constexpr (TIGHT == 0 || GATHER_BK == 32) {
+                        w0 = w0_cur; w1 = w1_cur;
+                        if (r + 1u < 9u) {
+                            const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
+                            w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                            w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                        } else if (ch + 1u < N_CHUNKS) {
+                            const ulong nco = ch_off + 584ul;
+                            sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
+                            w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
+                            w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                        }
+                    }
+                    if constexpr (!ALL_FIT) {
+                        if (__builtin_expect(bcode >= 31u, 0)) {
+                            const uint row_idx = nt * 32u + n_base + (k_slot << 3);
+                            e_u8 = uint(raw_s[(ulong(expert) * ulong(N) + row_idx) * ulong(K >> 5) + kt]);
+                        }
+                    }
+                    const ushort sm = ushort(e_u8 << 7u), sx8 = simd_shuffle_xor(sm, 8u);
+                    const ushort s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
+                    const ushort s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
+                    const bfloat bsc0 = as_type<bfloat>(hi_1 ? s01b : s01a), bsc1 = as_type<bfloat>(hi_1 ? s01a : s01b);
+                    const bfloat bsc2 = as_type<bfloat>(hi_1 ? s23b : s23a), bsc3 = as_type<bfloat>(hi_1 ? s23a : s23b);
+
+                    if constexpr (GATHER_BK == 32) {
+                        vec<bfloat, 4> l0, h0, l1, h1, l2, h2, l3, h3;
+                        rnax::hw_e4m3x8_bf(w0.xy, l0, h0); l0 *= bsc0; h0 *= bsc0;
+                        rnax::hw_e4m3x8_bf(w0.zw, l1, h1); l1 *= bsc1; h1 *= bsc1;
+                        rnax::hw_e4m3x8_bf(w1.xy, l2, h2); l2 *= bsc2; h2 *= bsc2;
+                        rnax::hw_e4m3x8_bf(w1.zw, l3, h3); l3 *= bsc3; h3 *= bsc3;
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                            wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                        }
+                        auto sa0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
+                        op0.run(sa0, wCT, cT0);
+                    } else {
+                        const uint4 w0u = (TIGHT == 0) ? w0 : w0_cur;
+                        const uint4 w1u = (TIGHT == 0) ? w1 : w1_cur;
+                        const vec<bfloat, 4> l0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w0u.x)) * bsc0;
+                        const vec<bfloat, 4> l1 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w0u.z)) * bsc1;
+                        const vec<bfloat, 4> l2 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w1u.x)) * bsc2;
+                        const vec<bfloat, 4> l3 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w1u.z)) * bsc3;
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                        }
+                        auto sa0 = tX0.template slice<16, M0>(int(kt * 32u), 0);
+                        op0.run(sa0, wCT, cT0);
+                        uint4 wh = uint4(w0u.y, w0u.w, w1u.y, w1u.w);
+                        if constexpr (TIGHT >= 1) {
+                            if (r + 1u < 9u) {
+                                const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
+                                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                            } else if (ch + 1u < N_CHUNKS) {
+                                const ulong nco = ch_off + 584ul;
+                                sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
+                                w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
+                                w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                            }
+                        }
+                        const vec<bfloat, 4> h0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.x)) * bsc0;
+                        const vec<bfloat, 4> h1 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.y)) * bsc1;
+                        const vec<bfloat, 4> h2 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.z)) * bsc2;
+                        const vec<bfloat, 4> h3 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.w)) * bsc3;
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            wCT[j] = h0[j]; wCT[4+j] = h1[j]; wCT[8+j] = h2[j]; wCT[12+j] = h3[j];
+                        }
+                        auto sa1 = tX0.template slice<16, M0>(int(kt * 32u + 16u), 0);
+                        op0.run(sa1, wCT, cT0);
+                    }
+                }
+                ch_off += 584ul;
+            }
+            rnax::store_ct<UP, TABLE, false, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, 1.0f, caps, out);
+        }
+    } else {
+    const uint total_rows = uint(x_shape[0]);
+    constexpr int BK_EFF = BK64 ? 64 : 32;
     const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
     metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
         const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
@@ -3427,6 +4613,7 @@ auto run_shape = [&](auto tag_m0) {
         }
     }
     rnax::store_ct<UP, TABLE, false, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, 1.0f, caps, out);
+    }
 };
 if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
 else              run_shape(metal::integral_constant<int, 32>{});
