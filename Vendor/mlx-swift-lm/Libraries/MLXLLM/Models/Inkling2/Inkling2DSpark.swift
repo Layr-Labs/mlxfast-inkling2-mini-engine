@@ -2964,17 +2964,14 @@ public final class Inkling2DSparkModel: Module {
         if constexpr (GATE_STEP > 0) {
             if (previousRowCount[b] <= GATE_STEP || previousProbability[b] < rowSkipParams[GATE_STEP + 1]) {
                 if (tid == 0u) {
-                    const float prevP = previousProbability[b];
-                    const float p1Gate = rowSkipParams_shape[0] > 12 ? rowSkipParams[12] : 0.0f;
-                    const bool lowP1 = (p1Gate > 0.0f && prevP < p1Gate);
-                    const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
-                    const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
+                    const float sibMinP = rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f;
+                    const float sibUpT = min(rowSkipParams[2], rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]);
                     const int sibTok = sibIn[0];
                     const float sibP2 = as_type<float>(sibIn[1]);
                     if (STEP == 1 && APPEND_PREV == 1 && previousRowCount[b] >= 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= max(sibMinP, sibUpT)) {
                         token[2u * b] = prev0[b];
                         token[2u * b + 1u] = sibTok;
-                        probability[b] = prevP;
+                        probability[b] = previousProbability[b];
                         rowCount[b] = 3;
                         sibOut[0] = 1; sibOut[1] = 0;
                     } else {
@@ -2982,7 +2979,7 @@ public final class Inkling2DSparkModel: Module {
                         else if constexpr (APPEND_PREV == 1) { token[2u * b] = prev0[b]; token[2u * b + 1u] = 0; }
                         else if constexpr (APPEND_PREV == 2) { token[3u * b] = prev0[b]; token[3u * b + 1u] = prev1[b]; token[3u * b + 2u] = 0; }
                         else { token[4u * b] = prev0[b]; token[4u * b + 1u] = prev1[b]; token[4u * b + 2u] = prev2[b]; token[4u * b + 3u] = 0; }
-                        probability[b] = prevP;
+                        probability[b] = previousProbability[b];
                         rowCount[b] = previousRowCount[b];
                         sibOut[0] = 0; sibOut[1] = 0;
                     }
@@ -2994,58 +2991,39 @@ public final class Inkling2DSparkModel: Module {
         let rowSkipBlock16 = rowSkip ? """
                 const float top = dspark_unpack_val(gk);
                 const float cap = rowSkipParams[0];
-                const float p1Gate = rowSkipParams_shape[0] > 12 ? rowSkipParams[12] : 0.0f;
-                const float alpha = rowSkipParams_shape[0] > 9 ? rowSkipParams[9] : 0.0f;
-                const float prevP = (STEP == 0) ? 1.0f : previousProbability[b];
-                const bool step1Low = (STEP > 0 && p1Gate > 0.0f && prevP < p1Gate);
                 const float cappedTop = cap > 0.0f ? metal::precise::tanh(top / cap) * cap : top;
-                const bool validCand = (lane < uint(K_LIM) && isfinite(sc));
-                const float cappedSc = validCand ? (cap > 0.0f ? metal::precise::tanh(sc / cap) * cap : sc) : INFINITY;
-                float effInvT = step1Low ? 0.8f : 1.0f;
-                float mass = validCand ? metal::precise::exp((cappedSc - cappedTop) * effInvT) : 0.0f;
+                const float cappedSc = (lane < uint(K_LIM) && isfinite(sc)) ? (cap > 0.0f ? metal::precise::tanh(sc / cap) * cap : sc) : INFINITY;
+                float mass = (lane < uint(K_LIM) && isfinite(sc)) ? metal::precise::exp(cappedSc - cappedTop) : 0.0f;
                 mass = simd_sum(mass);
                 const float minSc = simd_min(cappedSc);
-                bool lowP1 = step1Low;
-                if constexpr (STEP == 0) {
-                    if (p1Gate > 0.0f) {
-                        float m0 = mass;
-                        if (alpha > 0.0f && isfinite(minSc)) m0 += alpha * metal::precise::exp(minSc - cappedTop);
-                        const float pRaw = isfinite(top) && m0 >= 1.0f ? min(1.0f, 1.0f / m0) : 1.0f;
-                        if (simd_broadcast(uint(pRaw < p1Gate), 0) != 0u) {
-                            lowP1 = true;
-                            effInvT = 0.8f;
-                            mass = simd_sum(validCand ? metal::precise::exp((cappedSc - cappedTop) * 0.8f) : 0.0f);
-                        }
-                    }
-                }
-                ulong gk2 = (STEP == 0 && validCand && tk != gi) ? dspark_pack_cand(sc, tk) : 0ul;
+                ulong gk2 = (STEP == 0 && lane < uint(K_LIM) && tk != gi) ? dspark_pack_cand(sc, tk) : 0ul;
                 if constexpr (STEP == 0) {
                     #pragma unroll
                     for (ushort d = 8; d > 0; d >>= 1) gk2 = max(gk2, dspark_shuf_u64(gk2, d));
                 }
                 if (lane == 0u) {
-                    if (alpha > 0.0f && isfinite(minSc)) mass += alpha * metal::precise::exp((minSc - cappedTop) * effInvT);
+                    const float alpha = rowSkipParams_shape[0] > 9 ? rowSkipParams[9] : 0.0f;
+                    if (alpha > 0.0f && isfinite(minSc)) mass += alpha * metal::precise::exp(minSc - cappedTop);
                     const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
-                    const float cumP = prevP * p;
+                    const float cumP = (STEP == 0 ? 1.0f : previousProbability[b]) * p;
                     const int prevRows = (STEP == 0) ? 1 : previousRowCount[b];
                     probability[b] = cumP;
                     if constexpr (STEP == 0) {
                         const uint gi2 = dspark_unpack_idx(gk2);
                         const float sc2 = dspark_unpack_val(gk2);
                         const float c2 = (gi2 != 0xFFFFFFFFu && isfinite(sc2)) ? (cap > 0.0f ? metal::precise::tanh(sc2 / cap) * cap : sc2) : -INFINITY;
-                        const float p2 = (gi2 != 0xFFFFFFFFu && isfinite(top) && mass >= 1.0f) ? min(1.0f, metal::precise::exp((c2 - cappedTop) * effInvT) / mass) : 0.0f;
+                        const float p2 = (gi2 != 0xFFFFFFFFu && isfinite(top) && mass >= 1.0f) ? min(1.0f, metal::precise::exp(c2 - cappedTop) / mass) : 0.0f;
                         sibOut[0] = (gi2 != 0xFFFFFFFFu) ? int(gi2) : -1;
                         sibOut[1] = as_type<int>(p2);
                         rowCount[b] = (prevRows == 1 && cumP >= rowSkipParams[1] && p >= rowSkipParams[5]) ? 2 : prevRows;
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
-                        const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
-                        const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
-                        const float forkBias = lowP1 ? 1.25f : 1.0f;
+                        const float sibMinP = rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f;
+                        const float sibUpT = min(rowSkipParams[2], rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]);
                         const int sibTok = sibIn[0];
                         const float sibP2 = as_type<float>(sibIn[1]);
                         const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
                         const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
-                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
+                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 > cumP) {
                             token[2u * b + 1u] = sibTok;
                             rowCount[b] = 3;
                             sibOut[0] = 1; sibOut[1] = 0;
@@ -3062,19 +3040,14 @@ public final class Inkling2DSparkModel: Module {
         let rowSkipBlockGen = rowSkip ? """
                 const float top = dspark_unpack_val(gk);
                 const float cap = rowSkipParams[0];
-                const float p1Gate = rowSkipParams_shape[0] > 12 ? rowSkipParams[12] : 0.0f;
-                const float alpha = rowSkipParams_shape[0] > 9 ? rowSkipParams[9] : 0.0f;
-                const float prevP = (STEP == 0) ? 1.0f : previousProbability[b];
-                const bool step1Low = (STEP > 0 && p1Gate > 0.0f && prevP < p1Gate);
                 const float cappedTop = cap > 0.0f ? metal::precise::tanh(top / cap) * cap : top;
-                float effInvT = step1Low ? 0.8f : 1.0f;
                 float mass = 0.0f, minSc = INFINITY;
                 ulong gk2 = 0ul;
                 for (int k = int(lane); k < K_LIM; k += 32) {
                     const float raw = smScore[k];
                     if (isfinite(raw)) {
                         const float value = cap > 0.0f ? metal::precise::tanh(raw / cap) * cap : raw;
-                        mass += metal::precise::exp((value - cappedTop) * effInvT);
+                        mass += metal::precise::exp(value - cappedTop);
                         minSc = min(minSc, value);
                         if constexpr (STEP == 0) {
                             if (candTok[k] != gi) gk2 = max(gk2, dspark_pack_cand(raw, candTok[k]));
@@ -3083,52 +3056,33 @@ public final class Inkling2DSparkModel: Module {
                 }
                 mass = simd_sum(mass);
                 minSc = simd_min(minSc);
-                bool lowP1 = step1Low;
                 if constexpr (STEP == 0) {
-                    if (p1Gate > 0.0f) {
-                        float m0 = mass;
-                        if (alpha > 0.0f && isfinite(minSc)) m0 += alpha * metal::precise::exp(minSc - cappedTop);
-                        const float pRaw = isfinite(top) && m0 >= 1.0f ? min(1.0f, 1.0f / m0) : 1.0f;
-                        if (simd_broadcast(uint(pRaw < p1Gate), 0) != 0u) {
-                            lowP1 = true;
-                            effInvT = 0.8f;
-                            float mLow = 0.0f;
-                            for (int k = int(lane); k < K_LIM; k += 32) {
-                                const float raw = smScore[k];
-                                if (isfinite(raw)) {
-                                    const float value = cap > 0.0f ? metal::precise::tanh(raw / cap) * cap : raw;
-                                    mLow += metal::precise::exp((value - cappedTop) * 0.8f);
-                                }
-                            }
-                            mass = simd_sum(mLow);
-                        }
-                    }
                     #pragma unroll
                     for (ushort d = 16; d > 0; d >>= 1) gk2 = max(gk2, dspark_shuf_u64(gk2, d));
                 }
                 if (lane == 0u) {
-                    if (alpha > 0.0f && isfinite(minSc)) mass += alpha * metal::precise::exp((minSc - cappedTop) * effInvT);
+                    const float alpha = rowSkipParams_shape[0] > 9 ? rowSkipParams[9] : 0.0f;
+                    if (alpha > 0.0f && isfinite(minSc)) mass += alpha * metal::precise::exp(minSc - cappedTop);
                     const float p = isfinite(top) && mass >= 1.0f ? min(1.0f, 1.0f / mass) : 1.0f;
-                    const float cumP = prevP * p;
+                    const float cumP = (STEP == 0 ? 1.0f : previousProbability[b]) * p;
                     const int prevRows = (STEP == 0) ? 1 : previousRowCount[b];
                     probability[b] = cumP;
                     if constexpr (STEP == 0) {
                         const uint gi2 = dspark_unpack_idx(gk2);
                         const float sc2 = dspark_unpack_val(gk2);
                         const float c2 = (gi2 != 0xFFFFFFFFu && isfinite(sc2)) ? (cap > 0.0f ? metal::precise::tanh(sc2 / cap) * cap : sc2) : -INFINITY;
-                        const float p2 = (gi2 != 0xFFFFFFFFu && isfinite(top) && mass >= 1.0f) ? min(1.0f, metal::precise::exp((c2 - cappedTop) * effInvT) / mass) : 0.0f;
+                        const float p2 = (gi2 != 0xFFFFFFFFu && isfinite(top) && mass >= 1.0f) ? min(1.0f, metal::precise::exp(c2 - cappedTop) / mass) : 0.0f;
                         sibOut[0] = (gi2 != 0xFFFFFFFFu) ? int(gi2) : -1;
                         sibOut[1] = as_type<int>(p2);
                         rowCount[b] = (prevRows == 1 && cumP >= rowSkipParams[1] && p >= rowSkipParams[5]) ? 2 : prevRows;
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
-                        const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
-                        const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
-                        const float forkBias = lowP1 ? 1.25f : 1.0f;
+                        const float sibMinP = rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f;
+                        const float sibUpT = min(rowSkipParams[2], rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]);
                         const int sibTok = sibIn[0];
                         const float sibP2 = as_type<float>(sibIn[1]);
                         const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
                         const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
-                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
+                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 > cumP) {
                             token[2u * b + 1u] = sibTok;
                             rowCount[b] = 3;
                             sibOut[0] = 1; sibOut[1] = 0;

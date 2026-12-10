@@ -847,7 +847,7 @@ extension EngineLoopV2 {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE"],
             let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
             (0 ... 2).contains(v)
-        else { return 0 }
+        else { return 1 }
         return v
     }()
     @TaskLocal public static var mtpLookupAgreeOverride: Int? = nil
@@ -1474,20 +1474,34 @@ extension EngineLoopV2 {
     /// Metal pipelines for `rows = baseDepth + 1` and `rows = EXTEND_K + 1` once per process
     /// before timed decode begins so neither extended lookup rounds nor base-depth rounds can
     /// trigger cold Metal JIT inside timed decode. Zero overhead (`0 ms`) when `EXTEND_K == 0`.
+    ///
+    /// `DARKBLOOM_INKLING2_WARM_VERIFY` (default ON; "0"/"off"/"false"/"no" disables) also warms
+    /// the base-depth verify forward when `EXTEND_K == 0`. The engine is built inside the untimed
+    /// `free_decode_begin`, but the timed decode window of a fresh worker otherwise pays first-use
+    /// Metal pipeline creation for ~50 distinct kernel specializations (about 4-10 ms of GPU idle
+    /// while the host builds the first rounds). The router workspace alternates slot 0/1 per
+    /// launch and the slot is a kernel template argument, so every width is warmed twice.
+    static let mtpWarmVerifyEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_VERIFY"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     func warmExtendKVerifyWidthIfNeeded() {
         let extK = Self.mtpLookupExtendK
-        guard extK > 0, Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
+        let lookupWarm =
+            extK > 0 && Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled
+        guard lookupWarm || Self.mtpWarmVerifyEnabled,
             nativeShutdownState == nil,
             let mtp, mtp.drafter is any CBv2MTPExternalDraftBypassing
         else { return }
         let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
-        guard extK > baseDepth, baseDepth > 0,
+        guard baseDepth > 0, !lookupWarm || extK > baseDepth,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
             recurrentModel.supportsCapturedVerifyWindow,
             let recSpec = recurrentModel.recurrentStateSpec
         else { return }
         let targetID = mtp.model.mtpTargetIdentity ?? ObjectIdentifier(mtp.model)
-        let depthsToWarm = [baseDepth, extK].filter { depth in
+        let depthsToWarm = (lookupWarm ? [baseDepth, extK] : [baseDepth]).filter { depth in
             let warmKey = "\(targetID):\(depth)"
             return Self.mtpExtendKWarmLock.withLock {
                 Self.mtpExtendKWarmed.insert(warmKey).inserted
@@ -1496,6 +1510,7 @@ extension EngineLoopV2 {
         guard !depthsToWarm.isEmpty else { return }
         var warmedPacketKernel = false
         for depth in depthsToWarm {
+          for _ in 0 ..< 2 {
             let width = depth + 1
             guard let seqState = try? backend.makeSequenceState(
                 layerKinds: layerKinds, promptLength: width, maxLength: width + 16)
@@ -1555,6 +1570,12 @@ extension EngineLoopV2 {
                     outputShapes: [[sibTot]], outputDTypes: [.int32])[0]
                 targets.append(pkt)
                 targets.append(sibPkt)
+                let rlPkt = cbv2MTPRowLimitedPacketKernel(
+                    [d0, t0, f0, Self.mtpLookupRowLimit],
+                    grid: (tot, 1, 1), threadGroup: (min(tot, 256), 1, 1),
+                    outputShapes: [[tot]], outputDTypes: [.int32])[0]
+                targets.append(rlPkt)
+                targets.append(MLXArray([Int32(0), Int32(1), Int32(2)]).asType(.float32))
                 warmedPacketKernel = true
             }
             if let limits = (model as? any CBv2DecodeCommandBufferLimitsProviding)?
@@ -1577,6 +1598,7 @@ extension EngineLoopV2 {
             _ = cacheProvider.layerCaches(rowStates: [])
             eagerCompositionStale = true
             backend.release(seqState)
+          }
         }
         Memory.clearCache()
     }
