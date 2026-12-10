@@ -5,6 +5,7 @@
 //     mode 4 (K=2304): [E, N/4, 32] uint32 (32 B/row, 2 cache lines/warp, per-row base in bits 27..30).
 //     mode 5 (K=1152): [E, N/4, 32] uint16 (16 B/row, 1 cache line/warp, per-row base in bits 12..15 of sub 4,5).
 // All codecs are 100% lossless, GPU bit-exact verified (mismatches == 0), with sentinel raw fallback.
+import Cmlx
 import Foundation
 import MLX
 
@@ -12,9 +13,10 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
     let experts: Int
     let outputs: Int
     let inputs: Int
-    let mode: Int          // 1/3 = NVFP4 5-bit (K=2304/1152), 4/5 = MXFP8 3-bit (K=2304/1152)
-    let packed: MLXArray   // uint32 (modes 1, 3, 4) or uint16 (mode 5)
+    let mode: Int          // 1/2/3 = NVFP4 (K=2304/1152), 4/5 = MXFP8 3-bit (K=2304/1152)
+    let packed: MLXArray   // uint32 (modes 1, 2, 3, 4) or uint16 (mode 5)
     let allFit: Bool       // true when 0 rows overflowed to raw fallback (verified on GPU)
+    var isMxfp8: Bool { mode == 4 || mode == 5 }
 
     init(
         experts: Int, outputs: Int, inputs: Int, mode: Int, packed: MLXArray, allFit: Bool = false
@@ -43,22 +45,31 @@ enum Inkling2NVFP4Scales5 {
     }()
 
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var banks: [ObjectIdentifier: (MLXArray, Inkling2NVFP4Scales5Bank?)] = [:]
+    // Keyed by Cmlx constant cache identity with sharingArray() descriptor retention (ABA-proof across Module.update).
+    nonisolated(unsafe) private static var banks: [UInt: (MLXArray, Inkling2NVFP4Scales5Bank?)] = [:]
+
+    private static func cacheIdentity(_ a: MLXArray) -> UInt? {
+        var identity: UInt = 0
+        var canCache = false
+        guard _mlx_array_constant_cache_identity(&identity, &canCache, a.ctx) == 0, canCache else {
+            return nil
+        }
+        return identity
+    }
 
     static func lookup(_ scales: MLXArray) -> Inkling2NVFP4Scales5Bank? {
-        guard enabled || mxSc3Enabled else { return nil }
-        let id = ObjectIdentifier(scales)
+        guard enabled || mxSc3Enabled, let id = cacheIdentity(scales) else { return nil }
         guard let bank = lock.withLock({ banks[id]?.1 }) else { return nil }
-        return (bank.mode >= 4 ? mxSc3Enabled : enabled) ? bank : nil
+        return (bank.isMxfp8 ? mxSc3Enabled : enabled) ? bank : nil
     }
 
     static func lookupNVFP4(_ scales: MLXArray, k: Int? = nil) -> Inkling2NVFP4Scales5Bank? {
-        guard enabled, let bank = lookup(scales), bank.mode >= 1 && bank.mode <= 3 else { return nil }
+        guard enabled, let bank = lookup(scales), !bank.isMxfp8 else { return nil }
         return (k == nil || bank.inputs == k) ? bank : nil
     }
 
     static func lookupMXFP8(_ scales: MLXArray, k: Int? = nil) -> Inkling2NVFP4Scales5Bank? {
-        guard mxSc3Enabled, let bank = lookup(scales), bank.mode >= 4 else { return nil }
+        guard mxSc3Enabled, let bank = lookup(scales), bank.isMxfp8 else { return nil }
         return (k == nil || bank.inputs == k) ? bank : nil
     }
 
@@ -86,11 +97,10 @@ enum Inkling2NVFP4Scales5 {
     static func warm(
         scales sc: MLXArray, k: Int, format: Inkling2ExpertFormat = .nvfp4
     ) -> Inkling2NVFP4Scales5Bank? {
-        guard (format == .mxfp8 ? mxSc3Enabled : enabled) else { return nil }
-        let id = ObjectIdentifier(sc)
+        guard (format == .mxfp8 ? mxSc3Enabled : enabled), let id = cacheIdentity(sc) else { return nil }
         if let hit = lock.withLock({ banks[id] }) { return hit.1 }
         let built = encodeAndVerify(sc, k: k, format: format)
-        lock.withLock { if banks[id] == nil { banks[id] = (sc, built) } }
+        lock.withLock { if banks[id] == nil { banks[id] = (sc.sharingArray(), built) } }
         return built
     }
 
@@ -107,11 +117,11 @@ enum Inkling2NVFP4Scales5 {
                     (q.format == .nvfp4 && enabled) || (q.format == .mxfp8 && mxSc3Enabled)
                 else { continue }
                 let sc = q.scales
-                let id = ObjectIdentifier(sc)
+                guard let id = cacheIdentity(sc) else { continue }
                 if lock.withLock({ banks[id] != nil }) { continue }
                 let built = encodeAndVerify(sc, k: q.inputDimensions, format: q.format)
                 lock.withLock {
-                    if banks[id] == nil { banks[id] = (sc, built) }
+                    if banks[id] == nil { banks[id] = (sc.sharingArray(), built) }
                 }
                 if let built {
                     builtCount += 1
@@ -131,6 +141,10 @@ enum Inkling2NVFP4Scales5 {
             }
         }
         Memory.clearCache()
+        Inkling2PrefillGEMM.warmGate3(model)
+        if Inkling2NVFP4DownTile.enabled {
+            Inkling2NVFP4DownTile.warm(model)
+        }
         if builtCount > 0 {
             Inkling2MoEPrefill.warm(model)
         }
@@ -581,5 +595,170 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
                 experts: e, outputs: n, inputs: k, mode: 3, packed: packed, allFit: st3[1] == 0)
         }
         return nil
+    }
+}
+
+/// Zero-padding 4-row warp-coalesced NVFP4 `down` expert weight tile (`K = 1152`, `576 u32` / warp tile = 18 x 128 B).
+/// Eliminates the 4.5-cacheline half-line split on odd rows (`nl = 1, 3`) for 100% lossless 0-ULP warp reads.
+final class Inkling2NVFP4DownTileBank: @unchecked Sendable {
+    let experts: Int
+    let outputs: Int
+    let inputs: Int
+    let tiled: MLXArray  // [E, N/4, 576] uint32 (144 uint4 = 2304 B per 4-row warp tile)
+
+    init(experts: Int, outputs: Int, inputs: Int, tiled: MLXArray) {
+        self.experts = experts
+        self.outputs = outputs
+        self.inputs = inputs
+        self.tiled = tiled
+    }
+}
+
+enum Inkling2NVFP4DownTile {
+    static let enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_WTILE_DOWN"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    private static let lock = NSLock()
+    // Keyed by Cmlx constant cache identity so in-place descriptor swaps (Module.update) cannot alias stale tiles.
+    nonisolated(unsafe) private static var banks: [UInt: (MLXArray, Inkling2NVFP4DownTileBank?)] = [:]
+
+    private static func cacheIdentity(_ w: MLXArray) -> UInt? {
+        var identity: UInt = 0
+        var canCache = false
+        guard _mlx_array_constant_cache_identity(&identity, &canCache, w.ctx) == 0, canCache else {
+            return nil
+        }
+        return identity
+    }
+
+    static func lookup(_ weight: MLXArray, format: Inkling2ExpertFormat, k: Int) -> Inkling2NVFP4DownTileBank? {
+        guard enabled, format == .nvfp4, k == 1152, let id = cacheIdentity(weight) else { return nil }
+        return lock.withLock { banks[id]?.1 }
+    }
+
+    @discardableResult
+    static func warm(weight w: MLXArray, k: Int, format: Inkling2ExpertFormat = .nvfp4) -> Inkling2NVFP4DownTileBank? {
+        guard enabled, format == .nvfp4, k == 1152, let id = cacheIdentity(w) else { return nil }
+        if let hit = lock.withLock({ banks[id] }) { return hit.1 }
+        let built = encodeAndVerify(w, k: k)
+        lock.withLock { if banks[id] == nil { banks[id] = (w.sharingArray(), built) } }
+        return built
+    }
+
+    static func warm(_ model: Inkling2Model) {
+        guard enabled else { return }
+        let logEnabled = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NVFP4_SC5_LOG"] == "1"
+        let maxLayers = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_WTILE_DOWN_LAYERS"] ?? "") ?? Int.max
+        let t0 = logEnabled ? CFAbsoluteTimeGetCurrent() : 0
+        var builtCount = 0
+        var totalBytes = 0
+        for (li, layer) in model.model.layers.enumerated() {
+            if builtCount >= maxLayers { break }
+            guard let q = layer.mlp.experts.down as? Inkling2QuantizedExpertBank,
+                q.format == .nvfp4, q.inputDimensions == 1152,
+                let id = cacheIdentity(q.weight)
+            else { continue }
+            if lock.withLock({ banks[id] != nil }) { continue }
+            let built = encodeAndVerify(q.weight, k: q.inputDimensions)
+            lock.withLock { if banks[id] == nil { banks[id] = (q.weight.sharingArray(), built) } }
+            if let built {
+                builtCount += 1
+                totalBytes += built.tiled.nbytes
+                if (builtCount & 3) == 0 { Memory.clearCache() }
+            } else if logEnabled {
+                let msg = "[ExpertWTile] L\(li) down FAILED\n"
+                FileHandle.standardError.write(Data(msg.utf8))
+            }
+        }
+        Memory.clearCache()
+        if logEnabled {
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            let msg = String(format: "[ExpertWTile] warmed %d down banks %.1f MB in %.1f ms\n",
+                builtCount, Double(totalBytes) / 1e6, ms)
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+    }
+
+    private static let encodeKernel = MLXFast.metalKernel(
+        name: "inkling2_nvfp4_down_wtile_encode",
+        inputNames: ["w", "prm"],
+        outputNames: ["tiled"],
+        source: """
+            const uint E = prm[0], N = prm[1];
+            const uint totalWarps = E * (N >> 2);
+            const uint gtid = thread_position_in_grid.x;
+            const uint warpIdx = gtid >> 5;
+            const uint lane32 = gtid & 31u;
+            if (warpIdx >= totalWarps) return;
+            const uint tilesPerE = N >> 2;
+            const uint e = warpIdx / tilesPerE;
+            const uint rInTile = lane32 >> 3;
+            const uint sub = lane32 & 7u;
+            const uint row = (warpIdx % tilesPerE) * 4u + rInTile;
+            const device uint4* srow = ((const device uint4*)w) + (size_t(e) * N + row) * 36u;
+            device uint4* dst = ((device uint4*)tiled) + size_t(warpIdx) * 144u;
+            #pragma unroll
+            for (uint it = 0u; it < 4u; it++) {
+                dst[it * 32u + lane32] = srow[sub + it * 8u];
+            }
+            if (sub < 4u) {
+                dst[128u + (rInTile << 2) + sub] = srow[sub + 32u];
+            }
+            """)
+
+    private static let verifyKernel = MLXFast.metalKernel(
+        name: "inkling2_nvfp4_down_wtile_verify",
+        inputNames: ["tiled", "w", "prm"],
+        outputNames: ["mismatches"],
+        source: """
+            const uint E = prm[0], N = prm[1];
+            const uint totalWarps = E * (N >> 2);
+            const uint gtid = thread_position_in_grid.x;
+            const uint warpIdx = gtid >> 5;
+            const uint lane32 = gtid & 31u;
+            if (warpIdx >= totalWarps) return;
+            const uint tilesPerE = N >> 2;
+            const uint e = warpIdx / tilesPerE;
+            const uint rInTile = lane32 >> 3;
+            const uint sub = lane32 & 7u;
+            const uint row = (warpIdx % tilesPerE) * 4u + rInTile;
+            const device uint4* srow = ((const device uint4*)w) + (size_t(e) * N + row) * 36u;
+            const device uint4* src = ((const device uint4*)tiled) + size_t(warpIdx) * 144u;
+            uint bad = 0u;
+            #pragma unroll
+            for (uint it = 0u; it < 4u; it++) {
+                const uint4 a = src[it * 32u + lane32];
+                const uint4 b = srow[sub + it * 8u];
+                if (a.x != b.x || a.y != b.y || a.z != b.z || a.w != b.w) bad++;
+            }
+            if (sub < 4u) {
+                const uint4 a = src[128u + (rInTile << 2) + sub];
+                const uint4 b = srow[sub + 32u];
+                if (a.x != b.x || a.y != b.y || a.z != b.z || a.w != b.w) bad++;
+            }
+            if (bad != 0u) {
+                atomic_fetch_add_explicit((device atomic_uint*)mismatches, bad, memory_order_relaxed);
+            }
+            """)
+
+    static func encodeAndVerify(_ w: MLXArray, k: Int) -> Inkling2NVFP4DownTileBank? {
+        guard w.ndim == 3, w.dtype == .uint32, k == 1152 else { return nil }
+        let (e, n, cols) = (w.dim(0), w.dim(1), w.dim(2))
+        guard e >= 8, n % 4 == 0, cols == 144 else { return nil }
+        let prm = MLXArray([UInt32(e), UInt32(n), UInt32(k), 0, 0, 0, 0, 0], [8])
+        let grid = ((e * (n / 4) * 32 + 255) / 256) * 256
+        let tiled = encodeKernel(
+            [w, prm],
+            grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[e, n / 4, 576]], outputDTypes: [.uint32])[0]
+        let mm = verifyKernel(
+            [tiled, w, prm],
+            grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+        eval(tiled, mm)
+        guard mm.asArray(UInt32.self)[0] == 0 else { return nil }
+        return Inkling2NVFP4DownTileBank(experts: e, outputs: n, inputs: k, tiled: tiled)
     }
 }

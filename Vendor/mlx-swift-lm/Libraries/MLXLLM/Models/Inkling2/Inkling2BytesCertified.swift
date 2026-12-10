@@ -64,8 +64,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     public let softcapDecreasingSteps: Int
 
     public static let group = 64
-    /// Exact-stage threadgroups; tiles beyond them loop (grid stride).
-    static let exactThreadgroups = 64
+    /// Exact-stage threadgroups (`DARKBLOOM_INKLING2_EXACT_TG`, default `256`); tiles beyond them loop (grid stride).
+    static let exactThreadgroups: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXACT_TG"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw), v >= 16, v <= 512
+        else { return 256 }
+        return v
+    }()
     /// Stage-2 simdgroups; list rows beyond them loop.
     static let listSimdgroups = 1024
     /// Stage-2 threadgroups of the MMA proxy; list tiles beyond them loop.
@@ -930,7 +936,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             if (mx > atomic_load_explicit(&tauA[tid], memory_order_relaxed)) atomic_fetch_max_explicit(&tauA[tid], mx, memory_order_relaxed);
             if (bp > reinterpret_cast<const device ulong*>(tauBits + 64)[tid]) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);
         }
-        """, header: certifiedHeader, mutableInputs: ["tauBits"])
+        """,
+        header: certifiedHeader,
+        mutableInputs: ["tauBits"])
 
     /// Bounds from a proxy (`V == 1`): all rows (LIST 0) or device list (LIST 1). When
     /// `tauBits_shape[0] == 64` (greedy path), skips `lo` writes, fuses `tau = max(lo)` via
@@ -1780,12 +1788,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private static let certifiedLm16P2: Bool = {
         let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_LM16_P2"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    private static let certifiedBM: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED_BM"],
-            let v = Int(raw), v == 4 || v == 8
-        else { return 8 }
-        return v
     }()
     /// Contiguous `[N/4, K/256, 128]` codes + `[N/4, K/256]` `uint4` scales warp-blocked LM16 layout
     /// (`DARKBLOOM_INKLING2_LM16_WARPBLK=0/1`, default on; set `0` for A/B; 0-ULP).
@@ -3323,7 +3325,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     ) -> MLXArray {
         let r = x.dim(0)
         if bits == 4 && !listed && (1 ... 5).contains(r) && tauBits.dim(0) >= 192 && !Self.censusEnabled {
-            let bm = Self.certifiedBM, tm = 4, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
+            let bm = 8, tm = 4, groups = (rows + tm * bm - 1) / (tm * bm), threads = 32 * bm
             let hasLR = liveRows != nil && r > 1
             let p2 = Self.certifiedLm16P2
             let useWarpBlk = Self.lm16WarpBlkActive && codes === codes4 && scales === scales4
