@@ -12,6 +12,7 @@ import MLX
 enum Inkling2ExpertWeightTiles {
     static let downEnabled = enabled("DOWN", default: true)
     static let upEnabled = enabled("UP", default: false)
+    static let mxDownEnabled = enabled("MX_DOWN", default: true)
 
     private static func enabled(_ projection: String, default fallback: Bool) -> Bool {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_WTILE_" + projection]?.lowercased()
@@ -101,6 +102,71 @@ enum Inkling2ExpertWeightTiles {
             const uint step = s / 8, width = min(8u, uint(SB) - step * 8);
             const uint offset = (row / 4) * (4 * SB) + step * 32 + (row % 4) * width + s % 8;
             if (any(((const device uint4*)raw)[i] != ((const device uint4*)packed)[offset])) {
+                atomic_fetch_or_explicit((device atomic_uint*)errors, 1u, memory_order_relaxed);
+            }
+            """)
+
+    @discardableResult
+    static func warmMx(_ weight: MLXArray) -> MLXArray? {
+        guard Device.defaultDevice().deviceType == .gpu, weight.dtype == .uint32,
+            weight.ndim == 3, weight.dim(0) > 0, weight.dim(1) > 0, weight.dim(1) % 4 == 0,
+            weight.dim(2) > 0, weight.dim(2) % 8 == 0, weight.size / 8 <= Int(Int32.max)
+        else { return nil }
+        let source = weight.sharingArray()
+        guard let id = identity(source) else { return nil }
+        return lock.withLock {
+            entries = entries.filter { key, entry in
+                entry.owner != nil && (entry.owner !== weight || key == id)
+            }
+            if let hit = entries[id] { return hit.packed }
+            let template: [(String, any KernelTemplateArg)] = [
+                ("SB", source.dim(2) / 8), ("COUNT", source.size / 8),
+            ]
+            let grid = (source.size / 8, 1, 1)
+            let packed = packMxKernel(
+                [source], template: template, grid: grid, threadGroup: (256, 1, 1),
+                outputShapes: [source.shape], outputDTypes: [.uint32])[0]
+            let errors = verifyMxKernel(
+                [source, packed], template: template, grid: grid, threadGroup: (256, 1, 1),
+                outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+            guard errors.item(UInt32.self) == 0 else { return nil }
+            entries[id] = Entry(owner: weight, source: source, packed: packed)
+            return packed
+        }
+    }
+
+    // 4-row warp-coalesced 32-byte (2 x uint4) tiling for MXFP8 expert weights (0% padding).
+    private static let packMxKernel = MLXFast.metalKernel(
+        name: "inkling2_expert_wtile_mx_pack", inputNames: ["raw"], outputNames: ["packed"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= COUNT) return;
+            constexpr uint FULL = SB / 8 * 32;
+            const uint tile = i / (4 * SB), offset = i % (4 * SB);
+            uint row = (offset % 32) / 8;
+            uint s = (offset / 32) * 8 + offset % 8;
+            if constexpr (SB % 8 != 0) {
+                if (offset >= FULL) {
+                    row = (offset - FULL) / (SB % 8);
+                    s = SB / 8 * 8 + (offset - FULL) % (SB % 8);
+                }
+            }
+            const size_t src = (size_t(tile * 4 + row) * SB + s) * 2;
+            const size_t dst = size_t(i) * 2;
+            ((device uint4*)packed)[dst] = ((const device uint4*)raw)[src];
+            ((device uint4*)packed)[dst + 1] = ((const device uint4*)raw)[src + 1];
+            """)
+
+    private static let verifyMxKernel = MLXFast.metalKernel(
+        name: "inkling2_expert_wtile_mx_verify", inputNames: ["raw", "packed"], outputNames: ["errors"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= COUNT) return;
+            const uint row = i / SB, s = i % SB;
+            const uint step = s / 8, width = min(8u, uint(SB) - step * 8);
+            const uint offset = (row / 4) * (4 * SB) + step * 32 + (row % 4) * width + s % 8;
+            if (any(((const device uint4*)raw)[size_t(i) * 2] != ((const device uint4*)packed)[size_t(offset) * 2])
+                || any(((const device uint4*)raw)[size_t(i) * 2 + 1] != ((const device uint4*)packed)[size_t(offset) * 2 + 1])) {
                 atomic_fetch_or_explicit((device atomic_uint*)errors, 1u, memory_order_relaxed);
             }
             """)
@@ -210,6 +276,7 @@ enum Inkling2NVFP4Scales5 {
         var totalPack = 0
         let tileUp = Inkling2ExpertWeightTiles.upEnabled
         let tileDown = Inkling2ExpertWeightTiles.downEnabled
+        let tileMxDown = Inkling2ExpertWeightTiles.mxDownEnabled
         for (li, layer) in model.model.layers.enumerated() {
             for (bi, bank) in [layer.mlp.experts.gateUp, layer.mlp.experts.down].enumerated() {
                 guard let q = bank as? Inkling2QuantizedExpertBank,
@@ -217,6 +284,8 @@ enum Inkling2NVFP4Scales5 {
                 else { continue }
                 if q.format == .nvfp4, bi == 0 ? tileUp : tileDown {
                     Inkling2ExpertWeightTiles.warm(q.weight)
+                } else if q.format == .mxfp8, bi == 1, tileMxDown {
+                    Inkling2ExpertWeightTiles.warmMx(q.weight)
                 }
                 let sc = q.scales.sharingArray()
                 guard let id = scaleIdentity(sc) else { continue }
@@ -241,7 +310,7 @@ enum Inkling2NVFP4Scales5 {
                     FileHandle.standardError.write(Data(msg.utf8))
                 }
             }
-            if li % 4 == 3, tileUp || tileDown {
+            if li % 4 == 3, tileUp || tileDown || tileMxDown {
                 Memory.clearCache()
             }
         }
