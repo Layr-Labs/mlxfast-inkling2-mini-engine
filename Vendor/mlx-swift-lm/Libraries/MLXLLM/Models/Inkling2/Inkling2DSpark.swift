@@ -558,6 +558,12 @@ public final class Inkling2DSparkModel: Module {
     /// (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4=0` restores separate add-norm + Q4 prep).
     private static let fuseAddNormQ4 =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4"] != "0"
+    private static let affQ4GateUpNSG: Int = {
+        guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_AFFQ4_NSG"] ?? ""),
+            [1, 2, 4, 8].contains(v)
+        else { return 1 }
+        return v
+    }()
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
@@ -2378,9 +2384,26 @@ public final class Inkling2DSparkModel: Module {
         if (lane < uint(SPLIT_K)) { const size_t sIdx = size_t(qh * uint(SPLIT_K) + lane) * Q_ROWS + tok; m = pMax[sIdx]; l = pSum[sIdx]; }
         const float mMax = simd_max(m), w = (lane < uint(SPLIT_K) && l > 0.0f) ? exp(m - mMax) : 0.0f, lTot = simd_sum(l * w), myW = lTot > 0.0f ? (w / lTot) : 0.0f;
         float4 acc = float4(0.0f);
-        for (int sp = 0; sp < SPLIT_K; sp++) {
-            const float wsp = simd_shuffle(myW, ushort(sp));
-            if (wsp != 0.0f) acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)), float4(wsp), acc);
+        if constexpr ((SPLIT_K & 3) == 0) {
+            for (int sp = 0; sp < SPLIT_K; sp += 4) {
+                const float w0 = simd_shuffle(myW, ushort(sp)), w1 = simd_shuffle(myW, ushort(sp + 1));
+                const float w2 = simd_shuffle(myW, ushort(sp + 2)), w3 = simd_shuffle(myW, ushort(sp + 3));
+                const size_t b0 = (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u;
+                const size_t step = size_t(Q_ROWS) * 128u;
+                const float4 v0 = (w0 != 0.0f) ? *((const device float4*)(pOut + b0)) : float4(0.0f);
+                const float4 v1 = (w1 != 0.0f) ? *((const device float4*)(pOut + b0 + step)) : float4(0.0f);
+                const float4 v2 = (w2 != 0.0f) ? *((const device float4*)(pOut + b0 + 2u * step)) : float4(0.0f);
+                const float4 v3 = (w3 != 0.0f) ? *((const device float4*)(pOut + b0 + 3u * step)) : float4(0.0f);
+                if (w0 != 0.0f) acc = fma(v0, float4(w0), acc);
+                if (w1 != 0.0f) acc = fma(v1, float4(w1), acc);
+                if (w2 != 0.0f) acc = fma(v2, float4(w2), acc);
+                if (w3 != 0.0f) acc = fma(v3, float4(w3), acc);
+            }
+        } else {
+            for (int sp = 0; sp < SPLIT_K; sp++) {
+                const float wsp = simd_shuffle(myW, ushort(sp));
+                if (wsp != 0.0f) acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)), float4(wsp), acc);
+            }
         }
         ((device uint2*)(out + size_t(tok * uint(QH) + qh) * 128u))[lane] = uint2(dspark_pack2(acc.x, acc.y), dspark_pack2(acc.z, acc.w));
         """, header: metalHeader)
@@ -4520,7 +4543,7 @@ public final class Inkling2DSparkModel: Module {
             {
                 p0 = depends(input: p0, dependencies: [touch])
             }
-            let mid = Self.preparedAffQ4(p0, prep[1], gateUp, rows: m, splitK: 1, outputGroups: 8, siluMul: true)
+            let mid = Self.preparedAffQ4(p0, prep[1], gateUp, rows: m, splitK: 1, outputGroups: Self.affQ4GateUpNSG, siluMul: true)
             return (quantizedLinear(mid.reshaped(1, m, gateUp.outFeatures / 2), down), prep[2].reshaped(attended.shape))
         }
         let (h, sum) = addNorm(attended, residual, weight)

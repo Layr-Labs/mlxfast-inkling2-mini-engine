@@ -2482,14 +2482,21 @@ public enum Inkling2BytesProjection {
         }
     }
 
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_STRIDE`: `uint4` stride for `slcTouch` (`8` = 128 B SLC line, `1` = dense).
+    static let slcTouchDefaultStride: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_STRIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return max(1, min(raw.flatMap(Int.init) ?? 8, 16))
+    }()
+
     /// Issues `slcTouchKernel` to stream the first `byteCount` bytes of static `buffer` into SLC
     /// concurrently with the partner kernel after `orderDep`.
     static func slcTouch(
         _ buffer: MLXArray, byteCount: Int, orderDep: MLXArray,
-        tgsOverride: Int? = nil, strideOverride: Int = 1
+        tgsOverride: Int? = nil, strideOverride: Int? = nil
     ) -> MLXArray? {
         guard byteCount > 0 else { return nil }
-        let effStride = max(1, strideOverride)
+        let effStride = max(1, strideOverride ?? slcTouchDefaultStride)
         let nVec4 = min(buffer.nbytes / 16, byteCount / 16) / effStride
         guard nVec4 > 0 else { return nil }
         let tgs = max(1, min(tgsOverride ?? slcTouchTGs, 128))

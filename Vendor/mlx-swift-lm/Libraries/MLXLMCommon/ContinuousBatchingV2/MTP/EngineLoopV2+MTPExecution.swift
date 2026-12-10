@@ -1385,10 +1385,15 @@ extension EngineLoopV2 {
         } else {
             siblingFlag = nil
         }
-        let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
-            try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-                try mtpBuildTargetVerification(
-                    columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+        let draftSeed: MLXArray? =
+            (batch == 1 && k > 0 && draftIDs.ndim == 2 && draftIDs.dtype == .int32 && draftIDs.dim(1) == k)
+            ? draftIDs.reshaped([k]) : nil
+        let target = try CBv2MTPVerifyDraftTokens.$current.withValue(draftSeed.map { .init($0) }) {
+            try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
+                try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+                    try mtpBuildTargetVerification(
+                        columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+                }
             }
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)
@@ -1550,11 +1555,14 @@ extension EngineLoopV2 {
                         temperature: nil, noise: nil)
                 }()
                 let siblingFlag: MLXArray? = (pass == 1 && depth == 2 && supportsSibling) ? sibZero : nil
-                let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
-                    CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-                        CBv2CertifiedTokenRequest.$current.withValue(certified) {
-                            recurrentModel.forwardWithHiddenCaptured(
-                                tokens: tokens, caches: caches, recurrentState: [ev], positionIds: nil)
+                let warmDrafts: MLXArray? = (pass == 1 && depth > 0) ? MLXArray.zeros([depth], dtype: .int32) : nil
+                let output = CBv2MTPVerifyDraftTokens.$current.withValue(warmDrafts.map { .init($0) }) {
+                    CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
+                        CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+                            CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                                recurrentModel.forwardWithHiddenCaptured(
+                                    tokens: tokens, caches: caches, recurrentState: [ev], positionIds: nil)
+                            }
                         }
                     }
                 }

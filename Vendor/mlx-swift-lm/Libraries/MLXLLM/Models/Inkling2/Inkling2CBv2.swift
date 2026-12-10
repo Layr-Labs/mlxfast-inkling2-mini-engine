@@ -124,7 +124,43 @@ enum Inkling2EarlySubmit {
 }
 
 final class Inkling2EngineStepState: Inkling2StepState {
-    struct PackedConvSlot { let conv, key, value, postAttention, postMLP: MLXArray }
+    final class PackedConvSlot {
+        let conv: MLXArray
+        private let ssm: MLXArray?
+        private var kvSplit: (key: MLXArray, value: MLXArray)?
+        private var ssmSplit: (postAttention: MLXArray, postMLP: MLXArray)?
+
+        init(conv: MLXArray, ssm: MLXArray) {
+            self.conv = conv
+            self.ssm = ssm
+        }
+
+        init(conv: MLXArray, key: MLXArray, value: MLXArray, postAttention: MLXArray, postMLP: MLXArray) {
+            self.conv = conv
+            self.ssm = nil
+            self.kvSplit = (key, value)
+            self.ssmSplit = (postAttention, postMLP)
+        }
+
+        private func ensureKV() -> (key: MLXArray, value: MLXArray) {
+            if let kv = kvSplit { return kv }
+            let (k, v) = split(conv, axis: -1)
+            kvSplit = (k, v)
+            return (k, v)
+        }
+
+        private func ensureSSM() -> (postAttention: MLXArray, postMLP: MLXArray) {
+            if let s = ssmSplit { return s }
+            let (pa, pm) = split(ssm!, axis: -1)
+            ssmSplit = (pa, pm)
+            return (pa, pm)
+        }
+
+        var key: MLXArray { ensureKV().key }
+        var value: MLXArray { ensureKV().value }
+        var postAttention: MLXArray { ensureSSM().postAttention }
+        var postMLP: MLXArray { ensureSSM().postMLP }
+    }
     let positions: MLXArray
     let hasCustomPositionIds: Bool
     let caches: [any CBv2AttendingLayerCache]
@@ -230,8 +266,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
             let p = Inkling2Kernels.gatherRowStates(conv: cr, ssm: sr)
             conv = p?[0] ?? concatenated(cr, axis: 0); ssm = p?[1] ?? concatenated(sr, axis: 0)
         }
-        let (ks, vs) = split(conv, axis: -1), (pas, pms) = split(ssm, axis: -1)
-        let res = PackedConvSlot(conv: conv, key: ks, value: vs, postAttention: pas, postMLP: pms)
+        let res = PackedConvSlot(conv: conv, ssm: ssm)
         gatheredSlots[slot] = res
         return res
     }

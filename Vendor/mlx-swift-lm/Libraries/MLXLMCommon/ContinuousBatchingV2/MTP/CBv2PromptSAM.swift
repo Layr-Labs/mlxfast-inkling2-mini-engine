@@ -26,6 +26,15 @@ public enum CBv2MTPSiblingVerifyFlag {
     @TaskLocal public static var current: Value? = nil
 }
 
+/// Device-resident `[K]` int32 draft token IDs for exact lower-bound tau seeding in certified greedy verification.
+public enum CBv2MTPVerifyDraftTokens {
+    public struct Value: @unchecked Sendable {
+        public let array: MLXArray
+        public init(_ array: MLXArray) { self.array = array }
+    }
+    @TaskLocal public static var current: Value? = nil
+}
+
 /// Incremental per-request O(1) 4-gram & 8-gram Recency-Indexed Suffix Matcher.
 /// Lazily indexes 4-gram (`minN < 8`) and 8-gram (`minN >= 8`) endpoints into recency-ordered
 /// linked lists so any `minN >= 4` longest exact suffix match (`minN ... maxN`, tie-broken by

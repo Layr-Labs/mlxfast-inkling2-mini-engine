@@ -44,6 +44,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         else { return 3 }
         return max(0, min(v, 3))
     }()
+    static let naxDraftSeedEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NAX_DRAFT_SEED"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static let naxSlcTouchMB: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_NAX_MB"] ?? "") ?? 4
+        return max(0, min(v, 16))
+    }()
     private struct ShortlistQ4 {
         let list: MLXArray
         let codes4: MLXArray
@@ -81,7 +89,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     public static let group = 64
     /// Exact-stage threadgroups; tiles beyond them loop (grid stride).
-    static let exactThreadgroups = 64
+    static let exactThreadgroups: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXACT_TG"],
+            let v = Int(raw), [32, 64, 128, 256, 512].contains(v)
+        else { return 256 }
+        return v
+    }()
     /// Stage-2 simdgroups; list rows beyond them loop.
     static let listSimdgroups = 1024
     /// Stage-2 threadgroups of the MMA proxy; list tiles beyond them loop.
@@ -3741,8 +3754,9 @@ for (int c=int(tid);c<lr;c+=NT) {
         let r = hidden.dim(0)
         let lr = r > 1 ? liveRows : nil
         if r <= 8, nax4dPack != nil, naxRowScale != nil, naxRnorm4 != nil, naxWBar != nil {
+            let drafts = Self.naxDraftSeedEnabled ? (draftTokens ?? CBv2MTPVerifyDraftTokens.current?.array) : nil
             return greedyNax(
-                hidden, liveRows: lr, draftTokens: nil,
+                hidden, liveRows: lr, draftTokens: drafts,
                 allowL2RAbort: false,
                 siblingFlag: disableL2RFlag ?? CBv2MTPSiblingVerifyFlag.current?.array)
         }
@@ -3810,7 +3824,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let dSmall = (hasDraft && draftsIn.dim(0) < 8) ? 1 : 0
         let useSimt = r <= Self.naxSimtMaxRows, rc = min(r, 3)
         let prepTGs = useSimt ? r : 8
-        let prepSK = hasDraft ? 8 : sk
+        let prepSK = hasDraft ? 4 : sk
         let prep = Self.launchCache.launch(
             LaunchKey(kind: 20, a: r, b: columns, c: rows, d: (prepSK << 4) | (prepTGs << 8) | (hasLR ? 4 : 0) | (hasDraft ? 2 : 0) | dSmall)
         ) {
@@ -3819,7 +3833,15 @@ for (int c=int(tid);c<lr;c+=NT) {
                 grid: (prepTGs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[8, columns], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
         }([hidden, weight, wBar, softcapTable, upperEnvelope, draftsIn, lrIn, disL2R])
-        let xHalf = prep[0], xMeta = prep[1], meta = prep[2]
+        var xHalf = prep[0]
+        let xMeta = prep[1], meta = prep[2]
+        if Self.naxSlcTouchMB > 0, !Inkling2PrefillStep.active, useSimt,
+            let packTouch = Inkling2BytesProjection.slcTouch(
+                pack4d, byteCount: Self.naxSlcTouchMB * 1024 * 1024, orderDep: hidden,
+                tgsOverride: 16, strideOverride: 8)
+        {
+            xHalf = depends(input: xHalf, dependencies: [packTouch])
+        }
         let vPad32 = (rows + 31) & ~31, hi4Stride = (rows + 3) & ~3, numBlks = (vPad32 + 255) / 256
         let s1 = Self.launchCache.launch(
             LaunchKey(kind: 21, a: r, b: columns, c: rows, d: (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
@@ -5017,7 +5039,8 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
         let selection = head.select(
             hidden.reshaped(request.rows, hidden.dim(2)),
             greedy: request.greedy, temperature: request.temperature, noise: request.noise,
-            liveRows: Inkling2CertifiedHead.currentLiveRows?.array ?? CBv2MTPVerificationRowLimit.current?.array)
+            liveRows: Inkling2CertifiedHead.currentLiveRows?.array ?? CBv2MTPVerificationRowLimit.current?.array,
+            draftTokens: CBv2MTPVerifyDraftTokens.current?.array)
         request.fulfill(
             tokens: selection.tokens, nonFinite: selection.nonFinite,
             candidateCounts: selection.candidateCounts)
