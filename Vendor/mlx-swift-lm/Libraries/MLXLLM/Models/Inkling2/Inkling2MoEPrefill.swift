@@ -1869,6 +1869,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let adapt = regNaxUsesAdapt
         func warmSample(_ s: Sample, fits: Set<Bool>) {
             let actTable = constants.activationFactors(s.gCap, s.uCap)
+            _ = canUsePanelInput(bank: s.up.0, pack: s.up.1, topK: s.topK, caps: actTable)
             let capsRaw = constants.caps(s.gCap, s.uCap)
             let dummyX = MLXArray.zeros([1, s.up.0.inputs], dtype: .bfloat16)
             let dummyIdx = MLXArray(Array(0 ..< UInt32(s.topK)), [s.topK])
@@ -1972,11 +1973,80 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         return launch([x, order])[0]
     }
 
+    private static let panelInputEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_REGNAX_PANEL_INPUT"] != "0"
+    private static let panelInputLock = NSLock()
+    nonisolated(unsafe) private static var panelInputChecked: [Key: Bool] = [:]
+
+    private static func canUsePanelInput(bank: Bank, pack: RegNaxBank, topK: Int, caps: MLXArray) -> Bool {
+        guard panelInputEnabled, regNaxUsesAdapt, bank.outputs % 128 == 0,
+            bank.inputs % (bank.format == .mxfp8 ? 192 : 384) == 0, topK > 0 else { return false }
+        let key = Key(kind: 159, format: (bank.format == .nvfp4 ? 0 : 2) + (pack.allFit ? 1 : 0),
+            n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: 0, tile: Tile())
+        if let answer = panelInputLock.withLock({ panelInputChecked[key] }) { return answer }
+        let accepted: Bool
+        do {
+            accepted = try withError { fault in
+                let count = 160, k = bank.inputs
+                let values = (0 ..< count*k).map { i -> Float in
+                    let v = (UInt32(truncatingIfNeeded: i) &* 747796405 &+ 2891336453)
+                    return Float(Int((v >> 16) & 511) - 256) / 128
+                }
+                let x = MLXArray(values, [count, k]).asType(.bfloat16)
+                let pairs = count * topK
+                let order = MLXArray((0 ..< pairs).map { i in
+                    Int32((count - 1 - ((i + i / count) % count)) * topK + i / count)
+                })
+                let sorted = runGatherX(x, order: order, pairs: pairs, topK: topK)
+                // Exercise both register heights, both split descriptors, and an end-padded tile.
+                let descriptors: [Int32] = [
+                    0, 0, 13, 0,  0, 13, 29, 0,
+                    0, 42, 37, 1,  0, 42, 37, 2,
+                    0, 79, 49, 1,  0, 79, 49, 2,
+                    0, Int32(pairs - 13), 13, 0,
+                ]
+                let tileCount = descriptors.count / 4
+                let tiles = MLXArray(descriptors, [tileCount, 4])
+                func run(_ source: MLXArray, _ map: MLXArray?) throws -> MLXArray? {
+                    let out = regNaxOutputs(source, tiles: tiles, bank: bank, pack: pack, topK: topK,
+                        pairs: pairs, maxTiles: tileCount, up: true, table: true, caps: caps, panelOrder: map)
+                    try fault.check()
+                    guard let y = out.first else { return nil }
+                    eval(y)
+                    try fault.check()
+                    return y
+                }
+                guard let stock = try run(sorted, nil) else { return false }
+                let packed = gatherPanels(x, order: order, tiles: tiles, maxTiles: tileCount,
+                    topK: topK, format: bank.format)
+                try fault.check()
+                guard let packedInput = packed.first, let tested = try run(packedInput, order) else { return false }
+                let a = stock.view(dtype: .uint16), b = tested.view(dtype: .uint16)
+                let first = (a[0 ..< 128] .== b[0 ..< 128]).all().item(Bool.self)
+                let last = (a[(pairs-13) ..< pairs] .== b[(pairs-13) ..< pairs]).all().item(Bool.self)
+                try fault.check()
+                return first && last
+            }
+        } catch { accepted = false }
+        panelInputLock.withLock { panelInputChecked[key] = accepted }
+        return accepted
+    }
+
     private static func runRegNaxOne(
         _ input: MLXArray, tiles: MLXArray, bank: Bank, pack: RegNaxBank,
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
-        allFitOverride: Bool? = nil, caps: MLXArray
+        allFitOverride: Bool? = nil, caps: MLXArray, panelOrder: MLXArray? = nil
     ) -> MLXArray {
+        regNaxOutputs(input, tiles: tiles, bank: bank, pack: pack, topK: topK, pairs: pairs,
+            maxTiles: maxTiles, up: up, table: table, allFitOverride: allFitOverride,
+            caps: caps, panelOrder: panelOrder)[0]
+    }
+
+    private static func regNaxOutputs(
+        _ input: MLXArray, tiles: MLXArray, bank: Bank, pack: RegNaxBank,
+        topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
+        allFitOverride: Bool? = nil, caps: MLXArray, panelOrder: MLXArray? = nil
+    ) -> [MLXArray] {
         let isMx = bank.format == .mxfp8
         let cfg = regNaxConfig(up: up)
         let nTiles = bank.outputs / 32
@@ -1985,16 +2055,19 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let effThreads = 2 * effSgN * 32
         let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
         let allFit = allFitOverride ?? pack.allFit
-        let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0) + (cfg.gridXY ? 64 : 0)
+        let paneled = panelOrder != nil
+        let kind = (paneled ? 160 : 0) + (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0) + (cfg.gridXY ? 64 : 0)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4,
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
-            tile: Tile(rows: 64, columns: 32, depth: isMx ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0))
+            tile: Tile(rows: 64, columns: 32, depth: isMx ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: maxTiles))
         let gx = cfg.gridXY ? (nGroups * effThreads) : (maxTiles * effThreads)
         let gy = cfg.gridXY ? maxTiles : nGroups
         let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
         let launch = launches.launch(key) {
-            (isMx ? regNaxMXFP8Kernel : regNaxNVFP4Kernel).prepare(
+            let kernel = paneled ? (isMx ? panelMXFP8Kernel : panelNVFP4Kernel)
+                : (isMx ? regNaxMXFP8Kernel : regNaxNVFP4Kernel)
+            return kernel.prepare(
                 template: [
                     ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                     ("LMODE", effLmode), ("SGN", effSgN),
@@ -2004,9 +2077,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
                 outputDTypes: [.bfloat16])
         }
-        return isMx
-            ? launch([input, tiles, pack.chunks, bank.scales ?? constants.bytes, caps])[0]
-            : launch([input, tiles, pack.chunks, bank.scales ?? constants.bytes, bank.globalScale ?? constants.ones, caps])[0]
+        var inputs = [input, tiles, pack.chunks, bank.scales ?? constants.bytes]
+        if !isMx { inputs.append(bank.globalScale ?? constants.ones) }
+        inputs.append(caps)
+        if let panelOrder { inputs.append(panelOrder) }
+        return launch(inputs)
     }
 
     private static func expertsProjectedRegNax(
@@ -2031,10 +2106,15 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let useTable = useActivationFactors && pairs >= 1024
             && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
         let upCaps = useTable ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap)
-        let xSorted = runGatherX(x, order: plan[1], pairs: pairs, topK: topK)
+        let paneled = adapt && useTable && rows >= 32
+            && canUsePanelInput(bank: gateUp, pack: upPack, topK: topK, caps: upCaps)
+        let upInput = paneled
+            ? gatherPanels(x, order: plan[1], tiles: plan[0], maxTiles: maximumTiles, topK: topK, format: gateUp.format)[0]
+            : runGatherX(x, order: plan[1], pairs: pairs, topK: topK)
         let activated = runRegNaxOne(
-            xSorted, tiles: plan[0], bank: gateUp, pack: upPack,
-            topK: topK, pairs: pairs, maxTiles: maximumTiles, up: true, table: useTable, caps: upCaps)
+            upInput, tiles: plan[0], bank: gateUp, pack: upPack,
+            topK: topK, pairs: pairs, maxTiles: maximumTiles, up: true, table: useTable,
+            caps: upCaps, panelOrder: paneled ? plan[1] : nil)
         if Inkling2Diagnostics.section != nil {
             Inkling2Diagnostics.section?("moe-gate-up+act", [pairs < 32 ? activated[0 ..< pairs] : activated])
         }
@@ -2358,9 +2438,69 @@ if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory
 """#, header: regNaxPackHeader)
 
     // Runtime Register-to-NAX cap64 1-dispatch NVFP4-sc5 kernel (ADAPT 1x4/2x2, BK=64, zero-IPF)
-    private static let regNaxNVFP4Kernel = MLXFast.metalKernel(
-        name: "inkling2_regnax_nvfp4",
-        inputNames: ["x", "tiles", "chunks", "raw_s", "gs", "caps"],
+    // Each plan entry owns one physical 32-row slot. Large descriptor pairs
+    // place their older and younger 32-row halves in neighboring slots.
+    private static let gatherPanelKernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_gather_panels",
+        inputNames: ["x", "order", "tiles"], outputNames: ["out"],
+        source: #"""
+const uint slot = threadgroup_position_in_grid.x, lane = thread_index_in_threadgroup;
+const int4 tile = *reinterpret_cast<const device int4*>(tiles + slot * 4u);
+if (tile.x < 0 || tile.z <= 0) return;
+const uint skip = tile.w == 2 ? 32u : 0u;
+const uint count = min(32u, uint(tile.z) - skip), height = count <= 16u ? 16u : 32u;
+const uint lo = uint(tile.y) + skip, pairs = uint(order_shape[0]);
+const uint base = min(lo, pairs - height);
+const uint first_k = threadgroup_position_in_grid.y * 6u;
+const device uint4* src = reinterpret_cast<const device uint4*>(x);
+device uint4* dst = reinterpret_cast<device uint4*>(out) + size_t(slot) * 32u * uint(K / 8);
+for (uint word = lane; word < height * uint(BK / 8); word += threads_per_threadgroup.x) {
+    const uint row = base + word / uint(BK / 8);
+    const uint token = uint(order[row]) / uint(TOPK);
+    const size_t offset = size_t(token) * uint(K / 8) + word % uint(BK / 8);
+    #pragma clang loop unroll(full)
+    for (uint chunk = 0; chunk < 6u; ++chunk) {
+        const uint kt = first_k + chunk;
+        dst[kt * height * uint(BK / 8) + word] = src[offset + kt * uint(BK / 8)];
+    }
+}
+"""#)
+
+    private static func gatherPanels(
+        _ input: MLXArray, order: MLXArray, tiles: MLXArray, maxTiles: Int, topK: Int,
+        format: Inkling2ExpertFormat
+    ) -> [MLXArray] {
+        let k = input.dim(1), bk = format == .mxfp8 ? 32 : 64
+        let key = Key(kind: 161, format: bk, n: maxTiles, k: k, experts: 0,
+            topK: topK, rows: order.dim(0), tile: Tile())
+        let launch = launches.launch(key) {
+            gatherPanelKernel.prepare(
+                template: [("K", k), ("BK", bk), ("TOPK", topK)],
+                grid: (maxTiles * 128, k / bk / 6, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[maxTiles, 32, k]], outputDTypes: [.bfloat16])
+        }
+        return launch([input, order, tiles])
+    }
+
+    private static func panelMultiply(depth: Int) -> String {
+        """
+        const uint half_slot = uint(item) + (flag == 0u ? 0u : m_off / 32u) - (flag == 2u ? 1u : 0u);
+        const size_t offset = size_t(half_slot) * 32u * uint(K) + kt * uint(M0) * \(depth)u;
+        metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>,
+            metal::tensor_inline> panel(const_cast<device bfloat*>(x + offset),
+                metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(\(depth), M0));
+        auto s0 = panel.template slice<\(depth), M0>(0, 0);
+        op0.run(s0, wCT, cT0);
+        """
+    }
+
+    private static let regNaxNVFP4Kernel = makeNVFP4Kernel(paneled: false)
+    private static let panelNVFP4Kernel = makeNVFP4Kernel(paneled: true)
+
+    private static func makeNVFP4Kernel(paneled: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+        name: paneled ? "inkling2_regnax_nvfp4_panel_input" : "inkling2_regnax_nvfp4",
+        inputNames: ["x", "tiles", "chunks", "raw_s", "gs", "caps"] + (paneled ? ["order"] : []),
         outputNames: ["out"],
         source: #"""
 const int item = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
@@ -2388,14 +2528,14 @@ const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u), sh_b = k_slot * 2
 constexpr uint N_CHUNKS = uint(K / 384);
 const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
 const float inv = gs[expert] / 2688.0f;
-const uint total_rows = uint(x_shape[0]);
+const uint total_rows = uint(\#(paneled ? "order_shape" : "x_shape")[0]);
 
 auto run_shape = [&](auto tag_m0) {
     constexpr int M0 = decltype(tag_m0)::value;
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
     const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
     metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
-        const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+        const_cast<device bfloat*>(\#(paneled ? "x" : "x + size_t(base_row) * uint(K)")),
         metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
     constexpr auto desc0 = rnax::matmul2d_descriptor(
         M0, 32, 64, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
@@ -2462,8 +2602,7 @@ auto run_shape = [&](auto tag_m0) {
             rnax::dec_w_bf(hi_1 ? s01a : s01b, w0.z, w0.w, 16u, tg_lut, wCT);
             rnax::dec_w_bf(hi_1 ? s23b : s23a, w1.x, w1.y, 32u, tg_lut, wCT);
             rnax::dec_w_bf(hi_1 ? s23a : s23b, w1.z, w1.w, 48u, tg_lut, wCT);
-            auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
-            op0.run(s0, wCT, cT0);
+            \#(paneled ? panelMultiply(depth: 64) : "auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0); op0.run(s0, wCT, cT0);")
         }
         ch_off += 416ul;
     }
@@ -2473,11 +2612,16 @@ if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
 else              run_shape(metal::integral_constant<int, 32>{});
 """#,
         header: activationHeader + "\n" + regNaxHeader)
+    }
 
     // Runtime Register-to-NAX cap64 1-dispatch MXFP8-UE3 + HW FP8 kernel (0 B TG, 0 barriers, zero-IPF)
-    private static let regNaxMXFP8Kernel = MLXFast.metalKernel(
-        name: "inkling2_regnax_mxfp8",
-        inputNames: ["x", "tiles", "chunks", "raw_s", "caps"],
+    private static let regNaxMXFP8Kernel = makeMXFP8Kernel(paneled: false)
+    private static let panelMXFP8Kernel = makeMXFP8Kernel(paneled: true)
+
+    private static func makeMXFP8Kernel(paneled: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+        name: paneled ? "inkling2_regnax_mxfp8_panel_input" : "inkling2_regnax_mxfp8",
+        inputNames: ["x", "tiles", "chunks", "raw_s", "caps"] + (paneled ? ["order"] : []),
         outputNames: ["out"],
         source: #"""
 const int item = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
@@ -2498,14 +2642,14 @@ const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
 const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
 constexpr uint N_CHUNKS = uint(K / 288);
 const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
-const uint total_rows = uint(x_shape[0]);
+const uint total_rows = uint(\#(paneled ? "order_shape" : "x_shape")[0]);
 
 auto run_shape = [&](auto tag_m0) {
     constexpr int M0 = decltype(tag_m0)::value;
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
     const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
     metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
-        const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+        const_cast<device bfloat*>(\#(paneled ? "x" : "x + size_t(base_row) * uint(K)")),
         metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
     constexpr auto desc0 = rnax::matmul2d_descriptor(
         M0, 32, 32, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
@@ -2565,8 +2709,7 @@ auto run_shape = [&](auto tag_m0) {
                 wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
                 wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
             }
-            auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
-            op0.run(s0, wCT, cT0);
+            \#(paneled ? panelMultiply(depth: 32) : "auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0); op0.run(s0, wCT, cT0);")
         }
         ch_off += 584ul;
     }
@@ -2576,4 +2719,5 @@ if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
 else              run_shape(metal::integral_constant<int, 32>{});
 """#,
         header: activationHeader + "\n" + regNaxHeader)
+    }
 }
