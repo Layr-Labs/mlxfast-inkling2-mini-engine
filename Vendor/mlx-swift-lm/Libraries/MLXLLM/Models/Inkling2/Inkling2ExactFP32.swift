@@ -701,6 +701,38 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
     const int row = r0 + lr;
     if (row >= M) break;
     const threadgroup float* lp = &tg_logits[lr][0];
+    if constexpr (E == 128 && TOPK == 8) {
+        const int start = tg_rowOff[lr];
+        if (tg_rowOff[lr + 1] - start == TOPK) {
+            // Tasks for a row are packed in ascending expert order.
+            const uint slot = lane & 7u;
+            const uint expert = uint(tg_tasks[start + int(slot)]) & 255u;
+            const float prob = certnax::exact_sigmoid(lp[expert]);
+            const float value = prob + bias[expert];
+            if (simd_all(isfinite(value) && isfinite(prob))) {
+                uint rank = 0u;
+                _Pragma("clang loop unroll(full)")
+                for (ushort q = 0; q < TOPK; ++q) {
+                    const float peer = simd_shuffle(value, q);
+                    rank += uint(peer > value || (peer == value && uint(q) < slot));
+                }
+                // Each rank contributes its three-bit slot to a distinct field.
+                const uint order = simd_sum(lane < TOPK ? (slot << (3u * rank)) : 0u);
+                float total = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int k = 0; k < TOPK; ++k) {
+                    const ushort source = ushort((order >> (3 * k)) & 7u);
+                    total += simd_shuffle(prob, source);
+                }
+                if (lane < TOPK) {
+                    const uint dst = SORT_ASC ? slot : rank;
+                    indices[size_t(row) * TOPK + dst] = expert;
+                    weights[size_t(row) * TOPK + dst] = prob / (total + params[1]) * params[0];
+                }
+                continue;
+            }
+        }
+    }
     float score[EPL], sel[EPL];
     _Pragma("clang loop unroll(full)")
     for (int j = 0; j < EPL; ++j) {
