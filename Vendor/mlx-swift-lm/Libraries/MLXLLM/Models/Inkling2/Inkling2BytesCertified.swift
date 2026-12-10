@@ -1791,7 +1791,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// (`DARKBLOOM_INKLING2_LM16_WARPBLK=0/1`, default on; set `0` for A/B; 0-ULP).
     private static let lm16WarpBlkEnabled: Bool = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LM16_WARPBLK"]
-        else { return true }
+        else { return false }
         return !["0", "false", "off", "no"].contains(
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }()
@@ -1801,7 +1801,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     static let certTailOpt: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_TAIL_OPT"],
             let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v >= 0
-        else { return 6 }
+        else { return 0 }
         return v
     }()
     @TaskLocal static var certTailOptOverride: Int? = nil
@@ -1810,7 +1810,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private static let certOptEnv: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_OPT"],
             let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 7).contains(v)
-        else { return 2 }
+        else { return 0 }
         return v
     }()
     @TaskLocal static var certOptOverride: Int? = nil

@@ -663,12 +663,12 @@ extension Inkling2Kernels {
     /// Decode MoE `MX_U4` + `np==4` bitmask (`DARKBLOOM_INKLING2_MOE_R2_OPT`, default `4` = ON;
     /// set `0` for A/B): bit 4 = isolated `MX_U4` on MXFP8 Sc3 + upgraded `np==4` `uint4`/PF1 on NVFP4 & MXFP8.
     nonisolated(unsafe) static var expertMoeR2OptEnv = expertGroupKnob(
-        "DARKBLOOM_INKLING2_MOE_R2_OPT", default: 4)
+        "DARKBLOOM_INKLING2_MOE_R2_OPT", default: 0)
     @TaskLocal static var expertMoeR2OptOverride: Int? = nil
     static var expertMoeR2Opt: Int { expertMoeR2OptOverride ?? expertMoeR2OptEnv }
     /// `0-ULP` decode MoE descending-`cnt` router item ordering (`DARKBLOOM_INKLING2_MOE_R3_OPT`, default `4` = ON; set `0` for A/B).
     nonisolated(unsafe) static var expertMoeR3OptEnv = expertGroupKnob(
-        "DARKBLOOM_INKLING2_MOE_R3_OPT", default: 4)
+        "DARKBLOOM_INKLING2_MOE_R3_OPT", default: 0)
     @TaskLocal static var expertMoeR3OptOverride: Int? = nil
     static var expertMoeR3Opt: Int { expertMoeR3OptOverride ?? expertMoeR3OptEnv }
 
