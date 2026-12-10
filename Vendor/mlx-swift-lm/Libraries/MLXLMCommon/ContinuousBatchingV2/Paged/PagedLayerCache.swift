@@ -89,6 +89,17 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     private var pagedRows: [PagedSequenceKV] = []
 
+    /// Only a single ordinary row owns this optional derived view. Frozen replay,
+    /// charged pools and native step-owned storage keep their normal representation.
+    package var inklingPromptKeyOwner: PagedSequenceKV? {
+        guard pagedRows.count == 1, pool.config.pageSize == 16,
+            pool.memoryAdmission == nil, !pool.usesStepOwnedAttention,
+            let row = pagedRows.first, row.frozenHighWater == 0,
+            row.baseOffset == 0, !row.isReleased, row.groupKey.quantization == nil
+        else { return nil }
+        return row
+    }
+
     // Per-row absolute RoPE offsets `[B]` (int32, device array), materialized
     // lazily ONLY when a caller reads `positionOffsets`. While nil (e.g.
     // Inkling2, which derives positions from host offsets), steps advance

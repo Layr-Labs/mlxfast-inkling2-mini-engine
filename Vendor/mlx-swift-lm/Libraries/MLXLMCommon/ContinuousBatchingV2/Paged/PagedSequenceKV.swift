@@ -62,6 +62,10 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     private var selectedGatherPlanVersion = -1
     private var selectedGatherPlan: PagedSelectedGather.Plan?
 
+    // An exact alternative view of the complete pages at the start of this row.
+    // The leading dimension is logical pages. Checkpoints only export canonical KV.
+    package var inklingPromptKeyFragments: MLXArray?
+
     public private(set) var absoluteOffset: Int = 0
     /// Qwen4 QSA indexer sidecar. Same lifecycle as `CBv2FullSequenceKV`.
     public var qwen4IndexKeys: MLXArray?
@@ -181,7 +185,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     static func maxWindowExposure(window: Int) -> Int { window }
 
     public var byteCount: Int {
-        table.count * pool.group(groupKey).pageBytes
+        table.count * pool.group(groupKey).pageBytes + (inklingPromptKeyFragments?.nbytes ?? 0)
     }
 
     /// Append `keys`/`values` and return the KV a chunk of `n` queries
@@ -435,6 +439,9 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         }
         guard n > 0 else { return }
         absoluteOffset -= n
+        if let fragments = inklingPromptKeyFragments, absoluteOffset < fragments.dim(0) * pool.config.pageSize {
+            inklingPromptKeyFragments = nil
+        }
         if ringPages == nil {
             // Full layer: release pages past the new frontier. Freed pages
             // may hold stale bytes; they are only ever re-read by their NEXT
@@ -471,6 +478,9 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         precondition(
             dstPos >= baseOffset && srcPos > dstPos,
             "[PagedSequenceKV] promoteSiblingBranch2 underflow (\(absoluteOffset))")
+        if let fragments = inklingPromptKeyFragments, dstPos < fragments.dim(0) * pool.config.pageSize {
+            inklingPromptKeyFragments = nil
+        }
         let (kSrc, vSrc) = gatherRange(start: srcPos, count: 1)
         let s = pool.config.pageSize
         let dstLogical = dstPos / s
@@ -1113,6 +1123,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     func releaseStorage() {
         guard !released else { return }
         released = true
+        inklingPromptKeyFragments = nil
         nativeRecentOwner = nil
         retiredNativeRecentOwners.removeAll()
         if speculativeBase != nil {

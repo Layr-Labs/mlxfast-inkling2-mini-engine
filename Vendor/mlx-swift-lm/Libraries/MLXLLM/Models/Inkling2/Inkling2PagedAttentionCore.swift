@@ -66,6 +66,8 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         set { lock.withLock { bucketingSetting = newValue } }
     }
 
+    private static let packPromptKeys = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_KEY_FRAGMENTS"] != "0"
+
     public init() {}
 
     public func attend(
@@ -113,6 +115,9 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 window: inputs.window) == .prefill
         let bucketing = bucketing
         let engine = paged.poolIdentity
+        let promptOwner = effectivePrefill && prefillKernel && Self.packPromptKeys
+            ? paged.inklingPromptKeyOwner : nil
+        let packKeys = promptOwner?.absoluteOffset == 0
         let output = paged.attendWithModelKernel(
             keys: attendKeysHead, values: attendValuesHead,
             // Prompt chunks keep the cache's write path so any chunk length can
@@ -155,7 +160,10 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 // one pipeline serves both.
                 liveRows: Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
                     && !inputs.isPrefill && !tailOnly ? Inkling2RowSkip.rows : nil,
-                outputGate: tailOnly ? nil : inputs.outputGate)
+                outputGate: tailOnly ? nil : inputs.outputGate, packPromptKeys: packKeys)
+            if let fragments = result.promptKeyFragments {
+                promptOwner?.inklingPromptKeyFragments = fragments
+            }
             inputs.outputGateApplied?.value = result.outputGateApplied
             return (result.output, result.writeFence)
         }
@@ -211,6 +219,10 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             }
             let lr: MLXArray? = Inkling2RowSkip.enabled && Self.skipDeadTiles && b == 1 && l > 1
                 ? Inkling2RowSkip.rows : nil
+            var prep = prep
+            if Self.packPromptKeys {
+                prep.promptKeyFragments = paged.inklingPromptKeyOwner?.inklingPromptKeyFragments
+            }
             if pages.writesTokens, !gatheredWrite,
                 let fused = Inkling2PagedAttention.attendFusedPrep(
                     prep: prep, proj: relativeProjection, queryHeads: queryHeads, kvHeads: kvHeads,

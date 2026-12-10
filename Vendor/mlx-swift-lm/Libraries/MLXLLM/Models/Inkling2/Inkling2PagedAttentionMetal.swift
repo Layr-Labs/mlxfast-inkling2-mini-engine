@@ -1293,6 +1293,23 @@ enum Inkling2PagedAttentionMetal {
 
         """#
 
+    // Each SIMD group owns distinct 8-row by 32-channel tiles in this head/page.
+    static let packPromptKeys = #"""
+        {
+            const short2 kfc = ink2::frag_coord(lane);
+            const int row = kfc.x + (kfc.y & 1);
+            const int col = (kfc.y >> 1) * 8;
+            device uint4* dst = reinterpret_cast<device uint4*>(promptKeys)
+                + (size_t(qt) * KVH + kvh) * 256;
+            for (int tile = blk_idx; tile < 8; tile += (QPT * GQA + 15) / 16) {
+                const int token = i0 + (tile & 1) * 8 + row;
+                const size_t src = (size_t(token) * KVH + kvh) * D + (tile / 2) * 32 + col;
+                const uint4 raw = *reinterpret_cast<const device uint4*>(knew + src);
+                dst[tile * 32 + lane] = ink2::transpose_k4(raw, lane);
+            }
+        }
+        """#
+
     /// Prefill kernel on the M5 neural accelerators. One threadgroup per (row,
     /// kv head, tile of QPT queries); each simdgroup holds 16 (query, head) rows.
     /// Its own arithmetic: every row keeps one online softmax over absolute
@@ -1388,6 +1405,7 @@ enum Inkling2PagedAttentionMetal {
                         pages, tid);
                 }
             }
+            PACK_PROMPT_KEYS
             const int pair0 = blk_idx * 16;
             if (!DENSE_PREFILL && pair0 >= pairs) return;
             const short2 fc = na::coord(lane);
@@ -2604,7 +2622,7 @@ enum Inkling2PagedAttentionMetal {
             const threadgroup T* qptr, float sc_l2e,
             int q0, bool has_second, int qpos, int lo, int qstart, int base, int L,
             const threadgroup T* rel_ptr, bool present, const device PT* proj, uint lane,
-            int sib_skip_k = -1, int sib_self_k = -1)
+            const device uint4* packedKeys, int sib_skip_k = -1, int sib_self_k = -1)
         {
             const short2 fc = frag_coord(lane);
             s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2617,10 +2635,9 @@ enum Inkling2PagedAttentionMetal {
                     const device T* kp1_row = kp0_row + (size_t)8 * D;
                     #pragma clang loop unroll(disable)
                     for (int c0 = 0; c0 < NF; c0 += 4) {
-                        const uint4 k0_raw = *reinterpret_cast<const device uint4*>(kp0_row + c0 * 8);
-                        const uint4 k1_raw = *reinterpret_cast<const device uint4*>(kp1_row + c0 * 8);
                         const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8), lane);
-                        const uint4 k0t = transpose_k4(k0_raw, lane);
+                        const uint4 k0t = packedKeys ? packedKeys[(c0 / 4 * 2) * 32 + lane]
+                            : transpose_k4(*reinterpret_cast<const device uint4*>(kp0_row + c0 * 8), lane);
                         _Pragma("clang loop unroll(full)")
                         for (int ci = 0; ci < 4; ci++) {
                             const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
@@ -2630,7 +2647,8 @@ enum Inkling2PagedAttentionMetal {
                             set_frag(kt0, float(kv0[0]), float(kv0[1]));
                             simdgroup_multiply_accumulate(s0, qc, kt0, s0);
                         }
-                        const uint4 k1t = transpose_k4(k1_raw, lane);
+                        const uint4 k1t = packedKeys ? packedKeys[(c0 / 4 * 2 + 1) * 32 + lane]
+                            : transpose_k4(*reinterpret_cast<const device uint4*>(kp1_row + c0 * 8), lane);
                         _Pragma("clang loop unroll(full)")
                         for (int ci = 0; ci < 4; ci++) {
                             const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
@@ -3103,7 +3121,7 @@ enum Inkling2PagedAttentionMetal {
                     const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0)>(
                         s0, s1, my_kp0, is_fast, pages.key_page(pg_entry) + head, tg_kn,
                         qptr, sc_l2e, q0, has_second, qpos_row, lo_row, qstart, base, i1 + 1, rel_ptr, present, proj, lane,
-                        sib_skip_k, sib_self_k);
+                        PROMPT_PAGE_KEYS, sib_skip_k, sib_self_k);
                     if (fc.x == 0) tg_tmax[sg * 8 + fc.y] = tmax;
                 } else if (fc.x == 0) {
                     tg_tmax[sg * 8 + fc.y] = -FLT_MAX;
