@@ -495,7 +495,7 @@ public final class Inkling2Model: Module, LLMModel {
     public func prepare() throws {
         for layer in model.layers {
             layer.prepareForInference()
-            _ = Inkling2ExactFP32.exactWeight(layer.mlp.router.weight)
+            Inkling2ExactFP32.warmRouterWeight(layer.mlp.router.weight)
             for gate in layer.controllers?.gates ?? [] {
                 _ = Inkling2ExactFP32.exactWeight(gate.forget)
                 _ = Inkling2ExactFP32.exactWeight(gate.gain)
