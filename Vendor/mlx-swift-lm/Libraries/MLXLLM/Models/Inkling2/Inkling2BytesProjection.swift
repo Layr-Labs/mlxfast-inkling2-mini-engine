@@ -1636,6 +1636,63 @@ if constexpr (NR == 3) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int tid = int(thread_index_in_threadgroup);
 if constexpr (PAREPI) {
+    if constexpr (SHUF_H3) {
+        // 4 lanes per output channel (`cl = tid >> 2, r = tid & 3`) across 8*NR*4 <= 32*SK threads
+        // (full simdgroups, 100% convergent): each active lane sums its own SK partials ONCE and
+        // shares prior rows' `h3` via `simd_shuffle`, cutting `buf[]` reads and adds 3x (0-ULP).
+        constexpr int NC = 8 * NR;
+        if (tid < NC * 4) {
+            const int cl = tid >> 2, r = tid & 3;
+            const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
+            const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
+            bfloat h3 = bfloat(0);
+            if (r < lr) {
+                const int at = baseAt + r;
+                float v = buf[at];
+                for (int s = 1; s < SK; s++) v += buf[s * stride + at];
+                h3 = static_cast<bfloat>(v);
+            }
+            const ushort h3b = as_type<ushort>(h3);
+            const ushort baseL = ushort((tid & 31) & ~3);
+            const bfloat h3Prev[3] = {
+                as_type<bfloat>(simd_shuffle(h3b, baseL)),
+                as_type<bfloat>(simd_shuffle(h3b, ushort(baseL + 1u))),
+                as_type<bfloat>(simd_shuffle(h3b, ushort(baseL + 2u))),
+            };
+            if (r < lr) {
+                const int L = LC > 0 ? LC : int(lp[0]);
+                const bool sib = (L == 3) && (lp[1] != 0.0f);
+                const int b = LC == 1 ? r : (r / L);
+                const int t = LC == 1 ? 0 : (r % L);
+                const float4 c4 = ((const device float4*)cw)[n];
+                const float norm = 1.0f / metal::precise::sqrt(5.0f);
+                const float hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
+                const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
+                const int64_t eb = b * aps0 + int64_t(n) * aps2;
+                const int q0 = (sib && t == 2) ? 1 : t;
+                bfloat hh[3];
+                #pragma unroll
+                for (int j = 0; j < 3; j++) {
+                    const int q = q0 + j;
+                    hh[j] = (q < 3) ? ap[eb + q * aps1] : h3Prev[(r - t) + (q - 3)];
+                }
+                float acc = fma(float(hh[0]), c4.x, 0.0f);
+                acc = fma(float(hh[1]), c4.y, acc);
+                acc = fma(float(hh[2]), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float y = (acc + now) * norm;
+                if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+                res[size_t(r) * N + n] = BOUNDARY ? y : hv + y;
+                if (CAP || t == L - 1) {
+                    const size_t base = size_t(CAP ? r : b) * 3;
+                    an[(base + 0) * N + n] = hh[1];
+                    an[(base + 1) * N + n] = hh[2];
+                    an[(base + 2) * N + n] = h3;
+                }
+            }
+        }
+    } else {
     // PAREPI: one thread per (live row, output) instead of one thread per output walking the
     // live rows one after another. A row's conv inputs are the conv state or the earlier rows'
     // h3, each the same fixed-order sum of the same SK partials, so each thread re-sums the (at
@@ -1689,6 +1746,7 @@ if constexpr (PAREPI) {
             an[(base + 1) * N + n] = hh[2];
             an[(base + 2) * N + n] = h3;
         }
+    }
     }
 } else if (tid < 8 * NR) {
     const int h = tid >> 3, nl = tid & 7, n = first0 + tid;
@@ -1942,6 +2000,10 @@ public enum Inkling2BytesProjection {
     /// 0 = record). Each thread re-sums the earlier rows' partials its conv needs. Same bits.
     static let oProjParallelRows =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PAR_ROWS"] != "0"
+    /// `DARKBLOOM_INKLING2_OPROJ_SHUF_H3` (default 1): exchange `h3` partials via `simd_shuffle`
+    /// across 4-lane channel groups in `oProjPostAttnConvKernel` `PAREPI` when `rows <= 4` (0-ULP).
+    static let oProjShufH3 =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_SHUF_H3"] != "0"
     /// Tile output-group multiplier for `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR`:
     /// `1`, `2`, or `3` (default)).
     static let oProjPostAttnNR: Int = {
@@ -2411,10 +2473,11 @@ public enum Inkling2BytesProjection {
         referenceRounding: Bool,
         allowLiveRowsSkip: Bool = true,
         forceNR: Int? = nil,
-        pregated: Bool = false
+        pregated: Bool = false,
+        preResolvedBank: Inkling2BytesRows? = nil
     ) -> (residual: MLXArray, convState: MLXArray)? {
         guard attended.ndim == 2, attended.dtype == .bfloat16,
-            let bank = oProjPostAttnConvBank(
+            let bank = preResolvedBank ?? oProjPostAttnConvBank(
                 rows: attended.dim(0), k: attended.dim(1), products: products, offset: offset,
                 weight: weight, convState: convState, convWeight: convWeight, hidden: hidden,
                 tokens: tokens)
@@ -2429,6 +2492,7 @@ public enum Inkling2BytesProjection {
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
         let parRows = oProjParallelRows && 8 * nr * rows <= 32 * sk
+        let shufH3 = parRows && oProjShufH3 && rows <= 4 && 8 * nr * 4 <= 32 * sk
         let flags =
             nr
             | (shuf ? 4 : 0)
@@ -2439,6 +2503,7 @@ public enum Inkling2BytesProjection {
             | (tokens << 8)
             | (pregated ? 1 << 20 : 0)
             | (parRows ? 1 << 23 : 0)
+            | (shufH3 ? 1 << 24 : 0)
         let key = LaunchKey(
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -2449,7 +2514,8 @@ public enum Inkling2BytesProjection {
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
                     ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
-                    ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
+                    ("SHUF_H3", shufH3), ("BOUNDARY", boundary), ("CAP", capture),
+                    ("PREGATED", pregated),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[rows, n], [outStateRows, 3, n]],

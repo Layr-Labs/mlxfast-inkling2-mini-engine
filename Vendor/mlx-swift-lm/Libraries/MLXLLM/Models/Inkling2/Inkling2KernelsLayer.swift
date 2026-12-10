@@ -2005,6 +2005,10 @@ for (int r = 0; r < ROWS; r++) {
         else { return 16 }
         return v
     }()
+    /// `DARKBLOOM_INKLING2_ROUTER_PK_EARLY` (default 1): preload router scores before top-k search
+    /// and fetch winning scores via `simd_shuffle`, removing the dependent device read after search.
+    static let routerPkEarly =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_PK_EARLY"] != "0"
 
     private static let fusedMlpRouterHeader =
         rowHeader + """
@@ -2113,6 +2117,13 @@ for (int r = 0; r < ROWS; r++) {
             const float sv1 = atomic_load_explicit(&selOut[base + e1], memory_order_relaxed);
             const float sv2 = atomic_load_explicit(&selOut[base + e2], memory_order_relaxed);
             const float sv3 = atomic_load_explicit(&selOut[base + e3], memory_order_relaxed);
+            float pk0 = 0.0f, pk1 = 0.0f, pk2 = 0.0f, pk3 = 0.0f;
+            if constexpr (PK_EARLY) {
+                pk0 = atomic_load_explicit(&scOut[base + e0], memory_order_relaxed);
+                pk1 = atomic_load_explicit(&scOut[base + e1], memory_order_relaxed);
+                pk2 = atomic_load_explicit(&scOut[base + e2], memory_order_relaxed);
+                pk3 = atomic_load_explicit(&scOut[base + e3], memory_order_relaxed);
+            }
             float s0 = metal::isnan(sv0) ? -INFINITY : sv0, s1 = metal::isnan(sv1) ? -INFINITY : sv1;
             float s2 = metal::isnan(sv2) ? -INFINITY : sv2, s3 = metal::isnan(sv3) ? -INFINITY : sv3;
             ink2_fr_cswap(s0, s2, e0, e2); ink2_fr_cswap(s1, s3, e1, e3);
@@ -2125,7 +2136,16 @@ for (int r = 0; r < ROWS; r++) {
                 if (lane == k) myWin = winner;
                 if (e0 == winner) { s0 = s1; e0 = e1; s1 = s2; e1 = e2; s2 = s3; e2 = e3; s3 = -INFINITY; e3 = E; }
             }
-            const float myPk = (lane < TOPK) ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
+            float myPk = 0.0f;
+            if constexpr (PK_EARLY) {
+                const ushort wl = ushort(myWin & 31);
+                const int slot = myWin >> 5;
+                const float p0 = simd_shuffle(pk0, wl), p1 = simd_shuffle(pk1, wl);
+                const float p2 = simd_shuffle(pk2, wl), p3 = simd_shuffle(pk3, wl);
+                if (lane < TOPK) myPk = (slot == 0) ? p0 : ((slot == 1) ? p1 : ((slot == 2) ? p2 : p3));
+            } else {
+                myPk = (lane < TOPK) ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
+            }
             float total = simd_shuffle(myPk, 0);
             #pragma unroll
             for (int k = 1; k < TOPK; k++) total += simd_shuffle(myPk, ushort(k));
@@ -3300,15 +3320,16 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
+        let pkEarly = routerPkEarly && experts == 128
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
-        key.d = slot + (descItems ? 4 : 0)
+        key.d = slot + (descItems ? 4 : 0) + (pkEarly ? 8 : 0)
         key.e = experts + 1000 * opg
         let launch = launchCache.launch(key) {
             mixGivenNormRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
+                    ("DESC_ITEMS", descItems), ("PK_EARLY", pkEarly),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3354,9 +3375,10 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
+        let pkEarly = routerPkEarly && experts == 128
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
-            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0)
+            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (pkEarly ? 128 : 0)
         key.e = ks + 100 * experts + 100_000 * opg
         let launch = launchCache.launch(key) {
             mixConvNormRouterKernel.prepare(
@@ -3365,7 +3387,7 @@ extension Inkling2Kernels {
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
                     ("BOUNDARY", convolved.boundary), ("CAP", capture),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
+                    ("DESC_ITEMS", descItems), ("PK_EARLY", pkEarly),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3435,15 +3457,16 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
+        let pkEarly = routerPkEarly && experts == 128
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot + (descItems ? 4 : 0)
+        rkey.d = slot + (descItems ? 4 : 0) + (pkEarly ? 8 : 0)
         rkey.e = opg
         let launch = launchCache.launch(rkey) {
             gateTailScaleRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
+                    ("DESC_ITEMS", descItems), ("PK_EARLY", pkEarly),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3759,13 +3782,15 @@ extension Inkling2Kernels {
         let convOut: MLXArray
         var attPregated = false
         let postAttnPrevEarly = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
-        // Pregate only when the fused oProj below is certain to take it (same predicate).
-        let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && engine != nil
-            && Inkling2Diagnostics.section == nil && convKernel == 4 && dtype == .bfloat16
-            && Inkling2BytesProjection.oProjPostAttnConvBank(
+        let cachedOProjBank: Inkling2BytesRows? = (engine != nil && Inkling2Diagnostics.section == nil
+            && convKernel == 4 && dtype == .bfloat16)
+            ? Inkling2BytesProjection.oProjPostAttnConvBank(
                 rows: rows, k: heads * headDim, products: products, offset: prep.go,
                 weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
-                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l) != nil
+                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l)
+            : nil
+        // Pregate only when the fused oProj below is certain to take it (same predicate).
+        let pregateGO: Int? = (Inkling2BytesProjection.attnPregateEnabled && cachedOProjBank != nil)
             ? prep.go : nil
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
@@ -3846,7 +3871,8 @@ extension Inkling2Kernels {
                 capture: capture,
                 referenceRounding: referenceRounding,
                 allowLiveRowsSkip: b == 1 && l > 1,
-                pregated: attPregated)
+                pregated: attPregated,
+                preResolvedBank: cachedOProjBank)
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
