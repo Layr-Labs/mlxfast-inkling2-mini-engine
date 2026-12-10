@@ -25,9 +25,23 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     let rowScale4: MLXArray
     let bound4: MLXArray
     let rowMeta4: MLXArray
-    let codes8: MLXArray
-    let scales8: MLXArray
-    let bound8: MLXArray
+    private let p8Lock = NSLock()
+    private var cachedP8: (codes: MLXArray, scales: MLXArray, bound: MLXArray)?
+    private func ensureP8() -> (codes: MLXArray, scales: MLXArray, bound: MLXArray) {
+        p8Lock.withLock {
+            if let p = cachedP8 { return p }
+            let bits = weight.view(dtype: .uint16).asArray(UInt16.self)
+            let built = bits.withUnsafeBufferPointer {
+                Self.buildProxy8($0, rows: rows, columns: columns)
+            }
+            eval(built.codes, built.scales, built.bound)
+            cachedP8 = built
+            return built
+        }
+    }
+    var codes8: MLXArray { ensureP8().codes }
+    var scales8: MLXArray { ensureP8().scales }
+    var bound8: MLXArray { ensureP8().bound }
     /// NAX `BM=8, BN=32, BK=64` Hadamard + `4D-SignSym K=256` (`3.00 b/w`, `174.9 MB`) exact index.
     let nax4dPack: MLXArray?
     let naxRowScale: MLXArray?
@@ -166,12 +180,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let built = bits.withUnsafeBufferPointer {
             Self.buildProxies(
                 $0, rows: weight.dim(0), columns: weight.dim(1),
-                warpBlock4: Self.lm16WarpBlkActive && !buildNax)
+                warpBlock4: Self.lm16WarpBlkActive && !buildNax,
+                build8: !buildNax)
         }
         (codes4, scales4, rowScale4, bound4, rowMeta4) = built.p4
         codes4WarpBlk = built.wb4?.codes
         scales4WarpBlk = built.wb4?.scales
-        (codes8, scales8, bound8) = built.p8
+        cachedP8 = built.p8
 
         let envelope = Envelope { softcap($0.asType(.float32)) }
         softcapEnvelope = envelope
@@ -179,7 +194,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         lowerEnvelope = envelope.lower
         upperEnvelope = envelope.upper
         softcapDecreasingSteps = envelope.decreasingSteps
-        var toEval = [codes4, scales4, rowScale4, bound4, rowMeta4, codes8, scales8, bound8, lowerEnvelope, upperEnvelope]
+        var toEval = [codes4, scales4, rowScale4, bound4, rowMeta4, lowerEnvelope, upperEnvelope]
+        if let p8 = cachedP8 { toEval.append(contentsOf: [p8.codes, p8.scales, p8.bound]) }
         if let cwb = codes4WarpBlk, let swb = scales4WarpBlk { toEval.append(cwb); toEval.append(swb) }
         if buildNax {
             let (pack4d, rowSc, rn4, wBar) = Self.buildNaxH256Index(weight)
@@ -234,10 +250,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// Stage-1 16-level symmetric Gaussian Lloyd-Max int4 (`G = 32`, packed 4-bit LUT scales + FP32
     /// `rowScale`, `4.125 bpw`) and Stage-2 symmetric int8 (`G = 64`, FP16 scales) with per-row bound constants.
     static func buildProxies(
-        _ bits: UnsafeBufferPointer<UInt16>, rows n: Int, columns k: Int, warpBlock4: Bool = false
+        _ bits: UnsafeBufferPointer<UInt16>, rows n: Int, columns k: Int,
+        warpBlock4: Bool = false, build8: Bool = true
     ) -> (
         p4: (MLXArray, MLXArray, MLXArray, MLXArray, MLXArray),
-        p8: (MLXArray, MLXArray, MLXArray),
+        p8: (codes: MLXArray, scales: MLXArray, bound: MLXArray)?,
         wb4: (codes: MLXArray, scales: MLXArray)?
     ) {
         let wordsS4 = k / 256, groups8 = k / group
@@ -246,9 +263,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         var rowScale4 = [Float](repeating: 0, count: n)
         var bound4 = [Float](repeating: 0, count: n)
         var rowMeta4 = [Float](repeating: 0, count: n * 2)
-        var codes8 = [Int8](repeating: 0, count: n * k)
-        var scales8 = [Float16](repeating: 1, count: n * groups8)
-        var bound8 = [Float](repeating: 0, count: n)
+        var codes8 = build8 ? [Int8](repeating: 0, count: n * k) : []
+        var scales8 = build8 ? [Float16](repeating: 1, count: n * groups8) : []
+        var bound8 = build8 ? [Float](repeating: 0, count: n) : []
         // Proxy sums: own FMA chains (RNE). Exact sums: MMA accumulation, budgeted at 4 ulp-halves.
         let terms = Double(k + 64)
         let gammaProxy = terms * 0x1p-22 / (1 - terms * 0x1p-22)
@@ -263,7 +280,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                                     bound8.withUnsafeMutableBufferPointer { b8 in
                                         let pass = ProxyPass(
                                             bits: bits, rows: n, columns: k, gammaProxy: gammaProxy,
-                                            gammaExact: gammaExact, codes4: c4, scales4: s4,
+                                            gammaExact: gammaExact, build8: build8, codes4: c4, scales4: s4,
                                             rowScale4: rs4, bound4: b4, rowMeta4: rm4, codes8: c8,
                                             scales8: s8, bound8: b8)
                                         DispatchQueue.concurrentPerform(iterations: (n + 255) / 256) {
@@ -298,14 +315,81 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             wb4 = (MLXArray(wbCodes, [nBlks, wordsS4, 128]), MLXArray(wbScales, [nBlks, wordsS4, 4]))
         }
+        let p8Out: (codes: MLXArray, scales: MLXArray, bound: MLXArray)? =
+            build8 ? (MLXArray(codes8, [n, k]), MLXArray(scales8, [n, groups8]), MLXArray(bound8, [n])) : nil
         return (
             (
                 MLXArray(codes4, [n, k / 8]), MLXArray(scales4, [n, wordsS4]),
                 MLXArray(rowScale4, [n]), MLXArray(bound4, [n]), MLXArray(rowMeta4, [n, 2])
             ),
-            (MLXArray(codes8, [n, k]), MLXArray(scales8, [n, groups8]), MLXArray(bound8, [n])),
+            p8Out,
             wb4
         )
+    }
+
+    static func buildProxy8(
+        _ bits: UnsafeBufferPointer<UInt16>, rows n: Int, columns k: Int
+    ) -> (codes: MLXArray, scales: MLXArray, bound: MLXArray) {
+        let groups8 = k / group
+        var codes8 = [Int8](repeating: 0, count: n * k)
+        var scales8 = [Float16](repeating: 1, count: n * groups8)
+        var bound8 = [Float](repeating: 0, count: n)
+        let terms = Double(k + 64)
+        let gammaProxy = terms * 0x1p-22 / (1 - terms * 0x1p-22)
+        let gammaExact = terms * 0x1p-22 / (1 - terms * 0x1p-22)
+        codes8.withUnsafeMutableBufferPointer { c8 in
+            scales8.withUnsafeMutableBufferPointer { s8 in
+                bound8.withUnsafeMutableBufferPointer { b8 in
+                    let pass = Proxy8Pass(
+                        bits: bits, rows: n, columns: k, gammaProxy: gammaProxy,
+                        gammaExact: gammaExact, codes8: c8, scales8: s8, bound8: b8)
+                    DispatchQueue.concurrentPerform(iterations: (n + 255) / 256) {
+                        pass.run(rowsFrom: $0 * 256, to: min(n, $0 * 256 + 256))
+                    }
+                }
+            }
+        }
+        return (MLXArray(codes8, [n, k]), MLXArray(scales8, [n, groups8]), MLXArray(bound8, [n]))
+    }
+
+    private struct Proxy8Pass: @unchecked Sendable {
+        let bits: UnsafeBufferPointer<UInt16>
+        let rows: Int
+        let columns: Int
+        let gammaProxy: Double
+        let gammaExact: Double
+        let codes8: UnsafeMutableBufferPointer<Int8>
+        let scales8: UnsafeMutableBufferPointer<Float16>
+        let bound8: UnsafeMutableBufferPointer<Float>
+        func run(rowsFrom start: Int, to end: Int) {
+            let k = columns, groups8 = k / Inkling2CertifiedHead.group
+            var w = [Double](repeating: 0, count: k)
+            for row in start ..< end {
+                var wn = 0.0
+                for i in 0 ..< k {
+                    let v = Double(Float(bitPattern: UInt32(bits[row * k + i]) << 16))
+                    w[i] = v; wn += v * v
+                }
+                var err8 = 0.0, qn8 = 0.0
+                for g in 0 ..< groups8 {
+                    let gStart = g * Inkling2CertifiedHead.group, gEnd = gStart + Inkling2CertifiedHead.group
+                    var amax = 0.0
+                    for i in gStart ..< gEnd { amax = max(amax, abs(w[i])) }
+                    var s8 = Float16(Float(amax / 127.0))
+                    if !(s8 > 0) || !s8.isFinite { s8 = 1 }
+                    let sd8 = Double(s8), inv8 = 1.0 / sd8
+                    for i in gStart ..< gEnd {
+                        let q = max(-127.0, min(127.0, (w[i] * inv8).rounded()))
+                        let iq = q.isFinite ? Int8(q) : 0
+                        let d = Double(iq) * sd8
+                        codes8[row * k + i] = iq; err8 += (w[i] - d) * (w[i] - d); qn8 += d * d
+                    }
+                    scales8[row * groups8 + g] = s8
+                }
+                let c = (err8.squareRoot() + gammaProxy * qn8.squareRoot() + gammaExact * wn.squareRoot()) * (1 + 1e-6)
+                bound8[row] = c.isFinite ? Float(c).nextUp : .infinity
+            }
+        }
     }
 
     private struct ProxyPass: @unchecked Sendable {
@@ -314,6 +398,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let columns: Int
         let gammaProxy: Double
         let gammaExact: Double
+        let build8: Bool
         let codes4: UnsafeMutableBufferPointer<UInt32>
         let scales4: UnsafeMutableBufferPointer<UInt32>
         let rowScale4: UnsafeMutableBufferPointer<Float>
@@ -454,20 +539,22 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     }
                 }
                 var err8 = 0.0, qn8 = 0.0
-                for g in 0 ..< groups8 {
-                    let gStart = g * group, gEnd = gStart + group
-                    var amax = 0.0
-                    for i in gStart ..< gEnd { amax = max(amax, abs(w[i])) }
-                    var s8 = Float16(Float(amax / 127.0))
-                    if !(s8 > 0) || !s8.isFinite { s8 = 1 }
-                    let sd8 = Double(s8), inv8 = 1.0 / sd8
-                    for i in gStart ..< gEnd {
-                        let q = max(-127.0, min(127.0, (w[i] * inv8).rounded()))
-                        let iq = q.isFinite ? Int8(q) : 0
-                        let d = Double(iq) * sd8
-                        codes8[row * k + i] = iq; err8 += (w[i] - d) * (w[i] - d); qn8 += d * d
+                if build8 {
+                    for g in 0 ..< groups8 {
+                        let gStart = g * group, gEnd = gStart + group
+                        var amax = 0.0
+                        for i in gStart ..< gEnd { amax = max(amax, abs(w[i])) }
+                        var s8 = Float16(Float(amax / 127.0))
+                        if !(s8 > 0) || !s8.isFinite { s8 = 1 }
+                        let sd8 = Double(s8), inv8 = 1.0 / sd8
+                        for i in gStart ..< gEnd {
+                            let q = max(-127.0, min(127.0, (w[i] * inv8).rounded()))
+                            let iq = q.isFinite ? Int8(q) : 0
+                            let d = Double(iq) * sd8
+                            codes8[row * k + i] = iq; err8 += (w[i] - d) * (w[i] - d); qn8 += d * d
+                        }
+                        scales8[row * groups8 + g] = s8
                     }
-                    scales8[row * groups8 + g] = s8
                 }
                 func constant(_ err: Double, _ qn: Double) -> Float {
                     let c =
@@ -479,7 +566,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 bound4[row] = b4Val
                 rowMeta4[row * 2] = rsc
                 rowMeta4[row * 2 + 1] = b4Val
-                bound8[row] = constant(err8, qn8)
+                if build8 { bound8[row] = constant(err8, qn8) }
             }
         }
     }
