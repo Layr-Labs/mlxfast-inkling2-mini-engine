@@ -42,18 +42,7 @@ enum Inkling2ExactFP32 {
         return v
     }()
 
-    // K32 prompt logits and expert-ordered exact recomputation from benbuschmann, Yukon cbfbf882.
-    private static let orderedK32Enabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ORDERED_K32_ROUTER"] != "0"
-
     private static let certNaxHeader = #"""
-#if __METAL_VERSION__ >= 400 && __has_include(<metal_tensor>) && __has_include(<metal_cooperative_tensor>)
-#include <metal_tensor>
-#include <metal_cooperative_tensor>
-#define INK2_ROUTER_TENSOR_INLINE 1
-#else
-#define INK2_ROUTER_TENSOR_INLINE 0
-#endif
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 namespace certnax {
 using namespace metal;
@@ -504,8 +493,6 @@ weights[size_t(row)*TOPK+dst]=wt;
         ensureRowContiguous: true
     )
 
-    private static let useUpperAnchors = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_UPPER_ANCHORS"] != "0"
-
     private static func makeRouterCertNaxKernel(diag: Bool) -> MLXFast.MLXFastKernel {
         let diagInit = diag ? "threadgroup atomic_uint tg_badRows;\nif (tid == 0u) atomic_store_explicit(&tg_badRows, 0u, memory_order_relaxed);\n" : ""
         let diagBad = diag ? "if (rowBad && lane == 0u) atomic_fetch_add_explicit(&tg_badRows, 1u, memory_order_relaxed);\n" : ""
@@ -532,7 +519,6 @@ const uint tid = thread_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const int r0 = int(threadgroup_position_in_grid.x) * 16;
-if (r0 >= M) return;
 const int ks = int(sg) / WN, wn = int(sg) % WN;
 const short2 fc = certnax::coord(lane);
 const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
@@ -547,62 +533,6 @@ threadgroup uint tg_survMask[16][EPL];
 threadgroup ushort tg_tasks[16 * E];
 threadgroup int tg_rowOff[17];
 \(diagInit)
-constexpr bool orderedK32 = INK2_ROUTER_TENSOR_INLINE && E == 128 && WN == 4 && SK == 4
-    && ALIGN_M && K % 256 == 0 && \(orderedK32Enabled ? "true" : "false");
-#if INK2_ROUTER_TENSOR_INLINE
-if constexpr (orderedK32) {
-    const int rm = ALIGN_M ? 16 : min(16, M - r0);
-    if (int(sg) < rm) {
-        const int lr = int(sg);
-        const device uint4* xp = (const device uint4*)(x + size_t(r0 + lr) * K);
-        float ss = 0.0f;
-        _Pragma("clang loop unroll(full)")
-        for (int i = 0; i < (K / 8) / 32; ++i) {
-            uint4 u = xp[i * 32 + int(lane)];
-            float4 a = float4(as_type<bfloat4>(u.xy)), b = float4(as_type<bfloat4>(u.zw));
-            ss = fma(a.x, a.x, ss); ss = fma(a.y, a.y, ss); ss = fma(a.z, a.z, ss); ss = fma(a.w, a.w, ss);
-            ss = fma(b.x, b.x, ss); ss = fma(b.y, b.y, ss); ss = fma(b.z, b.z, ss); ss = fma(b.w, b.w, ss);
-        }
-        ss = simd_sum(ss);
-        if (lane == 0u) tg_xnorm[lr] = ss;
-    }
-    const int c0 = wn * 32;
-    metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tA(
-        const_cast<device bfloat*>(x + size_t(r0) * K),
-        metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, rm));
-    metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tB(
-        const_cast<device bfloat*>(w + size_t(c0) * K),
-        metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, 32));
-    constexpr auto desc32 = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc32, metal::execution_simdgroup> op32;
-    auto sA0 = tA.template slice<32, 16>(kStart, 0);
-    auto sB0 = tB.template slice<32, 32>(kStart, 0);
-    auto cT = op32.template get_destination_cooperative_tensor<
-        metal::remove_addrspace_t<decltype(sA0)>, metal::remove_addrspace_t<decltype(sB0)>, float>();
-    _Pragma("clang loop unroll(full)")
-    for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    _Pragma("clang loop unroll(disable)")
-    for (int k0 = kStart; k0 < kEnd; k0 += 32) {
-        auto sA = tA.template slice<32, 16>(k0, 0);
-        auto sB = tB.template slice<32, 32>(k0, 0);
-        op32.run(sA, sB, cT);
-    }
-    _Pragma("clang loop unroll(full)")
-    for (int s = 0; s < SK; ++s) {
-        if (ks == s) {
-            _Pragma("clang loop unroll(full)")
-            for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
-                auto idx = cT.get_multidimensional_index(i);
-                if (s == 0) tg_logits[int(idx[1])][c0 + int(idx[0])] = cT[i];
-                else        tg_logits[int(idx[1])][c0 + int(idx[0])] += cT[i];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-} else
-#endif
-{
 // Stage 1: Metal 4.0 NAX approx logits + exact ||x_r||_2^2 in wn==0 (SK=4, 48 GPR, 0 B spill)
 _Pragma("clang loop unroll(full)")
 for (int ni = 0; ni < N_ITERS; ++ni) {
@@ -655,7 +585,6 @@ for (int ni = 0; ni < N_ITERS; ++ni) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
-}
 
 // Stage 1b: Certified outward top-K screening + per-row count (row-grouped 8-way L1 x broadcast)
 const float gammaScale = params[2];
@@ -668,8 +597,7 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
     const float xNorm = metal::sqrt(tg_xnorm[lr]) * 1.001f;
     const float gScale = gammaScale * xNorm;
     const threadgroup float* lp = &tg_logits[lr][0];
-    constexpr bool UPPER_ANCHORS = (E == 128 && TOPK == 8 && \(useUpperAnchors ? "true" : "false"));
-    float sLo[EPL], sHi[EPL], lowerArg[EPL];
+    float sLo[EPL], sHi[EPL];
     bool anyBad = !isfinite(xNorm) || !isfinite(gScale);
     _Pragma("clang loop unroll(full)")
     for (int j = 0; j < EPL; ++j) {
@@ -680,67 +608,13 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
             sLo[j] = -INFINITY;
             sHi[j] = INFINITY;
         } else {
-            lowerArg[j] = z - d;
-            if constexpr (!UPPER_ANCHORS) sLo[j] = certnax::exact_sigmoid(lowerArg[j]) + b - selEps;
+            sLo[j] = certnax::exact_sigmoid(z - d) + b - selEps;
             sHi[j] = certnax::exact_sigmoid(z + d) + b + selEps;
         }
     }
     const bool rowBad = simd_any(anyBad);
     \(diagBad)float tau = -INFINITY;
-    bool refine = !rowBad;
-    if constexpr (UPPER_ANCHORS) {
-        if (!rowBad) {
-            uint keys[EPL], remaining[EPL];
-            _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < EPL; ++j) {
-                const uint expert = lane + 32u * uint(j);
-                const uint bits = sHi[j] == 0.0f ? 0u : as_type<uint>(sHi[j]);
-                const uint ordered = bits ^ ((0u - (bits >> 31)) | 0x80000000u);
-                keys[j] = (ordered & 0xffffff80u) | (127u - expert);
-                remaining[j] = keys[j];
-            }
-            uint anchor = 0u, cutoff = 0u;
-            _Pragma("clang loop unroll(full)")
-            for (int k = 0; k < TOPK; ++k) {
-                const uint localMax = max(max(remaining[0], remaining[1]), max(remaining[2], remaining[3]));
-                cutoff = simd_max(localMax);
-                if (lane == uint(k)) anchor = 127u - (cutoff & 127u);
-                _Pragma("clang loop unroll(full)")
-                for (int j = 0; j < EPL; ++j) if (remaining[j] == cutoff) remaining[j] = 0u;
-            }
-            const uint src = anchor & 31u;
-            const uint col = anchor >> 5;
-            float arg = 0.0f;
-            _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < EPL; ++j) {
-                const float v = simd_shuffle(lowerArg[j], ushort(src));
-                if (uint(j) == col) arg = v;
-            }
-            float lower = INFINITY;
-            if (lane < uint(TOPK)) lower = certnax::exact_sigmoid(arg) + bias[anchor] - selEps;
-            tau = simd_min(lower);
-            bool outranks = false;
-            _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < EPL; ++j) {
-                if (keys[j] < cutoff && sHi[j] > tau) {
-                    const uint e = lane + 32u * uint(j);
-                    const float lo = certnax::exact_sigmoid(lowerArg[j]) + bias[e] - selEps;
-                    outranks = outranks || lo > tau;
-                }
-            }
-            // Eight real lower endpoints establish tau. Only a remaining lower
-            // endpoint strictly above tau could change the reference threshold.
-            refine = simd_any(outranks);
-            if (refine) {
-                _Pragma("clang loop unroll(full)")
-                for (int j = 0; j < EPL; ++j) {
-                    const uint e = lane + 32u * uint(j);
-                    sLo[j] = certnax::exact_sigmoid(lowerArg[j]) + bias[e] - selEps;
-                }
-            }
-        }
-    }
-    if (refine) {
+    if (!rowBad) {
         for (int k = 0; k < TOPK; ++k) {
             float best = -INFINITY; int bestE = E;
             _Pragma("clang loop unroll(full)")
@@ -768,57 +642,26 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-threadgroup ushort tg_expOff[orderedK32 ? E + 1 : 1];
-threadgroup int tg_totalExp;
-int totalTasks = 0;
-if constexpr (orderedK32) {
-    if (int(tid) < E) {
-        int c = 0; const int wIdx = int(tid) >> 5; const uint bit = 1u << (int(tid) & 31);
-        _Pragma("clang loop unroll(full)")
-        for (int lr = 0; lr < 16; ++lr) c += ((r0 + lr < M) && ((tg_survMask[lr][wIdx] & bit) != 0u)) ? 1 : 0;
-        tg_expOff[tid] = ushort(c);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        uint c0 = tg_expOff[lane], c1 = tg_expOff[lane + 32u], c2 = tg_expOff[lane + 64u], c3 = tg_expOff[lane + 96u];
-        uint p0 = simd_prefix_exclusive_sum(c0); uint t0 = simd_sum(c0);
-        uint p1 = t0 + simd_prefix_exclusive_sum(c1); uint t1 = t0 + simd_sum(c1);
-        uint p2 = t1 + simd_prefix_exclusive_sum(c2); uint t2 = t1 + simd_sum(c2);
-        uint p3 = t2 + simd_prefix_exclusive_sum(c3); uint t3 = t2 + simd_sum(c3);
-        tg_expOff[lane] = ushort(p0); tg_expOff[lane + 32u] = ushort(p1);
-        tg_expOff[lane + 64u] = ushort(p2); tg_expOff[lane + 96u] = ushort(p3);
-        if (lane == 0u) { tg_expOff[E] = ushort(t3); tg_totalExp = int(t3); }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    totalTasks = tg_totalExp;
-    \(diagEmit)
-    if (int(tid) < E) {
-        int pos = int(tg_expOff[tid]); const int wIdx = int(tid) >> 5; const uint bit = 1u << (int(tid) & 31);
-        _Pragma("clang loop unroll(full)")
-        for (int lr = 0; lr < 16; ++lr) if ((r0 + lr < M) && ((tg_survMask[lr][wIdx] & bit) != 0u)) tg_tasks[pos++] = ushort((lr << 8) | int(tid));
-    }
-} else {
-    if (sg == 0u) {
-        if (lane == 0u) tg_rowOff[0] = 0;
-        const int v = (lane < 16u) ? tg_rowOff[lane + 1] : 0;
-        const int pfx = simd_prefix_inclusive_sum(v);
-        if (lane < 16u) tg_rowOff[lane + 1] = pfx;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    totalTasks = tg_rowOff[16];
-    \(diagEmit)
-    for (int lr = int(sg); lr < 16; lr += NSG) {
-        if (r0 + lr >= M) continue;
-        int dst = tg_rowOff[lr];
-        _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < EPL; ++j) {
-            const uint mask = tg_survMask[lr][j];
-            if ((mask >> lane) & 1u) {
-                const uint loMask = mask & ((1u << lane) - 1u);
-                tg_tasks[dst + popcount(loMask)] = ushort((lr << 8) | (int(lane) + 32 * j));
-            }
-            dst += popcount(mask);
+if (sg == 0u) {
+    if (lane == 0u) tg_rowOff[0] = 0;
+    const int v = (lane < 16u) ? tg_rowOff[lane + 1] : 0;
+    const int pfx = simd_prefix_inclusive_sum(v);
+    if (lane < 16u) tg_rowOff[lane + 1] = pfx;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const int totalTasks = tg_rowOff[16];
+\(diagEmit)
+for (int lr = int(sg); lr < 16; lr += NSG) {
+    if (r0 + lr >= M) continue;
+    int dst = tg_rowOff[lr];
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < EPL; ++j) {
+        const uint mask = tg_survMask[lr][j];
+        if ((mask >> lane) & 1u) {
+            const uint loMask = mask & ((1u << lane) - 1u);
+            tg_tasks[dst + popcount(loMask)] = ushort((lr << 8) | (int(lane) + 32 * j));
         }
+        dst += popcount(mask);
     }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -832,7 +675,7 @@ for (int taskIdx = int(tid); taskIdx < totalTasks; taskIdx += NT) {
     float acc = 0.0f;
     uint4 xu = xp[0], wu = wp[0];
     constexpr int K8 = K / 8;
-    _Pragma("clang loop unroll_count(orderedK32 ? 4 : 1)")
+    _Pragma("clang loop unroll(disable)")
     for (int c = 0; c < K8 - 1; ++c) {
         const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
         const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));

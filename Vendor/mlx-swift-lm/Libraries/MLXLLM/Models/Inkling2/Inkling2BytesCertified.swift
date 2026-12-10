@@ -3141,24 +3141,40 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         return (out[0], out[1])
     }
 
+    /// `DARKBLOOM_INKLING2_EXACT_TG` (default 256; the record's 64): threadgroups of
+    /// `adaptive_exact_select`. The kernel walks the candidate tiles `tg, tg + TILEGROUPS, ...` one
+    /// after another per threadgroup, so in the rounds with many candidates (2% of rounds carry about
+    /// 70% of this kernel's time on M4, about 2.4 ms each) 64 two-simdgroup threadgroups leave most of
+    /// the GPU idle while each walks ten or more tiles in a chain. The per-threadgroup bests are merged
+    /// by a total order (value, then lowest index; NaN index by min; counts by integer sum), so the
+    /// result does not depend on which threadgroup took which tile: same token, flag and counts.
+    /// Threadgroups past the tile count return after one read, as before.
+    static let adaptiveExactThreadgroups: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXACT_TG"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), [64, 128, 256, 512].contains(v)
+        else { return 256 }
+        return v
+    }()
+
     private func adaptiveExactSelect(
         _ hidden: MLXArray, norm: MLXArray, list1: MLXArray, state: MLXArray, tau1: MLXArray,
         preSeed: Bool = false, liveRows: MLXArray? = nil
     ) -> (tokens: MLXArray, flags: MLXArray, countsOut: MLXArray) {
         let r = hidden.dim(0), sk = Inkling2Kernels.splitK(columns), hasLR = liveRows != nil
         let slimUnr = (Self.certOpt & 2) != 0
+        let tgs = Self.adaptiveExactThreadgroups
         let out = Self.launchCache.launch(
             LaunchKey(
                 kind: 9, a: r, b: columns, c: rows,
-                d: (sk << 2) | (preSeed ? 2 : 0) | (hasLR ? 1 : 0) | (slimUnr ? 128 : 0))
+                d: (sk << 2) | (preSeed ? 2 : 0) | (hasLR ? 1 : 0) | (slimUnr ? 128 : 0) | (tgs << 8))
         ) {
             Self.adaptiveExactSelectKernel.prepare(
                 template: [
                     ("T", DType.bfloat16), ("K", columns),
-                    ("SK", sk), ("TILEGROUPS", Self.exactThreadgroups),
+                    ("SK", sk), ("TILEGROUPS", tgs),
                     ("HAS_LIVE_ROWS", hasLR), ("PRE_SEED", preSeed), ("SLIM_UNR", slimUnr),
                 ],
-                grid: (Self.exactThreadgroups * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
+                grid: (tgs * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                 outputShapes: [[r], [r], [2]], outputDTypes: [.int32, .int32, .uint32])
         }([
             hidden, weight, softcapTable, list1, state, codes8, scales8, bound8, norm,
