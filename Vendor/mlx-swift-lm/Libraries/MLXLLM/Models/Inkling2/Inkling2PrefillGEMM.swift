@@ -15,6 +15,16 @@ enum Inkling2PrefillGEMM {
     static let fastEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM")
     static let alignNPadEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM_ALIGN_N")
     static let kvSplitEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_KVSPLIT")
+    private static let qkvGateDownEnabled = envFlag("DARKBLOOM_INKLING2_PREFILL_QKV_GATEDOWN_1L")
+    static let rmsNormCast3QFast = envFlag("DARKBLOOM_INKLING2_RMSNORM_CAST3_QFAST")
+    private static let pp32x128Swizzle: Int? = {
+        switch ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_SWIZZLE"] {
+        case "4": 2
+        case "8": 3
+        case "16": 4
+        default: nil
+        }
+    }()
     private static var kvSplitActive: Bool { kvSplitEnabled }
     private static let logEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
     @TaskLocal static var override: Bool? = nil
@@ -90,7 +100,9 @@ enum Inkling2PrefillGEMM {
         let m = xFlat.dim(0), k = xFlat.dim(1), n = w.dim(0)
         let tilesM = (m + config.bm - 1) / config.bm, tilesN = (n + config.bn - 1) / config.bn
         let swiz: Int
-        if config.swizMax >= 3 && tilesM >= 8 && tilesN >= 2 {
+        if config == pp32x128, let requested = pp32x128Swizzle, tilesM >= (1 << requested), tilesN >= 2 {
+            swiz = requested
+        } else if config.swizMax >= 3 && tilesM >= 8 && tilesN >= 2 {
             swiz = 3
         } else if tilesM >= 4 && tilesN >= 4 {
             swiz = 2
@@ -268,6 +280,250 @@ enum Inkling2PrefillGEMM {
         }
     }
     private static let splitResolver = SplitResolver()
+
+    private static let gateRank = 64
+
+    private enum GateDownWidth: Int {
+        case hidden = 2304
+        case hiddenAndMessage = 4608
+
+        var splitParts: Int { self == .hidden ? 4 : 16 }
+
+        var exact: Bool {
+            switch self {
+            case .hidden: gateDownHiddenExact
+            case .hiddenAndMessage: gateDownHiddenAndMessageExact
+            }
+        }
+    }
+
+    private enum GateDownBackend {
+        case nax, simd
+
+        static let current: Self? = {
+            if Inkling2PagedAttention.neuralAcceleratorsAvailable { return .nax }
+            if GPU.deviceInfo().architecture == "applegpu_g16s" { return .simd }
+            return nil
+        }()
+    }
+
+    private struct GateDownShape: Hashable {
+        let rows: Int
+        let width: GateDownWidth
+    }
+
+    private final class GateDownLaunches: @unchecked Sendable {
+        private let lock = NSLock()
+        private var launches: [GateDownShape: MLXFast.MLXFastKernel.Launch] = [:]
+
+        func launch(
+            _ shape: GateDownShape, backend: GateDownBackend
+        ) -> MLXFast.MLXFastKernel.Launch {
+            lock.withLock {
+                if let hit = launches[shape] { return hit }
+                let kernel: MLXFast.MLXFastKernel
+                let tile: Int, threads: Int
+                var template: [(String, any KernelTemplateArg)] = [("K", shape.width.rawValue), ("N", gateRank)]
+                switch backend {
+                case .nax:
+                    (kernel, tile, threads) = (gateDownNAXKernel, 32, 128)
+                case .simd:
+                    (kernel, tile, threads) = (gateDownSIMDKernel, 16, shape.width.splitParts * 32)
+                    template.append(("PARTS", shape.width.splitParts))
+                }
+                let built = kernel.prepare(
+                    template: template,
+                    grid: (shape.rows / tile * threads, gateRank / tile, 3),
+                    threadGroup: (threads, 1, 1),
+                    outputShapes: Array(repeating: [shape.rows, gateRank], count: 3),
+                    outputDTypes: Array(repeating: .bfloat16, count: 3))
+                launches[shape] = built
+                return built
+            }
+        }
+    }
+
+    private static let gateDownLaunches = GateDownLaunches()
+
+    private static let gateDownHiddenExact = verifyGateDown(.hidden)
+    private static let gateDownHiddenAndMessageExact = verifyGateDown(.hiddenAndMessage)
+
+    static func warmGateDown() {
+        guard qkvGateDownEnabled, fastEnabled, (override ?? enabled), GateDownBackend.current != nil else { return }
+        _ = gateDownHiddenExact
+        _ = gateDownHiddenAndMessageExact
+    }
+
+    // Thin NAX keeps its K schedule across aligned row counts. SIMD is pinned to 512 rows.
+    private static func verifyGateDown(_ width: GateDownWidth) -> Bool {
+        guard let backend = GateDownBackend.current else { return false }
+        let rows = 512
+        let k = width.rawValue
+        let inputs = (0 ..< 3).map {
+            MLXRandom.normal([1, rows, k], key: MLXRandom.key(UInt64($0))).asType(.bfloat16)
+        }
+        let weights = (3 ..< 6).map {
+            MLXRandom.normal([gateRank, k], scale: 0.02, key: MLXRandom.key(UInt64($0))).asType(.bfloat16)
+        }
+        eval(inputs + weights)
+        let fused = gateDownLaunches.launch(GateDownShape(rows: rows, width: width), backend: backend)(inputs + weights)
+        let reference = zip(inputs, weights).map { MLX.matmul($0, $1.T).reshaped(rows, gateRank) }
+        eval(fused + reference)
+        let exact = zip(fused, reference).allSatisfy {
+            ($0.view(dtype: .uint16) .== $1.view(dtype: .uint16)).all().item(Bool.self)
+        }
+        if logEnabled || !exact {
+            fputs("[prefill-gemm] qkv gate-down K=\(k) parity=\(exact ? "ok" : "fallback")\n", stderr)
+        }
+        return exact
+    }
+
+    /// The three normalized controller inputs from one prompt visit, in Q/K/V order.
+    static func qkvGateDown(
+        _ inputs: (MLXArray, MLXArray, MLXArray),
+        weights: (MLXArray, MLXArray, MLXArray)
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard Inkling2PrefillStep.active, !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
+            qkvGateDownEnabled, fastEnabled, (override ?? enabled),
+            let backend = GateDownBackend.current
+        else { return nil }
+        let (q, k, v) = inputs
+        let shape = q.shape
+        guard shape.count == 2 || (shape.count == 3 && shape[0] == 1),
+            let width = GateDownWidth(rawValue: q.dim(-1))
+        else { return nil }
+        let rows = shape[shape.count - 2]
+        let xs = [q, k, v]
+        let ws = [weights.0, weights.1, weights.2]
+        guard rows >= 64, rows < 2048, rows % 32 == 0, backend == .nax || rows == 512,
+            xs.allSatisfy({ $0.dtype == .bfloat16 && $0.shape == shape }),
+            ws.allSatisfy({ $0.dtype == .bfloat16 && $0.shape == [gateRank, width.rawValue] }),
+            width.exact
+        else { return nil }
+        let output = gateDownLaunches.launch(GateDownShape(rows: rows, width: width), backend: backend)(xs + ws)
+        let outputShape = Array(shape.dropLast()) + [gateRank]
+        return (
+            output[0].reshaped(outputShape), output[1].reshaped(outputShape),
+            output[2].reshaped(outputShape)
+        )
+    }
+
+    private static let gateDownNAXKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_qkv_gate_down",
+        inputNames: ["xq", "xk", "xv", "wq", "wk", "wv"], outputNames: ["yq", "yk", "yv"],
+        source: #"""
+const uint3 tile = threadgroup_position_in_grid;
+const int part = int(simdgroup_index_in_threadgroup);
+const int row = int(tile.x) * 32, col = int(tile.y) * 32;
+const device bfloat* x = tile.z == 0 ? xq : (tile.z == 1 ? xk : xv);
+const device bfloat* w = tile.z == 0 ? wq : (tile.z == 1 ? wk : wv);
+device bfloat* y = tile.z == 0 ? yq : (tile.z == 1 ? yk : yv);
+using Extents = metal::dextents<int, 2>;
+using Strides = metal::array<int, 2>;
+using Tensor = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
+Tensor a(const_cast<device bfloat*>(x) + row * K, Extents(K, 32), Strides{1, K});
+Tensor b(const_cast<device bfloat*>(w) + col * K, Extents(K, 32), Strides{1, K});
+
+// Match MLX steel_gemm_thin_nax's four interleaved K64 groups and sum order.
+constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+    32, 32, 64, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+using Chunk = decltype(a.slice<64, 32>(0, 0));
+auto acc = op.get_destination_cooperative_tensor<Chunk, Chunk, float>();
+auto aReg = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+_Pragma("clang loop unroll(full)")
+for (int i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+_Pragma("clang loop unroll(disable)")
+for (int offset = part * 64; offset < K; offset += 256) {
+    aReg.load(a.slice<64, 32>(offset, 0));
+    auto bChunk = b.slice<64, 32>(offset, 0);
+    op.run(aReg, bChunk, acc);
+}
+
+using Partial = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+threadgroup float sums[3 * 32 * 32];
+if (part > 0) {
+    Partial dst(sums + (part - 1) * 32 * 32, Extents(32, 32), Strides{1, 32});
+    acc.store(dst);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (part == 0) {
+    for (int p = 0; p < 3; ++p) {
+        Partial src(sums + p * 32 * 32, Extents(32, 32), Strides{1, 32});
+        auto partial = op.get_destination_cooperative_tensor<Chunk, Chunk, float>();
+        partial.load(src);
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < acc.get_capacity(); ++i) acc[i] += partial[i];
+    }
+    auto out = op.get_destination_cooperative_tensor<Chunk, Chunk, bfloat>();
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < acc.get_capacity(); ++i) out[i] = static_cast<bfloat>(acc[i]);
+    Tensor dst(y + row * N + col, Extents(32, 32), Strides{1, N});
+    out.store(dst.slice<32, 32>(0, 0));
+}
+"""#,
+        header: "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n",
+        ensureRowContiguous: true)
+
+    private static let gateDownSIMDKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_qkv_gate_down_simd",
+        inputNames: ["xq", "xk", "xv", "wq", "wk", "wv"], outputNames: ["yq", "yk", "yv"],
+        source: #"""
+const uint3 tile = threadgroup_position_in_grid;
+const int part = int(simdgroup_index_in_threadgroup);
+const int lane = int(thread_index_in_simdgroup);
+const int row = int(tile.x) * 16, col = int(tile.y) * 16;
+const device bfloat* x = tile.z == 0 ? xq : (tile.z == 1 ? xk : xv);
+const device bfloat* w = tile.z == 0 ? wq : (tile.z == 1 ? wk : wv);
+device bfloat* y = tile.z == 0 ? yq : (tile.z == 1 ? yk : yv);
+
+const int qid = lane / 4;
+const int m = (qid & 4) + ((lane / 2) % 4);
+const int n = (qid & 2) * 2 + (lane % 2) * 2;
+const device bfloat* xa = x + (row + m) * K + n;
+const device bfloat* wb = w + (col + n) * K + m;
+// Match the 512-row MLX steel_gemm_splitk K slices and FP32 reduction.
+constexpr int partitionK = (K / 16 / PARTS) * 16;
+const int end = part == PARTS - 1 ? K : (part + 1) * partitionK;
+simdgroup_float8x8 c00(0), c01(0), c10(0), c11(0);
+_Pragma("clang loop unroll(disable)")
+for (int k = part * partitionK; k < end; k += 8) {
+    simdgroup_float8x8 a0, a1, b0, b1;
+    reinterpret_cast<thread float2&>(a0.thread_elements()) = float2(xa[k], xa[k + 1]);
+    reinterpret_cast<thread float2&>(a1.thread_elements()) = float2(xa[k + 8*K], xa[k + 8*K + 1]);
+    reinterpret_cast<thread float2&>(b0.thread_elements()) = float2(wb[k], wb[k + K]);
+    reinterpret_cast<thread float2&>(b1.thread_elements()) = float2(wb[k + 8*K], wb[k + 9*K]);
+    simdgroup_multiply_accumulate(c00, a0, b0, c00);
+    simdgroup_multiply_accumulate(c01, a0, b1, c01);
+    simdgroup_multiply_accumulate(c10, a1, b0, c10);
+    simdgroup_multiply_accumulate(c11, a1, b1, c11);
+}
+threadgroup float2 sums[PARTS * 4 * 32];
+threadgroup float2* dst = sums + part * 4 * 32 + lane;
+dst[0] = reinterpret_cast<thread float2&>(c00.thread_elements());
+dst[32] = reinterpret_cast<thread float2&>(c01.thread_elements());
+dst[64] = reinterpret_cast<thread float2&>(c10.thread_elements());
+dst[96] = reinterpret_cast<thread float2&>(c11.thread_elements());
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (part == 0) {
+    float2 r00(0), r01(0), r10(0), r11(0);
+    _Pragma("clang loop unroll(disable)")
+    for (int p = 0; p < PARTS; ++p) {
+        threadgroup float2* src = sums + p * 4 * 32 + lane;
+        r00 += src[0];
+        r01 += src[32];
+        r10 += src[64];
+        r11 += src[96];
+    }
+    device bfloat* out = y + (row + m) * N + col + n;
+    *((device bfloat2*)out) = bfloat2(r00);
+    *((device bfloat2*)(out + 8)) = bfloat2(r01);
+    *((device bfloat2*)(out + 8*N)) = bfloat2(r10);
+    *((device bfloat2*)(out + 8*N + 8)) = bfloat2(r11);
+}
+"""#,
+        header: "#include <metal_simdgroup_matrix>\n",
+        ensureRowContiguous: true)
 
     private static let ppSplitKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_splitk",
