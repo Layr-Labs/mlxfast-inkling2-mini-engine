@@ -2287,6 +2287,15 @@ public enum Inkling2BytesProjection {
         return max(1, min(raw.flatMap(Int.init) ?? 16, 128))
     }()
 
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_STRIDE`: `uint4` stride of `slcTouch` calls that do not pass their
+    /// own (default `8` = one 16-byte load per 128-byte SLC line, dadon's d07cb223 form; `1` = full read).
+    /// Covers the QKV, oProj, certified-head codes and DSpark QKV touches; the same lines reach SLC.
+    static let slcTouchStride: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_STRIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return max(1, min(raw.flatMap(Int.init) ?? 8, 8))
+    }()
+
     /// `DARKBLOOM_INKLING2_SLC_DSPARK_MB`: MB of DSpark O-proj + MLP weights to pre-load during
     /// `sdpaMerge` / `postAttentionNorm` (`STRIDE=8`, `TGS=16`; default `4` when `D7_6` ON, else `0`; 0-ULP).
     static let slcDsparkMB: Int = {
@@ -2486,10 +2495,10 @@ public enum Inkling2BytesProjection {
     /// concurrently with the partner kernel after `orderDep`.
     static func slcTouch(
         _ buffer: MLXArray, byteCount: Int, orderDep: MLXArray,
-        tgsOverride: Int? = nil, strideOverride: Int = 1
+        tgsOverride: Int? = nil, strideOverride: Int? = nil
     ) -> MLXArray? {
         guard byteCount > 0 else { return nil }
-        let effStride = max(1, strideOverride)
+        let effStride = max(1, strideOverride ?? slcTouchStride)
         let nVec4 = min(buffer.nbytes / 16, byteCount / 16) / effStride
         guard nVec4 > 0 else { return nil }
         let tgs = max(1, min(tgsOverride ?? slcTouchTGs, 128))
