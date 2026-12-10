@@ -497,7 +497,7 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     /// draft tokens. Returns arrays to submit immediately via `asyncEval`.
     func speculateNextRound(
         targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth: Int,
-        draftDepth: Int, requestState: any CBv2MTPRequestState
+        draftDepth: Int, usesSiblingVerification: Bool, requestState: any CBv2MTPRequestState
     ) -> [MLXArray]
 
     /// Confirms the speculated draft once host finalization validates exact acceptance.
@@ -525,7 +525,28 @@ extension CBv2MTPPostVerifySpeculating {
 public protocol CBv2MTPExternalDraftBypassing: CBv2MTPRequestStatefulDrafter {
     func stageExternalDraftRound(
         seedHidden: MLXArray, depth: Int, requestState: any CBv2MTPRequestState
-    ) -> Bool
+    ) -> CBv2MTPExternalDraftStage
+}
+
+public enum CBv2MTPExternalDraftStage {
+    case rejected
+    /// The round may verify while the seed or earlier context awaits projection.
+    case deferred
+    /// The seed is installed and the drafter may speculate behind verification.
+    case kvReady
+}
+
+/// Host token history for drafters that use token IDs beyond the KV frontier.
+public protocol CBv2MTPHostTokenHistory: CBv2MTPRequestState {
+    /// The confirmed sequence, including any host-verified suffix that the
+    /// scheduler will append after a prelaunched draft.
+    func updateConfirmedTokenHistory(_ tokens: [Int], appending: ArraySlice<Int>)
+}
+
+extension CBv2MTPHostTokenHistory {
+    public func updateConfirmedTokenHistory(_ tokens: [Int]) {
+        updateConfirmedTokenHistory(tokens, appending: [])
+    }
 }
 
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
