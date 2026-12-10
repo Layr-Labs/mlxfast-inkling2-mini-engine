@@ -762,7 +762,7 @@ extension EngineLoopV2 {
             mtpHistoryEligible(rec)
                 || range.map({ mtpRecordsPromptHistory(rec, range: $0) }) == true
         else { return nil }
-        return try mtp.takeOrMakeAssistantState(
+        let state = try mtp.takeOrMakeAssistantState(
             for: rec.id,
             maximumSequenceLength: rec.request.promptTokens.count
                 + max(rec.request.maxTokens, 1),
@@ -770,6 +770,8 @@ extension EngineLoopV2 {
                 && completeCheckpointCapture?.codec.assistant
                     is any CBv2HistoricalMTPPrefixCheckpointCoding
                 ? rec.request.promptTokens : nil)
+        (state as? any CBv2MTPHostTokenHistory)?.updateConfirmedTokenHistory(rec.tokens)
+        return state
     }
 
     /// `DARKBLOOM_INKLING2_PROMPT_LOOKUP=0` disables n-gram prompt-lookup drafting (default on).
@@ -800,7 +802,7 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `8...16`).
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `4...16`).
     /// The longest match wins. Shorter matches propose worse tokens than the drafter they replace.
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
@@ -826,7 +828,7 @@ extension EngineLoopV2 {
         return max(mtpLookupMinN, 16)
     }()
     /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`,
-    /// default `0` to preserve `f62c46a`'s W=3 fast path with zero `MAXP=4` MoE or overlap penalty).
+    /// off by default).
     static let mtpLookupExtendK: Int = {
         let raw =
             ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
@@ -835,11 +837,10 @@ extension EngineLoopV2 {
         guard raw > 0 else { return 0 }
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
-    /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `8`).
-    static let mtpLookupExtendMinN: Int = {
-        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
-        return max(3, v)
-    }()
+    /// Optional minimum suffix length for extending lookup beyond the configured depth.
+    static let mtpLookupExtendMinNOverride =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init)
+            .map { max(3, $0) }
     /// Agreement-filtered prompt lookup (`DARKBLOOM_INKLING2_PL_AGREE=0/1/2`, default `1`):
     /// `1` rejects ambiguous short matches (`matchLen < PL_AGREE_MIN_N`, default `5`) whose
     /// competing occurrences disagree on the 1st continuation token; `2` checks first 2 tokens.
@@ -865,10 +866,12 @@ extension EngineLoopV2 {
     /// with fallback to multi-N recency-first scan when `SAM_LOOKUP=0` or `minN < 4`.
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
-        minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
+        minN requestedMinN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
         requestID: UInt64? = nil
     ) -> [Int]? {
-        guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
+        let minN = minK == 3 && maxN >= 6 ? max(6, requestedMinN) : requestedMinN
+        let extendMinN = mtpLookupExtendMinNOverride ?? (maxK == 3 ? 6 : 8)
+        guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, requestedMinN > 0, maxN >= minN else {
             return nil
         }
         let agreeMode = mtpLookupAgreeActive
@@ -877,7 +880,7 @@ extension EngineLoopV2 {
             return CBv2PromptSuffixStore.shared.lookup(
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
-                extendMinN: mtpLookupExtendMinN,
+                extendMinN: extendMinN,
                 agreeMode: agreeMode, agreeMinUncheckedN: agreeMinN)
         }
         let confirmedCount = confirmed.count
@@ -934,7 +937,7 @@ extension EngineLoopV2 {
                 if foundStart >= 0 {
                     if ambiguous { return nil }
                     let avail = end - (foundStart + n)
-                    let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                    let take = (n >= extendMinN && maxK > minK && avail >= maxK) ? maxK : minK
                     var out: [Int] = []
                     out.reserveCapacity(take)
                     for i in 0 ..< take {
@@ -1128,6 +1131,8 @@ extension EngineLoopV2 {
                     assistantState, id: row.rec.id,
                     maximumSequenceLength: row.rec.request.promptTokens.count
                         + max(row.rec.request.maxTokens, 1))
+                (assistantState as? any CBv2MTPHostTokenHistory)?
+                    .updateConfirmedTokenHistory(row.rec.tokens)
             }
             seedTokens.append(Int32(carry.token))
             carryHiddens.append(carry.hidden)
@@ -1178,14 +1183,15 @@ extension EngineLoopV2 {
                 let bypassing = blockDrafter as? any CBv2MTPExternalDraftBypassing
             {
                 mtp.discardPrelaunchedDraft(detachedStates: detached)
-                if bypassing.stageExternalDraftRound(
+                let staged = bypassing.stageExternalDraftRound(
                     seedHidden: carryHiddens[0], depth: k, requestState: states[0])
-                {
+                switch staged {
+                case .kvReady, .deferred:
                     bypassedAssistant = true
                     lookupHit = true
                     skippedDrafter = true
                     blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
-                } else {
+                case .rejected:
                     externalBypassRefused = true
                 }
             }
@@ -1374,12 +1380,13 @@ extension EngineLoopV2 {
             rowLimit = nil
         }
         let siblingFlag: MLXArray?
-        if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
+        if batch == 1, (2 ... 3).contains(k), !lookupHit, mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             let state = rowMetadata[0].assistantState,
-            let sibProvider = mtp.drafter as? any CBv2MTPSiblingFlagProvider
+            let sibProvider = mtp.drafter as? any CBv2MTPSiblingFlagProvider,
+            (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?.draftShortlistSize == nil
         {
             siblingFlag = sibProvider.verificationSiblingFlag(for: state)
         } else {
@@ -1534,7 +1541,7 @@ extension EngineLoopV2 {
                 (depth == 2 || depth == 3 || depth == 4) ? Self.mtpLookupRowLimit : nil
             let sibZero = MLXArray([Int32(0)])
             // Two passes warm both router workspace slots (1 then 0), both empty and non-empty
-            // KV paged-attention paths, and both non-sibling and sibling-flag W=3 kernels.
+            // KV paged-attention paths, and both linear and topology-aware verify kernels.
             for pass in 0 ..< 2 {
                 guard let ev = try? recState.bind() else { break }
                 let savedOffsets = storageRows.map(\.absoluteOffset)
@@ -1549,7 +1556,7 @@ extension EngineLoopV2 {
                         greedy: Array(repeating: true, count: width),
                         temperature: nil, noise: nil)
                 }()
-                let siblingFlag: MLXArray? = (pass == 1 && depth == 2 && supportsSibling) ? sibZero : nil
+                let siblingFlag: MLXArray? = (pass == 1 && (2 ... 3).contains(depth) && supportsSibling) ? sibZero : nil
                 let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
                     CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                         CBv2CertifiedTokenRequest.$current.withValue(certified) {

@@ -108,6 +108,16 @@ final class Inkling2ShortConvolution: Module {
         let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
         let previous = state ?? MLXArray.zeros([b, kernel - 1, c], dtype: x.dtype)
         let taps = weight.reshaped(c, kernel).asType(.float32)
+        if let flag = Inkling2SiblingVerify.flag(forRows: l, batch: b) {
+            let history = Inkling2SiblingVerify.convolutionHistory(previous, x, flag: flag, after: false)
+            let (y, next) = apply(x.reshaped(l, 1, c), previous: history, taps: taps)
+            return (y.reshaped(1, l, c), next[(l - 1) ..< l])
+        }
+        return apply(x, previous: previous, taps: taps)
+    }
+
+    private func apply(_ x: MLXArray, previous: MLXArray, taps: MLXArray) -> (MLXArray, MLXArray) {
+        let l = x.dim(1)
         if Inkling2Fused.active {
             return Inkling2Fused.shortConvolution(previous, x, taps: taps)
         }
@@ -152,6 +162,17 @@ final class Inkling2DynamicShortConvolution: Module {
         let taps =
             staticWeight.asType(.float32).T.reshaped(heads, c / heads, kernel) + dynamic
         let previous = state ?? MLXArray.zeros([b, kernel - 1, c], dtype: x.dtype)
+        if let flag = Inkling2SiblingVerify.flag(forRows: l, batch: b) {
+            let history = Inkling2SiblingVerify.convolutionHistory(previous, x, flag: flag, after: false)
+            let (y, next) = apply(x.reshaped(l, 1, c), previous: history,
+                taps: taps.reshaped(l, 1, heads, c / heads, kernel))
+            return (y.reshaped(1, l, c), next[(l - 1) ..< l])
+        }
+        return apply(x, previous: previous, taps: taps)
+    }
+
+    private func apply(_ x: MLXArray, previous: MLXArray, taps: MLXArray) -> (MLXArray, MLXArray) {
+        let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
         if Inkling2Fused.active {
             return Inkling2Fused.dynamicConvolution(previous, x, taps: taps)
         }

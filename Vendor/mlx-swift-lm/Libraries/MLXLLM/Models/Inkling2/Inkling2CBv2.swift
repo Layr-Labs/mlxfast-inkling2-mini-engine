@@ -322,6 +322,17 @@ final class Inkling2EngineStepState: Inkling2StepState {
 
     private func stageCaptured(slot: Int, _ all: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]) throws {
         let p = packedConvStates(slot: slot), keep = configuration.convKernelSize - 1
+        let length = all[.key]!.input.dim(1)
+        if let flag = Inkling2SiblingVerify.flag(forRows: length, batch: recurrentState.count) {
+            func history(_ kind: Inkling2ConvKind, _ previous: MLXArray) -> MLXArray {
+                Inkling2SiblingVerify.convolutionHistory(previous, all[kind]!.input.asType(dtype), flag: flag, after: true)
+            }
+            let conv = concatenated([history(.key, p.key), history(.value, p.value)], axis: -1)
+            let ssm = concatenated([history(.postAttention, p.postAttention), history(.postMLP, p.postMLP)], axis: -1)
+            stagedRoots.append(contentsOf: [conv, ssm])
+            try recurrentState[0].stageCaptured(modelLayerIndex: slot, conv: conv, ssm: ssm, positions: length)
+            return
+        }
         func ctx(_ k: Inkling2ConvKind, _ prev: MLXArray) -> MLXArray { concatenated([prev, all[k]!.input.asType(dtype)], axis: 1) }
         let conv = concatenated([ctx(.key, p.key), ctx(.value, p.value)], axis: -1)
         let ssm = concatenated([ctx(.postAttention, p.postAttention), ctx(.postMLP, p.postMLP)], axis: -1)

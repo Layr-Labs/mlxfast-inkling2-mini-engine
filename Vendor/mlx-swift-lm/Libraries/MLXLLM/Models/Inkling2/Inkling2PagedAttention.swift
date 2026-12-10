@@ -228,7 +228,7 @@ public enum Inkling2PagedAttention {
         /// `[B, 8]` int32: query start, base, table length, window, scale bits,
         /// the plan's partitions per row and its row count.
         let rowInfo: MLXArray
-        private let siblingFlagAnchor: MLXArray?
+        fileprivate let siblingFlagAnchor: MLXArray?
         let maxPartitions: Int
         /// Arrival counters and partition states of the fused kernel, shared by
         /// the plan's calls (which run one after another on one stream).
@@ -256,7 +256,7 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
+                if (3 ... 4).contains(queries), let sib = siblingFlag {
                     self.siblingFlagAnchor = sib
                     let baseInfo = MLXArray(
                         [
@@ -527,9 +527,16 @@ public enum Inkling2PagedAttention {
         var psub = subPartitionCount(
             requested: subPartitions, b: b, kvHeads: kvHeads, queries: l, gqa: gqa,
             maxPartitions: plan.maxPartitions, headDim: headDim, elementSize: dtype.size)
-        var splitQPT = queriesPerThreadgroup(
-            split: true, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size,
-            simdgroupsPerBlock: psub)
+        let hasTopology = plan.siblingFlagAnchor != nil
+        let hasFourRowTopology = l == 4 && hasTopology
+        // Each sibling group needs its own mapping from logical positions to the dense tail.
+        func classicQPT(_ simdgroups: Int) -> Int {
+            let qpt = queriesPerThreadgroup(
+                split: true, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size,
+                simdgroupsPerBlock: simdgroups)
+            return hasTopology ? min(qpt, hasFourRowTopology ? 1 : 2) : qpt
+        }
+        var splitQPT = classicQPT(psub)
         if case .segmentBuckets(let buckets) = cache.storage {
             precondition(
                 l <= splitMaximumQueries && kernel != .prefill && kernel != .sequential,
@@ -546,11 +553,14 @@ public enum Inkling2PagedAttention {
         let canSplitPhase8 =
             headDim % 32 == 0 && gqa <= 8 && relativeWidth <= maximumRelativeDim
             && pageSize == 16 && partitionTokens == 128
-        let splitPhase8QPT = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
+        let canPairQueries = l >= 2 && 2 * gqa <= 8
+        let splitPhase8QPT = canPairQueries && !hasFourRowTopology ? 2 : 1
         let useFused8 = canSplitPhase8 && subPartitions == nil
-        let fusedQPT = useFused8 ? splitPhase8QPT : splitQPT
+        var fusedQPT = useFused8 && canPairQueries ? 2 : useFused8 ? 1 : splitQPT
+        let siblingGroup = useFused8 && fusedQPT == 2 && hasFourRowTopology
+        let fusedGroups = (l + fusedQPT - 1) / fusedQPT + (siblingGroup ? 1 : 0)
         var fusedStates =
-            b * kvHeads * ((l + fusedQPT - 1) / fusedQPT) * fusedQPT * gqa * plan.maxPartitions
+            b * kvHeads * fusedGroups * fusedQPT * gqa * plan.maxPartitions
             * (headDim + 2)
         let pass: Pass
         switch kernel {
@@ -606,8 +616,8 @@ public enum Inkling2PagedAttention {
             && psub == 2
         {
             psub = 1
-            splitQPT = queriesPerThreadgroup(
-                split: true, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size)
+            splitQPT = classicQPT(psub)
+            fusedQPT = splitQPT
             fusedStates =
                 b * kvHeads * ((l + splitQPT - 1) / splitQPT) * splitQPT * gqa * plan.maxPartitions
                 * (headDim + 2)
@@ -618,7 +628,7 @@ public enum Inkling2PagedAttention {
         switch pass {
         case .sequential:
             qpt =
-                useSeq8
+                useSeq8 || plan.siblingFlagAnchor != nil
                 ? splitPhase8QPT
                 : queriesPerThreadgroup(
                     split: false, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size)
@@ -628,7 +638,8 @@ public enum Inkling2PagedAttention {
         default: qpt = splitQPT
         }
         let blocks = pass == .prefill ? (qpt * gqa + 15) / 16 : (qpt * gqa + 7) / 8
-        let groups = (l + qpt - 1) / qpt
+        let fusedSiblingGroup = pass == .fused && siblingGroup
+        let groups = (l + qpt - 1) / qpt + (fusedSiblingGroup ? 1 : 0)
         // 8-simdgroup split-phase kernels (`fused8Body` / `split8Body` / `sequential8Body`)
         // use `psub = 8` (256 threads/TG, `blocks = 1`); classic split/fused use `psub`.
         let passPSUB: Int
@@ -671,7 +682,7 @@ public enum Inkling2PagedAttention {
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
             write: write, psub: passPSUB, densePrefill: densePrefill,
             rowLimited: liveRows != nil && pass == .fused && useFused8 && b == 1 && l > 1,
-            hasGate: fusedGate != nil,
+            siblingGroup: fusedSiblingGroup, hasGate: fusedGate != nil,
             hasGateLut: hasGateLut,
             prefillReg8: prefillReg8,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
@@ -930,8 +941,9 @@ public enum Inkling2PagedAttention {
         else { return nil }
         let gqa = queryHeads / kvHeads
         guard gqa <= 8 else { return nil }
-        let qpt = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
-        let groups = (l + qpt - 1) / qpt
+        let qpt = l >= 2 && 2 * gqa <= 8 ? 2 : 1
+        let siblingGroup = qpt == 2 && l == 4 && plan.siblingFlagAnchor != nil
+        let groups = (l + qpt - 1) / qpt + (siblingGroup ? 1 : 0)
         let fusedStates = b * kvHeads * groups * qpt * gqa * plan.maxPartitions * (headDim + 2)
         guard fusedStates * 4 <= fusedWorkspaceLimit else { return nil }
         if (qpt * gqa + 7) / 8 > 1, let cap = fusedMultiBlockCap, plan.maxPartitions > cap {
@@ -961,7 +973,7 @@ public enum Inkling2PagedAttention {
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
-            write: write, psub: 8, rowLimited: rowLimited, u4Opt: Self.fused8U4Opt & 1, prep: prepVar)
+            write: write, psub: 8, rowLimited: rowLimited, siblingGroup: siblingGroup, u4Opt: Self.fused8U4Opt & 1, prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
@@ -1194,6 +1206,8 @@ public enum Inkling2PagedAttention {
         var densePrefill: Bool = false
         /// The fused kernel takes a batch-1 verify window's row limit (`deadTile`).
         var rowLimited: Bool = false
+        /// Dispatch the hybrid sibling separately so the chain retains two-query groups.
+        var siblingGroup: Bool = false
         /// Fuse output-gate sigmoid into prefill/sequential epilogue.
         var hasGate: Bool = false
         /// Use vectorized `bfloat4` + `sigmoidTable` LUT for prefill fused output gate.
@@ -1204,12 +1218,10 @@ public enum Inkling2PagedAttention {
         var u4Opt: Int = 0
         var prep: PrepVariant? = nil
 
-        /// The merge pass also uses the split8 writer's sibling bounds.
         var mergeVariant: Variant {
             Variant(
                 dtype: dtype, headDim: headDim, gqa: 1, qpt: 1, storageBindings: 0,
-                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false,
-                psub: psub == 8 ? 8 : 1)
+                tokenMajor: tokenMajor, extent: 0, relativeWidth: 0, write: false)
         }
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
@@ -1220,7 +1232,6 @@ public enum Inkling2PagedAttention {
             if pass == .merge || pass == .mergeAfter {
                 return [
                     ("T", dtype), ("D", headDim), ("PTOK", partitionTokens), ("TM", tokenMajor),
-                    ("SIBLING_TILE", psub == 8),
                 ]
             }
             if pass == .prefill {
@@ -1239,7 +1250,7 @@ public enum Inkling2PagedAttention {
                     ("NTOT", p.ntot), ("QO", 0), ("RO", p.ro), ("SO", p.so), ("KO", p.ko), ("VO", p.vo),
                     ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
                     ("CAP", p.capture), ("OGATE", p.gateOffset >= 0), ("OGO", max(0, p.gateOffset)),
-                    ("U4_OPT", u4Opt),
+                    ("U4_OPT", u4Opt), ("SIBLING_GROUP", siblingGroup),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -1250,7 +1261,7 @@ public enum Inkling2PagedAttention {
             if pass == .fused { template.append(("FUSED_PARTS", fusedMaximumPartitions)) }
             if pass != .sequential { template.append(("PSUB", psub)) }
             if psub == 8 && (pass == .fused || pass == .split || pass == .splitItemsFirst || pass == .splitItems) {
-                template.append(("U4_OPT", u4Opt))
+                template += [("U4_OPT", u4Opt), ("SIBLING_GROUP", siblingGroup)]
             }
             return template
         }
@@ -1261,7 +1272,7 @@ public enum Inkling2PagedAttention {
             switch pass {
             case .merge, .mergeAfter:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_"
-                    + (tokenMajor ? "tm" : "hm") + (psub == 8 ? "_sib" : "")
+                    + (tokenMajor ? "tm" : "hm")
             case .fusedPrep:
                 let p = prep!
                 return "inkling2_paged_fusedprep_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_k\(p.kvHeads)_q\(qpt)_"

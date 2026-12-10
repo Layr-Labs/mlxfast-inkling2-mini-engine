@@ -41,8 +41,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     static let naxSimtMaxRows: Int = {
         guard let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_NAX_SIMT_MAX"],
             let v = Int(raw)
-        else { return 3 }
-        return max(0, min(v, 3))
+        else { return 4 }
+        return max(0, min(v, 4))
     }()
     private struct ShortlistQ4 {
         let list: MLXArray
@@ -3237,7 +3237,7 @@ uint mh=ink2_nax_minhb(tgTau[0],upper,tgMin,tid,sg,lane); if (tid==0u) meta[8u+r
 """, header: naxH256Header)
 
     /// Stage 1 `H256 + 4D-SignSym K=256` (`SG=8`, 0 B TG SRAM in K-loop):
-    /// `USE_SIMT=true` (`M=1..3`, dynamic `lr` specialization) and `USE_SIMT=false` (`M=4..8` NAX).
+    /// `USE_SIMT=true` (`M=1..4`, dynamic `lr` specialization) and `USE_SIMT=false` (`M=5..8` NAX).
     private static let nax4dStage1Kernel = MLXFast.metalKernel(
         name: "inkling2_certified_nax_4d_stage1",
         inputNames: ["pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta"],
@@ -3252,19 +3252,22 @@ if constexpr (USE_SIMT) {
   const uint wNb=((lane>>1u)&3u)|((lane>>2u)&4u), k0=(lane&1u)|((lane>>2u)&2u);
   float acc[4][RC];
   #pragma unroll
-  for (int t=0;t<4;++t) for (int r=0;r<RC;++r) acc[t][r]=0.0f;
+  for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) acc[t][r]=0.0f;
   if (n32<totalN32) {
     const device half4* x4=(const device half4*)xHalf;
     const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
     if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
+    else if (RC == 4 && lr == 3) { ink2_nax_s1_simt_kloop<(RC >= 3 ? 3 : RC), RC, K>(rw, x4, k0, lane, acc); }
     else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
     else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
   }
   threadgroup uint tgLb[8][RC]; threadgroup ulong tgBp[8][RC];
+  #pragma unroll
   for (int r=0;r<RC;++r) {
+    if (HAS_LIVE_ROWS && r>=lr) continue;
     uint bl=0u; ulong bp=0ull;
-    if (n32<totalN32 && (!HAS_LIVE_ROWS||r<lr) && (lane&9u)==0u) {
+    if (n32<totalN32 && (lane&9u)==0u) {
       float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
       float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
       bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u); uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
@@ -3808,7 +3811,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let lrIn = liveRows ?? Self.emptyI32
         let disL2R = allowL2RAbort ? (siblingFlag ?? Self.zeroI32) : Self.oneI32
         let dSmall = (hasDraft && draftsIn.dim(0) < 8) ? 1 : 0
-        let useSimt = r <= Self.naxSimtMaxRows, rc = min(r, 3)
+        let useSimt = r <= Self.naxSimtMaxRows, rc = min(r, 4)
         let prepTGs = useSimt ? r : 8
         let prepSK = hasDraft ? 8 : sk
         let prep = Self.launchCache.launch(

@@ -91,7 +91,8 @@ enum Inkling2ProjectionFusion {
         valueProjected vProj: MLXArray?, eps: Float,
         kvHeads: Int, logScale: LogScale, slot: Int, state: Inkling2StepState
     ) -> (queries: MLXArray, relativeStates: MLXArray, sinks: MLXArray, keys: MLXArray, values: MLXArray)? {
-        guard active, prepAllEnabled, Inkling2StageFusion.active else { return nil }
+        guard active, prepAllEnabled, Inkling2StageFusion.active,
+            Inkling2SiblingVerify.flag(forRows: qx.dim(1), batch: qx.dim(0)) == nil else { return nil }
         let kStored = state.convState(slot: slot, .key), vStored = state.convState(slot: slot, .value)
         guard (kStored != nil) == (vStored != nil) else { return nil }
         let hasPrev = kStored != nil
@@ -215,7 +216,7 @@ enum Inkling2ProjectionFusion {
             products.strides[2] == 1
         else { return nil }
         let (b, l, c) = (products.dim(0), products.dim(1), products.dim(2))
-        guard c == heads * wideRow, b * l * heads >= simpleReductionRows else { return nil }
+        guard Inkling2SiblingVerify.flag(forRows: l, batch: b) == nil, c == heads * wideRow, b * l * heads >= simpleReductionRows else { return nil }
 
         let kernel: Int, taps: MLXArray
         var dynamic: MLXArray? = nil

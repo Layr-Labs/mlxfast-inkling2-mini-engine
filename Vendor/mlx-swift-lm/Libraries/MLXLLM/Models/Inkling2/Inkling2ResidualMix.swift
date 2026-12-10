@@ -539,7 +539,7 @@ device Y* op=mlpOut+base;
         _ conv: Inkling2ShortConvolution, _ attended: MLXArray, _ hidden: MLXArray,
         _ mlpBlocks: [MLXArray], _ queries: MLXArray, _ slot: Int, _ state: Inkling2StepState
     ) -> (l: Int, h: Int, states: Int, prev: MLXArray, hasPrev: Bool, baseInputs: [MLXArray])? {
-        guard active, Inkling2StageFusion.active, conv.kernel == 4, attended.ndim == 3, attended.dim(0) == 1,
+        guard Inkling2SiblingVerify.flag(forRows: attended.dim(1), batch: attended.dim(0)) == nil, active, Inkling2StageFusion.active, conv.kernel == 4, attended.ndim == 3, attended.dim(0) == 1,
             attended.shape == hidden.shape, attended.dtype == hidden.dtype,
             Inkling2StageFusion.floatTypes.contains(attended.dtype),
             Inkling2StageFusion.floatTypes.contains(conv.weight.dtype), queries.dtype == .float32

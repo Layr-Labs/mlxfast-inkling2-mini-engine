@@ -430,7 +430,12 @@ final class Inkling2Attention: Module {
         let qTail = (tailQueries.flatMap { ($0 > 0 && $0 < l && isFull && b == 1) ? $0 : nil })
         let qL = qTail ?? l
         let xQuery = qTail.map { x[0..., (l - $0)..., 0...] } ?? x
-        let queryPositions = qTail.map { state.positions[0..., (l - $0)...] } ?? state.positions
+        let queryPositions: MLXArray
+        if qTail == nil, let flag = Inkling2SiblingVerify.flag(forRows: l, batch: b) {
+            queryPositions = take(state.positions, Inkling2SiblingVerify.logicalColumns(l, flag: flag), axis: 1)
+        } else {
+            queryPositions = qTail.map { state.positions[0..., (l - $0)...] } ?? state.positions
+        }
         let logScale: Inkling2ProjectionFusion.LogScale =
             isFull
             ? .positions(queryPositions, floor: logScalingFloor, alpha: logScalingAlpha)
@@ -630,9 +635,17 @@ final class Inkling2Attention: Module {
         if let keyWeight = buffers.key, let valueWeight = buffers.value {
             let kvRows = keyProjection.weight.dim(0), kTotal = keyWeight.dim(0)
             let vRows = valueProjection.weight.dim(0), vTotal = valueWeight.dim(0)
-            let k = matmulProj(key, transposedWeight: keyWeight, paddedWeight: buffers.keyPadded)
-            let v = matmulProj(
-                value, transposedWeight: valueWeight, paddedWeight: buffers.valuePadded)
+            let k: MLXArray, v: MLXArray
+            if !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
+                let kv = Inkling2PrefillGEMM.fastMatmulPair(
+                    key, transposedWeight: buffers.keyPadded ?? keyWeight,
+                    value, transposedWeight: buffers.valuePadded ?? valueWeight)
+            {
+                (k, v) = kv
+            } else {
+                k = matmulProj(key, transposedWeight: keyWeight, paddedWeight: buffers.keyPadded)
+                v = matmulProj(value, transposedWeight: valueWeight, paddedWeight: buffers.valuePadded)
+            }
             products.key = k[.ellipsis, ..<kvRows]
             products.keyDynamic = k[.ellipsis, kvRows ..< kTotal]
             products.value = v[.ellipsis, ..<vRows]

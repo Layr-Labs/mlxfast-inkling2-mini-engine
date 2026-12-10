@@ -113,9 +113,16 @@ extension EngineLoopV2 {
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }()
 
+    private static let mtpLookupSpeculationEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_SPEC_OVERLAP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+
     private typealias MTPPrelaunchRow = (
         id: CBv2RequestID, batchIndex: Int, seed: Int32, hidden: MLXArray,
-        state: any CBv2MTPRequestState, committedDrafts: Int, remaining: Int
+        state: any CBv2MTPRequestState, committedDrafts: Int, remaining: Int,
+        confirmedSuffix: ArraySlice<Int>
     )
 
     private func mtpTryPrelaunchNextDraft(
@@ -154,6 +161,12 @@ extension EngineLoopV2 {
                 requestState: row.state, confirmedInputTokens: 1 + n,
                 committedDraftTokens: verify.draftIDs[b ..< (b + 1), 0 ..< n],
                 committedTargetHidden: verify.lastHidden[b ..< (b + 1), 0 ..< n, 0...])
+            if !row.confirmedSuffix.isEmpty,
+                let history = row.state as? any CBv2MTPHostTokenHistory,
+                let rec = scheduler.record(for: row.id)
+            {
+                history.updateConfirmedTokenHistory(rec.tokens, appending: row.confirmedSuffix)
+            }
         }
         let seedTokens = batch == 1 ? [rows[0].seed] : rows.map(\.seed)
         let seedCol = MLXArray(seedTokens, [batch, 1])
@@ -344,9 +357,11 @@ extension EngineLoopV2 {
         }
         let draftCount = verify.rows.count * k
         let targetWidth = 1 + k
-        let isSiblingRound =
-            verify.hasSiblingFlag && verify.rows.count == 1 && k == 2
-            && host.count > draftCount + targetWidth && host[draftCount + targetWidth] != 0
+        let topology = verify.hasSiblingFlag && verify.rows.count == 1
+            && host.count > draftCount + targetWidth
+            ? CBv2MTPSiblingVerifyFlag.Mode(packetValue: host[draftCount + targetWidth], draftDepth: k)
+            : .linear
+        let isSiblingRound = topology.siblingColumn != nil
 
         // Fast path for an active single-stream continuing MTP verify round:
         // scan `host` in-place (zero temporary draft/target arrays), commit
@@ -378,14 +393,10 @@ extension EngineLoopV2 {
                 rec.request.sampling.topLogprobs == 0
             {
                 var accepted = 0
-                var siblingBranch2 = false
+                var acceptedSiblingColumn: Int?
                 if isSiblingRound {
-                    if host[k] == host[0] {
-                        accepted = 1
-                    } else if host[k] == host[1] {
-                        accepted = 1
-                        siblingBranch2 = true
-                    }
+                    (accepted, acceptedSiblingColumn) = topology.accept(
+                        draft: { host[$0] }, target: { host[k + $0] })
                 } else {
                     while accepted < k, host[k + accepted] == host[accepted] {
                         accepted += 1
@@ -398,7 +409,7 @@ extension EngineLoopV2 {
                     let invalid = CBv2NonFiniteLogits.invalidTarget
                     let hasStopTokens = !rec.request.stopTokens.isEmpty
                     for i in 0 ..< confirmed {
-                        let rawToken = host[k + ((siblingBranch2 && i == 1) ? 2 : i)]
+                        let rawToken = host[k + (i == 1 ? acceptedSiblingColumn ?? i : i)]
                         if rawToken == invalid
                             || (hasStopTokens && rec.request.stopTokens.contains(Int(rawToken)))
                         {
@@ -416,17 +427,14 @@ extension EngineLoopV2 {
                         id: id, draftedDepth: k, acceptedDepth: observedAccepted,
                         endedByTruncation: acceptanceTruncated)
                     let committedDraftCount = min(accepted, max(0, confirmed - 1))
-                    let hiddenColumn =
-                        (siblingBranch2 && confirmed == 2)
-                        ? 2
-                        : CBv2MTPHiddenIndex.carryColumn(
+                    let hiddenColumn = (confirmed == 2 ? acceptedSiblingColumn : nil)
+                        ?? CBv2MTPHiddenIndex.carryColumn(
                             targetOutputIndex: confirmed - 1, draftDepth: k)
                     let nextCarryHidden = verify.lastHidden[
                         0 ..< 1, hiddenColumn ..< (hiddenColumn + 1), 0...]
                     let nextRemaining = rec.request.maxTokens - (rec.generatedTokenCount + confirmed)
                     var speculationConfirmed = false
-                    if !verify.skippedDrafter,
-                        let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
+                    if let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
                         let state = metadata.assistantState
                     {
                         let sibSpecOK =
@@ -436,10 +444,10 @@ extension EngineLoopV2 {
                         let matchesDeviceExact =
                             sibSpecOK
                             && nextRemaining >= 2
+                            && !rec.isPaused && !rec.cancelRequested
                             && confirmed == accepted + 1
                             && committedDraftCount == accepted
-                            && ((siblingBranch2 && hiddenColumn == 2 && accepted == 1)
-                                || (!siblingBranch2 && hiddenColumn == accepted))
+                            && hiddenColumn == (acceptedSiblingColumn ?? accepted)
                             && accepted <= k
                         if matchesDeviceExact {
                             speculator.confirmSpeculation(
@@ -450,9 +458,18 @@ extension EngineLoopV2 {
                             speculator.dropSpeculation(requestState: state)
                         }
                     }
+                    var kept: [Int] = []
+                    kept.reserveCapacity(confirmed)
+                    for i in 0 ..< confirmed {
+                        let token = Int(host[k + (i == 1 ? acceptedSiblingColumn ?? i : i)])
+                        scheduler.recordSampled(id: id, token: token)
+                        kept.append(token)
+                    }
+                    (metadata.assistantState as? any CBv2MTPHostTokenHistory)?
+                        .updateConfirmedTokenHistory(rec.tokens)
                     let prelaunchedAssistantFinalized =
                         !speculationConfirmed
-                        && !siblingBranch2
+                        && acceptedSiblingColumn == nil
                         && !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled)
                         && !verify.includesAssistantPrefill && nextRemaining >= 2
                         && rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
@@ -465,23 +482,17 @@ extension EngineLoopV2 {
                             driver: mtp, verify: verify,
                             rows: [(
                                 id: id, batchIndex: 0,
-                                seed: host[k + ((siblingBranch2 && confirmed == 2) ? 2 : confirmed - 1)],
+                                seed: host[k + hiddenColumn],
                                 hidden: nextCarryHidden, state: metadata.assistantState!,
-                                committedDrafts: committedDraftCount, remaining: nextRemaining
+                                committedDrafts: committedDraftCount, remaining: nextRemaining,
+                                confirmedSuffix: []
                             )])
 
-                    var kept: [Int] = []
-                    kept.reserveCapacity(confirmed)
-                    for i in 0 ..< confirmed {
-                        let token = Int(host[k + ((siblingBranch2 && i == 1) ? 2 : i)])
-                        scheduler.recordSampled(id: id, token: token)
-                        kept.append(token)
-                    }
                     let rejected = targetWidth - confirmed
                     if let evaluations = verify.recurrentEvaluations[id] {
                         if evaluations.count == 1, evaluations[0].isCaptured {
                             do {
-                                let keepPos = (siblingBranch2 && confirmed == 2) ? 3 : confirmed
+                                let keepPos = hiddenColumn + 1
                                 try evaluations[0].commit(keepPositions: keepPos)
                             } catch {
                                 preconditionFailure(
@@ -504,8 +515,10 @@ extension EngineLoopV2 {
                             }
                         }
                     }
-                    if siblingBranch2 && confirmed == 2 {
-                        for sequence in metadata.storageRows { sequence.promoteSiblingBranch2() }
+                    if let column = acceptedSiblingColumn, confirmed == 2 {
+                        for sequence in metadata.storageRows {
+                            sequence.promoteSibling(column: column, verificationWidth: targetWidth)
+                        }
                     } else if rejected > 0 {
                         for sequence in metadata.storageRows { sequence.rollback(rejected) }
                     }
@@ -514,10 +527,8 @@ extension EngineLoopV2 {
                         let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                         let state = metadata.assistantState
                     {
-                        let draftSlice =
-                            (siblingBranch2 && committedDraftCount == 1)
-                            ? verify.draftIDs[0 ..< 1, 1 ..< 2]
-                            : verify.draftIDs[0 ..< 1, 0 ..< committedDraftCount]
+                        let draftStart = committedDraftCount == 1 ? (acceptedSiblingColumn ?? 1) - 1 : 0
+                        let draftSlice = verify.draftIDs[0 ..< 1, draftStart ..< draftStart + committedDraftCount]
                         stateful.finalizeRound(
                             requestState: state,
                             confirmedInputTokens: 1 + committedDraftCount,
@@ -680,7 +691,7 @@ extension EngineLoopV2 {
             var naturalEmitted: Int
             var constraintFailure: String? = nil
             var nonFiniteAfterPrefix = false
-            var siblingBranch2 = false
+            var acceptedSiblingColumn: Int?
         }
 
         // Resolve each row's natural target-authoritative prefix, then choose
@@ -741,14 +752,10 @@ extension EngineLoopV2 {
             }
 
             var accepted = 0
-            var siblingBranch2 = false
+            var acceptedSiblingColumn: Int?
             if isSiblingRound && batchIndex == 0 {
-                if targets[0] == drafts[0] {
-                    accepted = 1
-                } else if targets[0] == drafts[1] {
-                    accepted = 1
-                    siblingBranch2 = true
-                }
+                (accepted, acceptedSiblingColumn) = topology.accept(
+                    draft: { Int32(drafts[$0]) }, target: { Int32(targets[$0]) })
             } else if let span = metadata.freeSpan {
                 while accepted < k, targets[accepted] == drafts[accepted],
                     span.continues(with: drafts[accepted])
@@ -763,8 +770,8 @@ extension EngineLoopV2 {
                 while accepted < k, targets[accepted] == drafts[accepted] { accepted += 1 }
             }
             let committed: [Int]
-            if siblingBranch2 {
-                committed = [drafts[1], targets[2], targets[2]]
+            if let column = acceptedSiblingColumn {
+                committed = [drafts[column - 1]] + Array(repeating: targets[column], count: k)
             } else {
                 committed = (0 ..< targetWidth).map { $0 < accepted ? drafts[$0] : targets[$0] }
             }
@@ -781,10 +788,10 @@ extension EngineLoopV2 {
             // target logits: commit nothing and fail the request exactly like
             // any other finalize-time verify failure.
             let hasInvalidTarget: Bool
-            if siblingBranch2 {
+            if let column = acceptedSiblingColumn {
                 hasInvalidTarget =
                     (naturalEmitted >= 1 && targets[0] == Int(CBv2NonFiniteLogits.invalidTarget))
-                    || (naturalEmitted >= 2 && targets[2] == Int(CBv2NonFiniteLogits.invalidTarget))
+                    || (naturalEmitted >= 2 && targets[column] == Int(CBv2NonFiniteLogits.invalidTarget))
             } else {
                 hasInvalidTarget = targets[..<naturalEmitted].contains(Int(CBv2NonFiniteLogits.invalidTarget))
             }
@@ -805,7 +812,7 @@ extension EngineLoopV2 {
                     committed: committed,
                     accepted: accepted,
                     naturalEmitted: naturalEmitted,
-                    siblingBranch2: siblingBranch2))
+                    acceptedSiblingColumn: acceptedSiblingColumn))
         }
 
         if let logits = verify.constraintLogits {
@@ -869,7 +876,7 @@ extension EngineLoopV2 {
                 let rec = outcome.rec
                 let emittedCount = perRowWidth ? outcome.naturalEmitted : commonEmitted
                 guard emittedCount > 0,
-                    !outcome.siblingBranch2,
+                    outcome.acceptedSiblingColumn == nil,
                     outcome.constraintFailure == nil, !outcome.nonFiniteAfterPrefix,
                     outcome.metadata.freeSpan == nil, rec.request.tokenConstraint == nil,
                     rec.request.stopStrings.isEmpty, rec.request.sampling.topLogprobs == 0,
@@ -881,11 +888,8 @@ extension EngineLoopV2 {
                 let rem = rec.request.maxTokens - (rec.generatedTokenCount + emittedCount)
                 guard !rec.request.stopTokens.contains(lastToken), rem >= 2
                 else { prelaunchRows.removeAll(); break }
-                let col =
-                    (outcome.siblingBranch2 && emittedCount == 2)
-                    ? 2
-                    : CBv2MTPHiddenIndex.carryColumn(
-                        targetOutputIndex: emittedCount - 1, draftDepth: k)
+                let col = CBv2MTPHiddenIndex.carryColumn(
+                    targetOutputIndex: emittedCount - 1, draftDepth: k)
                 prelaunchRows.append((
                     id: outcome.metadata.id, batchIndex: outcome.batchIndex,
                     seed: Int32(lastToken),
@@ -893,7 +897,7 @@ extension EngineLoopV2 {
                         outcome.batchIndex ..< (outcome.batchIndex + 1), col ..< (col + 1), 0...],
                     state: state,
                     committedDrafts: min(outcome.accepted, max(0, emittedCount - 1)),
-                    remaining: rem))
+                    remaining: rem, confirmedSuffix: outcome.committed.prefix(emittedCount)))
             }
             if prelaunchRows.count == outcomes.count {
                 if let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating {
@@ -909,8 +913,7 @@ extension EngineLoopV2 {
                         let matchesDeviceExact =
                             sibSpecOK
                             && emittedCount == acc + 1 && row.committedDrafts == acc
-                            && ((outcome.siblingBranch2 && col == 2 && acc == 1)
-                                || (!outcome.siblingBranch2 && col == acc))
+                            && col == acc
                             && acc <= k && !verify.hasAcceptMask && verify.constraintLogits == nil
                             && outcome.metadata.freeSpan == nil
                             && outcome.committed[acc] == outcome.targets[col]
@@ -1044,6 +1047,8 @@ extension EngineLoopV2 {
 
             // Correct KV and scheduler state before any terminal release.
             let confirmed = kept.count
+            (metadata.assistantState as? any CBv2MTPHostTokenHistory)?
+                .updateConfirmedTokenHistory(rec.tokens)
             let observedAccepted = min(accepted, confirmed)
             let wantsLogprobs = rec.request.sampling.topLogprobs > 0
             let emittedFinalEarly =
@@ -1090,7 +1095,7 @@ extension EngineLoopV2 {
                     // tokens restore the pre-verify snapshot by rollback.
                     do {
                         if confirmed > 0 {
-                            let keepPos = (outcome.siblingBranch2 && confirmed == 2) ? 3 : confirmed
+                            let keepPos = confirmed == 2 ? (outcome.acceptedSiblingColumn ?? 1) + 1 : confirmed
                             try evaluations[0].commit(keepPositions: keepPos)
                         } else {
                             try evaluations[0].rollback()
@@ -1116,8 +1121,10 @@ extension EngineLoopV2 {
                     }
                 }
             }
-            if outcome.siblingBranch2 && confirmed == 2 {
-                for sequence in metadata.storageRows { sequence.promoteSiblingBranch2() }
+            if let column = outcome.acceptedSiblingColumn, confirmed == 2 {
+                for sequence in metadata.storageRows {
+                    sequence.promoteSibling(column: column, verificationWidth: targetWidth)
+                }
                 anyRejected = true
             } else if rejected > 0 {
                 for sequence in metadata.storageRows { sequence.rollback(rejected) }
@@ -1129,10 +1136,9 @@ extension EngineLoopV2 {
                 confirmed > 0, let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 let state = metadata.assistantState
             {
-                let draftSlice =
-                    (outcome.siblingBranch2 && committedDraftCount == 1)
-                    ? verify.draftIDs[batchIndex ..< batchIndex + 1, 1 ..< 2]
-                    : verify.draftIDs[batchIndex ..< batchIndex + 1, 0 ..< committedDraftCount]
+                let draftStart = committedDraftCount == 1 ? (outcome.acceptedSiblingColumn ?? 1) - 1 : 0
+                let draftSlice = verify.draftIDs[
+                    batchIndex ..< batchIndex + 1, draftStart ..< draftStart + committedDraftCount]
                 stateful.finalizeRound(
                     requestState: state,
                     confirmedInputTokens: 1 + committedDraftCount,
@@ -1277,10 +1283,8 @@ extension EngineLoopV2 {
                 // `finalize`, after this round). Lease expiry is evaluated
                 // centrally in `processLeaseExpiry` — identical typed-terminal
                 // semantics to the ordinary decode path.
-                let hiddenColumn =
-                    (outcome.siblingBranch2 && confirmed == 2)
-                    ? 2
-                    : CBv2MTPHiddenIndex.carryColumn(
+                let hiddenColumn = (confirmed == 2 ? outcome.acceptedSiblingColumn : nil)
+                    ?? CBv2MTPHiddenIndex.carryColumn(
                         targetOutputIndex: confirmed - 1, draftDepth: k)
                 if !speculationHandledEarly,
                     let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
@@ -1291,10 +1295,10 @@ extension EngineLoopV2 {
                         || ((mtp.drafter as? any CBv2MTPSiblingFlagProvider)?
                             .speculationSupportsSibling(requestState: state) == true)
                     let matchesDeviceExact =
-                        sibSpecOK
+                        sibSpecOK && !rec.isPaused && !rec.cancelRequested
+                        && rec.request.maxTokens - rec.generatedTokenCount >= 2
                         && confirmed == accepted + 1 && committedDraftCount == accepted
-                        && ((outcome.siblingBranch2 && hiddenColumn == 2 && accepted == 1)
-                            || (!outcome.siblingBranch2 && hiddenColumn == accepted))
+                        && hiddenColumn == (outcome.acceptedSiblingColumn ?? accepted)
                         && accepted <= k && !verify.hasAcceptMask
                         && verify.constraintLogits == nil && metadata.freeSpan == nil
                         && kept[accepted] == outcome.targets[hiddenColumn]
@@ -1362,7 +1366,8 @@ extension EngineLoopV2 {
         _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver
     ) {
         guard Self.mtpPostVerifySpeculationEnabled,
-            !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled),
+            !verify.skippedDrafter || Self.mtpLookupSpeculationEnabled,
+            mtp.config.acceptance == .exact,
             nativeShutdownState == nil,
             verify.rows.count == 1,
             verify.k > 0,
@@ -1384,6 +1389,7 @@ extension EngineLoopV2 {
             draftTokens: draftTokens,
             depth: k,
             draftDepth: nextDraftDepth,
+            usesSiblingVerification: verify.hasSiblingFlag,
             requestState: state)
         guard !roots.isEmpty else { return }
         do {

@@ -1,7 +1,3 @@
-// Wave 3A: Adaptive W=3 LoopSeer Root-Fork sibling verification carrier.
-// Propagates a device-resident `[1]` int32 flag (`0` = linear [carry, d0, d1],
-// `1` = sibling root-fork [carry, d0_top1, d0_top2]) through target attention
-// and short-convolution kernels with zero host sync and zero extra PSOs.
 import Foundation
 import MLX
 import MLXLMCommon
@@ -66,6 +62,51 @@ public enum Inkling2SiblingVerify {
         case 3: return 0.65
         default: return 0.0
         }
+    }
+
+    static let hybridThreshold: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_HYBRID_MIN_P"],
+            let value = Float(raw), value.isFinite, (0 ... 1).contains(value)
+        {
+            return value
+        }
+        return 0.26
+    }()
+
+    static let metalHeader = """
+        inline int ink2_sibling_column(int rows, int mode) {
+            if (rows == 4 && mode == 2) return 3;
+            if ((rows == 3 || rows == 4) && mode == 1) return 2;
+            return -1;
+        }
+        """
+
+    static func logicalColumns(_ count: Int, flag: MLXArray) -> MLXArray {
+        let columns = MLXArray(Int32(0) ..< Int32(count))
+        var sibling = logicalAnd(equal(flag, 1), equal(columns, 2))
+        if count == 4 {
+            sibling = logicalOr(sibling, logicalAnd(equal(flag, 2), equal(columns, 3)))
+        }
+        return which(sibling, MLXArray(Int32(1)), columns)
+    }
+
+    static func convolutionHistory(
+        _ previous: MLXArray, _ input: MLXArray, flag: MLXArray, after: Bool
+    ) -> MLXArray {
+        let rows = input.dim(1), keep = previous.dim(1)
+        let context = concatenated([previous, input], axis: 1)
+        let columns = MLXArray(Int32(0) ..< Int32(rows)).reshaped(rows, 1)
+        let taps = MLXArray(Int32(0) ..< Int32(keep))
+        let logical = logicalColumns(rows, flag: flag).reshaped(rows, 1)
+        let history = after
+            ? which(equal(taps, Int32(keep - 1)), columns + Int32(keep), logical + taps + 1)
+            : logical + taps
+        return take(context, history, axis: 1).squeezed(axis: 0)
+    }
+
+    static func flag(forRows rows: Int, batch: Int = 1) -> MLXArray? {
+        guard batch == 1, (3 ... 4).contains(rows) else { return nil }
+        return current
     }
 
     public static func withFlag<T>(_ f: MLXArray?, _ body: () throws -> T) rethrows -> T {

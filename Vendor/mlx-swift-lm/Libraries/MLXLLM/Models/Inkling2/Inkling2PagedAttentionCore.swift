@@ -285,7 +285,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let wsKey = WorkspaceKey(engine: engine, isFull: isFull)
         if rows.count == 1 {
             let r0 = rows[0]
-            let sib = queries == 3 ? Inkling2SiblingVerify.current : nil
+            let sib = Inkling2SiblingVerify.flag(forRows: queries)
             let sKey = SinglePlanKey(
                 engine: engine, queryStart: r0.queryStart, base: r0.base,
                 tableLength: r0.tableLength, queries: queries, window: window, scale: scale,

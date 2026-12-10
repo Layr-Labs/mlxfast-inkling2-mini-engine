@@ -17,7 +17,7 @@ enum Inkling2RowSkip {
     static let threshold2: Float =
         parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T2")
         ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_THRESHOLD") ?? 0.35
-    static let threshold3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T3") ?? 0.30
+    static let threshold3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T3") ?? 0.45
     static let threshold4: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T4") ?? 0.30
     static let marginal1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M1") ?? 0.00
     static let marginal2: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M2") ?? 0.00
@@ -39,7 +39,7 @@ enum Inkling2RowSkip {
         let four = MLXArray([Int32(4)])
         let five = MLXArray([Int32(5)])
         let unlimited = MLXArray([Int32(1 << 20)])
-        let emptySibling = MLXArray([Int32(-1), Int32(0)])
+        let emptySibling = MLXArray([Int32(-1), Int32(0), Int32(0)])
         init() { eval(one, oneRow, three, four, five, unlimited, emptySibling) }
     }
     private static let constants = Constants()

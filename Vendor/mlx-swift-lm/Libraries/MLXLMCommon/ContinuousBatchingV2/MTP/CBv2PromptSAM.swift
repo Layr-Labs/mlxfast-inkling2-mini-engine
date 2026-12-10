@@ -7,7 +7,7 @@
 import Foundation
 import MLX
 
-/// Drafter opt-in provider for adaptive W=3 root-fork sibling verification (`[carry, d0_top1, d0_top2]`).
+/// Drafter opt-in provider for verification with a sibling of the first draft.
 public protocol CBv2MTPSiblingFlagProvider {
     func verificationSiblingFlag(for state: any CBv2MTPRequestState) -> MLXArray?
     func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool
@@ -17,8 +17,41 @@ public extension CBv2MTPSiblingFlagProvider {
     func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool { false }
 }
 
-/// Device-resident `[1]` int32 flag (`0` = linear `[carry, d0, d1]`, `1` = sibling `[carry, d0_top1, d0_top2]`).
+/// Device-resident `[1]` int32 topology for the physical verify columns.
 public enum CBv2MTPSiblingVerifyFlag {
+    enum Mode: Int32 {
+        case linear = 0
+        case rootFork = 1    // carry, A, B
+        case hybrid = 2      // carry, A, A1, B
+
+        init(packetValue: Int32, draftDepth: Int) {
+            switch (packetValue, draftDepth) {
+            case (1, 2 ... 3): self = .rootFork
+            case (2, 3): self = .hybrid
+            default: self = .linear
+            }
+        }
+
+        var siblingColumn: Int? {
+            switch self {
+            case .linear: nil
+            case .rootFork: 2
+            case .hybrid: 3
+            }
+        }
+
+        func accept(draft: (Int) -> Int32, target: (Int) -> Int32)
+            -> (count: Int, siblingColumn: Int?)
+        {
+            guard let siblingColumn else { return (0, nil) }
+            let root = target(0)
+            if root == draft(0) {
+                return (self == .hybrid && target(1) == draft(1) ? 2 : 1, nil)
+            }
+            return root == draft(siblingColumn - 1) ? (1, siblingColumn) : (0, nil)
+        }
+    }
+
     public struct Value: @unchecked Sendable {
         public let array: MLXArray
         public init(_ array: MLXArray) { self.array = array }
