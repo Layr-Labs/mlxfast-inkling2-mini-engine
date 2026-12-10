@@ -2218,9 +2218,26 @@ public final class Inkling2DSparkModel: Module {
         if (lane < uint(SPLIT_K)) { const size_t sIdx = size_t(qh * uint(SPLIT_K) + lane) * Q_ROWS + tok; m = pMax[sIdx]; l = pSum[sIdx]; }
         const float mMax = simd_max(m), w = (lane < uint(SPLIT_K) && l > 0.0f) ? exp(m - mMax) : 0.0f, lTot = simd_sum(l * w), myW = lTot > 0.0f ? (w / lTot) : 0.0f;
         float4 acc = float4(0.0f);
-        for (int sp = 0; sp < SPLIT_K; sp++) {
+        const device float* pBase = pOut + (size_t(qh * uint(SPLIT_K)) * Q_ROWS + tok) * 128u + lane * 4u;
+        const size_t spStride = size_t(Q_ROWS) * 128u;
+        int sp = 0;
+        for (; sp + 3 < SPLIT_K; sp += 4) {
+            const float w0 = simd_shuffle(myW, ushort(sp));
+            const float w1 = simd_shuffle(myW, ushort(sp + 1));
+            const float w2 = simd_shuffle(myW, ushort(sp + 2));
+            const float w3 = simd_shuffle(myW, ushort(sp + 3));
+            const float4 v0 = (w0 != 0.0f) ? *((const device float4*)(pBase + size_t(sp) * spStride)) : float4(0.0f);
+            const float4 v1 = (w1 != 0.0f) ? *((const device float4*)(pBase + size_t(sp + 1) * spStride)) : float4(0.0f);
+            const float4 v2 = (w2 != 0.0f) ? *((const device float4*)(pBase + size_t(sp + 2) * spStride)) : float4(0.0f);
+            const float4 v3 = (w3 != 0.0f) ? *((const device float4*)(pBase + size_t(sp + 3) * spStride)) : float4(0.0f);
+            if (w0 != 0.0f) acc = fma(v0, float4(w0), acc);
+            if (w1 != 0.0f) acc = fma(v1, float4(w1), acc);
+            if (w2 != 0.0f) acc = fma(v2, float4(w2), acc);
+            if (w3 != 0.0f) acc = fma(v3, float4(w3), acc);
+        }
+        for (; sp < SPLIT_K; sp++) {
             const float wsp = simd_shuffle(myW, ushort(sp));
-            if (wsp != 0.0f) acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)), float4(wsp), acc);
+            if (wsp != 0.0f) acc = fma(*((const device float4*)(pBase + size_t(sp) * spStride)), float4(wsp), acc);
         }
         ((device uint2*)(out + size_t(tok * uint(QH) + qh) * 128u))[lane] = uint2(dspark_pack2(acc.x, acc.y), dspark_pack2(acc.z, acc.w));
         """, header: metalHeader)

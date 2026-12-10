@@ -73,6 +73,8 @@ enum Inkling2PrefillOpt {
     static let moeBK16Tight: Int = envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT", default: d74Enabled ? 1 : 0)
     static let moeUpGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: d74Enabled ? 1 : 0) != 0
     static let moeDownGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY", default: 1) != 0
+    /// Zero-TG hoisted bit-unpack NVFP4 dequant (`DARKBLOOM_INKLING2_MOE_BITDEC`, default on when `!RANK_CB`).
+    static let moeBitDecEnabled: Bool = envInt("DARKBLOOM_INKLING2_MOE_BITDEC", default: 1) != 0
     /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `0` = baseline 1-TG 1024t `planKernel`):
     /// - `1`: 1-TG 512t (16-SG) privatized histogram + register-cached `uint4` + zero-atomic Phase-3 scatter (`planFastKernel`).
     /// - `2`: router-epilogue per-TG histogram (`Inkling2ExactFP32`) + multi-TG zero-atomic parallel scatter (`planParKernel`).
@@ -2842,6 +2844,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let inlineRaw = (opt & 1) != 0
         let rankCB = !isMx && (rankCBOverride ?? (pack.rankLut != nil))
         let directRank = rankCB && (directRankOverride ?? pack.directRank)
+        let bitDec = !isMx && !rankCB && Inkling2PrefillOpt.moeBitDecEnabled
         let effGatherBK = (gatherBK == 16 || gatherBK == 32) ? gatherBK : 0
         let effUseACT = effGatherBK > 0 && (up || useACT)
         let rawTight = max(0, min(2, Inkling2PrefillOpt.moeBK16Tight))
@@ -2854,7 +2857,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (interleave ? 256 : 0) + (inlineRaw ? 512 : 0)
             + (rankCB ? 1024 : 0) + (directRank ? 2048 : 0) + (mxBK64 ? 4096 : 0)
             + (effGatherBK == 32 ? 8192 : (effGatherBK == 16 ? 16384 : 0))
-            + (effUseACT ? 32768 : 0) + (effTight << 16)
+            + (effUseACT ? 32768 : 0) + (effTight << 16) + (bitDec ? (1 << 18) : 0)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4,
@@ -2886,6 +2889,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
                         ("INLINE_RAW", inlineRaw), ("RANK_CB", rankCB), ("DIRECT_RANK", directRank),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
+                        ("BITDEC", bitDec),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -2979,6 +2983,30 @@ __attribute__((unused)) constant bfloat E2M1_BF[16] = {
 };
 
 __attribute__((always_inline))
+inline half4 hw_e4m3x4_h(uchar4 c) {
+#if defined(__HAVE_PACKED_NUMERIC__) && defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 410)
+    return unpack<half>(packed_metal_fp8_e4m3<4>(as_type<packed_vec<uchar, 4>>(c)));
+#else
+    const ushort4 s = ushort4(
+        ushort(((uint(c.x) & 0x7Fu) << 7u) | ((uint(c.x) & 0x80u) << 8u)),
+        ushort(((uint(c.y) & 0x7Fu) << 7u) | ((uint(c.y) & 0x80u) << 8u)),
+        ushort(((uint(c.z) & 0x7Fu) << 7u) | ((uint(c.z) & 0x80u) << 8u)),
+        ushort(((uint(c.w) & 0x7Fu) << 7u) | ((uint(c.w) & 0x80u) << 8u)));
+    return as_type<half4>(s) * 256.0h;
+#endif
+}
+
+__attribute__((always_inline))
+inline half4 fp4_u16_to_h4(uint bits16) {
+    const ushort4 raw = ushort4(
+        ushort(((bits16 & 0x0008u) << 12u) | ((bits16 & 0x0007u) << 9u)),
+        ushort(((bits16 & 0x0080u) << 8u)  | ((bits16 & 0x0070u) << 5u)),
+        ushort(((bits16 & 0x0800u) << 4u)  | ((bits16 & 0x0700u) << 1u)),
+        ushort(((bits16 & 0x8000u))        | ((bits16 & 0x7000u) >> 3u)));
+    return as_type<half4>(raw) * 16384.0h;
+}
+
+__attribute__((always_inline))
 inline vec<bfloat, 4> hw_e4m3x4_bf(uchar4 c) {
 #if defined(__HAVE_PACKED_NUMERIC__) && defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 410)
     return unpack<bfloat>(packed_metal_fp8_e4m3<4>(as_type<packed_vec<uchar, 4>>(c)));
@@ -3058,6 +3086,41 @@ inline void dec_w_bf(uint s, uint p0, uint p1, ushort b,
     wCT[b+4u]=l1[0]; wCT[b+5u]=l1[1]; wCT[b+6u]=h1[0]; wCT[b+7u]=h1[1];
     wCT[b+8u]=l2[0]; wCT[b+9u]=l2[1]; wCT[b+10u]=h2[0]; wCT[b+11u]=h2[1];
     wCT[b+12u]=l3[0]; wCT[b+13u]=l3[1]; wCT[b+14u]=h3[0]; wCT[b+15u]=h3[1];
+}
+
+template <typename WCT>
+__attribute__((always_inline))
+inline void dec_w_bitf8_sc(half4 sc, uint p0, uint p1, ushort b, thread WCT& wCT) {
+    const half4 q0 = fp4_u16_to_h4(p0) * sc[0];
+    const half4 q1 = fp4_u16_to_h4(p0 >> 16u) * sc[1];
+    const half4 q2 = fp4_u16_to_h4(p1) * sc[2];
+    const half4 q3 = fp4_u16_to_h4(p1 >> 16u) * sc[3];
+    wCT[b+0u]=bfloat(q0.x); wCT[b+1u]=bfloat(q0.y); wCT[b+2u]=bfloat(q0.z); wCT[b+3u]=bfloat(q0.w);
+    wCT[b+4u]=bfloat(q1.x); wCT[b+5u]=bfloat(q1.y); wCT[b+6u]=bfloat(q1.z); wCT[b+7u]=bfloat(q1.w);
+    wCT[b+8u]=bfloat(q2.x); wCT[b+9u]=bfloat(q2.y); wCT[b+10u]=bfloat(q2.z); wCT[b+11u]=bfloat(q2.w);
+    wCT[b+12u]=bfloat(q3.x); wCT[b+13u]=bfloat(q3.y); wCT[b+14u]=bfloat(q3.z); wCT[b+15u]=bfloat(q3.w);
+}
+
+template <bool BITDEC, typename WCT>
+__attribute__((always_inline))
+inline void dec_w_auto(uint2 sc_bits, uint p0, uint p1, ushort b,
+                       threadgroup const vec<bfloat, 2>* tg_lut, thread WCT& wCT) {
+    if constexpr (BITDEC) {
+        dec_w_bitf8_sc(as_type<half4>(sc_bits), p0, p1, b, wCT);
+    } else {
+        dec_w_bf_sc(as_type<vec<bfloat, 4>>(sc_bits), p0, p1, b, tg_lut, wCT);
+    }
+}
+
+template <bool BITDEC, typename WCT>
+__attribute__((always_inline))
+inline void dec_w_bf_auto(uint s, uint p0, uint p1, ushort b,
+                          threadgroup const vec<bfloat, 2>* tg_lut, thread WCT& wCT) {
+    if constexpr (BITDEC) {
+        dec_w_bitf8_sc(hw_e4m3x4_h(as_type<uchar4>(s)), p0, p1, b, wCT);
+    } else {
+        dec_w_bf(s, p0, p1, b, tg_lut, wCT);
+    }
 }
 
 template <bool UP, bool TABLE, bool USE_INV, int N, typename CT, typename CapsPtr>
@@ -3476,14 +3539,18 @@ const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 if constexpr (FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0) { if (cnt == 0u) return; }
 
 constexpr uint NT = uint(2 * SGN * 32);
-threadgroup vec<bfloat, 2> tg_lut[256];
-for (uint i = thread_index_in_threadgroup; i < 256u; i += NT)
-    tg_lut[i] = vec<bfloat, 2>(rnax::E2M1_BF[i & 15u], rnax::E2M1_BF[i >> 4u]);
+threadgroup vec<bfloat, 2> tg_lut[BITDEC ? 1 : 256];
+if constexpr (!BITDEC) {
+    for (uint i = thread_index_in_threadgroup; i < 256u; i += NT)
+        tg_lut[i] = vec<bfloat, 2>(rnax::E2M1_BF[i & 15u], rnax::E2M1_BF[i >> 4u]);
+}
 threadgroup bfloat tg_sc[RANK_CB ? 64 : 1];
 if constexpr (RANK_CB) {
     if (thread_index_in_threadgroup < 64u) tg_sc[thread_index_in_threadgroup] = sc_lut[thread_index_in_threadgroup];
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
+if constexpr (!BITDEC || RANK_CB) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
 
 if constexpr (!(FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0)) { if (cnt == 0u) return; }
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
@@ -3624,7 +3691,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                                 }
                             }
                         }
-                        sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                        sc_self = BITDEC ? as_type<uint2>(rnax::hw_e4m3x4_h(s_u4)) : as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
                     }
                     const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
                     const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
@@ -3632,19 +3699,19 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     const uint4 w0_use = (TIGHT == 0) ? w0 : w0_cur;
                     if constexpr (GATHER_BK == 32) {
                         rnax::load_act_bk32<M0>(aCT, x + kt * 64u, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0_use.z, w0_use.w, 16u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     } else if constexpr (DUAL16) {
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao0, ao1, 0u, 0u);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao0, ao1, 0u, 0u);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao2, ao3, 0u, 0u);
@@ -3652,10 +3719,10 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         }
                     } else {
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 0u,  ao0, ao1, ao2, ao3);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 16u, ao0, ao1, ao2, ao3);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     }
                     if constexpr (TIGHT >= 1) {
@@ -3674,19 +3741,19 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     const uint2 s23b = simd_shuffle_xor(s23a, 1u);
                     if constexpr (GATHER_BK == 32) {
                         rnax::load_act_bk32<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 0u,  tg_lut, wCT);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 16u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u,  tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     } else if constexpr (DUAL16) {
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao0, ao1, 0u, 0u);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao0, ao1, 0u, 0u);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao2, ao3, 0u, 0u);
@@ -3694,10 +3761,10 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         }
                     } else {
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 48u, ao0, ao1, ao2, ao3);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     }
                 }
@@ -3800,22 +3867,22 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                                 if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
                             }
                         }
-                        sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                        sc_self = BITDEC ? as_type<uint2>(rnax::hw_e4m3x4_h(s_u4)) : as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
                     }
                     const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
                     const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
                     const uint2 s01b = simd_shuffle_xor(s01a, 1u);
                     const uint4 w0_use = (TIGHT == 0) ? w0 : w0_cur;
                     if constexpr (GATHER_BK == 32) {
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0_use.z, w0_use.w, 16u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 16u, tg_lut, wCT);
                         auto sa0 = tX0.template slice<32, M0>(int(kt * 64u), 0);
                         op0.run(sa0, wCT, cT0);
                     } else {
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         auto sa0 = tX0.template slice<16, M0>(int(kt * 64u + 0u), 0);
                         op0.run(sa0, wCT, cT0);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         auto sa1 = tX0.template slice<16, M0>(int(kt * 64u + 16u), 0);
                         op0.run(sa1, wCT, cT0);
                     }
@@ -3834,15 +3901,15 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     }
                     const uint2 s23b = simd_shuffle_xor(s23a, 1u);
                     if constexpr (GATHER_BK == 32) {
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 0u,  tg_lut, wCT);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 16u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u,  tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
                         auto sa2 = tX0.template slice<32, M0>(int(kt * 64u + 32u), 0);
                         op0.run(sa2, wCT, cT0);
                     } else {
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         auto sa2 = tX0.template slice<16, M0>(int(kt * 64u + 32u), 0);
                         op0.run(sa2, wCT, cT0);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 0u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         auto sa3 = tX0.template slice<16, M0>(int(kt * 64u + 48u), 0);
                         op0.run(sa3, wCT, cT0);
                     }
@@ -3947,15 +4014,15 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                             }
                         }
                     }
-                    sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                    sc_self = BITDEC ? as_type<uint2>(rnax::hw_e4m3x4_h(s_u4)) : as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
                 }
                 const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
                 const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
                 const uint2 s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
-                rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0.x, w0.y, 0u,  tg_lut, wCT);
-                rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0.z, w0.w, 16u, tg_lut, wCT);
-                rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 32u, tg_lut, wCT);
-                rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 48u, tg_lut, wCT);
+                rnax::dec_w_auto<BITDEC>(hi_1 ? s01b : s01a, w0.x, w0.y, 0u,  tg_lut, wCT);
+                rnax::dec_w_auto<BITDEC>(hi_1 ? s01a : s01b, w0.z, w0.w, 16u, tg_lut, wCT);
+                rnax::dec_w_auto<BITDEC>(hi_1 ? s23b : s23a, w1.x, w1.y, 32u, tg_lut, wCT);
+                rnax::dec_w_auto<BITDEC>(hi_1 ? s23a : s23b, w1.z, w1.w, 48u, tg_lut, wCT);
                 auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
                 op0.run(s0, wCT, cT0);
             }
@@ -4005,14 +4072,14 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                                 }
                             }
                         }
-                        const uint2 sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                        const uint2 sc_self = BITDEC ? as_type<uint2>(rnax::hw_e4m3x4_h(s_u4)) : as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
                         const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
                         const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
                         const uint2 s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0.x, w0.y, 0u,  tg_lut, wCT);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0.z, w0.w, 16u, tg_lut, wCT);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 32u, tg_lut, wCT);
-                        rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 48u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01b : s01a, w0.x, w0.y, 0u,  tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s01a : s01b, w0.z, w0.w, 16u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23b : s23a, w1.x, w1.y, 32u, tg_lut, wCT);
+                        rnax::dec_w_auto<BITDEC>(hi_1 ? s23a : s23b, w1.z, w1.w, 48u, tg_lut, wCT);
                         auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
                         op0.run(s0, wCT, cT0);
                     }
@@ -4063,10 +4130,10 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     const uint sm = as_type<uint>(s_u4), sx8 = simd_shuffle_xor(sm, 8u);
                     const uint s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
                     const uint s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
-                    rnax::dec_w_bf(hi_1 ? s01b : s01a, w0.x, w0.y, 0u,  tg_lut, wCT);
-                    rnax::dec_w_bf(hi_1 ? s01a : s01b, w0.z, w0.w, 16u, tg_lut, wCT);
-                    rnax::dec_w_bf(hi_1 ? s23b : s23a, w1.x, w1.y, 32u, tg_lut, wCT);
-                    rnax::dec_w_bf(hi_1 ? s23a : s23b, w1.z, w1.w, 48u, tg_lut, wCT);
+                    rnax::dec_w_bf_auto<BITDEC>(hi_1 ? s01b : s01a, w0.x, w0.y, 0u,  tg_lut, wCT);
+                    rnax::dec_w_bf_auto<BITDEC>(hi_1 ? s01a : s01b, w0.z, w0.w, 16u, tg_lut, wCT);
+                    rnax::dec_w_bf_auto<BITDEC>(hi_1 ? s23b : s23a, w1.x, w1.y, 32u, tg_lut, wCT);
+                    rnax::dec_w_bf_auto<BITDEC>(hi_1 ? s23a : s23b, w1.z, w1.w, 48u, tg_lut, wCT);
                     auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
                     op0.run(s0, wCT, cT0);
                 }

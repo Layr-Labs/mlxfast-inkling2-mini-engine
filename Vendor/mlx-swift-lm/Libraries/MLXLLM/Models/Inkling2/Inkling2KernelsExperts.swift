@@ -626,11 +626,9 @@ extension Inkling2Kernels {
     nonisolated(unsafe) static var expertMxfp8MultiPairOpt: Int = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_MXFP8_OPT", default: 2)
     /// Threadgroup size for zero-TG-memory planned grouped MoE GEMVs
-    /// (`DARKBLOOM_INKLING2_MOE_GROUP_TG`, per-proj `_UP_TG`/`_DN_TG`: 32, 64, 128;
-    /// `_UP_TG` defaults to 64 when `DARKBLOOM_INKLING2_D7_4 != 0`, else 32).
+    /// (`DARKBLOOM_INKLING2_MOE_GROUP_TG`, per-proj `_UP_TG`/`_DN_TG`: 32 (default), 64, 128).
     nonisolated(unsafe) static var expertGroupUpThreads: Int = {
-        let d74 = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
-        let raw = expertGroupKnob("DARKBLOOM_INKLING2_MOE_GROUP_TG", default: d74 ? 64 : 32)
+        let raw = expertGroupKnob("DARKBLOOM_INKLING2_MOE_GROUP_TG", default: 32)
         let val = expertGroupKnob("DARKBLOOM_INKLING2_MOE_UP_TG", default: raw)
         return [32, 64, 128].contains(val) ? val : 32
     }()
@@ -3054,7 +3052,56 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if constexpr (PARTAIL) {
+            if constexpr (PARTAIL && ROWS <= 4 && PT <= 8) {
+                // One lane per (element j, row t) in a 4-lane group inside SG 0: each live lane
+                // computes its own h3(t) once, then fetches earlier rows' h3 via 1-cycle shuffle.
+                if (gtid >= 32u) return;
+                const int j = int(gtid) >> 2, t = int(gtid) & 3;
+                const int e = int(threadgroup_position_in_grid.x) * PT + j;
+                const bool active = (j < PT) && (t < live) && (e < H);
+                T h3 = T(0);
+                if (active) {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) sum += float(ysh[rk_order[t][k]][j]) * wl_ord[t][k];
+                    h3 = static_cast<T>(sum);
+                }
+                const float h3f = float(h3);
+                const ushort baseLane = ushort(j * 4);
+                const T h3_0 = static_cast<T>(simd_shuffle(h3f, baseLane + 0u));
+                const T h3_1 = static_cast<T>(simd_shuffle(h3f, baseLane + 1u));
+                const T h3_2 = static_cast<T>(simd_shuffle(h3f, baseLane + 2u));
+                if (!active) return;
+                const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                const float4 c4 = ((const device float4*)cw)[e];
+                const float norm = 1.0f / metal::precise::sqrt(float(5));
+                const int q0 = (sib && t == 2) ? 1 : t;
+                T hh[3];
+                #pragma unroll
+                for (int u = 0; u < 3; u++) {
+                    const int q = q0 + u;
+                    if (q < 3) {
+                        hh[u] = mp[q * mps1 + mpe];
+                    } else {
+                        const int tq = q - 3;
+                        hh[u] = (tq == 0) ? h3_0 : (tq == 1 ? h3_1 : h3_2);
+                    }
+                }
+                float acc = fma(float(hh[0]), c4.x, 0.0f);
+                acc = fma(float(hh[1]), c4.y, acc);
+                acc = fma(float(hh[2]), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) yv = float(static_cast<T>(yv));
+                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                const size_t base = size_t(t) * 3;
+                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
+                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
+                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                return;
+            } else if constexpr (PARTAIL) {
                 // One thread per (live row, element) instead of one thread per element walking the
                 // live rows in a chain. Row t convolves entries q0 .. q0 + 2 of the sequence
                 // [mp0, mp1, mp2, h3(0), h3(1), h3(2)] with its own h3 (q0 = t, or 1 for a sibling

@@ -1636,12 +1636,66 @@ if constexpr (NR == 3) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int tid = int(thread_index_in_threadgroup);
 if constexpr (PAREPI) {
-    // PAREPI: one thread per (live row, output) instead of one thread per output walking the
-    // live rows one after another. A row's conv inputs are the conv state or the earlier rows'
-    // h3, each the same fixed-order sum of the same SK partials, so each thread re-sums the (at
-    // most three) earlier rows it needs: same sums, same conv chain, same stores, same bits.
+    // PAREPI: one thread per (live row, output); when lr <= 4 and NC * 4 <= 32 * SK, group 4
+    // consecutive lanes per output column so each live lane sums its own h3(r) once and fetches
+    // earlier rows' h3 via 1-cycle simd_shuffle (exact same sums, conv chain, stores, bits).
     constexpr int NC = 8 * NR;
-    if (tid < NC * lr) {
+    if (lr <= 4 && NC * 4 <= 32 * SK) {
+        if (tid < NC * 4) {
+            const int cl = tid >> 2, r = tid & 3;
+            const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
+            const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
+            bfloat h3 = bfloat(0);
+            if (r < lr) {
+                const int at = baseAt + r;
+                float v = buf[at];
+                for (int s = 1; s < SK; s++) v += buf[s * stride + at];
+                h3 = static_cast<bfloat>(v);
+            }
+            const float h3f = float(h3);
+            const ushort baseLane = ushort(thread_index_in_simdgroup & ~3u);
+            const bfloat h3_0 = static_cast<bfloat>(simd_shuffle(h3f, baseLane + 0u));
+            const bfloat h3_1 = static_cast<bfloat>(simd_shuffle(h3f, baseLane + 1u));
+            const bfloat h3_2 = static_cast<bfloat>(simd_shuffle(h3f, baseLane + 2u));
+            if (r < lr) {
+                const int L = LC > 0 ? LC : int(lp[0]);
+                const bool sib = (L == 3) && (lp[1] != 0.0f);
+                const int b = LC == 1 ? r : (r / L);
+                const int t = LC == 1 ? 0 : (r % L);
+                const float4 c4 = ((const device float4*)cw)[n];
+                const float norm = 1.0f / metal::precise::sqrt(5.0f);
+                const float hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
+                const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
+                const int64_t eb = b * aps0 + int64_t(n) * aps2;
+                const int q0 = (sib && t == 2) ? 1 : t;
+                bfloat hh[3];
+                #pragma unroll
+                for (int j = 0; j < 3; j++) {
+                    const int q = q0 + j;
+                    if (q < 3) {
+                        hh[j] = ap[eb + q * aps1];
+                    } else {
+                        const int rq = (r - t) + (q - 3);
+                        hh[j] = (rq == 0) ? h3_0 : (rq == 1 ? h3_1 : h3_2);
+                    }
+                }
+                float acc = fma(float(hh[0]), c4.x, 0.0f);
+                acc = fma(float(hh[1]), c4.y, acc);
+                acc = fma(float(hh[2]), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float y = (acc + now) * norm;
+                if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+                res[size_t(r) * N + n] = BOUNDARY ? y : hv + y;
+                if (CAP || t == L - 1) {
+                    const size_t base = size_t(CAP ? r : b) * 3;
+                    an[(base + 0) * N + n] = hh[1];
+                    an[(base + 1) * N + n] = hh[2];
+                    an[(base + 2) * N + n] = h3;
+                }
+            }
+        }
+    } else if (tid < NC * lr) {
         const int r = tid / NC, cl = tid - r * NC;
         const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
         const int L = LC > 0 ? LC : int(lp[0]);
@@ -2411,10 +2465,11 @@ public enum Inkling2BytesProjection {
         referenceRounding: Bool,
         allowLiveRowsSkip: Bool = true,
         forceNR: Int? = nil,
-        pregated: Bool = false
+        pregated: Bool = false,
+        preResolvedBank: Inkling2BytesRows? = nil
     ) -> (residual: MLXArray, convState: MLXArray)? {
         guard attended.ndim == 2, attended.dtype == .bfloat16,
-            let bank = oProjPostAttnConvBank(
+            let bank = preResolvedBank ?? oProjPostAttnConvBank(
                 rows: attended.dim(0), k: attended.dim(1), products: products, offset: offset,
                 weight: weight, convState: convState, convWeight: convWeight, hidden: hidden,
                 tokens: tokens)

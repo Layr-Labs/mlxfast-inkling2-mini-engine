@@ -2322,21 +2322,36 @@ enum Inkling2PagedAttentionMetal {
                 float m = -FLT_MAX, l = 0.0f;
                 VecF acc = VecF(0.0f);
                 const int limit = min(np, FUSED_PARTS);
-                for (int k0 = 0; k0 < limit; k0 += 2) {
-                    const VecF pv0 = (k0 == own_k)
+                if (limit > 0) {
+                    VecF pv0 = (0 == own_k)
                         ? my_merged
-                        : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 0)) * D)[lane];
-                    const VecF pv1 = (k0 + 1 < limit)
-                        ? ((k0 + 1 == own_k)
+                        : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + 0) * D)[lane];
+                    VecF pv1 = (1 < limit)
+                        ? ((1 == own_k)
                             ? my_merged
-                            : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 1)) * D)[lane])
+                            : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + 1) * D)[lane])
                         : VecF(0.0f);
-                    float a, w;
-                    ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0)), simd_shuffle(pl, ushort(k0)), a, w);
-                    acc = fma(pv0, w, acc * a);
-                    if (k0 + 1 < limit) {
-                        ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0 + 1)), simd_shuffle(pl, ushort(k0 + 1)), a, w);
-                        acc = fma(pv1, w, acc * a);
+                    for (int k0 = 0; k0 < limit; k0 += 2) {
+                        VecF nv0 = VecF(0.0f), nv1 = VecF(0.0f);
+                        if (k0 + 2 < limit) {
+                            nv0 = (k0 + 2 == own_k)
+                                ? my_merged
+                                : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 2)) * D)[lane];
+                        }
+                        if (k0 + 3 < limit) {
+                            nv1 = (k0 + 3 == own_k)
+                                ? my_merged
+                                : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 3)) * D)[lane];
+                        }
+                        float a, w;
+                        ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0)), simd_shuffle(pl, ushort(k0)), a, w);
+                        acc = fma(pv0, w, acc * a);
+                        if (k0 + 1 < limit) {
+                            ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0 + 1)), simd_shuffle(pl, ushort(k0 + 1)), a, w);
+                            acc = fma(pv1, w, acc * a);
+                        }
+                        pv0 = nv0;
+                        pv1 = nv1;
                     }
                 }
                 const float2 f = ink2::sink_factors(m, l, sink_val);
@@ -3239,12 +3254,13 @@ enum Inkling2PagedAttentionMetal {
     /// (`bf16(float(bf16 attn) * ink2_sigmoid(float(gate)))`, gate = `prod[row, OGO + h * D + d]`).
     private static let fusedPrepGatedOutStore = #"""
                     if constexpr (OGATE) {
-                        const device T* gp = prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D + lane * E;
+                        const VecT gv = reinterpret_cast<const device VecT*>(
+                            prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D)[lane];
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < E; e++) {
-                            const float gv = float(gp[e]);
-                            const float gy = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
-                            ov[e] = T(float(ov[e]) * (gv < 0.0f ? gy : 1.0f - gy));
+                            const float g = float(gv[e]);
+                            const float gy = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+                            ov[e] = T(float(ov[e]) * (g < 0.0f ? gy : 1.0f - gy));
                         }
                     }
 

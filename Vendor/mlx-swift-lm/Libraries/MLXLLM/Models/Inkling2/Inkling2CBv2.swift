@@ -104,8 +104,8 @@ enum Inkling2EarlySubmit {
     }
     private static let d74Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
-    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? (d74Enabled ? 6 : 4))
-    static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
+    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? 4)
+    static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? (d74Enabled ? 6 : verifyStride))
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
     static let firstFlush: Int? = {
         guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 1 }
@@ -124,7 +124,22 @@ enum Inkling2EarlySubmit {
 }
 
 final class Inkling2EngineStepState: Inkling2StepState {
-    struct PackedConvSlot { let conv, key, value, postAttention, postMLP: MLXArray }
+    final class PackedConvSlot {
+        let conv, postAttention, postMLP: MLXArray
+        private var _kv: (MLXArray, MLXArray)?
+        init(conv: MLXArray, key: MLXArray? = nil, value: MLXArray? = nil, postAttention: MLXArray, postMLP: MLXArray) {
+            self.conv = conv; self.postAttention = postAttention; self.postMLP = postMLP
+            if let key, let value { self._kv = (key, value) }
+        }
+        var key: MLXArray {
+            if let kv = _kv { return kv.0 }
+            let kv = split(conv, axis: -1); _kv = kv; return kv.0
+        }
+        var value: MLXArray {
+            if let kv = _kv { return kv.1 }
+            let kv = split(conv, axis: -1); _kv = kv; return kv.1
+        }
+    }
     let positions: MLXArray
     let hasCustomPositionIds: Bool
     let caches: [any CBv2AttendingLayerCache]
@@ -210,9 +225,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
                     return z
                 }
                 let zc = MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
-                let (zk, zv) = split(zc, axis: -1)
                 let zh = MLXArray.zeros([1, k, h], dtype: dtype)
-                let z = PackedConvSlot(conv: zc, key: zk, value: zv, postAttention: zh, postMLP: zh)
+                let z = PackedConvSlot(conv: zc, postAttention: zh, postMLP: zh)
                 zeroSingleRowSlot = z
                 gatheredSlots[slot] = z
                 return z
@@ -230,8 +244,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
             let p = Inkling2Kernels.gatherRowStates(conv: cr, ssm: sr)
             conv = p?[0] ?? concatenated(cr, axis: 0); ssm = p?[1] ?? concatenated(sr, axis: 0)
         }
-        let (ks, vs) = split(conv, axis: -1), (pas, pms) = split(ssm, axis: -1)
-        let res = PackedConvSlot(conv: conv, key: ks, value: vs, postAttention: pas, postMLP: pms)
+        let (pas, pms) = split(ssm, axis: -1)
+        let res = PackedConvSlot(conv: conv, postAttention: pas, postMLP: pms)
         gatheredSlots[slot] = res
         return res
     }
@@ -700,9 +714,8 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
     static let mtpCommandBufferOperations: Int? = {
-        let d74 = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
         guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else {
-            return d74 ? 200 : 80
+            return 80
         }
         return v > 0 ? v : nil
     }()
