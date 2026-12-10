@@ -71,6 +71,14 @@ enum Inkling2PrefillOpt {
     /// - `1`: mid-`r` deferred weight prefetch + split `s01`/`s23` shuffle (`-6..-8` live GPRs in `GATHER_BK > 0`).
     /// - `2`: `TIGHT=1` + dual-`16x32x16` (`aCT16` shared across `cT0`/`cT1` for `M0=32`, `-10..-12` live GPRs in `BK=16` `aCT`).
     static let moeBK16Tight: Int = envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT", default: d74Enabled ? 1 : 0)
+    /// `DARKBLOOM_INKLING2_MOE_PAIR_NT` bitmask (default `3` = UP and DOWN paired; `0` = one 32-column output tile per SIMD-group):
+    /// - `1`: NVFP4 `UP`, `2`: NVFP4 `DOWN` — on the `BK=16` `aCT+wCT` path (`TIGHT<=1`, `LMODE=1`) each
+    ///   SIMD-group owns two adjacent output tiles and reuses every loaded `aCT` K-slice for both
+    ///   accumulators (half the activation loads, one extra FP32 accumulator). Per-output K order,
+    ///   scale handling and BF16 stores are unchanged.
+    static let moePairNTEnv: Int = envInt("DARKBLOOM_INKLING2_MOE_PAIR_NT", default: 3)
+    @TaskLocal static var moePairNTOverride: Int? = nil
+    static var moePairNT: Int { moePairNTOverride ?? moePairNTEnv }
     static let moeUpGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: d74Enabled ? 1 : 0) != 0
     static let moeDownGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY", default: 1) != 0
     /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `0` = baseline 1-TG 1024t `planKernel`):
@@ -2848,20 +2856,24 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let effTight = effGatherBK > 0
             ? ((rawTight == 2 && (effGatherBK != 16 || !effUseACT)) ? 1 : rawTight)
             : 0
+        // Two adjacent output tiles per SIMD-group (NVFP4, BK=16 aCT path, LMODE=1 only).
+        let pairNT = !isMx && effLmode == 1 && effGatherBK == 16 && effUseACT && effTight != 2
+            && nTiles % 8 == 0 && (Inkling2PrefillOpt.moePairNT & (up ? 1 : 2)) != 0
+        let launchGroups = pairNT ? nGroups / 2 : nGroups
         let mxBK64 = isMx && effGatherBK == 0 && (opt & 16) != 0 && bank.inputs % 64 == 0 && bank.inputs % 288 == 0
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
             + (cfg.gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
             + (interleave ? 256 : 0) + (inlineRaw ? 512 : 0)
             + (rankCB ? 1024 : 0) + (directRank ? 2048 : 0) + (mxBK64 ? 4096 : 0)
             + (effGatherBK == 32 ? 8192 : (effGatherBK == 16 ? 16384 : 0))
-            + (effUseACT ? 32768 : 0) + (effTight << 16)
+            + (effUseACT ? 32768 : 0) + (effTight << 16) + (pairNT ? (1 << 19) : 0)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4,
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
             tile: Tile(rows: 64, columns: 32, depth: tileDepth, rowGroups: 2, columnGroups: effSgN, padding: 0))
-        let gx = cfg.gridXY ? (nGroups * effThreads) : (maxTiles * effThreads)
-        let gy = cfg.gridXY ? maxTiles : nGroups
+        let gx = cfg.gridXY ? (launchGroups * effThreads) : (maxTiles * effThreads)
+        let gy = cfg.gridXY ? maxTiles : launchGroups
         let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
         let launch = launches.launch(key) {
             if isMx {
@@ -2886,6 +2898,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
                         ("INLINE_RAW", inlineRaw), ("RANK_CB", rankCB), ("DIRECT_RANK", directRank),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
+                        ("PAIR_NT", pairNT),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -3005,11 +3018,14 @@ inline void hw_e4m3x8_bf(uint2 v, thread vec<bfloat, 4>& lo, thread vec<bfloat, 
 #endif
 }
 
-template <int LMODE, int SGN, int N, bool INTERLEAVE_FLAG = false>
+// PAIR (LMODE=1 only): every SIMD-group owns tiles {nt, nt + 1}; the grid has half the x-blocks,
+// so each (expert, row, tile) is still produced exactly once for flag 0/1/2.
+template <int LMODE, int SGN, int N, bool INTERLEAVE_FLAG = false, bool PAIR = false>
 __attribute__((always_inline))
 inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
                         thread uint& nt, thread uint& m_off, thread uint& m_rem) {
     constexpr uint N_TILES = uint(N >> 5);
+    constexpr uint W = PAIR ? 2u : 1u;
     if constexpr (LMODE == 0) {
         m_off = (sgid / uint(SGN)) * 32u;
         if (m_off >= cnt) return false;
@@ -3017,18 +3033,18 @@ inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
         nt = xblk * uint(SGN) + (sgid % uint(SGN));
     } else if (flag == 0u) {
         m_off = 0u; m_rem = cnt;
-        nt = xblk * 4u + sgid;
+        nt = (xblk * 4u + sgid) * W;
     } else {
         m_off = (sgid >> 1u) * 32u;
         if (m_off >= cnt) return false;
         m_rem = min(32u, cnt - m_off);
         if constexpr (INTERLEAVE_FLAG) {
-            nt = xblk * 4u + ((flag == 2u) ? 2u : 0u) + (sgid & 1u);
+            nt = (xblk * 4u + ((flag == 2u) ? 2u : 0u) + (sgid & 1u)) * W;
         } else {
-            nt = ((flag == 2u) ? (N_TILES >> 1u) : 0u) + xblk * 2u + (sgid & 1u);
+            nt = ((flag == 2u) ? (N_TILES >> 1u) : 0u) + (xblk * 2u + (sgid & 1u)) * W;
         }
     }
-    return nt < N_TILES;
+    return nt + (W - 1u) < N_TILES;
 }
 
 template <typename WCT>
@@ -3488,7 +3504,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if constexpr (!(FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0)) { if (cnt == 0u) return; }
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt, m_off, m_rem;
-if (!rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
+if (!rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG, PAIR_NT>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
 
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
@@ -3510,7 +3526,151 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
         rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
         auto wCT = op0.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
 
-        if constexpr (USE_ACT) {
+        if constexpr (USE_ACT && PAIR_NT && GATHER_BK == 16 && !DUAL16) {
+            // Two adjacent output tiles (nt, nt + 1) per SIMD-group: each BK=16 aCT slice is
+            // loaded once and multiplied into both accumulators. Each accumulator sees the same
+            // K order, the same decoded BF16 weights and the same scale path as the 1-tile kernel.
+            auto aCT = op0.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+            auto cTa = op0.template get_destination_cooperative_tensor<
+                rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
+            auto cTb = op0.template get_destination_cooperative_tensor<
+                rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < cTa.get_capacity(); ++i) if (cTa.is_valid_element(i)) { cTa[i] = 0.0f; cTb[i] = 0.0f; }
+
+            const uint ao0 = rnax::a_group_off<0u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+            const uint ao1 = rnax::a_group_off<4u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+            uint ao2 = 0u, ao3 = 0u;
+            if constexpr (M0 == 32) {
+                ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+            }
+
+            // Per-tile BF16 scale quad for k-row r (same as the 1-tile path, raw escape included).
+            auto tile_scale = [&](uchar4 s_u4, uchar4 b_u4, bool any_raw, uint kt, uint ntx) __attribute__((always_inline)) -> uint2 {
+                if constexpr (RANK_CB) {
+                    if constexpr (!ALL_FIT) {
+                        if (__builtin_expect(any_raw, 0)) {
+                            const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                            vec<bfloat, 4> sf;
+                            if constexpr (UP) {
+                                const uint g0 = ntx * 16u + n_base;
+                                sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + g0 * 2u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
+                                sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
+                                sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + g0 * 2u + 1u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
+                                sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
+                            } else {
+                                const uint r0 = ntx * 32u + n_base;
+                                sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
+                                sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 8u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
+                                sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 16u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
+                                sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 24u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
+                            }
+                            return as_type<uint2>(sf);
+                        }
+                    }
+                    return as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
+                } else {
+                    if constexpr (!ALL_FIT) {
+                        if (__builtin_expect(any_raw, 0)) {
+                            const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                            if constexpr (UP) {
+                                const uint g0 = ntx * 16u + n_base;
+                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
+                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
+                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
+                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
+                            } else {
+                                const uint r0 = ntx * 32u + n_base;
+                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
+                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
+                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
+                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+                            }
+                        }
+                    }
+                    return as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                }
+            };
+            auto chunk_bases = [&](uint4 sc, thread uchar4& b_u4, thread bool& any_raw) __attribute__((always_inline)) {
+                b_u4 = uchar4(0u); any_raw = false;
+                if constexpr (!DIRECT_RANK) {
+                    const uint bp = ((sc.x >> 30u) << sh_b) | (((sc.y >> 30u) << sh_b) << 8u) |
+                                    (((sc.z >> 30u) << sh_b) << 16u) | (((sc.w >> 30u) << sh_b) << 24u);
+                    uint bases = bp | simd_shuffle_xor(bp, 1u);
+                    bases |= simd_shuffle_xor(bases, 8u);
+                    b_u4 = as_type<uchar4>(bases);
+                    any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+                }
+            };
+            auto s_of = [&](uint4 sc, uchar4 b_u4) __attribute__((always_inline)) -> uchar4 {
+                const uchar4 lo = uchar4(uchar(sc.x & 31u), uchar(sc.y & 31u), uchar(sc.z & 31u), uchar(sc.w & 31u));
+                return DIRECT_RANK ? lo : uchar4(b_u4 + lo);
+            };
+
+            ulong ch_a = nt_ch_base * 416ul;
+            ulong ch_b = (nt_ch_base + N_CHUNKS) * 416ul;   // tile nt + 1 follows nt in [E, N/32, chunks, 416]
+            uint4 sc_a = chunk_buf[ch_a + lane];
+            uint4 wa0_cur = chunk_buf[ch_a + 32ul + lane * 2u + 0u];
+            uint4 wa1_cur = chunk_buf[ch_a + 32ul + lane * 2u + 1u];
+            uint4 sc_b = chunk_buf[ch_b + lane];
+            uint4 wb0_cur = chunk_buf[ch_b + 32ul + lane * 2u + 0u];
+            uint4 wb1_cur = chunk_buf[ch_b + 32ul + lane * 2u + 1u];
+
+            for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+                uchar4 ba_u4, bb_u4; bool raw_a, raw_b;
+                chunk_bases(sc_a, ba_u4, raw_a);
+                chunk_bases(sc_b, bb_u4, raw_b);
+                #pragma clang loop unroll(disable)
+                for (uint r = 0u; r < 6u; ++r) {
+                    const uint kt = ch * 6u + r;
+                    const uchar4 sa_u4 = s_of(sc_a, ba_u4), sb_u4 = s_of(sc_b, bb_u4);
+                    sc_a >>= 5u; sc_b >>= 5u;
+                    const uint4 wa0 = wa0_cur, wa1 = wa1_cur, wb0 = wb0_cur, wb1 = wb1_cur;
+                    if (r + 1u < 6u) {
+                        const ulong oa = ch_a + 32ul + ulong(r + 1u) * 64ul, ob = ch_b + 32ul + ulong(r + 1u) * 64ul;
+                        wa0_cur = chunk_buf[oa + lane * 2u + 0u]; wa1_cur = chunk_buf[oa + lane * 2u + 1u];
+                        wb0_cur = chunk_buf[ob + lane * 2u + 0u]; wb1_cur = chunk_buf[ob + lane * 2u + 1u];
+                    } else if (ch + 1u < N_CHUNKS) {
+                        const ulong na = ch_a + 416ul, nb = ch_b + 416ul;
+                        sc_a = chunk_buf[na + lane];
+                        wa0_cur = chunk_buf[na + 32ul + lane * 2u + 0u]; wa1_cur = chunk_buf[na + 32ul + lane * 2u + 1u];
+                        sc_b = chunk_buf[nb + lane];
+                        wb0_cur = chunk_buf[nb + 32ul + lane * 2u + 0u]; wb1_cur = chunk_buf[nb + 32ul + lane * 2u + 1u];
+                    }
+                    const uint2 sa_self = tile_scale(sa_u4, ba_u4, raw_a, kt, nt);
+                    const uint2 sb_self = tile_scale(sb_u4, bb_u4, raw_b, kt, nt + 1u);
+                    const uint2 sa_x8 = simd_shuffle_xor(sa_self, 8u), sb_x8 = simd_shuffle_xor(sb_self, 8u);
+                    const uint2 a01a = hi_y ? sa_x8 : sa_self, a23a = hi_y ? sa_self : sa_x8;
+                    const uint2 b01a = hi_y ? sb_x8 : sb_self, b23a = hi_y ? sb_self : sb_x8;
+                    const uint2 a01b = simd_shuffle_xor(a01a, 1u), b01b = simd_shuffle_xor(b01a, 1u);
+                    rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 0u, ao0, ao1, ao2, ao3);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? a01b : a01a), wa0.x, wa0.y, 0u, tg_lut, wCT);
+                    op0.run(aCT, wCT, cTa);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? b01b : b01a), wb0.x, wb0.y, 0u, tg_lut, wCT);
+                    op0.run(aCT, wCT, cTb);
+                    rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 16u, ao0, ao1, ao2, ao3);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? a01a : a01b), wa0.z, wa0.w, 0u, tg_lut, wCT);
+                    op0.run(aCT, wCT, cTa);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? b01a : b01b), wb0.z, wb0.w, 0u, tg_lut, wCT);
+                    op0.run(aCT, wCT, cTb);
+                    const uint2 a23b = simd_shuffle_xor(a23a, 1u), b23b = simd_shuffle_xor(b23a, 1u);
+                    rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? a23b : a23a), wa1.x, wa1.y, 0u, tg_lut, wCT);
+                    op0.run(aCT, wCT, cTa);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? b23b : b23a), wb1.x, wb1.y, 0u, tg_lut, wCT);
+                    op0.run(aCT, wCT, cTb);
+                    rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 48u, ao0, ao1, ao2, ao3);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? a23a : a23b), wa1.z, wa1.w, 0u, tg_lut, wCT);
+                    op0.run(aCT, wCT, cTa);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? b23a : b23b), wb1.z, wb1.w, 0u, tg_lut, wCT);
+                    op0.run(aCT, wCT, cTb);
+                }
+                ch_a += 416ul; ch_b += 416ul;
+            }
+            rnax::store_ct<UP, TABLE, true, N>(cTa, r_lo, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+            rnax::store_ct<UP, TABLE, true, N>(cTb, r_lo, r_lo, r_hi, uint(M0 / 16), nt + 1u, inv, caps, out);
+        } else if constexpr (USE_ACT) {
             auto aCT = op0.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
             auto cT0 = op0.template get_destination_cooperative_tensor<
                 rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
