@@ -555,9 +555,9 @@ public final class Inkling2DSparkModel: Module {
     /// `affQ4Gemm` call (`DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4`, default ON).
     static let prepAffQ4Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4")
     /// Fuse DSpark L0/L1 post-attention add-norm with affine Q4 activation packing
-    /// (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4=0` restores separate add-norm + Q4 prep).
+    /// (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4=1` opts in; default off after M5 Max ABBA showed -10.4 us/t).
     private static let fuseAddNormQ4 =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4"] == "1"
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
@@ -565,6 +565,19 @@ public final class Inkling2DSparkModel: Module {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV"] == "1"
     /// Fuse `addNorm` + `prepareAffQ4InputKernel` on `M=8` layers (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP`, default ON).
     static let fuseAddNormPrepEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP")
+    /// Batch 4 split-K partial reads in `inkling2_dspark_sdpa_merge` (`DARKBLOOM_INKLING2_DSPARK_MERGE_BATCH`, default ON).
+    static let sdpaMergeBatchEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_MERGE_BATCH")
+    /// MB of stacked DSpark context-KV weight to pre-load into SLC concurrently with the low-occupancy
+    /// spec preamble (`DARKBLOOM_INKLING2_SLC_TOUCH_DSPARK_CTX_MB`, default `12`, `0` disables; 0-ULP).
+    static let slcTouchDsparkCtxMB: Int = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_DSPARK_CTX_MB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw)
+        {
+            return max(0, min(v, 32))
+        }
+        return (slcTouch && Inkling2BytesProjection.slcTouchQkvMB > 0) ? 12 : 0
+    }()
 
     // MARK: Custom Metal kernels
 
@@ -906,8 +919,8 @@ public final class Inkling2DSparkModel: Module {
         const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         const device uint4* w4 = (const device uint4*)weight;
         threadgroup half tgH0[D], tgH1[D];
-        threadgroup float smem[8];
-        #define RUN_ROW(ROW_IDX, TGH) { \
+        threadgroup float smem0[8], smem1[8];
+        #define RUN_ROW(ROW_IDX, TGH, SMEM) { \
             const size_t base8 = size_t(ROW_IDX) * D8; \
             const device uint4* x4 = (const device uint4*)x + base8; \
             const device uint4* r4 = (const device uint4*)residual + base8; \
@@ -929,7 +942,7 @@ public final class Inkling2DSparkModel: Module {
                 nr4[i1] = dspark_pack8(b0, b1); \
                 ss += dot(b0, b0) + dot(b1, b1); \
             } \
-            const float inv = dspark_inv_rms(ss, sg, lane, D, as_type<float>(uint(EPS_BITS)), smem); \
+            const float inv = dspark_inv_rms(ss, sg, lane, D, as_type<float>(uint(EPS_BITS)), SMEM); \
             if (tid < D8) { \
                 float4 w0, w1; dspark_u4_bf16(w4[tid], w0, w1); \
                 const uint4 p = dspark_pack8(a0 * inv * w0, a1 * inv * w1); \
@@ -944,8 +957,8 @@ public final class Inkling2DSparkModel: Module {
                 *((threadgroup half4*)(TGH + i1 * 8u + 4u)) = half4(as_type<bfloat4>(p.zw)); \
             } \
         }
-        RUN_ROW(2u * q, tgH0)
-        RUN_ROW(2u * q + 1u, tgH1)
+        RUN_ROW(2u * q, tgH0, smem0)
+        RUN_ROW(2u * q + 1u, tgH1, smem1)
         #undef RUN_ROW
         threadgroup_barrier(mem_flags::mem_threadgroup);
         device half4* xp4 = (device half4*)xPrep;
@@ -1169,11 +1182,11 @@ public final class Inkling2DSparkModel: Module {
 
     /// Zero-shuffle symmetric int8 GEMM (`group_size = 64`, bfloat MMA, optional 8-row `TILED` coalesced
     /// layout and 3-layer `BATCHED` grid.z, `42-45 GPR`, 0 B spill).
-    private static let symQ8GemmKernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_sym_q8_gemm",
-        inputNames: ["x", "wq", "scales"],
-        outputNames: ["out"],
-        source: """
+    private static let symQ8GemmKernel = makeSymQ8GemmKernel(touch: false)
+    private static let symQ8GemmTouchKernel = makeSymQ8GemmKernel(touch: true)
+
+    private static func makeSymQ8GemmKernel(touch: Bool) -> MLXFast.MLXFastKernel {
+        let source = """
         const int layer = BATCHED ? int(threadgroup_position_in_grid.z) : 0;
         const int M = BATCHED ? int(x_shape[1]) : int(x_shape[0]), m0 = int(threadgroup_position_in_grid.y) * 8, mRem = min(8, M - m0);
         const uint lane = thread_index_in_simdgroup;
@@ -1261,8 +1274,14 @@ public final class Inkling2DSparkModel: Module {
                 oBase[size_t(m0 + c) * N + orow] = static_cast<bfloat16_t>(val);
             }
         }
-        """,
-        header: metalHeader)
+        """
+        return MLXFast.metalKernel(
+            name: touch ? "inkling2_dspark_sym_q8_gemm_touch" : "inkling2_dspark_sym_q8_gemm",
+            inputNames: ["x", "wq", "scales"] + (touch ? ["slcDep"] : []),
+            outputNames: ["out"],
+            source: (touch ? "(void)slcDep;\n" : "") + source,
+            header: metalHeader)
+    }
 
     /// Load-time GPU packer: symmetric int6 (`-31...31`, `group_size = 64`, 1-step LS FP16 scale
     /// pre-scaled by `0.25` for carry-free signed-SWAR `4*q` unpack; `TILED` = 96 uints/8-row-tile-group,
@@ -2373,9 +2392,29 @@ public final class Inkling2DSparkModel: Module {
         if (lane < uint(SPLIT_K)) { const size_t sIdx = size_t(qh * uint(SPLIT_K) + lane) * Q_ROWS + tok; m = pMax[sIdx]; l = pSum[sIdx]; }
         const float mMax = simd_max(m), w = (lane < uint(SPLIT_K) && l > 0.0f) ? exp(m - mMax) : 0.0f, lTot = simd_sum(l * w), myW = lTot > 0.0f ? (w / lTot) : 0.0f;
         float4 acc = float4(0.0f);
-        for (int sp = 0; sp < SPLIT_K; sp++) {
-            const float wsp = simd_shuffle(myW, ushort(sp));
-            if (wsp != 0.0f) acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)), float4(wsp), acc);
+        if constexpr (MERGE_BATCH && (SPLIT_K % 4 == 0)) {
+            const size_t base = (size_t(qh * uint(SPLIT_K)) * Q_ROWS + tok) * 128u + lane * 4u;
+            const size_t step = size_t(Q_ROWS) * 128u;
+            for (int sp = 0; sp < SPLIT_K; sp += 4) {
+                const float w0 = simd_shuffle(myW, ushort(sp));
+                const float w1 = simd_shuffle(myW, ushort(sp + 1));
+                const float w2 = simd_shuffle(myW, ushort(sp + 2));
+                const float w3 = simd_shuffle(myW, ushort(sp + 3));
+                const size_t o = base + size_t(sp) * step;
+                const float4 v0 = *((const device float4*)(pOut + o));
+                const float4 v1 = *((const device float4*)(pOut + o + step));
+                const float4 v2 = *((const device float4*)(pOut + o + 2u * step));
+                const float4 v3 = *((const device float4*)(pOut + o + 3u * step));
+                if (w0 != 0.0f) acc = fma(v0, float4(w0), acc);
+                if (w1 != 0.0f) acc = fma(v1, float4(w1), acc);
+                if (w2 != 0.0f) acc = fma(v2, float4(w2), acc);
+                if (w3 != 0.0f) acc = fma(v3, float4(w3), acc);
+            }
+        } else {
+            for (int sp = 0; sp < SPLIT_K; sp++) {
+                const float wsp = simd_shuffle(myW, ushort(sp));
+                if (wsp != 0.0f) acc = fma(*((const device float4*)(pOut + (size_t(qh * uint(SPLIT_K) + uint(sp)) * Q_ROWS + tok) * 128u + lane * 4u)), float4(wsp), acc);
+            }
         }
         ((device uint2*)(out + size_t(tok * uint(QH) + qh) * 128u))[lane] = uint2(dspark_pack2(acc.x, acc.y), dspark_pack2(acc.z, acc.w));
         """, header: metalHeader)
@@ -4685,9 +4724,10 @@ public final class Inkling2DSparkModel: Module {
                     outputDTypes: [.float32, .float32, .float32])
             }
             let mergeSG = qRows * c.numAttentionHeads
-            let attendedFlat = Self.runCached(9, qRows, c.numAttentionHeads, c.headDim, sk, part) {
+            let mergeBatch = Self.sdpaMergeBatchEnabled
+            let attendedFlat = Self.runCached(9, qRows, c.numAttentionHeads, c.headDim, sk | (mergeBatch ? 256 : 0), part) {
                 Self.sdpaMergeKernel.prepare(
-                    template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk)],
+                    template: [("QH", c.numAttentionHeads), ("SPLIT_K", sk), ("MERGE_BATCH", mergeBatch)],
                     grid: (((mergeSG + 3) / 4) * 128, 1, 1), threadGroup: (128, 1, 1),
                     outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
                     outputDTypes: [.bfloat16])
@@ -4855,7 +4895,7 @@ public final class Inkling2DSparkModel: Module {
             && c.hiddenSize % 8 == 0 && c.hiddenSize <= 4096 && c.headDim % 64 == 0 && c.headDim <= 256
             && fuseAlpha != nil && ropeFrequencies != nil
             && kvCtxAllWeight != nil && kvCtxAllScales != nil
-            && (kvCtxAllKind == 9 || kvCtxAllKind == 7 || kvCtxAllKind == 6)
+            && (kvCtxAllKind == 9 || kvCtxAllKind == 7)
             && featureNormAll != nil && kNormCtxAll != nil
     }
 
@@ -4941,13 +4981,21 @@ public final class Inkling2DSparkModel: Module {
         }
         let kvOutCols = 2 * c.numKeyValueHeads * c.headDim
         let kvAll: MLXArray
+        // SLC pre-load of the stacked context-KV weights, anchored on `targets` so it runs strictly
+        // after target verification finishes and concurrently with the low-occupancy spec preamble only:
+        // the GEMM below consumes the touch output, so it starts immediately after both finish (0-ULP).
+        let ctxSlcBytes = Self.slcTouchDsparkCtxMB * 1024 * 1024
+        let kvTouch: MLXArray? = ctxSlcBytes > 0
+            ? Inkling2BytesProjection.slcTouch(kvCtxAllWeight!, byteCount: ctxSlcBytes, orderDep: targets)
+            : nil
+        let kvT = kvTouch.map { [$0] } ?? []
         if kvCtxAllKind == 7 {
             let nsg = 2, sk = 2, threads = 32 * sk * nsg
             let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
-            kvAll = Self.runCached(27, n, c.hiddenSize, kvOutCols, 2, [
+            kvAll = Self.runCached(kvTouch != nil ? 227 : 27, n, c.hiddenSize, kvOutCols, 2, [
                 pre[0], kvCtxAllWeight!, kvCtxAllScales!,
-            ]) {
-                Self.symQ6GemmKernel.prepare(
+            ] + kvT) {
+                (kvTouch != nil ? Self.symQ6GemmTouchKernel : Self.symQ6GemmKernel).prepare(
                     template: [
                         ("K", c.hiddenSize), ("N", kvOutCols), ("NSG", nsg), ("SK", sk),
                         ("SILU_MUL", false), ("BATCHED", true),
@@ -4958,10 +5006,10 @@ public final class Inkling2DSparkModel: Module {
         } else {
             let nsg = 2, sk = 2, threads = 32 * sk * nsg
             let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
-            kvAll = Self.runCached(21, n, c.hiddenSize, kvOutCols, 2, [
+            kvAll = Self.runCached(kvTouch != nil ? 221 : 21, n, c.hiddenSize, kvOutCols, 2, [
                 pre[0], kvCtxAllWeight!, kvCtxAllScales!,
-            ]) {
-                Self.symQ8GemmKernel.prepare(
+            ] + kvT) {
+                (kvTouch != nil ? Self.symQ8GemmTouchKernel : Self.symQ8GemmKernel).prepare(
                     template: [
                         ("K", c.hiddenSize), ("N", kvOutCols), ("NSG", nsg), ("SK", sk),
                         ("SILU_MUL", false), ("TILED", true), ("BATCHED", true),

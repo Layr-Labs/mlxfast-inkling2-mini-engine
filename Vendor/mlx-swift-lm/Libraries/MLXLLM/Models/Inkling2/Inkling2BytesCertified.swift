@@ -80,8 +80,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     public let softcapDecreasingSteps: Int
 
     public static let group = 64
-    /// Exact-stage threadgroups; tiles beyond them loop (grid stride).
-    static let exactThreadgroups = 64
+    /// Exact-stage threadgroups (`DARKBLOOM_INKLING2_EXACT_TG`, default `256`); tiles beyond them loop (grid stride).
+    static let exactThreadgroups: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXACT_TG"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw), v >= 16, v <= 512
+        else { return 256 }
+        return v
+    }()
     /// Stage-2 simdgroups; list rows beyond them loop.
     static let listSimdgroups = 1024
     /// Stage-2 threadgroups of the MMA proxy; list tiles beyond them loop.

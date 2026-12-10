@@ -3079,7 +3079,7 @@ inline void ink2e_mxp6_dot_r1(
                 const device uint* tileBase = sc5
                     + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
                 const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
-                const uint4 firstWeight = WTILE && sub < K / 32
+                const uint4 firstWeight = WTILE && (PF1 > 0 || MPOPT == 2 || (MAXP >= 4 && NP4_OPT)) && sub < K / 32
                     ? *((const device uint4*)wBase) : uint4(0);
                 const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
                 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
@@ -3102,6 +3102,54 @@ inline void ink2e_mxp6_dot_r1(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if constexpr (PARTAIL) {
+                if constexpr (SHUF_H3) {
+                    // All PT * live lanes sit in simdgroup 0: each lane computes its own row's
+                    // TOPK-weighted combine `h3` ONCE and exchanges prior rows' `h3` via convergent
+                    // `simd_shuffle`, eliminating redundant `ysh` reads and FMAs (strictly 0-ULP).
+                    if (int(gtid) >= 32) return;
+                    const bool act = int(gtid) < PT * live;
+                    const int t = act ? (int(gtid) / PT) : 0;
+                    const int j = act ? (int(gtid) - t * PT) : 0;
+                    const int e = int(threadgroup_position_in_grid.x) * PT + j;
+                    T h3 = T(0);
+                    if (act && e < H) {
+                        float sum = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < TOPK; k++) sum += float(ysh[rk_order[t][k]][j]) * wl_ord[t][k];
+                        h3 = static_cast<T>(sum);
+                    }
+                    const ushort hb = as_type<ushort>(h3);
+                    T h3Prev[ROWS > 1 ? ROWS - 1 : 1];
+                    #pragma unroll
+                    for (int pr = 0; pr < (ROWS > 1 ? ROWS - 1 : 1); pr++) {
+                        h3Prev[pr] = as_type<T>(simd_shuffle(hb, ushort(pr * PT + j)));
+                    }
+                    if (!act || e >= H) return;
+                    const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                    const float4 c4 = ((const device float4*)cw)[e];
+                    const float norm = 1.0f / metal::precise::sqrt(float(5));
+                    const int q0 = (sib && t == 2) ? 1 : t;
+                    T hh[3];
+                    #pragma unroll
+                    for (int u = 0; u < 3; u++) {
+                        const int q = q0 + u;
+                        hh[u] = (q < 3) ? mp[q * mps1 + mpe] : h3Prev[q - 3];
+                    }
+                    float acc = fma(float(hh[0]), c4.x, 0.0f);
+                    acc = fma(float(hh[1]), c4.y, acc);
+                    acc = fma(float(hh[2]), c4.z, acc);
+                    const float now = float(h3);
+                    acc = fma(now, c4.w, acc);
+                    float yv = (acc + now) * norm;
+                    if (RR) yv = float(static_cast<T>(yv));
+                    out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                    if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                    const size_t base = size_t(t) * 3;
+                    sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
+                    sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
+                    sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    return;
+                }
                 // One thread per (live row, element) instead of one thread per element walking the
                 // live rows in a chain. Row t convolves entries q0 .. q0 + 2 of the sequence
                 // [mp0, mp1, mp2, h3(0), h3(1), h3(2)] with its own h3 (q0 = t, or 1 for a sibling
@@ -3211,6 +3259,10 @@ inline void ink2e_mxp6_dot_r1(
     /// Same sums, same conv chain, same stores: same bits. 0 = the record's chain.
     static let fusedDownPostParallelRows =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS"] != "0"
+    /// `DARKBLOOM_INKLING2_SHUF_H3` (default 1): exchange per-row `h3` combines across SG 0 lanes
+    /// via `simd_shuffle` in `fusedDownPostSc5Kernel` `PARTAIL`, avoiding redundant `TOPK` sums.
+    static let fusedDownPostShufH3 =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SHUF_H3"] != "0"
 
     /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksMxSc3Kernel = rowLimitedKernel(
@@ -4054,16 +4106,17 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         ?? (isMx ? [weight, ps.packed, down.scales!] : [weight, ps.packed, down.scales!, down.globalScale ?? constants.one]))
                 if !isMx, fusedDownPostEnabled, Inkling2RowSkip.enabled, let req = fusedPostRequest,
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
-                    downThreads % 32 == 0, hidden % downPerTile == 0
+                    slots * downThreads >= rows * topK, downThreads % 32 == 0, hidden % downPerTile == 0
                 {
                     let fPf = fusedDownSc5PF
                     let fOpt = fusedDownSc5Opt
+                    let shufH3 = fusedDownPostParallelRows && fusedDownPostShufH3 && downPerTile * rows <= 32
                     let fusedKey = LaunchKey(
                         kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
-                        a: downKey.a + 16_000_000_000 * fPf + 64_000_000_000 * fOpt,
+                        a: downKey.a + 32_000_000_000 * fPf + 128_000_000_000 * fOpt,
                         b: hidden, c: intermediate, d: experts, e: topK,
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
-                            + 40_000 * (fusedDownPostParallelRows ? 1 : 0))
+                            + 40_000 * (fusedDownPostParallelRows ? 1 : 0) + 80_000 * (shufH3 ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
@@ -4071,7 +4124,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("NP4_OPT", moeBit4), ("WTILE", tiledWeight != nil),
                              ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
-                             ("PARTAIL", fusedDownPostParallelRows)]
+                             ("PARTAIL", fusedDownPostParallelRows), ("SHUF_H3", shufH3)]
                         return fusedDownPostSc5Kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / downPerTile * slots * downThreads, 1, 1),
