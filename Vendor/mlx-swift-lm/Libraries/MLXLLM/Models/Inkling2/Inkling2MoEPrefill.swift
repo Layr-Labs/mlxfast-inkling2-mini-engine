@@ -20,21 +20,31 @@ import MLX
 /// `gather_qmm` route, which folds the global scale into BF16 weights.
 /// `DARKBLOOM_INKLING2_PREFILL_OPT` (default `24`): 8=attnReg8, 16=attnOgateLut.
 /// `DARKBLOOM_INKLING2_PREFILL_FUSE` (default `1`): 1=postAttn+mlpMix.
+/// `DARKBLOOM_INKLING2_PREFILL_REGNAX_OPT` (default `3`): 1=fast RegNax deq+hoist, 2=uint4 8-wide combine (0-ULP).
+/// `DARKBLOOM_INKLING2_PREFILL_CTRL_OPT` (default `1`): 1=0-ULP fused attnMixGate3Factored.
 enum Inkling2PrefillOpt {
-    static let envMask: Int =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_OPT"]
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 24
+    private static func envInt(_ key: String, default fallback: Int) -> Int {
+        ProcessInfo.processInfo.environment[key]
+            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? fallback
+    }
+
+    static let envMask: Int = envInt("DARKBLOOM_INKLING2_PREFILL_OPT", default: 24)
     @TaskLocal static var override: Int? = nil
     static var mask: Int { override ?? envMask }
     static var prefillAttnReg8: Bool { (mask & 8) != 0 }
     static var prefillAttnOgateLut: Bool { (mask & 16) != 0 }
 
-    static let fuseEnvMask: Int =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_FUSE"]
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 1
+    static let fuseEnvMask: Int = envInt("DARKBLOOM_INKLING2_PREFILL_FUSE", default: 1)
     @TaskLocal static var fuseOverride: Int? = nil
     static var fuseMask: Int { fuseOverride ?? fuseEnvMask }
     static var fusePostAttnMlp: Bool { (fuseMask & 1) != 0 }
+
+    private static let d71Enabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_1"] != "0"
+    static let regNaxOpt: Int = envInt(
+        "DARKBLOOM_INKLING2_PREFILL_REGNAX_OPT", default: d71Enabled ? 3 : 0)
+    static let ctrlOpt: Int = envInt(
+        "DARKBLOOM_INKLING2_PREFILL_CTRL_OPT", default: d71Enabled ? 1 : 0)
 }
 
 enum Inkling2MoEPrefill {
@@ -432,34 +442,46 @@ enum Inkling2MoEPrefill {
             return next
         }()
         let packedSSM = attentionNext != nil
-        func combineLaunch(prefetch: Bool) -> MLXFast.MLXFastKernel.Launch {
+        let useCombineU4 = (Inkling2PrefillOpt.regNaxOpt & 2) != 0
+            && x.dtype == .bfloat16 && dtype == .bfloat16 && hidden % 8 == 0 && topK <= 16
+        func combineLaunch(prefetch: Bool, u4: Bool) -> MLXFast.MLXFastKernel.Launch {
+            let tgEff = u4
+                ? (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil ? tg : 32)
+                : tg
             let key = Key(
-                kind: (packedSSM ? 6 : 4) + (prefetch ? 100 : 0),
+                kind: (packedSSM ? 6 : 4) + (u4 ? 200 : (prefetch ? 100 : 0)),
                 format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
                 n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
             return launches.launch(key) {
-                let kernel = packedSSM
-                    ? (prefetch ? combinePackedPostMLPPrefetchKernel : combinePackedPostMLPKernel)
-                    : (prefetch ? combinePostMLPPrefetchKernel : combinePostMLPKernel)
+                let kernel: MLXFast.MLXFastKernel
+                if u4 {
+                    kernel = packedSSM ? combinePackedPostMLPU4Kernel : combinePostMLPU4Kernel
+                } else {
+                    kernel = packedSSM
+                        ? (prefetch ? combinePackedPostMLPPrefetchKernel : combinePackedPostMLPKernel)
+                        : (prefetch ? combinePostMLPPrefetchKernel : combinePostMLPKernel)
+                }
+                let cols = u4 ? (hidden / 8) : (hidden / 4)
                 return kernel.prepare(
                     template: [
                         ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
                         ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
                         ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                     ],
-                    grid: ((hidden / 4 + tg - 1) / tg * tg, chunks * b, 1), threadGroup: (tg, 1, 1),
+                    grid: ((cols + tgEff - 1) / tgEff * tgEff, chunks * b, 1), threadGroup: (tgEff, 1, 1),
                     outputShapes: [[b, l, hidden], [b, kConv - 1, packedSSM ? 2 * hidden : hidden]],
                     outputDTypes: [dtype, x.dtype])
             }
         }
         let prefetch = combinePrefetchEnabled && topK <= 16
-        let launch = combineLaunch(prefetch: prefetch)
+        let launch = combineLaunch(prefetch: prefetch, u4: useCombineU4)
         var inputs = [projected, flatIndices, invOrder, w, prev, conv.weight, residual.reshaped(b, l, hidden)]
         if let attentionNext { inputs.append(attentionNext) }
         let out = launch(inputs)
-        if prefetch && combinePrefetchCheck {
+        if (prefetch || useCombineU4) && combinePrefetchCheck {
             checkCombinePrefetch(
-                variant: (packedSSM ? 2 : 0) | (hasPrev ? 1 : 0), out, combineLaunch(prefetch: false)(inputs))
+                variant: (packedSSM ? 2 : 0) | (hasPrev ? 1 : 0) | (useCombineU4 ? 4 : 0),
+                out, combineLaunch(prefetch: false, u4: false)(inputs))
         }
         if attentionNext != nil, let engine {
             engine.stagePrefillPackedSSM(slot: slot, ssm: out[1], length: l)
@@ -1274,6 +1296,9 @@ for (int n = tid * 8; n < N; n += nt * 8) {
     static let combinePackedPostMLPKernel = makeCombinePostMLPKernel(packedSSM: true)
     static let combinePostMLPPrefetchKernel = makeCombinePostMLPKernel(packedSSM: false, prefetch: true)
     static let combinePackedPostMLPPrefetchKernel = makeCombinePostMLPKernel(packedSSM: true, prefetch: true)
+    /// 16-byte `uint4` (8 BF16 cols/thread, zero lambdas, 4-wide pipelined loads) 0-ULP variant (`REGNAX_OPT & 2`).
+    static let combinePostMLPU4Kernel = makeCombinePostMLPU4Kernel(packedSSM: false)
+    static let combinePackedPostMLPU4Kernel = makeCombinePostMLPU4Kernel(packedSSM: true)
 
     /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_PREFETCH=0` restores the combine + post-MLP kernel
     /// without cross-token load pipelining (default on; used when `topK <= 16`).
@@ -1482,6 +1507,190 @@ for (int h = 0; h < HM; ++h) {
     _Pragma("clang loop unroll(full)")
     for (int j = 0; j < HM - 1; ++j) win[j] = win[j + 1];
     win[HM - 1] = curT;
+}
+if (tEnd == L) {
+    _Pragma("clang loop unroll(full)")
+    \#(store)
+}
+"""#)
+    }
+
+    private static func makeCombinePostMLPU4Kernel(packedSSM: Bool) -> MLXFast.MLXFastKernel {
+        let store = packedSSM ? """
+    for (int r = 0; r < HM; ++r) {
+        const size_t offset = size_t(b * HM + r) * N + n;
+        device T* packed = next + size_t(b * HM + r) * (2 * N) + n;
+        *(device uint4*)packed = *(const device uint4*)(attNext + offset);
+        *(device uint4*)(packed + N) = uint4(as_type<uint2>(win0[r]), as_type<uint2>(win1[r]));
+    }
+""" : """
+    for (int r = 0; r < HM; ++r) {
+        *(device uint4*)(next + size_t(b * HM + r) * N + n) = uint4(as_type<uint2>(win0[r]), as_type<uint2>(win1[r]));
+    }
+"""
+        return MLXFast.metalKernel(
+            name: packedSSM
+                ? "inkling2_moe_prefill_combine_packed_post_mlp_u4"
+                : "inkling2_moe_prefill_combine_post_mlp_u4",
+            inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"] + (packedSSM ? ["attNext"] : []),
+            outputNames: ["out", "next"],
+            source: #"""
+#pragma clang fp contract(off)
+const int B = res_shape[0], L = res_shape[1], n = int(thread_position_in_grid.x) * 8;
+const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
+const int chunks = (L + BT - 1) / BT, cy = int(threadgroup_position_in_grid.y);
+const int b = cy / chunks, chunk = cy - b * chunks;
+if (b >= B) return;
+const int t0 = chunk * BT, tEnd = min(L, t0 + BT);
+constexpr int HM = KCONV - 1;
+const float div = as_type<float>(DIV);
+const int tok0 = max(0, t0 - HM), nSort = tEnd - tok0;
+threadgroup int s_row[(BT + HM) * TOPK];
+threadgroup float s_wt[(BT + HM) * TOPK];
+if constexpr (SORTED_ASC) {
+    const int baseTok = (b * L + tok0) * TOPK;
+    const int nPairs = nSort * TOPK;
+    if (((baseTok & 3) == 0) && ((nPairs & 3) == 0)
+        && ((reinterpret_cast<ulong>(inv) & 15ul) == 0ul)
+        && ((reinterpret_cast<ulong>(wts) & 15ul) == 0ul)) {
+        const int nVec4 = nPairs >> 2;
+        for (int p = tid; p < nVec4; p += nt) {
+            const int off = p << 2;
+            *(threadgroup int4*)(s_row + off) = *(const device int4*)(inv + baseTok + off);
+            *(threadgroup float4*)(s_wt + off) = *(const device float4*)(wts + baseTok + off);
+        }
+    } else {
+        for (int p = tid; p < nPairs; p += nt) {
+            s_row[p] = inv[baseTok + p];
+            s_wt[p] = wts[baseTok + p];
+        }
+    }
+} else {
+    for (int p = tid; p < nSort * TOPK; p += nt) {
+        const int u = p / TOPK, s = p - u * TOPK, gt = b * L + tok0 + u;
+        const uint myE = idx[gt * TOPK + s];
+        int rank = 0;
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < TOPK; ++q) { const uint eq = idx[gt * TOPK + q]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
+        s_row[u * TOPK + rank] = inv[gt * TOPK + s];
+        s_wt[u * TOPK + rank] = wts[gt * TOPK + s];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (n >= N) return;
+float4 tap0[KCONV], tap1[KCONV];
+if constexpr (KCONV == 4) {
+    const vec<TW, 4> c0 = *(const device vec<TW, 4>*)(taps + (n + 0) * 4), c1 = *(const device vec<TW, 4>*)(taps + (n + 1) * 4);
+    const vec<TW, 4> c2 = *(const device vec<TW, 4>*)(taps + (n + 2) * 4), c3 = *(const device vec<TW, 4>*)(taps + (n + 3) * 4);
+    const vec<TW, 4> c4 = *(const device vec<TW, 4>*)(taps + (n + 4) * 4), c5 = *(const device vec<TW, 4>*)(taps + (n + 5) * 4);
+    const vec<TW, 4> c6 = *(const device vec<TW, 4>*)(taps + (n + 6) * 4), c7 = *(const device vec<TW, 4>*)(taps + (n + 7) * 4);
+    tap0[0] = float4(float(c0[0]), float(c1[0]), float(c2[0]), float(c3[0]));
+    tap0[1] = float4(float(c0[1]), float(c1[1]), float(c2[1]), float(c3[1]));
+    tap0[2] = float4(float(c0[2]), float(c1[2]), float(c2[2]), float(c3[2]));
+    tap0[3] = float4(float(c0[3]), float(c1[3]), float(c2[3]), float(c3[3]));
+    tap1[0] = float4(float(c4[0]), float(c5[0]), float(c6[0]), float(c7[0]));
+    tap1[1] = float4(float(c4[1]), float(c5[1]), float(c6[1]), float(c7[1]));
+    tap1[2] = float4(float(c4[2]), float(c5[2]), float(c6[2]), float(c7[2]));
+    tap1[3] = float4(float(c4[3]), float(c5[3]), float(c6[3]), float(c7[3]));
+} else {
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < KCONV; ++j) {
+        tap0[j] = float4(float(taps[(n+0)*KCONV+j]), float(taps[(n+1)*KCONV+j]), float(taps[(n+2)*KCONV+j]), float(taps[(n+3)*KCONV+j]));
+        tap1[j] = float4(float(taps[(n+4)*KCONV+j]), float(taps[(n+5)*KCONV+j]), float(taps[(n+6)*KCONV+j]), float(taps[(n+7)*KCONV+j]));
+    }
+}
+vec<T, 4> win0[HM], win1[HM];
+_Pragma("clang loop unroll(disable)")
+for (int h = 0; h < HM; ++h) {
+    const int r = t0 + h;
+    if (r < HM) {
+        if constexpr (HAS_PREV) {
+            const uint4 pv = *(const device uint4*)(prev + size_t(b * HM + r) * N + n);
+            win0[h] = as_type<vec<T, 4>>(pv.xy);
+            win1[h] = as_type<vec<T, 4>>(pv.zw);
+        } else {
+            win0[h] = vec<T, 4>(T(0));
+            win1[h] = vec<T, 4>(T(0));
+        }
+    } else {
+        const int base = (r - HM - tok0) * TOPK;
+        float4 s0 = 0.0f, s1 = 0.0f;
+        for (int kb = 0; kb < TOPK; kb += 4) {
+            uint4 rv[4]; float wv[4];
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                const int k = kb + j;
+                if (k < TOPK) {
+                    rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);
+                    wv[j] = s_wt[base + k];
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                if (kb + j < TOPK) {
+                    const vec<T, 4> v0 = as_type<vec<T, 4>>(rv[j].xy), v1 = as_type<vec<T, 4>>(rv[j].zw);
+                    const float wt = wv[j];
+                    s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
+                    s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
+                }
+            }
+        }
+        win0[h] = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
+        win1[h] = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
+    }
+}
+for (int t = t0; t < tEnd; ++t) {
+    const int gt = b * L + t;
+    const int base = (t - tok0) * TOPK;
+    const float4 res0 = *(const device float4*)(res + size_t(gt) * N + n);
+    const float4 res1 = *(const device float4*)(res + size_t(gt) * N + n + 4);
+    float4 s0 = 0.0f, s1 = 0.0f;
+    for (int kb = 0; kb < TOPK; kb += 4) {
+        uint4 rv[4]; float wv[4];
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+            const int k = kb + j;
+            if (k < TOPK) {
+                rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);
+                wv[j] = s_wt[base + k];
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+            if (kb + j < TOPK) {
+                const vec<T, 4> v0 = as_type<vec<T, 4>>(rv[j].xy), v1 = as_type<vec<T, 4>>(rv[j].zw);
+                const float wt = wv[j];
+                s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
+                s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
+            }
+        }
+    }
+    const vec<T, 4> cur0T = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
+    const vec<T, 4> cur1T = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
+    const float4 cur0 = float4(float(cur0T[0]), float(cur0T[1]), float(cur0T[2]), float(cur0T[3]));
+    const float4 cur1 = float4(float(cur1T[0]), float(cur1T[1]), float(cur1T[2]), float(cur1T[3]));
+    float4 acc0 = float4(float(win0[0][0]), float(win0[0][1]), float(win0[0][2]), float(win0[0][3])) * tap0[0];
+    float4 acc1 = float4(float(win1[0][0]), float(win1[0][1]), float(win1[0][2]), float(win1[0][3])) * tap1[0];
+    _Pragma("clang loop unroll(full)")
+    for (int j = 1; j < HM; ++j) {
+        acc0 = acc0 + float4(float(win0[j][0]), float(win0[j][1]), float(win0[j][2]), float(win0[j][3])) * tap0[j];
+        acc1 = acc1 + float4(float(win1[j][0]), float(win1[j][1]), float(win1[j][2]), float(win1[j][3])) * tap1[j];
+    }
+    acc0 = acc0 + (cur0 * tap0[HM]);
+    acc1 = acc1 + (cur1 * tap1[HM]);
+    const float4 cs0 = (acc0 + cur0) / div;
+    const float4 cs1 = (acc1 + cur1) / div;
+    const float4 rd0 = float4(float(static_cast<T>(cs0.x)), float(static_cast<T>(cs0.y)), float(static_cast<T>(cs0.z)), float(static_cast<T>(cs0.w)));
+    const float4 rd1 = float4(float(static_cast<T>(cs1.x)), float(static_cast<T>(cs1.y)), float(static_cast<T>(cs1.z)), float(static_cast<T>(cs1.w)));
+    const float4 ad0 = res0 + rd0;
+    const float4 ad1 = res1 + rd1;
+    const vec<T, 4> o0 = vec<T, 4>(static_cast<T>(ad0.x), static_cast<T>(ad0.y), static_cast<T>(ad0.z), static_cast<T>(ad0.w));
+    const vec<T, 4> o1 = vec<T, 4>(static_cast<T>(ad1.x), static_cast<T>(ad1.y), static_cast<T>(ad1.z), static_cast<T>(ad1.w));
+    *(device uint4*)(out + size_t(gt) * N + n) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < HM - 1; ++j) { win0[j] = win0[j + 1]; win1[j] = win1[j + 1]; }
+    win0[HM - 1] = cur0T;
+    win1[HM - 1] = cur1T;
 }
 if (tEnd == L) {
     _Pragma("clang loop unroll(full)")
@@ -1985,7 +2194,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let effThreads = 2 * effSgN * 32
         let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
         let allFit = allFitOverride ?? pack.allFit
-        let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0) + (cfg.gridXY ? 64 : 0)
+        let fastDeq = (Inkling2PrefillOpt.regNaxOpt & 1) != 0
+        let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
+            + (cfg.gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4,
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
@@ -1999,6 +2210,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                     ("LMODE", effLmode), ("SGN", effSgN),
                     ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
+                    ("FAST_DEQ", fastDeq),
                 ],
                 grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                 outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -2129,6 +2341,20 @@ inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
         nt = ((flag == 2u) ? (N_TILES >> 1u) : 0u) + xblk * 2u + (sgid & 1u);
     }
     return nt < N_TILES;
+}
+
+template <typename WCT>
+__attribute__((always_inline))
+inline void dec_w_bf_sc(vec<bfloat, 4> sc, uint p0, uint p1, ushort b,
+                        threadgroup const vec<bfloat, 2>* tg_lut, thread WCT& wCT) {
+    const vec<bfloat, 2> l0 = tg_lut[p0 & 255u] * sc[0],        h0 = tg_lut[(p0 >> 8u) & 255u] * sc[0];
+    const vec<bfloat, 2> l1 = tg_lut[(p0 >> 16u) & 255u] * sc[1], h1 = tg_lut[(p0 >> 24u) & 255u] * sc[1];
+    const vec<bfloat, 2> l2 = tg_lut[p1 & 255u] * sc[2],        h2 = tg_lut[(p1 >> 8u) & 255u] * sc[2];
+    const vec<bfloat, 2> l3 = tg_lut[(p1 >> 16u) & 255u] * sc[3], h3 = tg_lut[(p1 >> 24u) & 255u] * sc[3];
+    wCT[b+0u]=l0[0]; wCT[b+1u]=l0[1]; wCT[b+2u]=h0[0]; wCT[b+3u]=h0[1];
+    wCT[b+4u]=l1[0]; wCT[b+5u]=l1[1]; wCT[b+6u]=h1[0]; wCT[b+7u]=h1[1];
+    wCT[b+8u]=l2[0]; wCT[b+9u]=l2[1]; wCT[b+10u]=h2[0]; wCT[b+11u]=h2[1];
+    wCT[b+12u]=l3[0]; wCT[b+13u]=l3[1]; wCT[b+14u]=h3[0]; wCT[b+15u]=h3[1];
 }
 
 template <typename WCT>
@@ -2368,14 +2594,16 @@ const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
 const int expert = tmeta.x;
 if (expert < 0) return;
 
+const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
+if constexpr (FAST_DEQ) { if (cnt == 0u) return; }
+
 constexpr uint NT = uint(2 * SGN * 32);
 threadgroup vec<bfloat, 2> tg_lut[256];
 for (uint i = thread_index_in_threadgroup; i < 256u; i += NT)
     tg_lut[i] = vec<bfloat, 2>(rnax::E2M1_BF[i & 15u], rnax::E2M1_BF[i >> 4u]);
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
-if (cnt == 0u) return;
+if constexpr (!FAST_DEQ) { if (cnt == 0u) return; }
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt, m_off, m_rem;
 if (!rnax::assign_tile<LMODE, SGN, N>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
@@ -2420,50 +2648,109 @@ auto run_shape = [&](auto tag_m0) {
         const uchar4 b_u4 = as_type<uchar4>(bases);
         const bool any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
 
-        #pragma clang loop unroll(disable)
-        for (uint r = 0u; r < 6u; ++r) {
-            const uint kt = ch * 6u + r;
-            const uint4 w0 = w0_cur, w1 = w1_cur;
-            uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u),
-                                        uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
-            sc_cur >>= 5u;
-            if (r + 1u < 6u) {
-                const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
-                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
-            } else if (ch + 1u < N_CHUNKS) {
-                const ulong nco = ch_off + 416ul;
-                sc_cur = chunk_buf[nco + lane];
-                w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
-                w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+        if constexpr (FAST_DEQ) {
+            auto run_chunk_r = [&](auto tag_raw) {
+                constexpr bool DO_RAW = decltype(tag_raw)::value;
+                #pragma clang loop unroll(disable)
+                for (uint r = 0u; r < 6u; ++r) {
+                    const uint kt = ch * 6u + r;
+                    const uint4 w0 = w0_cur, w1 = w1_cur;
+                    uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u),
+                                                uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
+                    sc_cur >>= 5u;
+                    if (r + 1u < 6u) {
+                        const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
+                        w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                        w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                    } else if (ch + 1u < N_CHUNKS) {
+                        const ulong nco = ch_off + 416ul;
+                        sc_cur = chunk_buf[nco + lane];
+                        w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
+                        w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                    }
+                    if constexpr (DO_RAW) {
+                        if (any_raw) {
+                            const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                            if constexpr (UP) {
+                                const uint g0 = nt * 16u + n_base;
+                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
+                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
+                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
+                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
+                            } else {
+                                const uint r0 = nt * 32u + n_base;
+                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
+                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
+                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
+                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+                            }
+                        }
+                    }
+                    const uint2 sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                    const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
+                    const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
+                    const uint2 s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01b : s01a), w0.x, w0.y, 0u,  tg_lut, wCT);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s01a : s01b), w0.z, w0.w, 16u, tg_lut, wCT);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23b : s23a), w1.x, w1.y, 32u, tg_lut, wCT);
+                    rnax::dec_w_bf_sc(as_type<vec<bfloat, 4>>(hi_1 ? s23a : s23b), w1.z, w1.w, 48u, tg_lut, wCT);
+                    auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
+                    op0.run(s0, wCT, cT0);
+                }
+            };
+            if constexpr (ALL_FIT) {
+                run_chunk_r(metal::integral_constant<bool, false>{});
+            } else if (__builtin_expect(!simd_any(any_raw), 1)) {
+                run_chunk_r(metal::integral_constant<bool, false>{});
+            } else {
+                run_chunk_r(metal::integral_constant<bool, true>{});
             }
-            if constexpr (!ALL_FIT) {
-                if (__builtin_expect(any_raw, 0)) {
-                    const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
-                    if constexpr (UP) {
-                        const uint g0 = nt * 16u + n_base;
-                        if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
-                        if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
-                        if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
-                        if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
-                    } else {
-                        const uint r0 = nt * 32u + n_base;
-                        if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
-                        if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
-                        if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
-                        if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+        } else {
+            #pragma clang loop unroll(disable)
+            for (uint r = 0u; r < 6u; ++r) {
+                const uint kt = ch * 6u + r;
+                const uint4 w0 = w0_cur, w1 = w1_cur;
+                uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u),
+                                            uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
+                sc_cur >>= 5u;
+                if (r + 1u < 6u) {
+                    const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
+                    w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                    w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                } else if (ch + 1u < N_CHUNKS) {
+                    const ulong nco = ch_off + 416ul;
+                    sc_cur = chunk_buf[nco + lane];
+                    w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
+                    w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+                }
+                if constexpr (!ALL_FIT) {
+                    if (__builtin_expect(any_raw, 0)) {
+                        const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                        if constexpr (UP) {
+                            const uint g0 = nt * 16u + n_base;
+                            if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
+                            if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
+                            if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
+                            if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
+                        } else {
+                            const uint r0 = nt * 32u + n_base;
+                            if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
+                            if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
+                            if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
+                            if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+                        }
                     }
                 }
+                const uint sm = as_type<uint>(s_u4), sx8 = simd_shuffle_xor(sm, 8u);
+                const uint s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
+                const uint s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
+                rnax::dec_w_bf(hi_1 ? s01b : s01a, w0.x, w0.y, 0u,  tg_lut, wCT);
+                rnax::dec_w_bf(hi_1 ? s01a : s01b, w0.z, w0.w, 16u, tg_lut, wCT);
+                rnax::dec_w_bf(hi_1 ? s23b : s23a, w1.x, w1.y, 32u, tg_lut, wCT);
+                rnax::dec_w_bf(hi_1 ? s23a : s23b, w1.z, w1.w, 48u, tg_lut, wCT);
+                auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
+                op0.run(s0, wCT, cT0);
             }
-            const uint sm = as_type<uint>(s_u4), sx8 = simd_shuffle_xor(sm, 8u);
-            const uint s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
-            const uint s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
-            rnax::dec_w_bf(hi_1 ? s01b : s01a, w0.x, w0.y, 0u,  tg_lut, wCT);
-            rnax::dec_w_bf(hi_1 ? s01a : s01b, w0.z, w0.w, 16u, tg_lut, wCT);
-            rnax::dec_w_bf(hi_1 ? s23b : s23a, w1.x, w1.y, 32u, tg_lut, wCT);
-            rnax::dec_w_bf(hi_1 ? s23a : s23b, w1.z, w1.w, 48u, tg_lut, wCT);
-            auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
-            op0.run(s0, wCT, cT0);
         }
         ch_off += 416ul;
     }
@@ -2525,48 +2812,104 @@ auto run_shape = [&](auto tag_m0) {
     for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
         const uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
 
-        #pragma clang loop unroll(disable)
-        for (uint r = 0u; r < 9u; ++r) {
-            const uint kt = ch * 9u + r;
-            const uint4 w0 = w0_cur, w1 = w1_cur;
-            uint e_u8 = sbase + (sc_cur & 7u);
-            sc_cur >>= 3u;
-            if (r + 1u < 9u) {
-                const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
-            } else if (ch + 1u < N_CHUNKS) {
-                const ulong nco = ch_off + 584ul;
-                sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
-            }
-            if constexpr (!ALL_FIT) {
-                if (__builtin_expect(bcode >= 31u, 0)) {
-                    const uint row_idx = UP
-                        ? (((nt * 16u + n_base + ((k_slot & 1u) << 3)) << 1) | (k_slot >> 1))
-                        : (nt * 32u + n_base + (k_slot << 3));
-                    e_u8 = uint(raw_s[(ulong(expert) * ulong(N) + row_idx) * ulong(K >> 5) + kt]);
-                }
-            }
-            const float sm = as_type<float>(e_u8 << 23u), sx8 = simd_shuffle_xor(sm, 8u);
-            const float s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
-            const float s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
-            const bfloat bsc0 = bfloat(hi_1 ? s01b : s01a), bsc1 = bfloat(hi_1 ? s01a : s01b);
-            const bfloat bsc2 = bfloat(hi_1 ? s23b : s23a), bsc3 = bfloat(hi_1 ? s23a : s23b);
+        if constexpr (FAST_DEQ) {
+            auto run_mx_r = [&](auto tag_raw) {
+                constexpr bool DO_RAW = decltype(tag_raw)::value;
+                #pragma clang loop unroll(disable)
+                for (uint r = 0u; r < 9u; ++r) {
+                    const uint kt = ch * 9u + r;
+                    const uint4 w0 = w0_cur, w1 = w1_cur;
+                    uint e_u8 = sbase + (sc_cur & 7u);
+                    sc_cur >>= 3u;
+                    if (r + 1u < 9u) {
+                        const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
+                        w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                        w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                    } else if (ch + 1u < N_CHUNKS) {
+                        const ulong nco = ch_off + 584ul;
+                        sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
+                        w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
+                        w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                    }
+                    if constexpr (DO_RAW) {
+                        if (bcode >= 31u) {
+                            const uint row_idx = UP
+                                ? (((nt * 16u + n_base + ((k_slot & 1u) << 3)) << 1) | (k_slot >> 1))
+                                : (nt * 32u + n_base + (k_slot << 3));
+                            e_u8 = uint(raw_s[(ulong(expert) * ulong(N) + row_idx) * ulong(K >> 5) + kt]);
+                        }
+                    }
+                    const ushort sm = ushort(e_u8 << 7u), sx8 = simd_shuffle_xor(sm, 8u);
+                    const ushort s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
+                    const ushort s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
+                    const bfloat bsc0 = as_type<bfloat>(hi_1 ? s01b : s01a), bsc1 = as_type<bfloat>(hi_1 ? s01a : s01b);
+                    const bfloat bsc2 = as_type<bfloat>(hi_1 ? s23b : s23a), bsc3 = as_type<bfloat>(hi_1 ? s23a : s23b);
 
-            vec<bfloat, 4> l0, h0, l1, h1, l2, h2, l3, h3;
-            rnax::hw_e4m3x8_bf(w0.xy, l0, h0); l0 *= bsc0; h0 *= bsc0;
-            rnax::hw_e4m3x8_bf(w0.zw, l1, h1); l1 *= bsc1; h1 *= bsc1;
-            rnax::hw_e4m3x8_bf(w1.xy, l2, h2); l2 *= bsc2; h2 *= bsc2;
-            rnax::hw_e4m3x8_bf(w1.zw, l3, h3); l3 *= bsc3; h3 *= bsc3;
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 4; ++j) {
-                wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
-                wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                    vec<bfloat, 4> l0, h0, l1, h1, l2, h2, l3, h3;
+                    rnax::hw_e4m3x8_bf(w0.xy, l0, h0); l0 *= bsc0; h0 *= bsc0;
+                    rnax::hw_e4m3x8_bf(w0.zw, l1, h1); l1 *= bsc1; h1 *= bsc1;
+                    rnax::hw_e4m3x8_bf(w1.xy, l2, h2); l2 *= bsc2; h2 *= bsc2;
+                    rnax::hw_e4m3x8_bf(w1.zw, l3, h3); l3 *= bsc3; h3 *= bsc3;
+                    #pragma clang loop unroll(full)
+                    for (int j = 0; j < 4; ++j) {
+                        wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                        wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                    }
+                    auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
+                    op0.run(s0, wCT, cT0);
+                }
+            };
+            if constexpr (ALL_FIT) {
+                run_mx_r(metal::integral_constant<bool, false>{});
+            } else if (__builtin_expect(!simd_any(bcode >= 31u), 1)) {
+                run_mx_r(metal::integral_constant<bool, false>{});
+            } else {
+                run_mx_r(metal::integral_constant<bool, true>{});
             }
-            auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
-            op0.run(s0, wCT, cT0);
+        } else {
+            #pragma clang loop unroll(disable)
+            for (uint r = 0u; r < 9u; ++r) {
+                const uint kt = ch * 9u + r;
+                const uint4 w0 = w0_cur, w1 = w1_cur;
+                uint e_u8 = sbase + (sc_cur & 7u);
+                sc_cur >>= 3u;
+                if (r + 1u < 9u) {
+                    const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
+                    w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                    w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                } else if (ch + 1u < N_CHUNKS) {
+                    const ulong nco = ch_off + 584ul;
+                    sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
+                    w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
+                    w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                }
+                if constexpr (!ALL_FIT) {
+                    if (__builtin_expect(bcode >= 31u, 0)) {
+                        const uint row_idx = UP
+                            ? (((nt * 16u + n_base + ((k_slot & 1u) << 3)) << 1) | (k_slot >> 1))
+                            : (nt * 32u + n_base + (k_slot << 3));
+                        e_u8 = uint(raw_s[(ulong(expert) * ulong(N) + row_idx) * ulong(K >> 5) + kt]);
+                    }
+                }
+                const float sm = as_type<float>(e_u8 << 23u), sx8 = simd_shuffle_xor(sm, 8u);
+                const float s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
+                const float s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
+                const bfloat bsc0 = bfloat(hi_1 ? s01b : s01a), bsc1 = bfloat(hi_1 ? s01a : s01b);
+                const bfloat bsc2 = bfloat(hi_1 ? s23b : s23a), bsc3 = bfloat(hi_1 ? s23a : s23b);
+
+                vec<bfloat, 4> l0, h0, l1, h1, l2, h2, l3, h3;
+                rnax::hw_e4m3x8_bf(w0.xy, l0, h0); l0 *= bsc0; h0 *= bsc0;
+                rnax::hw_e4m3x8_bf(w0.zw, l1, h1); l1 *= bsc1; h1 *= bsc1;
+                rnax::hw_e4m3x8_bf(w1.xy, l2, h2); l2 *= bsc2; h2 *= bsc2;
+                rnax::hw_e4m3x8_bf(w1.zw, l3, h3); l3 *= bsc3; h3 *= bsc3;
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                    wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                }
+                auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
+                op0.run(s0, wCT, cT0);
+            }
         }
         ch_off += 584ul;
     }
