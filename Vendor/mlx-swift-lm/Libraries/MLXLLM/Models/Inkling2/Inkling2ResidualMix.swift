@@ -32,14 +32,6 @@ enum Inkling2ResidualMix {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
-    /// `DARKBLOOM_INKLING2_PAR_RMS_FOLD=0` disables parallel-lane RMS fold + `rsqrt` (`simd_shuffle`
-    /// broadcast) in `singlePassAndSoftmax`, `gate1Metal`, and `gate3SharedMetal` (0-ULP, default ON).
-    static let parRmsFoldEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PAR_RMS_FOLD"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { override ?? enabled }
@@ -140,33 +132,16 @@ for (int q=0; q<NQ; ++q) { float acc=0.0f; for (int j=0; j<PER; ++j) { const int
             let expr = (i == states - 1 && lastStateExpr != nil) ? lastStateExpr! : "float(s\(i)[base+h])"
             return "const float x\(i)=h<H?\(expr):0.0f; v\(i)[j]=x\(i); ss\(i)=fma(x\(i),x\(i),ss\(i));"
         }.joined(separator: "\n")
-        let rmsFold: String
-        if parRmsFoldEnabled {
-            rmsFold = """
-if (lane==0) { \(r.map { "stat[simd*S+\($0)]=ss\($0);" }.joined(separator: "")) }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float _iv=0.0f;
-if (lane<uint(S)) {
-float _tot=0.0f; for (int g=0; g<SIMDS; ++g) _tot+=stat[g*S+int(lane)];
-_iv=rsqrt(_tot/float(H)+EPS);
-}
-const float \(r.map { "is\($0)=simd_shuffle(_iv,ushort(\($0)))" }.joined(separator: ","));
-"""
-        } else {
-            rmsFold = """
-if (lane==0) { \(r.map { "stat[\($0)*SIMDS+simd]=ss\($0);" }.joined(separator: "")) }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float \(r.map { "t\($0)=0.0f" }.joined(separator: ","));
-for (int g=0; g<SIMDS; ++g) { \(r.map { "t\($0)+=stat[\($0)*SIMDS+g];" }.joined(separator: "")) }
-const float \(r.map { "is\($0)=rsqrt(t\($0)/float(H)+EPS)" }.joined(separator: ","));
-"""
-        }
         return """
 \(passProlog(states))
 float \(r.map { "v\($0)[PER]" }.joined(separator: ",")); float \(r.map { "ss\($0)=0.0f" }.joined(separator: ","));
 for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; \(loadLines) }
 \(r.map { "ss\($0)=simd_sum(ss\($0));" }.joined(separator: ""))
-\(rmsFold)
+if (lane==0) { \(r.map { "stat[\($0)*SIMDS+simd]=ss\($0);" }.joined(separator: "")) }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float \(r.map { "t\($0)=0.0f" }.joined(separator: ","));
+for (int g=0; g<SIMDS; ++g) { \(r.map { "t\($0)+=stat[\($0)*SIMDS+g];" }.joined(separator: "")) }
+const float \(r.map { "is\($0)=rsqrt(t\($0)/float(H)+EPS)" }.joined(separator: ","));
 for (int j=0; j<PER; ++j) { \(r.map { "v\($0)[j]*=is\($0);" }.joined(separator: "")) }
 for (int q=0; q<NQ; ++q) {
 float \(r.map { "a\($0)=0.0f" }.joined(separator: ","));
@@ -474,20 +449,6 @@ return val;
         let mLoad = mPreloaded
             ? "mv=fma(mw0,\(ms0)[j],mv); mv=fma(mw1,\(ms1)[j],mv);"
             : "if (i<H) { const float a=float(\(ms0)[base+i])*i0, b=float(\(ms1)[base+i])*i1; mv=fma(mw0,a,mv); mv=fma(mw1,b,mv); }"
-        let fold = parRmsFoldEnabled
-            ? """
-if (lane==0) { \(stat)[\(sb)+simd*2]=sh; \(stat)[\(sb)+simd*2+1]=sm; }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float _giv=0.0f;
-if (lane<2u) { float _gt=0.0f; for (int g=0; g<SIMDS; ++g) _gt+=\(stat)[\(sb)+g*2+int(lane)]; _giv=rsqrt(_gt/float(H)+1e-6f); }
-const float ih=simd_shuffle(_giv,ushort(0)), im=simd_shuffle(_giv,ushort(1));
-"""
-            : """
-if (lane==0) { \(stat)[\(sb)+simd]=sh; \(stat)[\(sb)+SIMDS+simd]=sm; }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float th=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { th+=\(stat)[\(sb)+g]; tm+=\(stat)[\(sb)+SIMDS+g]; }
-const float ih=rsqrt(th/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
-"""
         return """
 const float mw0=mw[(row*4+\(qIdx))*2], mw1=mw[(row*4+\(qIdx))*2+1];
 float xh[PER], xm[PER]; float sh=0.0f, sm=0.0f;
@@ -498,7 +459,10 @@ float mv=0.0f; \(mLoad)
 xh[j]=hv; xm[j]=mv; sh=fma(hv,hv,sh); sm=fma(mv,mv,sm);
 }
 sh=simd_sum(sh); sm=simd_sum(sm);
-\(fold)
+if (lane==0) { \(stat)[\(sb)+simd]=sh; \(stat)[\(sb)+SIMDS+simd]=sm; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float th=0.0f, tm=0.0f; for (int g=0; g<SIMDS; ++g) { th+=\(stat)[\(sb)+g]; tm+=\(stat)[\(sb)+SIMDS+g]; }
+const float ih=rsqrt(th/float(H)+1e-6f), im=rsqrt(tm/float(H)+1e-6f);
 device bfloat* op=\(giDst)+ob;
 for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { op[i]=bfloat(xh[j]*ih); op[H+i]=bfloat(xm[j]*im); } }
 """
@@ -507,22 +471,7 @@ for (int j=0; j<PER; ++j) { const int i=int(tid)+j*T; if (i<H) { op[i]=bfloat(xh
     fileprivate static func gate3SharedMetal(
         hDecl: String, ms0: String, ms1: String, stat: String
     ) -> String {
-        let fold = parRmsFoldEnabled
-            ? """
-if (lane==0) { \(stat)[simd*4]=sh; \(stat)[simd*4+1]=sm0; \(stat)[simd*4+2]=sm1; \(stat)[simd*4+3]=sm2; }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float _giv=0.0f;
-if (lane<4u) { float _gt=0.0f; for (int g=0; g<SIMDS; ++g) _gt+=\(stat)[g*4+int(lane)]; _giv=rsqrt(_gt/float(H)+1e-6f); }
-const float ih=simd_shuffle(_giv,ushort(0)), im0=simd_shuffle(_giv,ushort(1)), im1=simd_shuffle(_giv,ushort(2)), im2=simd_shuffle(_giv,ushort(3));
-"""
-            : """
-if (lane==0) { \(stat)[simd]=sh; \(stat)[SIMDS+simd]=sm0; \(stat)[2*SIMDS+simd]=sm1; \(stat)[3*SIMDS+simd]=sm2; }
-threadgroup_barrier(mem_flags::mem_threadgroup);
-float th=0.0f, tm0=0.0f, tm1=0.0f, tm2=0.0f;
-for (int g=0; g<SIMDS; ++g) { th+=\(stat)[g]; tm0+=\(stat)[SIMDS+g]; tm1+=\(stat)[2*SIMDS+g]; tm2+=\(stat)[3*SIMDS+g]; }
-const float ih=rsqrt(th/float(H)+1e-6f), im0=rsqrt(tm0/float(H)+1e-6f), im1=rsqrt(tm1/float(H)+1e-6f), im2=rsqrt(tm2/float(H)+1e-6f);
-"""
-        return """
+        """
 const float w00=mw[row*8], w01=mw[row*8+1], w10=mw[row*8+2], w11=mw[row*8+3], w20=mw[row*8+4], w21=mw[row*8+5];
 float xh[PER]; float sh=0.0f, sm0=0.0f, sm1=0.0f, sm2=0.0f;
 for (int j=0; j<PER; ++j) {
@@ -534,7 +483,11 @@ float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1); sm1=fma(m1,m1,sm1);
 float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2); sm2=fma(m2,m2,sm2);
 }
 sh=simd_sum(sh); sm0=simd_sum(sm0); sm1=simd_sum(sm1); sm2=simd_sum(sm2);
-\(fold)
+if (lane==0) { \(stat)[simd]=sh; \(stat)[SIMDS+simd]=sm0; \(stat)[2*SIMDS+simd]=sm1; \(stat)[3*SIMDS+simd]=sm2; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float th=0.0f, tm0=0.0f, tm1=0.0f, tm2=0.0f;
+for (int g=0; g<SIMDS; ++g) { th+=\(stat)[g]; tm0+=\(stat)[SIMDS+g]; tm1+=\(stat)[2*SIMDS+g]; tm2+=\(stat)[3*SIMDS+g]; }
+const float ih=rsqrt(th/float(H)+1e-6f), im0=rsqrt(tm0/float(H)+1e-6f), im1=rsqrt(tm1/float(H)+1e-6f), im2=rsqrt(tm2/float(H)+1e-6f);
 device bfloat *p0=o0+ob, *p1=o1+ob, *p2=o2+ob;
 for (int j=0; j<PER; ++j) {
 const int i=int(tid)+j*T;

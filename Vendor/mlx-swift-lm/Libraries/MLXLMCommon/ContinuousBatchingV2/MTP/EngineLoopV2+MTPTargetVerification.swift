@@ -459,30 +459,14 @@ extension EngineLoopV2 {
                     states: rows.map(\.rec.request.positionState),
                     cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
                     length: tokens.dim(1))
-                let verifyDrafts: CBv2MTPVerificationDraftTokens.Value?
-                if certified != nil, tokens.dim(0) == 1 {
-                    if let db = draftBlock, db.ndim == 2, db.dim(0) == 1, db.dim(1) > 0,
-                        db.dtype == .int32
-                    {
-                        verifyDrafts = .init(db.reshaped([db.dim(1)]))
-                    } else if tokens.dim(1) > 1, tokens.dtype == .int32 {
-                        verifyDrafts = .init(tokens[0, 1...])
-                    } else {
-                        verifyDrafts = nil
-                    }
-                } else {
-                    verifyDrafts = nil
-                }
                 output = try withQwen4PositionScope(
                     ids: rows.map(\.rec.id), positionIds: positionIds
                 ) {
-                    try CBv2MTPVerificationDraftTokens.$current.withValue(verifyDrafts) {
-                        try CBv2CertifiedTokenRequest.$current.withValue(certified) {
-                            try checkedModelForward(phase: .mtpVerification) {
-                                recurrentModel.forwardWithHiddenCaptured(
-                                    tokens: tokens, caches: caches, recurrentState: evaluations,
-                                    positionIds: positionIds)
-                            }
+                    try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        try checkedModelForward(phase: .mtpVerification) {
+                            recurrentModel.forwardWithHiddenCaptured(
+                                tokens: tokens, caches: caches, recurrentState: evaluations,
+                                positionIds: positionIds)
                         }
                     }
                 }

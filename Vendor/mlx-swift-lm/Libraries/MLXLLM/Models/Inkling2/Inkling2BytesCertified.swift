@@ -44,15 +44,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         else { return 3 }
         return max(0, min(v, 3))
     }()
-    /// Draft-seeded NAX H256+4D-SignSym LM head mode (`DARKBLOOM_INKLING2_DRAFT_SEED_NAX=0|1|2`, default `2`):
-    /// `0` = unseeded baseline, `1` = draft-seeded exact (no L2R abort), `2` = draft-seeded + exact L2R abort.
-    static let draftSeedNaxMode: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DRAFT_SEED_NAX"] else { return 2 }
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if s == "true" || s == "on" || s == "yes" { return 2 }
-        if let v = Int(s), (0 ... 2).contains(v) { return v }
-        return 2
-    }()
     private struct ShortlistQ4 {
         let list: MLXArray
         let codes4: MLXArray
@@ -3073,8 +3064,7 @@ if (sl<512u) rowCand1[r*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+r),
 return ushort(ho);
 }
 IA void ink2_nax_s1_commit(uint ml, ulong bp, uint lane, const device float* lower, device uint* meta) {
-float lf=ml!=0u?lower[ink2_ord_to_bf16(ml)]:0.0f; if (lf==0.0f) lf=0.0f;
-uint mx=ml!=0u?ink2_float_to_ord(lf):0u;
+uint mx=ml!=0u?ink2_float_to_ord(lower[ink2_ord_to_bf16(ml)]):0u;
 if (mx>atomic_load_explicit(A32(meta)+lane,MOR)) atomic_fetch_max_explicit(A32(meta)+lane,mx,MOR);
 if (bp>reinterpret_cast<const device ulong*>(meta+48u)[lane]) atomic_max_explicit(A64(meta+48u)+lane,bp,MOR);
 }
@@ -3186,13 +3176,11 @@ if (tid<32u) {
         outputNames: ["xHalf", "xMeta", "meta"],
         source: """
 const uint r=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
-const int R=int(x_shape[0]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R;
-const bool isSib=(disableL2R[0]!=0);
-const int kdRaw=HAS_DRAFT?int(draftTokens_shape[0]):0, kd=isSib?min(kdRaw,1):kdRaw;
-if (r==0u && ((tid>=68u&&tid<72u)||(tid>=80u&&tid<84u)||tid>=116u)) meta[tid]=0u;
-if (r==0u && tid==0u) { meta[64u]=uint(R); meta[65u]=uint(kd); meta[66u]=(!ALLOW_L2R||isSib)?1u:0u; meta[67u]=8u; }
-if (tid==0u) { meta[r]=0u; meta[8u+r]=0x10000u; meta[16u+r]=0u; meta[24u+r]=0xFFFFFFFFu; meta[32u+r]=0u; meta[40u+r]=0u; meta[48u+2u*r]=0u; meta[48u+2u*r+1u]=0u; meta[72u+r]=0u; meta[84u+2u*r]=0u; meta[84u+2u*r+1u]=0u; meta[100u+r]=0u; meta[108u+r]=0u; }
-if (r==0u && tid>=threadgroups_per_grid.x && tid<8u) { meta[tid]=0u; meta[8u+tid]=0x10000u; meta[16u+tid]=0u; meta[24u+tid]=0xFFFFFFFFu; meta[32u+tid]=0u; meta[40u+tid]=0u; meta[48u+2u*tid]=0u; meta[48u+2u*tid+1u]=0u; meta[72u+tid]=0u; meta[84u+2u*tid]=0u; meta[84u+2u*tid+1u]=0u; meta[100u+tid]=0u; meta[108u+tid]=0u; }
+const int R=int(x_shape[0]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R, kd=HAS_DRAFT?int(draftTokens_shape[0]):0;
+if (r==0u && ((tid>=68u&&tid<72u)||(tid>=80u&&tid<84u)||tid>=108u)) meta[tid]=0u;
+if (r==0u && tid==0u) { meta[64u]=uint(R); meta[65u]=uint(kd); meta[66u]=(disableL2R[0]!=0)?1u:0u; meta[67u]=8u; }
+if (tid==0u) { meta[r]=0u; meta[8u+r]=0x10000u; meta[16u+r]=0u; meta[24u+r]=0xFFFFFFFFu; meta[32u+r]=0u; meta[40u+r]=0u; meta[48u+2u*r]=0u; meta[48u+2u*r+1u]=0u; meta[72u+r]=0u; meta[84u+2u*r]=0u; meta[84u+2u*r+1u]=0u; meta[100u+r]=0u; }
+if (r==0u && tid>=threadgroups_per_grid.x && tid<8u) { meta[tid]=0u; meta[8u+tid]=0x10000u; meta[16u+tid]=0u; meta[24u+tid]=0xFFFFFFFFu; meta[32u+tid]=0u; meta[40u+tid]=0u; meta[48u+2u*tid]=0u; meta[48u+2u*tid+1u]=0u; meta[72u+tid]=0u; meta[84u+2u*tid]=0u; meta[84u+2u*tid+1u]=0u; meta[100u+tid]=0u; }
 device half4* xhOut=(device half4*)(xHalf+size_t(r)*uint(K));
 if (int(r)>=lr) { for (uint i=tid;i<uint(K/4);i+=256u) xhOut[i]=half4(0.0h); if (tid<8u) xMeta[r*8u+tid]=0.0f; return; }
 threadgroup float tgX[K], smP[8], smW[8], smQ[8][5]; threadgroup uint smB[8];
@@ -3240,7 +3228,7 @@ TGB;
 if (tid==0u) {
   float v=buf[0]; for (int s=1;s<SK;++s) v+=buf[s*64];
   float f=table[as_type<ushort>(static_cast<bfloat>(v))];
-  if (!isnan(f)) { const float fn=(f==0.0f)?0.0f:f; const uint ordF=ink2_float_to_ord(fn); meta[r]=ordF; meta[108u+r]=ordF; meta[16u+r]=1u; meta[24u+r]=dt; meta[40u+r]=0u; meta[72u+r]=as_type<uint>(fn); tgTau[0]=fn; }
+  if (!isnan(f)) { meta[r]=ink2_float_to_ord(f); meta[16u+r]=1u; meta[24u+r]=dt; meta[40u+r]=0u; meta[72u+r]=as_type<uint>(f); tgTau[0]=f; }
   else { meta[8u+r]=0x007Fu; meta[40u+r]=1u; tgTau[0]=NAN; }
 }
 TGB;
@@ -3349,16 +3337,11 @@ if constexpr (USE_SIMT) {
         outputNames: ["unionList", "tauDep"],
         source: """
 const uint tg=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
-const int R=int(x_shape[0]), lr0=HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R;
+const int R=int(x_shape[0]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R;
 const uint depZ=ink2_dep_zero(hi4[0]);
-int lr=lr0;
-if ((meta[66u]|depZ)==0u) {
-  const int kd=min(lr,int(meta[65u]));
-  for (int r=0;r<kd;++r) if (meta[16u+uint(r)]!=0u && meta[108u+uint(r)]!=0u && meta[uint(r)]>meta[108u+uint(r)]) { lr=r+1; break; }
-}
 uint am=0u;
 for (int r=0;r<lr;++r) if ((meta[40u+uint(r)]|depZ)!=0u) am|=(1u<<uint(r));
-if (am==0u) { if (tg==0u && tid==0u) { meta[68u]=uint(lr); tauDep[0]=depZ; } return; }
+if (am==0u) { if (tg==0u && tid==0u) tauDep[0]=depZ; return; }
 constexpr int PAR_R=8/SK;
 const int slot=int(sg)/SK, ks=int(sg)%SK, qid=int(lane)/4;
 const int fm=(qid&4)+((int(lane)/2)%4), fn=(qid&2)*2+(int(lane)%2)*2;
@@ -3379,33 +3362,18 @@ for (int rBase=0;rBase<lr;rBase+=PAR_R) {
     if ((am&(1u<<uint(rr)))!=0u) {
       uint baseOrd=meta[rr]|depZ;
       const uint jstar=meta[48u+2u*uint(rr)], ordA=meta[48u+2u*uint(rr)+1u];
-      const bool hadSeed=(meta[16u+uint(rr)]!=0u);
-      uint preIdx=hadSeed?meta[24u+uint(rr)]:0xFFFFFFFFu, preVal=hadSeed?meta[72u+uint(rr)]:0u;
+      uint preIdx=0xFFFFFFFFu, preVal=0u;
       if (isfinite(xMeta[uint(rr)*8u+4u]) && ordA!=0u && jstar<uint(N)) {
         float v=buf[int(tid)*SK*64];
         #pragma unroll
         for (int s=1;s<SK;++s) v+=buf[(int(tid)*SK+s)*64];
         const float f=table[as_type<ushort>(static_cast<bfloat>(v))];
-        if (!isnan(f)) {
-          const float fn=(f==0.0f)?0.0f:f;
-          const uint ordF=ink2_float_to_ord(fn);
-          baseOrd=max(baseOrd,ordF);
-          const float prevF=as_type<float>(preVal);
-          if (preIdx==0xFFFFFFFFu || fn>prevF || (fn==prevF && jstar<preIdx)) { preIdx=jstar; preVal=as_type<uint>(fn); }
-        }
+        if (!isnan(f)) { baseOrd=max(baseOrd,ink2_float_to_ord(f)); preIdx=jstar; preVal=as_type<uint>(f); }
       }
       tgTauOrd[rr]=baseOrd; tgPreIdx[rr]=preIdx; tgPreVal[rr]=preVal;
     }
   }
   TGB;
-}
-if (meta[66u]==0u) {
-  const int kd=min(lr,int(meta[65u]));
-  for (int r=0;r<kd;++r) if (meta[16u+uint(r)]!=0u && meta[108u+uint(r)]!=0u) {
-    const uint bo=((am&(1u<<uint(r)))!=0u)?tgTauOrd[r]:meta[uint(r)];
-    if (bo>meta[108u+uint(r)]) { lr=r+1; break; }
-  }
-  am&=(1u<<uint(lr))-1u;
 }
 if (int(sg)<lr && (am&(1u<<sg))!=0u) {
   const int rr=int(sg);
@@ -3441,7 +3409,7 @@ if (tg==0u) {
     meta[116u+tid]=tgTauOrd[tid]; meta[8u+tid]=tgMinHb[tid];
     if (tgPreIdx[tid]!=0xFFFFFFFFu) { meta[16u+tid]=1u; meta[24u+tid]=tgPreIdx[tid]; meta[72u+tid]=tgPreVal[tid]; }
   }
-  if (tid==0u) { meta[68u]=uint(lr); tauDep[0]=depZ; }
+  if (tid==0u) tauDep[0]=depZ;
 }
 constexpr uint nStride=(uint(N)+3u)&~3u;
 const uint chunks=(uint(N)+2047u)/2048u;
@@ -3485,11 +3453,9 @@ for (uint chunk=tg;chunk<chunks;chunk+=uint(TILEGROUPS)) {
         outputNames: ["token", "flag", "countsOut"],
         source: """
 const uint tg=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
-const int R_raw=int(x_shape[0]), lr0=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
+const int R_raw=int(x_shape[0]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
 constexpr int NT=32*SK, CW=K/8, SW4=K/256;
 const uint depZ=tauDep[0]&0u;
-const uint lrMeta=meta[68u]|depZ;
-const int lr=(meta[66u]==0u && lrMeta!=0u)?min(lr0,int(lrMeta)):lr0;
 uint needMask=0u, fastMask=0u, fastOffsets[8], fTiles=0u;
 for (int r=0;r<lr;++r) {
   fastOffsets[r]=fTiles;
@@ -3716,15 +3682,12 @@ for (int c=int(tid);c<lr;c+=NT) {
     /// Pre-compiles NAX H256+4D-SignSym PSOs for common verify widths (`M = 1...3`) at init (0 cold-JIT stalls).
     private func warmNaxGreedy() {
         guard nax4dPack != nil else { return }
-        let useL2R = Self.draftSeedNaxMode >= 2
         for r in [1, 2, 3] {
             let h = MLXArray.zeros([r, columns], dtype: .bfloat16)
             let g0 = greedy(h)
             if r > 1 {
                 let lr = MLXArray([Int32(r)]), d = MLXArray([Int32](repeating: 0, count: r - 1), [r - 1])
-                let g1 = greedy(h, liveRows: lr)
-                let g2 = greedy(h, draftTokens: d, allowL2RAbort: useL2R, disableL2RFlag: Self.zeroI32)
-                let g3 = greedy(h, liveRows: lr, draftTokens: d, allowL2RAbort: useL2R, disableL2RFlag: Self.zeroI32)
+                let g1 = greedy(h, liveRows: lr), g2 = greedy(h, draftTokens: d), g3 = greedy(h, liveRows: lr, draftTokens: d)
                 eval(g0.tokens, g1.tokens, g2.tokens, g3.tokens)
             } else {
                 eval(g0.tokens)
@@ -3766,7 +3729,7 @@ for (int c=int(tid);c<lr;c+=NT) {
     /// dynamically skipped (returning `0`) with zero impact on certified exactness of `r < liveRows[0]`.
     public func greedy(
         _ hidden: MLXArray, liveRows: MLXArray? = nil, draftTokens: MLXArray? = nil,
-        allowL2RAbort: Bool = false, disableL2RFlag: MLXArray? = nil
+        allowL2RAbort: Bool = true, disableL2RFlag: MLXArray? = nil
     ) -> Selection {
         if Self.censusEnabled || hidden.dim(0) > 32 {
             return greedyDetailed(hidden, liveRows: liveRows).selection
@@ -3778,11 +3741,9 @@ for (int c=int(tid);c<lr;c+=NT) {
         let r = hidden.dim(0)
         let lr = r > 1 ? liveRows : nil
         if r <= 8, nax4dPack != nil, naxRowScale != nil, naxRnorm4 != nil, naxWBar != nil {
-            let useDraft = Self.draftSeedNaxMode > 0 ? draftTokens : nil
-            let useL2R = Self.draftSeedNaxMode >= 2 && allowL2RAbort && useDraft != nil
             return greedyNax(
-                hidden, liveRows: lr, draftTokens: useDraft,
-                allowL2RAbort: useL2R,
+                hidden, liveRows: lr, draftTokens: nil,
+                allowL2RAbort: false,
                 siblingFlag: disableL2RFlag ?? CBv2MTPSiblingVerifyFlag.current?.array)
         }
         let tailOpt = Self.certTailOptActive, empty = Self.emptyU32
@@ -3845,24 +3806,19 @@ for (int c=int(tid);c<lr;c+=NT) {
             hasDraft = false; draftsIn = Self.emptyI32
         }
         let lrIn = liveRows ?? Self.emptyI32
-        let sibIn = siblingFlag ?? Self.zeroI32
+        let disL2R = allowL2RAbort ? (siblingFlag ?? Self.zeroI32) : Self.oneI32
         let dSmall = (hasDraft && draftsIn.dim(0) < 8) ? 1 : 0
         let useSimt = r <= Self.naxSimtMaxRows, rc = min(r, 3)
         let prepTGs = useSimt ? r : 8
-        let prepSK = sk
+        let prepSK = hasDraft ? 8 : sk
         let prep = Self.launchCache.launch(
-            LaunchKey(
-                kind: 20, a: r, b: columns, c: rows,
-                d: (prepSK << 4) | (prepTGs << 8) | (allowL2RAbort ? 8 : 0) | (hasLR ? 4 : 0) | (hasDraft ? 2 : 0) | dSmall)
+            LaunchKey(kind: 20, a: r, b: columns, c: rows, d: (prepSK << 4) | (prepTGs << 8) | (hasLR ? 4 : 0) | (hasDraft ? 2 : 0) | dSmall)
         ) {
             Self.prepH256SeedNaxKernel.prepare(
-                template: [
-                    ("K", columns), ("N", rows), ("SK", prepSK), ("HAS_DRAFT", hasDraft),
-                    ("HAS_LIVE_ROWS", hasLR), ("ALLOW_L2R", allowL2RAbort),
-                ],
+                template: [("K", columns), ("N", rows), ("SK", prepSK), ("HAS_DRAFT", hasDraft), ("HAS_LIVE_ROWS", hasLR)],
                 grid: (prepTGs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[8, columns], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
-        }([hidden, weight, wBar, softcapTable, upperEnvelope, draftsIn, lrIn, sibIn])
+        }([hidden, weight, wBar, softcapTable, upperEnvelope, draftsIn, lrIn, disL2R])
         let xHalf = prep[0], xMeta = prep[1], meta = prep[2]
         let vPad32 = (rows + 31) & ~31, hi4Stride = (rows + 3) & ~3, numBlks = (vPad32 + 255) / 256
         let s1 = Self.launchCache.launch(
@@ -4516,12 +4472,11 @@ for (int c=int(tid);c<lr;c+=NT) {
     ///   row, computed in the same graph (a list of all rows when needed, empty otherwise).
     public func select(
         _ hidden: MLXArray, greedy: [Bool], temperature: MLXArray?, noise: MLXArray?,
-        liveRows: MLXArray? = nil, draftTokens: MLXArray? = nil, allowL2RAbort: Bool = false
+        liveRows: MLXArray? = nil, draftTokens: MLXArray? = nil
     ) -> Selection {
         precondition(greedy.count == hidden.dim(0), "one row kind per hidden row")
         guard let noise, greedy.contains(false) else {
-            return self.greedy(
-                hidden, liveRows: liveRows, draftTokens: draftTokens, allowL2RAbort: allowL2RAbort)
+            return self.greedy(hidden, liveRows: liveRows, draftTokens: draftTokens)
         }
         let r = hidden.dim(0)
         let norm = Self.upperNorm(hidden)
@@ -5059,14 +5014,10 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
             request.vocabularySize == lmHead.weight.dim(0),
             let head = certifiedHeadIfSupported()
         else { return nil }
-        let draftSeedMode = Inkling2CertifiedHead.draftSeedNaxMode
-        let verifyDrafts: MLXArray? = draftSeedMode > 0 ? CBv2MTPVerificationDraftTokens.current?.array : nil
         let selection = head.select(
             hidden.reshaped(request.rows, hidden.dim(2)),
             greedy: request.greedy, temperature: request.temperature, noise: request.noise,
-            liveRows: Inkling2CertifiedHead.currentLiveRows?.array ?? CBv2MTPVerificationRowLimit.current?.array,
-            draftTokens: verifyDrafts,
-            allowL2RAbort: draftSeedMode >= 2 && verifyDrafts != nil)
+            liveRows: Inkling2CertifiedHead.currentLiveRows?.array ?? CBv2MTPVerificationRowLimit.current?.array)
         request.fulfill(
             tokens: selection.tokens, nonFinite: selection.nonFinite,
             candidateCounts: selection.candidateCounts)
