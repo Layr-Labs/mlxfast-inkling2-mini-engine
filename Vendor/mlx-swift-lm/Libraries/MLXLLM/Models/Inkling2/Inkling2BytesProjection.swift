@@ -1448,20 +1448,31 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
         source: "(void)slcDep;\n" + segmentedPreSource,
         header: header)
 
-    /// Concurrent SLC weight pre-load touch kernel: streams `[0, NVEC4)` `uint4` elements in
+    /// Concurrent SLC weight pre-load touch kernel: streams `[NVEC4_BEGIN, NVEC4)` `uint4` elements in
     /// 4x-unrolled coalesced 128-byte bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle
     /// GPU cores alongside the immediately preceding low-occupancy norm/scale kernel.
     fileprivate static let slcTouchKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_slc_touch",
         inputNames: ["buf", "orderDep"],
         outputNames: ["out"],
-        source: """
-(void)orderDep;
+        source: "(void)orderDep;\n" + slcTouchSource,
+        ensureRowContiguous: false)
+
+    /// Identical to `slcTouchKernel` with an unused `chainDep` binding: keeps an earlier-epoch
+    /// chained touch alive in the graph and ordered before this one (0 extra instructions).
+    fileprivate static let slcTouchChainKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_chain",
+        inputNames: ["buf", "orderDep", "chainDep"],
+        outputNames: ["out"],
+        source: "(void)orderDep;\n(void)chainDep;\n" + slcTouchSource,
+        ensureRowContiguous: false)
+
+    fileprivate static let slcTouchSource = """
 const device uint4* src = (const device uint4*)buf;
 const uint gid = thread_position_in_grid.x;
 const uint stride = threads_per_grid.x;
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
-uint i = gid;
+uint i = uint(NVEC4_BEGIN) + gid;
 const uint end = uint(NVEC4);
 const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
 for (; i + s3 < end; i += s4) {
@@ -1482,8 +1493,7 @@ const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
 if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
 }
-""",
-        ensureRowContiguous: false)
+"""
 
     /// Fused `outputGate` + coded BF16 `oProj` for `1 ... 8` rows (`NR = 2, PF = 2`, 144 TGs for N=2304;
     /// `SHUF = true` for `1...4` rows at 56 GPR g17s / 50 GPR g15d, direct for `5...8` rows at 57 GPR, 0 B spill).
@@ -2170,6 +2180,19 @@ public enum Inkling2BytesProjection {
         return Inkling2PrefillOpt.d75Enabled ? 4 : 0
     }()
 
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_QKV_CHAIN_MB`: MB of QKV `packedPreTile` after the first
+    /// `slcTouchQkvMB` MB to pre-load into SLC one dispatch epoch earlier, concurrently with the
+    /// message-gate `gateTailFlat` kernel (default `4` when `slcTouchQkvMB > 0`, else `0`; 0-ULP).
+    static let slcTouchQkvChainMB: Int = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_QKV_CHAIN_MB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw)
+        {
+            return max(0, min(v, 16))
+        }
+        return slcTouchQkvMB > 0 ? 4 : 0
+    }()
+
     /// Tile-interleaved NR=2 Pre-Add `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_PRE`, default ON; 0 = NR=3 strided).
     static let oProjPreEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PRE"]?.lowercased()
@@ -2343,23 +2366,29 @@ public enum Inkling2BytesProjection {
         }
     }
 
-    /// Issues `slcTouchKernel` to stream the first `byteCount` bytes of static `buffer` into SLC
-    /// concurrently with the partner kernel after `orderDep`.
-    static func slcTouch(_ buffer: MLXArray, byteCount: Int, orderDep: MLXArray) -> MLXArray? {
-        guard byteCount > 0 else { return nil }
-        let nVec4 = min(buffer.nbytes / 16, byteCount / 16)
-        guard nVec4 > 0 else { return nil }
+    /// Issues `slcTouchKernel` to stream bytes `[byteOffset, byteOffset + byteCount)` of static
+    /// `buffer` into SLC concurrently with the partner kernel after `orderDep`. A non-nil
+    /// `chainDep` (an earlier touch's output) is bound unused to keep that touch in the graph.
+    static func slcTouch(
+        _ buffer: MLXArray, byteCount: Int, orderDep: MLXArray,
+        byteOffset: Int = 0, chainDep: MLXArray? = nil
+    ) -> MLXArray? {
+        guard byteCount > 0, byteOffset >= 0 else { return nil }
+        let begin = byteOffset / 16
+        let nVec4 = min(buffer.nbytes / 16, (byteOffset + byteCount) / 16)
+        guard nVec4 > begin, nVec4 <= Int(UInt32.max) else { return nil }
         let tgs = slcTouchTGs
         let key = LaunchKey(
-            kind: 19, k: nVec4, rows: tgs, total: 0, base: 0, sk: 8,
-            sizesHash: dtypeCode(buffer.dtype), sourcesHash: dtypeCode(orderDep.dtype), flags: 0)
+            kind: 19, k: nVec4, rows: tgs, total: 0, base: begin, sk: 8,
+            sizesHash: dtypeCode(buffer.dtype), sourcesHash: dtypeCode(orderDep.dtype),
+            flags: chainDep.map { 1 + 2 * dtypeCode($0.dtype) } ?? 0)
         let launch = launches.launch(key) {
-            Inkling2BytesRows.slcTouchKernel.prepare(
-                template: [("NVEC4", nVec4)],
+            (chainDep != nil ? Inkling2BytesRows.slcTouchChainKernel : Inkling2BytesRows.slcTouchKernel).prepare(
+                template: [("NVEC4", nVec4), ("NVEC4_BEGIN", begin)],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
         }
-        return launch([buffer, orderDep])[0]
+        return launch([buffer, orderDep] + (chainDep.map { [$0] } ?? []))[0]
     }
 
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`

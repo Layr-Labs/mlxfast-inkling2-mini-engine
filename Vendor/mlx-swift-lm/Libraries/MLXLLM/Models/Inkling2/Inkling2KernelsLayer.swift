@@ -3268,7 +3268,8 @@ extension Inkling2Kernels {
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)? = nil,
         epsParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
         onProjectionPairs: ((MLXArray) -> Void)? = nil,
-        onVals: ((MLXArray) -> Void)? = nil
+        onVals: ((MLXArray) -> Void)? = nil,
+        onDown: ((MLXArray) -> Void)? = nil
     ) -> MLXArray? {
         guard gateTailCoalescedEnabled, rows >= 1, rows <= 8, (rows == 1 || gateTailSharedEnabled) else { return nil }
         let nn = gates.count, rank: Int, fg: [MLXArray], gateType: DType
@@ -3290,6 +3291,7 @@ extension Inkling2Kernels {
         key.c = nn * 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0)
         let lrScalar = liveRowsScalar(allowSkip: rows > 1)
+        onDown?(down)
         let vals = lc.launch(key) {
             gateTailFlatKernel.prepare(
                 template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
@@ -3718,6 +3720,18 @@ extension Inkling2Kernels {
             && Inkling2BytesProjection.slcTouchQkvMB > 0)
             ? (Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024) : 0
         var qkvSlcOrderDep: MLXArray? = nil
+        // Chained QKV touch: bytes [QKV_MB, QKV_MB + CHAIN_MB) one dispatch epoch earlier, beside
+        // the message-gate `gateTailFlat` kernel (anchored on its `down` input); kept alive by the
+        // main QKV touch's unused `chainDep` binding.
+        let qkvChainBytes = (qkvSlcBytes > 0 && rows >= 2) ? Inkling2BytesProjection.slcTouchQkvChainMB * 1024 * 1024 : 0
+        var qkvChainTouch: MLXArray? = nil
+        let onGateDown: ((MLXArray) -> Void)? = qkvChainBytes > 0
+            ? { down in
+                qkvChainTouch = prep.qkvPreTileForTouch().flatMap {
+                    Inkling2BytesProjection.slcTouch($0, byteCount: qkvChainBytes, orderDep: down, byteOffset: qkvSlcBytes)
+                }
+            }
+            : nil
 
         var projectionPairs: MLXArray?
         let keepPairs: ((MLXArray) -> Void)?
@@ -3743,7 +3757,7 @@ extension Inkling2Kernels {
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
                 epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
-                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil)
+                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil, onDown: onGateDown)
             {
                 normed = flatNormed
             } else {
@@ -3781,7 +3795,7 @@ extension Inkling2Kernels {
             let qkvSlcDep: MLXArray? = (qkvSlcBytes > 0)
                 ? qkvSlcOrderDep.flatMap { dep in
                     prep.qkvPreTileForTouch().flatMap {
-                        Inkling2BytesProjection.slcTouch($0, byteCount: qkvSlcBytes, orderDep: dep)
+                        Inkling2BytesProjection.slcTouch($0, byteCount: qkvSlcBytes, orderDep: dep, chainDep: qkvChainTouch)
                     }
                 }
                 : nil
