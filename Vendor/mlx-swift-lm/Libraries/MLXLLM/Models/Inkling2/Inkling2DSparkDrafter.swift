@@ -58,6 +58,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// Flush queued prompt context rows during `observeCommittedTarget` when > 8 rows are queued
     /// (`INKLING2_DSPARK_PREFILL_FLUSH`, default ON), keeping Round 1 decode free of prompt-context work.
     static let prefillFlushEnabled = environmentSwitchDefaultOn("INKLING2_DSPARK_PREFILL_FLUSH")
+    /// Warm the drafter's per-layer context-K/V path for fewer than 32 rows at load
+    /// (`DARKBLOOM_INKLING2_WARM_CTXKV`, default ON): `mix_features`, the context-K/V projection
+    /// (sym-Q6 `NSG 1` / `SK 4`, or its Q8 form) and `ctx_kv_norm_rope`, which a decode window would
+    /// otherwise compile in its first rounds. The outputs are discarded; no state changes.
+    static let warmContextKVEnabled = environmentSwitchDefaultOn("DARKBLOOM_INKLING2_WARM_CTXKV")
     /// Maximum sequence bound eligible for `ContiguousState`; longer sequences use `PagedState`.
     static let contiguousKVMaxTokens = 32_768
 
@@ -279,6 +284,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         warmStep.append(contentsOf: pf.keys + pf.values)
                     }
                     eval(warmStep)
+                    if Self.warmContextKVEnabled {
+                        var ctxWarm: [MLXArray] = []
+                        for li in 0 ..< c.numHiddenLayers {
+                            let kv = model.contextKV(
+                                layer: li, features: MLXArray.zeros([4, c.featureWidth], dtype: .bfloat16), start: 0)
+                            ctxWarm.append(contentsOf: [kv.keys, kv.values])
+                        }
+                        eval(ctxWarm)
+                    }
                     if model.canUseFusedContiguousSDPA {
                         let kDummy = MLXArray.zeros([1, c.numKeyValueHeads, 512, c.headDim], dtype: .bfloat16)
                         for warmCtx in [64, 192, 512] {
