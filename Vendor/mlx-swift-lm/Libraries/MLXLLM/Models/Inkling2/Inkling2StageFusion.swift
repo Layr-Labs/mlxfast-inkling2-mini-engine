@@ -58,6 +58,14 @@ enum Inkling2StageFusion {
         return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }()
     static var rmsNormSimds18: Bool { rmsNormSimds18Enabled || !Inkling2PrefillStep.active }
+    /// `DARKBLOOM_INKLING2_MSGGATE_QFAST=0` disables `q = tgid.x % 3` in `msggate_fact3`
+    /// so the 3 gates share `(h, s0, s1)` in L2 (default ON when `DARKBLOOM_INKLING2_D7_5 != 0`, 0-ULP).
+    static let msgGateQFastEnabled: Bool = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MSGGATE_QFAST"]?.lowercased() {
+            return !["0", "false", "off", "no"].contains(raw)
+        }
+        return Inkling2PrefillOpt.d75Enabled
+    }()
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -500,11 +508,13 @@ enum Inkling2StageFusion {
             w0.shape == [hidden], w1.shape == [hidden], w2.shape == [hidden],
             w0.strides == [1], w1.strides == [1], w2.strides == [1]
         else { return nil }
-        let s1Key = Key(kind: 10, types: [.bfloat16], values: [rows, hidden, sharedH ? 1 : 0])
+        let qFast = msgGateQFastEnabled
+        let nTiles = (hidden + 31) / 32
+        let s1Key = Key(kind: 10, types: [.bfloat16], values: [rows, hidden, (sharedH ? 1 : 0) | (qFast ? 2 : 0)])
         let s1Launch = launches.launch(s1Key) {
             messageGateFactored3Kernel.prepare(
-                template: [("C", hidden), ("SHARED_H", sharedH)],
-                grid: (((hidden + 31) / 32) * 16, ((rows + 63) / 64) * 16, 3),
+                template: [("C", hidden), ("SHARED_H", sharedH), ("QFAST", qFast)],
+                grid: (qFast ? (nTiles * 3 * 16) : (nTiles * 16), ((rows + 63) / 64) * 16, qFast ? 1 : 3),
                 threadGroup: (16, 16, 1),
                 outputShapes: [[rows, hidden], [rows, hidden], [rows, hidden]],
                 outputDTypes: [.float32, .float32, .float32])
@@ -1110,13 +1120,14 @@ else { device Y* yp=y+base+c0; yp[0]=ov[0]; yp[1]=ov[1]; yp[2]=ov[2]; yp[3]=ov[3
 
     private static func makeFactoredStagedBody(threeGates: Bool) -> String {
         let sel = threeGates ? """
-const int M=g0_shape[0], q=int(threadgroup_position_in_grid.z);
+const int M=g0_shape[0], gx=int(threadgroup_position_in_grid.x);
+const int q=QFAST?(gx%3):int(threadgroup_position_in_grid.z), nblk=QFAST?(gx/3):gx;
 const device bfloat *gq=(q==0)?g0:((q==1)?g1:g2);
 const device bfloat *wfp=(q==0)?wf0:((q==1)?wf1:wf2), *wgp=(q==0)?wg0:((q==1)?wg1:wg2);
 device float *tp=(q==0)?t0:((q==1)?t1:t2);
 const size_t hrow_stride=SHARED_H?size_t(C):size_t(3)*C, hq_off=SHARED_H?0:size_t(q)*C;
 """ : """
-const int M=g_shape[0], q=QIDX;
+const int M=g_shape[0], q=QIDX, nblk=int(threadgroup_position_in_grid.x);
 const device bfloat *gq=g, *wfp=wf, *wgp=wg;
 device float *tp=tmp;
 const size_t hrow_stride=size_t(C), hq_off=0;
@@ -1126,7 +1137,7 @@ const size_t hrow_stride=size_t(C), hq_off=0;
 constexpr int K=64, K8=8, BM=64, BN=32, RM=4, RN=2, TX=16, NT=256;
 \(sel)
 const int tx=int(thread_position_in_threadgroup.x), ty=int(thread_position_in_threadgroup.y);
-const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=int(threadgroup_position_in_grid.x)*BN, gn0=n0+tx*RN;
+const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=nblk*BN, gn0=n0+tx*RN;
 threadgroup uint4 sg[BM*K8], swf[K8*BN], swg[K8*BN];
 for (int e=tid; e<BM*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, gm=m0+r; sg[r*K8+k8]=gm<M?*(const device uint4*)(gq+size_t(gm)*K+(k8<<3)):uint4(0); }
 for (int e=tid; e<BN*K8; e+=NT) { const int r=e/K8, k8=e-r*K8, col=n0+r; swf[k8*BN+r]=col<C?*(const device uint4*)(wfp+size_t(col)*K+(k8<<3)):uint4(0); swg[k8*BN+r]=col<C?*(const device uint4*)(wgp+size_t(col)*K+(k8<<3)):uint4(0); }

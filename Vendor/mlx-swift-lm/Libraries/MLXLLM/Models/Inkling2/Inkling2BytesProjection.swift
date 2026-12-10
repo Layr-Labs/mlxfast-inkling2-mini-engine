@@ -1340,13 +1340,7 @@ if constexpr (NR == 2) {
 """,
         header: header)
 
-    /// Tile-interleaved NR=2 PF=1 Pre-Add `segmentedKernel` (single linear stream with `uint4+uint2`,
-    /// uniform `escMask` eliminating per-step `simd_any`, 57 GPR / 0 B spill on `applegpu_g17s`, 0-ULP).
-    fileprivate static let segmentedPreKernel = MLXFast.metalKernel(
-        name: "inkling2_bytes_segmented_pre_product",
-        inputNames: ["x0", "x1", "x2", "packed", "esc", "offs", "escMask", "liveRows"],
-        outputNames: ["out"],
-        source: """
+    fileprivate static let segmentedPreSource = """
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
@@ -1434,8 +1428,62 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
     float v = buf[at]; for (int s = 1; s < SK; s++) v += buf[s * 128 + at];
     out[size_t(c) * NTOT + colE + n] = static_cast<OT>(v);
 }
-""",
+"""
+
+    /// Tile-interleaved NR=2 PF=1 Pre-Add `segmentedKernel` (single linear stream with `uint4+uint2`,
+    /// uniform `escMask` eliminating per-step `simd_any`, 57 GPR / 0 B spill on `applegpu_g17s`, 0-ULP).
+    fileprivate static let segmentedPreKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_segmented_pre_product",
+        inputNames: ["x0", "x1", "x2", "packed", "esc", "offs", "escMask", "liveRows"],
+        outputNames: ["out"],
+        source: segmentedPreSource,
         header: header)
+
+    /// Identical to `segmentedPreKernel` with an unused `slcDep` binding to anchor a concurrent
+    /// `slcTouchKernel` launch in MLX's scheduler (0 extra instructions, 0-ULP).
+    fileprivate static let segmentedPreTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_segmented_pre_product_touch",
+        inputNames: ["x0", "x1", "x2", "packed", "esc", "offs", "escMask", "liveRows", "slcDep"],
+        outputNames: ["out"],
+        source: "(void)slcDep;\n" + segmentedPreSource,
+        header: header)
+
+    /// Concurrent SLC weight pre-load touch kernel: streams `[0, NVEC4)` `uint4` elements in
+    /// 4x-unrolled coalesced 128-byte bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle
+    /// GPU cores alongside the immediately preceding low-occupancy norm/scale kernel.
+    fileprivate static let slcTouchKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch",
+        inputNames: ["buf", "orderDep"],
+        outputNames: ["out"],
+        source: """
+(void)orderDep;
+const device uint4* src = (const device uint4*)buf;
+const uint gid = thread_position_in_grid.x;
+const uint stride = threads_per_grid.x;
+uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+uint i = gid;
+const uint end = uint(NVEC4);
+const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
+for (; i + s3 < end; i += s4) {
+    const uint4 v0 = src[i];
+    const uint4 v1 = src[i + stride];
+    const uint4 v2 = src[i + s2];
+    const uint4 v3 = src[i + s3];
+    acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+    acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+    acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+    acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+}
+for (; i < end; i += stride) {
+    const uint4 v = src[i];
+    acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+}
+const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+if (thread_index_in_simdgroup == 0u) {
+    out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
+}
+""",
+        ensureRowContiguous: false)
 
     /// Fused `outputGate` + coded BF16 `oProj` for `1 ... 8` rows (`NR = 2, PF = 2`, 144 TGs for N=2304;
     /// `SHUF = true` for `1...4` rows at 56 GPR g17s / 50 GPR g15d, direct for `5...8` rows at 57 GPR, 0 B spill).
@@ -1951,6 +1999,27 @@ public enum Inkling2BytesProjection {
         return v
     }()
 
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_QKV_MB`: MB of QKV `packedPreTile` to pre-load into SLC
+    /// concurrently with the immediately preceding low-occupancy norm/scale kernel (default `4`
+    /// when `DARKBLOOM_INKLING2_D7_5 != 0`, else `0`; 0-ULP).
+    static let slcTouchQkvMB: Int = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_QKV_MB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw)
+        {
+            return max(0, min(v, 32))
+        }
+        return Inkling2PrefillOpt.d75Enabled ? 4 : 0
+    }()
+
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_TGS`: threadgroups (256 threads each) for `slcTouchKernel`
+    /// (default `16`).
+    static let slcTouchTGs: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_TGS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return max(1, min(raw.flatMap(Int.init) ?? 16, 128))
+    }()
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var codes:
         [ObjectIdentifier: (MLXArray, Inkling2BytesRows?)] = [:]
@@ -2082,6 +2151,41 @@ public enum Inkling2BytesProjection {
         }
     }
 
+    /// Returns the cached `packedPreTile` for `weights` without encoding on miss.
+    static func cachedPreTile(_ weights: [MLXArray]) -> MLXArray? {
+        let key = weights.map { ObjectIdentifier($0) }
+        return lock.withLock { banks[key]?.1?.packedPreTile }
+    }
+
+    private static func dtypeCode(_ dtype: DType) -> Int {
+        switch dtype {
+        case .bfloat16: return 1
+        case .float16: return 2
+        case .float32: return 3
+        case .uint32: return 4
+        default: return 0
+        }
+    }
+
+    /// Issues `slcTouchKernel` to stream the first `byteCount` bytes of static `buffer` into SLC
+    /// concurrently with the partner kernel after `orderDep`.
+    static func slcTouch(_ buffer: MLXArray, byteCount: Int, orderDep: MLXArray) -> MLXArray? {
+        guard byteCount > 0 else { return nil }
+        let nVec4 = min(buffer.nbytes / 16, byteCount / 16)
+        guard nVec4 > 0 else { return nil }
+        let tgs = slcTouchTGs
+        let key = LaunchKey(
+            kind: 19, k: nVec4, rows: tgs, total: 0, base: 0, sk: 8,
+            sizesHash: dtypeCode(buffer.dtype), sourcesHash: dtypeCode(orderDep.dtype), flags: 0)
+        let launch = launches.launch(key) {
+            Inkling2BytesRows.slcTouchKernel.prepare(
+                template: [("NVEC4", nVec4)],
+                grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+        }
+        return launch([buffer, orderDep])[0]
+    }
+
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`
     /// on the GPU during `LanguageModel.prepare()` with batched bit-exact verification.
     static func warm(_ model: Inkling2Model) {
@@ -2186,7 +2290,7 @@ public enum Inkling2BytesProjection {
     /// Returns nil when off or not covered so the caller falls back to the raw kernel.
     static func segmentedProduct(
         _ inputs: [MLXArray], _ segments: [Inkling2Kernels.Segment], outType: DType,
-        projectionPairs: MLXArray? = nil
+        projectionPairs: MLXArray? = nil, slcDep: MLXArray? = nil
     ) -> MLXArray? {
         guard active, Inkling2Kernels.narrowOperands,
             let x0 = inputs.first, x0.ndim == 2, x0.dtype == .bfloat16,
@@ -2253,8 +2357,9 @@ public enum Inkling2BytesProjection {
             let paired = rows == 3 && projectionPairs?.shape == [inputs.count, 4, k]
                 && projectionPairs?.dtype == .bfloat16
             let tiles = bank.preTileCount
+            let hasTouch = slcDep != nil
             let key = LaunchKey(
-                kind: 7, k: k, rows: rows, total: total, base: bank.base, sk: sk,
+                kind: hasTouch ? 17 : 7, k: k, rows: rows, total: total, base: bank.base, sk: sk,
                 sizesHash: sizesHash, sourcesHash: sourcesHash,
                 flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12))
             let launch = launches.launch(key) {
@@ -2267,7 +2372,10 @@ public enum Inkling2BytesProjection {
                     template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
                     template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
                 }
-                return Inkling2BytesRows.segmentedPreKernel.prepare(
+                let kernel = hasTouch
+                    ? Inkling2BytesRows.segmentedPreTouchKernel
+                    : Inkling2BytesRows.segmentedPreKernel
+                return kernel.prepare(
                     template: template, grid: (tiles * 32 * sk, 1, 1),
                     threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]],
                     outputDTypes: [outType])
@@ -2279,9 +2387,9 @@ public enum Inkling2BytesProjection {
             } else {
                 operands = xs
             }
-            return launch(
-                operands + [preTile, bank.escapes, bank.rowOffsets, escMask, Inkling2Kernels.liveRowsScalar()]
-            )[0]
+            var args = operands + [preTile, bank.escapes, bank.rowOffsets, escMask, Inkling2Kernels.liveRowsScalar()]
+            if let slcDep { args.append(slcDep) }
+            return launch(args)[0]
         }
 
         let nr = total >= 4096 ? 2 : 1

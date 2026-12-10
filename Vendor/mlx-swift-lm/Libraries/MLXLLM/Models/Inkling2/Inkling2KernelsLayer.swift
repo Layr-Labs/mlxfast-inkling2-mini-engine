@@ -763,9 +763,10 @@ if (valid && sub == 0) out[gid] = static_cast<OT>(total);
 
     static func segmentedProduct(
         _ inputs: [MLXArray], prepared spec: PreparedSegments, dtype: DType, rows: Int,
-        outType: DType, launchCache: LocalLaunchCache? = nil, tryCoded: Bool = true, projectionPairs: MLXArray? = nil
+        outType: DType, launchCache: LocalLaunchCache? = nil, tryCoded: Bool = true,
+        projectionPairs: MLXArray? = nil, slcDep: MLXArray? = nil
     ) -> MLXArray {
-        if tryCoded, let coded = Inkling2BytesProjection.segmentedProduct(inputs, spec.segments, outType: outType, projectionPairs: projectionPairs) {
+        if tryCoded, let coded = Inkling2BytesProjection.segmentedProduct(inputs, spec.segments, outType: outType, projectionPairs: projectionPairs, slcDep: slcDep) {
             return coded
         }
         let (wt, k, total, sk) = (spec.weightType, spec.k, spec.total, spec.sk)
@@ -1328,25 +1329,44 @@ extension Inkling2Kernels {
             head, "const int rowsTotal = int(threadgroups_per_grid.x);",
             "const int rowsTotal = int(threadgroups_per_grid.y);\n    const bool writer = threadgroup_position_in_grid.x == 0;"
         )
+        head += """
+            constexpr bool MD_MMA_OK = MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>;
+            constexpr int MD_NITER = MD_MMA_OK ? ((KD / 32) / SK) : 1;
+            constexpr int MD_PF = (OUTS == 8 && MD_NITER >= 6) ? 6 : (MD_NITER < 3 ? MD_NITER : 3);
+            constexpr int MD_HOIST_PF = (HOIST_DW && MD_MMA_OK) ? (MD_PF < 3 ? MD_PF : 3) : 0;
+            const int md_tgi = int(threadgroup_position_in_grid.x), md_nb0 = md_tgi * OUTS;
+            const int md_gsel = md_nb0 / RANK, md_nbLocal = md_nb0 % RANK;
+            const bool md_isMMA = sgi < OUTS;
+            const int md_tileI = sgi / SK, md_ks = sgi % SK;
+            const int md_qid = lane / 4, md_fm = (md_qid & 4) + ((lane / 2) % 4), md_fn = (md_qid & 2) * 2 + (lane % 2) * 2;
+            const int md_sub = md_fn / 2;
+            const device DWT* md_dw = md_gsel == 0 ? dw0 : md_gsel == 1 ? dw1 : dw2;
+            const device uint4* md_wp = (MD_MMA_OK && md_isMMA)
+                ? (const device uint4*)(md_dw + size_t(md_nbLocal + md_tileI * 8 + md_fm) * KD + md_sub * 8) : nullptr;
+            uint4 md_wb[MD_MMA_OK ? MD_PF : 1];
+            if constexpr (MD_HOIST_PF > 0) {
+                if (md_isMMA) {
+                    #pragma unroll
+                    for (int p = 0; p < MD_HOIST_PF; p++) md_wb[p] = md_wp[(md_ks + p * SK) * 4];
+                }
+            }
+            """
         var conv = replacingOnce(
             mixPartialConvolved, "res[size_t(r) * H + e] = v;",
             "if (writer) {\n                res[size_t(r) * H + e] = v;\n            }")
         conv = replacingOnce(
             conv, "if (CAP || t == L - 1) {", "if (writer && (CAP || t == L - 1)) {")
         let mmaFastPath = """
-if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>) {
-    constexpr int TILES = OUTS / 8, NITER = MMA_DOWN ? ((KD / 32) / SK) : 1;
-    constexpr int PF = (OUTS == 8 && NITER >= 6) ? 6 : (NITER < 3 ? NITER : 3);
-    const int tgi = int(threadgroup_position_in_grid.x), nb0 = tgi * OUTS;
-    const int gsel = nb0 / RANK, nbLocal = nb0 % RANK, qsel = NQ == 3 ? gsel : 0;
+if constexpr (MD_MMA_OK) {
+    constexpr int TILES = OUTS / 8, NITER = MD_NITER, PF = MD_PF;
+    const int nb0 = md_nb0, gsel = md_gsel, nbLocal = md_nbLocal, qsel = NQ == 3 ? gsel : 0;
     if (tid < TILES) atomic_store_explicit(&done_cnt[tid], 0u, memory_order_relaxed);
-    const bool isMMA = sgi < OUTS;
-    const int tileI = sgi / SK, ks = sgi % SK;
-    const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const bool isMMA = md_isMMA;
+    const int tileI = md_tileI, ks = md_ks;
+    const int fm = md_fm;
     const uint sh = (fm & 1) ? 16u : 0u;
-    const int sub = fn / 2, xoff = (fm / 2) * 8;
-    const device DWT* dw = gsel == 0 ? dw0 : gsel == 1 ? dw1 : dw2;
-    const device uint4* wp = isMMA ? (const device uint4*)(dw + size_t(nbLocal + tileI * 8 + fm) * KD + sub * 8) : nullptr;
+    const int xoff = (fm / 2) * 8;
+    const device uint4* wp = md_wp;
     #pragma unroll
     for (int s = 0; s < S - 1; s++) {
         const device T* bs = s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3 : s == 4 ? b4 : b5;
@@ -1444,10 +1464,11 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
         const int e = tid + NT * i;
         if (e < H) { xs[e] = static_cast<PO>(mix_q[i] * hs); xs[H + e] = static_cast<PO>(mv[i] * ms); }
     }
-    uint4 wb[PF];
-    if (isMMA) {
-        #pragma unroll
-        for (int p = 0; p < PF; p++) wb[p] = wp[(ks + p * SK) * 4];
+    if constexpr (MD_HOIST_PF < PF) {
+        if (isMMA) {
+            #pragma unroll
+            for (int p = MD_HOIST_PF; p < PF; p++) md_wb[p] = wp[(ks + p * SK) * 4];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!isMMA) return;
@@ -1457,8 +1478,8 @@ if constexpr (MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal:
         for (int p = 0; p < PF; p++) {
             const int i = i0 + p;
             if (i < NITER) {
-                const uint4 cur = wb[p];
-                if (i + PF < NITER) wb[p] = wp[(ks + (i + PF) * SK) * 4];
+                const uint4 cur = md_wb[p];
+                if (i + PF < NITER) md_wb[p] = wp[(ks + (i + PF) * SK) * 4];
                 const int s = ks + i * SK;
                 const uint4 xw = *((const threadgroup uint4*)(xs + s * 32 + xoff));
                 ink2_md_mma_4pairs<PO>(acc, cur, ushort4(xw >> sh));
@@ -1588,6 +1609,15 @@ if (tid < OUTS * SK) {
     static let mixDownMultiRowEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_MULTI"] != "0"
 
+    /// `DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW=0` disables prologue `dw` weight hoisting in
+    /// `mixDownKernel` (default ON when `DARKBLOOM_INKLING2_D7_5 != 0`, 0-ULP).
+    static let mixDownHoistDW: Bool = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW"]?.lowercased() {
+            return !["0", "false", "off", "no"].contains(raw)
+        }
+        return Inkling2PrefillOpt.d75Enabled
+    }()
+
     static func rowMixDown(
         partial: MLXArray?,
         convolved: (a: MLXArray, state: MLXArray, weight: MLXArray, hidden: MLXArray, boundary: Bool, tokens: Int)?,
@@ -1633,14 +1663,15 @@ if (tid < OUTS * SK) {
             + (partialType == .float32 ? 8 : 0) + (normType == .float32 ? 16 : 0)
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
-        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0)
+        let hoistDW = mixDownHoistDW
+        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0) + (hoistDW ? 200_000 : 0)
         let kernel = mixDownKernels[convolved == nil ? 0 : 1]
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
                 ("MSG0", msg0), ("MT", messages.dtype), ("PO", gateInputType), ("DWT", dwType),
                 ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt), ("DOT", downType),
-                ("MMA_DOWN", mmaDown),
+                ("MMA_DOWN", mmaDown), ("HOIST_DW", hoistDW),
             ]
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
@@ -3236,7 +3267,8 @@ extension Inkling2Kernels {
         dtype: DType, rows: Int, hidden: Int,
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)? = nil,
         epsParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
-        onProjectionPairs: ((MLXArray) -> Void)? = nil
+        onProjectionPairs: ((MLXArray) -> Void)? = nil,
+        onVals: ((MLXArray) -> Void)? = nil
     ) -> MLXArray? {
         guard gateTailCoalescedEnabled, rows >= 1, rows <= 8, (rows == 1 || gateTailSharedEnabled) else { return nil }
         let nn = gates.count, rank: Int, fg: [MLXArray], gateType: DType
@@ -3264,6 +3296,7 @@ extension Inkling2Kernels {
                 grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
+        onVals?(vals)
         let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
         let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
@@ -3518,6 +3551,17 @@ extension Inkling2Kernels {
             pa: MLXArray, pm: MLXArray, r: MLXArray, aq: MLXArray?, mq: MLXArray,
             kc: MLXArray, vc: MLXArray, qf: MLXArray?, mf: MLXArray?
         )
+        private let slcLock = NSLock()
+        private var cachedQkvPreTile: MLXArray?
+
+        func qkvPreTileForTouch() -> MLXArray? {
+            if let hit = slcLock.withLock({ cachedQkvPreTile }) { return hit }
+            guard let segs = projShared?.segments,
+                let hit = Inkling2BytesProjection.cachedPreTile(segs.map(\.weight))
+            else { return nil }
+            slcLock.withLock { cachedQkvPreTile = hit }
+            return hit
+        }
 
         init?(_ layer: Inkling2DecoderLayer, dtype: DType, hidden h: Int) {
             let a = layer.attention, isFull = layer.isFull
@@ -3670,6 +3714,10 @@ extension Inkling2Kernels {
         else { msg = nil }
         let lc = step.launchCache, eps = attention.eps, flat = hidden.reshaped(rows, h)
         let convSlot = step.engine?.packedConvStates(slot: slot)
+        let qkvSlcBytes = (rows >= 1 && rows <= 4 && Inkling2Diagnostics.section == nil
+            && Inkling2BytesProjection.slcTouchQkvMB > 0)
+            ? (Inkling2BytesProjection.slcTouchQkvMB * 1024 * 1024) : 0
+        var qkvSlcOrderDep: MLXArray? = nil
 
         var projectionPairs: MLXArray?
         let keepPairs: ((MLXArray) -> Void)?
@@ -3694,7 +3742,8 @@ extension Inkling2Kernels {
                 gateModules, pre: fusedDown == nil ? prepOut[0] : nil, down: fusedDown?[1],
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
-                epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs)
+                epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
+                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil)
             {
                 normed = flatNormed
             } else {
@@ -3711,6 +3760,7 @@ extension Inkling2Kernels {
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.inputNorms,
                 gates: false, messages: nil, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
                 epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs)[0]
+            if qkvSlcBytes > 0 { qkvSlcOrderDep = flat }
         }
         let distinct = normed.dim(0) > 1
         Inkling2Diagnostics.section?("inputs", [normed])
@@ -3728,7 +3778,14 @@ extension Inkling2Kernels {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed
             let inputs = distinct ? [plane(viaScale, 0), plane(viaScale, 1), plane(viaScale, 2)] : [plane(viaScale, 0)]
             guard let projSpec else { preconditionFailure("Inkling2 fused layer: projection shapes changed after the check") }
-            products = segmentedProduct(inputs, prepared: projSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc, projectionPairs: projectionPairs)
+            let qkvSlcDep: MLXArray? = (qkvSlcBytes > 0)
+                ? qkvSlcOrderDep.flatMap { dep in
+                    prep.qkvPreTileForTouch().flatMap {
+                        Inkling2BytesProjection.slcTouch($0, byteCount: qkvSlcBytes, orderDep: dep)
+                    }
+                }
+                : nil
+            products = segmentedProduct(inputs, prepared: projSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc, projectionPairs: projectionPairs, slcDep: qkvSlcDep)
         }
         let ntot = prep.ntot, engine = step.engine, capture = step.capture, convKernel = prep.convKernel
         let (heads, kvHeads, headDim, rel) = (attention.heads, attention.kvHeads, attention.headDim, prep.rel)
