@@ -696,6 +696,8 @@ extension Inkling2Kernels {
     /// - `1`: 12-op shared-bias 8-weight unpack (`h8`) across `np = 1..4`.
     static let expertDecUnpack: Int =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEC_UNPACK"] == "0" ? 0 : 1
+    private static let expertUpGroupedWeights = expertGroupKnob("DARKBLOOM_INKLING2_MOE_UP_SCALE_GROUPS", default: 1) != 0
+
     /// `0-ULP` decode NVFP4 scale-word running right-shift (`INK2_DEC_SW_SHIFT=0|1`, default `1`):
     /// replaces per-iteration `it * 10` variable shifts in `ink2e_sc5_f2` with a running `sw >>= 10` (`8` for mode 2).
     static let expertDecSwShift: Bool = {
@@ -2087,6 +2089,19 @@ extension Inkling2Kernels {
                 w = ink2e_h8_pair<J>(h3) * sb_; a0 = ink2e_fma_f2<T>(w, x03, a0); a1 = ink2e_fma_f2<T>(w, x13, a1); a2 = ink2e_fma_f2<T>(w, x23, a2);
             }
 
+            // Load the three activation streams a plane at a time while keeping the packed weights live.
+            template <int J, typename T>
+            __attribute__((always_inline))
+            inline void ink2e_nvfp4_dot3_plane_h8(
+                ink2e_e2m1_h8 h0, ink2e_e2m1_h8 h1, ink2e_e2m1_h8 h2, ink2e_e2m1_h8 h3,
+                float sa, float sb, const device uint* p0, const device uint* p1, const device uint* p2,
+                thread float& a0, thread float& a1, thread float& a2) {
+                ink2e_nvfp4_dot3_h8<J, T>(h0, h1, h2, h3, sa, sb,
+                    p0[J], p0[J + 4], p0[J + 8], p0[J + 12],
+                    p1[J], p1[J + 4], p1[J + 8], p1[J + 12],
+                    p2[J], p2[J + 4], p2[J + 8], p2[J + 12], a0, a1, a2);
+            }
+
             template <int J, typename T>
             __attribute__((always_inline))
             inline void ink2e_nvfp4_dot4_h8(
@@ -2173,17 +2188,84 @@ extension Inkling2Kernels {
                 return w[step * 32];
             }
 
+            // Consume the three consecutive weight vectors covered by each packed scale word.
+            template <int R, typename T, bool BITREV>
+            __attribute__((always_inline))
+            inline void ink2e_gate_word_step(uint4 weights, uint pair, uint base,
+                const device uint4* const thread* rows, int offset, thread float* sums) {
+                const float2 scale = float2(as_type<float>((base + (pair & 31u)) << 20),
+                    as_type<float>((base + ((pair >> 5) & 31u)) << 20));
+                if constexpr (R == 1) {
+                    sums[0] = ink2e_dot_nvfp4_u4_f2<T, 1, BITREV>(weights, scale, rows[0] + offset, sums[0]);
+                } else {
+                    const ink2e_e2m1_h8 h0 = ink2e_unpack_h8<BITREV>(weights.x), h1 = ink2e_unpack_h8<BITREV>(weights.y);
+                    const ink2e_e2m1_h8 h2 = ink2e_unpack_h8<BITREV>(weights.z), h3 = ink2e_unpack_h8<BITREV>(weights.w);
+                    uint4 v[R][4];
+                    #pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        #pragma unroll
+                        for (int q = 0; q < 4; q++) v[r][q] = rows[r][offset + q];
+                    }
+                    if constexpr (R == 2) {
+                        ink2e_nvfp4_dot2_h8<0, T>(h0, h1, h2, h3, scale.x, scale.y, v[0][0].x, v[0][1].x, v[0][2].x, v[0][3].x, v[1][0].x, v[1][1].x, v[1][2].x, v[1][3].x, sums[0], sums[1]);
+                        ink2e_nvfp4_dot2_h8<1, T>(h0, h1, h2, h3, scale.x, scale.y, v[0][0].y, v[0][1].y, v[0][2].y, v[0][3].y, v[1][0].y, v[1][1].y, v[1][2].y, v[1][3].y, sums[0], sums[1]);
+                        ink2e_nvfp4_dot2_h8<2, T>(h0, h1, h2, h3, scale.x, scale.y, v[0][0].z, v[0][1].z, v[0][2].z, v[0][3].z, v[1][0].z, v[1][1].z, v[1][2].z, v[1][3].z, sums[0], sums[1]);
+                        ink2e_nvfp4_dot2_h8<3, T>(h0, h1, h2, h3, scale.x, scale.y, v[0][0].w, v[0][1].w, v[0][2].w, v[0][3].w, v[1][0].w, v[1][1].w, v[1][2].w, v[1][3].w, sums[0], sums[1]);
+                    } else {
+                        ink2e_nvfp4_dot3_h8<0, T>(h0, h1, h2, h3, scale.x, scale.y, v[0][0].x, v[0][1].x, v[0][2].x, v[0][3].x, v[1][0].x, v[1][1].x, v[1][2].x, v[1][3].x, v[2][0].x, v[2][1].x, v[2][2].x, v[2][3].x, sums[0], sums[1], sums[2]);
+                        ink2e_nvfp4_dot3_h8<1, T>(h0, h1, h2, h3, scale.x, scale.y, v[0][0].y, v[0][1].y, v[0][2].y, v[0][3].y, v[1][0].y, v[1][1].y, v[1][2].y, v[1][3].y, v[2][0].y, v[2][1].y, v[2][2].y, v[2][3].y, sums[0], sums[1], sums[2]);
+                        ink2e_nvfp4_dot3_h8<2, T>(h0, h1, h2, h3, scale.x, scale.y, v[0][0].z, v[0][1].z, v[0][2].z, v[0][3].z, v[1][0].z, v[1][1].z, v[1][2].z, v[1][3].z, v[2][0].z, v[2][1].z, v[2][2].z, v[2][3].z, sums[0], sums[1], sums[2]);
+                        ink2e_nvfp4_dot3_h8<3, T>(h0, h1, h2, h3, scale.x, scale.y, v[0][0].w, v[0][1].w, v[0][2].w, v[0][3].w, v[1][0].w, v[1][1].w, v[1][2].w, v[1][3].w, v[2][0].w, v[2][1].w, v[2][2].w, v[2][3].w, sums[0], sums[1], sums[2]);
+                    }
+                }
+            }
+
+            template <int R, typename T, bool WTILE, bool BITREV, typename PL>
+            __attribute__((always_inline))
+            inline void ink2e_gate_words(const device T* x, PL list, const device uint4* weights,
+                ink2e_sc5_regs scales, int lane, uint rowInTile, thread float* acc, int stride) {
+                const device uint4* rows[R];
+                float sums[R] = {};
+                #pragma unroll
+                for (int r = 0; r < R; r++) {
+                    rows[r] = (const device uint4*)x + (uint(list[r]) / 8u) * 288u;
+                }
+                #pragma clang loop unroll(disable)
+                for (int group = 0; group < 3; group++) {
+                    const int first = group * 3;
+                    const int s = lane + first * 8;
+                    const uint word = group == 0 ? scales.sw0 : (group == 1 ? scales.sw1 : scales.sw2);
+                    const uint4 w0 = ink2e_sc5_weight<2304, WTILE>(weights, s, first, rowInTile);
+                    const uint4 w1 = ink2e_sc5_weight<2304, WTILE>(weights, s + 8, first + 1, rowInTile);
+                    const uint4 w2 = ink2e_sc5_weight<2304, WTILE>(weights, s + 16, first + 2, rowInTile);
+                    ink2e_gate_word_step<R, T, BITREV>(w0, word, scales.baseP1072, rows, s * 4, sums);
+                    ink2e_gate_word_step<R, T, BITREV>(w1, word >> 10, scales.baseP1072, rows, (s + 8) * 4, sums);
+                    ink2e_gate_word_step<R, T, BITREV>(w2, word >> 20, scales.baseP1072, rows, (s + 16) * 4, sums);
+                }
+                #pragma unroll
+                for (int r = 0; r < R; r++) acc[r * stride] = sums[r];
+            }
+
             // Bit-identical NVFP4 R=1 grouped GEMV loop using preloaded 5-bit scales.
             template <
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
                 int MPOPT, bool ALL_FIT = false, bool NP4_OPT = false, bool WTILE = false,
-                int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, typename PL>
+                int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, bool UP_GROUPED_WEIGHTS = false, typename PL>
             __attribute__((always_inline))
             inline void ink2e_group_nvfp4_sc5_loop(
                 const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
                 ink2e_sc5_regs sc, int ks, thread float* acc, int accStride, uint rowInTile, uint4 firstWeight) {
                 const device uint4* xb = (const device uint4*)x;
                 const device uint4* wq = (const device uint4*)row;
+                if constexpr (UP_GROUPED_WEIGHTS && MODE == 1 && K == 2304 && SK == 8 && DIV == 8
+                    && MAXP <= 3 && PF1 == 1 && MPOPT == 2 && DEC_UNPACK == 1) {
+                    if (sc.baseP1072 != 0u) {
+                        if (np == 1) ink2e_gate_words<1, T, WTILE, DEC_BITREV>(x, list, wq, sc, ks, rowInTile, acc, accStride);
+                        else if (np == 2) ink2e_gate_words<2, T, WTILE, DEC_BITREV>(x, list, wq, sc, ks, rowInTile, acc, accStride);
+                        else ink2e_gate_words<3, T, WTILE, DEC_BITREV>(x, list, wq, sc, ks, rowInTile, acc, accStride);
+                        return;
+                    }
+                }
                 const uint o0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
                 if (np == 1) {
                     float a0 = 0.0f;
@@ -2322,21 +2404,33 @@ extension Inkling2Kernels {
                                 const device uint4* p0 = xb + o0 + s * 4;
                                 const device uint4* p1 = xb + o1 + s * 4;
                                 const device uint4* p2 = xb + o2 + s * 4;
-                                const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
-                                const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
-                                const uint4 x20 = p2[0], x21 = p2[1], x22 = p2[2], x23 = p2[3];
-                                if constexpr (DEC_UNPACK >= 1 || DEC_BITREV) {
+                                if constexpr (UP_GROUPED_WEIGHTS && (DEC_UNPACK >= 1 || DEC_BITREV)) {
                                     const ink2e_e2m1_h8 h0 = ink2e_unpack_h8<DEC_BITREV>(wv.x), h1 = ink2e_unpack_h8<DEC_BITREV>(wv.y);
                                     const ink2e_e2m1_h8 h2 = ink2e_unpack_h8<DEC_BITREV>(wv.z), h3 = ink2e_unpack_h8<DEC_BITREV>(wv.w);
-                                    ink2e_nvfp4_dot3_h8<0, T>(h0, h1, h2, h3, sa, sb_, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, x20.x, x21.x, x22.x, x23.x, a0, a1, a2);
-                                    ink2e_nvfp4_dot3_h8<1, T>(h0, h1, h2, h3, sa, sb_, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, x20.y, x21.y, x22.y, x23.y, a0, a1, a2);
-                                    ink2e_nvfp4_dot3_h8<2, T>(h0, h1, h2, h3, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, x20.z, x21.z, x22.z, x23.z, a0, a1, a2);
-                                    ink2e_nvfp4_dot3_h8<3, T>(h0, h1, h2, h3, sa, sb_, x00.w, x01.w, x02.w, x03.w, x10.w, x11.w, x12.w, x13.w, x20.w, x21.w, x22.w, x23.w, a0, a1, a2);
+                                    const device uint* u0 = (const device uint*)p0;
+                                    const device uint* u1 = (const device uint*)p1;
+                                    const device uint* u2 = (const device uint*)p2;
+                                    ink2e_nvfp4_dot3_plane_h8<0, T>(h0, h1, h2, h3, sa, sb_, u0, u1, u2, a0, a1, a2);
+                                    ink2e_nvfp4_dot3_plane_h8<1, T>(h0, h1, h2, h3, sa, sb_, u0, u1, u2, a0, a1, a2);
+                                    ink2e_nvfp4_dot3_plane_h8<2, T>(h0, h1, h2, h3, sa, sb_, u0, u1, u2, a0, a1, a2);
+                                    ink2e_nvfp4_dot3_plane_h8<3, T>(h0, h1, h2, h3, sa, sb_, u0, u1, u2, a0, a1, a2);
                                 } else {
-                                    ink2e_nvfp4_dot3_j<0, T>(wv, sa, sb_, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, x20.x, x21.x, x22.x, x23.x, a0, a1, a2);
-                                    ink2e_nvfp4_dot3_j<1, T>(wv, sa, sb_, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, x20.y, x21.y, x22.y, x23.y, a0, a1, a2);
-                                    ink2e_nvfp4_dot3_j<2, T>(wv, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, x20.z, x21.z, x22.z, x23.z, a0, a1, a2);
-                                    ink2e_nvfp4_dot3_j<3, T>(wv, sa, sb_, x00.w, x01.w, x02.w, x03.w, x10.w, x11.w, x12.w, x13.w, x20.w, x21.w, x22.w, x23.w, a0, a1, a2);
+                                    const uint4 x00 = p0[0], x01 = p0[1], x02 = p0[2], x03 = p0[3];
+                                    const uint4 x10 = p1[0], x11 = p1[1], x12 = p1[2], x13 = p1[3];
+                                    const uint4 x20 = p2[0], x21 = p2[1], x22 = p2[2], x23 = p2[3];
+                                    if constexpr (DEC_UNPACK >= 1 || DEC_BITREV) {
+                                        const ink2e_e2m1_h8 h0 = ink2e_unpack_h8<DEC_BITREV>(wv.x), h1 = ink2e_unpack_h8<DEC_BITREV>(wv.y);
+                                        const ink2e_e2m1_h8 h2 = ink2e_unpack_h8<DEC_BITREV>(wv.z), h3 = ink2e_unpack_h8<DEC_BITREV>(wv.w);
+                                        ink2e_nvfp4_dot3_h8<0, T>(h0, h1, h2, h3, sa, sb_, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, x20.x, x21.x, x22.x, x23.x, a0, a1, a2);
+                                        ink2e_nvfp4_dot3_h8<1, T>(h0, h1, h2, h3, sa, sb_, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, x20.y, x21.y, x22.y, x23.y, a0, a1, a2);
+                                        ink2e_nvfp4_dot3_h8<2, T>(h0, h1, h2, h3, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, x20.z, x21.z, x22.z, x23.z, a0, a1, a2);
+                                        ink2e_nvfp4_dot3_h8<3, T>(h0, h1, h2, h3, sa, sb_, x00.w, x01.w, x02.w, x03.w, x10.w, x11.w, x12.w, x13.w, x20.w, x21.w, x22.w, x23.w, a0, a1, a2);
+                                    } else {
+                                        ink2e_nvfp4_dot3_j<0, T>(wv, sa, sb_, x00.x, x01.x, x02.x, x03.x, x10.x, x11.x, x12.x, x13.x, x20.x, x21.x, x22.x, x23.x, a0, a1, a2);
+                                        ink2e_nvfp4_dot3_j<1, T>(wv, sa, sb_, x00.y, x01.y, x02.y, x03.y, x10.y, x11.y, x12.y, x13.y, x20.y, x21.y, x22.y, x23.y, a0, a1, a2);
+                                        ink2e_nvfp4_dot3_j<2, T>(wv, sa, sb_, x00.z, x01.z, x02.z, x03.z, x10.z, x11.z, x12.z, x13.z, x20.z, x21.z, x22.z, x23.z, a0, a1, a2);
+                                        ink2e_nvfp4_dot3_j<3, T>(wv, sa, sb_, x00.w, x01.w, x02.w, x03.w, x10.w, x11.w, x12.w, x13.w, x20.w, x21.w, x22.w, x23.w, a0, a1, a2);
+                                    }
                                 }
                                 if constexpr (MPOPT == 2) { wv = nwv; }
                             }
@@ -2463,7 +2557,7 @@ extension Inkling2Kernels {
 template <
     typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
     int MPOPT, bool ALL_FIT, bool SPLIT, bool NP4_OPT = false, bool WTILE = false,
-    int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, typename PL>
+    int DEC_UNPACK = 0, bool DEC_BITREV = false, bool SW_SHIFT = false, bool UP_GROUPED_WEIGHTS = false, typename PL>
 __attribute__((always_inline))
 inline void ink2e_group_nvfp4_sc5_r1(
     const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
@@ -2489,7 +2583,7 @@ inline void ink2e_group_nvfp4_sc5_r1(
             return;
         }
     }
-    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT>(
+    ink2e_group_nvfp4_sc5_loop<T, WT, K, SK, MAXP, DIV, MODE, PF1, MPOPT, ALL_FIT || SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, UP_GROUPED_WEIGHTS>(
         x, list, np, row, srow, sc, ks, acc, accStride, rowInTile, firstWeight);
 }
 
@@ -3254,7 +3348,7 @@ inline void ink2e_mxp6_dot_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, UP_GROUPED_WEIGHTS>(
                     x, ink2_list + first, nb, wBase,
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row & 3u, firstWeight);
                 #pragma unroll
@@ -4134,13 +4228,19 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
         return combineLaunch([projected, idx, w])[0]
     }
 
+    struct GateUpWeightProbe {
+        let enabled: Bool
+        let items: MLXArray
+        let order: MLXArray
+    }
+
     /// Gate/up with the activation and the down projection of every (row,
     /// slot) pair: `[R * topK, H]` in `x.dtype`, pair `r * topK + s` at row
     /// `r * topK + s` (no combine).
     static func expertsUpDown(
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
         down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
-        skipDeadZero: Bool = false, slcDep: MLXArray? = nil
+        skipDeadZero: Bool = false, slcDep: MLXArray? = nil, weightProbe: GateUpWeightProbe? = nil
     ) -> MLXArray? {
         guard active, x.ndim == 2, indices.ndim == 2, indices.dim(0) == x.dim(0),
             covers(
@@ -4360,7 +4460,10 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             var groupRouting: [MLXArray] = [idx]
             var packedPlan = false
             if groupPlanned {
-                if let cached = fusedPlans.lookup(
+                if let weightProbe {
+                    groupRouting = [weightProbe.items, weightProbe.order]
+                    packedPlan = true
+                } else if let cached = fusedPlans.lookup(
                     indices: idx, experts: experts, topK: topK, rows: rows, slots: slots)
                 {
                     groupRouting = cached.routing
@@ -4404,12 +4507,15 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let hasTouch = slcDep != nil
+                let useGroupedWeights = !isMx && rows == 3 && topK == 8 && hidden == 2304
+                    && x.dtype == .bfloat16 && packedPlan
+                    && (weightProbe?.enabled ?? (ps.useGroupedWeights && ps.groupedWeightOwner === gateUp.weight))
                 let upKey = LaunchKey(
                     kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
-                        + (useWTile ? 16_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
+                        + (useWTile ? 16_000_000_000 : 0) + (useGroupedWeights ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
@@ -4420,7 +4526,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (isMx
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
-                               ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift)])
+                               ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift), ("UP_GROUPED_WEIGHTS", useGroupedWeights)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
@@ -4439,6 +4545,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     lead + groupRouting + pIn
                         + [actTable ? Inkling2MoEPrefill.constants.activationFactors(gateCap, upCap)
                             : constants.caps(gateCap, upCap)])[0]
+                if weightProbe != nil { return activated }
             } else {
                 let upForm = sharedForm(for: gateUp)
                 let upKey = LaunchKey(
@@ -5853,6 +5960,106 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             flat, indices: indices, weights: routeWeights, gateUp: gateUp, down: down,
             gateCap: moe.gateSoftcap, upCap: moe.upSoftcap
         )?.reshaped(shape)
+    }
+
+    private static let groupedWeightTuneLock = NSLock()
+
+    static func prepareThreeRowGateUp(_ model: Inkling2Model) {
+        guard active, expertUpGroupedWeights, expertDecUnpack == 1, packPlanEnabled, Device.defaultDevice().deviceType == .gpu else { return }
+        groupedWeightTuneLock.withLock {
+            for layer in model.model.layers {
+                guard let up = weights(of: layer.mlp.experts.gateUp), let down = weights(of: layer.mlp.experts.down),
+                    up.format == .nvfp4, up.inputs == 2304, up.outputs == 2304, up.experts == 128,
+                    canUsePackedPlan(dtype: .bfloat16, rows: 3, experts: up.experts, topK: 8, gateUp: up, down: down),
+                    layer.mlp.router.topK == 8, let scales = up.scales,
+                    let bank = Inkling2NVFP4Scales5.lookupNVFP4(scales, k: up.inputs),
+                    bank.groupedWeightOwner !== up.weight
+                else { continue }
+                let chosen = measureThreeRowGateUp(
+                    up: up, down: down, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
+                Inkling2NVFP4Scales5.recordGroupedWeights(chosen, weight: up.weight, scales: scales, bank: bank)
+            }
+        }
+    }
+
+    private static func measureThreeRowGateUp(
+        up: Inkling2ExpertWeights, down: Inkling2ExpertWeights, gateCap: Float, upCap: Float
+    ) -> Bool {
+        let features: [Float] = (0 ..< 3 * up.inputs).map { (i: Int) in
+            let code: Int = (i * 37 + 13) % 251
+            return Float(code - 125) * 0.01
+        }
+        let x = MLXArray(features, [3, up.inputs]).asType(.bfloat16)
+        let order = MLXArray.zeros([1], dtype: .int32)
+        let touchToken = MLXArray.zeros([64], dtype: .uint32)
+        eval(x, order, touchToken)
+        // One or three experts in each plan serve all rows. The other experts cover one or two rows.
+        let mixes = [
+            [[0,1,2,3,4,5,6,7], [0,1,2,3,8,9,10,11], [0,4,5,8,12,13,14,15]],
+            [[0,1,2,3,4,5,6,7], [0,1,2,3,4,5,8,9], [0,1,2,10,11,12,13,14]],
+        ]
+        for (mixIndex, mix) in mixes.enumerated() {
+            var batches: [(indices: MLXArray, items: MLXArray)] = []
+            let slots = expertSlots(experts: up.experts, pairs: 24)
+            for band in 0 ..< 4 {
+                let ids = mix.flatMap { $0 }.map { $0 + band * (up.experts / 4) }
+                var pairs = [[Int]](repeating: [], count: up.experts)
+                for (i, e) in ids.enumerated() { pairs[e].append(i) }
+                var words = [Int32]()
+                var active = pairs.indices.filter { !pairs[$0].isEmpty }
+                if (expertMoeR3Opt & 4) != 0 {
+                    active.sort { (-pairs[$0].count, $0) < (-pairs[$1].count, $1) }
+                }
+                for e in active {
+                    var word = e | (pairs[e].count << 7)
+                    for (i, pair) in pairs[e].enumerated() { word |= pair << (9 + 5 * i) }
+                    words.append(Int32(word))
+                }
+                words += [Int32](repeating: 0, count: slots - words.count)
+                let indices = MLXArray(ids.map(UInt32.init), [3, 8])
+                let items = MLXArray(words)
+                eval(indices, items)
+                batches.append((indices, items))
+            }
+            func project(_ enabled: Bool, _ offset: Int) -> [MLXArray]? {
+                var outputs = [MLXArray]()
+                for j in batches.indices {
+                    let batch = batches[(j + offset) % batches.count]
+                    let probe = GateUpWeightProbe(enabled: enabled, items: batch.items, order: order)
+                    guard let y = expertsUpDown(x, indices: batch.indices, gateUp: up, down: down,
+                        gateCap: gateCap, upCap: upCap, slcDep: mixIndex == 0 ? nil : touchToken, weightProbe: probe),
+                        y.shape == [24, up.outputs / 2], y.dtype == .bfloat16
+                    else { return nil }
+                    outputs.append(y)
+                }
+                return outputs
+            }
+            guard let reference = project(false, 0), let trial = project(true, 0) else { return false }
+            eval(reference + trial)
+            for (a, b) in zip(reference, trial) {
+                guard all(isFinite(a)).item(Bool.self),
+                    all(a.view(dtype: .uint16) .== b.view(dtype: .uint16)).item(Bool.self)
+                else { return false }
+            }
+            var ratios = [Double]()
+            for pair in 0 ..< 6 {
+                func duration(_ enabled: Bool) -> Double? {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    guard let outputs = project(enabled, pair) else { return nil }
+                    eval(outputs)
+                    let ns = DispatchTime.now().uptimeNanoseconds - start
+                    return ns > 0 ? Double(ns) : nil
+                }
+                let firstGrouped = pair % 2 == 1
+                guard let a = duration(firstGrouped), let b = duration(!firstGrouped) else { return false }
+                ratios.append(firstGrouped ? a / b : b / a)
+            }
+            ratios.sort()
+            guard ratios.allSatisfy({ $0.isFinite && $0 > 0 }),
+                (ratios[2] + ratios[3]) * 0.5 <= 0.975, ratios[3] < 1
+            else { return false }
+        }
+        return true
     }
 
     /// Builds & GPU-verifies `MX8-Pair6-CF1B` expert banks (`L20-23`) and pre-warms all decode
