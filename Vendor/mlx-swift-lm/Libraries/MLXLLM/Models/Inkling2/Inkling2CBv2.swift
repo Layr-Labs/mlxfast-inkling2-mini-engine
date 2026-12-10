@@ -124,7 +124,24 @@ enum Inkling2EarlySubmit {
 }
 
 final class Inkling2EngineStepState: Inkling2StepState {
-    struct PackedConvSlot { let conv, key, value, postAttention, postMLP: MLXArray }
+    final class PackedConvSlot {
+        let conv, postAttention, postMLP: MLXArray
+        private var splitKV: (MLXArray, MLXArray)?
+        init(conv: MLXArray, key: MLXArray? = nil, value: MLXArray? = nil, postAttention: MLXArray, postMLP: MLXArray) {
+            self.conv = conv
+            if let key, let value { self.splitKV = (key, value) }
+            self.postAttention = postAttention
+            self.postMLP = postMLP
+        }
+        private func ensureKV() -> (MLXArray, MLXArray) {
+            if let kv = splitKV { return kv }
+            let kv = split(conv, axis: -1)
+            splitKV = kv
+            return kv
+        }
+        var key: MLXArray { ensureKV().0 }
+        var value: MLXArray { ensureKV().1 }
+    }
     let positions: MLXArray
     let hasCustomPositionIds: Bool
     let caches: [any CBv2AttendingLayerCache]
@@ -230,8 +247,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
             let p = Inkling2Kernels.gatherRowStates(conv: cr, ssm: sr)
             conv = p?[0] ?? concatenated(cr, axis: 0); ssm = p?[1] ?? concatenated(sr, axis: 0)
         }
-        let (ks, vs) = split(conv, axis: -1), (pas, pms) = split(ssm, axis: -1)
-        let res = PackedConvSlot(conv: conv, key: ks, value: vs, postAttention: pas, postMLP: pms)
+        let (pas, pms) = split(ssm, axis: -1)
+        let res = PackedConvSlot(conv: conv, postAttention: pas, postMLP: pms)
         gatheredSlots[slot] = res
         return res
     }
