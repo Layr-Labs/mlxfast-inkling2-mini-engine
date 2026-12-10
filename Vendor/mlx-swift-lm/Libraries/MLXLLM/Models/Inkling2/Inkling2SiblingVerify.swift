@@ -58,6 +58,33 @@ public enum Inkling2SiblingVerify {
     @TaskLocal public static var p1ForkOverride: Int? = nil
     public static var p1ForkActive: Int { p1ForkOverride ?? p1ForkMode }
 
+    /// Asymmetric W=4 Fork (`DARKBLOOM_INKLING2_MTP3_ASYM_W4` / `DARKBLOOM_INKLING2_ASYM_W4`, default `0`):
+    /// - `0`: off (`depth = 3` uses strictly greedy-exact symmetric linear W=4 + RowSkip T3/M3 + W=3 root-fork fallback)
+    /// - `1`: when `rowCount == 3` and `RowSkip` drops `d2_1`, upgrade slot 3 to `d0_top2` (`sibFlag = 2`)
+    /// - `2`: same as `1`, plus also replace `d2_1` with `d0_top2` when `p(d0_top2) > cumP_3`
+    public static let asymW4Mode: Int = {
+        guard let raw = (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP3_ASYM_W4"]
+            ?? ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ASYM_W4"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return 0 }
+        if ["true", "yes", "on"].contains(raw) { return 1 }
+        if let v = Int(raw), (0 ... 2).contains(v) { return v }
+        return 0
+    }()
+
+    /// Minimum `p(d0_top2)` required to attach `d0_top2` at slot 3 in `ASYM_W4` mode (`DARKBLOOM_INKLING2_ASYM_W4_T3`, default `0.18`).
+    public static let asymW4Threshold: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ASYM_W4_T3"],
+           let v = Float(raw), v.isFinite
+        {
+            return v
+        }
+        return 0.18
+    }()
+
+    @TaskLocal public static var asymW4Override: Int? = nil
+    public static var asymW4Active: Int { asymW4Override ?? asymW4Mode }
+
     public static var p1ForkGate: Float {
         if p1ForkOverride == nil, let g = p1ForkGateEnv { return g }
         switch p1ForkActive {

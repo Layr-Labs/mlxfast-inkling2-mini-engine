@@ -1350,7 +1350,7 @@ if constexpr (NR == 2) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
+const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? PAIRED_ROWS : x0_shape[0];
 const int lr = min(count, max(1, liveRows[0]));
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
@@ -1416,7 +1416,7 @@ if (ks < NSB) {
 threadgroup float* mine = buf + ks * 128;
 simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int countE = min(PAIRED_X ? 3 : int(x0_shape[0]), max(1, liveRows[0]));
+const int countE = min(PAIRED_X ? PAIRED_ROWS : int(x0_shape[0]), max(1, liveRows[0]));
 int tileE = int(threadgroup_position_in_grid.x), segE = 0, colE = 0;
 for (; segE < NSEG - 1; segE++) {
     const int tiles = (sizes[segE] + 15) / 16;
@@ -1640,7 +1640,7 @@ if (tid < 8 * NR) {
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
     const int L = LC > 0 ? LC : int(lp[0]);
-    const bool sib = (L == 3) && (lp[1] != 0.0f);
+    const int sib = (L == 3 || L == 4) ? int(lp[1]) : 0;
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
@@ -1651,7 +1651,7 @@ if (tid < 8 * NR) {
         if (t == 0) {
             const int64_t eb = b * aps0 + int64_t(n) * aps2;
             h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
-        } else if (sib && t == 2) {
+        } else if ((sib == 1 && t == 2) || (sib == 2 && t == 3)) {
             h0 = sh0; h1 = sh1; h2 = sh2;
         }
         const int at = baseAt + r;
@@ -1673,7 +1673,7 @@ if (tid < 8 * NR) {
             an[(base + 2) * N + n] = h3;
         }
         h0 = h1; h1 = h2; h2 = h3;
-        if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+        if (sib != 0 && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
     }
 }
 """,
@@ -2190,7 +2190,7 @@ public enum Inkling2BytesProjection {
             bank.preTileSK == sk, bank.preTileSizes == sizes,
             let preTile = bank.packedPreTile, let escMask = bank.preEscMask
         {
-            let paired = rows == 3 && projectionPairs?.shape == [inputs.count, 4, k]
+            let paired = (rows == 3 || rows == 4) && projectionPairs?.shape == [inputs.count, 4, k]
                 && projectionPairs?.dtype == .bfloat16
             let tiles = bank.preTileCount
             let key = LaunchKey(
@@ -2201,7 +2201,7 @@ public enum Inkling2BytesProjection {
                 var template: [(String, any KernelTemplateArg)] = [
                     ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
                     ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-                    ("SHUF", shuf), ("PAIRED_X", paired),
+                    ("SHUF", shuf), ("PAIRED_X", paired), ("PAIRED_ROWS", paired ? rows : 0),
                 ]
                 for i in 0 ..< 8 {
                     template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -2351,10 +2351,11 @@ public enum Inkling2BytesProjection {
         referenceRounding: Bool,
         allowLiveRowsSkip: Bool = true,
         forceNR: Int? = nil,
-        pregated: Bool = false
+        pregated: Bool = false,
+        prevalidatedBank: Inkling2BytesRows? = nil
     ) -> (residual: MLXArray, convState: MLXArray)? {
         guard attended.ndim == 2, attended.dtype == .bfloat16,
-            let bank = oProjPostAttnConvBank(
+            let bank = prevalidatedBank ?? oProjPostAttnConvBank(
                 rows: attended.dim(0), k: attended.dim(1), products: products, offset: offset,
                 weight: weight, convState: convState, convWeight: convWeight, hidden: hidden,
                 tokens: tokens)

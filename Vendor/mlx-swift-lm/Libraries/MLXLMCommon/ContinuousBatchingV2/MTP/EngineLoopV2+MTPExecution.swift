@@ -1374,7 +1374,7 @@ extension EngineLoopV2 {
             rowLimit = nil
         }
         let siblingFlag: MLXArray?
-        if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
+        if batch == 1, (k == 2 || k == 3), !lookupHit, mtp.config.acceptance == .exact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
@@ -1470,24 +1470,44 @@ extension EngineLoopV2 {
     private static let mtpExtendKWarmLock = NSLock()
     private nonisolated(unsafe) static var mtpExtendKWarmed: Set<String> = []
 
-    /// When `DARKBLOOM_INKLING2_PL_EXTEND_K > 0`, pre-warm all target verify & certified-head
-    /// Metal pipelines for `rows = baseDepth + 1` and `rows = EXTEND_K + 1` once per process
-    /// before timed decode begins so neither extended lookup rounds nor base-depth rounds can
-    /// trigger cold Metal JIT inside timed decode. Zero overhead (`0 ms`) when `EXTEND_K == 0`.
+    /// Pre-warm target verify & certified-head Metal pipelines (both router workspace slots `0`/`1`,
+    /// non-empty KV history, sibling-flag paged attention, and acceptance packet kernels) at engine
+    /// init (`DARKBLOOM_INKLING2_WARM_VERIFY`, default ON) so timed decode pays zero cold Metal JIT.
+    static let mtpWarmVerifyEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_WARM_VERIFY"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Pre-warm target verify & certified-head Metal pipelines for `rows = baseDepth + 1` (when
+    /// `DARKBLOOM_INKLING2_WARM_VERIFY` is on) and `rows = EXTEND_K + 1` (when `PL_EXTEND_K > 0`)
+    /// once per process before timed decode begins.
     func warmExtendKVerifyWidthIfNeeded() {
-        let extK = Self.mtpLookupExtendK
-        guard extK > 0, Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
+        let extK =
+            (Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled)
+            ? Self.mtpLookupExtendK : 0
+        guard (extK > 0 || Self.mtpWarmVerifyEnabled),
             nativeShutdownState == nil,
-            let mtp, mtp.drafter is any CBv2MTPExternalDraftBypassing
+            let mtp
         else { return }
-        let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
-        guard extK > baseDepth, baseDepth > 0,
+        let rawBaseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let baseDepth = Self.mtp3DepthCap < 0 ? 0 : (Self.mtp3DepthCap > 0 ? min(rawBaseDepth, Self.mtp3DepthCap) : rawBaseDepth)
+        guard baseDepth > 0,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
             recurrentModel.supportsCapturedVerifyWindow,
             let recSpec = recurrentModel.recurrentStateSpec
         else { return }
+        var requestedDepths: [Int] = []
+        if Self.mtpWarmVerifyEnabled || (extK > baseDepth && mtp.drafter is any CBv2MTPExternalDraftBypassing) {
+            requestedDepths.append(baseDepth)
+            // An adaptive depth controller may also run one step shallower: warm that verify width too.
+            if Self.mtpWarmVerifyEnabled, baseDepth >= 3 { requestedDepths.append(baseDepth - 1) }
+        }
+        if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
+            requestedDepths.append(extK)
+        }
+        guard !requestedDepths.isEmpty else { return }
         let targetID = mtp.model.mtpTargetIdentity ?? ObjectIdentifier(mtp.model)
-        let depthsToWarm = [baseDepth, extK].filter { depth in
+        let depthsToWarm = requestedDepths.filter { depth in
             let warmKey = "\(targetID):\(depth)"
             return Self.mtpExtendKWarmLock.withLock {
                 Self.mtpExtendKWarmed.insert(warmKey).inserted
@@ -1495,19 +1515,17 @@ extension EngineLoopV2 {
         }
         guard !depthsToWarm.isEmpty else { return }
         var warmedPacketKernel = false
+        let supportsSibling = mtp.drafter is any CBv2MTPSiblingFlagProvider
         for depth in depthsToWarm {
             let width = depth + 1
             guard let seqState = try? backend.makeSequenceState(
-                layerKinds: layerKinds, promptLength: width, maxLength: width + 16)
+                layerKinds: layerKinds, promptLength: width, maxLength: width * 2 + 16)
             else { continue }
             let storageRows = seqState.compactMap { $0 }
-            guard let recState = try? CBv2RecurrentRequestState(spec: recSpec),
-                let ev = try? recState.bind()
-            else {
+            guard let recState = try? CBv2RecurrentRequestState(spec: recSpec) else {
                 backend.release(seqState)
                 continue
             }
-            for row in storageRows { row.beginSpeculativeWrite() }
             let caches = eagerCaches(rowStates: [seqState])
             let serializing = caches.compactMap { $0 as? CBv2MTPRectangularSerializing }
             for c in serializing {
@@ -1515,56 +1533,77 @@ extension EngineLoopV2 {
                 c.mtpBatchesRectangularAttention = mtp.drafter.prefersBatchedRectangularAttention
             }
             let tokens = MLXArray((0 ..< width).map { Int32($0 + 1) }, [1, width])
-            let certified: CBv2CertifiedTokenRequest? = {
-                guard CBv2CertifiedTokenRequest.enabled,
-                    let certifying = model as? any CBv2CertifiedTokenModel,
-                    certifying.cbv2SupportsCertifiedTokens
-                else { return nil }
-                return CBv2CertifiedTokenRequest(
-                    vocabularySize: certifying.cbv2CertifiedVocabularySize,
-                    greedy: Array(repeating: true, count: width),
-                    temperature: nil, noise: nil)
-            }()
             let rowLimit: MLXArray? =
                 (depth == 2 || depth == 3 || depth == 4) ? Self.mtpLookupRowLimit : nil
-            let output = CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-                CBv2CertifiedTokenRequest.$current.withValue(certified) {
-                    recurrentModel.forwardWithHiddenCaptured(
-                        tokens: tokens, caches: caches, recurrentState: [ev], positionIds: nil)
+            let sibZero = MLXArray([Int32(0)])
+            // Two passes warm both router workspace slots (1 then 0), both empty and non-empty
+            // KV paged-attention paths, and both non-sibling and sibling-flag W=3 kernels.
+            for pass in 0 ..< 2 {
+                guard let ev = try? recState.bind() else { break }
+                let savedOffsets = storageRows.map(\.absoluteOffset)
+                for row in storageRows { row.beginSpeculativeWrite() }
+                let certified: CBv2CertifiedTokenRequest? = {
+                    guard CBv2CertifiedTokenRequest.enabled,
+                        let certifying = model as? any CBv2CertifiedTokenModel,
+                        certifying.cbv2SupportsCertifiedTokens
+                    else { return nil }
+                    return CBv2CertifiedTokenRequest(
+                        vocabularySize: certifying.cbv2CertifiedVocabularySize,
+                        greedy: Array(repeating: true, count: width),
+                        temperature: nil, noise: nil)
+                }()
+                let siblingFlag: MLXArray? = (pass == 1 && depth == 2 && supportsSibling) ? sibZero : nil
+                let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
+                    CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
+                        CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                            recurrentModel.forwardWithHiddenCaptured(
+                                tokens: tokens, caches: caches, recurrentState: [ev], positionIds: nil)
+                        }
+                    }
+                }
+                var targets: [MLXArray] = [output.logits, output.lastHidden]
+                if let evalArrs = try? ev.evaluate() { targets.append(contentsOf: evalArrs) }
+                targets.append(contentsOf: eagerCacheInnerState(caches))
+                if let ct = certified?.tokens, let cf = certified?.nonFinite {
+                    targets.append(contentsOf: [ct, cf])
+                }
+                if !warmedPacketKernel {
+                    let d0 = MLXArray.zeros([1, depth], dtype: .int32)
+                    let t0 = MLXArray.zeros([width], dtype: .int32)
+                    let f0 = MLXArray.zeros([width], dtype: .int32)
+                    let tot = depth + width
+                    let pkt = cbv2MTPAcceptancePacketKernel(
+                        [d0, t0, f0], grid: (tot, 1, 1), threadGroup: (min(tot, 256), 1, 1),
+                        outputShapes: [[tot]], outputDTypes: [.int32])[0]
+                    let rlPkt = cbv2MTPRowLimitedPacketKernel(
+                        [d0, t0, f0, Self.mtpLookupRowLimit],
+                        grid: (tot, 1, 1), threadGroup: (min(tot, 256), 1, 1),
+                        outputShapes: [[tot]], outputDTypes: [.int32])[0]
+                    let sibTot = depth + width + 1
+                    let sibPkt = cbv2MTPRowLimitedSiblingPacketKernel(
+                        [d0, t0, f0, Self.mtpLookupRowLimit, sibZero],
+                        grid: (sibTot, 1, 1), threadGroup: (min(sibTot, 256), 1, 1),
+                        outputShapes: [[sibTot]], outputDTypes: [.int32])[0]
+                    targets.append(contentsOf: [pkt, rlPkt, sibPkt, sibZero.asType(.float32)])
+                    warmedPacketKernel = true
+                }
+                if let limits = (model as? any CBv2DecodeCommandBufferLimitsProviding)?
+                    .speculativeCommandBufferLimits
+                {
+                    GPU.withCommandBufferLimits(limits) { eval(targets) }
+                } else {
+                    eval(targets)
+                }
+                try? ev.rollback()
+                if pass == 0 {
+                    for row in storageRows { row.commitSpeculativeWrite() }
+                } else {
+                    for (row, saved) in zip(storageRows, savedOffsets) {
+                        if row.absoluteOffset > saved { row.rollback(row.absoluteOffset - saved) }
+                        row.commitSpeculativeWrite()
+                    }
                 }
             }
-            var targets: [MLXArray] = [output.logits, output.lastHidden]
-            if let evalArrs = try? ev.evaluate() { targets.append(contentsOf: evalArrs) }
-            targets.append(contentsOf: eagerCacheInnerState(caches))
-            if let ct = certified?.tokens, let cf = certified?.nonFinite {
-                targets.append(contentsOf: [ct, cf])
-            }
-            if !warmedPacketKernel {
-                let d0 = MLXArray.zeros([1, depth], dtype: .int32)
-                let t0 = MLXArray.zeros([width], dtype: .int32)
-                let f0 = MLXArray.zeros([width], dtype: .int32)
-                let tot = depth + width
-                let pkt = cbv2MTPAcceptancePacketKernel(
-                    [d0, t0, f0], grid: (tot, 1, 1), threadGroup: (min(tot, 256), 1, 1),
-                    outputShapes: [[tot]], outputDTypes: [.int32])[0]
-                let sibZero = MLXArray([Int32(0)])
-                let sibTot = depth + width + 1
-                let sibPkt = cbv2MTPRowLimitedSiblingPacketKernel(
-                    [d0, t0, f0, Self.mtpLookupRowLimit, sibZero],
-                    grid: (sibTot, 1, 1), threadGroup: (min(sibTot, 256), 1, 1),
-                    outputShapes: [[sibTot]], outputDTypes: [.int32])[0]
-                targets.append(pkt)
-                targets.append(sibPkt)
-                warmedPacketKernel = true
-            }
-            if let limits = (model as? any CBv2DecodeCommandBufferLimitsProviding)?
-                .speculativeCommandBufferLimits
-            {
-                GPU.withCommandBufferLimits(limits) { eval(targets) }
-            } else {
-                eval(targets)
-            }
-            try? ev.rollback()
             try? recState.release()
             for c in serializing {
                 c.mtpSerializesRectangularAttention = false

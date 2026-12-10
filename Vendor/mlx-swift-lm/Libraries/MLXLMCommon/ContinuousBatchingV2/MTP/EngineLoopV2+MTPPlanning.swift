@@ -2,6 +2,8 @@
 //
 // MTP row eligibility and step-global scheduler planning.
 
+import Foundation
+
 extension EngineLoopV2 {
 
     /// Per-row hard gates. Ineligible rows remain ordinary target rows and do
@@ -465,6 +467,12 @@ extension EngineLoopV2 {
             lower(to: tailDepth, reason: "tail_depth")
         }
         if depth > 0 {
+            let eff = mtpEffectiveDraftDepth(for: eligibleRows.map(\.id), baseDepth: depth)
+            if eff < depth {
+                lower(to: eff, reason: "mtp3_policy")
+            }
+        }
+        if depth > 0 {
             let stepTokens = rows.count + eligibleRows.count * depth
             let capacityTokens: Int
             if eligibleRows.count == rows.count {
@@ -493,6 +501,147 @@ extension EngineLoopV2 {
             lower(to: cap, reason: "test_schedule")
         }
         return (depth, isExploration)
+    }
+
+    /// Static max draft depth cap (`DARKBLOOM_INKLING2_MTP3_DEPTH_CAP`, default `0` = uncapped `3`):
+    /// - `0`: uncapped (uses manifest/configured `maxDraftTokens`, e.g. `3` -> `W=4`)
+    /// - `2`: caps draft & verify depth to `2` (`W=3`, exact `origin/main` baseline)
+    /// - `1` / `3`: caps depth to `1` / `3`; `-1`: disables speculation (`W=1`)
+    static let mtp3DepthCap: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP3_DEPTH_CAP"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            (-1 ... 3).contains(v)
+        else { return 0 }
+        return v
+    }()
+
+    /// Astra 1-bit causal promotion gate (`DARKBLOOM_INKLING2_MTP3_PREV_ACC_MIN`, default `0` = off):
+    /// When `> 0` (e.g. `2`), starts at `depth = 2` (`W=3`) and promotes to `depth = 3` (`W=4`, `ASYM_W4=0`)
+    /// ONLY when the last finalized linear DSpark round accepted `>= prevAccMin` drafts.
+    static let mtp3PrevAccMin: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP3_PREV_ACC_MIN"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            (0 ... 3).contains(v)
+        else { return 0 }
+        return v
+    }()
+
+    /// Whether `MTP3_PREV_ACC_MIN` also allows linear prompt-lookup rounds with `acc >= prevAccMin`
+    /// to trigger depth 3 (`DARKBLOOM_INKLING2_MTP3_PREV_ACC_INCL_PL`, default `0` = linear DSpark only).
+    static let mtp3PrevAccIncludePL: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP3_PREV_ACC_INCL_PL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "on", "yes"].contains(raw)
+    }()
+
+    /// When `1`, `speculateNextRound` also matches `nextDraftDepth` to `mtp3PrevAccMin` (1-round lag,
+    /// zero extra step-2 draft on `depth=2` rounds); default `0` drafts `depth=3` and cleanly slices
+    /// `3 -> 2` while preserving `RowSkip` and `SiblingVerify` (0-round lag).
+    static let mtp3PrevAccSpecMatch: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP3_PREV_ACC_SPEC_MATCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "on", "yes"].contains(raw)
+    }()
+
+    /// Optional low-acceptance EMA fallback floor (`DARKBLOOM_INKLING2_MTP3_EMA_FLOOR`, default `0.0` = disabled).
+    static let mtp3EMAFloor: Double = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP3_EMA_FLOOR"],
+            let v = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            v.isFinite, v > 0
+        else { return 0.0 }
+        return v
+    }()
+
+    static let mtp3EMAWarmup: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP3_EMA_WARMUP"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v >= 0
+        else { return 3 }
+        return v
+    }()
+
+    static let mtp3EMAHysteresis: Double = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP3_EMA_HYST"],
+            let v = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            v.isFinite, v >= 0
+        else { return 0.10 }
+        return v
+    }()
+
+    func mtpRecordRoundDepthFeedback(
+        for id: CBv2RequestID, accepted: Int, linearDSpark: Bool, linearAny: Bool
+    ) {
+        if Self.mtp3PrevAccMin > 0 {
+            let eligible = Self.mtp3PrevAccIncludePL ? linearAny : linearDSpark
+            mtpPrevLinDsparkAccByID[id] = eligible ? accepted : 0
+        }
+        let floor = Self.mtp3EMAFloor
+        if floor > 0 {
+            var st = mtpEMAStateByID[id] ?? (emaAcc: 1.20, rounds: 0, capped: false)
+            st.emaAcc = 0.25 * Double(accepted) + 0.75 * st.emaAcc
+            st.rounds += 1
+            if st.rounds >= Self.mtp3EMAWarmup {
+                if !st.capped, st.emaAcc < floor {
+                    st.capped = true
+                } else if st.capped, st.emaAcc >= floor + Self.mtp3EMAHysteresis {
+                    st.capped = false
+                }
+            }
+            mtpEMAStateByID[id] = st
+        }
+    }
+
+    func mtpEffectiveDraftDepth(for id: CBv2RequestID, baseDepth: Int) -> Int {
+        var d = baseDepth
+        let cap = Self.mtp3DepthCap
+        if cap < 0 { return 0 }
+        if cap > 0 { d = min(d, cap) }
+        if Self.mtp3PrevAccMin > 0, d > 2,
+            (mtpPrevLinDsparkAccByID[id] ?? 0) < Self.mtp3PrevAccMin
+        {
+            d = 2
+        }
+        if Self.mtp3EMAFloor > 0, d > 2, mtpEMAStateByID[id]?.capped == true {
+            d = 2
+        }
+        return d
+    }
+
+    func mtpEffectiveDraftDepth(for ids: [CBv2RequestID], baseDepth: Int) -> Int {
+        var d = baseDepth
+        let cap = Self.mtp3DepthCap
+        if cap < 0 { return 0 }
+        if cap > 0 { d = min(d, cap) }
+        if Self.mtp3PrevAccMin > 0, d > 2,
+            ids.contains(where: { (mtpPrevLinDsparkAccByID[$0] ?? 0) < Self.mtp3PrevAccMin })
+        {
+            d = 2
+        }
+        if Self.mtp3EMAFloor > 0, d > 2, ids.contains(where: { mtpEMAStateByID[$0]?.capped == true }) {
+            d = 2
+        }
+        return d
+    }
+
+    /// Draft depth passed to `speculateNextRound` behind the in-flight verify.
+    /// Respects static `DEPTH_CAP` and persistent `EMA_FLOOR` (zero extra draft on capped rounds);
+    /// for `PREV_ACC_MIN`, defaults to `3` (0-round lag with RowSkip/Sib-preserving slice `3 -> 2`)
+    /// unless `PREV_ACC_SPEC_MATCH=1` selects 1-round-lag matched `2/3`.
+    func mtpSpeculateDraftDepth(for id: CBv2RequestID, baseDepth: Int) -> Int {
+        var d = baseDepth
+        let cap = Self.mtp3DepthCap
+        if cap < 0 { return 0 }
+        if cap > 0 { d = min(d, cap) }
+        if Self.mtp3EMAFloor > 0, d > 2, mtpEMAStateByID[id]?.capped == true {
+            d = 2
+        }
+        if Self.mtp3PrevAccMin > 0, Self.mtp3PrevAccSpecMatch, d > 2,
+            (mtpPrevLinDsparkAccByID[id] ?? 0) < Self.mtp3PrevAccMin
+        {
+            d = 2
+        }
+        return d
     }
 
     /// Whether the next plan would run as ordinary decode feeding history

@@ -462,15 +462,17 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         // overwritten before they can re-enter any attendable range.
     }
 
-    /// Promote W=3 sibling branch 2 (`pos + 2` at `absoluteOffset - 1`) into `pos + 1`
-    /// (`absoluteOffset - 2`) in physical KV storage (SWA-wrap and segment-pool safe),
-    /// then retreat `absoluteOffset` by 1 via `rollback(1)`.
-    public func promoteSiblingBranch2() {
-        let srcPos = absoluteOffset - 1
-        let dstPos = absoluteOffset - 2
+    /// Promote a sibling branch (`base + sourceColumn`) within a `windowWidth`-token verify
+    /// window (`base = absoluteOffset - windowWidth`) into `base + 1` in physical KV storage
+    /// (SWA-wrap and segment-pool safe), then retreat `absoluteOffset` by `windowWidth - 2`.
+    public func promoteSiblingBranch(windowWidth: Int, sourceColumn: Int) {
+        let base = absoluteOffset - windowWidth
+        let srcPos = base + sourceColumn
+        let dstPos = base + 1
         precondition(
-            dstPos >= baseOffset && srcPos > dstPos,
-            "[PagedSequenceKV] promoteSiblingBranch2 underflow (\(absoluteOffset))")
+            windowWidth >= 3 && sourceColumn >= 2 && sourceColumn < windowWidth
+                && dstPos >= baseOffset && srcPos > dstPos && srcPos < absoluteOffset,
+            "[PagedSequenceKV] promoteSiblingBranch invalid (\(absoluteOffset), w=\(windowWidth), col=\(sourceColumn))")
         let (kSrc, vSrc) = gatherRange(start: srcPos, count: 1)
         let s = pool.config.pageSize
         let dstLogical = dstPos / s
@@ -479,7 +481,14 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         pool.writeTokens(
             group: groupKey, slots: [dstSlot],
             keys: kSrc.squeezed(axis: 0), values: vSrc.squeezed(axis: 0))
-        rollback(1)
+        rollback(windowWidth - 2)
+    }
+
+    /// Promote W=3 sibling branch 2 (`pos + 2` at `absoluteOffset - 1`) into `pos + 1`
+    /// (`absoluteOffset - 2`) in physical KV storage (SWA-wrap and segment-pool safe),
+    /// then retreat `absoluteOffset` by 1 via `rollback(1)`.
+    public func promoteSiblingBranch2() {
+        promoteSiblingBranch(windowWidth: 3, sourceColumn: 2)
     }
 
     // MARK: - Writes

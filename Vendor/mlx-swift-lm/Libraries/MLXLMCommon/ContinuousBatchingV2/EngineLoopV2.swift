@@ -1178,6 +1178,12 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// avoid re-scanning all 48 KV layers four times per round.
     var mtpPlanSingleStorageEligible: (id: CBv2RequestID, eligible: Bool)?
     var mtpPlanStorageEligibleByID: [CBv2RequestID: Bool] = [:]
+    /// Per-request acceptance EMA state for optional low-acceptance MTP3 -> W=3 fallback
+    /// (`DARKBLOOM_INKLING2_MTP3_EMA_FLOOR`, units = accepted draft tokens per round).
+    var mtpEMAStateByID: [CBv2RequestID: (emaAcc: Double, rounds: Int, capped: Bool)] = [:]
+    /// Per-request last finalized linear DSpark round accepted count for Astra 1-bit causal promotion
+    /// (`DARKBLOOM_INKLING2_MTP3_PREV_ACC_MIN`, default `0` = off; `2` = promote W=3 -> W=4 only after `acc >= 2`).
+    var mtpPrevLinDsparkAccByID: [CBv2RequestID: Int] = [:]
 
     func flushPendingMTPPostFinalize() {
         guard let work = pendingMTPPostFinalize else { return }
@@ -1826,6 +1832,8 @@ public final class EngineLoopV2: @unchecked Sendable {
 
     private func completeStop() {
         mtp?.removeAllRequestState()
+        mtpEMAStateByID.removeAll(keepingCapacity: false)
+        mtpPrevLinDsparkAccByID.removeAll(keepingCapacity: false)
         logitDiagnostic = nil
         attentionMetadata?.discardPendingForward()
         attentionMetadata = nil
@@ -6082,6 +6090,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         // error-finishes immediately instead of requeueing (PR#62 review).
         capacityRequeues.removeValue(forKey: id)
         stepScratchRequeues.removeValue(forKey: id)
+        mtpEMAStateByID.removeValue(forKey: id)
+        mtpPrevLinDsparkAccByID.removeValue(forKey: id)
         nativeSegmentReleaseWaiters.removeValue(forKey: id)
         nativeSegmentReleaseRanFor.remove(id)
         if nativeSegmentReleaseWaiters.isEmpty { nativeSegmentReleaseRequested = false }
