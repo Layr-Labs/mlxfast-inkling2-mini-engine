@@ -486,6 +486,10 @@ public protocol CBv2MTPBatchedBlockDrafter: CBv2MTPRequestStatefulDrafter {
     ) -> MLXArray
 }
 
+public enum CBv2MTPPostVerifyEvaluation {
+    @TaskLocal public static var deferNeural = false
+}
+
 /// Optional post-verify device-outcome speculation for request-stateful drafters.
 /// Right after a round's verify graph is submitted, the drafter can enqueue the
 /// next round's draft directly behind the verify on the GPU using device-computed
@@ -510,9 +514,16 @@ public protocol CBv2MTPPostVerifySpeculating: CBv2MTPRequestStatefulDrafter {
     /// True when a confirmed zero-copy speculation already covers `depth` and was
     /// already submitted via `asyncEval`, so `draftBlock` introduces no new lazy ops.
     func hasConfirmedSpeculation(requestState: any CBv2MTPRequestState, depth: Int) -> Bool
+    func deferredSpeculationRoots(
+        requestState: any CBv2MTPRequestState, shouldSubmit: () -> Bool
+    ) -> [MLXArray]
 }
 
 extension CBv2MTPPostVerifySpeculating {
+    public func deferredSpeculationRoots(
+        requestState: any CBv2MTPRequestState, shouldSubmit: () -> Bool
+    ) -> [MLXArray] { [] }
+
     public func hasConfirmedSpeculation(
         requestState: any CBv2MTPRequestState, depth: Int
     ) -> Bool { false }

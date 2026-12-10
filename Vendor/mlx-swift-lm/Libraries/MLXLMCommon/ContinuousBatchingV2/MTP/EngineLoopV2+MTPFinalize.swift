@@ -445,6 +445,11 @@ extension EngineLoopV2 {
                             speculator.confirmSpeculation(
                                 acceptedDrafts: accepted, carryTokenIsTarget: true,
                                 requestState: state)
+                            mtpResumeDeferredDraft(
+                                state, driver: mtp, requestID: id,
+                                history: rec.tokens + (0 ..< confirmed).map { index in
+                                    Int(host[k + ((siblingBranch2 && index == 1) ? 2 : index)])
+                                }, remaining: nextRemaining, depth: k)
                             speculationConfirmed = true
                         } else {
                             speculator.dropSpeculation(requestState: state)
@@ -918,6 +923,10 @@ extension EngineLoopV2 {
                             speculator.confirmSpeculation(
                                 acceptedDrafts: acc, carryTokenIsTarget: true,
                                 requestState: row.state)
+                            mtpResumeDeferredDraft(
+                                row.state, driver: mtp, requestID: row.id,
+                                history: outcome.rec.tokens + outcome.committed.prefix(emittedCount),
+                                remaining: row.remaining, depth: k)
                         } else {
                             speculator.dropSpeculation(requestState: row.state)
                         }
@@ -1334,6 +1343,11 @@ extension EngineLoopV2 {
                     needsHistoryTransition: mtp.tracksPersistentHistory,
                     tokensCount: rec.tokens.count,
                     kvOffset: rec.numComputedTokens)
+                if !speculationHandledEarly {
+                    mtpResumeDeferredDraft(
+                        outcome.metadata.assistantState, driver: mtp, requestID: id, history: rec.tokens,
+                        remaining: rec.request.maxTokens - rec.generatedTokenCount, depth: k)
+                }
             }
         }
 
@@ -1358,6 +1372,40 @@ extension EngineLoopV2 {
         return false
     }
 
+    private static let deferNeuralForLookup =
+        ProcessInfo.processInfo.environment["DARKBLOOM_MTP_DEFER_NEURAL_LOOKUP"] != "0"
+
+    private func mtpResumeDeferredDraft(
+        _ state: (any CBv2MTPRequestState)?, driver mtp: CBv2MTPRoundDriver,
+        requestID: CBv2RequestID, history: @autoclosure () -> [Int], remaining: Int, depth: Int
+    ) {
+        guard let state, let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating else { return }
+        let roots = speculator.deferredSpeculationRoots(requestState: state) {
+            guard remaining >= depth else { return false }
+            let tokens = history()
+            guard let carry = tokens.last else { return true }
+            if let proposal = Self.mtpPromptLookup(
+                tokens, carry: carry, minK: depth, maxK: depth, requestID: requestID.raw)
+            {
+                mtp.storePlannedLookup(
+                    id: requestID, tokensCount: tokens.count, carryToken: carry, proposal: proposal)
+                return false
+            }
+            return true
+        }
+        guard !roots.isEmpty else { return }
+        do {
+            try withSpeculativeCommandBuffers {
+                try withError { fault in
+                    asyncEval(roots)
+                    try fault.check()
+                }
+            }
+        } catch {
+            speculator.dropSpeculation(requestState: state)
+        }
+    }
+
     func mtpSpeculateAfterVerify(
         _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver
     ) {
@@ -1378,13 +1426,24 @@ extension EngineLoopV2 {
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
         let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
         guard nextDraftDepth > 0 else { return }
-        let roots = speculator.speculateNextRound(
-            targetTokens: targetTokens,
-            targetHidden: verify.lastHidden,
-            draftTokens: draftTokens,
-            depth: k,
-            draftDepth: nextDraftDepth,
-            requestState: state)
+        let deferNeural: Bool
+        if Self.deferNeuralForLookup, k == 2, nextDraftDepth == 2,
+            Self.mtpPromptLookupEnabled, Self.mtpLookupSkipDSparkEnabled,
+            Self.mtpLookupMinN >= 4, Self.mtpLookupExtendK == 0,
+            let rec = scheduler.record(for: verify.rows[0].id), let carry = rec.tokens.last
+        {
+            // A two-draft round advances at most three tokens. A future four-token suffix
+            // therefore still contains this carry and needs a prior occurrence to trigger lookup.
+            deferNeural = rec.request.maxTokens - rec.generatedTokenCount <= 2
+                || rec.tokens.dropLast().contains(carry)
+        } else {
+            deferNeural = false
+        }
+        let roots = CBv2MTPPostVerifyEvaluation.$deferNeural.withValue(deferNeural) {
+            speculator.speculateNextRound(
+                targetTokens: targetTokens, targetHidden: verify.lastHidden,
+                draftTokens: draftTokens, depth: k, draftDepth: nextDraftDepth, requestState: state)
+        }
         guard !roots.isEmpty else { return }
         do {
             try withSpeculativeCommandBuffers {

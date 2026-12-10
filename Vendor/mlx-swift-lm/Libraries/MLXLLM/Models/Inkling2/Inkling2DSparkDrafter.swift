@@ -600,6 +600,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let projectedKV: [(keys: MLXArray, values: MLXArray)]?
             let nextContiguousKeys: [MLXArray]?
             let nextContiguousValues: [MLXArray]?
+            var deferredNeural = false
             var confirmedAccepted: Int? = nil
         }
         var paged: PagedState?
@@ -1428,7 +1429,9 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
-                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs,
+                    deferredNeural: CBv2MTPPostVerifyEvaluation.deferNeural)
+                if CBv2MTPPostVerifyEvaluation.deferNeural { return fused.metas }
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
@@ -1539,12 +1542,24 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         s.siblingFlag = nil
     }
 
+    public func deferredSpeculationRoots(
+        requestState: any CBv2MTPRequestState, shouldSubmit: () -> Bool
+    ) -> [MLXArray] {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            var spec = s.speculation, spec.deferredNeural, spec.confirmedAccepted != nil,
+            shouldSubmit()
+        else { return [] }
+        spec.deferredNeural = false
+        s.speculation = spec
+        return [spec.ids] + [spec.rowCount, spec.siblingFlag].compactMap { $0 }
+    }
+
     public func hasConfirmedSpeculation(
         requestState: any CBv2MTPRequestState, depth: Int
     ) -> Bool {
         guard !benchmarkNullDrafts,
             let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
-            let spec = s.speculation, let accepted = spec.confirmedAccepted,
+            let spec = s.speculation, !spec.deferredNeural, let accepted = spec.confirmedAccepted,
             spec.blockDepth == depth, s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted,
             let contiguous = s.contiguous, contiguous.written == spec.startWritten,
