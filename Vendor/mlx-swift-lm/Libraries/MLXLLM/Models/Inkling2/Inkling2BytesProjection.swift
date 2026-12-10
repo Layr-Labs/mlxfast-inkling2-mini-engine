@@ -1362,7 +1362,8 @@ const uint sh = (fm & 1u) ? 16u : 0u;
 const uint sub = fn >> 1, xoff = (fm >> 1) * 8u;
 const uint wrow0 = uint(col + nb0) + fm;
 const int srcId = sources[seg];
-const device T* xsel = srcId == 0 ? x0 : srcId == 1 ? x1 : x2;
+const device T* xsel = FLAT_PAIRS ? x0 + size_t(srcId) * 4u * uint(K)
+    : (srcId == 0 ? x0 : srcId == 1 ? x1 : x2);
 const device T* xP = xsel + min(sub, uint(lr - 1)) * uint(K) + xoff + uint(ks) * 32u;
 const uint baseLane = lane & ~9u;
 const uint src01 = uint(bytes_shuf_lane(baseLane, min(int(fn), lr - 1)))
@@ -2286,6 +2287,65 @@ public enum Inkling2BytesProjection {
         Memory.clearCache()
     }
 
+    private static let flatProjectionPairs = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FLAT_PROJECTION_PAIRS"] != "0"
+
+    private static func preparePreProduct(
+        segments: [Inkling2Kernels.Segment], sizes: [Int], k: Int, sk: Int, rows: Int, total: Int,
+        base: Int, tiles: Int, outType: DType, shuf: Bool, paired: Bool, flatPairs: Bool
+    ) -> MLXFast.MLXFastKernel.Launch {
+        var template: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
+            ("NSEG", segments.count), ("NTOT", total), ("BASE", base),
+            ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs),
+        ]
+        for i in 0 ..< 8 {
+            template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
+            template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
+        }
+        return Inkling2BytesRows.segmentedPreKernel.prepare(
+            template: template, grid: (tiles * 32 * sk, 1, 1),
+            threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]],
+            outputDTypes: [outType])
+    }
+
+    /// Owned by one prepared segment specification, whose weight objects, input map and shape are fixed.
+    final class PairedProjectionPlan: @unchecked Sendable {
+        private struct Binding {
+            let launch: MLXFast.MLXFastKernel.Launch
+            let bankInputs: [MLXArray]
+        }
+
+        private let lock = NSLock()
+        private var binding: Binding?
+
+        func product(_ pairs: MLXArray, spec: Inkling2Kernels.PreparedSegments, planes: Int) -> MLXArray? {
+            guard flatProjectionPairs, projectionPairsEnabled, Inkling2Kernels.narrowOperands,
+                spec.weightType == .bfloat16, spec.total >= 4096, spec.total * spec.k >= minimumSegmentedElements,
+                maxRows >= 3, pairs.dtype == .bfloat16, pairs.ndim == 3,
+                pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
+            else { return nil }
+            let bound: Binding? = lock.withLock {
+                if let binding { return binding }
+                guard spec.segments.allSatisfy({ (0 ..< planes).contains($0.input) }) else { return nil }
+                let ids = spec.segments.map { ObjectIdentifier($0.weight) }
+                guard let bank = Inkling2BytesProjection.lock.withLock({ banks[ids]?.1 }),
+                    bank.preTileSK == spec.sk, bank.preTileSizes == spec.sizes,
+                    let tile = bank.packedPreTile, let mask = bank.preEscMask
+                else { return nil }
+                let result = Binding(
+                    launch: preparePreProduct(
+                        segments: spec.segments, sizes: spec.sizes, k: spec.k, sk: spec.sk,
+                        rows: 3, total: spec.total, base: bank.base, tiles: bank.preTileCount,
+                        outType: .bfloat16, shuf: true, paired: true, flatPairs: true),
+                    bankInputs: [tile, bank.escapes, bank.rowOffsets, mask])
+                binding = result
+                return result
+            }
+            guard let bound else { return nil }
+            return bound.launch([pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()])[0]
+        }
+    }
+
     /// Coded replacement for `Inkling2Kernels.segmentedProduct` (1 ... 8 BF16 rows, BF16 weights).
     /// Returns nil when off or not covered so the caller falls back to the raw kernel.
     static func segmentedProduct(
@@ -2366,7 +2426,7 @@ public enum Inkling2BytesProjection {
                 var template: [(String, any KernelTemplateArg)] = [
                     ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
                     ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-                    ("SHUF", shuf), ("PAIRED_X", paired),
+                    ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", false),
                 ]
                 for i in 0 ..< 8 {
                     template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -2519,10 +2579,11 @@ public enum Inkling2BytesProjection {
         referenceRounding: Bool,
         allowLiveRowsSkip: Bool = true,
         forceNR: Int? = nil,
-        pregated: Bool = false
+        pregated: Bool = false,
+        prevalidatedBank: Inkling2BytesRows? = nil
     ) -> (residual: MLXArray, convState: MLXArray)? {
         guard attended.ndim == 2, attended.dtype == .bfloat16,
-            let bank = oProjPostAttnConvBank(
+            let bank = prevalidatedBank ?? oProjPostAttnConvBank(
                 rows: attended.dim(0), k: attended.dim(1), products: products, offset: offset,
                 weight: weight, convState: convState, convWeight: convWeight, hidden: hidden,
                 tokens: tokens)
