@@ -67,14 +67,14 @@ public enum Inkling2Kernels {
     /// wait on DRAM latency), else `prefetchLarge` (default 2: 1-ahead double
     /// buffer at <= 39 GPRs). Bits never change (same MMAs, same order).
     /// `DARKBLOOM_INKLING2_PREFETCH`: small (default) | none | all.
-    /// `DARKBLOOM_INKLING2_PREFETCH_LARGE`: 1, 2 (default) or 4.
+    /// `DARKBLOOM_INKLING2_PREFETCH_LARGE`: 1, 2 or 4 (default 4).
     static let prefetchPolicy: String =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH"] ?? "small"
     static let prefetchThreadgroups =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_TG"] ?? "") ?? 128
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_TG"] ?? "") ?? 256
     static let prefetchLarge: Int = {
         let v =
-            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_LARGE"] ?? "") ?? 2
+            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_LARGE"] ?? "") ?? 4
         return [1, 2, 4].contains(v) ? v : 2
     }()
     /// Largest MMA row block (8-column tiles) a launch over `rows` input rows
