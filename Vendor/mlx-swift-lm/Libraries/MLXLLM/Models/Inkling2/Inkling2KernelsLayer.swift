@@ -3504,6 +3504,28 @@ extension Inkling2Kernels {
         }([partial[0], partial[1], norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps)])[0]
     }
 
+    // Keep the dynamic live-row load in the kernel to avoid thread-invariant spills.
+    static let liveRowsLoadHeader = """
+        inline int ink2_load_live_rows(const volatile constant int* rows) { return rows[0]; }
+        inline int ink2_load_live_rows(const volatile device int* rows) { return rows[0]; }
+        """
+
+    private static let tokensParamsOne =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TOKENS_PARAMS_ONE"] != "0"
+
+    private static let tokensParamsSibLaunch = MLXFast.metalKernel(
+        name: "inkling2_tokens_params_sib",
+        inputNames: ["sib"],
+        outputNames: ["out"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            // Keep the flag load in the lane that uses it.
+            if (i == 1u) out[i] = static_cast<float>(((const volatile constant int*)sib)[0]);
+            else if (i < 8u) out[i] = i == 0u ? 3.0f : 0.0f;
+            """).prepare(
+                grid: (32, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[8]], outputDTypes: [.float32])
+
     struct StepContext {
         let launchCache: LocalLaunchCache
         let positionsInt32, tokensParams, dummyT: MLXArray
@@ -3520,11 +3542,15 @@ extension Inkling2Kernels {
             self.launchCache = LocalLaunchCache.current
             self.positionsInt32 = pos.dtype == .int32 ? pos : pos.asType(.int32)
             if b == 1, l == 3, let sib = Inkling2SiblingVerify.current {
-                self.tokensParams = concatenated([
-                    MLXArray([Float(l)]),
-                    sib.asType(.float32).reshaped(1),
-                    MLXArray.zeros([6], dtype: .float32),
-                ], axis: 0)
+                if Inkling2Kernels.tokensParamsOne, sib.ndim == 1, sib.size == 1, sib.dtype == .int32 {
+                    self.tokensParams = Inkling2Kernels.tokensParamsSibLaunch([sib])[0]
+                } else {
+                    self.tokensParams = concatenated([
+                        MLXArray([Float(l)]),
+                        sib.asType(.float32).reshaped(1),
+                        MLXArray.zeros([6], dtype: .float32),
+                    ], axis: 0)
+                }
             } else {
                 self.tokensParams = Inkling2Kernels.layerConstants.tokenCount(l)
             }
@@ -3551,17 +3577,7 @@ extension Inkling2Kernels {
             pa: MLXArray, pm: MLXArray, r: MLXArray, aq: MLXArray?, mq: MLXArray,
             kc: MLXArray, vc: MLXArray, qf: MLXArray?, mf: MLXArray?
         )
-        private let slcLock = NSLock()
-        private var cachedQkvPreTile: MLXArray?
-
-        func qkvPreTileForTouch() -> MLXArray? {
-            if let hit = slcLock.withLock({ cachedQkvPreTile }) { return hit }
-            guard let segs = projShared?.segments,
-                let hit = Inkling2BytesProjection.cachedPreTile(segs.map(\.weight))
-            else { return nil }
-            slcLock.withLock { cachedQkvPreTile = hit }
-            return hit
-        }
+        let pairedShared, pairedDistinct: Inkling2BytesProjection.PairedProjectionPlan?
 
         init?(_ layer: Inkling2DecoderLayer, dtype: DType, hidden h: Int) {
             let a = layer.attention, isFull = layer.isFull
@@ -3637,6 +3653,8 @@ extension Inkling2Kernels {
             }
             self.projShared = PreparedSegments(mkSegs(false), k: h, dtype: dtype)
             self.projDistinct = PreparedSegments(mkSegs(true), k: h, dtype: dtype)
+            self.pairedShared = Inkling2BytesProjection.PairedProjectionPlan(spec: projShared, planes: 1)
+            self.pairedDistinct = Inkling2BytesProjection.PairedProjectionPlan(spec: projDistinct, planes: 3)
             self.woSpec = PreparedSegments([Segment(input: 0, weight: wo)], k: a.heads * a.headDim, dtype: dtype)
             let ro = wq.dim(0), so = ro + wr.dim(0), go = so + wsink.dim(0), ko = go + wgate.dim(0)
             let kdo = ko + wk.dim(0), vo = dyn == nil ? kdo : kdo + dyn!.0.dim(0), vdo = vo + wv.dim(0)
@@ -3772,19 +3790,21 @@ extension Inkling2Kernels {
                     prepared: $0, dtype: dtype, outType: dtype, epsParams: prep.epsParams, launchCache: lc)
             }
         }
+        let qkvTouch = qkvSlcOrderDep.map { (bytes: qkvSlcBytes, orderDep: $0) }
+        let pairedPlan = distinct ? prep.pairedDistinct : prep.pairedShared
         let products: MLXArray
         if let transformed { products = transformed }
-        else {
+        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, touch: qkvTouch) {
+            products = paired
+        } else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed
             let inputs = distinct ? [plane(viaScale, 0), plane(viaScale, 1), plane(viaScale, 2)] : [plane(viaScale, 0)]
             guard let projSpec else { preconditionFailure("Inkling2 fused layer: projection shapes changed after the check") }
-            let qkvSlcDep: MLXArray? = (qkvSlcBytes > 0)
-                ? qkvSlcOrderDep.flatMap { dep in
-                    prep.qkvPreTileForTouch().flatMap {
-                        Inkling2BytesProjection.slcTouch($0, byteCount: qkvSlcBytes, orderDep: dep)
-                    }
+            let qkvSlcDep = qkvTouch.flatMap { touch in
+                Inkling2BytesProjection.cachedPreTile(projSpec.segments.map(\.weight)).flatMap {
+                    Inkling2BytesProjection.slcTouch($0, byteCount: touch.bytes, orderDep: touch.orderDep)
                 }
-                : nil
+            }
             products = segmentedProduct(inputs, prepared: projSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc, projectionPairs: projectionPairs, slcDep: qkvSlcDep)
         }
         let ntot = prep.ntot, engine = step.engine, capture = step.capture, convKernel = prep.convKernel

@@ -5,8 +5,106 @@
 //     mode 4 (K=2304): [E, N/4, 32] uint32 (32 B/row, 2 cache lines/warp, per-row base in bits 27..30).
 //     mode 5 (K=1152): [E, N/4, 32] uint16 (16 B/row, 1 cache line/warp, per-row base in bits 12..15 of sub 4,5).
 // All codecs are 100% lossless, GPU bit-exact verified (mismatches == 0), with sentinel raw fallback.
+import Cmlx
 import Foundation
 import MLX
+
+enum Inkling2ExpertWeightTiles {
+    static let downEnabled = enabled("DOWN", default: true)
+    static let upEnabled = enabled("UP", default: false)
+
+    private static func enabled(_ projection: String, default fallback: Bool) -> Bool {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_WTILE_" + projection]?.lowercased()
+        if fallback { return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true }
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }
+
+    private struct Entry {
+        weak var owner: MLXArray?
+        let source: MLXArray  // Retains the descriptor while its identity is a cache key.
+        let packed: MLXArray
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [UInt: Entry] = [:]
+
+    private static func identity(_ weight: MLXArray) -> UInt? {
+        var id: UInt = 0
+        var cacheable = false
+        guard _mlx_array_constant_cache_identity(&id, &cacheable, weight.ctx) == 0, cacheable
+        else { return nil }
+        return id
+    }
+
+    static func lookup(_ weight: MLXArray) -> MLXArray? {
+        guard let id = identity(weight) else { return nil }
+        return lock.withLock { entries[id]?.packed }
+    }
+
+    @discardableResult
+    static func warm(_ weight: MLXArray) -> MLXArray? {
+        guard Device.defaultDevice().deviceType == .gpu, weight.dtype == .uint32,
+            weight.ndim == 3, weight.dim(0) > 0, weight.dim(1) > 0, weight.dim(1) % 4 == 0,
+            weight.dim(2) > 0, weight.dim(2) % 4 == 0, weight.size / 4 <= Int(Int32.max)
+        else { return nil }
+
+        // Module.update can replace the descriptor of the same Swift parameter wrapper.
+        let source = weight.sharingArray()
+        guard let id = identity(source) else { return nil }
+        return lock.withLock {
+            entries = entries.filter { key, entry in
+                entry.owner != nil && (entry.owner !== weight || key == id)
+            }
+            if let hit = entries[id] { return hit.packed }
+
+            let template: [(String, any KernelTemplateArg)] = [
+                ("SB", source.dim(2) / 4), ("COUNT", source.size / 4),
+            ]
+            let grid = (source.size / 4, 1, 1)
+            let packed = packKernel(
+                [source], template: template, grid: grid, threadGroup: (256, 1, 1),
+                outputShapes: [source.shape], outputDTypes: [.uint32])[0]
+            let errors = verifyKernel(
+                [source, packed], template: template, grid: grid, threadGroup: (256, 1, 1),
+                outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+            guard errors.item(UInt32.self) == 0 else { return nil }
+            entries[id] = Entry(owner: weight, source: source, packed: packed)
+            return packed
+        }
+    }
+
+    // A tile stores four rows, in 8-vector groups followed by a compact tail.
+    private static let packKernel = MLXFast.metalKernel(
+        name: "inkling2_expert_wtile_pack", inputNames: ["raw"], outputNames: ["packed"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= COUNT) return;
+            constexpr uint FULL = SB / 8 * 32;
+            const uint tile = i / (4 * SB), offset = i % (4 * SB);
+            uint row = (offset % 32) / 8;
+            uint s = (offset / 32) * 8 + offset % 8;
+            if constexpr (SB % 8 != 0) {
+                if (offset >= FULL) {
+                    row = (offset - FULL) / (SB % 8);
+                    s = SB / 8 * 8 + (offset - FULL) % (SB % 8);
+                }
+            }
+            ((device uint4*)packed)[i] = ((const device uint4*)raw)[(tile * 4 + row) * SB + s];
+            """)
+
+    private static let verifyKernel = MLXFast.metalKernel(
+        name: "inkling2_expert_wtile_verify", inputNames: ["raw", "packed"], outputNames: ["errors"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i >= COUNT) return;
+            const uint row = i / SB, s = i % SB;
+            const uint step = s / 8, width = min(8u, uint(SB) - step * 8);
+            const uint offset = (row / 4) * (4 * SB) + step * 32 + (row % 4) * width + s % 8;
+            if (any(((const device uint4*)raw)[i] != ((const device uint4*)packed)[offset])) {
+                atomic_fetch_or_explicit((device atomic_uint*)errors, 1u, memory_order_relaxed);
+            }
+            """)
+}
 
 final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
     let experts: Int
@@ -43,11 +141,19 @@ enum Inkling2NVFP4Scales5 {
     }()
 
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var banks: [ObjectIdentifier: (MLXArray, Inkling2NVFP4Scales5Bank?)] = [:]
+    nonisolated(unsafe) private static var banks: [UInt: (MLXArray, Inkling2NVFP4Scales5Bank?)] = [:]
+
+    private static func scaleIdentity(_ scales: MLXArray) -> UInt? {
+        var id: UInt = 0
+        var cacheable = false
+        guard _mlx_array_constant_cache_identity(&id, &cacheable, scales.ctx) == 0, cacheable else {
+            return nil
+        }
+        return id
+    }
 
     static func lookup(_ scales: MLXArray) -> Inkling2NVFP4Scales5Bank? {
-        guard enabled || mxSc3Enabled else { return nil }
-        let id = ObjectIdentifier(scales)
+        guard enabled || mxSc3Enabled, let id = scaleIdentity(scales) else { return nil }
         guard let bank = lock.withLock({ banks[id]?.1 }) else { return nil }
         return (bank.mode >= 4 ? mxSc3Enabled : enabled) ? bank : nil
     }
@@ -87,10 +193,11 @@ enum Inkling2NVFP4Scales5 {
         scales sc: MLXArray, k: Int, format: Inkling2ExpertFormat = .nvfp4
     ) -> Inkling2NVFP4Scales5Bank? {
         guard (format == .mxfp8 ? mxSc3Enabled : enabled) else { return nil }
-        let id = ObjectIdentifier(sc)
+        let snapshot = sc.sharingArray()
+        guard let id = scaleIdentity(snapshot) else { return nil }
         if let hit = lock.withLock({ banks[id] }) { return hit.1 }
-        let built = encodeAndVerify(sc, k: k, format: format)
-        lock.withLock { if banks[id] == nil { banks[id] = (sc, built) } }
+        let built = encodeAndVerify(snapshot, k: k, format: format)
+        lock.withLock { if banks[id] == nil { banks[id] = (snapshot, built) } }
         return built
     }
 
@@ -101,13 +208,18 @@ enum Inkling2NVFP4Scales5 {
         var builtCount = 0
         var totalRaw = 0
         var totalPack = 0
+        let tileUp = Inkling2ExpertWeightTiles.upEnabled
+        let tileDown = Inkling2ExpertWeightTiles.downEnabled
         for (li, layer) in model.model.layers.enumerated() {
             for (bi, bank) in [layer.mlp.experts.gateUp, layer.mlp.experts.down].enumerated() {
                 guard let q = bank as? Inkling2QuantizedExpertBank,
                     (q.format == .nvfp4 && enabled) || (q.format == .mxfp8 && mxSc3Enabled)
                 else { continue }
-                let sc = q.scales
-                let id = ObjectIdentifier(sc)
+                if q.format == .nvfp4, bi == 0 ? tileUp : tileDown {
+                    Inkling2ExpertWeightTiles.warm(q.weight)
+                }
+                let sc = q.scales.sharingArray()
+                guard let id = scaleIdentity(sc) else { continue }
                 if lock.withLock({ banks[id] != nil }) { continue }
                 let built = encodeAndVerify(sc, k: q.inputDimensions, format: q.format)
                 lock.withLock {
@@ -128,6 +240,9 @@ enum Inkling2NVFP4Scales5 {
                     let msg = "[ExpertSc] L\(li) \(name) FAILED\n"
                     FileHandle.standardError.write(Data(msg.utf8))
                 }
+            }
+            if li % 4 == 3, tileUp || tileDown {
+                Memory.clearCache()
             }
         }
         Memory.clearCache()
