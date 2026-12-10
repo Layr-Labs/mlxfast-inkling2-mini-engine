@@ -70,6 +70,7 @@ enum Inkling2PrefillGEMM {
 
     private struct FastLaunchKey: Hashable {
         let config: FastConfig; let m: Int; let n: Int; let k: Int; let swiz: Int; let dtype: DType
+        var packed = false
     }
 
     private final class FastLaunchCache: @unchecked Sendable {
@@ -86,7 +87,10 @@ enum Inkling2PrefillGEMM {
 
     private static let fastLaunches = FastLaunchCache()
 
-    private static func runFast(_ xFlat: MLXArray, weight w: MLXArray, config: FastConfig) -> MLXArray {
+    /// `packed`: `w` is the fragment-major copy from `packWeightFragments` (same [N, K] shape).
+    private static func runFast(
+        _ xFlat: MLXArray, weight w: MLXArray, config: FastConfig, packed: Bool = false
+    ) -> MLXArray {
         let m = xFlat.dim(0), k = xFlat.dim(1), n = w.dim(0)
         let tilesM = (m + config.bm - 1) / config.bm, tilesN = (n + config.bn - 1) / config.bn
         let swiz: Int
@@ -98,11 +102,12 @@ enum Inkling2PrefillGEMM {
             swiz = 0
         }
         let launch = fastLaunches.launch(
-            FastLaunchKey(config: config, m: m, n: n, k: k, swiz: swiz, dtype: xFlat.dtype)
+            FastLaunchKey(
+                config: config, m: m, n: n, k: k, swiz: swiz, dtype: xFlat.dtype, packed: packed)
         ) {
             let span = 1 << swiz
             let gx = (tilesN * span) * config.threads, gy = (tilesM + span - 1) / span
-            return ppFastKernel.prepare(
+            return (packed ? ppPackedKernel : ppFastKernel).prepare(
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
                     ("WM", config.wm), ("WN", config.wn),
@@ -163,6 +168,77 @@ enum Inkling2PrefillGEMM {
 
     private static let fastResolver = FastResolver()
 
+    // MARK: - Fragment-major weight packing (load time, bit-preserving)
+
+    static let packedWeightsEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM_PACKB")
+
+    /// Natural (fm * 4 + q) index of the B fragment owned by each simdgroup lane (`dg::coord`).
+    private static let laneFragmentOrder: [Int32] = (0 ..< 32).map { lane in
+        let qid = lane >> 2
+        let fm = (qid & 4) | ((lane >> 1) & 3)
+        let q = (qid & 2) | (lane & 1)
+        return Int32(fm * 4 + q)
+    }
+
+    /// Pure permutation of `w` [N, K] (N % 32 == 0, K % 16 == 0): element (t*32 + h*16 + i*8 + fm,
+    /// s*16 + q*4 + j) moves to [t][s][h][lane(fm, q)][i*4 + j]. No arithmetic touches a value.
+    static func packWeightFragments(_ w: MLXArray) -> MLXArray {
+        let n = w.dim(0), k = w.dim(1)
+        precondition(w.ndim == 2 && n % 32 == 0 && k % 16 == 0)
+        // [t, h, i, fm, s, q, j] -> [t, s, h, fm, q, i, j]
+        let natural = w.reshaped([n / 32, 2, 2, 8, k / 16, 4, 4])
+            .transposed(0, 4, 1, 3, 5, 2, 6)
+            .reshaped([n / 32, k / 16, 2, 32, 8])
+        let order = MLXArray(laneFragmentOrder, [32])
+        return take(natural, order, axis: 3).reshaped(n, k)
+    }
+
+    /// Packed copies of prepared projection weights, keyed by array identity. Filled only at
+    /// load (`warmFast`) after a bit-exact check against the unpacked kernel; a replaced weight
+    /// is a new array object, so it misses and runs the unpacked kernel (never packs lazily).
+    private final class PackedWeightCache: @unchecked Sendable {
+        private struct Entry { let source: MLXArray; let packed: MLXArray }
+        private let lock = NSLock()
+        private var entries: [ObjectIdentifier: Entry] = [:]
+
+        func lookup(_ w: MLXArray) -> MLXArray? {
+            lock.withLock {
+                guard let hit = entries[ObjectIdentifier(w)], hit.source === w else { return nil }
+                return hit.packed
+            }
+        }
+
+        func prepare(_ w: MLXArray, config: FastConfig) {
+            guard lookup(w) == nil else { return }
+            let n = w.dim(0), k = w.dim(1)
+            guard n % 32 == 0, k % config.bk == 0 else { return }
+            let packed = Inkling2PrefillGEMM.packWeightFragments(w)
+            eval(packed)
+            // Aligned and ragged row counts; both must match the unpacked kernel bit for bit.
+            var exact = true
+            for m in [512, 200] {
+                let xSynth = sin((MLXArray(0 ..< (m * k)).asType(.float32) * Float(0.0013)) + Float(0.3))
+                    .asType(w.dtype).reshaped(m, k)
+                let ref = Inkling2PrefillGEMM.runFast(xSynth, weight: w, config: config)
+                let out = Inkling2PrefillGEMM.runFast(xSynth, weight: packed, config: config, packed: true)
+                eval(ref, out)
+                exact = exact
+                    && (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
+            }
+            if Inkling2PrefillGEMM.logEnabled || !exact {
+                fputs("[prefill-gemm] packb \(n)x\(k) parity=\(exact ? "ok" : "fallback")\n", stderr)
+            }
+            Memory.clearCache()
+            guard exact else { return }
+            lock.withLock {
+                if entries.count >= 1024 { entries.removeAll() }
+                entries[ObjectIdentifier(w)] = Entry(source: w, packed: packed)
+            }
+        }
+    }
+
+    private static let packedWeights = PackedWeightCache()
+
     private static func matchesRegularNAX(rows: Int, n: Int, k: Int) -> Bool {
         let maxMN = max(rows, n)
         return k >= 32 && k % 32 == 0 && k <= (1 << 24) && rows > 64 && n > 64 && n <= 16384
@@ -173,7 +249,8 @@ enum Inkling2PrefillGEMM {
     static func warmFast(weight w: MLXArray) {
         guard fastActive, w.ndim == 2, w.dtype == .bfloat16 || w.dtype == .float16 else { return }
         guard matchesRegularNAX(rows: 512, n: w.dim(0), k: w.dim(1)) else { return }
-        _ = fastResolver.resolve(m: 512, weight: w, dtype: w.dtype)
+        let config = fastResolver.resolve(m: 512, weight: w, dtype: w.dtype)
+        if packedWeightsEnabled, let config { packedWeights.prepare(w, config: config) }
     }
 
     static func fastMatmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray? {
@@ -185,6 +262,10 @@ enum Inkling2PrefillGEMM {
         if matchesRegularNAX(rows: rows, n: n, k: k),
             let config = fastResolver.resolve(m: rows, weight: w, dtype: x.dtype)
         {
+            if packedWeightsEnabled, let packed = packedWeights.lookup(w) {
+                return runFast(x.reshaped(rows, k), weight: packed, config: config, packed: true)
+                    .reshaped(Array(shape.dropLast()) + [n])
+            }
             return runFast(x.reshaped(rows, k), weight: w, config: config)
                 .reshaped(Array(shape.dropLast()) + [n])
         }
@@ -400,6 +481,58 @@ dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
 """#,
         header: header, ensureRowContiguous: true)
 
+    /// `ppFastKernel` with B read from the fragment-major packing (`packWeightFragments`):
+    /// per 32-row N tile and 16-wide K step, 1,024 B stored as [half 2][lane 32][8 elements],
+    /// so each lane's two B fragments are two contiguous 16 B loads instead of four strided
+    /// 8 B loads. Same fragment values, MMA shape, K order and FP32 accumulation: same bits.
+    /// Requires N % 32 == 0 (every live simdgroup owns a full 32-row tile).
+    private static let ppPackedKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_pp_packb",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * (WM * 32) + (int(sg) / WN) * 32, c0 = tx * (WN * 32) + (int(sg) % WN) * 32;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+const device T* bp = w + size_t(c0) * K + lane * 8;
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+dg::load_packed(b0_0, b0_1, bp);
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < K - 32; k0 += 32) {
+    dg::load_packed(b1_0, b1_1, bp + 512);
+    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+    dg::load_frag(a0, ap + 16, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+    dg::load_frag(a1, ap + 16, ao2, ao3);
+    ap += 32; bp += 1024;
+    dg::load_packed(b0_0, b0_1, bp);
+    dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+    dg::load_frag(a0, ap, ao0, ao1);
+    dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+    dg::load_frag(a1, ap, ao2, ao3);
+}
+dg::load_packed(b1_0, b1_1, bp + 512);
+dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+dg::load_frag(a0, ap + 16, ao0, ao1);
+dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+dg::load_frag(a1, ap + 16, ao2, ao3);
+dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+dg::store_frag16x32<T, N, ALIGN_M, true>(y, M, r0, c0, fc, c00, c01);
+dg::store_frag16x32<T, N, ALIGN_M, true>(y, M, r0 + 16, c0, fc, c10, c11);
+"""#,
+        header: header, ensureRowContiguous: true)
+
     /// Ends with a newline: MLX appends the kernel signature right after it.
     static let header = #"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -424,6 +557,12 @@ inline void load_pair(
     const device T* base, int o0, int o1, int o2, int o3) {
     load_frag(out0, base, o0, o1);
     load_frag(out1, base, o2, o3);
+}
+// Fragment-major B: `base` = tile block + lane * 8; half 1 sits 256 elements later.
+template <typename T>
+inline void load_packed(thread vec<T, 8>& out0, thread vec<T, 8>& out1, const device T* base) {
+    out0 = *(const device vec<T, 8>*)(base);
+    out1 = *(const device vec<T, 8>*)(base + 256);
 }
 template <typename AT>
 inline void mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const vec<AT, 8>& a,

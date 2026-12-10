@@ -373,6 +373,10 @@ final class Inkling2Attention: Module {
             if let key = buffers.keyPadded ?? buffers.key {
                 Inkling2PrefillGEMM.warmFast(weight: key)
             }
+            // The value product reads its own buffer; warm it so it gets its packed copy too.
+            if let value = buffers.valuePadded ?? buffers.value {
+                Inkling2PrefillGEMM.warmFast(weight: value)
+            }
             Inkling2PrefillGEMM.warmFast(weight: outputProjection.weight)
         }
     }
