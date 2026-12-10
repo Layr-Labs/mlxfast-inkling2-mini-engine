@@ -1837,6 +1837,42 @@ for (int r = 0; r < ROWS; r++) {
         return v
     }()
 
+    /// `DARKBLOOM_INKLING2_MULTIROW_FUSED_ROUTER=0` keeps the per-row fused MLP+router kernels
+    /// (`grid.y = rows`, every row's threadgroups re-read the `[E, H]` router weight). Default on:
+    /// for `rows in 2...4` one launch of `E / OPG` threadgroups holds every live row in threadgroup
+    /// memory and reads each router weight row once (MMA column `c` = row `c`), 0-ULP vs per-row.
+    static let multiRowFusedRouterEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MULTIROW_FUSED_ROUTER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// Same-process A/B hooks for the multi-row fused router: on/off, outputs per threadgroup
+    /// (`16` default, `8`) and threads per threadgroup (`512` default, `256`, `1024`; raised to
+    /// `32 * OPG` so every split-K simdgroup exists). Invalid values fall back to the defaults.
+    @TaskLocal static var multiRowFusedRouterOverride: Bool? = nil
+    @TaskLocal static var multiRowFusedRouterOPGOverride: Int? = nil
+    @TaskLocal static var multiRowFusedRouterNTOverride: Int? = nil
+
+    /// `(opg, nt)` for a multi-row fused mix+router launch over `rows` rows and `s` residual states,
+    /// or nil for the per-row kernels. Empirical Cold-DRAM ABBA (`rows = 3`): `OPG = 16` matches
+    /// per-row total row-norms (`8 x 3 = 24`) while reading router weights once (`-67%` router
+    /// weight traffic), with `NT = 1024` (`VPASS = 1`) for `s <= 5` and `NT = 512` (`VPASS = 2`,
+    /// 100% active MMA simdgroups) for `s >= 6`.
+    static func multiRowFusedRouterConfig(rows: Int, states s: Int) -> (opg: Int, nt: Int)? {
+        guard (2 ... 4).contains(rows), multiRowFusedRouterOverride ?? multiRowFusedRouterEnabled
+        else { return nil }
+        let opg = multiRowFusedRouterOPGOverride.flatMap { $0 == 8 || $0 == 16 ? $0 : nil } ?? 16
+        let defaultNT = s >= 6 ? 512 : 1024
+        let nt = multiRowFusedRouterNTOverride.flatMap { [256, 512, 1024].contains($0) ? $0 : nil } ?? defaultNT
+        return (opg, max(nt, 32 * opg))
+    }
+
+    /// Launch-key tag for the fused MLP+router kernels: `0` per-row, else unique per `(OPG, NT)`.
+    static func multiRowFusedRouterKeyTag(_ m: (opg: Int, nt: Int)?) -> Int {
+        guard let m = m else { return 0 }
+        return 1 + 10 * m.nt + 100_000 * m.opg
+    }
+
     private static let fusedMlpRouterHeader =
         rowHeader + """
 
@@ -2023,6 +2059,115 @@ for (int r = 0; r < ROWS; r++) {
             items[row * 3 + 0] = -1; items[row * 3 + 1] = 0; items[row * 3 + 2] = 0;
         }
         """
+
+    /// Header of the multi-row fused router kernels: the per-row helpers plus the
+    /// two-column MMA step of `routerFusedMultiKernel` (`B[k][fn] = row fn`, `B[k][fn + 1] = row fn + 1`).
+    private static let fusedMlpRouterMultiHeader =
+        fusedMlpRouterHeader + """
+
+            inline ushort ink2_fr_shuf_lane(uint baseLane, int r) {
+                return ushort(baseLane | uint(r & 1) | (uint(r & 2) << 2));
+            }
+
+            template <typename T>
+            inline void ink2_fr_mma_2col(thread simdgroup_float8x8& acc, uint p, T u, T v) {
+                const vec<T, 2> q = as_type<vec<T, 2>>(p);
+                simdgroup_matrix<T, 8, 8> A, B;
+                A.thread_elements()[0] = q.x;
+                A.thread_elements()[1] = q.y;
+                B.thread_elements()[0] = u;
+                B.thread_elements()[1] = v;
+                simdgroup_multiply_accumulate(acc, A, B, acc);
+            }
+
+            template <typename T>
+            inline void ink2_fr_mma_4pairs_2col(thread simdgroup_float8x8& acc, uint4 cur, uint2 mu, uint2 mw) {
+                if constexpr (sizeof(T) == 2) {
+                    const vec<T, 4> ub = as_type<vec<T, 4>>(mu);
+                    const vec<T, 4> vb = as_type<vec<T, 4>>(mw);
+                    ink2_fr_mma_2col<T>(acc, cur.x, ub.x, vb.x);
+                    ink2_fr_mma_2col<T>(acc, cur.y, ub.y, vb.y);
+                    ink2_fr_mma_2col<T>(acc, cur.z, ub.z, vb.z);
+                    ink2_fr_mma_2col<T>(acc, cur.w, ub.w, vb.w);
+                }
+            }
+            """
+
+    /// Multi-row router tail (`ROWS = 2..4`, `grid.y = 1`): `xs` holds row `r` at `xs + r * H`.
+    /// Each split-K simdgroup streams its `8 x H` router weight slice once; lane `(fm, fn)` reads
+    /// row `fn / 2` at `k = fm` and `simd_shuffle` builds `B[k][c] = x_c[k]`, so MMA column `c`
+    /// accumulates exactly the per-row kernel's column-0 chain for row `c` (same A, same `k`
+    /// order, same `i` order). Partials sum over `s = 0..SK-1` per `(row, expert)` as before;
+    /// the arrival counter, top-K and plan are the per-row tail's with `totalTGs = G`.
+    private static let fusedRouterTailMultiRow: String = {
+        let marker = "device atomic_uint* both"
+        let parts = fusedRouterTail.components(separatedBy: marker)
+        precondition(parts.count == 2, "Inkling2 kernel source changed")
+        let epilogue = replacingOnce(
+            marker + parts[1], "const uint totalTGs = uint(G * lr);", "const uint totalTGs = uint(G);")
+        let mma = """
+            if (tid < E) {
+                atomic_store_explicit(&mlo[tid], 0u, memory_order_relaxed);
+                if constexpr (PAIRS > 32) atomic_store_explicit(&mhi[tid], 0u, memory_order_relaxed);
+            }
+            const bool isMMA = (sgi < NG * SK);
+            const int og = sgi / SK, ks = sgi % SK, nb0 = grp * OPG + og * 8;
+            const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+            const uint sh = (fm & 1) ? 16u : 0u;
+            const int sub = fn / 2, xoff = (fm / 2) * 8;
+            const device uint4* wp = isMMA ? (const device uint4*)(rw + size_t(nb0 + fm) * H + sub * 8) : nullptr;
+            const threadgroup T* xr = xs + min(sub, lr - 1) * H + xoff;
+            const uint baseLane = uint(lane) & ~9u;
+            const ushort s0L = ink2_fr_shuf_lane(baseLane, min(fn, lr - 1));
+            const ushort s1L = ink2_fr_shuf_lane(baseLane, min(fn + 1, lr - 1));
+            uint4 wb[PF];
+            if (isMMA) {
+                #pragma unroll
+                for (int p = 0; p < PF; p++) wb[p] = wp[(ks + p * SK) * 4];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (isMMA) {
+                simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                for (int i0 = 0; i0 < NITER; i0 += PF) {
+                    #pragma unroll
+                    for (int p = 0; p < PF; p++) {
+                        const int i = i0 + p;
+                        if (i < NITER) {
+                            const uint4 cur = wb[p];
+                            if (i + PF < NITER) wb[p] = wp[(ks + (i + PF) * SK) * 4];
+                            const int s = ks + i * SK;
+                            const uint4 xw = *((const threadgroup uint4*)(xr + s * 32));
+                            const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                            const uint2 mu = uint2(simd_shuffle(mr.x, s0L), simd_shuffle(mr.y, s0L));
+                            const uint2 mw = uint2(simd_shuffle(mr.x, s1L), simd_shuffle(mr.y, s1L));
+                            ink2_fr_mma_4pairs_2col<T>(acc, cur, mu, mw);
+                        }
+                    }
+                }
+                simdgroup_store(acc, mma_buf + (og * SK + ks) * 64, 8);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            device atomic_float* scOut = reinterpret_cast<device atomic_float*>(logits);
+            device atomic_float* selOut = reinterpret_cast<device atomic_float*>(selection);
+            if (sgi == 0) {
+                for (int q = lane; q < OPG * lr; q += 32) {
+                    const int qrow = q / OPG, o = q % OPG;
+                    const int ogOut = o >> 3, lo = o & 7;
+                    float xv = mma_buf[ogOut * SK * 64 + lo * 8 + qrow];
+                    #pragma unroll
+                    for (int s = 1; s < SK; s++) xv += mma_buf[(ogOut * SK + s) * 64 + lo * 8 + qrow];
+                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(xv)));
+                    const float sc = xv < 0.0f ? y : 1.0f - y;
+                    const int e = grp * OPG + o;
+                    atomic_store_explicit(&scOut[size_t(qrow) * E + e], sc, memory_order_relaxed);
+                    atomic_store_explicit(&selOut[size_t(qrow) * E + e], sc + rbias[e], memory_order_relaxed);
+                }
+                simdgroup_barrier(mem_flags::mem_device);
+            }
+
+            """
+        return mma + epilogue
+    }()
 
     /// Fused (post-attention conv or given residual) + block-residual mix + MLP RMSNorm +
     /// multi-row router + expert plan for non-gate visits (`ROWS = 2..8`, `E = 128`, `SK = 8`).
@@ -2233,6 +2378,201 @@ for (int r = 0; r < ROWS; r++) {
             """ + "\n" + fusedRouterTail,
         header: fusedMlpRouterHeader,
         mutableInputs: ["counters"])
+
+    /// Shared prologue declarations of the multi-row fused router kernels. The row reductions keep
+    /// the per-row kernels' 1024-thread layout (`RNT`): physical thread `tid` of pass `vp` plays
+    /// reference thread `tid + NT * vp` (lane `lane`, simdgroup `sgi + PSG * vp`), so every
+    /// per-thread fma chain, simd ladder and simdgroup-ordered sum is the per-row kernel's.
+    private static let multiRowRouterDecls = """
+        constexpr int RNT = 1024, NSGP = RNT / 32, EPT = (H + RNT - 1) / RNT;
+        constexpr int VPASS = RNT / NT, PSG = NT / 32;
+        constexpr int G = E / OPG, NG = OPG / 8, PAIRS = ROWS * TOPK;
+        constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
+        static_assert(RNT % NT == 0 && NG * SK <= PSG && ROWS >= 2 && ROWS <= 4 && E <= NT, "multi-row router shape");
+        threadgroup uint4 xs4[(ROWS * H * sizeof(T) + 15) / 16];
+        threadgroup float mma_buf[NG * SK * 64];
+        threadgroup uint dev_arr[1];
+        threadgroup atomic_uint mlo[E];
+        threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
+        threadgroup int sgp[4], sgi_cnt[4];
+        threadgroup T* xs = (threadgroup T*)xs4;
+        const int tid = int(thread_index_in_threadgroup);
+        const int lane = int(thread_index_in_simdgroup);
+        const int sgi = int(simdgroup_index_in_threadgroup);
+        const int grp = int(threadgroup_position_in_grid.x);
+        const int lr = min(ROWS, max(1, liveRows[0]));
+        const bool writer = (grp == 0);
+        """
+
+    /// Multi-row variant of `mixNormRouterKernel` (`ROWS = 2..4`, `grid = (NT * E / OPG, 1)`):
+    /// every threadgroup mixes and normalizes all live rows into `xs` (only `grp == 0` writes
+    /// `mlpOut`/`res`/`an`, as before), then runs `fusedRouterTailMultiRow`.
+    private static func mixNormRouterMultiKernel(convolved: Bool) -> MLXFast.MLXFastKernel {
+        var partialSrc: String
+        if convolved {
+            partialSrc = replacingOnce(
+                mixPartialConvolved, "res[size_t(r) * H + e] = v;",
+                "if (writer) { res[size_t(r) * H + e] = v; }")
+            partialSrc = replacingOnce(
+                partialSrc, "if (CAP || t == L - 1) {", "if (writer && (CAP || t == L - 1)) {")
+        } else {
+            partialSrc = mixPartialGiven
+        }
+        partialSrc = replacingOnce(partialSrc, "const int e = tid + NT * i;", "const int e = tid + NT * vp + RNT * i;")
+        let stRefs = partialSrc.components(separatedBy: "st[S - 1][i]").count - 1
+        precondition(stRefs == (convolved ? 2 : 1), "Inkling2 kernel source changed")
+        partialSrc = partialSrc.replacingOccurrences(of: "st[S - 1][i]", with: "stv[vp][S - 1][i]")
+        let head = multiRowRouterDecls + """
+
+            constexpr int RSTR = NSGP + 1;
+            threadgroup float red[S * RSTR + S + 4];
+            const float eps = prm[0], rinv = 1.0f / float(H);
+            for (int r = 0; r < lr; r++) {
+            const size_t rH = size_t(r) * H;
+            float stv[VPASS][S][EPT];
+            #pragma unroll
+            for (int vp = 0; vp < VPASS; vp++) {
+            """
+        let body = """
+                #pragma unroll
+                for (int s = 0; s < S - 1; s++) {
+                    const device T* bs = (s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3
+                        : s == 4 ? b4 : b5) + rH;
+                    #pragma unroll
+                    for (int i = 0; i < EPT; i++) {
+                        const int e = tid + NT * vp + RNT * i;
+                        stv[vp][s][i] = e < H ? float(bs[e]) : 0.0f;
+                    }
+                }
+            }
+            float mv[VPASS][EPT];
+            if constexpr (NQ == 0) {
+                #pragma unroll
+                for (int vp = 0; vp < VPASS; vp++) {
+                    #pragma unroll
+                    for (int i = 0; i < EPT; i++) mv[vp][i] = stv[vp][S - 1][i];
+                }
+            } else {
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    #pragma unroll
+                    for (int vp = 0; vp < VPASS; vp++) {
+                        float a = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < EPT; i++) a = fma(stv[vp][s][i], stv[vp][s][i], a);
+                        a = ink2_simd_total(a);
+                        if (lane == 0) red[s * RSTR + sgi + PSG * vp] = a;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < S) {
+                    float t = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < NSGP; s++) t += red[tid * RSTR + s];
+                    red[S * RSTR + tid] = metal::precise::rsqrt(t * rinv + 1e-6f);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float qv[VPASS][EPT];
+                #pragma unroll
+                for (int vp = 0; vp < VPASS; vp++) {
+                    #pragma unroll
+                    for (int i = 0; i < EPT; i++) {
+                        const int e = tid + NT * vp + RNT * i;
+                        qv[vp][i] = e < H ? qy[e] : 0.0f;
+                    }
+                }
+                #pragma unroll
+                for (int s = 0; s < S; s++) {
+                    const float scale = red[S * RSTR + s];
+                    #pragma unroll
+                    for (int vp = 0; vp < VPASS; vp++) {
+                        float d = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < EPT; i++) { stv[vp][s][i] *= scale; d = fma(stv[vp][s][i], qv[vp][i], d); }
+                        d = ink2_simd_total(d);
+                        if (lane == 0) red[s * RSTR + sgi + PSG * vp] = d;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sgi == 0 && lane < S) {
+                    float t = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < NSGP; s++) t += red[lane * RSTR + s];
+                    t *= metal::precise::rsqrt(float(H));
+                    float mx = t;
+                    #pragma unroll
+                    for (int k = 0; k < S; k++) mx = max(mx, simd_shuffle(t, ushort(k)));
+                    const float ex = metal::precise::exp(t - mx);
+                    float tot = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < S; k++) tot += simd_shuffle(ex, ushort(k));
+                    red[S * RSTR + lane] = ex / tot;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float ws[S];
+                #pragma unroll
+                for (int s = 0; s < S; s++) ws[s] = red[S * RSTR + s];
+                #pragma unroll
+                for (int vp = 0; vp < VPASS; vp++) {
+                    #pragma unroll
+                    for (int i = 0; i < EPT; i++) {
+                        float v = 0.0f;
+                        #pragma unroll
+                        for (int s = 0; s < S; s++) v = fma(ws[s], stv[vp][s][i], v);
+                        mv[vp][i] = v;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int vp = 0; vp < VPASS; vp++) {
+                float ns = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) ns = fma(mv[vp][i], mv[vp][i], ns);
+                ns = ink2_simd_total(ns);
+                if (lane == 0) red[sgi + PSG * vp] = ns;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float t = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < NSGP; s++) t += red[s];
+                red[NSGP] = metal::precise::rsqrt(t * rinv + eps);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float nscale = red[NSGP];
+            #pragma unroll
+            for (int vp = 0; vp < VPASS; vp++) {
+                #pragma unroll
+                for (int i = 0; i < EPT; i++) {
+                    const int e = tid + NT * vp + RNT * i;
+                    if (e < H) {
+                        const T xv = static_cast<T>(float(nw0[e]) * (mv[vp][i] * nscale));
+                        xs[rH + e] = xv;
+                        if (writer) mlpOut[rH + e] = xv;
+                    }
+                }
+            }
+            if (r + 1 < lr) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            """
+        let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
+        let middleInputs = ["b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "prm"]
+            + (convolved ? ["lp", "liveRows"] : ["liveRows"])
+            + ["rw", "rbias", "rparams", "counters"]
+        let outputs = ["mlpOut"] + (convolved ? ["res", "an"] : [])
+            + ["indices", "weights", "selection", "logits", "items", "order"]
+        return MLXFast.metalKernel(
+            name: convolved ? "inkling2_mix_conv_norm_router_multirow" : "inkling2_mix_given_norm_router_multirow",
+            inputNames: partialInputs + middleInputs,
+            outputNames: outputs,
+            source: head + "\n" + partialSrc + "\n" + body + "\n" + fusedRouterTailMultiRow,
+            header: fusedMlpRouterMultiHeader,
+            ensureRowContiguous: !convolved,
+            mutableInputs: ["counters"])
+    }
+
+    private static let mixConvNormRouterMultiKernel = mixNormRouterMultiKernel(convolved: true)
+    private static let mixGivenNormRouterMultiKernel = mixNormRouterMultiKernel(convolved: false)
 
     private static let gateTailScaleReduceKernel = gateTailScaleReduce(projectionPairs: false)
     private static let pairedProjectionScaleKernel = gateTailScaleReduce(projectionPairs: true)
@@ -3130,18 +3470,22 @@ extension Inkling2Kernels {
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
-        let opg = fusedMlpRouterOPG
+        let multi = multiRowFusedRouterConfig(rows: rows, states: s)
+        let opg = multi?.opg ?? fusedMlpRouterOPG, nt = multi?.nt ?? rowThreads
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = slot + (descItems ? 4 : 0)
         key.e = experts + 1000 * opg
+        key.f = multiRowFusedRouterKeyTag(multi)
         let launch = launchCache.launch(key) {
-            mixGivenNormRouterKernel.prepare(
-                template: [
-                    ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
-                    ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
-                ],
-                grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
+            var t: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
+                ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                ("DESC_ITEMS", descItems),
+            ]
+            if multi != nil { t.append(("NT", nt)) }
+            return (multi != nil ? mixGivenNormRouterMultiKernel : mixGivenNormRouterKernel).prepare(
+                template: t,
+                grid: (nt * (experts / opg), multi != nil ? 1 : rows, 1), threadGroup: (nt, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],
                 ],
@@ -3184,21 +3528,25 @@ extension Inkling2Kernels {
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
-        let opg = fusedMlpRouterOPG
+        let multi = multiRowFusedRouterConfig(rows: rows, states: s)
+        let opg = multi?.opg ?? fusedMlpRouterOPG, nt = multi?.nt ?? rowThreads
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
             + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0)
         key.e = ks + 100 * experts + 100_000 * opg
+        key.f = multiRowFusedRouterKeyTag(multi)
         let launch = launchCache.launch(key) {
-            mixConvNormRouterKernel.prepare(
-                template: [
-                    ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
-                    ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
-                    ("BOUNDARY", convolved.boundary), ("CAP", capture),
-                    ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
-                ],
-                grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
+            var t: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
+                ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
+                ("BOUNDARY", convolved.boundary), ("CAP", capture),
+                ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
+                ("DESC_ITEMS", descItems),
+            ]
+            if multi != nil { t.append(("NT", nt)) }
+            return (multi != nil ? mixConvNormRouterMultiKernel : mixConvNormRouterKernel).prepare(
+                template: t,
+                grid: (nt * (experts / opg), multi != nil ? 1 : rows, 1), threadGroup: (nt, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, hidden], [capture ? rows : rows / convolved.tokens, convolved.state.dim(1), hidden],
                     [rows, topK], [rows, topK], [rows, experts], [rows, experts], [slots * 3], [pairs],

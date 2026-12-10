@@ -1,6 +1,11 @@
 // Zero-escape packed scale codecs for MoE expert banks:
 //   - NVFP4 (layers 0..19): 5-bit packed E4M3 scales (-33.3% scale DRAM, 0 K-loop loads).
 //     mode 1 (K=2304): [E, N/4, 3, 32] uint32 (96 B/row); mode 3 (K=1152): [E, N/4, 48] uint32 (48 B/row).
+//   - NVFP4 SC4: 4-bit packed E4M3 scales (-16.7% scale DRAM vs SC5).
+//     mode 2 (K=2304): [E, N/4, 80] uint32 (80 B/row, per-lane base).
+//     mode 6 (K=1152 down): [E, N/4, 40] uint32 (40 B/row, per-row base; [36] = 4x 6-bit row bases,
+//     [37..39] = 0; 0 simd_shuffle in the K-loop preload). Adopted when all rows fit; otherwise an
+//     all-fit SC5 (mode 3) bank is kept, and SC4 with overflow is used only when SC5 overflows too.
 //   - MXFP8 (layers 20..23): 3-bit packed E8M0 exponent scales (-55.6% scale DRAM, 0 K-loop loads).
 //     mode 4 (K=2304): [E, N/4, 32] uint32 (32 B/row, 2 cache lines/warp, per-row base in bits 27..30).
 //     mode 5 (K=1152): [E, N/4, 32] uint16 (16 B/row, 1 cache line/warp, per-row base in bits 12..15 of sub 4,5).
@@ -12,8 +17,8 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
     let experts: Int
     let outputs: Int
     let inputs: Int
-    let mode: Int          // 1/3 = NVFP4 5-bit (K=2304/1152), 4/5 = MXFP8 3-bit (K=2304/1152)
-    let packed: MLXArray   // uint32 (modes 1, 3, 4) or uint16 (mode 5)
+    let mode: Int          // 1/3 = NVFP4 5-bit, 2/6 = NVFP4 4-bit (K=2304/1152), 4/5 = MXFP8 3-bit
+    let packed: MLXArray   // uint32 (modes 1, 2, 3, 4, 6) or uint16 (mode 5)
     let allFit: Bool       // true when 0 rows overflowed to raw fallback (verified on GPU)
 
     init(
@@ -26,6 +31,9 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
         self.packed = packed
         self.allFit = allFit
     }
+
+    /// MXFP8 3-bit banks (modes 4/5). NVFP4 modes are 1, 2, 3 and 6.
+    var isMxfp8: Bool { mode == 4 || mode == 5 }
 }
 
 enum Inkling2NVFP4Scales5 {
@@ -42,23 +50,59 @@ enum Inkling2NVFP4Scales5 {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    /// Same-process A/B override for the K = 1152 NVFP4 SC4 down codec (mode 6; tests/ABBA).
+    /// `nil` follows `sc4Enabled` (default on). Banks are cached per setting, so `warm` and the
+    /// forward pass must run under the same value (or call `clearCacheForTesting()`).
+    @TaskLocal static var sc4DownOverride: Bool? = nil
+    static var sc4DownActive: Bool { sc4DownOverride ?? sc4Enabled }
+
+    private struct CacheKey: Hashable {
+        let id: ObjectIdentifier
+        let sc4Down: Bool
+    }
+
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var banks: [ObjectIdentifier: (MLXArray, Inkling2NVFP4Scales5Bank?)] = [:]
+    nonisolated(unsafe) private static var banks: [CacheKey: (MLXArray, Inkling2NVFP4Scales5Bank?)] = [:]
+
+    /// Only K = 1152 NVFP4 banks depend on `sc4DownActive`; every other bank is keyed `true`.
+    private static func cacheKey(_ scales: MLXArray, k: Int, format: Inkling2ExpertFormat) -> CacheKey {
+        CacheKey(id: ObjectIdentifier(scales), sc4Down: (format == .nvfp4 && k == 1152) ? sc4DownActive : true)
+    }
 
     static func lookup(_ scales: MLXArray) -> Inkling2NVFP4Scales5Bank? {
         guard enabled || mxSc3Enabled else { return nil }
         let id = ObjectIdentifier(scales)
-        guard let bank = lock.withLock({ banks[id]?.1 }) else { return nil }
-        return (bank.mode >= 4 ? mxSc3Enabled : enabled) ? bank : nil
+        let sc4Down = sc4DownActive
+        let bank: Inkling2NVFP4Scales5Bank? = lock.withLock {
+            if let hit = banks[CacheKey(id: id, sc4Down: sc4Down)]?.1 { return hit }
+            // SC4-down off: banks that do not depend on it are stored under `true`.
+            if !sc4Down, let other = banks[CacheKey(id: id, sc4Down: true)]?.1,
+                other.isMxfp8 || other.inputs != 1152
+            {
+                return other
+            }
+            return nil
+        }
+        guard let bank else { return nil }
+        return (bank.isMxfp8 ? mxSc3Enabled : enabled) ? bank : nil
+    }
+
+    /// Drops every cached packed bank (tests switching `sc4DownOverride` on the same scales).
+    static func clearCacheForTesting() {
+        lock.withLock { banks.removeAll() }
     }
 
     static func lookupNVFP4(_ scales: MLXArray, k: Int? = nil) -> Inkling2NVFP4Scales5Bank? {
-        guard enabled, let bank = lookup(scales), bank.mode >= 1 && bank.mode <= 3 else { return nil }
-        return (k == nil || bank.inputs == k) ? bank : nil
+        guard enabled, let bank = lookup(scales), !bank.isMxfp8 else { return nil }
+        guard k == nil || bank.inputs == k else { return nil }
+        let modeMatchesK =
+            ((bank.mode == 1 || bank.mode == 2) && bank.inputs == 2304)
+            || ((bank.mode == 3 || bank.mode == 6) && bank.inputs == 1152)
+        return modeMatchesK ? bank : nil
     }
 
     static func lookupMXFP8(_ scales: MLXArray, k: Int? = nil) -> Inkling2NVFP4Scales5Bank? {
-        guard mxSc3Enabled, let bank = lookup(scales), bank.mode >= 4 else { return nil }
+        guard mxSc3Enabled, let bank = lookup(scales), bank.isMxfp8 else { return nil }
         return (k == nil || bank.inputs == k) ? bank : nil
     }
 
@@ -87,10 +131,10 @@ enum Inkling2NVFP4Scales5 {
         scales sc: MLXArray, k: Int, format: Inkling2ExpertFormat = .nvfp4
     ) -> Inkling2NVFP4Scales5Bank? {
         guard (format == .mxfp8 ? mxSc3Enabled : enabled) else { return nil }
-        let id = ObjectIdentifier(sc)
-        if let hit = lock.withLock({ banks[id] }) { return hit.1 }
-        let built = encodeAndVerify(sc, k: k, format: format)
-        lock.withLock { if banks[id] == nil { banks[id] = (sc, built) } }
+        let key = cacheKey(sc, k: k, format: format)
+        if let hit = lock.withLock({ banks[key] }) { return hit.1 }
+        let built = encodeAndVerify(sc, k: k, format: format, allowSC4Down: key.sc4Down)
+        lock.withLock { if banks[key] == nil { banks[key] = (sc, built) } }
         return built
     }
 
@@ -107,11 +151,12 @@ enum Inkling2NVFP4Scales5 {
                     (q.format == .nvfp4 && enabled) || (q.format == .mxfp8 && mxSc3Enabled)
                 else { continue }
                 let sc = q.scales
-                let id = ObjectIdentifier(sc)
-                if lock.withLock({ banks[id] != nil }) { continue }
-                let built = encodeAndVerify(sc, k: q.inputDimensions, format: q.format)
+                let key = cacheKey(sc, k: q.inputDimensions, format: q.format)
+                if lock.withLock({ banks[key] != nil }) { continue }
+                let built = encodeAndVerify(
+                    sc, k: q.inputDimensions, format: q.format, allowSC4Down: key.sc4Down)
                 lock.withLock {
-                    if banks[id] == nil { banks[id] = (sc, built) }
+                    if banks[key] == nil { banks[key] = (sc, built) }
                 }
                 if let built {
                     builtCount += 1
@@ -432,6 +477,94 @@ enum Inkling2NVFP4Scales5 {
             }
             """)
 
+    // Mode 6 (SC4 down): K = 1152 (SB = 36, SK = 8) -> [E, N/4, 40] uint32 (40 B/row), per-row base.
+    //   [0..31]  w0 = it 0..3 byte-aligned nibble pairs of each lane,
+    //   [32 + r] byte `sub` = it 4 nibble pair of row r, lane sub < 4,
+    //   [36]     byte r = 6-bit baseCode of row r (63 = raw fallback), [37..39] = 0.
+    private static let encodeMode6Kernel = MLXFast.metalKernel(
+        name: "inkling2_nvfp4_sc4_encode_m6",
+        inputNames: ["sc", "prm"],
+        outputNames: ["packed"],
+        source: """
+const uint E = prm[0], N = prm[1], totalWarps = E * (N >> 2);
+const uint gtid = thread_position_in_grid.x, warpIdx = gtid >> 5, lane32 = gtid & 31u;
+if (warpIdx >= totalWarps) return;
+const uint tilesPerE = N >> 2, e = warpIdx / tilesPerE, rInTile = lane32 >> 3, sub = lane32 & 7u;
+const uint row = (warpIdx % tilesPerE) * 4u + rInTile;
+const device ushort* srow = ((const device ushort*)sc) + (size_t(e) * N + row) * 36u;
+uint vals[10];
+uint mn = 255u, mx = 0u;
+#pragma unroll
+for (uint it = 0u; it < 5u; it++) {
+    if (it < 4u || sub < 4u) {
+        const uint p = uint(srow[sub + it * 8u]);
+        const uint a = p & 0xFFu, b = p >> 8;
+        vals[it * 2u + 0u] = a;
+        vals[it * 2u + 1u] = b;
+        mn = min(mn, min(a, b));
+        mx = max(mx, max(a, b));
+    } else {
+        vals[it * 2u + 0u] = 0u;
+        vals[it * 2u + 1u] = 0u;
+    }
+}
+mn = min(mn, simd_shuffle_xor(mn, 1u)); mn = min(mn, simd_shuffle_xor(mn, 2u)); mn = min(mn, simd_shuffle_xor(mn, 4u));
+mx = max(mx, simd_shuffle_xor(mx, 1u)); mx = max(mx, simd_shuffle_xor(mx, 2u)); mx = max(mx, simd_shuffle_xor(mx, 4u));
+const bool fits = (mn >= 64u) && (mx < 127u) && (mx - mn <= 15u) && (mn - 64u < 63u);
+const uint baseCode = fits ? (mn - 64u) : 63u;
+const uint base = fits ? mn : 0u;
+uint w0 = 0u, p4 = 0u;
+if (fits) {
+    #pragma unroll
+    for (uint it = 0u; it < 4u; it++) {
+        w0 |= ((vals[it * 2u] - base) | ((vals[it * 2u + 1u] - base) << 4)) << (it * 8u);
+    }
+    if (sub < 4u) p4 = ((vals[8] - base) | ((vals[9] - base) << 4)) << (sub * 8u);
+}
+p4 |= simd_shuffle_xor(p4, 1u);
+p4 |= simd_shuffle_xor(p4, 2u);
+const uint b0 = simd_shuffle(baseCode, ushort(0)), b1 = simd_shuffle(baseCode, ushort(8));
+const uint b2 = simd_shuffle(baseCode, ushort(16)), b3 = simd_shuffle(baseCode, ushort(24));
+device uint* dst = packed + size_t(warpIdx) * 40u;
+dst[lane32] = w0;
+if (sub == 0u) dst[32u + rInTile] = p4;
+if (lane32 == 0u) dst[36u] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+else if (lane32 < 4u) dst[36u + lane32] = 0u;
+""")
+
+    // stats[0] = mismatches, stats[1] = overflow rows.
+    private static let verifyMode6Kernel = MLXFast.metalKernel(
+        name: "inkling2_nvfp4_sc4_verify_m6",
+        inputNames: ["packed", "sc", "prm"],
+        outputNames: ["stats"],
+        source: """
+const uint E = prm[0], N = prm[1], totalWarps = E * (N >> 2);
+const uint gtid = thread_position_in_grid.x, warpIdx = gtid >> 5, lane32 = gtid & 31u;
+if (warpIdx >= totalWarps) return;
+const uint tilesPerE = N >> 2, e = warpIdx / tilesPerE, rInTile = lane32 >> 3, sub = lane32 & 7u;
+const uint row = (warpIdx % tilesPerE) * 4u + rInTile;
+const device ushort* srow = ((const device ushort*)sc) + (size_t(e) * N + row) * 36u;
+const device uint* tile = packed + size_t(warpIdx) * 40u;
+const uint w0 = tile[lane32];
+const uint sw1 = (sub < 4u) ? ((tile[32u + rInTile] >> (sub << 3)) & 0xFFu) : 0u;
+const uint baseCode = (tile[36u] >> (rInTile << 3)) & 0x3Fu;
+if (baseCode == 63u) {
+    if (sub == 0u) atomic_fetch_add_explicit((device atomic_uint*)(stats + 1), 1u, memory_order_relaxed);
+    return;
+}
+const uint base = baseCode + 64u;
+uint bad = 0u;
+#pragma unroll
+for (uint it = 0u; it < 5u; it++) {
+    const uint s = sub + it * 8u;
+    if (s >= 36u) break;
+    const uint pair = (it < 4u) ? (w0 >> (it * 8u)) : sw1;
+    const uint rec = (base + (pair & 15u)) | ((base + ((pair >> 4) & 15u)) << 8);
+    if (rec != uint(srow[s])) bad++;
+}
+if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory_order_relaxed);
+""")
+
     // Modes 4 & 5: MXFP8 3-bit E8M0 scales (K=2304 -> [E,N/4,32] u32; K=1152 -> [E,N/4,32] u16).
     private static let encodeMxSc3Kernel = MLXFast.metalKernel(
         name: "inkling2_mxfp8_sc3_encode",
@@ -510,6 +643,14 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
     static func encodeAndVerify(
         _ scales: MLXArray, k: Int, format: Inkling2ExpertFormat = .nvfp4
     ) -> Inkling2NVFP4Scales5Bank? {
+        encodeAndVerify(scales, k: k, format: format, allowSC4Down: sc4DownActive)
+    }
+
+    /// `allowSC4Down` enables the K = 1152 SC4 codec (mode 6). Selection keeps the all-fit
+    /// hierarchy: all-fit SC4 > all-fit SC5 > SC4 with <= 1/32 overflow rows > SC5 with overflow.
+    static func encodeAndVerify(
+        _ scales: MLXArray, k: Int, format: Inkling2ExpertFormat, allowSC4Down: Bool
+    ) -> Inkling2NVFP4Scales5Bank? {
         guard scales.ndim == 3, scales.dtype == .uint8 else { return nil }
         let (e, n, sCount) = (scales.dim(0), scales.dim(1), scales.dim(2))
         guard e >= 8, n % 4 == 0 else { return nil }
@@ -566,6 +707,28 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
             return Inkling2NVFP4Scales5Bank(
                 experts: e, outputs: n, inputs: k, mode: 1, packed: packed, allFit: st1[1] == 0)
         } else if k == 1152 {
+            var sc4Fallback: Inkling2NVFP4Scales5Bank? = nil
+            if allowSC4Down {
+                let p6 = encodeMode6Kernel(
+                    [scales, prm],
+                    grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[e, n / 4, 40]], outputDTypes: [.uint32])[0]
+                let st6 = verifyMode6Kernel(
+                    [p6, scales, prm],
+                    grid: (grid, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
+                eval(p6, st6)
+                let arr = st6.asArray(UInt32.self)
+                if arr[0] == 0 && arr[1] == 0 {
+                    return Inkling2NVFP4Scales5Bank(
+                        experts: e, outputs: n, inputs: k, mode: 6, packed: p6, allFit: true)
+                }
+                let totalRows = UInt64(e) * UInt64(n)
+                if arr[0] == 0 && UInt64(arr[1]) * 32 <= totalRows {
+                    sc4Fallback = Inkling2NVFP4Scales5Bank(
+                        experts: e, outputs: n, inputs: k, mode: 6, packed: p6, allFit: false)
+                }
+            }
             let packed = encodeMode3Kernel(
                 [scales, prm],
                 grid: (grid, 1, 1), threadGroup: (256, 1, 1),
@@ -576,9 +739,14 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
                 outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
             eval(packed, mm)
             let st3 = mm.asArray(UInt32.self)
-            guard st3[0] == 0 else { return nil }
-            return Inkling2NVFP4Scales5Bank(
-                experts: e, outputs: n, inputs: k, mode: 3, packed: packed, allFit: st3[1] == 0)
+            guard st3[0] == 0 else { return sc4Fallback }
+            // Never trade an all-fit SC5 bank for an SC4 bank with overflow rows.
+            if st3[1] == 0 {
+                return Inkling2NVFP4Scales5Bank(
+                    experts: e, outputs: n, inputs: k, mode: 3, packed: packed, allFit: true)
+            }
+            return sc4Fallback ?? Inkling2NVFP4Scales5Bank(
+                experts: e, outputs: n, inputs: k, mode: 3, packed: packed, allFit: false)
         }
         return nil
     }

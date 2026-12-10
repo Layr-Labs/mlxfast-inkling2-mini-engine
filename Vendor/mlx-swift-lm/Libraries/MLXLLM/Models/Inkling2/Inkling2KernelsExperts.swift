@@ -1739,11 +1739,19 @@ extension Inkling2Kernels {
                 }
             }
 
-            // Preloaded 5-bit packed NVFP4 scales (zero scale loads inside the K-loop).
-            // MODE 1 (K=2304): [E, N/4, 3, 32] uint32; MODE 3 (K=1152): [E, N/4, 48] uint32.
+            // Preloaded 5-bit (SC5) / 4-bit (SC4) packed NVFP4 scales (zero scale loads inside the K-loop).
+            // SC5: MODE 1 (K=2304): [E, N/4, 3, 32] uint32; MODE 3 (K=1152): [E, N/4, 48] uint32.
+            // SC4: MODE 2 (K=2304): [E, N/4, 80] uint32; MODE 6 (K=1152): [E, N/4, 40] uint32
+            //      (per-row base byte in word 36, no simd_shuffle).
             struct ink2e_sc5_regs {
                 uint sw0, sw1, sw2, baseP1072;
             };
+
+            // uint32 words per 4-row tile of packed scales.
+            template <int MODE>
+            constexpr uint ink2e_sc5_tile_stride() {
+                return (MODE == 1) ? 96u : (MODE == 2) ? 80u : (MODE == 6) ? 40u : 48u;
+            }
 
             template <int MODE>
             __attribute__((always_inline))
@@ -1757,6 +1765,12 @@ extension Inkling2Kernels {
                     const uint h16 = (tileBase[64u + (lane32 >> 1)] >> ((lane32 & 1u) << 4)) & 0xFFFFu;
                     r.sw2 = h16 & 0xFFu;
                     const uint baseCode = (h16 >> 8) & 0x3Fu;
+                    r.baseP1072 = (baseCode == 63u) ? 0u : (baseCode + 64u + 1072u);
+                } else if constexpr (MODE == 6) {
+                    r.sw0 = tileBase[lane32];
+                    r.sw1 = (sub < 4u) ? ((tileBase[32u + rInTile] >> (sub << 3)) & 0xFFu) : 0u;
+                    r.sw2 = 0u;
+                    const uint baseCode = (tileBase[36u] >> (rInTile << 3)) & 0x3Fu;
                     r.baseP1072 = (baseCode == 63u) ? 0u : (baseCode + 64u + 1072u);
                 } else if constexpr (MODE == 1) {
                     const device uint* p = tileBase + lane32;
@@ -1782,51 +1796,46 @@ extension Inkling2Kernels {
                 return r;
             }
 
+            // Packed-scale pair for superblock `it` of a lane whose base is valid (baseP1072 != 0).
+            // SC5 (MODE 1/3): 10-bit pairs of 5-bit deltas; SC4 (MODE 2/6): byte pairs of 4-bit deltas.
+            template <int MODE>
+            __attribute__((always_inline))
+            inline float2 ink2e_sc5_fit(ink2e_sc5_regs sc, uint it) {
+                if constexpr (MODE == 2 || MODE == 6) {
+                    uint pair;
+                    if constexpr (MODE == 2) {
+                        pair = (it < 4u)
+                            ? (sc.sw0 >> (it * 8u))
+                            : ((it < 8u) ? (sc.sw1 >> ((it - 4u) * 8u)) : sc.sw2);
+                    } else {
+                        pair = (it < 4u) ? (sc.sw0 >> (it * 8u)) : sc.sw1;
+                    }
+                    return float2(
+                        as_type<float>((sc.baseP1072 + (pair & 15u)) << 20),
+                        as_type<float>((sc.baseP1072 + ((pair >> 4) & 15u)) << 20));
+                }
+                uint pair;
+                if constexpr (MODE == 1) {
+                    const uint w = (it < 3u) ? sc.sw0 : (it < 6u) ? sc.sw1 : sc.sw2;
+                    const uint j = (it < 3u) ? it : (it < 6u) ? (it - 3u) : (it - 6u);
+                    pair = w >> (j * 10u);
+                } else {
+                    pair = (it < 3u) ? (sc.sw0 >> (it * 10u)) : (sc.sw1 >> ((it - 3u) * 10u));
+                }
+                return float2(
+                    as_type<float>((sc.baseP1072 + (pair & 31u)) << 20),
+                    as_type<float>((sc.baseP1072 + ((pair >> 5) & 31u)) << 20));
+            }
+
             template <int MODE, bool ALL_FIT = false>
             __attribute__((always_inline))
             inline float2 ink2e_sc5_f2(
                 ink2e_sc5_regs sc, const device uchar* srow, int s, uint it) {
                 if constexpr (ALL_FIT) {
-                    if constexpr (MODE == 2) {
-                        const uint pair = (it < 4u)
-                            ? (sc.sw0 >> (it * 8u))
-                            : ((it < 8u) ? (sc.sw1 >> ((it - 4u) * 8u)) : sc.sw2);
-                        return float2(
-                            as_type<float>((sc.baseP1072 + (pair & 15u)) << 20),
-                            as_type<float>((sc.baseP1072 + ((pair >> 4) & 15u)) << 20));
-                    }
-                    uint pair;
-                    if constexpr (MODE == 1) {
-                        const uint w = (it < 3u) ? sc.sw0 : (it < 6u) ? sc.sw1 : sc.sw2;
-                        const uint j = (it < 3u) ? it : (it < 6u) ? (it - 3u) : (it - 6u);
-                        pair = w >> (j * 10u);
-                    } else {
-                        pair = (it < 3u) ? (sc.sw0 >> (it * 10u)) : (sc.sw1 >> ((it - 3u) * 10u));
-                    }
-                    return float2(
-                        as_type<float>((sc.baseP1072 + (pair & 31u)) << 20),
-                        as_type<float>((sc.baseP1072 + ((pair >> 5) & 31u)) << 20));
+                    return ink2e_sc5_fit<MODE>(sc, it);
                 }
                 if (__builtin_expect(sc.baseP1072 != 0u, 1)) {
-                    if constexpr (MODE == 2) {
-                        const uint pair = (it < 4u)
-                            ? (sc.sw0 >> (it * 8u))
-                            : ((it < 8u) ? (sc.sw1 >> ((it - 4u) * 8u)) : sc.sw2);
-                        return float2(
-                            as_type<float>((sc.baseP1072 + (pair & 15u)) << 20),
-                            as_type<float>((sc.baseP1072 + ((pair >> 4) & 15u)) << 20));
-                    }
-                    uint pair;
-                    if constexpr (MODE == 1) {
-                        const uint w = (it < 3u) ? sc.sw0 : (it < 6u) ? sc.sw1 : sc.sw2;
-                        const uint j = (it < 3u) ? it : (it < 6u) ? (it - 3u) : (it - 6u);
-                        pair = w >> (j * 10u);
-                    } else {
-                        pair = (it < 3u) ? (sc.sw0 >> (it * 10u)) : (sc.sw1 >> ((it - 3u) * 10u));
-                    }
-                    return float2(
-                        as_type<float>((sc.baseP1072 + (pair & 31u)) << 20),
-                        as_type<float>((sc.baseP1072 + ((pair >> 5) & 31u)) << 20));
+                    return ink2e_sc5_fit<MODE>(sc, it);
                 }
                 const uint s16 = uint(((const device ushort*)srow)[s]);
                 return float2(
@@ -2902,7 +2911,7 @@ inline void ink2e_mxp6_dot_r1(
             const uint row = uint(2 * (valid ? i : 0) + hsel);
             const size_t r0 = size_t(expert) * uint(N) + row;
             const float inv = gs[expert] / 2688.0f;
-            constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+            constexpr uint TILE_STRIDE = ink2e_sc5_tile_stride<MODE>();
             const device uint* tileBase = sc5
                 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
@@ -2951,7 +2960,7 @@ inline void ink2e_mxp6_dot_r1(
             const uint row = valid ? uint(n) : 0u;
             const size_t r0 = size_t(expert) * uint(N) + row;
             const float inv = gs[expert] / 2688.0f;
-            constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+            constexpr uint TILE_STRIDE = ink2e_sc5_tile_stride<MODE>();
             const device uint* tileBase = sc5
                 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
@@ -3021,7 +3030,7 @@ inline void ink2e_mxp6_dot_r1(
                 const uint row = valid ? uint(n) : 0u;
                 const size_t r0 = size_t(expert) * uint(N) + row;
                 const float inv = gs[expert] / 2688.0f;
-                constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+                constexpr uint TILE_STRIDE = ink2e_sc5_tile_stride<MODE>();
                 const device uint* tileBase = sc5
                     + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
                 const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
@@ -3201,7 +3210,7 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         inputNames: ["x", "idx", "w", "sc5", "sc", "gs", "caps"], outputNames: ["out"],
         source: gemv2Pre(up: true) + """
 const size_t r0 = size_t(expert) * uint(N) + row;
-constexpr uint TS = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+constexpr uint TS = ink2e_sc5_tile_stride<MODE>();
 const ink2e_sc5_regs scR = ink2e_sc5_preload<MODE>(sc5 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TS, row & 3u, uint(sub));
 int pl[1] = {pair}; float acc[1];
 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 1, TOPK, MODE, PF1, 0, ALL_FIT, SPLIT>(x, pl, 1, w + r0 * ink2_row_stride<1, K>(), sc + r0 * ink2_scale_stride<1, K>(), scR, sub, acc, 1);
@@ -3212,7 +3221,7 @@ ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 1, TOPK, MODE, PF1, 0, ALL_FIT, SPLIT>(x,
         inputNames: ["x", "idx", "w", "sc5", "sc", "gs"], outputNames: ["out"],
         source: gemv2Pre(up: false) + """
 const size_t r0 = size_t(expert) * uint(N) + row;
-constexpr uint TS = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+constexpr uint TS = ink2e_sc5_tile_stride<MODE>();
 const ink2e_sc5_regs scR = ink2e_sc5_preload<MODE>(sc5 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TS, row & 3u, uint(sub));
 int pl[1] = {pair}; float acc[1];
 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 1, 1, MODE, PF1, 0, ALL_FIT, SPLIT>(x, pl, 1, w + r0 * ink2_row_stride<1, K>(), sc + r0 * ink2_scale_stride<1, K>(), scR, sub, acc, 1);
@@ -3678,7 +3687,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             return Inkling2NVFP4Scales5.lookup(sc, format: bank.format, k: k)
         }
         func launchGemv2Packed(_ xIn: MLXArray, _ bank: Inkling2ExpertWeights, ps: Inkling2NVFP4Scales5Bank, up: Bool) -> MLXArray {
-            let isMx = ps.mode >= 4, tg = expertGemv2Sc5Threads
+            let isMx = ps.isMxfp8, tg = expertGemv2Sc5Threads
             let n = up ? gateUp.outputs : hidden, k = up ? hidden : intermediate, outCols = up ? intermediate : hidden
             let p6 = (isMx && expertMxPair6MaxB >= 1 && (up || expertMxPair6Down)) ? Inkling2MX8Pair6.lookup(bank.weight) : nil
             let pf = isMx ? (up ? expertMxSc3UpPrefetch : 1) : (up ? expertSc5UpPrefetch : expertSc5DownPrefetch)
@@ -3841,7 +3850,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             }
             let activated: MLXArray
             if let ps = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true) {
-                let isMx = ps.mode >= 4
+                let isMx = ps.isMxfp8
                 let moeBit4 = (expertMoeR2Opt & 4) != 0
                 let actTable = expertActTable && x.dtype == .bfloat16
                     && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
@@ -3900,7 +3909,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
             }
             if let ps = packedScaleBank(down, n: hidden, k: intermediate, needGru1: false) {
-                let isMx = ps.mode >= 4
+                let isMx = ps.isMxfp8
                 let moeBit4 = (expertMoeR2Opt & 4) != 0
                 let pf = isMx ? expertMxSc3DownPrefetch : expertSc5DownPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
