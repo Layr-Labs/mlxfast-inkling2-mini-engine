@@ -827,13 +827,12 @@ extension EngineLoopV2 {
     }()
     /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`,
     /// default `0` to preserve `f62c46a`'s W=3 fast path with zero `MAXP=4` MoE or overlap penalty).
-    static let mtpLookupExtendK: Int = {
+    static let mtpLookupExtendK: Int? = {
         let raw =
             ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
             ?? ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_K"].flatMap(Int.init)
-            ?? 0
-        guard raw > 0 else { return 0 }
-        return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
+        guard let raw else { return nil }
+        return min(max(raw, 0), min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
     /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `8`).
     static let mtpLookupExtendMinN: Int = {
@@ -1482,13 +1481,10 @@ extension EngineLoopV2 {
     /// `DARKBLOOM_INKLING2_WARM_VERIFY` is on) and `rows = EXTEND_K + 1` (when `PL_EXTEND_K > 0`)
     /// once per process before timed decode begins.
     func warmExtendKVerifyWidthIfNeeded() {
-        let extK =
-            (Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled)
-            ? Self.mtpLookupExtendK : 0
-        guard (extK > 0 || Self.mtpWarmVerifyEnabled),
-            nativeShutdownState == nil,
-            let mtp
-        else { return }
+        guard let mtp, nativeShutdownState == nil else { return }
+        let extK = Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled
+            ? (Self.mtpLookupExtendK ?? mtp.longCopyDepth) : 0
+        guard extK > 0 || Self.mtpWarmVerifyEnabled else { return }
         let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
         guard baseDepth > 0,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,

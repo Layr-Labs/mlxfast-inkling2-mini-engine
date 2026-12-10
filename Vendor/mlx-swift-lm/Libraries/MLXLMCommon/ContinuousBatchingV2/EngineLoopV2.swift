@@ -1448,8 +1448,8 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             scheduler.speculationDraftTokenUpperBound = max(
                 0,
-                mtp.config.fixedDraftTokens
-                    ?? mtp.config.maxDraftTokens)
+                mtp.reservationConfig.fixedDraftTokens
+                    ?? mtp.reservationConfig.maxDraftTokens)
             // The same gates `beginMTPPlan` applies to every planned step.
             scheduler.speculationDepthCeiling = { [unowned mtp] decodeRows in
                 mtp.speculationDepthCeiling(decodeRows: decodeRows)

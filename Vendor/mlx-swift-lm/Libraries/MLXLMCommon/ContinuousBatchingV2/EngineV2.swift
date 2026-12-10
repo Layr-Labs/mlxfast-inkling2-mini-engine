@@ -492,7 +492,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         // owner-wide: the host reserves them once (`ownerBytes`).
         let ownerWideWindows =
             (boundedDrafter as? any CBv2MTPSequenceScaledAllocationProviding) != nil
-        let roundBounds = mtpDriver.map { CBv2MTPAllocationLimits.roundBounds($0.config) }
+        let roundBounds = mtpDriver.map { CBv2MTPAllocationLimits.roundBounds($0.reservationConfig) }
         var ownerWindowBytes = 0
         let pricesAllocatorFootprints = (backend as? PagedKVBackend)?.pool.segmentGrant != nil
         // The bounded contract always prices independent allocations, including
@@ -515,7 +515,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 modelCapabilities.supportsCompactRecurrentMTPReplay
                 && (mtpDriver.map { $0.config.verificationMode != .serialTarget } ?? false)
             let recurrentDepth =
-                mtpDriver?.config.fixedDraftTokens ?? mtpDriver?.config.maxDraftTokens ?? 0
+                mtpDriver?.reservationConfig.fixedDraftTokens ?? mtpDriver?.reservationConfig.maxDraftTokens ?? 0
             let compactContinuationHeadroom = usesCompactRectangularReplay && recurrentDepth >= 2
             let capturedContinuationHeadroom =
                 !usesCompactRectangularReplay && recurrentDepth > 0
@@ -535,7 +535,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             }
             let generations: Int
             let countOverflow: Bool
-            if capturedContinuationHeadroom, ownerWideWindows, let config = mtpDriver?.config {
+            if capturedContinuationHeadroom, ownerWideWindows, let config = mtpDriver?.reservationConfig {
                 // Each request keeps the ordinary committed and pending
                 // generations; the two live captured windows' excess over
                 // them at the depth policy's worst decode width is charged
@@ -577,17 +577,17 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 maximumPrefillTokens: max(
                     schedulerConfig.maxBatchedTokensPerStep,
                     schedulerConfig.soloPrefillStripeTokens ?? 0),
-                maximumDraftTokens: mtpDriver?.config.fixedDraftTokens
-                    ?? mtpDriver?.config.maxDraftTokens ?? 0,
+                maximumDraftTokens: mtpDriver?.reservationConfig.fixedDraftTokens
+                    ?? mtpDriver?.reservationConfig.maxDraftTokens ?? 0,
                 maximumWindowPositions: roundBounds?.positions,
                 maximumRoundDraftSteps: roundBounds?.steps,
                 maximumHistoryCopies: mtpDriver.map {
                     CBv2MTPAllocationLimits.historyCopies(
-                        $0.config, requests: schedulerConfig.maxConcurrentRequests)
+                        $0.reservationConfig, requests: schedulerConfig.maxConcurrentRequests)
                 },
                 maximumRoundDepth: mtpDriver.map {
                     CBv2MTPAllocationLimits.roundDepth(
-                        $0.config, requests: schedulerConfig.maxConcurrentRequests)
+                        $0.reservationConfig, requests: schedulerConfig.maxConcurrentRequests)
                 })
             let resolution = CBv2MTPBoundedAdmission.resolve(
                 spec: boundedDrafter.boundedRequestAllocation(limits: limits),
@@ -698,8 +698,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                                         maximumPrefillTokens: max(
                                             candidateScheduler.maxBatchedTokensPerStep,
                                             candidateScheduler.soloPrefillStripeTokens ?? 0),
-                                        maximumDraftTokens: mtpDriver?.config.fixedDraftTokens
-                                            ?? mtpDriver?.config.maxDraftTokens ?? 0)
+                                        maximumDraftTokens: mtpDriver?.reservationConfig.fixedDraftTokens
+                                            ?? mtpDriver?.reservationConfig.maxDraftTokens ?? 0)
                                     let resolution = CBv2MTPBoundedAdmission.resolve(
                                         spec: boundedDrafter.boundedRequestAllocation(
                                             limits: limits),

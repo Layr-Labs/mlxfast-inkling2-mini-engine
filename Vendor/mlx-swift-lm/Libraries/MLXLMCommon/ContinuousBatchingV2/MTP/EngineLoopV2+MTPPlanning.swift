@@ -234,7 +234,7 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
-            let extK = Self.mtpLookupExtendK
+            let extK = Self.mtpLookupExtendK ?? mtp.longCopyDepth
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
@@ -253,15 +253,25 @@ extension EngineLoopV2 {
                 1 + extK <= scheduler.config.maxBatchedTokensPerStep,
                 capacity?.hasHeadroom(
                     additionalTokens: rec.capacityTokensForChunk(
-                        start: rec.numComputedTokens, count: 1 + extK)) ?? true,
-                let proposal = Self.mtpPromptLookup(
-                    rec.tokens, carry: carry.token, minK: depth, maxK: extK,
-                    requestID: rec.id.raw)
+                        start: rec.numComputedTokens, count: 1 + extK)) ?? true
             {
-                mtp.storePlannedLookup(
-                    id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
-                    proposal: proposal)
-                return .round(k: proposal.count)
+                let useVotes = Self.mtpLookupExtendK == nil && mtp.longCopyDepth == 7
+                    && Self.mtpLookupMinN == 4 && Self.mtpLookupMaxN == 16
+                    && Self.mtpLookupAgreeActive == 0
+                var proposal = Self.mtpPromptLookup(
+                    rec.tokens, carry: carry.token, minK: depth, maxK: useVotes ? depth : extK,
+                    requestID: rec.id.raw)
+                if useVotes, proposal == nil {
+                    let votes = rec.confirmedCopyVotes ?? CBv2ConfirmedCopyVotes()
+                    rec.confirmedCopyVotes = votes
+                    proposal = votes.proposal(rec.tokens)
+                }
+                if let proposal {
+                    mtp.storePlannedLookup(
+                        id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
+                        proposal: proposal)
+                    return .round(k: proposal.count)
+                }
             }
             return .round(k: depth)
         case .stale:

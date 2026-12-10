@@ -66,6 +66,8 @@ public final class CBv2ScheduledRequest {
 
     /// Prompt + confirmed generated tokens.
     public internal(set) var tokens: [Int]
+    /// Owned by this request only and allocated at the first eligible suffix miss.
+    internal var confirmedCopyVotes: CBv2ConfirmedCopyVotes?
     /// Tokens fed through the model (optimistically advanced at plan time).
     public internal(set) var numComputedTokens: Int = 0
     /// Samples launched but not yet confirmed on the host.
