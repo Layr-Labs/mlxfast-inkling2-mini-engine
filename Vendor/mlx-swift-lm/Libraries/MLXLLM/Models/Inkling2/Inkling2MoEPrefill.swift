@@ -3056,11 +3056,11 @@ __attribute__((always_inline))
 inline void dec_w_bitf8(float4 sc14, uint p0, uint p1, ushort b, thread WCT& wCT) {
     const float2 s01 = float2(sc14[0], sc14[1]);
     const float2 s23 = float2(sc14[2], sc14[3]);
-    auto pair = [&](uint t, float2 sf, ushort off) {
-        const float2 v0 = float2(as_type<half2>(((t & 0x00070007u) << 9u) | ((t & 0x00080008u) << 12u))) * sf;
-        const float2 v1 = float2(as_type<half2>(((t & 0x00700070u) << 5u) | ((t & 0x00800080u) << 8u)))  * sf;
-        const float2 v2 = float2(as_type<half2>(((t & 0x07000700u) << 1u) | ((t & 0x08000800u) << 4u)))  * sf;
-        const float2 v3 = float2(as_type<half2>(((t & 0x70007000u) >> 3u) | (t & 0x80008000u)))          * sf;
+    auto pair = [&](uint t, float2 sf, ushort off) __attribute__((always_inline)) {
+        const float2 v0 = float2(as_type<half2>((((t << 9u) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u)) * sf;
+        const float2 v1 = float2(as_type<half2>((((t << 5u) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u)) * sf;
+        const float2 v2 = float2(as_type<half2>((((t << 1u) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u)) * sf;
+        const float2 v3 = float2(as_type<half2>((t & 0x80008000u) | ((t & 0x70007000u) >> 3u))) * sf;
         wCT[off + 0u] = bfloat(v0.x); wCT[off + 4u] = bfloat(v0.y);
         wCT[off + 1u] = bfloat(v1.x); wCT[off + 5u] = bfloat(v1.y);
         wCT[off + 2u] = bfloat(v2.x); wCT[off + 6u] = bfloat(v2.y);

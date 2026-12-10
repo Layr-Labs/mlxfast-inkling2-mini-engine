@@ -286,10 +286,14 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     eval(warmStep)
                     if Self.warmContextKVEnabled {
                         var ctxWarm: [MLXArray] = []
-                        for li in 0 ..< c.numHiddenLayers {
-                            let kv = model.contextKV(
-                                layer: li, features: MLXArray.zeros([4, c.featureWidth], dtype: .bfloat16), start: 0)
-                            ctxWarm.append(contentsOf: [kv.keys, kv.values])
+                        // 4 rows warm the NSG 1 specialisation (1 ... 31 rows); 32 rows warm the NSG 8 / SK 1
+                        // one that a >= 32-row context flush would otherwise compile inside a decode window.
+                        for rows in [4, 32] {
+                            for li in 0 ..< c.numHiddenLayers {
+                                let kv = model.contextKV(
+                                    layer: li, features: MLXArray.zeros([rows, c.featureWidth], dtype: .bfloat16), start: 0)
+                                ctxWarm.append(contentsOf: [kv.keys, kv.values])
+                            }
                         }
                         eval(ctxWarm)
                     }

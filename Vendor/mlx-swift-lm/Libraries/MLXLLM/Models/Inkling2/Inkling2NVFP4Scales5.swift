@@ -246,6 +246,7 @@ enum Inkling2NVFP4Scales5 {
             }
         }
         Memory.clearCache()
+        Inkling2PrefillGEMM.warmGate3(model)
         if builtCount > 0 {
             Inkling2MoEPrefill.warm(model)
         }
