@@ -3471,6 +3471,17 @@ extension Inkling2Kernels {
         }([partial[0], partial[1], norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps)])[0]
     }
 
+    private static let siblingTokensParamsKernel = MLXFast.metalKernel(
+        name: "inkling2_sibling_tokens_params",
+        inputNames: ["sib"],
+        outputNames: ["out"],
+        source: """
+        const uint tid = thread_position_in_grid.x;
+        if (tid < 8u) {
+            out[tid] = (tid == 0u) ? 3.0f : ((tid == 1u) ? float(sib[0]) : 0.0f);
+        }
+        """)
+
     struct StepContext {
         let launchCache: LocalLaunchCache
         let positionsInt32, tokensParams, dummyT: MLXArray
@@ -3487,11 +3498,17 @@ extension Inkling2Kernels {
             self.launchCache = LocalLaunchCache.current
             self.positionsInt32 = pos.dtype == .int32 ? pos : pos.asType(.int32)
             if b == 1, l == 3, let sib = Inkling2SiblingVerify.current {
-                self.tokensParams = concatenated([
-                    MLXArray([Float(l)]),
-                    sib.asType(.float32).reshaped(1),
-                    MLXArray.zeros([6], dtype: .float32),
-                ], axis: 0)
+                if Inkling2DSparkModel.trimDeadWorkEnabled, sib.dtype == .int32 {
+                    self.tokensParams = Inkling2Kernels.siblingTokensParamsKernel(
+                        [sib], grid: (8, 1, 1), threadGroup: (8, 1, 1),
+                        outputShapes: [[8]], outputDTypes: [.float32])[0]
+                } else {
+                    self.tokensParams = concatenated([
+                        MLXArray([Float(l)]),
+                        sib.asType(.float32).reshaped(1),
+                        MLXArray.zeros([6], dtype: .float32),
+                    ], axis: 0)
+                }
             } else {
                 self.tokensParams = Inkling2Kernels.layerConstants.tokenCount(l)
             }
@@ -3760,13 +3777,15 @@ extension Inkling2Kernels {
         var attPregated = false
         let postAttnPrevEarly = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         // Pregate only when the fused oProj below is certain to take it (same predicate).
-        let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && engine != nil
-            && Inkling2Diagnostics.section == nil && convKernel == 4 && dtype == .bfloat16
-            && Inkling2BytesProjection.oProjPostAttnConvBank(
+        let pregateBank: Inkling2BytesRows? =
+            (Inkling2BytesProjection.attnPregateEnabled && engine != nil
+            && Inkling2Diagnostics.section == nil && convKernel == 4 && dtype == .bfloat16)
+            ? Inkling2BytesProjection.oProjPostAttnConvBank(
                 rows: rows, k: heads * headDim, products: products, offset: prep.go,
                 weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
-                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l) != nil
-            ? prep.go : nil
+                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l)
+            : nil
+        let pregateGO: Int? = pregateBank != nil ? prep.go : nil
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
@@ -3846,7 +3865,8 @@ extension Inkling2Kernels {
                 capture: capture,
                 referenceRounding: referenceRounding,
                 allowLiveRowsSkip: b == 1 && l > 1,
-                pregated: attPregated)
+                pregated: attPregated,
+                prevalidatedBank: Inkling2DSparkModel.trimDeadWorkEnabled ? pregateBank : nil)
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
