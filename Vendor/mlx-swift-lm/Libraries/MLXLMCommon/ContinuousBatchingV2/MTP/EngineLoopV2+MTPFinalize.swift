@@ -2,6 +2,7 @@
 //
 // Finalize-time target-authoritative acceptance, streaming, and KV rollback.
 
+import Cmlx
 import Foundation
 import MLX
 
@@ -311,6 +312,7 @@ extension EngineLoopV2 {
         }
         guard
             completedNativeReadback({
+                CBv2MTPSpinReadback.awaitAvailable(verify.acceptancePacket)
                 host = verify.acceptancePacket.asArray(Int32.self)
                 CBv2CoreInstrumentation.recordHostSync()
                 if mtp.usesMarginalPolicy {
@@ -1395,6 +1397,34 @@ extension EngineLoopV2 {
             }
         } catch {
             speculator.dropSpeculation(requestState: state)
+        }
+    }
+}
+
+/// `DARKBLOOM_CBV2_MTP_SPIN_READBACK` (default 1): how the engine thread waits for the round's acceptance packet
+/// before it reads it. `1` = the thread polls the packet's completion event (`_mlx_array_is_available`, a read of the
+/// shared event's value) until it is signaled, so it stays runnable through the whole wait and continues the moment
+/// the packet is complete; after 100 ms of polling (a stalled GPU) it falls back to the blocking read. `0` = the
+/// record's blocking read (`waitUntilSignaledValue` inside `asArray`). The read that follows copies the same 32-bit
+/// values either way: only how the thread waits changes.
+enum CBv2MTPSpinReadback {
+    static let mode: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_SPIN_READBACK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), let v = Int(raw)
+        else { return 1 }
+        return max(0, min(v, 1))
+    }()
+    static let capNanos: UInt64 = 100_000_000
+
+    static func awaitAvailable(_ array: MLXArray) {
+        guard mode != 0 else { return }
+        var available = false
+        guard _mlx_array_is_available(&available, array.ctx) == 0, !available else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        while true {
+            guard _mlx_array_is_available(&available, array.ctx) == 0 else { return }
+            if available { return }
+            if DispatchTime.now().uptimeNanoseconds &- start > capNanos { return }
         }
     }
 }
