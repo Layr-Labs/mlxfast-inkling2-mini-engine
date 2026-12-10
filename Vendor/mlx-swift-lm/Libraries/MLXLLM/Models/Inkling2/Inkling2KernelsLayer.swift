@@ -3759,13 +3759,17 @@ extension Inkling2Kernels {
         let convOut: MLXArray
         var attPregated = false
         let postAttnPrevEarly = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
-        // Pregate only when the fused oProj below is certain to take it (same predicate).
-        let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && engine != nil
-            && Inkling2Diagnostics.section == nil && convKernel == 4 && dtype == .bfloat16
-            && Inkling2BytesProjection.oProjPostAttnConvBank(
+        let cachedOProjBank: Inkling2BytesRows? =
+            (engine != nil && Inkling2Diagnostics.section == nil
+                && convKernel == 4 && dtype == .bfloat16)
+            ? Inkling2BytesProjection.oProjPostAttnConvBank(
                 rows: rows, k: heads * headDim, products: products, offset: prep.go,
                 weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
-                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l) != nil
+                convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l)
+            : nil
+        // Pregate only when the fused oProj below is certain to take it (same predicate).
+        let pregateGO: Int? =
+            (Inkling2BytesProjection.attnPregateEnabled && cachedOProjBank != nil)
             ? prep.go : nil
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
@@ -3846,7 +3850,8 @@ extension Inkling2Kernels {
                 capture: capture,
                 referenceRounding: referenceRounding,
                 allowLiveRowsSkip: b == 1 && l > 1,
-                pregated: attPregated)
+                pregated: attPregated,
+                preBank: cachedOProjBank)
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState

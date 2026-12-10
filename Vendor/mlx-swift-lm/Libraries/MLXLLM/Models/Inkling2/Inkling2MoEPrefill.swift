@@ -74,6 +74,12 @@ enum Inkling2MoEPrefill {
     static let regNaxMode: Int = {
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_REGNAX_MODE"] ?? "") ?? 0
     }()
+    /// `DARKBLOOM_INKLING2_PREFILL_CONTIG=0` keeps 3-bucket remainder LPT; default ON uses 4-tier
+    /// expert-contiguous LPT (`ADAPT=2`, keeping hot experts adjacent in L2 + aligned N-tiles, 0-ULP).
+    static let planContigEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_CONTIG")
+    /// `DARKBLOOM_INKLING2_PREFILL_MX_BK64=0` keeps BK=32 MXFP8 RegNax; default ON pairs consecutive
+    /// 32-element MXFP8 tiles into BK=64 NAX ops over unchanged 584-u4 chunks (halves NAX ops, 0-ULP).
+    static let mxBk64Enabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_MX_BK64")
 
     /// `DARKBLOOM_INKLING2_PREFILL_DEQ_FAST=0` keeps the original dequant-to-threadgroup code
     /// (`dequant8_nvfp4`, MXFP8 `store_one`). On (default): the same BF16 tile bits with fewer
@@ -529,7 +535,7 @@ enum Inkling2MoEPrefill {
             )
         ) {
             planKernel.prepare(
-                template: [("E", experts), ("BM", tile.rows), ("ADAPT", false)],
+                template: [("E", experts), ("BM", tile.rows), ("ADAPT", 0)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
                 outputDTypes: [.int32, .int32, .int32])
@@ -739,67 +745,123 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (simdgroup_index_in_threadgroup == 0) {
     const int lane = int(thread_index_in_simdgroup);
     int tot[EPL];
-    int pairs = 0, b_cnt = 0, m_cnt = 0, s_cnt = 0;
-    for (int j = 0; j < EPL; j++) {
-        const int x = lane * EPL + j;
-        const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
-        tot[j] = c;
-        pairs += c;
-        if constexpr (ADAPT) {
-            for (int q = 0; q * BM < c; q++) {
-                const int rem = min(BM, c - q * BM);
-                if (rem > 32) b_cnt += 2;
-                else if (rem > 16) m_cnt += 1;
-                else s_cnt += 1;
+    int pairs = 0;
+    if constexpr (ADAPT == 2) {
+        int t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+        for (int j = 0; j < EPL; j++) {
+            const int x = lane * EPL + j;
+            const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
+            tot[j] = c;
+            pairs += c;
+            if (c > 0) {
+                int ec = 0;
+                for (int q = 0; q * BM < c; q++) {
+                    const int rem = min(BM, c - q * BM);
+                    ec += (rem > 32) ? 2 : 1;
+                }
+                if (c > 64) t0 += ec;
+                else if (c > 32) t1 += ec;
+                else if (c > 16) t2 += ec;
+                else t3 += ec;
             }
-        } else {
-            b_cnt += (c + BM - 1) / BM;
         }
-    }
-    int at = simd_prefix_exclusive_sum(pairs);
-    int ob = simd_prefix_exclusive_sum(b_cnt);
-    if constexpr (ADAPT) {
-        const int tot_b = simd_sum(b_cnt);
-        const int tot_m = simd_sum(m_cnt);
-        int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
-        int os = tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+        int at = simd_prefix_exclusive_sum(pairs);
+        const int tot0 = simd_sum(t0), tot1 = simd_sum(t1), tot2 = simd_sum(t2), tot3 = simd_sum(t3);
+        int o0 = simd_prefix_exclusive_sum(t0);
+        int o1 = tot0 + simd_prefix_exclusive_sum(t1);
+        int o2 = tot0 + tot1 + simd_prefix_exclusive_sum(t2);
+        int o3 = tot0 + tot1 + tot2 + simd_prefix_exclusive_sum(t3);
         for (int j = 0; j < EPL; j++) {
             const int x = lane * EPL + j;
             if (x < E) {
+                const int c = tot[j];
                 atomic_store_explicit(&counts[x], at, memory_order_relaxed);
-                for (int q = 0; q * BM < tot[j]; q++) {
-                    const int rem = min(BM, tot[j] - q * BM);
-                    const int fst = at + q * BM;
-                    if (rem > 32) {
-                        *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
-                        *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
-                        ob += 2;
-                    } else if (rem > 16) {
-                        *reinterpret_cast<device int4*>(tiles + om * 4) = int4(x, fst, rem, 0);
-                        om += 1;
-                    } else {
-                        *reinterpret_cast<device int4*>(tiles + os * 4) = int4(x, fst, rem, 0);
-                        os += 1;
+                if (c > 0) {
+                    int dst = (c > 64) ? o0 : ((c > 32) ? o1 : ((c > 16) ? o2 : o3));
+                    for (int q = 0; q * BM < c; q++) {
+                        const int rem = min(BM, c - q * BM);
+                        const int fst = at + q * BM;
+                        if (rem > 32) {
+                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
+                            *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
+                            dst += 2;
+                        } else {
+                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                            dst += 1;
+                        }
                     }
+                    if (c > 64) o0 = dst;
+                    else if (c > 32) o1 = dst;
+                    else if (c > 16) o2 = dst;
+                    else o3 = dst;
                 }
-                at += tot[j];
+                at += c;
             }
         }
-        if (lane == 31) ntiles = os;
+        if (lane == 0) ntiles = tot0 + tot1 + tot2 + tot3;
     } else {
+        int b_cnt = 0, m_cnt = 0, s_cnt = 0;
         for (int j = 0; j < EPL; j++) {
             const int x = lane * EPL + j;
-            if (x < E) {
-                atomic_store_explicit(&counts[x], at, memory_order_relaxed);
-                for (int q = 0; q * BM < tot[j]; q++) {
-                    *reinterpret_cast<device int4*>(tiles + ob * 4) =
-                        int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
-                    ob += 1;
+            const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
+            tot[j] = c;
+            pairs += c;
+            if constexpr (ADAPT == 1) {
+                for (int q = 0; q * BM < c; q++) {
+                    const int rem = min(BM, c - q * BM);
+                    if (rem > 32) b_cnt += 2;
+                    else if (rem > 16) m_cnt += 1;
+                    else s_cnt += 1;
                 }
-                at += tot[j];
+            } else {
+                b_cnt += (c + BM - 1) / BM;
             }
         }
-        if (lane == 31) ntiles = ob;
+        int at = simd_prefix_exclusive_sum(pairs);
+        int ob = simd_prefix_exclusive_sum(b_cnt);
+        if constexpr (ADAPT == 1) {
+            const int tot_b = simd_sum(b_cnt);
+            const int tot_m = simd_sum(m_cnt);
+            int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
+            int os = tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+            for (int j = 0; j < EPL; j++) {
+                const int x = lane * EPL + j;
+                if (x < E) {
+                    atomic_store_explicit(&counts[x], at, memory_order_relaxed);
+                    for (int q = 0; q * BM < tot[j]; q++) {
+                        const int rem = min(BM, tot[j] - q * BM);
+                        const int fst = at + q * BM;
+                        if (rem > 32) {
+                            *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
+                            *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
+                            ob += 2;
+                        } else if (rem > 16) {
+                            *reinterpret_cast<device int4*>(tiles + om * 4) = int4(x, fst, rem, 0);
+                            om += 1;
+                        } else {
+                            *reinterpret_cast<device int4*>(tiles + os * 4) = int4(x, fst, rem, 0);
+                            os += 1;
+                        }
+                    }
+                    at += tot[j];
+                }
+            }
+            if (lane == 31) ntiles = os;
+        } else {
+            for (int j = 0; j < EPL; j++) {
+                const int x = lane * EPL + j;
+                if (x < E) {
+                    atomic_store_explicit(&counts[x], at, memory_order_relaxed);
+                    for (int q = 0; q * BM < tot[j]; q++) {
+                        *reinterpret_cast<device int4*>(tiles + ob * 4) =
+                            int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
+                        ob += 1;
+                    }
+                    at += tot[j];
+                }
+            }
+            if (lane == 31) ntiles = ob;
+        }
     }
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -810,7 +872,7 @@ for (int i = tid; i < P; i += nt) {
     order[slot] = i;
     inv[i] = slot;
 }
-const int maxt = ADAPT ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
+const int maxt = (ADAPT > 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
 for (int row = ntiles + tid; row < maxt; row += nt) {
     *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
 }
@@ -2075,14 +2137,14 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 if sampleMX == nil { sampleMX = ((bUp, pUp), (bDn, pDn), mlp.gateSoftcap, mlp.upSoftcap, mlp.router.topK) }
             }
         }
-        let adapt = regNaxUsesAdapt
+        let adaptMode = regNaxUsesAdapt ? (planContigEnabled ? 2 : 1) : 0
         func warmSample(_ s: Sample, fits: Set<Bool>) {
             let actTable = constants.activationFactors(s.gCap, s.uCap)
             let capsRaw = constants.caps(s.gCap, s.uCap)
             let dummyX = MLXArray.zeros([1, s.up.0.inputs], dtype: .bfloat16)
             let dummyIdx = MLXArray(Array(0 ..< UInt32(s.topK)), [s.topK])
             let pl = planKernel(
-                [dummyIdx], template: [("E", s.up.0.experts), ("BM", 64), ("ADAPT", adapt)],
+                [dummyIdx], template: [("E", s.up.0.experts), ("BM", 64), ("ADAPT", adaptMode)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[s.topK * 4], [s.topK], [s.topK]],
                 outputDTypes: [.int32, .int32, .int32])
@@ -2195,23 +2257,27 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
         let allFit = allFitOverride ?? pack.allFit
         let fastDeq = (Inkling2PrefillOpt.regNaxOpt & 1) != 0
+        let contigNt = effLmode == 1 && planContigEnabled
+        let bk64 = isMx && mxBk64Enabled && bank.inputs % 576 == 0
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
-            + (cfg.gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
+            + (cfg.gridXY ? 64 : 0) + (fastDeq ? 128 : 0) + (contigNt ? 256 : 0) + (bk64 ? 512 : 0)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4,
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
-            tile: Tile(rows: 64, columns: 32, depth: isMx ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0))
+            tile: Tile(rows: 64, columns: 32, depth: (isMx && !bk64) ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0))
         let gx = cfg.gridXY ? (nGroups * effThreads) : (maxTiles * effThreads)
         let gy = cfg.gridXY ? maxTiles : nGroups
         let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
         let launch = launches.launch(key) {
-            (isMx ? regNaxMXFP8Kernel : regNaxNVFP4Kernel).prepare(
-                template: [
-                    ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
-                    ("LMODE", effLmode), ("SGN", effSgN),
-                    ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
-                    ("FAST_DEQ", fastDeq),
-                ],
+            var tpl: [(String, any KernelTemplateArg)] = [
+                ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
+                ("LMODE", effLmode), ("SGN", effSgN),
+                ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
+                ("FAST_DEQ", fastDeq), ("CONTIG_NT", contigNt),
+            ]
+            if isMx { tpl.append(("BK64", bk64)) }
+            return (isMx ? regNaxMXFP8Kernel : regNaxNVFP4Kernel).prepare(
+                template: tpl,
                 grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                 outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
                 outputDTypes: [.bfloat16])
@@ -2227,13 +2293,14 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     ) -> (projected: MLXArray, invOrder: MLXArray) {
         let rows = x.dim(0), pairs = rows * topK, experts = gateUp.experts, bm = 64
         let adapt = regNaxUsesAdapt && gateUp.outputs % 128 == 0 && down.outputs % 128 == 0
+        let adaptMode = adapt ? (planContigEnabled ? 2 : 1) : 0
         let maximumTiles = adapt ? (pairs / 32 + min(experts, pairs)) : (pairs / bm + min(experts, pairs))
         let plan = launches.launch(
-            Key(kind: adapt ? 26 : 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
+            Key(kind: adaptMode == 2 ? 27 : (adaptMode == 1 ? 26 : 0), format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
                 tile: Tile(rows: bm, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16))
         ) {
             planKernel.prepare(
-                template: [("E", experts), ("BM", bm), ("ADAPT", adapt)],
+                template: [("E", experts), ("BM", bm), ("ADAPT", adaptMode)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
                 outputDTypes: [.int32, .int32, .int32])
@@ -2321,7 +2388,7 @@ inline void hw_e4m3x8_bf(uint2 v, thread vec<bfloat, 4>& lo, thread vec<bfloat, 
 #endif
 }
 
-template <int LMODE, int SGN, int N>
+template <int LMODE, int SGN, int N, bool CONTIG_NT = false>
 __attribute__((always_inline))
 inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
                         thread uint& nt, thread uint& m_off, thread uint& m_rem) {
@@ -2338,7 +2405,11 @@ inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
         m_off = (sgid >> 1u) * 32u;
         if (m_off >= cnt) return false;
         m_rem = min(32u, cnt - m_off);
-        nt = ((flag == 2u) ? (N_TILES >> 1u) : 0u) + xblk * 2u + (sgid & 1u);
+        if constexpr (CONTIG_NT) {
+            nt = xblk * 4u + ((flag == 2u) ? 2u : 0u) + (sgid & 1u);
+        } else {
+            nt = ((flag == 2u) ? (N_TILES >> 1u) : 0u) + xblk * 2u + (sgid & 1u);
+        }
     }
     return nt < N_TILES;
 }
@@ -2606,7 +2677,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if constexpr (!FAST_DEQ) { if (cnt == 0u) return; }
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt, m_off, m_rem;
-if (!rnax::assign_tile<LMODE, SGN, N>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
+if (!rnax::assign_tile<LMODE, SGN, N, CONTIG_NT>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
 
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
@@ -2776,7 +2847,7 @@ const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 if (cnt == 0u) return;
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt, m_off, m_rem;
-if (!rnax::assign_tile<LMODE, SGN, N>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
+if (!rnax::assign_tile<LMODE, SGN, N, CONTIG_NT>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
 
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
@@ -2794,11 +2865,12 @@ auto run_shape = [&](auto tag_m0) {
     metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
         const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
         metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
+    constexpr int BK = BK64 ? 64 : 32;
     constexpr auto desc0 = rnax::matmul2d_descriptor(
-        M0, 32, 32, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+        M0, 32, BK, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
     rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
     auto wCT = op0.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-    auto sX0 = tX0.template slice<32, M0>(0, 0);
+    auto sX0 = tX0.template slice<BK, M0>(0, 0);
     auto cT0 = op0.template get_destination_cooperative_tensor<
         rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
     #pragma clang loop unroll(full)
@@ -2850,13 +2922,31 @@ auto run_shape = [&](auto tag_m0) {
                     rnax::hw_e4m3x8_bf(w0.zw, l1, h1); l1 *= bsc1; h1 *= bsc1;
                     rnax::hw_e4m3x8_bf(w1.xy, l2, h2); l2 *= bsc2; h2 *= bsc2;
                     rnax::hw_e4m3x8_bf(w1.zw, l3, h3); l3 *= bsc3; h3 *= bsc3;
-                    #pragma clang loop unroll(full)
-                    for (int j = 0; j < 4; ++j) {
-                        wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
-                        wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                    if constexpr (BK64) {
+                        if ((kt & 1u) == 0u) {
+                            #pragma clang loop unroll(full)
+                            for (int j = 0; j < 4; ++j) {
+                                wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                                wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                            }
+                        } else {
+                            #pragma clang loop unroll(full)
+                            for (int j = 0; j < 4; ++j) {
+                                wCT[32+j] = l0[j]; wCT[36+j] = l1[j]; wCT[40+j] = l2[j]; wCT[44+j] = l3[j];
+                                wCT[48+j] = h0[j]; wCT[52+j] = h1[j]; wCT[56+j] = h2[j]; wCT[60+j] = h3[j];
+                            }
+                            auto s0 = tX0.template slice<64, M0>(int((kt - 1u) * 32u), 0);
+                            op0.run(s0, wCT, cT0);
+                        }
+                    } else {
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                            wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                        }
+                        auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
+                        op0.run(s0, wCT, cT0);
                     }
-                    auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
-                    op0.run(s0, wCT, cT0);
                 }
             };
             if constexpr (ALL_FIT) {
@@ -2902,13 +2992,31 @@ auto run_shape = [&](auto tag_m0) {
                 rnax::hw_e4m3x8_bf(w0.zw, l1, h1); l1 *= bsc1; h1 *= bsc1;
                 rnax::hw_e4m3x8_bf(w1.xy, l2, h2); l2 *= bsc2; h2 *= bsc2;
                 rnax::hw_e4m3x8_bf(w1.zw, l3, h3); l3 *= bsc3; h3 *= bsc3;
-                #pragma clang loop unroll(full)
-                for (int j = 0; j < 4; ++j) {
-                    wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
-                    wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                if constexpr (BK64) {
+                    if ((kt & 1u) == 0u) {
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                            wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                        }
+                    } else {
+                        #pragma clang loop unroll(full)
+                        for (int j = 0; j < 4; ++j) {
+                            wCT[32+j] = l0[j]; wCT[36+j] = l1[j]; wCT[40+j] = l2[j]; wCT[44+j] = l3[j];
+                            wCT[48+j] = h0[j]; wCT[52+j] = h1[j]; wCT[56+j] = h2[j]; wCT[60+j] = h3[j];
+                        }
+                        auto s0 = tX0.template slice<64, M0>(int((kt - 1u) * 32u), 0);
+                        op0.run(s0, wCT, cT0);
+                    }
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (int j = 0; j < 4; ++j) {
+                        wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                        wCT[16+j] = h0[j]; wCT[20+j] = h1[j]; wCT[24+j] = h2[j]; wCT[28+j] = h3[j];
+                    }
+                    auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
+                    op0.run(s0, wCT, cT0);
                 }
-                auto s0 = tX0.template slice<32, M0>(int(kt * 32u), 0);
-                op0.run(s0, wCT, cT0);
             }
         }
         ch_off += 584ul;
