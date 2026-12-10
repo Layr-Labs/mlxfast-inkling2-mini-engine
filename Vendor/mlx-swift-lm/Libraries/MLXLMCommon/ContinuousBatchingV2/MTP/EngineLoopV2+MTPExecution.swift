@@ -772,11 +772,11 @@ extension EngineLoopV2 {
                 ? rec.request.promptTokens : nil)
     }
 
-    /// `DARKBLOOM_INKLING2_PROMPT_LOOKUP=0` disables n-gram prompt-lookup drafting (default on).
+    /// `DARKBLOOM_INKLING2_PROMPT_LOOKUP=1` enables n-gram prompt-lookup drafting (default off: on the M5 the DSpark drafts beat lookup drafts, about 2.7 % fewer rounds).
     static let mtpPromptLookupEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_LOOKUP"]?
             .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }()
     /// `DARKBLOOM_INKLING2_PL_SKIP_DSPARK=0` keeps running DSpark on lookup hits (default on).
     /// Emit a fast-path round's committed tokens at finalize instead of after the
