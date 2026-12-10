@@ -2798,7 +2798,46 @@ enum Inkling2PagedAttentionMetal {
     /// Eliminates `attentionPrepKernel` dispatch and all intermediate Q/K/V/rel/sink DRAM round-trips;
     /// stages prepared Q/rel/sinks/new-KV in TG SRAM (`< 15 KB`, `63-68 GPRs`, `0 B` spill on `g17s`),
     /// writes new K/V directly to pages and updated conv states to `cn` on `z == 0`. 0-ULP exact.
-    static let fused8PrepBody = #"""
+    static let fused8PrepBody = fusedPrepSource(preload: false)
+
+    static func fusedPrepSource(preload: Bool) -> String {
+        // Preserve the logical z extent for the attention workspace and arrival counters.
+        let partitionCount = preload ? """
+            const uint nx = threadgroups_per_grid.x;
+            const uint planes = (uint(PRELOAD_GROUPS) + nx - 1u) / nx;
+            const int maxparts = int(threadgroups_per_grid.z - planes);
+            if (z >= maxparts) {
+                const uint group = uint(z - maxparts) * nx + threadgroup_position_in_grid.x;
+                if (group >= uint(PRELOAD_GROUPS)) return;
+                const device uint4* src = (const device uint4*)preloadBuffer;
+                const uint gid = group * 256u + tid;
+                const uint stride = uint(PRELOAD_GROUPS) * 256u;
+                uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+                uint i = gid;
+                const uint end = uint(PRELOAD_VECTORS);
+                const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
+                for (; i + s3 < end; i += s4) {
+                    const uint4 v0 = src[i];
+                    const uint4 v1 = src[(i + stride)];
+                    const uint4 v2 = src[(i + s2)];
+                    const uint4 v3 = src[(i + s3)];
+                    acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+                    acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+                    acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+                    acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+                }
+                for (; i < end; i += stride) {
+                    const uint4 v = src[i];
+                    acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+                }
+                const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+                if (thread_index_in_simdgroup == 0u) {
+                    preloadReceipt[group * 8u + simdgroup_index_in_threadgroup] = acc;
+                }
+                return;
+            }
+            """ : "const int maxparts = (int)threadgroups_per_grid.z;"
+        return #"""
             constexpr int NF = D / 8;
             constexpr int C_PER_SG = NF / 4;
             constexpr int E = D / 32;
@@ -2812,7 +2851,7 @@ enum Inkling2PagedAttentionMetal {
             const uint tid = thread_position_in_threadgroup.x;
             const int b = (int)threadgroup_position_in_grid.y;
             const int z = (int)threadgroup_position_in_grid.z;
-            const int maxparts = (int)threadgroups_per_grid.z;
+            \#(partitionCount)
             const int nrows = (int)threadgroups_per_grid.y;
             const int L = prod_shape[0] / nrows;
             PAGES_DECL
@@ -3231,6 +3270,7 @@ enum Inkling2PagedAttentionMetal {
         """# + "\n" + fused8Epilogue.replacingOccurrences(
             of: "sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]", with: "tg_sk[sg]")
             .replacingOccurrences(of: fused8OutStore, with: fusedPrepGatedOutStore)
+    }
 
     private static let fused8OutStore =
         "reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;"

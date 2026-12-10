@@ -3957,6 +3957,10 @@ extension Inkling2Kernels {
                 weight: attention.outputProjection.weight, convState: postAttnPrevEarly,
                 convWeight: prep.postAttnConvFlat, hidden: flat, tokens: l)
             : nil
+        let oProjSlcBytes = (rows >= 1 && rows <= 4 && engine != nil && Inkling2Diagnostics.section == nil
+            && Inkling2BytesProjection.slcTouchOProjMB > 0)
+            ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
+        var attentionPreload: MLXArray?
         let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && cachedOProjBank != nil
             ? prep.go : nil
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
@@ -3975,6 +3979,13 @@ extension Inkling2Kernels {
                         kdo: prep.kdo, vdo: prep.vdo, isFull: isFull,
                         referenceRounding: referenceRounding, capture: capture)
                     fp.gateOffset = pregateGO
+                    if b == 1, l == 3, oProjSlcBytes > 0, Inkling2PagedAttention.preloadDuringAttention,
+                        let weight = cachedOProjBank?.packedPreTile
+                    {
+                        fp.preloadBuffer = weight
+                        fp.preloadVectors = min(weight.nbytes / 16, oProjSlcBytes / 16)
+                        fp.preloadGroups = max(1, min(Inkling2BytesProjection.slcTouchTGs, 128))
+                    }
                     return fp
                 }(),
                 fallback: {
@@ -3996,6 +4007,7 @@ extension Inkling2Kernels {
             attended = fusedRes.output
             convOut = fusedRes.convState
             attPregated = fusedRes.gated
+            attentionPreload = fusedRes.preload
         } else {
             let prepared = runUnfusedPrep()
             if engine == nil {
@@ -4026,14 +4038,11 @@ extension Inkling2Kernels {
         let canPackPlan = b == 1 && convKernel == 4
             && canUsePackedPlan(dtype: dtype, rows: rows, experts: prep.gateUp.experts, topK: router.topK,
                                 gateUp: prep.gateUp, down: prep.downBank)
-        let oProjSlcBytes = (rows >= 1 && rows <= 4 && engine != nil && Inkling2Diagnostics.section == nil
-            && Inkling2BytesProjection.slcTouchOProjMB > 0)
-            ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
-        let oProjSlcDep: MLXArray? = (oProjSlcBytes > 0)
+        let oProjSlcDep: MLXArray? = attentionPreload ?? ((oProjSlcBytes > 0)
             ? cachedOProjBank?.packedPreTile.flatMap {
                 Inkling2BytesProjection.slcTouch($0, byteCount: oProjSlcBytes, orderDep: products)
             }
-            : nil
+            : nil)
         var moeSlcOrderDep: MLXArray? = nil
         let moeSlcActive = rows >= 2 && rows <= 4 && Inkling2Diagnostics.section == nil
             && Inkling2BytesProjection.slcMoeExp > 0
