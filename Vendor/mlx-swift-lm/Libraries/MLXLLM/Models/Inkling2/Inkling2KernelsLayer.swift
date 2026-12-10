@@ -1426,6 +1426,231 @@ if (tid < OUTS * SK) {
             ensureRowContiguous: !convolved)
     }
 
+    private static let gatedMultiColumnEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_DOWN_COLUMNS"] != "0"
+
+    /// One eight-output tile per group. Live rows reuse each gate's unchanged weight panel
+    /// as separate MMA columns. Virtual lanes preserve the scalar and split-K reductions.
+    private static let gatedMultiColumnKernel = MLXFast.metalKernel(
+        name: "inkling2_attention_gates_multi_column",
+        inputNames: ["p", "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
+            "dw0", "dw1", "dw2", "liveRows"],
+        outputNames: ["hg", "dn"],
+        source: """
+        constexpr int ROWS = 3, NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
+        constexpr int KD = H * 2, RSTR = NSGP + 1, RSPAN = (S < 2 ? 2 : S) * (RSTR + 1) + 4;
+        constexpr int NITER = KD / (32 * SK), PF = NITER < 3 ? NITER : 3;
+        static_assert(NN == 3 && SK == 8 && RANK % 8 == 0 && H % 256 == 0);
+        threadgroup uint4 xs4[(ROWS * KD * sizeof(PO) + 15) / 16];
+        static_assert(ROWS * RSPAN <= SK * 64);
+        threadgroup float scratch[SK * 64];
+        threadgroup float* red = scratch;
+        threadgroup float* mma = scratch;
+        threadgroup PO* xs = reinterpret_cast<threadgroup PO*>(xs4);
+        const int tid = int(thread_index_in_threadgroup), lane = int(thread_index_in_simdgroup);
+        const int sgi = int(simdgroup_index_in_threadgroup), grp = int(threadgroup_position_in_grid.x);
+        const int first = grp * 8, gsel = first / RANK, localOut = first % RANK, qsel = NQ == 3 ? gsel : 0;
+        const int lr = min(ROWS, max(1, liveRows[0]));
+        const float rinv = 1.0f / float(H);
+        auto prepareRows = [&](auto liveCount) __attribute__((always_inline)) {
+            constexpr int L = decltype(liveCount)::value;
+            float st[L][S][EPT];
+            float hiddenMix[L][EPT], message[L][EPT];
+            #pragma unroll
+            for (int j = 0; j < L; ++j) {
+                const int v = sgi + j * NSGP, row = v % L, vs = v / L;
+                const size_t base = size_t(row) * H;
+                #pragma unroll
+                for (int s = 0; s < S; ++s) {
+                    const device T* block = s == 0 ? b0 : s == 1 ? b1 :
+                        s == 2 ? b2 : s == 3 ? b3 : s == 4 ? b4 : b5;
+                    float ss = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < EPT; ++i) {
+                        const int e = vs * 32 + lane + NT * i;
+                        const float value = e >= H ? 0.0f : s == S - 1 ? float(p[base + e]) : float(block[base + e]);
+                        st[j][s][i] = value;
+                        if constexpr (NQ != 0) ss = fma(value, value, ss);
+                    }
+                    if constexpr (NQ != 0) {
+                        const float sum = ink2_simd_total(ss);
+                        if (lane == 0) red[row * RSPAN + s * RSTR + vs] = sum;
+                    }
+                }
+            }
+            if constexpr (NQ != 0) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sgi < L && lane < S) {
+                    threadgroup float* rowRed = red + sgi * RSPAN;
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int v = 0; v < NSGP; ++v) sum += rowRed[lane * RSTR + v];
+                    rowRed[S * RSTR + lane] = metal::precise::rsqrt(sum * rinv + 1e-6f);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (int j = 0; j < L; ++j) {
+                    const int v = sgi + j * NSGP, row = v % L, vs = v / L;
+                    threadgroup float* rowRed = red + row * RSPAN;
+                    #pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        const float scale = rowRed[S * RSTR + s];
+                        float dot = 0.0f;
+                        #pragma unroll
+                        for (int i = 0; i < EPT; ++i) {
+                            const int e = vs * 32 + lane + NT * i;
+                            const float q = e < H ? qy[qsel * H + e] : 0.0f;
+                            st[j][s][i] *= scale;
+                            dot = fma(st[j][s][i], q, dot);
+                        }
+                        dot = ink2_simd_total(dot);
+                        if (lane == 0) rowRed[s * RSTR + vs] = dot;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sgi < L && lane < S) {
+                    threadgroup float* rowRed = red + sgi * RSPAN;
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int v = 0; v < NSGP; ++v) dot += rowRed[lane * RSTR + v];
+                    dot *= metal::precise::rsqrt(float(H));
+                    float mx = dot;
+                    #pragma unroll
+                    for (int k = 0; k < S; ++k) mx = max(mx, simd_shuffle(dot, ushort(k)));
+                    const float ex = metal::precise::exp(dot - mx);
+                    float den = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < S; ++k) den += simd_shuffle(ex, ushort(k));
+                    rowRed[S * RSTR + lane] = ex / den;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            #pragma unroll
+            for (int j = 0; j < L; ++j) {
+                const int v = sgi + j * NSGP, row = v % L, vs = v / L;
+                threadgroup float* rowRed = red + row * RSPAN;
+                float hh = 0.0f, mm = 0.0f;
+                const int64_t mBase = row * m_strides[0] + (MSG0 + gsel) * m_strides[1];
+                #pragma unroll
+                for (int i = 0; i < EPT; ++i) {
+                    const int e = vs * 32 + lane + NT * i;
+                    float value = st[j][S - 1][i];
+                    if constexpr (NQ != 0) {
+                        value = 0.0f;
+                        #pragma unroll
+                        for (int s = 0; s < S; ++s) value = fma(rowRed[S * RSTR + s], st[j][s][i], value);
+                    }
+                    if (e < H && localOut == 0) hg[(size_t(gsel) * ROWS + row) * H + e] = value;
+                    const float msg = e < H ? float(m[mBase + e * m_strides[2]]) : 0.0f;
+                    hiddenMix[j][i] = value;
+                    message[j][i] = msg;
+                    hh = fma(value, value, hh);
+                    mm = fma(msg, msg, mm);
+                }
+                hh = ink2_simd_total(hh);
+                mm = ink2_simd_total(mm);
+                if (lane == 0) { rowRed[vs] = hh; rowRed[RSTR + vs] = mm; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgi < L && lane < 2) {
+                threadgroup float* rowRed = red + sgi * RSPAN;
+                float sum = 0.0f;
+                #pragma unroll
+                for (int v = 0; v < NSGP; ++v) sum += rowRed[lane * RSTR + v];
+                rowRed[2 * RSTR + lane] = metal::precise::rsqrt(sum * rinv + 1e-6f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (int j = 0; j < L; ++j) {
+                const int v = sgi + j * NSGP, row = v % L, vs = v / L;
+                const float hs = red[row * RSPAN + 2 * RSTR], ms = red[row * RSPAN + 2 * RSTR + 1];
+                #pragma unroll
+                for (int i = 0; i < EPT; ++i) {
+                    const int e = vs * 32 + lane + NT * i;
+                    if (e < H) {
+                        xs[row * KD + e] = static_cast<PO>(hiddenMix[j][i] * hs);
+                        xs[row * KD + H + e] = static_cast<PO>(message[j][i] * ms);
+                    }
+                }
+            }
+        };
+        if (lr == 1) prepareRows(ink2_gate_row_count<1>{});
+        else if (lr == 2) prepareRows(ink2_gate_row_count<2>{});
+        else prepareRows(ink2_gate_row_count<3>{});
+
+        const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+        const int sh = (fm & 1) * 16, sub = fn / 2, xoff = (fm / 2) * 8;
+        const device DWT* dw = gsel == 0 ? dw0 : gsel == 1 ? dw1 : dw2;
+        const device uint4* wp = (const device uint4*)(dw + size_t(localOut + fm) * KD + sub * 8);
+        uint4 wb[PF];
+        if (sgi < SK) {
+            #pragma unroll
+            for (int j = 0; j < PF; j++) wb[j] = wp[(sgi + j * SK) * 4];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgi < SK) {
+            const threadgroup PO* xr = xs + min(sub, lr - 1) * KD + xoff;
+            const uint baseLane = uint(lane) & ~9u;
+            const int r0 = min(fn, lr - 1), r1 = min(fn + 1, lr - 1);
+            const ushort s0 = ushort(baseLane | uint(r0 & 1) | (uint(r0 & 2) << 2));
+            const ushort s1 = ushort(baseLane | uint(r1 & 1) | (uint(r1 & 2) << 2));
+            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (int i0 = 0; i0 < NITER; i0 += PF) {
+                #pragma unroll
+                for (int j = 0; j < PF; ++j) {
+                    const int i = i0 + j;
+                    if (i < NITER) {
+                        const uint4 cur = wb[j];
+                        if (i + PF < NITER) wb[j] = wp[(sgi + (i + PF) * SK) * 4];
+                        const int stripe = sgi + i * SK;
+                        const uint4 xw = *((const threadgroup uint4*)(xr + stripe * 32));
+                        const uint2 mr = as_type<uint2>(ushort4(xw >> uint(sh)));
+                        const uint2 cu = uint2(simd_shuffle(mr.x, s0), simd_shuffle(mr.y, s0));
+                        const uint2 cv = uint2(simd_shuffle(mr.x, s1), simd_shuffle(mr.y, s1));
+                        ink2_gate_mma4<PO>(acc, cur, cu, cv);
+                    }
+                }
+            }
+            simdgroup_store(acc, mma + sgi * 64, 8);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 8 * lr) {
+            const int row = tid / 8, output = tid % 8, pos = output * 8 + row;
+            float value = mma[pos];
+            #pragma unroll
+            for (int i = 1; i < SK; ++i) value += mma[i * 64 + pos];
+            dn[size_t(row) * (NN * RANK) + first + output] = static_cast<DOT>(value);
+        }
+        """,
+        header: rowHeader + """
+        template <int N> struct ink2_gate_row_count { static constexpr int value = N; };
+
+        template <typename T>
+        inline void ink2_gate_mma2(thread simdgroup_float8x8& acc, uint p, T u, T v) {
+            const vec<T, 2> q = as_type<vec<T, 2>>(p);
+            simdgroup_matrix<T, 8, 8> A, B;
+            A.thread_elements()[0] = q.x;
+            A.thread_elements()[1] = q.y;
+            B.thread_elements()[0] = u;
+            B.thread_elements()[1] = v;
+            simdgroup_multiply_accumulate(acc, A, B, acc);
+        }
+
+        template <typename T>
+        inline void ink2_gate_mma4(thread simdgroup_float8x8& acc, uint4 cur, uint2 mu, uint2 mw) {
+            if constexpr (sizeof(T) == 2) {
+                const vec<T, 4> ub = as_type<vec<T, 4>>(mu);
+                const vec<T, 4> vb = as_type<vec<T, 4>>(mw);
+                ink2_gate_mma2<T>(acc, cur.x, ub.x, vb.x);
+                ink2_gate_mma2<T>(acc, cur.y, ub.y, vb.y);
+                ink2_gate_mma2<T>(acc, cur.z, ub.z, vb.z);
+                ink2_gate_mma2<T>(acc, cur.w, ub.w, vb.w);
+            }
+        }
+        """,
+        ensureRowContiguous: true)
+
     private static let mixDownKernels = [
         mixDownKernel(convolved: false), mixDownKernel(convolved: true),
     ]
@@ -1497,7 +1722,10 @@ if (tid < OUTS * SK) {
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
         key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0)
-        let kernel = mixDownKernels[convolved == nil ? 0 : 1]
+        let share = gatedMultiColumnEnabled && mmaDown && nn == 3 && rows == 3 && rank == 64
+            && hidden == 2304 && s >= 2 && s <= 4 && convolved == nil && !capture && msg0 == 0
+        if share { key.f += 1_000_000 }
+        let kernel = share ? gatedMultiColumnKernel : mixDownKernels[convolved == nil ? 0 : 1]
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
@@ -1509,7 +1737,7 @@ if (tid < OUTS * SK) {
             else { t.append(("PT", partialType)) }
             let outShapes = [[nn, rows, hidden], [rows, nn * rank]] + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
             return kernel.prepare(
-                template: t, grid: (rowThreads * (nn * rank / outs), rows, 1), threadGroup: (rowThreads, 1, 1),
+                template: t, grid: (rowThreads * (nn * rank / (share ? 8 : outs)), share ? 1 : rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: outShapes, outputDTypes: [.float32, downType] + (convolved == nil ? [] : [.float32, dtype]))
         }
         let dT = layerConstants.dummy(dtype), ln = nn - 1
