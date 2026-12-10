@@ -1902,22 +1902,12 @@ if constexpr (PAREPI) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = att_shape[0];
+const int ks = int(simdgroup_index_in_threadgroup), count = PREPACKED ? prod_shape[0] : att_shape[0];
 const int lr = min(count, max(1, liveRows[0]));
 const int gtile = int(threadgroup_position_in_grid.x);
 const int first0 = gtile * 16;
 const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
-const uint sh = (fm & 1u) ? 16u : 0u;
-const uint sub = fn >> 1, xoff = (fm >> 1) * 8u;
-const uint myR = min(sub, uint(lr - 1)), baseLane = lane & ~9u;
-const uint aBase = myR * uint(K) + xoff;
-const uint pBase = myR * uint(PNTOT) + uint(GO) + xoff;
-const uint r0 = min(fn, uint(lr - 1)), r1 = min(fn + 1u, uint(lr - 1));
-const bool sameR = (r1 == r0);
-const uint a0Base = r0 * uint(K) + xoff, a1Base = r1 * uint(K) + xoff;
-const uint p0Base = r0 * uint(PNTOT) + uint(GO) + xoff, p1Base = r1 * uint(PNTOT) + uint(GO) + xoff;
-const uint src01 = uint(bytes_shuf_lane(baseLane, int(r0)))
-    | (uint(bytes_shuf_lane(baseLane, int(r1))) << 16);
+const uint sub = fn >> 1;
 const uint wrow0 = uint(first0) + fm;
 uint em = escMask[gtile * SK + ks];
 threadgroup float buf[SK * 128];
@@ -1927,18 +1917,48 @@ if (ks < NSB) {
     const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
     uint4 wA = ((const device uint4*)tp)[lane];
     uint2 wB = ((const device uint2*)(tp + 128u))[lane];
-    #pragma clang loop unroll(disable)
-    for (int s = ks; s < NSB; s += SK) {
-        uint4 nA = uint4(0u); uint2 nB = uint2(0u);
-        if (s + SK < NSB) {
-            tp += SK * 192u;
-            nA = ((const device uint4*)tp)[lane];
-            nB = ((const device uint2*)(tp + 128u))[lane];
+    if constexpr (PREPACKED) {
+        const device uint4* pairAtt = (const device uint4*)(att + (fn != 0u ? 2u * uint(K) : 0u))
+            + uint(ks) * 8u + fm;
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+            uint4 nA = uint4(0u); uint2 nB = uint2(0u);
+            if (s + SK < NSB) {
+                tp += SK * 192u;
+                nA = ((const device uint4*)tp)[lane];
+                nB = ((const device uint2*)(tp + 128u))[lane];
+            }
+            const uint4 xy = *pairAtt; pairAtt += SK * 8u;
+            const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
+            const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
+            bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            wA = nA; wB = nB; em >>= 1;
         }
-        bfloat4 ub, vb;
-        bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
-        bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
-        wA = nA; wB = nB; em >>= 1;
+    } else {
+        const uint sh = (fm & 1u) ? 16u : 0u;
+        const uint xoff = (fm >> 1) * 8u;
+        const uint myR = min(sub, uint(lr - 1)), baseLane = lane & ~9u;
+        const uint aBase = myR * uint(K) + xoff;
+        const uint pBase = myR * uint(PNTOT) + uint(GO) + xoff;
+        const uint r0 = min(fn, uint(lr - 1)), r1 = min(fn + 1u, uint(lr - 1));
+        const bool sameR = (r1 == r0);
+        const uint a0Base = r0 * uint(K) + xoff, a1Base = r1 * uint(K) + xoff;
+        const uint p0Base = r0 * uint(PNTOT) + uint(GO) + xoff, p1Base = r1 * uint(PNTOT) + uint(GO) + xoff;
+        const uint src01 = uint(bytes_shuf_lane(baseLane, int(r0)))
+            | (uint(bytes_shuf_lane(baseLane, int(r1))) << 16);
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+            uint4 nA = uint4(0u); uint2 nB = uint2(0u);
+            if (s + SK < NSB) {
+                tp += SK * 192u;
+                nA = ((const device uint4*)tp)[lane];
+                nB = ((const device uint2*)(tp + 128u))[lane];
+            }
+            bfloat4 ub, vb;
+            bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+            bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            wA = nA; wB = nB; em >>= 1;
+        }
     }
 }
 threadgroup float* mine = buf + ks * 128;
@@ -2299,6 +2319,12 @@ public enum Inkling2BytesProjection {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PRE"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+
+    /// `INK2_OPROJ_PREPACK=0|1` (default `1`): store pregated BF16 attention output from `attendFusedPrep`
+    /// directly in W3 pair layout so `oProjPostAttnConvPreKernel` uses one `uint4` load/lane/K32 and drops
+    /// 4 SIMD shuffles (`0-ULP`, `0 B` extra wired RAM).
+    static let oProjPrepackEnabled: Bool =
+        ProcessInfo.processInfo.environment["INK2_OPROJ_PREPACK"] != "0"
 
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB`: MB of `oProj` `packedPreTile` to pre-load into SLC
     /// concurrently with `attendFusedPrep` (default `4` when `oProjPreEnabled && slcTouchQkvMB > 0`, else `0`; 0-ULP).
@@ -2976,10 +3002,19 @@ public enum Inkling2BytesProjection {
         return codedBank([weight], preSizes: oPre)
     }
 
+    /// True when `oProjPostAttnConv` with `forceNR == nil` is guaranteed to run `oProjPostAttnConvPreKernel`.
+    static func oProjPostAttnWillUsePre(bank: Inkling2BytesRows, k: Int, n: Int) -> Bool {
+        let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
+        return oProjPreEnabled && segPreEnabled && tileEnabled && n >= 2048 && n % 16 == 0
+            && bank.packedPreTile != nil && bank.preEscMask != nil
+            && bank.preTileSK == sk && bank.preTileSizes == [n]
+    }
+
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`, `liveRows`-aware).
     /// Returns `(residual, convState)` or `nil` when disabled or unsupported. `pregated`: `attended` already
     /// holds the gated BF16 values (attention epilogue), so the kernel skips the `prod` gate.
+    /// `prepacked`: `attended` is in W3 pair layout `[4, k]` from `attendFusedPrep` (`PPACK`).
     static func oProjPostAttnConv(
         attended: MLXArray,
         products: MLXArray,
@@ -2996,16 +3031,19 @@ public enum Inkling2BytesProjection {
         allowLiveRowsSkip: Bool = true,
         forceNR: Int? = nil,
         pregated: Bool = false,
+        prepacked: Bool = false,
         preResolvedBank: Inkling2BytesRows? = nil,
         slcDep: MLXArray? = nil
     ) -> (residual: MLXArray, convState: MLXArray)? {
-        guard attended.ndim == 2, attended.dtype == .bfloat16,
+        guard attended.ndim == 2, attended.dtype == .bfloat16, products.ndim == 2 else { return nil }
+        let rows = products.dim(0)
+        let k = attended.dim(1)
+        guard attended.dim(0) == (prepacked ? 4 : rows),
             let bank = preResolvedBank ?? oProjPostAttnConvBank(
-                rows: attended.dim(0), k: attended.dim(1), products: products, offset: offset,
+                rows: rows, k: k, products: products, offset: offset,
                 weight: weight, convState: convState, convWeight: convWeight, hidden: hidden,
                 tokens: tokens)
         else { return nil }
-        let (rows, k) = (attended.dim(0), attended.dim(1))
         let n = weight.dim(0)
         let pntot = products.dim(1)
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
@@ -3028,6 +3066,7 @@ public enum Inkling2BytesProjection {
                 | (tokens << 8)
                 | (pregated ? 1 << 20 : 0)
                 | (parRows ? 1 << 23 : 0)
+                | (prepacked ? 1 << 24 : 0)
             let key = LaunchKey(
                 kind: hasTouch ? 18 : 11, k: k, rows: rows, total: n, base: bank.base, sk: sk,
                 sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -3042,6 +3081,7 @@ public enum Inkling2BytesProjection {
                         ("PNTOT", pntot), ("GO", offset), ("SHUF", shuf),
                         ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
                         ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
+                        ("PREPACKED", prepacked),
                     ],
                     grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                     outputShapes: [[rows, n], [outStateRows, 3, n]],
@@ -3056,6 +3096,7 @@ public enum Inkling2BytesProjection {
             let res = launch(args)
             return (res[0], res[1])
         }
+        if prepacked { return nil }
         let reqNR = forceNR ?? oProjPostAttnNR
         let nr = reqNR == 3 && n % 24 == 0 ? 3 : (reqNR >= 2 && n % 16 == 0 ? 2 : 1)
         let shuf = rows <= 4

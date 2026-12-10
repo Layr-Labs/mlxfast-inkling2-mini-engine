@@ -92,6 +92,9 @@ public enum Inkling2PagedAttention {
         /// Column offset of the output-gate logits in `products`: when set, the epilogue stores
         /// `bf16(bf16(attn) * sigmoid(gate))` (exactly the oProj kernels' gate) instead of `attn`.
         public var gateOffset: Int? = nil
+        /// When true (with `gateOffset != nil`, BF16, `b * l <= 4`), stores the pregated output directly
+        /// in W3 pair layout `[4, queryHeads * headDim]` for single-`uint4` zero-shuffle `oProj` loads.
+        public var prepackOProj: Bool = false
 
         public init(
             products: MLXArray, queryScale: MLXArray, relativeScale: MLXArray,
@@ -113,6 +116,8 @@ public enum Inkling2PagedAttention {
         public let writeFence: MLXArray
         /// True when `output` already holds the output-gated values (`prep.gateOffset`).
         public var outputGateApplied: Bool = false
+        /// True when `output` is prepacked in W3 pair layout `[4, queryHeads * headDim]` for `oProj`.
+        public var oProjPrepacked: Bool = false
     }
 
     /// One layer group's paged K/V in either engine layout. Pages are written
@@ -952,12 +957,14 @@ public enum Inkling2PagedAttention {
             return nil
         }
         let rowLimited = liveRows != nil && b == 1 && l > 1
+        let doPrepack = prep.prepackOProj && prep.gateOffset != nil && dtype == .bfloat16
+            && b * l <= 4 && (!Inkling2RowSkip.enabled || rowLimited || b * l == 1)
         let prepVar = PrepVariant(
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
             qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
-            gateOffset: prep.gateOffset ?? -1)
+            gateOffset: prep.gateOffset ?? -1, prepackOProj: doPrepack)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
@@ -973,7 +980,7 @@ public enum Inkling2PagedAttention {
                 grid: (kvHeads * groups * threads, b, plan.maxPartitions),
                 threadGroup: (threads, 1, 1),
                 outputShapes: [
-                    [b, l, queryHeads * headDim], [1],
+                    doPrepack ? [4, queryHeads * headDim] : [b, l, queryHeads * headDim], [1],
                     [prep.capture ? b * l : b, 3, 2 * kvHeads * headDim],
                 ],
                 outputDTypes: [dtype, .int32, dtype])
@@ -990,7 +997,7 @@ public enum Inkling2PagedAttention {
         let outputs = launch(args, stream: stream)
         return FusedPrepOutput(
             output: outputs[0], convState: outputs[2], writeFence: outputs[1],
-            outputGateApplied: prepVar.gateOffset >= 0)
+            outputGateApplied: prepVar.gateOffset >= 0, oProjPrepacked: doPrepack)
     }
 
     /// Convenience form that builds the plan for this call only.
@@ -1173,6 +1180,8 @@ public enum Inkling2PagedAttention {
         let rScaleDType: DType
         /// Output-gate column offset in `prod` (`OGATE`/`OGO`), or -1 for the ungated store.
         var gateOffset: Int = -1
+        /// Direct W3 pair-layout output store (`PPACK`) for zero-shuffle `oProj`.
+        var prepackOProj: Bool = false
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1239,7 +1248,7 @@ public enum Inkling2PagedAttention {
                     ("NTOT", p.ntot), ("QO", 0), ("RO", p.ro), ("SO", p.so), ("KO", p.ko), ("VO", p.vo),
                     ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
                     ("CAP", p.capture), ("OGATE", p.gateOffset >= 0), ("OGO", max(0, p.gateOffset)),
-                    ("U4_OPT", u4Opt),
+                    ("PPACK", p.prepackOProj), ("U4_OPT", u4Opt),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -1270,6 +1279,7 @@ public enum Inkling2PagedAttention {
                     + (rowLimited ? "_lr" : "")
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
+                    + (p.prepackOProj ? "_pp" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"

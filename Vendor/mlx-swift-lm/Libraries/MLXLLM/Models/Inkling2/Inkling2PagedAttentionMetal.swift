@@ -2848,10 +2848,12 @@ enum Inkling2PagedAttentionMetal {
                             }
                         }
                     }
-                    for (int k = (int)tid; k < pairs * (D / 4); k += 256) {
-                        const int pair = k / (D / 4);
-                        const size_t row = (size_t)(b * L + i0 + pair / GQA) * QH + kvh * GQA + pair % GQA;
-                        *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
+                    if constexpr (!PPACK) {
+                        for (int k = (int)tid; k < pairs * (D / 4); k += 256) {
+                            const int pair = k / (D / 4);
+                            const size_t row = (size_t)(b * L + i0 + pair / GQA) * QH + kvh * GQA + pair % GQA;
+                            *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
+                        }
                     }
                 }
                 return;
@@ -2869,11 +2871,13 @@ enum Inkling2PagedAttentionMetal {
                             }
                         }
                     }
-                    const int dead_p0 = (live_cap - i0) * GQA;
-                    for (int k = (int)tid; k < (pairs - dead_p0) * (D / 4); k += 256) {
-                        const int pair = dead_p0 + k / (D / 4);
-                        const size_t row = (size_t)(b * L + i0 + pair / GQA) * QH + kvh * GQA + pair % GQA;
-                        *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
+                    if constexpr (!PPACK) {
+                        const int dead_p0 = (live_cap - i0) * GQA;
+                        for (int k = (int)tid; k < (pairs - dead_p0) * (D / 4); k += 256) {
+                            const int pair = dead_p0 + k / (D / 4);
+                            const size_t row = (size_t)(b * L + i0 + pair / GQA) * QH + kvh * GQA + pair % GQA;
+                            *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
+                        }
                     }
                 }
                 i1 = live_cap - 1;
@@ -3237,6 +3241,8 @@ enum Inkling2PagedAttentionMetal {
 
     /// `OGATE`: the oProj output gate applied once here, bit-exactly as `bytes_load_og_bf16`
     /// (`bf16(float(bf16 attn) * ink2_sigmoid(float(gate)))`, gate = `prod[row, OGO + h * D + d]`).
+    /// `PPACK`: stores directly in W3 pair layout `[4, QH * D]` consumed by `oProjPostAttnConvPreKernel`
+    /// with one `uint4` load per lane/K32 and zero SIMD shuffles (`0-ULP` exact).
     private static let fusedPrepGatedOutStore = #"""
                     if constexpr (OGATE) {
                         const device T* gp = prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D + lane * E;
@@ -3247,6 +3253,26 @@ enum Inkling2PagedAttentionMetal {
                             ov[e] = T(float(ov[e]) * (gv < 0.0f ? gy : 1.0f - gy));
                         }
                     }
-
-        """# + fused8OutStore
+                    if constexpr (PPACK) {
+                        const int pRow = b * L + sg_qi;
+                        const int pLive = min(nrows * L, live_cap);
+                        const uint pK = uint(QH * D);
+                        const uint col0 = uint(sg_h * D) + lane * uint(E);
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < E; e++) {
+                            const uint col = col0 + uint(e);
+                            const uint pos = (col & ~7u) + ((col & 1u) << 2) + ((col >> 1) & 3u);
+                            device T* pBase = out + 2u * pos;
+                            const T val = ov[e];
+                            pBase[(uint(pRow) >> 1) * 2u * pK + (uint(pRow) & 1u)] = val;
+                            if (pRow + 1 == pLive) {
+                                if (pRow == 0) pBase[1] = val;
+                                if (pRow < 2) pBase[2u * pK] = val;
+                                if (pRow < 3) pBase[2u * pK + 1u] = val;
+                            }
+                        }
+                    } else {
+                        reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;
+                    }
+        """#
 }

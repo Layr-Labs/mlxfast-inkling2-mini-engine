@@ -718,6 +718,108 @@ const float \(wLoadsQ);
         let hRes = sharedH ? out[0].reshaped(1, l, h) : out[0].reshaped(1, l, 3, h)
         return (hRes, out[1].reshaped(1, l, 2 * h), out[2].reshaped(1, l, 2 * h), out[3].reshaped(1, l, 2 * h))
     }
+
+    private static func makeAttnMixGate3Shared(states: Int) -> MLXFast.MLXFastKernel {
+        let sNames = (0 ..< states).map { "s\($0)" }
+        let (wLoadsS, fmasS) = fmaSnippet(states)
+        let fold = parRmsFoldEnabled
+            ? """
+if (lane==0) { gstat[simd*4]=sh; gstat[simd*4+1]=sm0; gstat[simd*4+2]=sm1; gstat[simd*4+3]=sm2; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float _giv=0.0f;
+if (lane<4u) { float _gt=0.0f; for (int g=0; g<SIMDS; ++g) _gt+=gstat[g*4+int(lane)]; _giv=rsqrt(_gt/float(H)+1e-6f); }
+const float ih=simd_shuffle(_giv,ushort(0)), im0=simd_shuffle(_giv,ushort(1)), im1=simd_shuffle(_giv,ushort(2)), im2=simd_shuffle(_giv,ushort(3));
+"""
+            : """
+if (lane==0) { gstat[simd]=sh; gstat[SIMDS+simd]=sm0; gstat[2*SIMDS+simd]=sm1; gstat[3*SIMDS+simd]=sm2; }
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float th=0.0f, tm0=0.0f, tm1=0.0f, tm2=0.0f;
+for (int g=0; g<SIMDS; ++g) { th+=gstat[g]; tm0+=gstat[SIMDS+g]; tm1+=gstat[2*SIMDS+g]; tm2+=gstat[3*SIMDS+g]; }
+const float ih=rsqrt(th/float(H)+1e-6f), im0=rsqrt(tm0/float(H)+1e-6f), im1=rsqrt(tm1/float(H)+1e-6f), im2=rsqrt(tm2/float(H)+1e-6f);
+"""
+        return MLXFast.metalKernel(
+            name: "inkling2_pf_attnmix_gate3_shared_s\(states)",
+            inputNames: sNames + ["queries", "ms0", "ms1", "inv0", "inv1", "mw"],
+            outputNames: ["hOut", "rhOut", "m0Out", "m1Out", "m2Out"],
+            source: """
+constexpr int NQ=1; const int L=int(threadgroups_per_grid.y); (void)L;
+const uint row_g=threadgroup_position_in_grid.y, tid_g=thread_position_in_threadgroup.x;
+const uint lane_g=thread_index_in_simdgroup, simd_g=simdgroup_index_in_threadgroup;
+const size_t base_g=size_t(row_g)*H;
+constexpr int T_G=\(threads), PER_G=(H+T_G-1)/T_G, SIMDS_G=T_G/32;
+float xh[PER_G]; float sh=0.0f;
+{
+\(singlePassAndSoftmax(states: states))
+const float \(wLoadsS);
+for (int j=0; j<PER; ++j) {
+const int i=int(tid)+j*T;
+float hv=0.0f; if (i<H) { float acc=0.0f; \(fmasS) hv=acc; hOut[base+i]=hv; }
+xh[j]=hv; sh=fma(hv,hv,sh);
+}
+}
+threadgroup float gstat[4*SIMDS_G];
+const uint lane=lane_g, simd=simd_g; constexpr int SIMDS=SIMDS_G;
+const float i0=inv0[row_g], i1=inv1[row_g];
+const float w00=mw[row_g*8], w01=mw[row_g*8+1], w10=mw[row_g*8+2], w11=mw[row_g*8+3], w20=mw[row_g*8+4], w21=mw[row_g*8+5];
+float mv0[PER_G], mv1[PER_G]; float sm0=0.0f, sm1=0.0f, sm2=0.0f;
+for (int j=0; j<PER_G; ++j) {
+const int i=int(tid_g)+j*T_G;
+const float a=i<H?(float(ms0[base_g+i])*i0):0.0f, b=i<H?(float(ms1[base_g+i])*i1):0.0f;
+mv0[j]=a; mv1[j]=b;
+float m0=0.0f; m0=fma(w00,a,m0); m0=fma(w01,b,m0); sm0=fma(m0,m0,sm0);
+float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1); sm1=fma(m1,m1,sm1);
+float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2); sm2=fma(m2,m2,sm2);
+}
+sh=simd_sum(sh); sm0=simd_sum(sm0); sm1=simd_sum(sm1); sm2=simd_sum(sm2);
+\(fold)
+device bfloat *prh=rhOut+base_g, *pm0=m0Out+base_g, *pm1=m1Out+base_g, *pm2=m2Out+base_g;
+for (int j=0; j<PER_G; ++j) {
+const int i=int(tid_g)+j*T_G;
+if (i<H) {
+prh[i]=bfloat(xh[j]*ih);
+const float a=mv0[j], b=mv1[j];
+float m0=0.0f; m0=fma(w00,a,m0); m0=fma(w01,b,m0);
+float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1);
+float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2);
+pm0[i]=bfloat(m0*im0); pm1[i]=bfloat(m1*im1); pm2[i]=bfloat(m2*im2);
+}
+}
+""",
+            ensureRowContiguous: true)
+    }
+
+    /// 0-ULP shared-H sliding attention mix + gate input emitting one `rh` plane + 3 `m` planes
+    /// (avoids writing duplicate `rh` 3x across 20 sliding visits -> -94.4 MB BF16 stores).
+    static func attnMixGate3SharedFactored(
+        queries: MLXArray, states: [MLXArray],
+        messages f: Inkling2FactoredMessages, dtype: DType
+    ) -> (h: MLXArray, rh: MLXArray, m0: MLXArray, m1: MLXArray, m2: MLXArray)? {
+        guard active, Inkling2GateInput.enabled, dtype == .bfloat16, queries.dtype == .float32,
+            (1 ... 5).contains(states.count)
+        else { return nil }
+        let l = f.s0.dim(0), h = f.s0.dim(1)
+        guard h == 2304, l >= 32, queries.size == h,
+            states.allSatisfy({
+                $0.ndim == 3 && $0.dim(0) == 1 && $0.dim(1) == l && $0.dim(2) == h
+                    && $0.dtype == states[0].dtype && Inkling2StageFusion.floatTypes.contains($0.dtype)
+            })
+        else { return nil }
+        let inputs = states.map { $0.reshaped(l, h) }
+            + [queries.reshaped(1, h), f.s0, f.s1, f.inv0, f.inv1, f.weights]
+        let key = LaunchKey(kind: 92, states: states.count, rows: l, hidden: h, count: 1, outType: .bfloat16, weightType: states[0].dtype, epsBits: 0)
+        let launch = kernels.launch(key) {
+            kernels.kernel(2400 + states.count) { makeAttnMixGate3Shared(states: states.count) }.prepare(
+                template: [("H", h)],
+                grid: (threads, l, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[l, h], [l, h], [l, h], [l, h], [l, h]],
+                outputDTypes: [.float32, .bfloat16, .bfloat16, .bfloat16, .bfloat16])
+        }
+        let out = launch(inputs)
+        return (
+            out[0].reshaped(1, l, h), out[1].reshaped(1, l, h),
+            out[2].reshaped(1, l, h), out[3].reshaped(1, l, h), out[4].reshaped(1, l, h)
+        )
+    }
 }
 
 /// A message gate's input for prefill: `[rms(h), rms(m)]` concatenated and

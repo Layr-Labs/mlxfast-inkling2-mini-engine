@@ -3948,6 +3948,7 @@ extension Inkling2Kernels {
         let attended: MLXArray
         let convOut: MLXArray
         var attPregated = false
+        var attPrepacked = false
         let postAttnPrevEarly = convSlot?.postAttention ?? state.convState(slot: slot, .postAttention) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         // Pregate only when the fused oProj below is certain to take it (same predicate).
         let cachedOProjBank = (engine != nil && Inkling2Diagnostics.section == nil
@@ -3959,6 +3960,12 @@ extension Inkling2Kernels {
             : nil
         let pregateGO: Int? = Inkling2BytesProjection.attnPregateEnabled && cachedOProjBank != nil
             ? prep.go : nil
+        let oProjPrepack = Inkling2BytesProjection.oProjPrepackEnabled
+            && pregateGO != nil && b == 1 && (1 ... 4).contains(l)
+            && (cachedOProjBank.map {
+                Inkling2BytesProjection.oProjPostAttnWillUsePre(
+                    bank: $0, k: heads * headDim, n: attention.outputProjection.weight.dim(0))
+            } ?? false)
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
             convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
@@ -3975,6 +3982,7 @@ extension Inkling2Kernels {
                         kdo: prep.kdo, vdo: prep.vdo, isFull: isFull,
                         referenceRounding: referenceRounding, capture: capture)
                     fp.gateOffset = pregateGO
+                    fp.prepackOProj = oProjPrepack
                     return fp
                 }(),
                 fallback: {
@@ -3996,6 +4004,7 @@ extension Inkling2Kernels {
             attended = fusedRes.output
             convOut = fusedRes.convState
             attPregated = fusedRes.gated
+            attPrepacked = fusedRes.prepacked
         } else {
             let prepared = runUnfusedPrep()
             if engine == nil {
@@ -4017,7 +4026,7 @@ extension Inkling2Kernels {
         }
 
         let width = heads * headDim, go = prep.go
-        let flatAtt = attended.reshaped(rows, width)
+        let flatAtt = attPrepacked ? attended : attended.reshaped(rows, width)
         let postAttnPrev = postAttnPrevEarly
         let mlpGate = layer.controllers?.mlp, mlpEps = layer.mlpNorm.eps, router = layer.mlp.router
         let residual: MLXArray, postAttnState: MLXArray, mlpInput: MLXArray
@@ -4053,6 +4062,7 @@ extension Inkling2Kernels {
                 referenceRounding: referenceRounding,
                 allowLiveRowsSkip: b == 1 && l > 1,
                 pregated: attPregated,
+                prepacked: attPrepacked,
                 preResolvedBank: cachedOProjBank,
                 slcDep: oProjSlcDep)
         {

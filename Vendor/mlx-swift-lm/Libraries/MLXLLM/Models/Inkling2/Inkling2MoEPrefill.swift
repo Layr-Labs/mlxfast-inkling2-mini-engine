@@ -85,6 +85,22 @@ enum Inkling2PrefillOpt {
     /// - `1`: 1-TG 512t (16-SG) privatized histogram + register-cached `uint4` + zero-atomic Phase-3 scatter (`planFastKernel`).
     /// - `2`: router-epilogue per-TG histogram (`Inkling2ExactFP32`) + multi-TG zero-atomic parallel scatter (`planParKernel`).
     static let moePlanPar: Int = envInt("DARKBLOOM_INKLING2_MOE_PLAN_PAR", default: 0)
+    /// `INK2_PRE_GRID_COMPACT` (`0|1|2`, default `0`): compact NVFP4 prefill launch grid over tile rows
+    /// (`0` = full `maxTiles`, `1` = `ceil(maxTiles/2)` = 128 at T=512, `2` = `ceil(maxTiles*5/8)` = 160 at T=512;
+    /// each TG loops `item += gridTiles` stopping on sentinel, 0-ULP exact, 0 B extra wired RAM).
+    static let preGridCompactMode: Int = {
+        let v = envInt("INK2_PRE_GRID_COMPACT", default: 0)
+        return (0 ... 2).contains(v) ? v : 0
+    }()
+    /// `INK2_PRE_GRID_TILES` (`0` = off, `1...256`, default `176`): compact tile-row ratio `ceil(maxTiles * val / 256)`
+    /// (exact tile rows at `T=512, maxTiles=256`, e.g. `160, 176, 184, 192, 208`; shares one PSO).
+    static let preGridTilesNum: Int = {
+        let v = envInt("INK2_PRE_GRID_TILES", default: 176)
+        return (1 ... 256).contains(v) ? v : 0
+    }()
+    /// `INK2_PRE_MX_GRID_COMPACT` (`0|1`, default `1`): also compact `regNaxMXFP8Kernel` (L20..L23)
+    /// using the active NV ratio (or `160/256` if `INK2_PRE_GRID_TILES=0` and `INK2_PRE_MX_GRID_COMPACT=1`).
+    static let preMxGridCompact: Bool = envInt("INK2_PRE_MX_GRID_COMPACT", default: 1) != 0
 }
 
 enum Inkling2MoEPrefill {
@@ -2861,6 +2877,17 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let nvUnpack12Op = !isMx && registerUnpack && Inkling2PrefillOpt.nvUnpack12Op
         let nvNarrowMul = !isMx && registerUnpack && Inkling2PrefillOpt.nvNarrowMul
         let mxBK64 = isMx && effGatherBK == 0 && (opt & 16) != 0 && bank.inputs % 64 == 0 && bank.inputs % 288 == 0
+        let nvGridNum: Int = Inkling2PrefillOpt.preGridTilesNum > 0
+            ? Inkling2PrefillOpt.preGridTilesNum
+            : (Inkling2PrefillOpt.preGridCompactMode == 1 ? 128
+                : (Inkling2PrefillOpt.preGridCompactMode == 2 ? 160 : 0))
+        let gridNum = isMx
+            ? (Inkling2PrefillOpt.preMxGridCompact ? (nvGridNum > 0 ? nvGridNum : 160) : 0)
+            : nvGridNum
+        let gridTiles = (gridNum > 0 && gridNum < 256)
+            ? min(maxTiles, max(1, (maxTiles * gridNum + 255) / 256))
+            : maxTiles
+        let compactGrid = gridTiles < maxTiles
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
             + (cfg.gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
             + (interleave ? 256 : 0) + (inlineRaw ? 512 : 0)
@@ -2868,13 +2895,14 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (effGatherBK == 32 ? 8192 : (effGatherBK == 16 ? 16384 : 0))
             + (effUseACT ? 32768 : 0) + (effTight << 16) + (registerUnpack ? 1 << 20 : 0)
             + (nvUnpack12Op ? 1 << 21 : 0) + (nvNarrowMul ? 1 << 22 : 0)
+            + (compactGrid ? 1 << 23 : 0)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
-            kind: kind, format: effLmode * 32 + effSgN * 4,
+            kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
             tile: Tile(rows: 64, columns: 32, depth: tileDepth, rowGroups: 2, columnGroups: effSgN, padding: 0))
-        let gx = cfg.gridXY ? (nGroups * effThreads) : (maxTiles * effThreads)
-        let gy = cfg.gridXY ? maxTiles : nGroups
+        let gx = cfg.gridXY ? (nGroups * effThreads) : (gridTiles * effThreads)
+        let gy = cfg.gridXY ? gridTiles : nGroups
         let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
         let launch = launches.launch(key) {
             if isMx {
@@ -2886,6 +2914,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
                         ("INLINE_RAW", inlineRaw), ("BK64", mxBK64),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
+                        ("COMPACT_GRID", compactGrid),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -2900,6 +2929,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("INLINE_RAW", inlineRaw), ("RANK_CB", rankCB), ("DIRECT_RANK", directRank),
                         ("REGISTER_UNPACK", registerUnpack), ("UNPACK_12OP", nvUnpack12Op), ("NARROW_MUL", nvNarrowMul),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
+                        ("COMPACT_GRID", compactGrid),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -3569,13 +3599,14 @@ if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory
         inputNames: ["x", "tiles", "order", "chunks", "raw_s", "gs", "caps", "sc_lut"],
         outputNames: ["out"],
         source: #"""
-const int item = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
-const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
-const int expert = tmeta.x;
-if (expert < 0) return;
-
-const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
-if constexpr (FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0) { if (cnt == 0u) return; }
+const int item0 = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
+if constexpr (COMPACT_GRID) {
+    if (tiles[item0 * 4] < 0) return;
+} else {
+    const int4 tmeta0 = *reinterpret_cast<const device int4*>(tiles + item0 * 4);
+    if (tmeta0.x < 0) return;
+    if constexpr (FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0) { if (uint(tmeta0.z) == 0u) return; }
+}
 
 constexpr uint NT = uint(2 * SGN * 32);
 threadgroup vec<bfloat, 2> tg_lut[REGISTER_UNPACK ? 1 : 256];
@@ -3589,11 +3620,15 @@ if constexpr (RANK_CB) {
 }
 if constexpr (!REGISTER_UNPACK || RANK_CB) threadgroup_barrier(mem_flags::mem_threadgroup);
 
-if constexpr (!(FAST_DEQ || INLINE_RAW || RANK_CB || GATHER_BK > 0)) { if (cnt == 0u) return; }
+#pragma clang loop unroll(disable)
+for (int item = item0; ; ) {
+const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
+const int expert = tmeta.x;
+if (expert < 0) break;
+const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
-uint nt, m_off, m_rem;
-if (!rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
-
+uint nt = 0u, m_off = 0u, m_rem = 0u;
+if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
 const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
@@ -4197,6 +4232,14 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
 };
 if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
 else              run_shape(metal::integral_constant<int, 32>{});
+}
+if constexpr (!COMPACT_GRID) {
+    break;
+} else {
+    item += int(GRIDXY ? threadgroups_per_grid.y : threadgroups_per_grid.x);
+    if (item >= (int(tiles_shape[0]) >> 2)) break;
+}
+}
 """#,
         header: activationHeader + "\n" + regNaxHeader)
 
@@ -4206,17 +4249,23 @@ else              run_shape(metal::integral_constant<int, 32>{});
         inputNames: ["x", "tiles", "order", "chunks", "raw_s", "caps"],
         outputNames: ["out"],
         source: #"""
-const int item = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
+const int item0 = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
+if constexpr (COMPACT_GRID) {
+    if (tiles[item0 * 4] < 0) return;
+} else {
+    const int4 tmeta0 = *reinterpret_cast<const device int4*>(tiles + item0 * 4);
+    if (tmeta0.x < 0 || uint(tmeta0.z) == 0u) return;
+}
+
+#pragma clang loop unroll(disable)
+for (int item = item0; ; ) {
 const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
 const int expert = tmeta.x;
-if (expert < 0) return;
-
+if (expert < 0) break;
 const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
-if (cnt == 0u) return;
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
-uint nt, m_off, m_rem;
-if (!rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
-
+uint nt = 0u, m_off = 0u, m_rem = 0u;
+if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
 const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
@@ -4735,6 +4784,14 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
 };
 if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
 else              run_shape(metal::integral_constant<int, 32>{});
+}
+if constexpr (!COMPACT_GRID) {
+    break;
+} else {
+    item += int(GRIDXY ? threadgroups_per_grid.y : threadgroups_per_grid.x);
+    if (item >= (int(tiles_shape[0]) >> 2)) break;
+}
+}
 """#,
         header: activationHeader + "\n" + regNaxHeader)
 }

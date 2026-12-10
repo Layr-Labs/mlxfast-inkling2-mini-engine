@@ -16,6 +16,9 @@ enum Inkling2PrefillGEMM {
     static let alignNPadEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_GEMM_ALIGN_N")
     static let kvSplitEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_KVSPLIT")
     static let gate3DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_GATE3DOWN")
+    /// `DARKBLOOM_INKLING2_PRE_CTRL3_SHARED=0|1`: split shared `rh` plane + `qFast` 3-gate down GEMM
+    /// on sliding controlled visits (`-94.4 MB` BF16 stores + L2-shared `rh` reads, `0-ULP` exact, default `1`).
+    static let gate3SharedEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PRE_CTRL3_SHARED", default: true)
     private static var kvSplitActive: Bool { kvSplitEnabled }
     private static let logEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
     @TaskLocal static var override: Bool? = nil
@@ -322,6 +325,10 @@ enum Inkling2PrefillGEMM {
             guard k >= 256, k % 64 == 0, n >= 32, n <= 128, n % 32 == 0 else { continue }
             _ = gate3Resolver.ok(m: 64, n: n, k: k, dtype: w0.dtype, w0: w0, w1: w1, w2: w2)
             _ = gate3Resolver.ok(m: 65, n: n, k: k, dtype: w0.dtype, w0: w0, w1: w1, w2: w2)
+            if gate3SharedEnabled, k >= 512, k % 512 == 0 {
+                _ = gate3SharedResolver.ok(m: 64, n: n, k: k, dtype: w0.dtype, w0: w0, w1: w1, w2: w2)
+                _ = gate3SharedResolver.ok(m: 65, n: n, k: k, dtype: w0.dtype, w0: w0, w1: w1, w2: w2)
+            }
             break
         }
     }
@@ -367,6 +374,161 @@ enum Inkling2PrefillGEMM {
         let outShape = Array(shape.dropLast()) + [n]
         return (out[0].reshaped(outShape), out[1].reshaped(outShape), out[2].reshaped(outShape))
     }
+
+    private static let gate3SharedLaunches = Gate3LaunchCache()
+    private final class Gate3SharedResolver: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [Gate3VerifyKey: Bool] = [:]
+        func ok(m: Int, n: Int, k: Int, dtype: DType, w0: MLXArray, w1: MLXArray, w2: MLXArray) -> Bool {
+            let alignM = (m % 32 == 0)
+            let key = Gate3VerifyKey(n: n, k: k, alignM: alignM, dtype: dtype)
+            if let hit = lock.withLock({ cache[key] }) { return hit }
+            let vm = alignM ? 64 : 65, h = k / 2
+            let rh = sin((MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0017)) - Float(0.4)).asType(dtype).reshaped(vm, h)
+            let m0 = cos((MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0013)) + Float(0.2)).asType(dtype).reshaped(vm, h)
+            let m1 = sin((MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0011)) + Float(0.5)).asType(dtype).reshaped(vm, h)
+            let m2 = cos((MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0019)) - Float(0.1)).asType(dtype).reshaped(vm, h)
+            eval(rh, m0, m1, m2, w0, w1, w2)
+            let out = Inkling2PrefillGEMM.runGate3Shared(rh, m0, m1, m2, w0, w1, w2)
+            let r0 = MLX.matmul(concatenated([rh, m0], axis: 1), w0.T)
+            let r1 = MLX.matmul(concatenated([rh, m1], axis: 1), w1.T)
+            let r2 = MLX.matmul(concatenated([rh, m2], axis: 1), w2.T)
+            eval(out[0], out[1], out[2], r0, r1, r2)
+            let good =
+                (out[0].view(dtype: .uint16) .== r0.view(dtype: .uint16)).all().item(Bool.self)
+                && (out[1].view(dtype: .uint16) .== r1.view(dtype: .uint16)).all().item(Bool.self)
+                && (out[2].view(dtype: .uint16) .== r2.view(dtype: .uint16)).all().item(Bool.self)
+            Memory.clearCache()
+            return lock.withLock { cache[key] = good; return good }
+        }
+    }
+    private static let gate3SharedResolver = Gate3SharedResolver()
+
+    private static func runGate3Shared(
+        _ rh: MLXArray, _ m0: MLXArray, _ m1: MLXArray, _ m2: MLXArray,
+        _ w0: MLXArray, _ w1: MLXArray, _ w2: MLXArray
+    ) -> [MLXArray] {
+        let m = rh.dim(0), h = rh.dim(1), k = 2 * h, n = w0.dim(0)
+        let tilesM = (m + 31) / 32, tilesN = (n + 31) / 32
+        let launch = gate3SharedLaunches.launch(Gate3Key(m: m, n: n, k: k, dtype: rh.dtype)) {
+            ppGate3DownSharedKernel.prepare(
+                template: [
+                    ("T", rh.dtype), ("N", n), ("K", k),
+                    ("ALIGN_M", m % 32 == 0), ("ALIGN_N", n % 32 == 0),
+                ],
+                grid: (tilesN * 3 * 128, tilesM, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[m, n], [m, n], [m, n]],
+                outputDTypes: [rh.dtype, rh.dtype, rh.dtype])
+        }
+        return launch([rh, m0, m1, m2, w0, w1, w2])
+    }
+
+    static func matmulGate3Shared(
+        rh: MLXArray, m0: MLXArray, m1: MLXArray, m2: MLXArray,
+        w0: MLXArray, w1: MLXArray, w2: MLXArray
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard gate3SharedEnabled, gate3DownEnabled, fastActive, !Inkling2RowExact.active,
+            rh.ndim >= 2, rh.shape == m0.shape, rh.shape == m1.shape, rh.shape == m2.shape,
+            w0.ndim == 2, w0.shape == w1.shape, w0.shape == w2.shape,
+            rh.dtype == .bfloat16 || rh.dtype == .float16,
+            rh.dtype == m0.dtype, rh.dtype == m1.dtype, rh.dtype == m2.dtype,
+            w0.dtype == rh.dtype, w1.dtype == rh.dtype, w2.dtype == rh.dtype
+        else { return nil }
+        let shape = rh.shape, h = shape.last!, m = rh.size / max(h, 1), k = 2 * h, n = w0.dim(0)
+        guard k == w0.dim(1), k >= 512, k % 512 == 0, n >= 32, n <= 128, n % 32 == 0, m >= 32 else {
+            return nil
+        }
+        guard gate3SharedResolver.ok(m: m, n: n, k: k, dtype: rh.dtype, w0: w0, w1: w1, w2: w2) else {
+            return nil
+        }
+        let out = runGate3Shared(
+            rh.reshaped(m, h), m0.reshaped(m, h), m1.reshaped(m, h), m2.reshaped(m, h), w0, w1, w2)
+        let outShape = Array(shape.dropLast()) + [n]
+        return (out[0].reshaped(outShape), out[1].reshaped(outShape), out[2].reshaped(outShape))
+    }
+
+    private static let ppGate3DownSharedKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gate3_down_shared",
+        inputNames: ["rh", "m0", "m1", "m2", "w0", "w1", "w2"],
+        outputNames: ["y0", "y1", "y2"],
+        source: #"""
+constexpr int H = K / 2;
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int gx = int(threadgroup_position_in_grid.x);
+const int g = gx % 3, c0 = (gx / 3) * 32;
+const device T* mg = (g == 0) ? m0 : ((g == 1) ? m1 : m2);
+const device T* w = (g == 0) ? w0 : ((g == 1) ? w1 : w2);
+device T* y = (g == 0) ? y0 : ((g == 1) ? y1 : y2);
+const int M = int(rh_shape[0]);
+const int r0 = int(threadgroup_position_in_grid.y) * 32;
+const bool valid = (r0 < M && c0 < N);
+threadgroup float tgbuf[3 * 1024];
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+const short2 fc = dg::coord(lane);
+if (valid) {
+    const device T* rh0 = ALIGN_M ? (rh + size_t(r0 + int(fc.y)) * H + int(fc.x)) : (rh + size_t(r0) * H + int(fc.x));
+    const device T* mg0 = ALIGN_M ? (mg + size_t(r0 + int(fc.y)) * H + int(fc.x)) : (mg + size_t(r0) * H + int(fc.x));
+    const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * H;
+    const int ao1 = ALIGN_M ? 8 * H : (min(r0 + int(fc.y) + 8, M - 1) - r0) * H;
+    const int ao2 = ALIGN_M ? 16 * H : (min(r0 + int(fc.y) + 16, M - 1) - r0) * H;
+    const int ao3 = ALIGN_M ? 24 * H : (min(r0 + int(fc.y) + 24, M - 1) - r0) * H;
+    const device T* bp0 = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+    const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+    const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+    const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+    const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+    _Pragma("clang loop unroll(disable)")
+    for (int k0 = int(sg) * 64; k0 < K; k0 += 256) {
+        const device T* ap = (k0 < H) ? (rh0 + k0) : (mg0 + (k0 - H));
+        const device T* bp = bp0 + k0;
+        vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+        dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+        dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 64; s += 32) {
+            dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+            dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+            dg::load_frag(a0, ap + 16, ao0, ao1);
+            dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+            dg::load_frag(a1, ap + 16, ao2, ao3);
+            ap += 32; bp += 32;
+            if (s == 0) {
+                dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+                dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                dg::load_frag(a0, ap, ao0, ao1);
+                dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+                dg::load_frag(a1, ap, ao2, ao3);
+            } else {
+                dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+            }
+        }
+    }
+}
+if (sg > 0u) {
+    threadgroup float* dst = tgbuf + (sg - 1u) * 1024u + lane;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 8; i++) {
+        dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
+        dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u && valid) {
+    _Pragma("clang loop unroll(full)")
+    for (uint p = 1u; p < 4u; p++) {
+        threadgroup float* src = tgbuf + (p - 1u) * 1024u + lane;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 8; i++) {
+            c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
+            c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
+        }
+    }
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+}
+"""#,
+        header: header, ensureRowContiguous: true)
 
     private static let ppGate3DownKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gate3_down",

@@ -356,7 +356,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
         window: Int?, scale: Float, relativeProjection: MLXArray,
         prep: Inkling2PagedAttention.FusedPrepInputs,
         fallback: () -> (inputs: Inkling2AttentionInputs, convState: MLXArray)
-    ) -> (output: MLXArray, convState: MLXArray, gated: Bool)? {
+    ) -> (output: MLXArray, convState: MLXArray, gated: Bool, prepacked: Bool)? {
         guard !hasCustomPositionIds, let kernelCore = core as? Inkling2KernelAttentionCore else {
             return nil
         }

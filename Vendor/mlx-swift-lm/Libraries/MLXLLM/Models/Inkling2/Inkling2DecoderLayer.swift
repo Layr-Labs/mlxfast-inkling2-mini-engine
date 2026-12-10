@@ -281,6 +281,23 @@ final class Inkling2DecoderLayer: Module {
             queryInput = fused
             keyInput = fused
             valueInput = fused
+        } else if useFusedAttnMix, Inkling2PrefillGEMM.gate3SharedEnabled,
+            let attentionInput, let controllers, let factoredMessages,
+            !Inkling2RowExact.active, Inkling2StageFusion.active,
+            Inkling2StageFusion.messageGateNormFuseEnabled,
+            let amg = Inkling2ResidualMix.attnMixGate3SharedFactored(
+                queries: attentionInput.query, states: blocks + [hidden],
+                messages: factoredMessages, dtype: controllers.query.down.dtype),
+            let (g0, g1, g2) = Inkling2PrefillGEMM.matmulGate3Shared(
+                rh: amg.rh, m0: amg.m0, m1: amg.m1, m2: amg.m2,
+                w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down),
+            let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
+                g0, g1, g2,
+                gates: (controllers.query, controllers.key, controllers.value),
+                h: amg.h, sharedH: true, messages: factoredMessages,
+                norms: (inputNorm!, inputNorm!, inputNorm!), dtype: dtype)
+        {
+            (queryInput, keyInput, valueInput) = fused3
         } else if useFusedAttnMix, let attentionInput, let controllers, let factoredMessages,
             !Inkling2RowExact.active, Inkling2StageFusion.active,
             Inkling2StageFusion.messageGateNormFuseEnabled,
