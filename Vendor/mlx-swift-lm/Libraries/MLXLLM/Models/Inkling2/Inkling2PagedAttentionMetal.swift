@@ -2322,6 +2322,34 @@ enum Inkling2PagedAttentionMetal {
                 float m = -FLT_MAX, l = 0.0f;
                 VecF acc = VecF(0.0f);
                 const int limit = min(np, FUSED_PARTS);
+                if constexpr (MERGE_PRE > 0) {
+                    // MERGE_PRE: request the first MERGE_PRE partials before the merge recurrence starts
+                    // (one round trip instead of one per pair); merge in the record's order k = 0, 1, ...
+                    // `limit` is uniform per simdgroup, so the shuffles below stay in uniform control flow.
+                    VecF pre[MERGE_PRE];
+                    _Pragma("clang loop unroll(full)")
+                    for (int k = 0; k < MERGE_PRE; k++) {
+                        pre[k] = (k < limit && k != own_k)
+                            ? reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)k) * D)[lane]
+                            : my_merged;
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int k = 0; k < MERGE_PRE; k++) {
+                        if (k < limit) {
+                            float a, w;
+                            ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k)), simd_shuffle(pl, ushort(k)), a, w);
+                            acc = fma(pre[k], w, acc * a);
+                        }
+                    }
+                    for (int k = MERGE_PRE; k < limit; k++) {
+                        const VecF pv = (k == own_k)
+                            ? my_merged
+                            : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)k) * D)[lane];
+                        float a, w;
+                        ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k)), simd_shuffle(pl, ushort(k)), a, w);
+                        acc = fma(pv, w, acc * a);
+                    }
+                } else {
                 for (int k0 = 0; k0 < limit; k0 += 2) {
                     const VecF pv0 = (k0 == own_k)
                         ? my_merged
@@ -2338,6 +2366,7 @@ enum Inkling2PagedAttentionMetal {
                         ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0 + 1)), simd_shuffle(pl, ushort(k0 + 1)), a, w);
                         acc = fma(pv1, w, acc * a);
                     }
+                }
                 }
                 const float2 f = ink2::sink_factors(m, l, sink_val);
                 VecT ov;

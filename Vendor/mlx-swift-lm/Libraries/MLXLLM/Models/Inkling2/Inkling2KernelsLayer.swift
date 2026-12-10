@@ -1997,6 +1997,12 @@ for (int r = 0; r < ROWS; r++) {
     /// `DARKBLOOM_INKLING2_FUSED_MLP_ROUTER=0` keeps separate `mix_conv_norms`/`gate_tail_scale` + `router`.
     static let fusedMlpRouterEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_MLP_ROUTER"] != "0"
+    /// `DARKBLOOM_INKLING2_ROUTER_PK_EARLY` (default 1): in the fused router tail (`fusedRouterTail`), each
+    /// lane reads its four experts' scores together with their selection values, before the top-k
+    /// search, and the winner's score is taken from its owner lane with `simd_shuffle` instead of a
+    /// device reload after the search. Same stored floats, same sums: same bits. 0 = the record's reload.
+    static let routerPkEarly: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_PK_EARLY"] != "0"
     /// Outputs per threadgroup for fused MLP+router kernels (`DARKBLOOM_INKLING2_FUSED_MLP_ROUTER_OPG`,
     /// default `16` -> 24 TGs = 1 wave on 40-core M5 Max vs 48 TGs = 2 waves at `8`, 0-ULP exact).
     static let fusedMlpRouterOPG: Int = {
@@ -2113,6 +2119,15 @@ for (int r = 0; r < ROWS; r++) {
             const float sv1 = atomic_load_explicit(&selOut[base + e1], memory_order_relaxed);
             const float sv2 = atomic_load_explicit(&selOut[base + e2], memory_order_relaxed);
             const float sv3 = atomic_load_explicit(&selOut[base + e3], memory_order_relaxed);
+            // PK_EARLY: this lane's four scores, read with the selections (every producer TG stored
+            // both before its arrival count, so these are the floats the post-search reload reads).
+            float pk0 = 0.0f, pk1 = 0.0f, pk2 = 0.0f, pk3 = 0.0f;
+            if constexpr (PK_EARLY) {
+                pk0 = atomic_load_explicit(&scOut[base + e0], memory_order_relaxed);
+                pk1 = atomic_load_explicit(&scOut[base + e1], memory_order_relaxed);
+                pk2 = atomic_load_explicit(&scOut[base + e2], memory_order_relaxed);
+                pk3 = atomic_load_explicit(&scOut[base + e3], memory_order_relaxed);
+            }
             float s0 = metal::isnan(sv0) ? -INFINITY : sv0, s1 = metal::isnan(sv1) ? -INFINITY : sv1;
             float s2 = metal::isnan(sv2) ? -INFINITY : sv2, s3 = metal::isnan(sv3) ? -INFINITY : sv3;
             ink2_fr_cswap(s0, s2, e0, e2); ink2_fr_cswap(s1, s3, e1, e3);
@@ -2125,7 +2140,19 @@ for (int r = 0; r < ROWS; r++) {
                 if (lane == k) myWin = winner;
                 if (e0 == winner) { s0 = s1; e0 = e1; s1 = s2; e1 = e2; s2 = s3; e2 = e3; s3 = -INFINITY; e3 = E; }
             }
-            const float myPk = (lane < TOPK) ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
+            float myPk;
+            if constexpr (PK_EARLY) {
+                // Expert w was loaded by lane w % 32 into pk[w / 32] (E == 128: four per lane); the
+                // compare-swaps and the search only move entries within a lane, and lanes >= TOPK keep
+                // myWin = 0, a valid source lane whose value is not used.
+                const ushort src = ushort(uint(myWin) & 31u);
+                const float q0 = simd_shuffle(pk0, src), q1 = simd_shuffle(pk1, src);
+                const float q2 = simd_shuffle(pk2, src), q3 = simd_shuffle(pk3, src);
+                const int sl = myWin >> 5;
+                myPk = (lane < TOPK) ? (sl == 0 ? q0 : sl == 1 ? q1 : sl == 2 ? q2 : q3) : 0.0f;
+            } else {
+                myPk = (lane < TOPK) ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
+            }
             float total = simd_shuffle(myPk, 0);
             #pragma unroll
             for (int k = 1; k < TOPK; k++) total += simd_shuffle(myPk, ushort(k));
@@ -3301,14 +3328,14 @@ extension Inkling2Kernels {
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
-        key.d = slot + (descItems ? 4 : 0)
+        key.d = slot + (descItems ? 4 : 0) + (routerPkEarly ? 8 : 0)
         key.e = experts + 1000 * opg
         let launch = launchCache.launch(key) {
             mixGivenNormRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
+                    ("DESC_ITEMS", descItems), ("PK_EARLY", routerPkEarly),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3356,7 +3383,7 @@ extension Inkling2Kernels {
         let opg = fusedMlpRouterOPG
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
-            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0)
+            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (routerPkEarly ? 128 : 0)
         key.e = ks + 100 * experts + 100_000 * opg
         let launch = launchCache.launch(key) {
             mixConvNormRouterKernel.prepare(
@@ -3365,7 +3392,7 @@ extension Inkling2Kernels {
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
                     ("BOUNDARY", convolved.boundary), ("CAP", capture),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
+                    ("DESC_ITEMS", descItems), ("PK_EARLY", routerPkEarly),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3436,14 +3463,14 @@ extension Inkling2Kernels {
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot + (descItems ? 4 : 0)
+        rkey.d = slot + (descItems ? 4 : 0) + (routerPkEarly ? 8 : 0)
         rkey.e = opg
         let launch = launchCache.launch(rkey) {
             gateTailScaleRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems),
+                    ("DESC_ITEMS", descItems), ("PK_EARLY", routerPkEarly),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [

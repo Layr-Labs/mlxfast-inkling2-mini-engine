@@ -70,6 +70,18 @@ public enum Inkling2PagedAttention {
         return v
     }()
 
+    /// Partition loads issued ahead in the `fused8PrepBody` epilogue merge
+    /// (`DARKBLOOM_INKLING2_ATTN_MERGE_PRE`, default `6`, `0..8`; `0` = the record's two-at-a-time loop):
+    /// the first `MERGE_PRE` partitions' partial vectors are all requested before the merge
+    /// recurrence starts, then merged in the record's order (k = 0, 1, ...); any further partitions
+    /// are merged one at a time. Same values, same merge order: same bits.
+    public static let fused8MergePre: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_MERGE_PRE"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return 6 }
+        return max(0, min(8, v))
+    }()
+
     /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
     public struct FusedPrepInputs {
         public let products: MLXArray
@@ -1239,7 +1251,7 @@ public enum Inkling2PagedAttention {
                     ("NTOT", p.ntot), ("QO", 0), ("RO", p.ro), ("SO", p.so), ("KO", p.ko), ("VO", p.vo),
                     ("KDO", p.kdo), ("VDO", p.vdo), ("FULL", p.isFull), ("RR", p.referenceRounding),
                     ("CAP", p.capture), ("OGATE", p.gateOffset >= 0), ("OGO", max(0, p.gateOffset)),
-                    ("U4_OPT", u4Opt),
+                    ("U4_OPT", u4Opt), ("MERGE_PRE", Inkling2PagedAttention.fused8MergePre),
                 ]
             }
             var template: [(String, any KernelTemplateArg)] = [
@@ -1247,7 +1259,10 @@ public enum Inkling2PagedAttention {
                 ("NB", blocks), ("PTOK", partitionTokens), ("REL", extent),
                 ("DREL", relativeWidth), ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
             ]
-            if pass == .fused { template.append(("FUSED_PARTS", fusedMaximumPartitions)) }
+            if pass == .fused {
+                template.append(("FUSED_PARTS", fusedMaximumPartitions))
+                template.append(("MERGE_PRE", Inkling2PagedAttention.fused8MergePre))   // fused8Body shares fused8Epilogue
+            }
             if pass != .sequential { template.append(("PSUB", psub)) }
             if psub == 8 && (pass == .fused || pass == .split || pass == .splitItemsFirst || pass == .splitItems) {
                 template.append(("U4_OPT", u4Opt))
@@ -1271,6 +1286,7 @@ public enum Inkling2PagedAttention {
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
+                    + (Inkling2PagedAttention.fused8MergePre != 0 ? "_mp\(Inkling2PagedAttention.fused8MergePre)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
@@ -1280,6 +1296,7 @@ public enum Inkling2PagedAttention {
                     + (prefillReg8 ? "_r8" : "")
                     + (combinePrefillValueStages ? "_pv_stage" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
+                    + (pass == .fused && Inkling2PagedAttention.fused8MergePre != 0 ? "_mp\(Inkling2PagedAttention.fused8MergePre)" : "")
             }
         }
     }
