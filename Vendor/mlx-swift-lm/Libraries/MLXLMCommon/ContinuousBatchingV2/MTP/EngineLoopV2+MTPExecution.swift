@@ -63,6 +63,101 @@ private let cbv2MTPRowLimitedSiblingPacketKernel = MLXFast.metalKernel(
         }
         """)
 
+/// `CBv2MTPMailbox` variants of the three packet kernels: every thread writes `packet` exactly as
+/// above; thread 0 also writes the same values to the persistent mailbox (`mbox[1...]`), then, after a
+/// system-scope fence, the round's sequence number (`mbox[0]`), and fences again so the number is
+/// visible to the engine thread without waiting for the command buffer's completion event.
+private let cbv2MTPMailHeader = """
+    #pragma METAL internals : enable
+    #ifndef __METAL_MEMORY_SCOPE_SYSTEM__
+    #define __METAL_MEMORY_SCOPE_SYSTEM__ 3
+    #endif
+    inline void cbv2_mail_fence() {
+        metal::atomic_thread_fence(
+            metal::mem_flags::mem_device, metal::memory_order_seq_cst,
+            static_cast<metal::thread_scope>(__METAL_MEMORY_SCOPE_SYSTEM__));
+    }
+    """
+
+private let cbv2MTPAcceptancePacketMailKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_acceptance_packet_mail",
+    inputNames: ["drafts", "targets", "flags", "mbox", "mseq"],
+    outputNames: ["packet"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]);
+        if (i < d) {
+            packet[i] = drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            packet[i] = flags[j] != 0 ? -1 : targets[j];
+        }
+        if (i == 0) {
+            volatile coherent(system) device int* mb = reinterpret_cast<volatile coherent(system) device int*>(mbox);
+            for (uint q = 0; q < d; ++q) { mb[1 + q] = drafts[q]; }
+            for (uint j = 0; j < t; ++j) { mb[1 + d + j] = flags[j] != 0 ? -1 : targets[j]; }
+            cbv2_mail_fence();
+            mb[0] = mseq[0];
+            cbv2_mail_fence();
+        }
+        """, header: cbv2MTPMailHeader, mutableInputs: ["mbox"])
+
+private let cbv2MTPRowLimitedPacketMailKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_row_limited_packet_mail",
+    inputNames: ["drafts", "targets", "flags", "rowLimit", "mbox", "mseq"],
+    outputNames: ["packet"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]);
+        if (i < d) {
+            const int limit = max(rowLimit[0], 1);
+            packet[i] = int(i) + 1 >= limit ? -2 : drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            packet[i] = flags[j] != 0 ? -1 : targets[j];
+        }
+        if (i == 0) {
+            volatile coherent(system) device int* mb = reinterpret_cast<volatile coherent(system) device int*>(mbox);
+            const int limit = max(rowLimit[0], 1);
+            for (uint q = 0; q < d; ++q) { mb[1 + q] = int(q) + 1 >= limit ? -2 : drafts[q]; }
+            for (uint j = 0; j < t; ++j) { mb[1 + d + j] = flags[j] != 0 ? -1 : targets[j]; }
+            cbv2_mail_fence();
+            mb[0] = mseq[0];
+            cbv2_mail_fence();
+        }
+        """, header: cbv2MTPMailHeader, mutableInputs: ["mbox"])
+
+private let cbv2MTPRowLimitedSiblingPacketMailKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_row_limited_sib_packet_mail",
+    inputNames: ["drafts", "targets", "flags", "rowLimit", "sibFlag", "mbox", "mseq"],
+    outputNames: ["packet"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        const uint d = uint(drafts_shape[0]) * uint(drafts_shape[1]);
+        const uint t = uint(targets_shape[0]);
+        if (i < d) {
+            const int limit = max(rowLimit[0], 1);
+            packet[i] = int(i) + 1 >= limit ? -2 : drafts[i];
+        } else if (i < d + t) {
+            const uint j = i - d;
+            packet[i] = flags[j] != 0 ? -1 : targets[j];
+        } else if (i == d + t) {
+            packet[i] = sibFlag[0];
+        }
+        if (i == 0) {
+            volatile coherent(system) device int* mb = reinterpret_cast<volatile coherent(system) device int*>(mbox);
+            const int limit = max(rowLimit[0], 1);
+            for (uint q = 0; q < d; ++q) { mb[1 + q] = int(q) + 1 >= limit ? -2 : drafts[q]; }
+            for (uint j = 0; j < t; ++j) { mb[1 + d + j] = flags[j] != 0 ? -1 : targets[j]; }
+            mb[1 + d + t] = sibFlag[0];
+            cbv2_mail_fence();
+            mb[0] = mseq[0];
+            cbv2_mail_fence();
+        }
+        """, header: cbv2MTPMailHeader, mutableInputs: ["mbox"])
+
 private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
     name: "cbv2_mtp_row_limited_drafts", inputNames: ["drafts", "rowLimit"],
     outputNames: ["out"], source: """
@@ -1398,6 +1493,7 @@ extension EngineLoopV2 {
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
         let acceptancePacket: MLXArray
+        var mailboxSeq: Int32 = 0
         let hasSiblingFlag = siblingFlag != nil && target.shortlist == nil && target.accept == nil
         if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
             draftIDs.ndim == 2, draftIDs.dtype == .int32,
@@ -1405,7 +1501,26 @@ extension EngineLoopV2 {
             flags.ndim == 1, flags.dtype == .int32
         {
             let total = draftIDs.dim(0) * draftIDs.dim(1) + target.scores.dim(0) + (hasSiblingFlag ? 1 : 0)
-            if hasSiblingFlag, let siblingFlag {
+            if let mail = CBv2MTPMailbox.prepare(total: total) {
+                mailboxSeq = mail.seq
+                if hasSiblingFlag, let siblingFlag {
+                    let lim = rowLimit ?? Self.mtpLookupRowLimit
+                    acceptancePacket = cbv2MTPRowLimitedSiblingPacketMailKernel(
+                        [draftIDs, target.scores, flags, lim, siblingFlag, mail.box, mail.seqArray],
+                        grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
+                        outputShapes: [[total]], outputDTypes: [.int32])[0]
+                } else if let rowLimit {
+                    acceptancePacket = cbv2MTPRowLimitedPacketMailKernel(
+                        [draftIDs, target.scores, flags, rowLimit, mail.box, mail.seqArray],
+                        grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
+                        outputShapes: [[total]], outputDTypes: [.int32])[0]
+                } else {
+                    acceptancePacket = cbv2MTPAcceptancePacketMailKernel(
+                        [draftIDs, target.scores, flags, mail.box, mail.seqArray],
+                        grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
+                        outputShapes: [[total]], outputDTypes: [.int32])[0]
+                }
+            } else if hasSiblingFlag, let siblingFlag {
                 let lim = rowLimit ?? Self.mtpLookupRowLimit
                 acceptancePacket = cbv2MTPRowLimitedSiblingPacketKernel(
                     [draftIDs, target.scores, flags, lim, siblingFlag],
@@ -1464,6 +1579,7 @@ extension EngineLoopV2 {
         result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
         result.skippedDrafter = skippedDrafter
         result.hasSiblingFlag = hasSiblingFlag
+        result.mailboxSeq = mailboxSeq
         return result
     }
 

@@ -171,6 +171,9 @@ final class CBv2MTPRoundInFlight {
         /// (`CBv2MTPAcceptance.typical` on a target-prefix batch). Finalize
         /// then walks the mask instead of comparing drafts to targets.
         let hasAcceptMask: Bool
+        /// The round's sequence number in the acceptance mailbox (`CBv2MTPMailbox`): the packet kernel
+        /// wrote the packet's values and then this number there. 0 = this round's packet is not mailed.
+        var mailboxSeq: Int32 = 0
         var diagnostics: [CBv2LogitDiagnosticPacket] = []
         var includesAssistantPrefill = false
         /// Lazy logprob gather over every `[B, 1+k]` window position, row

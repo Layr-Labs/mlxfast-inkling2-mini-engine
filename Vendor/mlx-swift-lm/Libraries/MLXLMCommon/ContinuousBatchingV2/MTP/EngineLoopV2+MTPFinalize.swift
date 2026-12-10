@@ -2,8 +2,10 @@
 //
 // Finalize-time target-authoritative acceptance, streaming, and KV rollback.
 
+import Cmlx
 import Foundation
 import MLX
+import Synchronization
 
 extension EngineLoopV2 {
     /// Runs before ordinary token finalization and any deferred request frees.
@@ -311,7 +313,11 @@ extension EngineLoopV2 {
         }
         guard
             completedNativeReadback({
-                host = verify.acceptancePacket.asArray(Int32.self)
+                if let mailed = CBv2MTPMailbox.read(verify.acceptancePacket, seq: verify.mailboxSeq) {
+                    host = mailed
+                } else {
+                    host = verify.acceptancePacket.asArray(Int32.self)
+                }
                 CBv2CoreInstrumentation.recordHostSync()
                 if mtp.usesMarginalPolicy {
                     policyTopTwoHost = verify.policyTopTwoValues?.asArray(Float.self)
@@ -1396,5 +1402,119 @@ extension EngineLoopV2 {
         } catch {
             speculator.dropSpeculation(requestState: state)
         }
+    }
+}
+
+/// `DARKBLOOM_CBV2_MTP_MAILBOX`: how the engine thread obtains the round's acceptance packet.
+/// `0` = the record's read (`asArray`, which returns after the command buffer's completion event);
+/// `1` = probe: the record's read decides; the profiler also records how long before that event the
+/// mailed copy was visible (`v2.mtp.mail.lead`) and counts mismatches (`v2.mtp.mail.mismatch`) and
+/// copies not seen before the event (`v2.mtp.mail.late`); `2` (default) = read the mailed copy: thread 0
+/// of the packet kernel writes the same packet values to a persistent shared buffer, then, after a
+/// system-scope fence, the round's sequence number; the engine thread reads the values once that
+/// number is visible, ordered after it by an acquire fence. Without the number within the cap
+/// (`v2.mtp.mail.cap`), the record's read runs. Needs macOS 15 (Metal 3.2 system coherence);
+/// earlier systems use the record's read.
+enum CBv2MTPMailbox {
+    static let mode: Int = {
+        guard #available(macOS 15.0, iOS 18.0, *) else { return 0 }
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_MAILBOX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), let v = Int(raw)
+        else { return 2 }
+        return max(0, min(v, 2))
+    }()
+    /// Slot 0 = sequence number; slots 1... = the packet (a packet longer than 63 values is not mailed).
+    static let capacity = 64
+    static let capNanos: UInt64 = 60_000_000
+    static let guardNanos: UInt64 = 600_000
+    /// Engine-queue only (graph build and finalize both run on the engine's serial queue).
+    nonisolated(unsafe) static var box: MLXArray? = nil
+    nonisolated(unsafe) static var base: UnsafePointer<Int32>? = nil
+    nonisolated(unsafe) static var lastSeq: Int32 = 0
+    nonisolated(unsafe) static var recentWaits: [UInt64] = []
+
+    /// Graph build: the mailbox, a one-element array holding this round's sequence number, and the
+    /// number; nil when the mailbox is off or the packet does not fit.
+    static func prepare(total: Int) -> (box: MLXArray, seqArray: MLXArray, seq: Int32)? {
+        guard mode != 0, total >= 1, total < capacity else { return nil }
+        if box == nil {
+            let b = MLXArray([Int32](repeating: 0, count: capacity))
+            guard let p = mlx_array_data_int32(b.ctx) else { return nil }
+            box = b
+            base = p
+        }
+        guard let box = Self.box else { return nil }
+        lastSeq = lastSeq == Int32.max ? 1 : lastSeq + 1
+        return (box, MLXArray([lastSeq]), lastSeq)
+    }
+
+    @available(macOS 15.0, iOS 18.0, *)
+    @inline(__always)
+    static func seqVisible(_ base: UnsafePointer<Int32>, _ seq: Int32) -> Bool {
+        let s = base[0]
+        atomicMemoryFence(ordering: .acquiring)
+        return s == seq
+    }
+
+    /// Finalize: the packet's values, or nil for the record's read.
+    static func read(_ packet: MLXArray, seq: Int32) -> [Int32]? {
+        guard mode != 0, seq != 0, let base = Self.base else { return nil }
+        guard #available(macOS 15.0, iOS 18.0, *) else { return nil }
+        let total = packet.dim(0)
+        guard total >= 1, total < capacity else { return nil }
+        if mode == 1 { return probe(packet, seq: seq, base: base, total: total) }
+        if seqVisible(base, seq) {
+            return Array(UnsafeBufferPointer(start: base + 1, count: total))
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        var slept = false
+        if recentWaits.count >= 3, let shortest = recentWaits.min(), shortest > 2 * guardNanos {
+            let sleepNanos = shortest - guardNanos
+            var ts = timespec(tv_sec: Int(sleepNanos / 1_000_000_000), tv_nsec: Int(sleepNanos % 1_000_000_000))
+            nanosleep(&ts, nil)
+            slept = true
+        }
+        // A wait is recorded only when polling saw the number still absent (an exact sample); when the
+        // first poll after a sleep finds it, the sleep overshot, so the next one shrinks.
+        var sawPending = false
+        while !seqVisible(base, seq) {
+            sawPending = true
+            if DispatchTime.now().uptimeNanoseconds &- start > capNanos {
+                CBv2StepProfiler.record("v2.mtp.mail.cap", seconds: 1)
+                return nil
+            }
+        }
+        let waited = DispatchTime.now().uptimeNanoseconds &- start
+        let sample = (!slept || sawPending) ? waited : (waited > guardNanos ? waited - guardNanos : 0)
+        recentWaits.append(sample)
+        if recentWaits.count > 3 { recentWaits.removeFirst() }
+        return Array(UnsafeBufferPointer(start: base + 1, count: total))
+    }
+
+    @available(macOS 15.0, iOS 18.0, *)
+    static func probe(_ packet: MLXArray, seq: Int32, base: UnsafePointer<Int32>, total: Int) -> [Int32] {
+        let start = DispatchTime.now().uptimeNanoseconds
+        var mailAt: UInt64 = 0
+        var mailed: [Int32] = []
+        var available = false
+        while true {
+            if mailAt == 0, seqVisible(base, seq) {
+                mailAt = DispatchTime.now().uptimeNanoseconds
+                mailed = Array(UnsafeBufferPointer(start: base + 1, count: total))
+            }
+            guard _mlx_array_is_available(&available, packet.ctx) == 0 else { break }
+            if available { break }
+            if DispatchTime.now().uptimeNanoseconds &- start > capNanos { break }
+        }
+        let eventAt = DispatchTime.now().uptimeNanoseconds
+        let host = packet.asArray(Int32.self)
+        if mailAt == 0 {
+            CBv2StepProfiler.record("v2.mtp.mail.late", seconds: 1)
+            if seqVisible(base, seq) { mailed = Array(UnsafeBufferPointer(start: base + 1, count: total)) }
+        } else {
+            CBv2StepProfiler.record("v2.mtp.mail.lead", seconds: Double(eventAt &- mailAt) / 1e9)
+        }
+        if mailed != host { CBv2StepProfiler.record("v2.mtp.mail.mismatch", seconds: 1) }
+        return host
     }
 }
