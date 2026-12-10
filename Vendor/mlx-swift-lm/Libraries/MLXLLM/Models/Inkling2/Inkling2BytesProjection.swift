@@ -1485,6 +1485,82 @@ if (thread_index_in_simdgroup == 0u) {
 """,
         ensureRowContiguous: false)
 
+    /// Predicted-route expert SLC pre-load: `ida` (`NA` ids, the same physical layer's latest visit)
+    /// and `idb` (`NB` ids, this slot's previous visit) are scored by how many rows picked each
+    /// expert; distinct experts are streamed in (score desc, first occurrence) order, `EV` `uint4`
+    /// each; this launch reads the `[BOFF, BOFF + BV)` `uint4` slice of that sequence. Reads only; the XOR output is never consumed (0-ULP).
+    fileprivate static let slcTouchExpertsKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_experts",
+        inputNames: ["w", "ida", "idb", "orderDep"],
+        outputNames: ["out"],
+        source: """
+(void)orderDep;
+constexpr int N = NA + NB;
+threadgroup uint tE[N > 0 ? N : 1];
+threadgroup uint tS[N > 0 ? N : 1];
+threadgroup uint tBeg[N > 0 ? N : 1];
+threadgroup uint tLen[N > 0 ? N : 1];
+const uint t = thread_index_in_threadgroup;
+if (t < uint(N)) {
+    const uint e = int(t) < NA ? ida[t] : idb[int(t) - NA];
+    uint sc = 0u; bool first = true;
+    for (int j = 0; j < N; j++) {
+        const uint f = j < NA ? ida[j] : idb[j - NA];
+        sc += (f == e) ? 1u : 0u;
+        if (uint(j) < t && f == e) first = false;
+    }
+    tE[t] = e; tS[t] = (first && e < uint(NE)) ? sc : 0u;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (t < uint(N)) {
+    const uint sc = tS[t];
+    uint beg = 0u, len = 0u;
+    if (sc > 0u) {
+        uint higher = 0u;
+        for (int j = 0; j < N; j++) {
+            const uint fs = tS[j];
+            higher += (fs > sc || (fs == sc && fs > 0u && uint(j) < t)) ? 1u : 0u;
+        }
+        const ulong g0 = ulong(higher) * ulong(EV), g1 = g0 + ulong(EV);
+        const ulong r0 = ulong(BOFF), r1 = ulong(BOFF) + ulong(BV);
+        const ulong a0 = max(g0, r0), a1 = min(g1, r1);
+        if (a1 > a0) { beg = uint(a0 - g0); len = uint(a1 - g0); }
+    }
+    tBeg[t] = beg; tLen[t] = len;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const device uint4* src = (const device uint4*)w;
+const uint gid = thread_position_in_grid.x;
+const uint stride = threads_per_grid.x;
+const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
+uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
+for (int j = 0; j < N; j++) {
+    const uint end = tLen[j];
+    if (end == 0u) continue;
+    const device uint4* b = src + size_t(tE[j]) * size_t(EV);
+    uint i = tBeg[j] + gid;
+    for (; i + s3 < end; i += s4) {
+        const uint4 v0 = b[i];
+        const uint4 v1 = b[i + stride];
+        const uint4 v2 = b[i + s2];
+        const uint4 v3 = b[i + s3];
+        acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+        acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+        acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+        acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+    }
+    for (; i < end; i += stride) {
+        const uint4 v = b[i];
+        acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+}
+const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
+if (thread_index_in_simdgroup == 0u) {
+    out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
+}
+""",
+        ensureRowContiguous: false)
+
     /// Fused `outputGate` + coded BF16 `oProj` for `1 ... 8` rows (`NR = 2, PF = 2`, 144 TGs for N=2304;
     /// `SHUF = true` for `1...4` rows at 56 GPR g17s / 50 GPR g15d, direct for `5...8` rows at 57 GPR, 0 B spill).
     fileprivate static let outputGateSegmentedKernel = MLXFast.metalKernel(
@@ -2188,6 +2264,19 @@ public enum Inkling2BytesProjection {
         return (oProjPreEnabled && slcTouchQkvMB > 0) ? 4 : 0
     }()
 
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_EXPERT_MB`: MB of predicted routed-expert gate/up weights
+    /// to pre-load into SLC alongside the paged attention, before the fused oProj
+    /// (default `6` when the QKV touch is on, else `0`; `0` = off, at most 32; 0-ULP).
+    static let slcTouchExpertMB: Int = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_EXPERT_MB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw)
+        {
+            return max(0, min(v, 32))
+        }
+        return slcTouchQkvMB > 0 ? 6 : 0
+    }()
+
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_TGS`: threadgroups (256 threads each) for `slcTouchKernel`
     /// (default `16`).
     static let slcTouchTGs: Int = {
@@ -2360,6 +2449,44 @@ public enum Inkling2BytesProjection {
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
         }
         return launch([buffer, orderDep])[0]
+    }
+
+    /// Issues `slcTouchExpertsKernel` over the per-expert weight blocks of `weight` (`[E, ...]`,
+    /// expert-contiguous) for the predicted ids `a` (may be nil) and `b`, reading `byteCount` bytes.
+    static func slcTouchExperts(
+        _ weight: MLXArray, a: MLXArray?, b: MLXArray, byteOffset: Int = 0, byteCount: Int, orderDep: MLXArray
+    ) -> MLXArray? {
+        let experts = weight.dim(0)
+        guard byteCount > 0, experts > 0, weight.nbytes % (experts * 16) == 0,
+            weight.strides == Self.rowMajorStrides(weight.shape),
+            b.dtype == .uint32, a == nil || a!.dtype == .uint32
+        else { return nil }
+        let ev = weight.nbytes / experts / 16
+        let na = a?.size ?? 0, nb = b.size
+        guard nb > 0, na + nb <= 64 else { return nil }
+        let bv = byteCount / 16, boff = byteOffset / 16
+        let tgs = slcTouchTGs
+        let key = LaunchKey(
+            kind: 29, k: ev, rows: tgs, total: bv, base: experts * 1_000_000_000 + boff, sk: na * 100 + nb,
+            sizesHash: dtypeCode(weight.dtype), sourcesHash: dtypeCode(orderDep.dtype), flags: 0)
+        let launch = launches.launch(key) {
+            if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_EXPERT_LOG"] == "1" {
+                FileHandle.standardError.write(
+                    "SLC expert touch NA=\(na) NB=\(nb) EV=\(ev) BOFF=\(boff) BV=\(bv)\n".data(using: .utf8)!)
+            }
+            return Inkling2BytesRows.slcTouchExpertsKernel.prepare(
+                template: [("NA", na), ("NB", nb), ("EV", ev), ("BV", bv), ("BOFF", boff), ("NE", experts)],
+                grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
+        }
+        return launch([weight, (a ?? b).reshaped(-1), b.reshaped(-1), orderDep])[0]
+    }
+
+    private static func rowMajorStrides(_ shape: [Int]) -> [Int] {
+        var r = [Int](repeating: 1, count: shape.count)
+        var acc = 1
+        for i in stride(from: shape.count - 1, through: 0, by: -1) { r[i] = acc; acc *= shape[i] }
+        return r
     }
 
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`

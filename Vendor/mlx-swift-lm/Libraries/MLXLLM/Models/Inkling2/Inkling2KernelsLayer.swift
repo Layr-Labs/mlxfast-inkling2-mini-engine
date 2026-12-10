@@ -3884,7 +3884,7 @@ extension Inkling2Kernels {
         }
 
         let width = heads * headDim, go = prep.go
-        let flatAtt = attended.reshaped(rows, width)
+        let flatAttRaw = attended.reshaped(rows, width)
         let postAttnPrev = postAttnPrevEarly
         let mlpGate = layer.controllers?.mlp, mlpEps = layer.mlpNorm.eps, router = layer.mlp.router
         let residual: MLXArray, postAttnState: MLXArray, mlpInput: MLXArray
@@ -3898,6 +3898,22 @@ extension Inkling2Kernels {
                 Inkling2BytesProjection.slcTouch($0, byteCount: oProjSlcBytes, orderDep: products)
             }
             : nil
+        // Predicted-route SLC pre-load of routed gate/up weights (reads only, 0-ULP): this
+        // layer's latest visit (an earlier loop pass) and this slot's previous visit vote on the
+        // experts; the touch streams alongside the paged attention, like the o-proj touch, and the
+        // fused o-proj is ordered after it.
+        let expertTouchBytes = Inkling2BytesProjection.slcTouchExpertMB * 1024 * 1024
+        let expertTouchPrior: (bySlot: MLXArray?, byLayer: MLXArray?)? =
+            (expertTouchBytes > 0 && engine != nil && rows >= 1 && rows <= 4
+                && Inkling2Diagnostics.section == nil && prep.gateUp.format == .nvfp4)
+            ? Inkling2ExpertRouteHistory.peek(slot: slot, layer: ObjectIdentifier(layer)) : nil
+        let expertTouch: MLXArray? = expertTouchPrior.flatMap { prior in
+            prior.bySlot.flatMap {
+                Inkling2BytesProjection.slcTouchExperts(
+                    prep.gateUp.weight, a: prior.byLayer, b: $0, byteCount: expertTouchBytes, orderDep: products)
+            }
+        }
+        let flatAtt = expertTouch.map { depends(input: flatAttRaw, dependencies: [$0]) } ?? flatAttRaw
         if engine != nil, Inkling2Diagnostics.section == nil, convKernel == 4,
             let fusedPost = Inkling2BytesProjection.oProjPostAttnConv(
                 attended: flatAtt,
@@ -4074,6 +4090,9 @@ extension Inkling2Kernels {
             }
         }
         Inkling2Diagnostics.routerIndices?(indices); Inkling2Diagnostics.routerSelection?(selection)
+        if expertTouchPrior != nil {
+            Inkling2ExpertRouteHistory.store(slot: slot, layer: ObjectIdentifier(layer), indices)
+        }
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
         let postMLPPrev = convSlot?.postMLP ?? state.convState(slot: slot, .postMLP) ?? MLXArray.zeros([b, convKernel - 1, h], dtype: dtype)
         let writeRT = engine == nil || Inkling2Diagnostics.section != nil
@@ -4129,5 +4148,24 @@ extension Inkling2Kernels {
         let output = finished[0].reshaped(b, l, h)
         Inkling2Diagnostics.section?("post-mlp", [output, finished[2]])
         return output
+    }
+}
+
+/// Latest decode-visit expert ids per cache slot and per physical layer (for the SLC pre-load).
+enum Inkling2ExpertRouteHistory {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var bySlot: [Int: MLXArray] = [:]
+    nonisolated(unsafe) private static var byLayer: [ObjectIdentifier: MLXArray] = [:]
+
+    /// This slot's previous ids, and this layer's latest ids when they come from another slot.
+    static func peek(slot: Int, layer: ObjectIdentifier) -> (bySlot: MLXArray?, byLayer: MLXArray?) {
+        lock.withLock {
+            let a = bySlot[slot], b = byLayer[layer]
+            return (a, (a != nil && b === a) ? nil : b)
+        }
+    }
+
+    static func store(slot: Int, layer: ObjectIdentifier, _ indices: MLXArray) {
+        lock.withLock { bySlot[slot] = indices; byLayer[layer] = indices }
     }
 }
