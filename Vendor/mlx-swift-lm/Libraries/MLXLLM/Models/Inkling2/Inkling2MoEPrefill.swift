@@ -45,6 +45,8 @@ enum Inkling2PrefillOpt {
         "DARKBLOOM_INKLING2_PREFILL_REGNAX_OPT", default: d71Enabled ? 3 : 0)
     static let ctrlOpt: Int = envInt(
         "DARKBLOOM_INKLING2_PREFILL_CTRL_OPT", default: d71Enabled ? 1 : 0)
+    // dadon, Yukon 3f07dca0: contiguous expert tiles (bit 2) and paired MXFP8 blocks (bit 16).
+    static let moePrefillOpt = envInt("DARKBLOOM_INKLING2_MOE_PREFILL_OPT", default: d71Enabled ? 18 : 0)
 }
 
 enum Inkling2MoEPrefill {
@@ -529,7 +531,7 @@ enum Inkling2MoEPrefill {
             )
         ) {
             planKernel.prepare(
-                template: [("E", experts), ("BM", tile.rows), ("ADAPT", false)],
+                template: [("E", experts), ("BM", tile.rows), ("ADAPT", 0)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
                 outputDTypes: [.int32, .int32, .int32])
@@ -739,26 +741,34 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (simdgroup_index_in_threadgroup == 0) {
     const int lane = int(thread_index_in_simdgroup);
     int tot[EPL];
-    int pairs = 0, b_cnt = 0, m_cnt = 0, s_cnt = 0;
+    int pairs = 0, h_cnt = 0, b_cnt = 0, m_cnt = 0, s_cnt = 0;
     for (int j = 0; j < EPL; j++) {
         const int x = lane * EPL + j;
         const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
         tot[j] = c;
         pairs += c;
-        if constexpr (ADAPT) {
+        if constexpr (ADAPT == 1) {
             for (int q = 0; q * BM < c; q++) {
                 const int rem = min(BM, c - q * BM);
                 if (rem > 32) b_cnt += 2;
                 else if (rem > 16) m_cnt += 1;
                 else s_cnt += 1;
             }
+        } else if constexpr (ADAPT == 2) {
+            if (c > 0) {
+                const int tc = (c + 31) / 32;
+                if (c > 64) h_cnt += tc;
+                else if (c > 32) b_cnt += tc;
+                else if (c > 16) m_cnt += tc;
+                else s_cnt += tc;
+            }
         } else {
             b_cnt += (c + BM - 1) / BM;
         }
     }
     int at = simd_prefix_exclusive_sum(pairs);
-    int ob = simd_prefix_exclusive_sum(b_cnt);
-    if constexpr (ADAPT) {
+    if constexpr (ADAPT == 1) {
+        int ob = simd_prefix_exclusive_sum(b_cnt);
         const int tot_b = simd_sum(b_cnt);
         const int tot_m = simd_sum(m_cnt);
         int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
@@ -786,7 +796,44 @@ if (simdgroup_index_in_threadgroup == 0) {
             }
         }
         if (lane == 31) ntiles = os;
+    } else if constexpr (ADAPT == 2) {
+        int oh = simd_prefix_exclusive_sum(h_cnt);
+        const int tot_h = simd_sum(h_cnt);
+        int ob = tot_h + simd_prefix_exclusive_sum(b_cnt);
+        const int tot_b = simd_sum(b_cnt);
+        int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
+        const int tot_m = simd_sum(m_cnt);
+        int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+        for (int j = 0; j < EPL; j++) {
+            const int x = lane * EPL + j;
+            if (x < E) {
+                atomic_store_explicit(&counts[x], at, memory_order_relaxed);
+                const int c = tot[j];
+                if (c > 0) {
+                    int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
+                    for (int q = 0; q * 64 < c; q++) {
+                        const int rem = min(64, c - q * 64);
+                        const int fst = at + q * 64;
+                        if (rem > 32) {
+                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
+                            *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
+                            dst += 2;
+                        } else {
+                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                            dst += 1;
+                        }
+                    }
+                    if (c > 64) oh = dst;
+                    else if (c > 32) ob = dst;
+                    else if (c > 16) om = dst;
+                    else os = dst;
+                }
+                at += c;
+            }
+        }
+        if (lane == 31) ntiles = os;
     } else {
+        int ob = simd_prefix_exclusive_sum(b_cnt);
         for (int j = 0; j < EPL; j++) {
             const int x = lane * EPL + j;
             if (x < E) {
@@ -810,7 +857,7 @@ for (int i = tid; i < P; i += nt) {
     order[slot] = i;
     inv[i] = slot;
 }
-const int maxt = ADAPT ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
+const int maxt = (ADAPT != 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
 for (int row = ntiles + tid; row < maxt; row += nt) {
     *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
 }
@@ -2075,7 +2122,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 if sampleMX == nil { sampleMX = ((bUp, pUp), (bDn, pDn), mlp.gateSoftcap, mlp.upSoftcap, mlp.router.topK) }
             }
         }
-        let adapt = regNaxUsesAdapt
+        let adapt = regNaxPlanMode
         func warmSample(_ s: Sample, fits: Set<Bool>) {
             let actTable = constants.activationFactors(s.gCap, s.uCap)
             let capsRaw = constants.caps(s.gCap, s.uCap)
@@ -2162,6 +2209,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     }
 
     private static var regNaxUsesAdapt: Bool { regNaxMode == 0 }
+    private static var regNaxPlanMode: Int {
+        guard regNaxUsesAdapt else { return 0 }
+        return (Inkling2PrefillOpt.moePrefillOpt & 2) != 0 ? 2 : 1
+    }
 
     private static func regNaxConfig(up: Bool) -> (lmode: Int, sgN: Int, gridXY: Bool) {
         regNaxMode == 0 ? (1, 2, !up) : (0, up ? 4 : 2, !up)
@@ -2195,12 +2246,15 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
         let allFit = allFitOverride ?? pack.allFit
         let fastDeq = (Inkling2PrefillOpt.regNaxOpt & 1) != 0
+        let interleave = effLmode == 1 && regNaxPlanMode == 2
+        let mxBK64 = isMx && (Inkling2PrefillOpt.moePrefillOpt & 16) != 0
+            && bank.inputs % 64 == 0 && bank.inputs % 288 == 0
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
-            + (cfg.gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
+            + (cfg.gridXY ? 64 : 0) + (fastDeq ? 128 : 0) + (interleave ? 256 : 0) + (mxBK64 ? 4096 : 0)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4,
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
-            tile: Tile(rows: 64, columns: 32, depth: isMx ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0))
+            tile: Tile(rows: 64, columns: 32, depth: isMx && !mxBK64 ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0))
         let gx = cfg.gridXY ? (nGroups * effThreads) : (maxTiles * effThreads)
         let gy = cfg.gridXY ? maxTiles : nGroups
         let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
@@ -2210,7 +2264,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                     ("LMODE", effLmode), ("SGN", effSgN),
                     ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
-                    ("FAST_DEQ", fastDeq),
+                    ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave), ("BK64", mxBK64),
                 ],
                 grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                 outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -2227,13 +2281,14 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     ) -> (projected: MLXArray, invOrder: MLXArray) {
         let rows = x.dim(0), pairs = rows * topK, experts = gateUp.experts, bm = 64
         let adapt = regNaxUsesAdapt && gateUp.outputs % 128 == 0 && down.outputs % 128 == 0
+        let adaptMode = adapt ? regNaxPlanMode : 0
         let maximumTiles = adapt ? (pairs / 32 + min(experts, pairs)) : (pairs / bm + min(experts, pairs))
         let plan = launches.launch(
-            Key(kind: adapt ? 26 : 0, format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
+            Key(kind: adaptMode == 2 ? 29 : (adapt ? 26 : 0), format: 0, n: 0, k: 0, experts: experts, topK: topK, rows: rows,
                 tile: Tile(rows: bm, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16))
         ) {
             planKernel.prepare(
-                template: [("E", experts), ("BM", bm), ("ADAPT", adapt)],
+                template: [("E", experts), ("BM", bm), ("ADAPT", adaptMode)],
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
                 outputDTypes: [.int32, .int32, .int32])
@@ -2321,7 +2376,7 @@ inline void hw_e4m3x8_bf(uint2 v, thread vec<bfloat, 4>& lo, thread vec<bfloat, 
 #endif
 }
 
-template <int LMODE, int SGN, int N>
+template <int LMODE, int SGN, int N, bool INTERLEAVE_FLAG = false>
 __attribute__((always_inline))
 inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
                         thread uint& nt, thread uint& m_off, thread uint& m_rem) {
@@ -2338,7 +2393,11 @@ inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
         m_off = (sgid >> 1u) * 32u;
         if (m_off >= cnt) return false;
         m_rem = min(32u, cnt - m_off);
-        nt = ((flag == 2u) ? (N_TILES >> 1u) : 0u) + xblk * 2u + (sgid & 1u);
+        if constexpr (INTERLEAVE_FLAG) {
+            nt = xblk * 4u + ((flag == 2u) ? 2u : 0u) + (sgid & 1u);
+        } else {
+            nt = ((flag == 2u) ? (N_TILES >> 1u) : 0u) + xblk * 2u + (sgid & 1u);
+        }
     }
     return nt < N_TILES;
 }
@@ -2606,7 +2665,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if constexpr (!FAST_DEQ) { if (cnt == 0u) return; }
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt, m_off, m_rem;
-if (!rnax::assign_tile<LMODE, SGN, N>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
+if (!rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
 
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
@@ -2776,7 +2835,7 @@ const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 if (cnt == 0u) return;
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt, m_off, m_rem;
-if (!rnax::assign_tile<LMODE, SGN, N>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
+if (!rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
 
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
@@ -2789,16 +2848,17 @@ const uint total_rows = uint(x_shape[0]);
 
 auto run_shape = [&](auto tag_m0) {
     constexpr int M0 = decltype(tag_m0)::value;
+    constexpr int BK_EFF = BK64 ? 64 : 32;
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
     const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
     metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
         const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
         metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
     constexpr auto desc0 = rnax::matmul2d_descriptor(
-        M0, 32, 32, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+        M0, 32, BK_EFF, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
     rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
     auto wCT = op0.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-    auto sX0 = tX0.template slice<32, M0>(0, 0);
+    auto sX0 = tX0.template slice<BK_EFF, M0>(0, 0);
     auto cT0 = op0.template get_destination_cooperative_tensor<
         rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
     #pragma clang loop unroll(full)
@@ -2809,7 +2869,64 @@ auto run_shape = [&](auto tag_m0) {
     uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
     uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
 
-    for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+    if constexpr (BK64) {
+        constexpr uint N_K64 = uint(K / 64);
+        uint r = 0u, ch = 0u;
+        uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
+        #pragma clang loop unroll(disable)
+        for (uint k64 = 0u; k64 < N_K64; ++k64) {
+            #pragma clang loop unroll(full)
+            for (uint half_k = 0u; half_k < 2u; ++half_k) {
+                const uint kt = k64 * 2u + half_k;
+                const uint4 w0 = w0_cur, w1 = w1_cur;
+                uint e_u8 = sbase + (sc_cur & 7u);
+                sc_cur >>= 3u;
+                const uint bc_now = bcode;
+                ++r;
+                if (r < 9u) {
+                    const ulong wbn = ch_off + 8ul + ulong(r) * 64ul;
+                    w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                    w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                } else {
+                    r = 0u;
+                    ++ch;
+                    ch_off += 584ul;
+                    if (ch < N_CHUNKS) {
+                        sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
+                        bcode = sc_cur >> 27u; sbase = 96u + bcode;
+                        w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
+                        w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+                    }
+                }
+                if constexpr (!ALL_FIT) {
+                    if (__builtin_expect(bc_now >= 31u, 0)) {
+                        const uint row_idx = UP
+                            ? (((nt * 16u + n_base + ((k_slot & 1u) << 3)) << 1) | (k_slot >> 1))
+                            : (nt * 32u + n_base + (k_slot << 3));
+                        e_u8 = uint(raw_s[(ulong(expert) * ulong(N) + row_idx) * ulong(K >> 5) + kt]);
+                    }
+                }
+                const ushort sm = ushort(e_u8 << 7u), sx8 = simd_shuffle_xor(sm, 8u);
+                const ushort s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
+                const ushort s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
+                const bfloat bsc0 = as_type<bfloat>(hi_1 ? s01b : s01a), bsc1 = as_type<bfloat>(hi_1 ? s01a : s01b);
+                const bfloat bsc2 = as_type<bfloat>(hi_1 ? s23b : s23a), bsc3 = as_type<bfloat>(hi_1 ? s23a : s23b);
+                vec<bfloat, 4> l0, h0, l1, h1, l2, h2, l3, h3;
+                rnax::hw_e4m3x8_bf(w0.xy, l0, h0); l0 *= bsc0; h0 *= bsc0;
+                rnax::hw_e4m3x8_bf(w0.zw, l1, h1); l1 *= bsc1; h1 *= bsc1;
+                rnax::hw_e4m3x8_bf(w1.xy, l2, h2); l2 *= bsc2; h2 *= bsc2;
+                rnax::hw_e4m3x8_bf(w1.zw, l3, h3); l3 *= bsc3; h3 *= bsc3;
+                const ushort base = ushort(half_k * 32u);
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    wCT[base + j] = l0[j]; wCT[base + 4 + j] = l1[j]; wCT[base + 8 + j] = l2[j]; wCT[base + 12 + j] = l3[j];
+                    wCT[base + 16 + j] = h0[j]; wCT[base + 20 + j] = h1[j]; wCT[base + 24 + j] = h2[j]; wCT[base + 28 + j] = h3[j];
+                }
+            }
+            auto s0 = tX0.template slice<64, M0>(int(k64 * 64u), 0);
+            op0.run(s0, wCT, cT0);
+        }
+    } else for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
         const uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
 
         if constexpr (FAST_DEQ) {

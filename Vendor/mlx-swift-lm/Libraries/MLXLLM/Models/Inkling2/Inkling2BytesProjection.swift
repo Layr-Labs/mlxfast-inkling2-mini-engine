@@ -1638,11 +1638,12 @@ const int tid = int(thread_index_in_threadgroup);
 if constexpr (PAREPI) {
     // PAREPI: one thread per (live row, output) instead of one thread per output walking the
     // live rows one after another. A row's conv inputs are the conv state or the earlier rows'
-    // h3, each the same fixed-order sum of the same SK partials, so each thread re-sums the (at
-    // most three) earlier rows it needs: same sums, same conv chain, same stores, same bits.
+    // h3. Each h3 is the fixed-order sum of that row’s SK partials, rounded to BF16.
     constexpr int NC = 8 * NR;
-    if (tid < NC * lr) {
-        const int r = tid / NC, cl = tid - r * NC;
+    // Three adjacent eight-column row stripes share one simdgroup when the batch is a W3 visit.
+    const int r = SHARE_HISTORY ? ((tid >> 3) & 3) : tid / NC;
+    const int cl = SHARE_HISTORY ? ((tid >> 5) * 8 + (tid & 7)) : tid - r * NC;
+    if (r < lr && cl < NC) {
         const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
         const int L = LC > 0 ? LC : int(lp[0]);
         const bool sib = (L == 3) && (lp[1] != 0.0f);
@@ -1658,23 +1659,33 @@ if constexpr (PAREPI) {
         // convolves entries q0 .. q0 + 2 with its own h3: q0 = t, or 1 for a sibling third row
         // (the state after the batch's first row), as the record's shift and sibling copies do.
         const int q0 = (sib && t == 2) ? 1 : t;
-        bfloat hh[3];
-        #pragma unroll
-        for (int j = 0; j < 3; j++) {
-            const int q = q0 + j;
-            if (q < 3) {
-                hh[j] = ap[eb + q * aps1];
-            } else {
-                const int atq = baseAt + (r - t) + (q - 3);
-                float vq = buf[atq];
-                for (int s = 1; s < SK; s++) vq += buf[s * stride + atq];
-                hh[j] = static_cast<bfloat>(vq);
-            }
-        }
         const int at = baseAt + r;
         float v = buf[at];
         for (int s = 1; s < SK; s++) v += buf[s * stride + at];
         const bfloat h3 = static_cast<bfloat>(v);
+        bfloat hh[3];
+        if constexpr (SHARE_HISTORY) {
+            const ushort bits = as_type<ushort>(h3);
+            const bfloat first = lr > 1 ? as_type<bfloat>(simd_shuffle(bits, ushort(nl))) : h3;
+            const bfloat second = lr == 3 && !sib
+                ? as_type<bfloat>(simd_shuffle(bits, ushort(8 + nl))) : first;
+            hh[0] = ap[eb + q0 * aps1];
+            hh[1] = q0 == 2 ? first : ap[eb + (q0 + 1) * aps1];
+            hh[2] = q0 == 0 ? ap[eb + 2 * aps1] : (q0 == 1 ? first : second);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 3; j++) {
+                const int q = q0 + j;
+                if (q < 3) {
+                    hh[j] = ap[eb + q * aps1];
+                } else {
+                    const int atq = baseAt + (r - t) + (q - 3);
+                    float vq = buf[atq];
+                    for (int s = 1; s < SK; s++) vq += buf[s * stride + atq];
+                    hh[j] = static_cast<bfloat>(vq);
+                }
+            }
+        }
         float acc = fma(float(hh[0]), c4.x, 0.0f);
         acc = fma(float(hh[1]), c4.y, acc);
         acc = fma(float(hh[2]), c4.z, acc);
@@ -2429,6 +2440,7 @@ public enum Inkling2BytesProjection {
         let tiles = n / (8 * nr)
         let lc = tokens == 1 ? 1 : 0
         let parRows = oProjParallelRows && 8 * nr * rows <= 32 * sk
+        let shareHistory = Inkling2Kernels.shareConvHistory && parRows && rows == 3 && tokens == 3 && sk >= nr
         let flags =
             nr
             | (shuf ? 4 : 0)
@@ -2439,6 +2451,7 @@ public enum Inkling2BytesProjection {
             | (tokens << 8)
             | (pregated ? 1 << 20 : 0)
             | (parRows ? 1 << 23 : 0)
+            | (shareHistory ? 1 << 24 : 0)
         let key = LaunchKey(
             kind: 5, k: k, rows: rows, total: n, base: bank.base, sk: sk,
             sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -2448,7 +2461,7 @@ public enum Inkling2BytesProjection {
                 template: [
                     ("N", n), ("K", k), ("SK", sk), ("BASE", bank.base),
                     ("PNTOT", pntot), ("GO", offset), ("NR", nr), ("SHUF", shuf),
-                    ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
+                    ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows), ("SHARE_HISTORY", shareHistory),
                     ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
                 ],
                 grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),

@@ -3056,8 +3056,7 @@ inline void ink2e_mxp6_dot_r1(
                 // One thread per (live row, element) instead of one thread per element walking the
                 // live rows in a chain. Row t convolves entries q0 .. q0 + 2 of the sequence
                 // [mp0, mp1, mp2, h3(0), h3(1), h3(2)] with its own h3 (q0 = t, or 1 for a sibling
-                // third row: the state after row 0), as the chain's shift and sibling copies do; each
-                // earlier h3 it needs is re-summed from `ysh` in the same order with the same weights.
+                // third row: the state after row 0), as the chain's shift and sibling copies do.
                 // Same sums, same conv chain, same stores: same bits.
                 if (int(gtid) >= PT * live) return;
                 const int t = int(gtid) / PT, j = int(gtid) - t * PT;
@@ -3067,24 +3066,36 @@ inline void ink2e_mxp6_dot_r1(
                 const float4 c4 = ((const device float4*)cw)[e];
                 const float norm = 1.0f / metal::precise::sqrt(float(5));
                 const int q0 = (sib && t == 2) ? 1 : t;
-                T hh[3];
-                #pragma unroll
-                for (int u = 0; u < 3; u++) {
-                    const int q = q0 + u;
-                    if (q < 3) {
-                        hh[u] = mp[q * mps1 + mpe];
-                    } else {
-                        const int tq = q - 3;
-                        float sq = 0.0f;
-                        #pragma unroll
-                        for (int k = 0; k < TOPK; k++) sq += float(ysh[rk_order[tq][k]][j]) * wl_ord[tq][k];
-                        hh[u] = static_cast<T>(sq);
-                    }
-                }
                 float sum = 0.0f;
                 #pragma unroll
                 for (int k = 0; k < TOPK; k++) sum += float(ysh[rk_order[t][k]][j]) * wl_ord[t][k];
                 const T h3 = static_cast<T>(sum);
+                T hh[3];
+                if constexpr (SHARE_HISTORY) {
+                    // All three row owners of this output channel are in the same simdgroup.
+                    using HBits = metal::conditional_t<sizeof(T) == 2, ushort, uint>;
+                    const HBits bits = as_type<HBits>(h3);
+                    const T first = live > 1 ? as_type<T>(simd_shuffle(bits, ushort(j))) : h3;
+                    const T second = live == 3 && !sib
+                        ? as_type<T>(simd_shuffle(bits, ushort(PT + j))) : first;
+                    hh[0] = mp[q0 * mps1 + mpe];
+                    hh[1] = q0 == 2 ? first : mp[(q0 + 1) * mps1 + mpe];
+                    hh[2] = q0 == 0 ? mp[2 * mps1 + mpe] : (q0 == 1 ? first : second);
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < 3; u++) {
+                        const int q = q0 + u;
+                        if (q < 3) {
+                            hh[u] = mp[q * mps1 + mpe];
+                        } else {
+                            const int tq = q - 3;
+                            float sq = 0.0f;
+                            #pragma unroll
+                            for (int k = 0; k < TOPK; k++) sq += float(ysh[rk_order[tq][k]][j]) * wl_ord[tq][k];
+                            hh[u] = static_cast<T>(sq);
+                        }
+                    }
+                }
                 float acc = fma(float(hh[0]), c4.x, 0.0f);
                 acc = fma(float(hh[1]), c4.y, acc);
                 acc = fma(float(hh[2]), c4.z, acc);
@@ -3162,6 +3173,9 @@ inline void ink2e_mxp6_dot_r1(
     /// Same sums, same conv chain, same stores: same bits. 0 = the record's chain.
     static let fusedDownPostParallelRows =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS"] != "0"
+
+    static let shareConvHistory =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SHARE_CONV_HISTORY"] != "0"
 
     /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksMxSc3Kernel = rowLimitedKernel(
@@ -3996,11 +4010,13 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
+                    let shareHistory = shareConvHistory && fusedDownPostParallelRows && rows == 3
+                        && downPerTile <= 32 / 3 && (x.dtype == .bfloat16 || x.dtype == .float16)
                     let fusedKey = LaunchKey(
                         kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a, b: hidden, c: intermediate, d: experts, e: topK,
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
-                            + 40_000 * (fusedDownPostParallelRows ? 1 : 0))
+                            + 40_000 * (fusedDownPostParallelRows ? 1 : 0) + 80_000 * (shareHistory ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf),
@@ -4008,7 +4024,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("NP4_OPT", moeBit4),
                              ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
-                             ("PARTAIL", fusedDownPostParallelRows)]
+                             ("PARTAIL", fusedDownPostParallelRows), ("SHARE_HISTORY", shareHistory)]
                         return fusedDownPostSc5Kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / downPerTile * slots * downThreads, 1, 1),
