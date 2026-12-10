@@ -269,6 +269,153 @@ enum Inkling2PrefillGEMM {
     }
     private static let splitResolver = SplitResolver()
 
+    // MARK: - Gate-down triple (mirrors MLX steel_gemm_thin_nax sn1 ks4: 32x32 blocks, 4 interleaved K groups)
+
+    /// `DARKBLOOM_INKLING2_PF_GATE3DOWN=0` keeps the three separate `MLX.matmul` gate-down products.
+    static let gate3DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_GATE3DOWN")
+
+    private struct Gate3Key: Hashable { let m: Int; let n: Int; let k: Int; let dtype: DType }
+    private struct Gate3Shape: Hashable { let n: Int; let k: Int; let dtype: DType }
+    private final class Gate3State: @unchecked Sendable {
+        private let lock = NSLock()
+        private var launches: [Gate3Key: MLXFast.MLXFastKernel.Launch] = [:]
+        private var verdicts: [Gate3Shape: Bool] = [:]
+        func launch(_ key: Gate3Key, _ make: () -> MLXFast.MLXFastKernel.Launch) -> MLXFast.MLXFastKernel.Launch {
+            lock.withLock {
+                if let hit = launches[key] { return hit }
+                if launches.count >= 256 { launches.removeAll() }
+                let built = make(); launches[key] = built; return built
+            }
+        }
+        func verdict(_ key: Gate3Shape) -> Bool? { lock.withLock { verdicts[key] } }
+        func setVerdict(_ key: Gate3Shape, _ good: Bool) -> Bool {
+            lock.withLock {
+                if let existing = verdicts[key] { return existing }
+                verdicts[key] = good; return good
+            }
+        }
+    }
+    private static let gate3State = Gate3State()
+
+    private static func runGate3(_ xs: [MLXArray], _ ws: [MLXArray]) -> [MLXArray] {
+        let m = xs[0].dim(0), k = xs[0].dim(1), n = ws[0].dim(0), dtype = xs[0].dtype
+        let launch = gate3State.launch(Gate3Key(m: m, n: n, k: k, dtype: dtype)) {
+            gate3Kernel.prepare(
+                template: [("T", dtype), ("N", n), ("K", k)],
+                grid: ((n / 32) * 128, m / 32, 3), threadGroup: (128, 1, 1),
+                outputShapes: [[m, n], [m, n], [m, n]],
+                outputDTypes: [dtype, dtype, dtype])
+        }
+        return launch(xs + ws)
+    }
+
+    /// One-shot 0-ULP parity guard against the three `MLX.matmul` calls it replaces, keyed by
+    /// (N, K, dtype) only: the K order of an output never depends on the row count below 2048.
+    private static func gate3Verified(ws: [MLXArray], k: Int, dtype: DType) -> Bool {
+        let n = ws[0].dim(0)
+        let shape = Gate3Shape(n: n, k: k, dtype: dtype)
+        if let hit = gate3State.verdict(shape) { return hit }
+        let m = 512
+        let xs: [MLXArray] = (0 ..< 3).map { j in
+            sin((MLXArray(0 ..< (m * k)).asType(.float32) * Float(0.0017)) - Float(0.4) - Float(j) * Float(0.37))
+                .asType(dtype).reshaped(m, k)
+        }
+        eval(xs + ws)
+        let out = runGate3(xs, ws)
+        let refs: [MLXArray] = (0 ..< 3).map { j in
+            MLX.matmul(xs[j].reshaped(1, m, k), ws[j].T).reshaped(m, n)
+        }
+        eval(out + refs)
+        var good = true
+        for j in 0 ..< 3 {
+            good = good
+                && (out[j].view(dtype: .uint16) .== refs[j].view(dtype: .uint16)).all().item(Bool.self)
+        }
+        if logEnabled || !good {
+            fputs("[prefill-gemm] gate3down 512x\(n)x\(k) parity=\(good ? "ok" : "fallback")\n", stderr)
+        }
+        Memory.clearCache()
+        return gate3State.setVerdict(shape, good)
+    }
+
+    /// The three message-gate down products `x_j @ w_j.T` (N = 32 or 64) of one prompt visit in one
+    /// launch, with MLX's thin-NAX bits per output; nil when not covered (callers keep `MLX.matmul`).
+    static func gateDown3(
+        _ x0: MLXArray, _ x1: MLXArray, _ x2: MLXArray,
+        weights w0: MLXArray, _ w1: MLXArray, _ w2: MLXArray
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard gate3DownEnabled, fastActive, !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill
+        else { return nil }
+        let dtype = x0.dtype, shape = x0.shape
+        guard dtype == .bfloat16 || dtype == .float16,
+            shape.count == 2 || (shape.count == 3 && shape[0] == 1),
+            x1.shape == shape, x2.shape == shape, x1.dtype == dtype, x2.dtype == dtype
+        else { return nil }
+        let k = shape[shape.count - 1], rows = shape[shape.count - 2]
+        let ws = [w0, w1, w2], n = w0.ndim == 2 ? w0.dim(0) : 0
+        guard n == 32 || n == 64, rows >= 64, rows < 2048, rows % 32 == 0, k >= 256, k % 64 == 0, k <= (1 << 20),
+            ws.allSatisfy({ $0.ndim == 2 && $0.dim(0) == n && $0.dim(1) == k && $0.dtype == dtype }),
+            gate3Verified(ws: ws, k: k, dtype: dtype)
+        else { return nil }
+        let out = runGate3([x0, x1, x2].map { $0.reshaped(rows, k) }, ws)
+        let outShape = Array(shape.dropLast()) + [n]
+        return (out[0].reshaped(outShape), out[1].reshaped(outShape), out[2].reshaped(outShape))
+    }
+
+    private static let gate3Kernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gate3_down",
+        inputNames: ["gx0", "gx1", "gx2", "gw0", "gw1", "gw2"], outputNames: ["gy0", "gy1", "gy2"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup;
+const int part = int(simdgroup_index_in_threadgroup);
+const int M = int(gx0_shape[0]);
+const int gate = int(threadgroup_position_in_grid.z);
+const int r0 = int(threadgroup_position_in_grid.y) * 32, c0 = int(threadgroup_position_in_grid.x) * 32;
+if (r0 >= M || c0 >= N) return;
+const device T* xa = (gate == 0) ? gx0 : ((gate == 1) ? gx1 : gx2);
+const device T* wb = (gate == 0) ? gw0 : ((gate == 1) ? gw1 : gw2);
+device T* yo = (gate == 0) ? gy0 : ((gate == 1) ? gy1 : gy2);
+threadgroup float tgbuf[3 * 1024];
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+const short2 fc = dg::coord(lane);
+const device T* ap = xa + size_t(r0 + int(fc.y)) * K + int(fc.x);
+const device T* bp = wb + size_t(c0 + int(fc.y)) * K + int(fc.x);
+vec<T, 8> a0, a1, b0, b1;
+_Pragma("clang loop unroll(disable)")
+for (int k0 = part * 64; k0 < K; k0 += 256) {
+    _Pragma("clang loop unroll(full)")
+    for (int kk = 0; kk < 64; kk += 16) {
+        dg::load_pair(a0, a1, ap + (k0 + kk), 0, 8 * K, 16 * K, 24 * K);
+        dg::load_pair(b0, b1, bp + (k0 + kk), 0, 8 * K, 16 * K, 24 * K);
+        dg::mma<T>(c00, c01, a0, b0, b1);
+        dg::mma<T>(c10, c11, a1, b0, b1);
+    }
+}
+if (part > 0) {
+    threadgroup float* dst = tgbuf + (part - 1) * 1024 + lane;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 8; i++) {
+        dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
+        dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (part == 0) {
+    _Pragma("clang loop unroll(disable)")
+    for (int p = 1; p < 4; p++) {
+        threadgroup float* src = tgbuf + (p - 1) * 1024 + lane;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 8; i++) {
+            c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
+            c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
+        }
+    }
+    dg::store_frag16x32<T, N, true, true>(yo, M, r0, c0, fc, c00, c01);
+    dg::store_frag16x32<T, N, true, true>(yo, M, r0 + 16, c0, fc, c10, c11);
+}
+"""#,
+        header: header, ensureRowContiguous: true)
+
     private static let ppSplitKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_splitk",
         inputNames: ["x", "w"], outputNames: ["y"],
