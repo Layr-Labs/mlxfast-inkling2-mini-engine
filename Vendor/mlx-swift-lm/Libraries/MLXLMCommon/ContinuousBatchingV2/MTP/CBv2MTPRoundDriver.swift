@@ -13,8 +13,10 @@
 // a lock so the provider can poll them from any thread
 // (`EngineV2.mtpMetricsSnapshot()`).
 
+import Cmlx
 import Foundation
 import MLX
+import Synchronization
 
 /// Explicit attention-only opt-in: while native request-stateful text MTP is
 /// installed, media rows can use this SAME target's ordinary causal path. This
@@ -181,6 +183,9 @@ final class CBv2MTPRoundInFlight {
         var skippedDrafter = false
         /// True when the acceptance packet ends with 1 trailing int32 sibling-root-fork flag.
         var hasSiblingFlag = false
+        /// Non-zero when the acceptance packet also publishes to `CBv2MTPRoundDriver.acceptanceMailbox`.
+        var mailboxSeq: UInt32 = 0
+        var mailboxCount: Int = 0
 
     }
 
@@ -300,6 +305,107 @@ struct CBv2MTPSeedCostLedger {
     var count: Int { byBucket.count }
 }
 
+// MARK: - Unified-Memory Host-GPU Acceptance Mailbox
+
+/// Persistent single-cache-line unified-memory mailbox for MTP acceptance packets.
+/// Thread 0 of the acceptance packet Metal kernel mirrors the packet words into
+/// `storage[1..count]` with system-coherent stores, issues a system-scope fence,
+/// and publishes a monotonic sequence number into `storage[0]`. The CPU polls
+/// `storage[0]` via an acquire load so round `r+1` starts as soon as the packet
+/// kernel retires instead of waiting for Metal's CB completion callback.
+final class CBv2MTPAcceptanceMailbox: @unchecked Sendable {
+    static let maxPayload = 15
+
+    /// `DARKBLOOM_CBV2_MTP_MAILBOX=0` disables mailbox readback (reverts to `asArray`).
+    static let enabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_MAILBOX"]
+        else { return true }
+        return !["0", "false", "no", "off"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }()
+
+    /// `DARKBLOOM_CBV2_MTP_MAILBOX_MODE`:
+    /// - `1` (default): spin with `sched_yield()` every 64 polls.
+    /// - `2`: short `usleep(50)` while waiting.
+    /// - `3`: tight spin (yield only every 4096 polls).
+    static let pollMode: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_MAILBOX_MODE"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            (1 ... 3).contains(v)
+        else { return 1 }
+        return v
+    }()
+
+    let storage: MLXArray
+    private let pointer: UnsafePointer<UInt32>
+    private var nextSeq: UInt32 = 0
+
+    init?() {
+        guard Self.enabled, Device.defaultDevice().deviceType == .gpu else { return nil }
+        guard #available(macOS 15.0, *) else { return nil }
+        let buf = MLXArray.zeros([1 + Self.maxPayload], dtype: .uint32)
+        eval(buf)
+        guard let ptr = mlx_array_data_uint32(buf.ctx) else { return nil }
+        self.storage = buf
+        self.pointer = ptr
+    }
+
+    func allocateSeq() -> (seq: UInt32, array: MLXArray) {
+        nextSeq = nextSeq &+ 1
+        if nextSeq == 0 { nextSeq = 1 }
+        return (nextSeq, MLXArray([nextSeq], [1]))
+    }
+
+    func readPacket(expectedSeq: UInt32, count: Int, fallback: () -> [Int32]) -> [Int32] {
+        guard count > 0, count <= Self.maxPayload,
+            mlx_array_data_uint32(storage.ctx) == pointer
+        else { return fallback() }
+        if #available(macOS 15.0, *) {
+            return readPacketAcquire(expectedSeq: expectedSeq, count: count, fallback: fallback)
+        }
+        return fallback()
+    }
+
+    @available(macOS 15.0, *)
+    private func readPacketAcquire(
+        expectedSeq: UInt32, count: Int, fallback: () -> [Int32]
+    ) -> [Int32] {
+        let atomicBase = UnsafeRawPointer(pointer).assumingMemoryBound(to: Atomic<UInt32>.self)
+        let mode = Self.pollMode
+        var spins: UInt32 = 0
+        var deadlineNanos: UInt64 = 0
+        while true {
+            let cur = atomicBase.pointee.load(ordering: .acquiring)
+            if cur == expectedSeq || Int32(bitPattern: cur &- expectedSeq) > 0 {
+                var out = [Int32]()
+                out.reserveCapacity(count)
+                for i in 0 ..< count {
+                    let bits = atomicBase.advanced(by: 1 + i).pointee.load(ordering: .relaxed)
+                    out.append(Int32(bitPattern: bits))
+                }
+                return out
+            }
+            spins &+= 1
+            if mode == 2 {
+                usleep(50)
+            } else if mode == 1 {
+                if (spins & 63) == 0 { sched_yield() }
+            } else {
+                if (spins & 4095) == 0 { sched_yield() }
+            }
+            let checkMask: UInt32 = mode == 2 ? 1023 : 16383
+            if (spins & checkMask) == 0 {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if deadlineNanos == 0 {
+                    deadlineNanos = now &+ 2_000_000_000
+                } else if now >= deadlineNanos {
+                    return fallback()
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Driver
 
 /// Engine-side MTP state: drafter binding, carries, plan marks, metrics.
@@ -307,6 +413,11 @@ final class CBv2MTPRoundDriver {
 
     let config: CBv2MTPConfig
     let drafter: any CBv2MTPDrafter
+    /// Persistent unified-memory acceptance mailbox (nil if disabled or CPU device).
+    let acceptanceMailbox: CBv2MTPAcceptanceMailbox? = CBv2MTPAcceptanceMailbox()
+    /// One-round lagged history arrays for deferred `MTLSharedEvent` release when mailbox
+    /// readback returns before the previous command buffer's host completion callback fires.
+    var previousMailboxHistoryArrays: [MLXArray] = []
     /// The engine's model, downcast once at build (verify forwards go
     /// through `forwardWithHidden`).
     let model: any CBv2MTPSteppableModel

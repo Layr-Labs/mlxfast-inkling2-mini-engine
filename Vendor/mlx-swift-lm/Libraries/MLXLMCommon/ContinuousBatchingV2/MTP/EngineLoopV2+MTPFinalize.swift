@@ -309,9 +309,25 @@ extension EngineLoopV2 {
                     seconds: CFAbsoluteTimeGetCurrent() - acceptanceStart)
             }
         }
+        var usedMailbox = false
         guard
             completedNativeReadback({
-                host = verify.acceptancePacket.asArray(Int32.self)
+                if nativeShutdownState == nil,
+                    verify.mailboxSeq != 0,
+                    let mb = mtp.acceptanceMailbox,
+                    !mtp.usesMarginalPolicy,
+                    verify.logprobs == nil
+                {
+                    host = mb.readPacket(
+                        expectedSeq: verify.mailboxSeq,
+                        count: verify.mailboxCount
+                    ) {
+                        verify.acceptancePacket.asArray(Int32.self)
+                    }
+                    usedMailbox = true
+                } else {
+                    host = verify.acceptancePacket.asArray(Int32.self)
+                }
                 CBv2CoreInstrumentation.recordHostSync()
                 if mtp.usesMarginalPolicy {
                     policyTopTwoHost = verify.policyTopTwoValues?.asArray(Float.self)
@@ -619,6 +635,16 @@ extension EngineLoopV2 {
                                 committedTokenCount: confirmed)
                         }
                     }
+                    let releaseMailboxHistory = { [self] in
+                        if !mtp.previousMailboxHistoryArrays.isEmpty {
+                            releaseMTPHistoryEvents(mtp.previousMailboxHistoryArrays)
+                            mtp.previousMailboxHistoryArrays.removeAll(keepingCapacity: true)
+                        }
+                        releaseMTPHistoryEvents(historyArrays)
+                        if usedMailbox {
+                            mtp.previousMailboxHistoryArrays = historyArrays
+                        }
+                    }
                     if Self.mtpEarlyEmitEnabled {
                         // Hand the committed tokens to the stream now; only bookkeeping
                         // that no consumer reads waits for the next round's build.
@@ -627,7 +653,7 @@ extension EngineLoopV2 {
                         forwardShapes?.complete(
                             wallNanos: readbackDone >= wallStarted
                                 ? readbackDone - wallStarted : nil)
-                        releaseMTPHistoryEvents(historyArrays)
+                        releaseMailboxHistory()
                         refreshProgressLease(
                             id: id,
                             promptTokens: promptTokens,
@@ -641,7 +667,7 @@ extension EngineLoopV2 {
                         forwardShapes?.complete(
                             wallNanos: readbackDone >= wallStarted
                                 ? readbackDone - wallStarted : nil)
-                        releaseMTPHistoryEvents(historyArrays)
+                        releaseMailboxHistory()
                         refreshProgressLease(
                             id: id,
                             promptTokens: promptTokens,
@@ -654,6 +680,14 @@ extension EngineLoopV2 {
                     return true
                 }
             }
+        }
+
+        if usedMailbox {
+            eval(verify.acceptancePacket)
+        }
+        if !mtp.previousMailboxHistoryArrays.isEmpty {
+            releaseMTPHistoryEvents(mtp.previousMailboxHistoryArrays)
+            mtp.previousMailboxHistoryArrays.removeAll(keepingCapacity: true)
         }
 
         // Typical acceptance appends its [B, k] mask after every other part.
