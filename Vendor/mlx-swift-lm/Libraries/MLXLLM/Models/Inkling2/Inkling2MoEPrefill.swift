@@ -1972,11 +1972,95 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         return launch([x, order])[0]
     }
 
+    private static let regNaxLeftLayout: Int = {
+        guard envFlag("DARKBLOOM_INKLING2_REGNAX_SHARED_LEFT") else { return 0 }
+        do {
+            return try withError { fault in
+                let dummy = MLXArray.zeros([32, 64], dtype: .bfloat16)
+                let output = regNaxLeftLayoutKernel(
+                    [dummy], grid: (32, 1, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[32]], outputDTypes: [.uint32])
+                try fault.check()
+                guard let flags = output.first else { return 0 }
+                eval(flags)
+                try fault.check()
+                let lanes = flags.asArray(UInt32.self)
+                try fault.check()
+                guard lanes.count == 32 else { return 0 }
+                let mask = lanes.reduce(UInt32(3)) { $0 & $1 }
+                return (mask & 1) != 0 ? 1 : ((mask & 2) != 0 ? 2 : 0)
+            }
+        } catch {
+            return 0
+        }
+    }()
+
+    private static let regNaxLeftCheckLock = NSLock()
+    private nonisolated(unsafe) static var regNaxLeftChecks: [Key: Int] = [:]
+
+    // Compare the complete production specialization, including the irregular
+    // bottom fragment and its epilogue, against the original compiled kernel.
+    private static func checkedRegNaxLeftLayout(
+        _ key: Key, bank: Bank, pack: RegNaxBank, up: Bool, table: Bool,
+        allFit: Bool, topK: Int, caps: MLXArray
+    ) -> Int {
+        guard regNaxLeftLayout != 0 else { return 0 }
+        if let hit = regNaxLeftCheckLock.withLock({ regNaxLeftChecks[key] }) { return hit }
+        guard !allFit || pack.allFit else { return 0 }
+        let result: Int
+        do {
+            result = try withError { fault in
+                let rows = 61
+                var words = [Float]()
+                words.reserveCapacity(rows * bank.inputs)
+                var seq: UInt32 = 59243
+                for _ in 0..<(rows * bank.inputs) {
+                    seq = seq &* 1664525 &+ 1013904223
+                    let fraction = Float(Int((seq >> 8) & 511) - 256) / 256
+                    words.append(fraction * Float(1 << Int((seq >> 28) & 3)))
+                }
+                let x = MLXArray(words, [rows, bank.inputs]).asType(.bfloat16)
+                let tiles = MLXArray([Int32(0), 0, Int32(rows), 1, 0, 0, Int32(rows), 2], [2, 4])
+                func run(_ orientation: Int) throws -> MLXArray? {
+                    let outputs = regNaxOutputs(
+                        x, tiles: tiles, bank: bank, pack: pack, topK: topK,
+                        pairs: rows, maxTiles: 2, up: up, table: table, allFitOverride: allFit,
+                        caps: caps, leftLayoutOverride: orientation)
+                    try fault.check()
+                    return outputs.first
+                }
+                guard let base = try run(0) else { return 0 }
+                eval(base)
+                try fault.check()
+                guard let candidate = try run(regNaxLeftLayout) else { return 0 }
+                eval(candidate)
+                try fault.check()
+                let same = (base.view(dtype: .uint16) .== candidate.view(dtype: .uint16)).all().item(Bool.self)
+                try fault.check()
+                return same ? regNaxLeftLayout : 0
+            }
+        } catch {
+            result = 0
+        }
+        regNaxLeftCheckLock.withLock { regNaxLeftChecks[key] = result }
+        return result
+    }
+
     private static func runRegNaxOne(
         _ input: MLXArray, tiles: MLXArray, bank: Bank, pack: RegNaxBank,
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
         allFitOverride: Bool? = nil, caps: MLXArray
     ) -> MLXArray {
+        regNaxOutputs(
+            input, tiles: tiles, bank: bank, pack: pack, topK: topK, pairs: pairs,
+            maxTiles: maxTiles, up: up, table: table, allFitOverride: allFitOverride, caps: caps)[0]
+    }
+
+    private static func regNaxOutputs(
+        _ input: MLXArray, tiles: MLXArray, bank: Bank, pack: RegNaxBank,
+        topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
+        allFitOverride: Bool? = nil, caps: MLXArray, leftLayoutOverride: Int? = nil
+    ) -> [MLXArray] {
         let isMx = bank.format == .mxfp8
         let cfg = regNaxConfig(up: up)
         let nTiles = bank.outputs / 32
@@ -1986,27 +2070,37 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
         let allFit = allFitOverride ?? pack.allFit
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0) + (cfg.gridXY ? 64 : 0)
-        let key = Key(
+        let shape = Tile(rows: 64, columns: 32, depth: isMx ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0)
+        let checkKey = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4,
+            n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: 0, tile: shape)
+        let leftLayout = leftLayoutOverride ?? (!isMx && effLmode == 1
+            ? checkedRegNaxLeftLayout(checkKey, bank: bank, pack: pack, up: up, table: table,
+                                      allFit: allFit, topK: topK, caps: caps) : 0)
+        let key = Key(
+            kind: kind, format: effLmode * 32 + effSgN * 4 + leftLayout * 1024,
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
-            tile: Tile(rows: 64, columns: 32, depth: isMx ? 32 : 64, rowGroups: 2, columnGroups: effSgN, padding: 0))
+            tile: shape)
         let gx = cfg.gridXY ? (nGroups * effThreads) : (maxTiles * effThreads)
         let gy = cfg.gridXY ? maxTiles : nGroups
         let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
         let launch = launches.launch(key) {
-            (isMx ? regNaxMXFP8Kernel : regNaxNVFP4Kernel).prepare(
-                template: [
-                    ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
-                    ("LMODE", effLmode), ("SGN", effSgN),
-                    ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
-                ],
+            let kernel = isMx ? regNaxMXFP8Kernel : (leftLayout == 0 ? regNaxNVFP4Kernel : regNaxNVFP4LeftKernel)
+            var template: [(String, any KernelTemplateArg)] = [
+                ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
+                ("LMODE", effLmode), ("SGN", effSgN),
+                ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
+            ]
+            if leftLayout != 0 { template.append(("LEFT_LAYOUT", leftLayout)) }
+            return kernel.prepare(
+                template: template,
                 grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                 outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
                 outputDTypes: [.bfloat16])
         }
         return isMx
-            ? launch([input, tiles, pack.chunks, bank.scales ?? constants.bytes, caps])[0]
-            : launch([input, tiles, pack.chunks, bank.scales ?? constants.bytes, bank.globalScale ?? constants.ones, caps])[0]
+            ? launch([input, tiles, pack.chunks, bank.scales ?? constants.bytes, caps])
+            : launch([input, tiles, pack.chunks, bank.scales ?? constants.bytes, bank.globalScale ?? constants.ones, caps])
     }
 
     private static func expertsProjectedRegNax(
@@ -2357,6 +2451,155 @@ for (uint r = 0u; r < 9u; ++r) {
 if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory_order_relaxed);
 """#, header: regNaxPackHeader)
 
+    // Stream one canonical NVFP4 stripe for either matrix orientation.
+    private static let regNaxNVFP4WindowSource = #"""
+    ulong ch_off = nt_ch_base * 416ul;
+    uint4 sc_cur = chunk_buf[ch_off + lane];
+    uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
+    uint4 w1_cur = chunk_buf[ch_off + 32ul + lane * 2u + 1u];
+
+    for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+        const uint bp = ((sc_cur.x >> 30u) << sh_b) | (((sc_cur.y >> 30u) << sh_b) << 8u) |
+                        (((sc_cur.z >> 30u) << sh_b) << 16u) | (((sc_cur.w >> 30u) << sh_b) << 24u);
+        uint bases = bp | simd_shuffle_xor(bp, 1u);
+        bases |= simd_shuffle_xor(bases, 8u);
+        const uchar4 b_u4 = as_type<uchar4>(bases);
+        const bool any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+
+        #pragma clang loop unroll(disable)
+        for (uint r = 0u; r < 6u; ++r) {
+            const uint kt = ch * 6u + r;
+            const uint4 w0 = w0_cur, w1 = w1_cur;
+            uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u),
+                                        uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
+            sc_cur >>= 5u;
+            if (r + 1u < 6u) {
+                const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
+                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+            } else if (ch + 1u < N_CHUNKS) {
+                const ulong nco = ch_off + 416ul;
+                sc_cur = chunk_buf[nco + lane];
+                w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
+                w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
+            }
+            if constexpr (!ALL_FIT) {
+                if (__builtin_expect(any_raw, 0)) {
+                    const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                    if constexpr (UP) {
+                        const uint g0 = nt * 16u + n_base;
+                        if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
+                        if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
+                        if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
+                        if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
+                    } else {
+                        const uint r0 = nt * 32u + n_base;
+                        if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
+                        if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
+                        if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
+                        if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+                    }
+                }
+            }
+"""#
+
+    private static let regNaxLeftLayoutKernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_left_layout",
+        inputNames: ["sample"], outputNames: ["out"],
+        source: #"""
+using Ext = metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>;
+using View = metal::tensor<device bfloat, Ext, metal::tensor_inline>;
+View tx(const_cast<device bfloat*>(sample), Ext(64, 32));
+constexpr auto left_desc = rnax::matmul2d_descriptor(16, 32, 64, false, true, true,
+    rnax::matmul2d_descriptor::mode::multiply_accumulate);
+rnax::matmul2d<left_desc, metal::execution_simdgroup> transposed;
+auto left = transposed.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+auto x0 = tx.template slice<64, 32>(0, 0);
+using ST = rnax::strip_as_t<decltype(x0)>;
+auto new_c = transposed.template get_destination_cooperative_tensor<rnax::strip_as_t<decltype(left)>, ST, float>();
+const uint lane = thread_index_in_simdgroup, n = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+const uint k = ((lane & 1u) * 4u) | (((lane >> 3u) & 1u) * 8u);
+uint modes = (left.get_capacity() == 32 && new_c.get_capacity() == 16) ? 3u : 0u;
+for (ushort i = 0; i < left.get_capacity(); ++i) {
+    if (!left.is_valid_element(i)) { modes = 0u; continue; }
+    const auto p = left.get_multidimensional_index(i);
+    if (uint(p[0]) != (i / 8u) * 16u + k + i % 4u ||
+        uint(p[1]) != n + ((i / 4u) % 2u) * 8u) modes &= ~1u;
+    if (uint(p[0]) != ((i / 4u) % 4u) * 16u + k + i % 4u ||
+        uint(p[1]) != n + (i / 16u) * 8u) modes &= ~2u;
+}
+for (ushort i = 0; i < new_c.get_capacity(); ++i) {
+    if (!new_c.is_valid_element(i)) { modes = 0u; continue; }
+    const auto p = new_c.get_multidimensional_index(i);
+    if (uint(p[0]) != (i / 8u) * 16u + k + i % 4u ||
+        uint(p[1]) != n + ((i / 4u) % 2u) * 8u) modes = 0u;
+}
+out[lane] = modes;
+"""#, header: activationHeader + "\n" + regNaxHeader)
+
+    private static let regNaxLeftHeader = #"""
+namespace rnax {
+template <int LAYOUT, bool UP, typename CT>
+__attribute__((always_inline))
+inline void decode_left(uint lane, uint half_n, uint packed_scales, uint4 w0, uint4 w1,
+                        threadgroup const vec<bfloat, 2>* lut, thread CT& weights) {
+    const vec<bfloat, 4> own = hw_e4m3x4_bf(as_type<uchar4>(packed_scales));
+    const uint row0 = UP ? half_n : half_n * 2u;
+    const vec<bfloat, 2> own_pair = {own[row0], own[row0 + (UP ? 2u : 1u)]};
+    #pragma clang loop unroll(full)
+    for (uint ki = 0u; ki < 4u; ++ki) {
+        const ushort src = ushort((lane & ~9u) | (ki & 1u) | ((ki & 2u) << 2u));
+        const vec<bfloat, 2> scales = as_type<vec<bfloat, 2>>(simd_shuffle(as_type<uint>(own_pair), src));
+        const uint4 v = ki < 2u ? w0 : w1;
+        const uint p0 = v[(ki & 1u) * 2u], p1 = v[(ki & 1u) * 2u + 1u];
+        const uint down_pair = half_n == 0u ? p0 : p1;
+        #pragma clang loop unroll(full)
+        for (uint high = 0u; high < 2u; ++high) {
+            const uint quartet = UP ? ((high == 0u ? p0 : p1) >> (half_n * 16u)) :
+                                      (down_pair >> (high * 16u));
+            const bfloat scale = scales[high];
+            const vec<bfloat, 2> a = lut[quartet & 255u] * scale;
+            const vec<bfloat, 2> b = lut[(quartet >> 8u) & 255u] * scale;
+            const ushort i = ushort(LAYOUT == 1 ? ki * 8u + high * 4u : high * 16u + ki * 4u);
+            weights[i] = a[0]; weights[i + 1u] = a[1];
+            weights[i + 2u] = b[0]; weights[i + 3u] = b[1];
+        }
+    }
+}
+
+template <bool UP, bool TABLE, int N, typename CT, typename CapsPtr>
+__attribute__((always_inline))
+inline void store_transposed(thread CT& sums, uint base_row, uint lo, uint hi, uint lane,
+                             uint nt, uint half_n, float inv, CapsPtr caps, device bfloat* out) {
+    const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+    const uint row_off = ((lane & 1u) * 4u) | (((lane >> 3u) & 1u) * 8u);
+    #pragma clang loop unroll(full)
+    for (uint q = 0u; q < 2u; ++q) {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint row = base_row + q * 16u + row_off + j;
+            if (row < lo || row >= hi) continue;
+            const ushort i = ushort(q * 8u + j);
+            const bfloat low = static_cast<bfloat>(sums[i] * inv);
+            const bfloat high = static_cast<bfloat>(sums[i + 4u] * inv);
+            if constexpr (UP) {
+                const size_t dst = size_t(row) * (N >> 1) + nt * 16u + half_n * 8u + n_base;
+                if constexpr (TABLE)
+                    out[dst] = static_cast<bfloat>(caps[as_type<ushort>(low)] * caps[65536u + as_type<ushort>(high)]);
+                else
+                    out[dst] = static_cast<bfloat>(inkling_prefill_act::gate(float(low), caps[0]) *
+                                                  inkling_prefill_act::up(float(high), caps[1]));
+            } else {
+                const size_t dst = size_t(row) * N + nt * 32u + half_n * 16u + n_base;
+                out[dst] = low;
+                out[dst + 8u] = high;
+            }
+        }
+    }
+}
+}  // namespace rnax
+"""#
+
     // Runtime Register-to-NAX cap64 1-dispatch NVFP4-sc5 kernel (ADAPT 1x4/2x2, BK=64, zero-IPF)
     private static let regNaxNVFP4Kernel = MLXFast.metalKernel(
         name: "inkling2_regnax_nvfp4",
@@ -2473,6 +2716,113 @@ if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
 else              run_shape(metal::integral_constant<int, 32>{});
 """#,
         header: activationHeader + "\n" + regNaxHeader)
+
+    private static let regNaxNVFP4LeftKernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_nvfp4_left",
+        inputNames: ["x", "tiles", "chunks", "raw_s", "gs", "caps"],
+        outputNames: ["out"],
+        source: #"""
+const int item = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
+const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
+const int expert = tmeta.x;
+if (expert < 0) return;
+
+constexpr uint NT = uint(2 * SGN * 32);
+threadgroup vec<bfloat, 2> tg_lut[256];
+for (uint i = thread_index_in_threadgroup; i < 256u; i += NT)
+    tg_lut[i] = vec<bfloat, 2>(rnax::E2M1_BF[i & 15u], rnax::E2M1_BF[i >> 4u]);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
+if (cnt == 0u) return;
+const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
+uint nt, m_off, m_rem;
+if (!rnax::assign_tile<LMODE, SGN, N>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) return;
+
+const uint lane = thread_index_in_simdgroup;
+const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
+const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
+const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u), sh_b = k_slot * 2u;
+constexpr uint N_CHUNKS = uint(K / 384);
+const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
+const float inv = gs[expert] / 2688.0f;
+const uint total_rows = uint(x_shape[0]);
+
+if constexpr (LMODE == 1 && LEFT_LAYOUT != 0) {
+    if (flag != 0u && cnt >= 49u && cnt <= 64u) {
+        // Both original token fragments are 32 rows. Each sibling now owns 16 output
+        // channels for both fragments, reusing the same decoded left operand.
+        const uint half_n = simdgroup_index_in_threadgroup >> 1u;
+        const uint split = start + 32u, base1 = min(split, total_rows - 32u);
+        using XView = metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline>;
+        const auto xe = metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, 32);
+        XView x0(const_cast<device bfloat*>(x + size_t(start) * K), xe);
+        XView x1(const_cast<device bfloat*>(x + size_t(base1) * K), xe);
+        constexpr auto desc = rnax::matmul2d_descriptor(
+            16, 32, 64, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+        rnax::matmul2d<desc, metal::execution_simdgroup> op;
+        auto weights = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto first = x0.template slice<64, 32>(0, 0);
+        using W = rnax::strip_as_t<decltype(weights)>;
+        using X = rnax::strip_as_t<decltype(first)>;
+        auto c0 = op.template get_destination_cooperative_tensor<W, X, float>();
+        auto c1 = op.template get_destination_cooperative_tensor<W, X, float>();
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < c0.get_capacity(); ++i) {
+            if (c0.is_valid_element(i)) { c0[i] = 0.0f; c1[i] = 0.0f; }
+        }
+\#(regNaxNVFP4WindowSource)
+                rnax::decode_left<LEFT_LAYOUT, UP>(lane, half_n, as_type<uint>(s_u4), w0, w1, tg_lut, weights);
+                auto tile0 = x0.template slice<64, 32>(int(kt * 64u), 0);
+                auto tile1 = x1.template slice<64, 32>(int(kt * 64u), 0);
+                op.run(weights, tile0, c0);
+                op.run(weights, tile1, c1);
+            }
+            ch_off += 416ul;
+        }
+        rnax::store_transposed<UP, TABLE, N>(c0, start, start, split, lane, nt, half_n, inv, caps, out);
+        rnax::store_transposed<UP, TABLE, N>(c1, base1, split, start + cnt, lane, nt, half_n, inv, caps, out);
+        return;
+    }
+}
+
+auto run_shape = [&](auto tag_m0) {
+    constexpr int M0 = decltype(tag_m0)::value;
+    const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
+    const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
+    metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
+        const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+        metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
+    constexpr auto desc0 = rnax::matmul2d_descriptor(
+        M0, 32, 64, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+    rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
+    auto wCT = op0.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto sX0 = tX0.template slice<64, M0>(0, 0);
+    auto cT0 = op0.template get_destination_cooperative_tensor<
+        rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+
+\#(regNaxNVFP4WindowSource)
+            const uint sm = as_type<uint>(s_u4), sx8 = simd_shuffle_xor(sm, 8u);
+            const uint s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
+            const uint s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
+            rnax::dec_w_bf(hi_1 ? s01b : s01a, w0.x, w0.y, 0u,  tg_lut, wCT);
+            rnax::dec_w_bf(hi_1 ? s01a : s01b, w0.z, w0.w, 16u, tg_lut, wCT);
+            rnax::dec_w_bf(hi_1 ? s23b : s23a, w1.x, w1.y, 32u, tg_lut, wCT);
+            rnax::dec_w_bf(hi_1 ? s23a : s23b, w1.z, w1.w, 48u, tg_lut, wCT);
+            auto s0 = tX0.template slice<64, M0>(int(kt * 64u), 0);
+            op0.run(s0, wCT, cT0);
+        }
+        ch_off += 416ul;
+    }
+    rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+};
+if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
+else              run_shape(metal::integral_constant<int, 32>{});
+"""#,
+        header: activationHeader + "\n" + regNaxHeader + "\n" + regNaxLeftHeader)
 
     // Runtime Register-to-NAX cap64 1-dispatch MXFP8-UE3 + HW FP8 kernel (0 B TG, 0 barriers, zero-IPF)
     private static let regNaxMXFP8Kernel = MLXFast.metalKernel(

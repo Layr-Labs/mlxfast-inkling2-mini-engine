@@ -1855,12 +1855,6 @@ public enum Inkling2BytesProjection {
             .lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// `DARKBLOOM_INKLING2_CODEC_LOG=1` logs expert codec choices (diagnostics; read by the expert kernels' load path).
-    static let codecLogEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CODEC_LOG"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
-    }()
     /// `DARKBLOOM_INKLING2_PREFILL_UNEMBED=0` disables 0-ULP lossless `k4` prefill `lm_head` GEMV.
     static let prefillUnembedEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_UNEMBED"]?
