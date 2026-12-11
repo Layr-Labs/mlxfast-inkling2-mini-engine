@@ -551,14 +551,14 @@ enum Inkling2MoEPrefill {
         let useCombineU4 = (Inkling2PrefillOpt.regNaxOpt & 2) != 0
             && x.dtype == .bfloat16 && dtype == .bfloat16 && hidden % 8 == 0 && topK <= 16
         func combineLaunch(prefetch: Bool, u4: Bool) -> MLXFast.MLXFastKernel.Launch {
-            let tgEff = u4
-                ? (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil ? tg : 32)
-                : tg
             let key = Key(
                 kind: (packedSSM ? 6 : 4) + (u4 ? 200 : (prefetch ? 100 : 0)),
                 format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
                 n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
             return launches.launch(key) {
+                let tgEff = u4
+                    ? (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil ? tg : 32)
+                    : tg
                 let kernel: MLXFast.MLXFastKernel
                 if u4 {
                     kernel = packedSSM ? combinePackedPostMLPU4Kernel : combinePostMLPU4Kernel
