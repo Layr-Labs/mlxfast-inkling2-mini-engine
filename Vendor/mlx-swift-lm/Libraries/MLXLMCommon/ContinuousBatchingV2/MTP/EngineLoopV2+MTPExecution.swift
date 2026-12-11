@@ -838,19 +838,19 @@ extension EngineLoopV2 {
         }
         return max(mtpLookupMinN, 16)
     }()
-    /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`,
-    /// default `0` to preserve `f62c46a`'s W=3 fast path with zero `MAXP=4` MoE or overlap penalty).
+    /// Extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`,
+    /// default `3` for long exact suffix matches, `0` to disable).
     static let mtpLookupExtendK: Int = {
         let raw =
             ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
             ?? ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_K"].flatMap(Int.init)
-            ?? 0
+            ?? 3
         guard raw > 0 else { return 0 }
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
-    /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `8`).
+    /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `12`).
     static let mtpLookupExtendMinN: Int = {
-        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
+        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 12
         return max(3, v)
     }()
     /// Agreement-filtered prompt lookup (`DARKBLOOM_INKLING2_PL_AGREE=0/1/2`, default `1`):
@@ -1611,6 +1611,25 @@ extension EngineLoopV2 {
                     for (row, saved) in zip(storageRows, savedOffsets) {
                         if row.absoluteOffset > saved { row.rollback(row.absoluteOffset - saved) }
                         row.commitSpeculativeWrite()
+                    }
+                }
+            }
+            if CBv2PrewarmAll.enabled {
+                // Kernels a timed round otherwise compiles lazily: the seed/draft join, and the
+                // paged segment gather (+ its completion witness) used by history reads.
+                var pw: [MLXArray] = []
+                let seed = MLXArray.zeros([1, 1], dtype: .int32), db = MLXArray.zeros([1, depth], dtype: .int32)
+                pw.append(cbv2MTPJoinSeedDraftKernel(
+                    [seed, db], grid: (width, 1, 1), threadGroup: (min(width, 32), 1, 1),
+                    outputShapes: [[1, width]], outputDTypes: [.int32])[0])
+                eval(pw)
+                var pools = Set<ObjectIdentifier>()
+                for row in storageRows {
+                    guard let paged = row as? PagedSequenceKV,
+                        pools.insert(ObjectIdentifier(paged.pool)).inserted
+                    else { continue }
+                    for group in paged.pool.groups.values {
+                        PagedSegmentTransfers.prewarmReads(group: group)
                     }
                 }
             }
