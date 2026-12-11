@@ -1905,7 +1905,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 w0 & 0xFFFFFFu, w1 & 0xFFFFFFu, w2 & 0xFFFFFFu,
                 (w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u)
             };
-            if constexpr (R_CONST <= 2) {
+            if constexpr (R_CONST <= 3) {
                 half4 x0[R_CONST], x1[R_CONST];
                 #pragma unroll
                 for (int r = 0; r < R_CONST; r++) ink2_u4_f16(x4[size_t(r) * CW + idx], x0[r], x1[r]);
