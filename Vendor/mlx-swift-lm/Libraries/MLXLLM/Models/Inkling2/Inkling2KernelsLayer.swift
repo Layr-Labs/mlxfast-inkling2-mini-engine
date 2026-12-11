@@ -2321,9 +2321,10 @@ for (int r = 0; r < ROWS; r++) {
             if (tid < E && cnt > 0) {
                 uint mm = m0;
                 const uint p0 = ctz(mm); mm &= mm - 1u;
-                const uint p1 = (mm != 0u) ? ctz(mm) : 0u; mm &= mm - 1u;
-                const uint p2 = (mm != 0u) ? ctz(mm) : 0u;
-                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u) | (p2 << 19u));
+                const uint p1 = (mm != 0u) ? ctz(mm) : p0; mm &= mm - 1u;
+                const uint p2 = (mm != 0u) ? ctz(mm) : p0;
+                // The membership count still identifies the real entries. Bit 24 identifies padded indices.
+                items[i_off] = int((1u << 24u) | uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u) | (p2 << 19u));
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
