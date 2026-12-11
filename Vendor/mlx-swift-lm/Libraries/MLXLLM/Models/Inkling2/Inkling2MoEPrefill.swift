@@ -2536,8 +2536,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
 
     // MARK: - Register-to-NAX cap64 1-Dispatch MoE Prefill (NVFP4-sc5 & MXFP8-UE3 + HW FP8)
 
-    enum GateUpTraversal: Int, Sendable {
-        case columnsFirst, tilesFirst, bands16
+    enum PrefillTraversal: Int, Sendable {
+        case columnsFirst, tilesFirst, bands16, bands4
     }
 
     final class RegNaxBank: @unchecked Sendable {
@@ -2551,13 +2551,13 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let rankLut: MLXArray?
         let directRank: Bool
         let bitrev: Bool
-        let gateUpTraversal: GateUpTraversal?
+        let prefillTraversal: PrefillTraversal?
 
         init(
             format: Inkling2ExpertFormat, experts: Int, outputs: Int, inputs: Int,
             isW13: Bool, chunks: MLXArray, allFit: Bool,
             rankLut: MLXArray? = nil, directRank: Bool = false, bitrev: Bool = false,
-            gateUpTraversal: GateUpTraversal? = nil
+            prefillTraversal: PrefillTraversal? = nil
         ) {
             self.format = format
             self.experts = experts
@@ -2569,7 +2569,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             self.rankLut = rankLut
             self.directRank = directRank
             self.bitrev = bitrev
-            self.gateUpTraversal = gateUpTraversal
+            self.prefillTraversal = prefillTraversal
         }
     }
 
@@ -2667,6 +2667,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         if let s = sampleNV { warmSample(s, variants: nvVariants) }
         if let s = sampleMX { warmSample(s, variants: mxVariants) }
         prepareGateUpGrid(model)
+        prepareDownGrid(model)
         Memory.clearCache()
         ensureWiredResidency()
     }
@@ -2686,7 +2687,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let pairs, maximumTiles: Int
     }
 
-    private static func gridSample(rows: Int, k: Int, experts: Int, topK: Int, seed: Int) -> GridSample {
+    private static func gridSample(rows: Int, k: Int, experts: Int, topK: Int, seed: Int, routed: Bool = false) -> GridSample {
         let pairs = rows * topK
         let maxTiles = pairs / 32 + min(experts, pairs)
         var state = UInt32(seed)
@@ -2704,7 +2705,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 if selected.insert(e).inserted { ids.append(UInt32(e)) }
             }
         }
-        let x = MLXRandom.normal([rows, k], key: MLXRandom.key(UInt64(seed))).asType(.bfloat16)
+        let x = MLXRandom.normal([routed ? pairs : rows, k], key: MLXRandom.key(UInt64(seed))).asType(.bfloat16)
         let plan = runPlan(flatIndices: MLXArray(ids), rows: rows, pairs: pairs,
             experts: experts, topK: topK, bm: 64, adaptMode: regNaxAdaptMode,
             maximumTiles: maxTiles, routerHist: nil)
@@ -2723,7 +2724,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 guard let q = mlp.experts.gateUp as? Inkling2QuantizedExpertBank, q.format == .nvfp4,
                     let bank = Bank(q), bank.inputs == 2304, bank.outputs == 2304, bank.experts == 128,
                     mlp.router.topK == 8, gatherRegBK(for: bank) == 16,
-                    let pack = regNaxLookup(q.weight), pack.isW13, pack.gateUpTraversal == nil,
+                    let pack = regNaxLookup(q.weight), pack.isW13, pack.prefillTraversal == nil,
                     mlp.gateSoftcap > 0, mlp.gateSoftcap.isFinite, mlp.upSoftcap > 0, mlp.upSoftcap.isFinite
                 else { continue }
                 if samples.isEmpty {
@@ -2733,8 +2734,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     }
                 }
                 let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
-                let baseline: GateUpTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
-                let opposite: GateUpTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
+                let baseline: PrefillTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
+                let opposite: PrefillTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
                 let selected = [opposite, .bands16].first { other in
                     samples.allSatisfy { sample in
                         prefersAlternateGrid(sample: sample, bank: bank, pack: pack, caps: caps,
@@ -2744,7 +2745,54 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
                     outputs: pack.outputs, inputs: pack.inputs, isW13: true, chunks: pack.chunks,
                     allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
-                    bitrev: pack.bitrev, gateUpTraversal: selected)
+                    bitrev: pack.bitrev, prefillTraversal: selected)
+                regNaxLock.withLock {
+                    let id = ObjectIdentifier(q.weight)
+                    if let entry = regNaxBanks[id], entry.0 === q.weight, entry.1 === pack {
+                        regNaxBanks[id] = (q.weight, tuned)
+                    }
+                }
+            }
+        }
+    }
+
+    private static let tuneDownGrid = envFlag("DARKBLOOM_INKLING2_PREFILL_DOWN_TRAVERSAL")
+        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY"] == nil
+
+    private static func prepareDownGrid(_ model: Inkling2Model) {
+        guard tuneDownGrid, regNaxUsesAdapt, Device.defaultDevice().deviceType == .gpu else { return }
+        gateUpGridLock.withLock {
+            var samples = [GridSample]()
+            for layer in model.model.layers {
+                let mlp = layer.mlp
+                guard let q = mlp.experts.down as? Inkling2QuantizedExpertBank, q.format == .nvfp4,
+                    let bank = Bank(q), bank.inputs == 1152, bank.outputs == 2304, bank.experts == 128,
+                    mlp.router.topK == 8, let pack = regNaxLookup(q.weight),
+                    !pack.isW13, pack.prefillTraversal == nil
+                else { continue }
+                let spec = downBKSpec(for: bank)
+                guard spec.bk == 16, spec.useACT else { continue }
+                if samples.isEmpty {
+                    samples = [(24, 37), (40, 83)].map { occupancy, seed in
+                        gridSample(rows: occupancy * bank.experts / mlp.router.topK,
+                            k: bank.inputs, experts: bank.experts, topK: mlp.router.topK, seed: seed, routed: true)
+                    }
+                }
+                let caps = constants.caps(mlp.gateSoftcap, mlp.upSoftcap)
+                let baseline: PrefillTraversal = regNaxConfig(up: false).gridXY ? .columnsFirst : .tilesFirst
+                let opposite: PrefillTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
+                var selected = baseline
+                for other in [opposite, .bands4] {
+                    let improves = samples.allSatisfy { sample in
+                        prefersAlternateGrid(sample: sample, bank: bank, pack: pack, caps: caps,
+                            baseline: selected, other: other, up: false)
+                    }
+                    if improves { selected = other }
+                }
+                let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
+                    outputs: pack.outputs, inputs: pack.inputs, isW13: false, chunks: pack.chunks,
+                    allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
+                    bitrev: pack.bitrev, prefillTraversal: selected)
                 regNaxLock.withLock {
                     let id = ObjectIdentifier(q.weight)
                     if let entry = regNaxBanks[id], entry.0 === q.weight, entry.1 === pack {
@@ -2756,20 +2804,20 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     }
 
     private static func prefersAlternateGrid(
-        sample: GridSample, bank: Bank, pack: RegNaxBank, caps: MLXArray, baseline: GateUpTraversal, other: GateUpTraversal
+        sample: GridSample, bank: Bank, pack: RegNaxBank, caps: MLXArray, baseline: PrefillTraversal, other: PrefillTraversal, up: Bool = true
     ) -> Bool {
-        func project(_ traversal: GateUpTraversal) -> MLXArray {
+        func project(_ traversal: PrefillTraversal) -> MLXArray {
             runRegNaxOne(sample.x, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
-                topK: 8, pairs: sample.pairs, maxTiles: sample.maximumTiles, up: true, table: true,
+                topK: 8, pairs: sample.pairs, maxTiles: sample.maximumTiles, up: up, table: up,
                 gatherBK: 16, useACT: true, traversalOverride: traversal, caps: caps)
         }
         let original = project(baseline), trial = project(other)
         eval(original, trial)
-        guard original.shape == [sample.pairs, bank.outputs / 2], trial.shape == original.shape,
+        guard original.shape == [sample.pairs, up ? bank.outputs / 2 : bank.outputs], trial.shape == original.shape,
             all(isFinite(original)).item(Bool.self),
             all(original.view(dtype: .uint16) .== trial.view(dtype: .uint16)).item(Bool.self)
         else { return false }
-        func elapsed(_ traversal: GateUpTraversal) -> Double {
+        func elapsed(_ traversal: PrefillTraversal) -> Double {
             let start = DispatchTime.now().uptimeNanoseconds
             eval(project(traversal))
             return Double(DispatchTime.now().uptimeNanoseconds - start)
@@ -3032,16 +3080,16 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
         gatherBK: Int = 0, useACT: Bool = false,
         allFitOverride: Bool? = nil, rankCBOverride: Bool? = nil,
-        directRankOverride: Bool? = nil, traversalOverride: GateUpTraversal? = nil, caps: MLXArray
+        directRankOverride: Bool? = nil, traversalOverride: PrefillTraversal? = nil, caps: MLXArray
     ) -> MLXArray {
         let isMx = bank.format == .mxfp8
         let opt = Inkling2PrefillOpt.moePrefillOpt
         let cfg = regNaxConfig(up: up)
-        let tuned = up && !isMx && gatherBK == 16 && useACT && table
+        let tuned = !isMx && gatherBK == 16 && useACT && (up ? table : !table)
             && pairs >= 24 * bank.experts && pairs <= 40 * bank.experts
-        let traversal = traversalOverride ?? (tuned ? pack.gateUpTraversal : nil)
+        let traversal = traversalOverride ?? (tuned ? pack.prefillTraversal : nil)
         let gridXY = traversal.map { $0 != .tilesFirst } ?? cfg.gridXY
-        let banded = traversal == .bands16
+        let bandSize = traversal == .bands16 ? 16 : (traversal == .bands4 ? 4 : 0)
         let nTiles = bank.outputs / 32
         let effLmode = (cfg.lmode == 1 && nTiles % 4 != 0) ? 0 : cfg.lmode
         let effSgN = (effLmode == 1) ? 2 : ((nTiles % cfg.sgN == 0) ? cfg.sgN : 2)
@@ -3088,7 +3136,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (effGatherBK == 32 ? 8192 : (effGatherBK == 16 ? 16384 : 0))
             + (effUseACT ? 32768 : 0) + (effTight << 16) + (registerUnpack ? 1 << 20 : 0)
             + (nvUnpack12Op ? 1 << 21 : 0) + (nvNarrowMul ? 1 << 22 : 0)
-            + (compactGrid ? 1 << 23 : 0) + (nvUnpackBitrev ? 1 << 24 : 0) + (banded ? 1 << 25 : 0)
+            + (compactGrid ? 1 << 23 : 0) + (nvUnpackBitrev ? 1 << 24 : 0) + (bandSize == 16 ? 1 << 25 : 0) + (bandSize == 4 ? 1 << 26 : 0)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
@@ -3123,7 +3171,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("REGISTER_UNPACK", registerUnpack), ("UNPACK_12OP", nvUnpack12Op),
                         ("UNPACK_BITREV", nvUnpackBitrev), ("NARROW_MUL", nvNarrowMul),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
-                        ("COMPACT_GRID", compactGrid), ("BAND_16", banded),
+                        ("COMPACT_GRID", compactGrid), ("BAND_SIZE", bandSize),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -3820,9 +3868,10 @@ if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory
         source: #"""
 int item0 = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
 uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
-if constexpr (BAND_16) {
-    const uint start = threadgroup_position_in_grid.y & ~15u;
-    const uint width = min(16u, threadgroups_per_grid.y - start);
+if constexpr (BAND_SIZE > 0) {
+    constexpr uint band = uint(BAND_SIZE);
+    const uint start = threadgroup_position_in_grid.y & ~(band - 1u);
+    const uint width = min(band, threadgroups_per_grid.y - start);
     const uint index = (threadgroup_position_in_grid.y - start) * threadgroups_per_grid.x + threadgroup_position_in_grid.x;
     item0 = int(start + index % width);
     xblk = index / width;
