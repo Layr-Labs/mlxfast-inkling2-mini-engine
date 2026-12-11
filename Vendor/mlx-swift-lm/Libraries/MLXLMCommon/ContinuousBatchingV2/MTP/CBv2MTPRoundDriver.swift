@@ -1218,6 +1218,13 @@ final class CBv2MTPRoundDriver {
         }
     }
 
+    func hasReadySingleDraft(for id: CBv2RequestID) -> Bool {
+        guard let provider = drafter as? any CBv2MTPReadyShortDraft,
+            let state = assistantStates[id]
+        else { return false }
+        return provider.hasReadySingleDraft(for: state)
+    }
+
     func takeAssistantState(for id: CBv2RequestID) -> (any CBv2MTPRequestState)? {
         assistantStates.removeValue(forKey: id)
     }

@@ -1,3 +1,4 @@
+import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
@@ -1640,7 +1641,9 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         guard !benchmarkNullDrafts,
             let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
             let spec = s.speculation, let accepted = spec.confirmedAccepted,
-            spec.blockDepth == depth, s.stagedInputCount == 0,
+            (spec.blockDepth == depth
+                || (Self.readyShortDraftEnabled && depth == 1 && spec.blockDepth == 2 && !spec.afterLookup)),
+            s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted,
             let contiguous = s.contiguous, contiguous.written == spec.startWritten,
             spec.nextContiguousKeys != nil, spec.nextContiguousValues != nil
@@ -1649,6 +1652,29 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
     }
 }
 
+
+extension Inkling2DSparkDrafter: CBv2MTPReadyShortDraft {
+    private static let readyShortDraftEnabled = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_READY_SHORT_DRAFT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    public func hasReadySingleDraft(for requestState: any CBv2MTPRequestState) -> Bool {
+        guard Self.readyShortDraftEnabled, Inkling2RowSkip.enabled,
+            hasConfirmedSpeculation(requestState: requestState, depth: 2),
+            let spec = state(requestState).speculation, !spec.afterLookup,
+            let count = spec.rowCount, count.dtype == .int32, count.size == 1
+        else { return false }
+        // The engine owns this state on its scheduling queue. An unfinished
+        // block keeps its normal width without a wait or a graph submission.
+        var ready = false
+        guard _mlx_array_is_available(&ready, count.ctx) == 0, ready,
+            let rows = mlx_array_data_int32(count.ctx)
+        else { return false }
+        return rows.pointee == 2
+    }
+}
 
 extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {

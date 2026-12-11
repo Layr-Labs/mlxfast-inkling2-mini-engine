@@ -5,6 +5,12 @@ public protocol CBv2MTPVerificationRowLimitProvider {
     func verificationRowLimit(for state: any CBv2MTPRequestState) -> MLXArray?
 }
 
+/// A block drafter may offer a genuinely shorter exact round when its already
+/// confirmed proposal has finished computing on device.
+public protocol CBv2MTPReadyShortDraft {
+    func hasReadySingleDraft(for state: any CBv2MTPRequestState) -> Bool
+}
+
 /// The target captures this lazy scalar while building one verification graph.
 public enum CBv2MTPVerificationRowLimit {
     /// The engine publishes an immutable graph reference without suspending;

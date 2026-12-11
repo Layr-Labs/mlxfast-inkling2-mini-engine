@@ -263,6 +263,22 @@ extension EngineLoopV2 {
                     proposal: proposal)
                 return .round(k: proposal.count)
             }
+            if depth == 2, mtp.config.fixedDraftTokens == 2,
+                mtpPlanSingleStorageEligible?.id == rec.id, mtp.planDepthLimitForTesting == nil,
+                scheduler.running.count == 1, mtp.config.acceptance == .exact,
+                mtp.config.verificationMode == .rectangular
+                    || mtp.config.verificationMode == .rectangularExact,
+                rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+                rec.request.tokenConstraint == nil, rec.request.stopStrings.isEmpty,
+                rec.request.sampling.topLogprobs == 0,
+                mtp.hasReadySingleDraft(for: rec.id),
+                Self.mtpPromptLookup(rec.tokens, carry: carry.token, minK: 2, maxK: 2,
+                    requestID: rec.id.raw) == nil,
+                Self.mtpPromptLookup(rec.tokens, carry: carry.token, minK: 1, maxK: 1,
+                    requestID: rec.id.raw) == nil
+            {
+                return .round(k: 1)
+            }
             return .round(k: depth)
         case .stale:
             if recordSkips { mtp.recordSkip("carry_invalid") }
