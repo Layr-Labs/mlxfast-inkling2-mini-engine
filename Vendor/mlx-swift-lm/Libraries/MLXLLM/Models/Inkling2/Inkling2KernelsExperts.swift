@@ -789,9 +789,16 @@ extension Inkling2Kernels {
     /// once for all R rows, and the 32 FMAs per row in the tiles' k-slot
     /// order (`ink2_row_dot`). Operand casts are dropped: every weight and
     /// input value is exact in the operand type, so they are identities.
+    /// `DARKBLOOM_INKLING2_EXPERT_ROLL_S` (default 1): keeps the outer `s` K-loop rolled in
+    /// `ink2e_group_nvfp4_sc5_loop` (`np == 1, 2, 3`) to cut register pressure across
+    /// `experts_gate_up` (25.7% of decode) and `experts_down_post` (15.8% of decode), 0-ULP exact.
+    private static let expertRollS =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_ROLL_S"] != "0"
+
     static let expertsGemvHeader =
         header + (expertPairDecodeEnabled ? "\n#define INK2E_FAST_PAIR_DECODE 1\n" : "")
-        + (expertPlaneStream ? "\n#define INK2E_PLANE_STREAM 1\n" : "") + """
+        + (expertPlaneStream ? "\n#define INK2E_PLANE_STREAM 1\n" : "")
+        + (expertRollS ? "\n#define INK2E_ROLL_S 1\n" : "\n#define INK2E_ROLL_S 0\n") + """
 
             #ifdef INK2E_FAST_PAIR_DECODE
             // Exact pair bit equations (0 mismatches across all 256 E2M1 / 65,536 E4M3 pairs).
@@ -2519,6 +2526,9 @@ extension Inkling2Kernels {
                             }
                         }
                         uint it = 0u;
+                        #if INK2E_ROLL_S
+                        #pragma clang loop unroll(disable)
+                        #endif
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             const int ns = s + PF1 * SK;
                             if (ns < K / 32) {
@@ -2546,6 +2556,9 @@ extension Inkling2Kernels {
                         }
                     } else {
                         uint it = 0u;
+                        #if INK2E_ROLL_S
+                        #pragma clang loop unroll(disable)
+                        #endif
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             if constexpr (NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
                                 if constexpr (PLANE_ALL) {
@@ -2574,6 +2587,9 @@ extension Inkling2Kernels {
                     if constexpr (MPOPT >= 1) {
                         uint4 wv = (MPOPT == 2 && ks < K / 32) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
                         uint it = 0u;
+                        #if INK2E_ROLL_S
+                        #pragma clang loop unroll(disable)
+                        #endif
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             if constexpr (MPOPT == 1) { wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile); }
                             uint4 nwv;
@@ -2638,6 +2654,9 @@ extension Inkling2Kernels {
                         const device uint2* x2_0 = (const device uint2*)(xb + o0);
                         const device uint2* x2_1 = (const device uint2*)(xb + o1);
                         uint it = 0u;
+                        #if INK2E_ROLL_S
+                        #pragma clang loop unroll(disable)
+                        #endif
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             const uint4 wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile);
                             const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it) * (NARROW_MUL ? (1.0f / 128.0f) : 1.0f);
@@ -2690,6 +2709,9 @@ extension Inkling2Kernels {
                         if constexpr (MPOPT >= 1) {
                             uint4 wv = (MPOPT == 2 && ks < K / 32) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
                             uint it = 0u;
+                            #if INK2E_ROLL_S
+                            #pragma clang loop unroll(disable)
+                            #endif
                             for (int s = ks; s < K / 32; s += SK, it++) {
                                 if constexpr (MPOPT == 1) { wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile); }
                                 uint4 nwv;
@@ -2761,6 +2783,9 @@ extension Inkling2Kernels {
                             const device uint* x1_1 = (const device uint*)(xb + o1);
                             const device uint* x1_2 = (const device uint*)(xb + o2);
                             uint it = 0u;
+                            #if INK2E_ROLL_S
+                            #pragma clang loop unroll(disable)
+                            #endif
                             for (int s = ks; s < K / 32; s += SK, it++) {
                                 const uint4 wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile);
                                 const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it) * (NARROW_MUL ? (1.0f / 128.0f) : 1.0f);
@@ -2849,6 +2874,9 @@ extension Inkling2Kernels {
                         const device uint* x1_2 = (const device uint*)(xb + o2);
                         const device uint* x1_3 = (const device uint*)(xb + o3);
                         uint it = 0u;
+                        #if INK2E_ROLL_S
+                        #pragma clang loop unroll(disable)
+                        #endif
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             const uint4 wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile);
                             const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it) * (NARROW_MUL ? (1.0f / 128.0f) : 1.0f);
