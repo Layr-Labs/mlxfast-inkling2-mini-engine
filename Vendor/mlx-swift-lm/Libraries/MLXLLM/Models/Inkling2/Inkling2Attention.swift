@@ -466,6 +466,121 @@ final class Inkling2Attention: Module {
         let keyProducts = products?.key ?? project(keyProjection, keyInput)
         let valueProducts = products?.value ?? project(valueProjection, valueInput)
 
+        let directMode = Inkling2ProjectionFusion.directPrefillAttnMode
+        if directMode > 0, qTail == nil, Inkling2PrefillStep.active,
+            Self.prefillOutputGateFusedEnabled, Inkling2StageFusion.active,
+            Inkling2ProjectionFusion.active, Inkling2ProjectionFusion.prepAllEnabled,
+            Inkling2Diagnostics.section == nil,
+            b == 1, l >= 32, l % 32 == 0, headDim == 128,
+            dtype == .bfloat16 || dtype == .float16,
+            let products, let qBase = products.qBase,
+            qBase.ndim == 3, qBase.dim(0) == 1, qBase.dim(1) == l,
+            qBase.dtype == dtype, qBase.strides[2] == 1, qBase.strides[1] == qBase.dim(2),
+            (directMode == 1 || qBase.dim(2) % (Inkling2PagedAttention.neuralAcceleratorsAvailable ? 64 : 4) == 0),
+            products.ro % 4 == 0, products.ogo % 4 == 0,
+            queryClip.scale.dtype == relativeClip.scale.dtype,
+            relativeClip.scale.dim(1) == 16,
+            let engine = state as? Inkling2EngineStepState,
+            engine.allowsPackedPrefillKV
+        {
+            let tauMode: Int
+            let posArr: MLXArray
+            switch logScale {
+            case .none:
+                tauMode = 0
+                posArr = Inkling2ProjectionFusion.constants.ints
+            case .positions(let pos, _, _):
+                tauMode = pos.dim(0) == 1 ? 3 : 4
+                posArr = pos
+            case .tau:
+                tauMode = -1
+                posArr = Inkling2ProjectionFusion.constants.ints
+            }
+            if tauMode == 0 || tauMode == 3 {
+                let fbGateApplied = Inkling2GateApplied()
+                if let directRes = engine.attendPrefillDirect(
+                    slot: slot, queries: l, queryHeads: heads, kvHeads: kvHeads, headDim: headDim,
+                    window: window, scale: scale, relativeProjection: relativeProjection.proj,
+                    directMode: directMode, prod: qBase, ro: products.ro, so: products.so, ogo: products.ogo,
+                    queryProducts: queryProducts, queryClip: queryClip, relativeClip: relativeClip,
+                    keyConvolution: keyConvolution, keyProducts: keyProducts, keyInput: keyInput,
+                    keyProjected: products.keyDynamic, qkThreshold: qkThreshold,
+                    valueConvolution: valueConvolution, valueProducts: valueProducts, valueInput: valueInput,
+                    valueProjected: products.valueDynamic, eps: eps, logScale: logScale,
+                    positions: posArr, logFloor: Float(logScalingFloor), logAlpha: logScalingAlpha,
+                    tauMode: tauMode,
+                    fallback: {
+                        let qOut: MLXArray, rOut: MLXArray, sOut: MLXArray, kOut: MLXArray, vOut: MLXArray
+                        if let prepped = Inkling2ProjectionFusion.prepareAll(
+                            queryProducts: queryProducts, queryClip: self.queryClip,
+                            relativeProducts: relativeProducts, relativeClip: self.relativeClip,
+                            sinkProducts: sinkProducts,
+                            keyConvolution: self.keyConvolution, keyProducts: keyProducts, keyInput: keyInput,
+                            keyProjected: products.keyDynamic, qkThreshold: self.qkThreshold,
+                            valueConvolution: self.valueConvolution, valueProducts: valueProducts, valueInput: valueInput,
+                            valueProjected: products.valueDynamic, eps: self.eps,
+                            kvHeads: self.kvHeads, logScale: logScale, slot: slot, state: state)
+                        {
+                            qOut = prepped.queries.transposed(0, 2, 1, 3)
+                            rOut = prepped.relativeStates
+                            sOut = prepped.sinks.transposed(0, 2, 1)
+                            kOut = prepped.keys.transposed(0, 2, 1, 3)
+                            vOut = prepped.values.transposed(0, 2, 1, 3)
+                        } else {
+                            qOut = (Inkling2ProjectionFusion.clip(queryProducts, self.queryClip, logScale: logScale)
+                                ?? logScaled(self.queryClip(queryProducts.reshaped(b, qL, self.heads, self.headDim))))
+                                .transposed(0, 2, 1, 3)
+                            rOut = Inkling2ProjectionFusion.clip(relativeProducts, self.relativeClip, logScale: logScale)
+                                ?? logScaled(self.relativeClip(relativeProducts.reshaped(b, qL, self.heads, -1)))
+                            sOut = sinkProducts.transposed(0, 2, 1)
+                            kOut = (Inkling2ProjectionFusion.convolution(
+                                self.keyConvolution, keyProducts, input: keyInput, projected: products.keyDynamic,
+                                heads: self.kvHeads, tail: .clip(self.qkThreshold), dtype: dtype, slot: slot, kind: .key,
+                                state: state)
+                                ?? Inkling2Math.l2Clip(
+                                    self.convolve(
+                                        self.keyConvolution, keyProducts, input: keyInput, slot: slot, kind: .key,
+                                        state: state, projected: products.keyDynamic
+                                    ).reshaped(b, l, self.kvHeads, self.headDim), threshold: self.qkThreshold
+                                ).asType(dtype)).transposed(0, 2, 1, 3)
+                            vOut = (Inkling2ProjectionFusion.convolution(
+                                self.valueConvolution, valueProducts, input: valueInput, projected: products.valueDynamic,
+                                heads: self.kvHeads, tail: .norm(self.eps), dtype: dtype, slot: slot, kind: .value,
+                                state: state)
+                                ?? Inkling2Math.unweightedRMSNorm(
+                                    self.convolve(
+                                        self.valueConvolution, valueProducts, input: valueInput, slot: slot, kind: .value,
+                                        state: state, projected: products.valueDynamic
+                                    ).reshaped(b, l, self.kvHeads, self.headDim), eps: self.eps
+                                ).asType(dtype)).transposed(0, 2, 1, 3)
+                        }
+                        let inputs = Inkling2AttentionInputs(
+                            queries: qOut, keys: kOut, values: vOut,
+                            relativeLogits: rOut, relativeStates: rOut,
+                            relativeProjection: self.relativeProjection.proj,
+                            sinks: sOut, positions: queryPositions, window: self.window, scale: self.scale,
+                            isPrefill: true, outputGate: products.gate,
+                            outputGateApplied: fbGateApplied)
+                        return (inputs, nil)
+                    })
+                {
+                    if directRes.directUsed, let conv = directRes.convState {
+                        engine.setPackedPrefillKV(slot: slot, conv: conv)
+                        return project(outputProjection, directRes.output)
+                    } else if fbGateApplied.value {
+                        return project(outputProjection, directRes.output)
+                    } else {
+                        let gated = Inkling2StageFusion.outputGate(directRes.output, gate: products.gate)
+                            ?? (Inkling2Fused.active
+                                ? Inkling2Fused.outputGate(directRes.output, gate: products.gate)
+                                : (directRes.output.asType(.float32) * sigmoid(products.gate.asType(.float32)))
+                                    .asType(directRes.output.dtype))
+                        return project(outputProjection, gated)
+                    }
+                }
+            }
+        }
+
         let queries: MLXArray
         let relativeStates: MLXArray
         let sinks: MLXArray
@@ -581,6 +696,10 @@ final class Inkling2Attention: Module {
         var value: MLXArray?
         var keyDynamic: MLXArray?
         var valueDynamic: MLXArray?
+        var qBase: MLXArray? = nil
+        var ro: Int = 0
+        var so: Int = 0
+        var ogo: Int = 0
     }
 
     /// The projections through the concatenated buffers, one matmul per
@@ -616,18 +735,24 @@ final class Inkling2Attention: Module {
             }
             return Inkling2RowExact.matmul(a, transposedWeight: w)
         }
+        let roOff = querySizes[0]
+        let soOff = roOff + querySizes[1]
+        let ogoOff = soOff + querySizes[2]
         if let shared = buffers.shared, key === x, value === x {
+            let full = matmulProj(x, transposedWeight: shared, paddedWeight: buffers.sharedPadded)
             let parts = split(
-                matmulProj(x, transposedWeight: shared, paddedWeight: buffers.sharedPadded),
+                full,
                 querySizes + [keyProjection.weight.dim(0), valueProjection.weight.dim(0)])
             return ConcatenatedProducts(
                 query: parts[0], relative: parts[1], sink: parts[2], gate: parts[3],
-                key: parts[4], value: parts[5])
+                key: parts[4], value: parts[5],
+                qBase: full, ro: roOff, so: soOff, ogo: ogoOff)
         }
-        let q = split(
-            matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded),
-            querySizes)
-        var products = ConcatenatedProducts(query: q[0], relative: q[1], sink: q[2], gate: q[3])
+        let qFull = matmulProj(x, transposedWeight: queryWeight, paddedWeight: buffers.queryPadded)
+        let q = split(qFull, querySizes)
+        var products = ConcatenatedProducts(
+            query: q[0], relative: q[1], sink: q[2], gate: q[3],
+            qBase: qFull, ro: roOff, so: soOff, ogo: ogoOff)
         if let keyWeight = buffers.key, let valueWeight = buffers.value {
             let kvRows = keyProjection.weight.dim(0), kTotal = keyWeight.dim(0)
             let vRows = valueProjection.weight.dim(0), vTotal = valueWeight.dim(0)

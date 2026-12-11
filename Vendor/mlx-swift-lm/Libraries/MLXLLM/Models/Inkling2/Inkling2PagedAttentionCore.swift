@@ -4,6 +4,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 import os
 
 /// The CBv2 attention core on `Inkling2PagedAttention`: the step's tokens and
@@ -243,6 +244,133 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let finalOut = output ?? MLXArray.zeros([b, l, width], dtype: dtype)
         let finalConv = convResult ?? materializedFallback().convState
         return (finalOut, finalConv, gated && output != nil, prepacked && output != nil)
+    }
+
+    /// Direct-to-KV-pages prefill attention (`Direkt-Schiibe`): writes K/V straight into KV pages
+    /// via `prepareKVToPages` and runs `attendDirectPrefill` without intermediate K/V/R/S (and Q) buffers.
+    /// Falls back transparently to stock `prepareAll` + `attend` when any constraint is unmet.
+    func attendPrefillDirect(
+        slot: Int, cache: any CBv2AttendingLayerCache,
+        queries l: Int, queryHeads: Int, kvHeads: Int, headDim: Int, dtype: DType,
+        window: Int?, scale: Float, relativeProjection: MLXArray,
+        directMode: Int,
+        prod: MLXArray, ro: Int, so: Int, ogo: Int,
+        queryProducts: MLXArray, queryClip: Inkling2ScaledL2Clip,
+        relativeClip: Inkling2ScaledL2Clip,
+        keyConvolution: Module, keyProducts: MLXArray, keyInput: MLXArray, keyProjected: MLXArray?,
+        qkThreshold: Float,
+        valueConvolution: Module, valueProducts: MLXArray, valueInput: MLXArray, valueProjected: MLXArray?,
+        eps: Float,
+        logScale: Inkling2ProjectionFusion.LogScale,
+        positions: MLXArray, logFloor: Float, logAlpha: Float, tauMode: Int,
+        state: Inkling2EngineStepState,
+        fallback: () -> (inputs: Inkling2AttentionInputs, packedConv: MLXArray?)
+    ) -> (output: MLXArray, convState: MLXArray?, directUsed: Bool) {
+        guard let paged = cache as? PagedLayerCache else {
+            preconditionFailure("Inkling2 slot \(slot): the paged kernel needs a PagedLayerCache")
+        }
+        let b = 1
+        let width = queryHeads * headDim
+        let engine = paged.poolIdentity
+        var fallbackCache: (inputs: Inkling2AttentionInputs, packedConv: MLXArray?)?
+        var convResult: MLXArray?
+        var usedDirect = false
+        func materializedFallback() -> (inputs: Inkling2AttentionInputs, packedConv: MLXArray?) {
+            if let cached = fallbackCache { return cached }
+            let made = fallback()
+            fallbackCache = made
+            return made
+        }
+        let output = paged.attendWithLazyKV(
+            batch: b, queries: l, kvHeads: kvHeads, headDim: headDim, dtype: dtype,
+            fusedWriteTokens: l, bucketing: nil,
+            materializeKV: {
+                let fb = materializedFallback()
+                return (fb.inputs.keys, fb.inputs.values)
+            }
+        ) { pages, gatheredWrite in
+            precondition(pages.window == window, "Inkling2 slot \(slot): window mismatch")
+            let plan = self.plan(engine: engine, pages.rows, queries: l, window: pages.window, scale: scale)
+            let storageInputs: [MLXArray]?
+            let storageBindings: Int
+            switch pages.storage {
+            case .slab(let k, let v):
+                (storageInputs, storageBindings) = ([k, v], 0)
+            case .segments(let segs) where segs.count <= Inkling2PagedAttention.fewSegmentBindings:
+                let (si, sb) = Inkling2PagedAttention.segmentInputs(
+                    segs, classes: [Inkling2PagedAttention.fewSegmentBindings],
+                    dtype: dtype, kvHeads: kvHeads, headDim: headDim)
+                (storageInputs, storageBindings) = (si, sb)
+            default:
+                (storageInputs, storageBindings) = (nil, -1)
+            }
+            if pages.writesTokens, !gatheredWrite,
+                let storageInputs,
+                pages.rows.count == 1,
+                pages.rows[0].queryStart == 0, pages.rows[0].base == 0,
+                (pages.window ?? l) >= l,
+                relativeProjection.ndim == 2, relativeProjection.dim(0) == 16, relativeProjection.dim(1) > 0,
+                queryHeads % kvHeads == 0, queryHeads / kvHeads <= 3,
+                let prep = Inkling2ProjectionFusion.prepareKVToPages(
+                    kvOnly: directMode == 2,
+                    queryProducts: queryProducts, queryClip: queryClip,
+                    keyConvolution: keyConvolution, keyProducts: keyProducts, keyInput: keyInput,
+                    keyProjected: keyProjected, qkThreshold: qkThreshold,
+                    valueConvolution: valueConvolution, valueProducts: valueProducts, valueInput: valueInput,
+                    valueProjected: valueProjected, eps: eps,
+                    kvHeads: kvHeads, logScale: logScale,
+                    storageBindings: storageBindings, storageInputs: storageInputs,
+                    tables: pages.tables, tableLength: pages.rows[0].tableLength,
+                    writeFence: pages.writeFence, slot: slot, state: state),
+                let directOut = Inkling2PagedAttention.attendDirectPrefill(
+                    direct: Inkling2PagedAttention.DirectPrefillInputs(
+                        prod: prod, qy: prep.queries,
+                        queryScale: queryClip.scale, relativeScale: relativeClip.scale,
+                        positions: positions, ro: ro, so: so, ogo: ogo,
+                        qThreshold: queryClip.threshold, rThreshold: relativeClip.threshold,
+                        tauMode: tauMode, logFloor: logFloor, logAlpha: logAlpha,
+                        directMode: directMode),
+                    proj: relativeProjection, queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim,
+                    storageBindings: storageBindings, storageInputs: storageInputs,
+                    tables: pages.tables, writeFence: prep.writeFence, plan: plan)
+            {
+                convResult = prep.convState
+                usedDirect = true
+                return (directOut.output, directOut.writeFence)
+            }
+            let fb = materializedFallback()
+            convResult = fb.packedConv
+            let pagedKV: Inkling2PagedAttention.PagedKV
+            switch pages.storage {
+            case .slab(let k, let v):
+                pagedKV = .init(keys: k, values: v, tables: pages.tables, writeFence: pages.writeFence)
+            case .segments(let segments):
+                pagedKV = .init(segments: segments, tables: pages.tables, writeFence: pages.writeFence)
+            case .segmentBuckets(let buckets):
+                pagedKV = .init(
+                    buckets: buckets.map {
+                        .init(segments: $0.segments, ranges: $0.ranges, items: $0.items, itemCount: $0.itemCount)
+                    }, tables: pages.tables, writeFence: pages.writeFence)
+            }
+            let queries = fb.inputs.queries.transposed(0, 2, 1, 3)
+            let keys = fb.inputs.keys.transposed(0, 2, 1, 3)
+            let values = fb.inputs.values.transposed(0, 2, 1, 3)
+            let sinks = fb.inputs.sinks.transposed(0, 2, 1)
+            let result = Inkling2PagedAttention.attend(
+                queries: queries, newKeys: keys, newValues: values,
+                relativeStates: fb.inputs.relativeStates, proj: relativeProjection,
+                sinks: sinks, cache: pagedKV, plan: plan, write: pages.writesTokens,
+                layout: .tokenMajor,
+                kernel: Self.kernel(
+                    queries: l, prefill: true, writes: pages.writesTokens,
+                    dtype: dtype, headDim: headDim,
+                    relativeWidth: relativeProjection.dim(0), window: pages.window),
+                outputGate: fb.inputs.outputGate)
+            fb.inputs.outputGateApplied?.value = result.outputGateApplied
+            return (result.output, result.writeFence)
+        }
+        let finalOut = output ?? MLXArray.zeros([b, l, width], dtype: dtype)
+        return (finalOut, convResult, usedDirect && output != nil)
     }
 
     /// `DARKBLOOM_INKLING2_ATTN_DEAD_TILE=0` computes every row of a row-limited window.

@@ -27,6 +27,18 @@ enum Inkling2ProjectionFusion {
             .lowercased()
         return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? true
     }()
+    /// `DARKBLOOM_INKLING2_PF_ATTN_DIRECT`:
+    /// - `0`: stock `35d0db66` (`prepAll` writes 5 temp buffers; `paged_prefill` `HAS_WRITE=1`)
+    /// - `1`: `Direkt-Schiibe` KV+R+S (`prepAll` writes `qy` + direct K/V into KV pages; attention skips `HAS_WRITE`, inlines R, reads S directly & K/V from pages)
+    /// - `2` (default): `Direkt-Schiibe` ALL (`prepKVToPages` writes K/V straight to KV pages; attention inlines R, clips Q in-place into `prod`, reads S directly & K/V from pages)
+    static let directPrefillAttnMode: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PF_ATTN_DIRECT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        else { return 2 }
+        if ["0", "false", "off", "no"].contains(raw) { return 0 }
+        if let v = Int(raw), (0 ... 2).contains(v) { return v }
+        return 2
+    }()
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { (override ?? enabled) && Inkling2Fused.active }
 
@@ -206,6 +218,143 @@ enum Inkling2ProjectionFusion {
         return (out[0], out[1], out[2], out[3], out[5])
     }
 
+    /// Direct-to-KV-pages prefill prep (`Direkt-Schiibe`): writes clipped K and RMS-normed V
+    /// straight into persistent paged KV storage (`seg2` or `slab`) + packed `convState` + `fence`,
+    /// eliminating temporary `ky`/`vy` (and `ry`/`sy`, plus `qy` when `kvOnly == true`) and `HAS_WRITE`.
+    static func prepareKVToPages(
+        kvOnly: Bool,
+        queryProducts qx: MLXArray, queryClip qc: Inkling2ScaledL2Clip,
+        keyConvolution kMod: Module, keyProducts kx: MLXArray, keyInput kIn: MLXArray,
+        keyProjected kProj: MLXArray?, qkThreshold: Float,
+        valueConvolution vMod: Module, valueProducts vx: MLXArray, valueInput vIn: MLXArray,
+        valueProjected vProj: MLXArray?, eps: Float,
+        kvHeads: Int, logScale: LogScale,
+        storageBindings: Int, storageInputs: [MLXArray],
+        tables: MLXArray, tableLength: Int, writeFence: MLXArray,
+        slot: Int, state: Inkling2StepState
+    ) -> (queries: MLXArray?, convState: MLXArray, writeFence: MLXArray)? {
+        guard active, prepAllEnabled, Inkling2StageFusion.active,
+            storageBindings == 0 || storageBindings == Inkling2PagedAttention.fewSegmentBindings
+        else { return nil }
+        let kStored = state.convState(slot: slot, .key), vStored = state.convState(slot: slot, .value)
+        guard (kStored != nil) == (vStored != nil) else { return nil }
+        let hasPrev = kStored != nil
+        let dtype = kx.dtype
+        let pageSize = Inkling2PagedAttention.pageSize
+        guard floatTypes.contains(dtype), kx.ndim == 3, vx.ndim == 3,
+            vx.dtype == dtype, kx.strides[2] == 1, kx.strides == vx.strides
+        else { return nil }
+        let (b, l) = (kx.dim(0), kx.dim(1)), qs = qc.scale
+        let qHeads = qs.dim(0), kvC = kvHeads * wideRow
+        let bt = prepAllTile
+        guard b == 1, l >= pageSize, l % pageSize == 0, bt <= pageSize, pageSize % bt == 0,
+            kx.dim(2) == kvC, vx.dim(2) == kvC,
+            b * l * kvHeads >= simpleReductionRows,
+            tableLength > 0, tables.ndim == 2, tables.dim(0) == 1, tables.dtype == .int32,
+            l / pageSize <= tableLength
+        else { return nil }
+        if !kvOnly {
+            guard qx.ndim == 3, qx.dtype == dtype, qx.strides[2] == 1,
+                qx.dim(0) == b, qx.dim(1) == l, qx.dim(2) == qHeads * wideRow,
+                qs.ndim == 2, qs.dim(1) == wideRow, qs.strides == [wideRow, 1],
+                floatTypes.contains(qs.dtype)
+            else { return nil }
+        }
+
+        let (tauMode, tauValues, floorB, alphaB): (Int, MLXArray, Int, Int)
+        switch logScale {
+        case .none: (tauMode, tauValues, floorB, alphaB) = (0, constants.ints, 0, 0)
+        case .tau: return nil
+        case .positions(let pos, let floor, let alpha):
+            guard pos.ndim == 2, pos.dtype == .int32, pos.dim(1) == l, pos.dim(0) == 1 || pos.dim(0) == b
+            else { return nil }
+            (tauMode, tauValues, floorB, alphaB) = (pos.dim(0) == 1 ? 3 : 4, pos, bits(Float(floor)), bits(alpha))
+        }
+
+        let isDyn: Bool, kernel: Int, kTaps: MLXArray, vTaps: MLXArray, kDyn: MLXArray, vDyn: MLXArray
+        if let kd = kMod as? Inkling2DynamicShortConvolution, let vd = vMod as? Inkling2DynamicShortConvolution {
+            kernel = kd.kernel
+            guard vd.kernel == kernel, kernel >= 2, kernel <= 8, kd.heads == kvHeads, vd.heads == kvHeads,
+                kd.staticWeight.shape == [kernel, kvC], vd.staticWeight.shape == [kernel, kvC],
+                kd.staticWeight.strides == [kvC, 1], vd.staticWeight.strides == [kvC, 1],
+                kd.staticWeight.dtype == vd.staticWeight.dtype, floatTypes.contains(kd.staticWeight.dtype)
+            else { return nil }
+            let kp = kProj ?? Inkling2RowExact.matmul(kIn, transposedWeight: kd.weightProjection)
+            let vp = vProj ?? Inkling2RowExact.matmul(vIn, transposedWeight: vd.weightProjection)
+            guard kp.ndim == 3, vp.ndim == 3, kp.shape == [b, l, kvHeads * kernel],
+                vp.shape == [b, l, kvHeads * kernel], kp.strides[2] == 1, kp.strides == vp.strides,
+                kp.dtype == vp.dtype, floatTypes.contains(kp.dtype)
+            else { return nil }
+            (isDyn, kTaps, vTaps, kDyn, vDyn) = (true, kd.staticWeight, vd.staticWeight, kp, vp)
+        } else if let ks = kMod as? Inkling2ShortConvolution, let vs = vMod as? Inkling2ShortConvolution {
+            kernel = ks.kernel
+            guard vs.kernel == kernel, kernel >= 2, kernel <= 8,
+                ks.weight.shape == [kvC, 1, kernel], vs.weight.shape == [kvC, 1, kernel],
+                ks.weight.strides == [kernel, kernel, 1], vs.weight.strides == [kernel, kernel, 1],
+                ks.weight.dtype == vs.weight.dtype, floatTypes.contains(ks.weight.dtype)
+            else { return nil }
+            let d = constants.dummy(dtype)
+            (isDyn, kTaps, vTaps, kDyn, vDyn) = (false, ks.weight, vs.weight, d, d)
+        } else { return nil }
+        guard packedPrefillKVEnabled, let engine = state as? Inkling2EngineStepState,
+            engine.allowsPackedPrefillKV, engine.dtype == dtype,
+            kernel == engine.configuration.convKernelSize,
+            kvC == engine.configuration.kvHeads * engine.configuration.headDim
+        else { return nil }
+
+        let kPrev: MLXArray, vPrev: MLXArray
+        if let ks = kStored, let vs = vStored {
+            guard ks.shape == [b, kernel - 1, kvC], vs.shape == [b, kernel - 1, kvC],
+                ks.dtype == dtype, vs.dtype == dtype, ks.strides[2] == 1, ks.strides == vs.strides
+            else { return nil }
+            (kPrev, vPrev) = (ks, vs)
+        } else {
+            let d = constants.dummy(dtype)
+            (kPrev, vPrev) = (d, d)
+        }
+
+        let nsg = 4, chunks = (l + bt - 1) / bt
+        let streams = kvOnly ? (2 * kvHeads) : (qHeads + 2 * kvHeads)
+        let tgs = (b * chunks * streams + nsg - 1) / nsg
+        let divB = bits(sqrt(Float(isDyn ? 2 * kernel + 1 : kernel + 1)))
+        let qThrB = bits(qc.threshold), kThrB = bits(qkThreshold), epsB = bits(eps)
+        let tpl: [(String, any KernelTemplateArg)] = [
+            ("T", dtype), ("S", qs.dtype), ("TW", kTaps.dtype), ("Q", kDyn.dtype),
+            ("B", b), ("L", l), ("HQ", qHeads), ("HKV", kvHeads), ("K", kernel), ("BT", bt),
+            ("NSG", nsg), ("PS", pageSize), ("TLEN", tableLength),
+            ("DYN", isDyn), ("HAS_PREV", hasPrev), ("TAU", tauMode), ("KV_ONLY", kvOnly),
+            ("QTHR", qThrB), ("KTHR", kThrB), ("NEPS", epsB), ("CEPS", bits(clipEpsilon)),
+            ("INV", bits(1 / Float(wideRow))), ("DIV", divB), ("FLR", floorB), ("ALP", alphaB),
+        ]
+        let kindCode = (kvOnly ? 8 : 6) + (storageBindings > 0 ? 1 : 0)
+        let key = Key(
+            kind: kindCode, types: [dtype, qs.dtype, kTaps.dtype, kDyn.dtype],
+            values: [qHeads, kvHeads, kernel, b, l, tableLength,
+                     (isDyn ? 2 : 0) | (hasPrev ? 1 : 0), tauMode, qThrB, kThrB, epsB, floorB, alphaB])
+        let launch = launches.launch(key) {
+            let kVariant = prepToPagesKernel(storageBindings: storageBindings, kvOnly: kvOnly)
+            let outShapes = kvOnly
+                ? [[b, kernel - 1, 2 * kvC], [1]]
+                : [[b, l, qHeads, wideRow], [b, kernel - 1, 2 * kvC], [1]]
+            let outDTypes: [DType] = kvOnly ? [dtype, .int32] : [dtype, dtype, .int32]
+            return kVariant.prepare(
+                template: tpl, grid: (tgs * nsg * 32, 1, 1), threadGroup: (nsg * 32, 1, 1),
+                outputShapes: outShapes, outputDTypes: outDTypes)
+        }
+        var args: [MLXArray] = kvOnly
+            ? [kx, kPrev, kTaps, kDyn, vx, vPrev, vTaps, vDyn]
+            : [qx, qs, tauValues, kx, kPrev, kTaps, kDyn, vx, vPrev, vTaps, vDyn]
+        args.append(contentsOf: storageInputs)
+        args.append(tables)
+        args.append(writeFence)
+        let out = launch(args)
+        if kvOnly {
+            return (nil, out[0], out[1])
+        } else {
+            return (out[0], out[1], out[2])
+        }
+    }
+
     static func convolution(
         _ module: Module, _ products: MLXArray, input: MLXArray, projected: MLXArray?,
         heads: Int, tail: Tail, dtype: DType, slot: Int, kind: Inkling2ConvKind,
@@ -377,6 +526,121 @@ if (D%4==0&&((out&3)==0)&&((reinterpret_cast<ulong>(y)&(sizeof(vec<T,4>)-1ul))==
 
     static let prepAllKernel = makePrepAllKernel(packedHistory: false)
     static let prepAllPackedKVKernel = makePrepAllKernel(packedHistory: true)
+    static let prepKVToPagesSeg2Kernel = makePrepToPagesKernel(storageBindings: Inkling2PagedAttention.fewSegmentBindings, kvOnly: true)
+    static let prepKVToPagesSlabKernel = makePrepToPagesKernel(storageBindings: 0, kvOnly: true)
+    static let prepQKVToPagesSeg2Kernel = makePrepToPagesKernel(storageBindings: Inkling2PagedAttention.fewSegmentBindings, kvOnly: false)
+    static let prepQKVToPagesSlabKernel = makePrepToPagesKernel(storageBindings: 0, kvOnly: false)
+
+    private static func prepToPagesKernel(storageBindings: Int, kvOnly: Bool) -> MLXFast.MLXFastKernel {
+        if kvOnly {
+            return storageBindings > 0 ? prepKVToPagesSeg2Kernel : prepKVToPagesSlabKernel
+        }
+        return storageBindings > 0 ? prepQKVToPagesSeg2Kernel : prepQKVToPagesSlabKernel
+    }
+
+    private static func makePrepToPagesKernel(storageBindings: Int, kvOnly: Bool) -> MLXFast.MLXFastKernel {
+        let binding = Inkling2PagedAttention.storageBinding(storageBindings, mapped: false)
+        let pageInputs = binding.names.filter { $0 != "segoff" }
+        let baseInputs = kvOnly
+            ? ["kx", "kprev", "ktaps", "kdyn", "vx", "vprev", "vtaps", "vdyn"]
+            : ["qx", "qs", "pos", "kx", "kprev", "ktaps", "kdyn", "vx", "vprev", "vtaps", "vdyn"]
+        let outputNames = kvOnly ? ["knext", "fence"] : ["qy", "knext", "fence"]
+        let qBranch = kvOnly ? "" : #"""
+if (s < HQ) {
+    int head=s, first=lane*4, nTok=tEnd-t0; float myTau=1.0f;
+    if (TAU!=0 && lane<nTok) {
+        int tt=t0+lane, pv=(TAU==3)?int(pos[tt*pos_strides[1]]):int(pos[b*pos_strides[0]+tt*pos_strides[1]]);
+        myTau=pf_lscale(pv, as_type<float>(FLR), as_type<float>(ALP));
+    }
+    float4 sv=pf_f4(*(const device vec<S,4>*)(qs+head*128+first));
+    int64_t qBase=int64_t(b)*qx_strides[0]+head*128+first, qxs1=qx_strides[1];
+    bool vecQX=((qBase&3)==0)&&((qxs1&3)==0)&&((reinterpret_cast<ulong>(qx)&(sizeof(vec<T,4>)-1ul))==0ul);
+    for (int k=0;k<nTok;++k) {
+        int t=t0+k;
+        float4 v=pf_f4(pf_ld4(qx+qBase+int64_t(t)*qxs1, vecQX))*sv;
+        float f=pf_clip(simd_sum(pf_ssq4(v)), as_type<float>(QTHR), as_type<float>(CEPS));
+        float tv=(TAU!=0)?simd_shuffle(myTau, k):1.0f;
+        *(device vec<T,4>*)(qy+(int64_t(b)*L+t)*(HQ*128)+head*128+first)=pf_scale4<T>(v, f, TAU!=0, tv);
+    }
+    return;
+}
+"""#
+        let storageTag = storageBindings == 0 ? "slab" : "seg\(storageBindings)"
+        let name = kvOnly
+            ? "inkling2_projection_prep_kv_pages_\(storageTag)"
+            : "inkling2_projection_prep_qkv_pages_\(storageTag)"
+        let pagesDecl = binding.declaration
+            .replacingOccurrences(of: "KVH * S * D", with: "HKV * PS * 128")
+        return MLXFast.metalKernel(
+            name: name,
+            inputNames: baseInputs + binding.names + ["tables", "wfence"],
+            outputNames: outputNames,
+            source: #"""
+#pragma clang fp contract(off)
+if (thread_position_in_grid.x == 0u) { fence[0] = wfence[0] + 1; }
+int lane=int(thread_index_in_simdgroup), chunks=(L+BT-1)/BT;
+constexpr int STREAMS = KV_ONLY ? (2*HKV) : (HQ+2*HKV);
+int sg=int(threadgroup_position_in_grid.x)*NSG+int(simdgroup_index_in_threadgroup);
+if (sg>=B*chunks*STREAMS) return;
+int s=sg%STREAMS, bc=sg/STREAMS, b=bc/chunks, chunk=bc-b*chunks, t0=chunk*BT, tEnd=min(L,t0+BT);
+(void)tEnd;
+\#(qBranch)
+int kv = KV_ONLY ? s : (s - HQ);
+bool isV=(kv>=HKV); int head=isV?(kv-HKV):kv;
+const device T* x=isV?vx:kx; const device T* prev=isV?vprev:kprev;
+const device TW* taps=isV?vtaps:ktaps; const device Q* dyn=isV?vdyn:kdyn;
+device T* next=knext + (isV ? HKV * 128 : 0);
+int64_t xs0=kx_strides[0], xs1=kx_strides[1];
+int c0=head*128+lane*4; int64_t xb=int64_t(b)*xs0+c0;
+bool vecX=((xb&3)==0)&&((xs1&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<T,4>)-1ul))==0ul);
+int64_t pb=HAS_PREV?(int64_t(b)*kprev_strides[0]+c0):0, ps1=HAS_PREV?kprev_strides[1]:0;
+bool vecP=HAS_PREV&&((pb&3)==0)&&((ps1&3)==0)&&((reinterpret_cast<ulong>(prev)&(sizeof(vec<T,4>)-1ul))==0ul);
+constexpr int HM=K-1; float div=as_type<float>(DIV); float4 tap[K];
+bool twOk=((reinterpret_cast<ulong>(taps)&(sizeof(vec<TW,4>)-1ul))==0ul);
+if (DYN) {
+    _Pragma("clang loop unroll(full)") for (int j=0;j<K;++j) tap[j]=pf_f4(pf_ld4(taps+j*(HKV*128)+c0, twOk));
+} else if (K==4 && twOk) {
+    float4 t0v=pf_f4(*(const device vec<TW,4>*)(taps+(c0+0)*4)), t1v=pf_f4(*(const device vec<TW,4>*)(taps+(c0+1)*4));
+    float4 t2v=pf_f4(*(const device vec<TW,4>*)(taps+(c0+2)*4)), t3v=pf_f4(*(const device vec<TW,4>*)(taps+(c0+3)*4));
+    tap[0]=float4(t0v.x,t1v.x,t2v.x,t3v.x); tap[1]=float4(t0v.y,t1v.y,t2v.y,t3v.y);
+    tap[2]=float4(t0v.z,t1v.z,t2v.z,t3v.z); tap[3]=float4(t0v.w,t1v.w,t2v.w,t3v.w);
+} else {
+    _Pragma("clang loop unroll(full)") for (int j=0;j<K;++j)
+        tap[j]=float4(float(taps[(c0+0)*K+j]),float(taps[(c0+1)*K+j]),float(taps[(c0+2)*K+j]),float(taps[(c0+3)*K+j]));
+}
+vec<T,4> winT[HM];
+_Pragma("clang loop unroll(full)") for (int h=0;h<HM;++h) {
+    int r=t0+h;
+    winT[h]=(r<HM)?(HAS_PREV?pf_ld4(prev+pb+int64_t(r)*ps1, vecP):vec<T,4>(T(0))):pf_ld4(x+xb+int64_t(r-HM)*xs1, vecX);
+}
+\#(pagesDecl)
+const int entry = tables[(t0 / PS) % TLEN];
+device T* pg_dst = const_cast<device T*>(isV ? pages.value_page(entry) : pages.key_page(entry))
+    + (size_t)(head * PS + (t0 % PS)) * 128 + lane * 4;
+for (int t=t0;t<tEnd;++t) {
+    vec<T,4> xcur=pf_ld4(x+xb+int64_t(t)*xs1, vecX); float4 cur=pf_f4(xcur), acc;
+    if (DYN) {
+        int64_t db=int64_t(b)*kdyn_strides[0]+int64_t(t)*kdyn_strides[1]+head*K;
+        acc=cur*(tap[0]+float(dyn[db]));
+        _Pragma("clang loop unroll(full)") for (int j=1;j<K;++j) acc=acc+(pf_f4(winT[K-1-j])*(tap[j]+float(dyn[db+j])));
+    } else {
+        acc=pf_f4(winT[0])*tap[0];
+        _Pragma("clang loop unroll(full)") for (int j=1;j<HM;++j) acc=acc+(pf_f4(winT[j])*tap[j]);
+        acc=acc+(cur*tap[HM]);
+    }
+    float4 cv=(acc+cur)/div, v=float4(float(static_cast<T>(cv.x)),float(static_cast<T>(cv.y)),float(static_cast<T>(cv.z)),float(static_cast<T>(cv.w)));
+    float tot=simd_sum(pf_ssq4(v));
+    float f=isV?metal::precise::rsqrt(tot*as_type<float>(INV)+as_type<float>(NEPS)):pf_clip(tot, as_type<float>(KTHR), as_type<float>(CEPS));
+    *(device vec<T,4>*)(pg_dst + (size_t)(t - t0) * 128)=vec<T,4>(static_cast<T>(v.x*f),static_cast<T>(v.y*f),static_cast<T>(v.z*f),static_cast<T>(v.w*f));
+    _Pragma("clang loop unroll(full)") for (int j=0;j<HM-1;++j) winT[j]=winT[j+1];
+    winT[HM-1]=xcur;
+}
+if (tEnd==L) { _Pragma("clang loop unroll(full)") for (int r=0;r<HM;++r) *(device vec<T,4>*)(next+(int64_t(b)*HM+r)*(2 * HKV * 128)+c0)=winT[r]; }
+"""#,
+            header: Inkling2PagedAttentionMetal.header + header,
+            ensureRowContiguous: false,
+            mutableInputs: pageInputs)
+    }
 
     private static func makePrepAllKernel(packedHistory: Bool) -> MLXFast.MLXFastKernel {
         let historyPointer = packedHistory ? "knext + (isV ? HKV * 128 : 0)" : "isV?vnext:knext"

@@ -368,6 +368,40 @@ final class Inkling2EngineStepState: Inkling2StepState {
             prep: prep, fallback: fallback)
     }
 
+    func attendPrefillDirect(
+        slot: Int, queries: Int, queryHeads: Int, kvHeads: Int, headDim: Int,
+        window: Int?, scale: Float, relativeProjection: MLXArray,
+        directMode: Int,
+        prod: MLXArray, ro: Int, so: Int, ogo: Int,
+        queryProducts: MLXArray, queryClip: Inkling2ScaledL2Clip,
+        relativeClip: Inkling2ScaledL2Clip,
+        keyConvolution: Module, keyProducts: MLXArray, keyInput: MLXArray, keyProjected: MLXArray?,
+        qkThreshold: Float,
+        valueConvolution: Module, valueProducts: MLXArray, valueInput: MLXArray, valueProjected: MLXArray?,
+        eps: Float,
+        logScale: Inkling2ProjectionFusion.LogScale,
+        positions: MLXArray, logFloor: Float, logAlpha: Float, tauMode: Int,
+        fallback: () -> (inputs: Inkling2AttentionInputs, packedConv: MLXArray?)
+    ) -> (output: MLXArray, convState: MLXArray?, directUsed: Bool)? {
+        guard !hasCustomPositionIds, allowsPackedPrefillKV,
+            let kernelCore = core as? Inkling2KernelAttentionCore,
+            caches[slot] is PagedLayerCache
+        else { return nil }
+        pendingFlushSlots.append(slot)
+        return kernelCore.attendPrefillDirect(
+            slot: slot, cache: caches[slot], queries: queries,
+            queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim, dtype: dtype,
+            window: window, scale: scale, relativeProjection: relativeProjection,
+            directMode: directMode, prod: prod, ro: ro, so: so, ogo: ogo,
+            queryProducts: queryProducts, queryClip: queryClip, relativeClip: relativeClip,
+            keyConvolution: keyConvolution, keyProducts: keyProducts, keyInput: keyInput,
+            keyProjected: keyProjected, qkThreshold: qkThreshold,
+            valueConvolution: valueConvolution, valueProducts: valueProducts, valueInput: valueInput,
+            valueProjected: valueProjected, eps: eps, logScale: logScale,
+            positions: positions, logFloor: logFloor, logAlpha: logAlpha, tauMode: tauMode,
+            state: self, fallback: fallback)
+    }
+
     private func hasPendingWriteFault() -> Bool {
         if let pagedCaches { return pendingFlushSlots.contains { pagedCaches[$0].qwen4HasWriteFault } }
         return gatheredCaches.map { g in pendingFlushSlots.contains { g[$0]?.qwen4HasWriteFault == true } } ?? false

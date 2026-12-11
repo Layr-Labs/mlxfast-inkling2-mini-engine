@@ -1008,6 +1008,115 @@ public enum Inkling2PagedAttention {
             outputGateApplied: prepVar.gateOffset >= 0, oProjPrepacked: doPrepack)
     }
 
+    /// Direct-to-pages prefill attention (`Direkt-Schiibe`): skips `HAS_WRITE`, reads K/V straight
+    /// from contiguous KV pages written by `prepareKVToPages`, clips `R` inline in prologue, reads
+    /// `S` & `OGATE` directly from `prod`, and when `directMode == 2` clips `Q` in-place into `prod`.
+    public struct DirectPrefillInputs {
+        public let prod: MLXArray
+        public let qy: MLXArray?
+        public let queryScale: MLXArray
+        public let relativeScale: MLXArray
+        public let positions: MLXArray
+        public let ro: Int
+        public let so: Int
+        public let ogo: Int
+        public let qThreshold: Float
+        public let rThreshold: Float
+        public let tauMode: Int
+        public let logFloor: Float
+        public let logAlpha: Float
+        public let directMode: Int
+    }
+
+    public static func attendDirectPrefill(
+        direct: DirectPrefillInputs,
+        proj: MLXArray,
+        queryHeads: Int,
+        kvHeads: Int,
+        headDim: Int,
+        storageBindings: Int,
+        storageInputs: [MLXArray],
+        tables: MLXArray,
+        writeFence: MLXArray,
+        plan: Plan,
+        stream: StreamOrDevice = .default
+    ) -> Output? {
+        let b = plan.rows.count, l = plan.queries, dtype = direct.prod.dtype
+        guard b == 1, l >= 32, l % 32 == 0, headDim == 128, kvHeads > 0, queryHeads % kvHeads == 0,
+            dtype == .bfloat16 || dtype == .float16,
+            direct.queryScale.dtype == direct.relativeScale.dtype,
+            proj.ndim == 2, proj.dim(0) == 16, proj.dim(1) > 0,
+            storageBindings == 0 || storageBindings == fewSegmentBindings
+        else { return nil }
+        let gqa = queryHeads / kvHeads
+        guard gqa <= 3,
+            plan.rows.allSatisfy({ $0.base % pageSize == 0 && $0.queryStart % pageSize == 0 })
+        else { return nil }
+        let useNax = neuralAcceleratorsAvailable && densePrefillEnabled && Inkling2PrefillOpt.prefillAttnReg8
+            && (plan.window ?? l) >= l
+            && plan.rows.allSatisfy { $0.queryStart == 0 && $0.base == 0 }
+        if neuralAcceleratorsAvailable && !useNax { return nil }
+        let pass: Pass = useNax ? .prefillDirect : .sequentialDirect
+        let qpt = useNax ? prefillQueriesPerThreadgroup : ((l >= 2 && 2 * gqa <= 8) ? 2 : 1)
+        if useNax {
+            guard l % qpt == 0, (qpt * gqa) % 16 == 0 else { return nil }
+        }
+        let hasGateLut = useNax && dtype == .bfloat16
+            && Inkling2PrefillOpt.prefillAttnOgateLut && Inkling2StageFusion.sigmoidLutEnabled
+        let dVar = DirectPrefillVariant(
+            kvHeads: kvHeads, queryHeads: queryHeads, scaleDType: direct.queryScale.dtype,
+            ro: direct.ro, so: direct.so, ogo: direct.ogo,
+            qThrBits: Inkling2ProjectionFusion.bits(direct.qThreshold),
+            rThrBits: Inkling2ProjectionFusion.bits(direct.rThreshold),
+            cepsBits: Inkling2ProjectionFusion.bits(Inkling2ProjectionFusion.clipEpsilon),
+            tauMode: direct.tauMode,
+            floorBits: Inkling2ProjectionFusion.bits(direct.logFloor),
+            alphaBits: Inkling2ProjectionFusion.bits(direct.logAlpha),
+            directMode: direct.directMode)
+        let variant = Variant(
+            dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
+            tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
+            write: false, psub: useNax ? 1 : 8, densePrefill: useNax,
+            hasGate: true, hasGateLut: hasGateLut, prefillReg8: useNax,
+            directPrefill: dVar)
+        let launch = launches.launch(
+            .init(pass: pass, variant: variant, b: b, l: l, heads: queryHeads, parts: 0)
+        ) {
+            if useNax {
+                let groups = l / qpt
+                let blocks = (qpt * gqa + 15) / 16
+                return $0.prepare(
+                    template: variant.template(pass: .prefillDirect),
+                    grid: (kvHeads * groups * blocks * 32, b, 1),
+                    threadGroup: (32, 1, 1),
+                    outputShapes: [[b, l, queryHeads * headDim], [1]],
+                    outputDTypes: [dtype, .int32])
+            } else {
+                let groups = (l + qpt - 1) / qpt
+                return $0.prepare(
+                    template: variant.template(pass: .sequentialDirect),
+                    grid: (kvHeads * groups * 256, b, 1),
+                    threadGroup: (256, 1, 1),
+                    outputShapes: [[b, l, queryHeads * headDim], [1]],
+                    outputDTypes: [dtype, .int32])
+            }
+        }
+        var args = [MLXArray]()
+        args.reserveCapacity(12 + storageInputs.count)
+        if direct.directMode == 2 {
+            args.append(direct.prod); args.append(direct.queryScale)
+        } else {
+            guard let qy = direct.qy else { return nil }
+            args.append(qy); args.append(direct.prod)
+        }
+        args.append(direct.relativeScale); args.append(direct.positions); args.append(proj)
+        args.append(contentsOf: storageInputs)
+        args.append(tables); args.append(plan.rowInfo); args.append(writeFence)
+        if hasGateLut { args.append(Inkling2StageFusion.sigmoidTable) }
+        let outputs = launch(args, stream: stream)
+        return Output(output: outputs[0], writeFence: outputs[1], outputGateApplied: true)
+    }
+
     /// Convenience form that builds the plan for this call only.
     public static func attend(
         queries: MLXArray,
@@ -1160,6 +1269,8 @@ public enum Inkling2PagedAttention {
         case mergeAfter
         case sequential
         case prefill
+        case prefillDirect
+        case sequentialDirect
     }
 
     /// Queries per prefill threadgroup (16 x GQA rows, three simdgroups at GQA 3).
@@ -1192,6 +1303,22 @@ public enum Inkling2PagedAttention {
         var prepackOProj: Bool = false
     }
 
+    struct DirectPrefillVariant: Hashable {
+        let kvHeads: Int
+        let queryHeads: Int
+        let scaleDType: DType
+        let ro: Int
+        let so: Int
+        let ogo: Int
+        let qThrBits: Int
+        let rThrBits: Int
+        let cepsBits: Int
+        let tauMode: Int
+        let floorBits: Int
+        let alphaBits: Int
+        let directMode: Int
+    }
+
     /// Everything a kernel's source and template depend on.
     struct Variant: Hashable {
         let dtype: DType
@@ -1220,6 +1347,7 @@ public enum Inkling2PagedAttention {
         var combinePrefillValueStages: Bool = false
         var u4Opt: Int = 0
         var prep: PrepVariant? = nil
+        var directPrefill: DirectPrefillVariant? = nil
 
         /// The merge pass also uses the split8 writer's sibling bounds.
         var mergeVariant: Variant {
@@ -1247,6 +1375,21 @@ public enum Inkling2PagedAttention {
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
                     ("DENSE_PREFILL", densePrefill), ("PREFILL_REG8", prefillReg8),
                 ]
+            }
+            if pass == .prefillDirect || pass == .sequentialDirect, let d = directPrefill {
+                var t: [(String, any KernelTemplateArg)] = [
+                    ("T", dtype), ("SC", d.scaleDType), ("D", headDim), ("S", pageSize),
+                    ("GQA", gqa), ("QPT", qpt), ("REL", extent), ("DREL", relativeWidth),
+                    ("KVH", d.kvHeads), ("QH", d.queryHeads),
+                    ("RO", d.ro), ("SO", d.so), ("OGO", d.ogo),
+                    ("QTHR", d.qThrBits), ("RTHR", d.rThrBits), ("CEPS", d.cepsBits),
+                    ("TAU", d.tauMode), ("FLR", d.floorBits), ("ALP", d.alphaBits),
+                ]
+                if pass == .sequentialDirect {
+                    t.append(("PTOK", partitionTokens))
+                    t.append(("BIAS", 1))
+                }
+                return t
             }
             if pass == .fusedPrep, let p = prep {
                 return [
@@ -1289,6 +1432,12 @@ public enum Inkling2PagedAttention {
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
                     + (p.prepackOProj ? "_pp" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
+            case .prefillDirect, .sequentialDirect:
+                let d = directPrefill!
+                let tag = pass == .prefillDirect ? "prefill_direct" : "seq8_direct"
+                return "inkling2_paged_\(tag)_\(dtypeName(dtype))_\(dtypeName(d.scaleDType))_d\(headDim)_g\(gqa)_q\(qpt)_"
+                    + "\(storage)_m\(d.directMode)_t\(d.tauMode)"
+                    + (hasGateLut ? "_oglut" : "_og")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
@@ -1374,6 +1523,25 @@ public enum Inkling2PagedAttention {
                                 with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)"),
                         header: Inkling2PagedAttentionMetal.header + Inkling2PagedAttentionMetal.fusedPrepHeader,
                         mutableInputs: (variant.write ? pageInputs : []) + ["counters", "work"])
+                case .prefillDirect, .sequentialDirect:
+                    let d = variant.directPrefill!
+                    let binding = storageBinding(variant.storageBindings, mapped: false)
+                    let leadInputs = d.directMode == 2 ? ["prod", "qs"] : ["qy", "prod"]
+                    let extraGate = variant.hasGateLut ? ["sigLut"] : []
+                    let body = pass == .prefillDirect
+                        ? Inkling2PagedAttentionMetal.prefillDirectSource(
+                            directMode: d.directMode, hasGateLut: variant.hasGateLut)
+                        : Inkling2PagedAttentionMetal.sequential8DirectSource(directMode: d.directMode)
+                    made = MLXFast.metalKernel(
+                        name: name,
+                        inputNames: leadInputs + ["rs", "pos", "proj"] + binding.names
+                            + ["tables", "rowinfo", "wfence"] + extraGate,
+                        outputNames: ["out", "fence"],
+                        source: body.replacingOccurrences(of: "PAGES_DECL", with: binding.declaration),
+                        header: Inkling2PagedAttentionMetal.header
+                            + (pass == .prefillDirect ? Inkling2PagedAttentionMetal.prefillHeader : ""),
+                        ensureRowContiguous: false,
+                        mutableInputs: d.directMode == 2 ? ["prod"] : [])
                 case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                     let items = pass == .splitItemsFirst || pass == .splitItems
                     let binding = storageBinding(variant.storageBindings, mapped: items)
