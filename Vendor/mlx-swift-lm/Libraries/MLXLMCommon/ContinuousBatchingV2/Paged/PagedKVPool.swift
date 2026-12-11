@@ -1095,6 +1095,11 @@ public final class PagedKVPool {
     // group's fence chain (see file header — slice updates on the slabs
     // are forbidden). Runtime K/V must match their observed native dtype.
 
+    /// Segmented, unquantized, symmetric groups only (`PagedSequenceKV.batchedPromotionEligible`).
+    func gatherSlots(group key: PagedKVGroupKey, slots: [Int32]) -> MLXArray {
+        PagedSegmentTransfers.gatherSlots(group: group(key), slots: slots)
+    }
+
     /// Scatter `slots.count` tokens into the group's slabs. `keys`/`values`
     /// are `[kvHeads, n, headDim]`; `slots[i]` is token `i`'s physical
     /// position as `page * pageSize + slot`.

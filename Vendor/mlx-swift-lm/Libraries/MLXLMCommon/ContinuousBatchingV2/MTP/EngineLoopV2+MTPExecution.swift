@@ -792,6 +792,19 @@ extension EngineLoopV2 {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    /// `DARKBLOOM_INKLING2_PL_SPEC` (default 2; 0 = off) also launches the drafter's post-verify
+    /// speculation behind a prompt-lookup verify, as after a drafter verify, so the next round
+    /// starts behind already-queued GPU work. `1`: the fused speculation; a drafter round takes
+    /// it, another lookup round adopts its context K/V (drafter numerics can differ from the
+    /// plain path: rounds may change). `2`: only the speculation that reproduces the plain
+    /// next-round draft exactly (`CBv2MTPLookupSpeculation`); a lookup round drops it.
+    static let mtpLookupSpecMode: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SPEC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.flatMap(Int.init).map { (0 ... 2).contains($0) ? $0 : 0 } ?? 2
+    }()
+    static var mtpLookupSpecEnabled: Bool { mtpLookupSpecMode > 0 }
+
     static let mtpLookupSkipDSparkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SKIP_DSPARK"]?
             .lowercased()

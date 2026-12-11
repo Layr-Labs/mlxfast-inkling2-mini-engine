@@ -482,6 +482,84 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         rollback(1)
     }
 
+    /// `DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH` (default on; 0 = off): promote every
+    /// eligible row of one storage group with one gather and one write over
+    /// all rows' slots (the same transfer kernels and bytes as the per-row
+    /// path), instead of one gather and one write per row.
+    public static let siblingPromotionBatched: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// `promoteSiblingBranch2` for a set of rows. Rows that share a segmented,
+    /// unquantized, symmetric group are copied together: all source slots are
+    /// gathered in one dispatch per segment behind the group's write fence,
+    /// then written to their destination slots; each row then rolls back 1.
+    /// Every other row takes the per-row path.
+    public static func promoteSiblingBranch2(rows: [any CBv2SequenceKV]) {
+        guard siblingPromotionBatched else {
+            for row in rows { row.promoteSiblingBranch2() }
+            return
+        }
+        var batches: [ObjectIdentifier: (pool: PagedKVPool, key: PagedKVGroupKey, rows: [PagedSequenceKV])] = [:]
+        var order: [ObjectIdentifier] = []
+        for row in rows {
+            guard let paged = row as? PagedSequenceKV, paged.batchedPromotionEligible else {
+                row.promoteSiblingBranch2()
+                continue
+            }
+            let id = ObjectIdentifier(paged.pool.group(paged.groupKey))
+            if batches[id] == nil {
+                batches[id] = (paged.pool, paged.groupKey, [])
+                order.append(id)
+            }
+            batches[id]!.rows.append(paged)
+        }
+        for id in order {
+            let batch = batches[id]!
+            if batch.rows.count == 1 {
+                batch.rows[0].promoteSiblingBranch2()
+                continue
+            }
+            var sources: [Int32] = []
+            var targets: [Int32] = []
+            sources.reserveCapacity(batch.rows.count)
+            targets.reserveCapacity(batch.rows.count)
+            for row in batch.rows {
+                let src = row.absoluteOffset - 1
+                let dst = row.absoluteOffset - 2
+                sources.append(row.physicalSlot(position: src))
+                targets.append(row.physicalSlot(position: dst))
+            }
+            let gathered = batch.pool.gatherSlots(group: batch.key, slots: sources)
+            batch.pool.writeTokens(
+                group: batch.key, slots: targets,
+                keys: gathered[0].squeezed(axis: 0), values: gathered[1].squeezed(axis: 0))
+            for row in batch.rows { row.rollback(1) }
+        }
+    }
+
+    /// Unquantized symmetric segmented row outside step-owned attention, whose
+    /// promotion source and destination are resident (gatherRange's checks).
+    var batchedPromotionEligible: Bool {
+        let srcPos = absoluteOffset - 1
+        let dstPos = absoluteOffset - 2
+        return groupKey.quantization == nil && !groupKey.isAsymmetric
+            && !pool.usesStepOwnedAttention
+            && pool.group(groupKey).segmentLayout != nil
+            && dstPos >= baseOffset && srcPos > dstPos
+            && dstPos >= oldestValidPosition
+    }
+
+    /// The pool slot (`page * pageSize + slot`) holding `position`.
+    func physicalSlot(position: Int) -> Int32 {
+        let s = pool.config.pageSize
+        let logical = position / s
+        let page = ringPages.map { table[logical % $0] } ?? table[logical]
+        return page * Int32(s) + Int32(position % s)
+    }
+
     // MARK: - Writes
 
     /// Append `keys`/`values` (`[kvHeads, n, headDim]`) at the current

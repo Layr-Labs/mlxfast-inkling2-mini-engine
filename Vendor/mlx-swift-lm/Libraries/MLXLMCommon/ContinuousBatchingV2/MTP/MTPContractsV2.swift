@@ -518,6 +518,14 @@ extension CBv2MTPPostVerifySpeculating {
     ) -> Bool { false }
 }
 
+/// Set by the engine (`DARKBLOOM_INKLING2_PL_SPEC=2`) around `speculateNextRound`
+/// behind a prompt-lookup verify: the drafter speculates only where it can
+/// reproduce the plain next-round draft exactly, and a following lookup round
+/// does not adopt that speculation's context K/V.
+public enum CBv2MTPLookupSpeculation {
+    @TaskLocal public static var exactAfterLookup = false
+}
+
 /// Optional bypass for request-stateful drafters when an external proposal
 /// (e.g. prompt lookup) supplies the round's draft tokens: records the seed
 /// feature row and staged depth without launching drafter GPU work, keeping
