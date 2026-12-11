@@ -559,6 +559,7 @@ public final class Inkling2DSparkModel: Module {
     static let prepAffQ4Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4")
     /// Use `NSG=1` (32 threads/TG) on `SK=1` `affQ4/symQ5/symQ6` DSpark GEMMs (`DARKBLOOM_INKLING2_DSPARK_GEMM_NSG1`,
     /// default on; 0-ULP, `2.17x` faster on `affQ4GemmPrepared` by eliminating `NSG=8` occupancy collapse).
+    /// The symQ5 / symQ6 single-split GEMMs use it for decode rows only (`m < 32`); the drafter's prompt pass keeps `NSG=8`.
     static let dsparkGemmNSG1: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_GEMM_NSG1")
     /// Fuse DSpark L0/L1 post-attention add-norm with affine Q4 activation packing
     /// (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4=0` restores separate add-norm + Q4 prep).
@@ -4263,7 +4264,7 @@ public final class Inkling2DSparkModel: Module {
             } else {
                 let sk: Int, nsg: Int
                 if siluMul || q.outFeatures >= 8192 || m >= 32 {
-                    sk = 1; nsg = Self.dsparkGemmNSG1 ? 1 : 8
+                    sk = 1; nsg = (Self.dsparkGemmNSG1 && m < 32) ? 1 : 8
                 } else if q.outFeatures >= 4096 {
                     sk = 2; nsg = 2
                 } else if k >= 4096 {
@@ -4308,7 +4309,7 @@ public final class Inkling2DSparkModel: Module {
             } else {
                 let sk: Int, nsg: Int
                 if siluMul || q.outFeatures >= 8192 || m >= 32 {
-                    sk = 1; nsg = Self.dsparkGemmNSG1 ? 1 : 8
+                    sk = 1; nsg = (Self.dsparkGemmNSG1 && m < 32) ? 1 : 8
                 } else if q.outFeatures >= 4096 {
                     sk = 2; nsg = 2
                 } else if k >= 4096 {
