@@ -2940,7 +2940,7 @@ enum Inkling2PagedAttentionMetal {
             threadgroup T tg_rel[PAIRS_CAP * DREL];
             threadgroup T tg_sk[PAIRS_CAP];
             alignas(16) threadgroup T tg_kn[4 * D];
-            threadgroup T tg_vn[4 * D];
+            alignas(16) threadgroup T tg_vn[4 * D];
 
             // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
             {
@@ -3211,7 +3211,40 @@ enum Inkling2PagedAttentionMetal {
                         o[ci].thread_elements()[0] *= corr;
                         o[ci].thread_elements()[1] *= corr;
                     }
-                    if (act == 1) {
+                    if constexpr (sizeof(T) == 2 && C_PER_SG == 4) {
+                        // Four lanes sharing fc.y each fetch one aligned eight-value slice.
+                        // transpose_q4 returns word fc.x/2 from each slice, in the original ci order.
+                        const int col = (c_base + (fc.x >> 1)) * 8;
+                        const size_t off = (size_t)fc.y * D + col;
+                        uint4 a = uint4(0u), bval = uint4(0u);
+                        if (act == 1) {
+                            a = *reinterpret_cast<const device uint4*>(vpage + off);
+                            bval = *reinterpret_cast<const device uint4*>(vpage + off + 8 * D);
+                        } else {
+                            const int pv0 = p * PTOK + pg_slot * S + fc.y, pv1 = pv0 + 8;
+                            if (pv0 >= base && pv0 <= q_max) {
+                                a = pv0 >= qstart
+                                    ? *reinterpret_cast<const threadgroup uint4*>(tg_vn + (pv0 - qstart) * D + col)
+                                    : *reinterpret_cast<const device uint4*>(vpage + off);
+                            }
+                            if (pv1 >= base && pv1 <= q_max) {
+                                bval = pv1 >= qstart
+                                    ? *reinterpret_cast<const threadgroup uint4*>(tg_vn + (pv1 - qstart) * D + col)
+                                    : *reinterpret_cast<const device uint4*>(vpage + off + 8 * D);
+                            }
+                        }
+                        const uint4 va = ink2::transpose_q4(a, lane), vb = ink2::transpose_q4(bval, lane);
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < C_PER_SG; ci++) {
+                            const float2 v0 = float2(as_type<vec<T, 2>>(va[ci]));
+                            const float2 v1 = float2(as_type<vec<T, 2>>(vb[ci]));
+                            ink2::frag vf0, vf1;
+                            ink2::set_frag(vf0, v0.x, v0.y);
+                            simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                            ink2::set_frag(vf1, v1.x, v1.y);
+                            simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                        }
+                    } else if (act == 1) {
                         const device T* vp0 = vpage + (size_t)fc.y * D + c_base * 8 + fc.x;
                         const device T* vp1 = vp0 + 8 * D;
                         float2 va[C_PER_SG], vb[C_PER_SG];
