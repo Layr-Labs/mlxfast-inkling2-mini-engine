@@ -440,6 +440,12 @@ public final class Inkling2DSparkModel: Module {
     private var rnnFeatWeight: MLXArray?
     private var rnnBias: MLXArray?
     private var derivedLayers: [DerivedLayerWeights] = []
+    private struct PrefixProjections {
+        let output, gateUp, down: QuantizedLinearWeights
+    }
+    private var prefixProjections: [PrefixProjections] = []
+    private static let usePrefixProjections = boolEnvDefaultOn("INK2_DSPARK_PREFIX_PROJECTIONS")
+
     private var kvCtxAllWeight: MLXArray?
     private var kvCtxAllScales: MLXArray?
     private var kvCtxAllBF16: MLXArray?
@@ -4091,6 +4097,7 @@ public final class Inkling2DSparkModel: Module {
             featureNormAll = nil; kNormCtxAll = nil
         }
         eval(toEval)
+        preparePrefixProjections()
     }
 
     /// Folds `hidden_out` into the unembedding in fp32 chunks (the reference
@@ -4674,6 +4681,86 @@ public final class Inkling2DSparkModel: Module {
         return (quantizedLinear(mid, down), sum)
     }
 
+    private func prefixPostAttention(
+        layer index: Int, attended: MLXArray, residual: MLXArray, weights: PrefixProjections
+    ) -> (MLXArray, MLXArray) {
+        let four = 0 ..< 4
+        let projected = quantizedLinear(attended[0..., four, 0...], weights.output)
+        let (hidden, sum) = addNorm(projected, residual[0..., four, 0...],
+            layers[index].postAttentionNorm.weight)
+        let mid = quantizedLinear(hidden, weights.gateUp, siluMul: true)
+        let output = quantizedLinear(mid, weights.down)
+        func extend(_ rows: MLXArray) -> MLXArray {
+            let last = rows[0..., 3 ..< 4, 0...]
+            return concatenated([rows, broadcast(last, to: [1, 4, rows.dim(2)])], axis: 1)
+        }
+        return (extend(output), extend(sum))
+    }
+
+    private func preparePrefixProjections() {
+        prefixProjections = []
+        let c = configuration
+        guard Self.usePrefixProjections, Self.fusedKernelsEnabled, dtype == .bfloat16,
+            c.blockSize == 8, c.hiddenSize == 2304, c.intermediateSize == 9216,
+            c.numHiddenLayers == 3, derivedLayers.count == 3,
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        var candidates: [PrefixProjections] = []
+        for index in 0 ..< 2 {
+            let layer = layers[index], bank = derivedLayers[index]
+            guard let outputBits = bank.o?.bits, let gateBits = bank.gateUp?.bits,
+                let downBits = bank.down?.bits, outputBits == 6, gateBits == 4, downBits == 5
+            else { return }
+            let gateUp = stacked([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 1)
+                .reshaped(2 * c.intermediateSize, c.hiddenSize)
+            guard let o = Self.quantizeWeight(layer.attention.oProj.weight, bits: outputBits),
+                let gu = Self.quantizeWeight(gateUp, bits: gateBits),
+                let dn = Self.quantizeWeight(layer.mlp.downProj.weight, bits: downBits)
+            else { return }
+            let candidate = PrefixProjections(output: o, gateUp: gu, down: dn)
+            eval([o.weight, o.scales, o.biases, gu.weight, gu.scales, gu.biases, dn.weight, dn.scales, dn.biases])
+            let attentionWidth = c.numAttentionHeads * c.headDim
+            var savings: [Double] = []
+            for seed: UInt64 in [83, 173] {
+                let input = MLXRandom.normal([1, 8, attentionWidth], key: MLXRandom.key(seed)).asType(.bfloat16)
+                let residual = MLXRandom.normal([1, 8, c.hiddenSize], key: MLXRandom.key(seed + 1)).asType(.bfloat16)
+                eval(input, residual)
+                func evaluate(_ short: Bool) -> (MLXArray, MLXArray) {
+                    if short {
+                        return prefixPostAttention(layer: index, attended: input, residual: residual, weights: candidate)
+                    }
+                    let full = projectO(layer: index, input)
+                    return forwardPostAttentionMLP(layer: index, attended: full, residual: residual)
+                }
+                let baseline = evaluate(false), reduced = evaluate(true)
+                for (original, trial) in [(baseline.0, reduced.0), (baseline.1, reduced.1)] {
+                    guard original.shape == trial.shape else { return }
+                    let a = original[0..., 0 ..< 4, 0...].asType(.float32)
+                    let b = trial[0..., 0 ..< 4, 0...].asType(.float32)
+                    let error = mean((a - b) * (a - b)).item(Float.self)
+                    let power = mean(a * a).item(Float.self)
+                    guard error.isFinite && power.isFinite && error <= 0.001 * max(power, 1e-8) else { return }
+                }
+                func elapsed(_ short: Bool) -> Double {
+                    let before = DispatchTime.now().uptimeNanoseconds
+                    let pair = evaluate(short)
+                    eval(pair.0, pair.1)
+                    return Double(DispatchTime.now().uptimeNanoseconds - before)
+                }
+                for i in 0 ..< 4 {
+                    let reducedFirst = i % 2 == 1
+                    let first = elapsed(reducedFirst), second = elapsed(!reducedFirst)
+                    savings.append(reducedFirst ? second - first : first - second)
+                }
+            }
+            savings.sort()
+            // Require a benefit in six of eight pairs and 175 microseconds at the median per layer.
+            guard savings[2] > 0 && (savings[3] + savings[4]) * 0.5 >= 175_000 else { return }
+            candidates.append(candidate)
+        }
+        prefixProjections = candidates
+    }
+
     func prepareShortlistTouch(head: Inkling2DSparkFoldedHead) {
         guard Self.slcTouch, head.certified == nil, let shortlist = head.shortlist,
             let approx = head.approxBaseHead,
@@ -4865,6 +4952,11 @@ public final class Inkling2DSparkModel: Module {
                     outputShapes: [[1, qRows, c.numAttentionHeads * c.headDim]],
                     outputDTypes: [.bfloat16])
             }[0]
+            if index < prefixProjections.count, let depth = trimActive, depth <= 3 {
+                (x, residual) = prefixPostAttention(layer: index, attended: attendedFlat,
+                    residual: residual, weights: prefixProjections[index])
+                continue
+            }
             var dsparkODep: MLXArray? = nil
             if dsparkSlcBytes > 0, index < derivedLayers.count, let w = derivedLayers[index].o?.weight {
                 dsparkODep = Inkling2BytesProjection.slcTouch(
