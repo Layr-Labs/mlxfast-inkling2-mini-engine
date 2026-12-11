@@ -1853,9 +1853,19 @@ extension Inkling2Kernels {
 
             // Preloaded 5-bit packed NVFP4 scales (zero scale loads inside the K-loop).
             // MODE 1 (K=2304): [E, N/4, 3, 32] uint32; MODE 3 (K=1152): [E, N/4, 48] uint32.
+            // MODE 6 (K=2304): MODE 2 tiles [E, N/4, 80] uint32 + a pool of MODE 1 words; it preloads
+            // the MODE 1 registers, so its K-loop is the MODE 1 loop.
             struct ink2e_sc5_regs {
                 uint sw0, sw1, sw2, baseP1072;
             };
+
+            // Six 4-bit fields (bits 4k..4k+3) to the MODE 1 5-bit positions 5k (k = 0..5).
+            __attribute__((always_inline))
+            inline uint m6_n4to5(uint m6_g) {
+                m6_g = (m6_g & 0x0000FFFFu) | ((m6_g & 0x00FF0000u) << 4);
+                m6_g = (m6_g & 0xFFFF00FFu) | ((m6_g & 0x0000FF00u) << 2);
+                return (m6_g & 0xF0FC3F0Fu) | ((m6_g & 0x0F03C0F0u) << 1);
+            }
 
             template <int MODE>
             __attribute__((always_inline))
@@ -1878,6 +1888,32 @@ extension Inkling2Kernels {
                     const uint baseCode = (r.sw0 >> 30) | ((r.sw1 >> 28) & 0xCu)
                         | ((r.sw2 >> 26) & 0x30u);
                     r.baseP1072 = (baseCode == 63u) ? 0u : (baseCode + 64u + 1072u);
+                } else if constexpr (MODE == 6) {
+                    // Lane words as MODE 2. A lane with base code 63 holds MODE 1 sw0 in word 0 and, in
+                    // word 1, the word offset from its tile to {sw1, sw2}; 0xFFFFFFFF = raw scales.
+                    const uint m6_w0 = tileBase[lane32];
+                    const uint m6_w1 = tileBase[32u + lane32];
+                    const uint m6_h16 = (tileBase[64u + (lane32 >> 1)] >> ((lane32 & 1u) << 4)) & 0xFFFFu;
+                    const uint m6_bc = (m6_h16 >> 8) & 0x3Fu;
+                    if (m6_bc != 63u) {
+                        r.sw0 = m6_n4to5(m6_w0 & 0x00FFFFFFu);
+                        r.sw1 = m6_n4to5((m6_w0 >> 24) | ((m6_w1 & 0xFFFFu) << 8));
+                        r.sw2 = m6_n4to5((m6_w1 >> 16) | ((m6_h16 & 0xFFu) << 16));
+                        r.baseP1072 = m6_bc + 64u + 1072u;
+                    } else if (m6_w1 != 0xFFFFFFFFu) {
+                        const device uint* m6_pool = tileBase + m6_w1;
+                        r.sw0 = m6_w0;
+                        r.sw1 = m6_pool[0];
+                        r.sw2 = m6_pool[1];
+                        const uint m6_code = (r.sw0 >> 30) | ((r.sw1 >> 28) & 0xCu)
+                            | ((r.sw2 >> 26) & 0x30u);
+                        r.baseP1072 = (m6_code == 63u) ? 0u : (m6_code + 64u + 1072u);
+                    } else {
+                        r.sw0 = 0u;
+                        r.sw1 = 0u;
+                        r.sw2 = 0u;
+                        r.baseP1072 = 0u;
+                    }
                 } else {
                     const uint w0 = tileBase[lane32];
                     const uint w1 = tileBase[32u + (rInTile << 2) + (sub & 3u)];
@@ -3506,7 +3542,7 @@ inline void ink2e_mxp6_dot_r1(
             const uint row = uint(2 * (valid ? i : 0) + hsel);
             const size_t r0 = size_t(expert) * uint(N) + row;
             const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
-            constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+            constexpr uint TILE_STRIDE = (MODE == 2 || MODE == 6) ? 80u : ((MODE == 1) ? 96u : 48u);
             const device uint* tileBase = sc5
                 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
             const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
@@ -3516,7 +3552,7 @@ inline void ink2e_mxp6_dot_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
                     x, ink2_list + first, nb, wBase,
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row & 3u, firstWeight);
                 #pragma unroll
@@ -3993,10 +4029,10 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         inputNames: ["x", "idx", "w", "sc5", "sc", "gs", "caps"], outputNames: ["out"],
         source: gemv2Pre(up: true) + """
 const size_t r0 = size_t(expert) * uint(N) + row;
-constexpr uint TS = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+constexpr uint TS = (MODE == 2 || MODE == 6) ? 80u : ((MODE == 1) ? 96u : 48u);
 const ink2e_sc5_regs scR = ink2e_sc5_preload<MODE>(sc5 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TS, row & 3u, uint(sub));
 int pl[1] = {pair}; float acc[1];
-ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 1, TOPK, MODE, PF1, 0, ALL_FIT, SPLIT, false, false, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(x, pl, 1, w + r0 * ink2_row_stride<1, K>(), sc + r0 * ink2_scale_stride<1, K>(), scR, sub, acc, 1);
+ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 1, TOPK, (MODE == 6 ? 1 : MODE), PF1, 0, ALL_FIT, SPLIT, false, false, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(x, pl, 1, w + r0 * ink2_row_stride<1, K>(), sc + r0 * ink2_scale_stride<1, K>(), scR, sub, acc, 1);
 """ + gemv2Epi(up: true, nvfp4: true), header: expertsGemvHeader)
 
     private static let downGemv2Sc5Kernel = rowLimitedKernel(
@@ -4481,7 +4517,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             return Inkling2NVFP4Scales5.lookup(sc, format: bank.format, k: k)
         }
         func launchGemv2Packed(_ xIn: MLXArray, _ bank: Inkling2ExpertWeights, ps: Inkling2NVFP4Scales5Bank, up: Bool) -> MLXArray {
-            let isMx = ps.mode >= 4, tg = expertGemv2Sc5Threads
+            let isMx = ps.isMX, tg = expertGemv2Sc5Threads
             let n = up ? gateUp.outputs : hidden, k = up ? hidden : intermediate, outCols = up ? intermediate : hidden
             let p6 = (isMx && expertMxPair6MaxB >= 1 && (up || expertMxPair6Down)) ? Inkling2MX8Pair6.lookup(bank.weight) : nil
             let wtEntry = !isMx ? Inkling2ExpertWeightTiles.lookupEntry(bank.weight) : nil
@@ -4662,7 +4698,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             }
             let activated: MLXArray
             if let ps = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true) {
-                let isMx = ps.mode >= 4
+                let isMx = ps.isMX
                 let wtEntry = !isMx && Inkling2ExpertWeightTiles.upEnabled
                     ? Inkling2ExpertWeightTiles.lookupEntry(gateUp.weight) : nil
                 let weight = wtEntry?.packed ?? gateUp.weight
@@ -4746,7 +4782,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
             }
             if let ps = packedScaleBank(down, n: hidden, k: intermediate, needGru1: false) {
-                let isMx = ps.mode >= 4
+                let isMx = ps.isMX
                 let wtEntry = !isMx && (Inkling2ExpertWeightTiles.downEnabled || Inkling2ExpertWeightTiles.bitrevMode >= 1)
                     ? Inkling2ExpertWeightTiles.lookupEntry(down.weight) : nil
                 let weight = wtEntry?.packed ?? down.weight
