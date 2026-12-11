@@ -4646,7 +4646,7 @@ public final class Inkling2DSparkModel: Module {
             if dsparkSlcBytes > 0,
                 let touch = Inkling2BytesProjection.slcTouch(
                     gateUp.weight, byteCount: dsparkSlcBytes, orderDep: attended,
-                    tgsOverride: 16, strideOverride: 8)
+                    tgsOverride: 32, strideOverride: 8)
             {
                 p0 = depends(input: p0, dependencies: [touch])
             }
@@ -4663,7 +4663,7 @@ public final class Inkling2DSparkModel: Module {
         if dsparkSlcBytes > 0 {
             slcDep = Inkling2BytesProjection.slcTouch(
                 gateUp.weight, byteCount: dsparkSlcBytes, orderDep: attended,
-                tgsOverride: 16, strideOverride: 8)
+                tgsOverride: 32, strideOverride: 8)
         } else {
             slcDep =
                 index == 2 && gateUp.fastKind == 4 && canTouch(attended, rows: 2)
@@ -4869,7 +4869,7 @@ public final class Inkling2DSparkModel: Module {
             if dsparkSlcBytes > 0, index < derivedLayers.count, let w = derivedLayers[index].o?.weight {
                 dsparkODep = Inkling2BytesProjection.slcTouch(
                     w, byteCount: dsparkSlcBytes, orderDep: part[0],
-                    tgsOverride: 16, strideOverride: 8)
+                    tgsOverride: 32, strideOverride: 8)
             }
             let attended = projectO(layer: index, attendedFlat, slcDep: dsparkODep)
             let resCur = isTrim ? residual[0..., 1 ... qRows, 0...] : residual
