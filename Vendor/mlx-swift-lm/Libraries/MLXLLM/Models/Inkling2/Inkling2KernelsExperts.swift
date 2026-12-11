@@ -781,7 +781,7 @@ extension Inkling2Kernels {
     }
     private static let expertPairDecodeEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_PAIR_DECODE"]
-            .map { $0 == "1" } ?? true
+            .map { $0 == "1" } ?? false
 
     /// Helpers of the version-2 one-row kernels. Each lane runs split-K chain
     /// `ks` (superblocks ks, ks + SK, ...) of R weight rows at once: one wide
