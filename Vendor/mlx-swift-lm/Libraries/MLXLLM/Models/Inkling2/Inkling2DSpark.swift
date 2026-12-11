@@ -568,8 +568,7 @@ public final class Inkling2DSparkModel: Module {
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
-    private static let slcTouchQKV =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV"] == "1"
+    private static let slcTouchQKV = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV")
     /// Fuse `addNorm` + `prepareAffQ4InputKernel` on `M=8` layers (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP`, default ON).
     static let fuseAddNormPrepEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP")
 
@@ -4672,6 +4671,13 @@ public final class Inkling2DSparkModel: Module {
         }
         let mid = quantizedLinear(h, gateUp, siluMul: true, slcDep: slcDep)
         return (quantizedLinear(mid, down), sum)
+    }
+
+    /// Pre-builds the Q3 shortlist SLC-touch PSO (first used by the first speculated round).
+    func prewarmShortlistTouch() {
+        guard let prepared = shortlistTouchWeights else { return }
+        let dep = MLXArray.zeros([1, 2, 2304], dtype: .bfloat16)
+        eval(Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: dep))
     }
 
     func prepareShortlistTouch(head: Inkling2DSparkFoldedHead) {

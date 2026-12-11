@@ -44,11 +44,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         else { return 3 }
         return max(0, min(v, 3))
     }()
-    /// SIMT Stage-1 simdgroups/TG (`DARKBLOOM_INKLING2_CERT_S1_SG=1|2|4|8`, default `4` for `USE_SIMT`; 0-ULP).
+    /// SIMT Stage-1 simdgroups/TG (`DARKBLOOM_INKLING2_CERT_S1_SG=1|2|4|8`, default `2` for `USE_SIMT`; 0-ULP).
     static let naxS1SimtSG: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_S1_SG"],
             let v = Int(raw), v == 1 || v == 2 || v == 4 || v == 8
-        else { return 4 }
+        else { return 2 }
         return v
     }()
     /// Coalesced 32-lane Stage-1 epilogue (`DARKBLOOM_INKLING2_CERT_S1_COAL=0|1`, default `1` for `USE_SIMT`; 0-ULP).
@@ -2997,9 +2997,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             let p = buf.bindMemory(to: UInt64.self)
             return (0 ..< 256).map { String(format: "0x%016llxull", p[$0]) }.joined(separator: ",")
         }
-        let s4x = (0 ..< 16).map { m in
-            "{\((0..<4).map { ((m >> $0) & 1) != 0 ? "0x8000u" : "0" }.joined(separator: ","))}"
-        }.joined(separator: ",")
         return """
 #include <metal_tensor>
 #include <metal_cooperative_tensor>
@@ -3012,15 +3009,14 @@ using namespace metal; using namespace mpp::tensor_ops;
 #define A64(p) reinterpret_cast<device atomic_ulong*>(p)
 #define SXX simd_shuffle_xor
 static constant ulong INK2_4D_LUT[256] = { \(lutEntries) };
-static constant ushort4 INK2_S4X[16] = { \(s4x) };
 IA float ink2_rsgn(uint k) { return (((k*2654435761u)^(k>>3u))&1u)?-1.0f:1.0f; }
 IA float4 ink2_rsgn4(uint k) { return float4(ink2_rsgn(k),ink2_rsgn(k+1u),ink2_rsgn(k+2u),ink2_rsgn(k+3u)); }
 IA void ink2_u4d(uint W, uint S, thread half4& h0, thread half4& h1, thread half4& h2, thread half4& h3) {
-uchar4 ib=as_type<uchar4>(W);
-h0=as_type<half4>(as_type<ushort4>(INK2_4D_LUT[ib.x])^INK2_S4X[S&15u]);
-h1=as_type<half4>(as_type<ushort4>(INK2_4D_LUT[ib.y])^INK2_S4X[(S>>4u)&15u]);
-h2=as_type<half4>(as_type<ushort4>(INK2_4D_LUT[ib.z])^INK2_S4X[(S>>8u)&15u]);
-h3=as_type<half4>(as_type<ushort4>(INK2_4D_LUT[ib.w])^INK2_S4X[(S>>12u)&15u]);
+uchar4 ib=as_type<uchar4>(W); uint s=S&0xFFFFu;
+h0=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.x])^uint2(((s&3u)*0x40008000u)&0x80008000u,((s>>2u)*0x40008000u)&0x80008000u));
+h1=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.y])^uint2(((s>>4u)*0x40008000u)&0x80008000u,((s>>6u)*0x40008000u)&0x80008000u));
+h2=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.z])^uint2(((s>>8u)*0x40008000u)&0x80008000u,((s>>10u)*0x40008000u)&0x80008000u));
+h3=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.w])^uint2(((s>>12u)*0x40008000u)&0x80008000u,((s>>14u)*0x40008000u)&0x80008000u));
 }
 IA void ink2_fwht256(thread float (&v)[8], uint lane) {
 #define IBF(a,b) { float t=(a); (a)=t+(b); (b)=t-(b); }
@@ -3129,8 +3125,12 @@ IA void ink2_nax_s1_simt_kloop(
         if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
         uint gb=g*16u+k0;
         #define S1S(W,S,OFF) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
+            float4 f0=float4(h0),f1=float4(h1),f2=float4(h2),f3=float4(h3); \
             for (int r=0;r<ACTIVE_R;++r) { float4 xv=float4(x4[size_t(r)*(uint(K)>>2u)+gb+(OFF)]); \
-                acc[0][r]+=dot(float4(h0),xv); acc[1][r]+=dot(float4(h1),xv); acc[2][r]+=dot(float4(h2),xv); acc[3][r]+=dot(float4(h3),xv); } }
+                acc[0][r]=fma(f0.x,xv.x,fma(f0.y,xv.y,fma(f0.z,xv.z,fma(f0.w,xv.w,acc[0][r])))); \
+                acc[1][r]=fma(f1.x,xv.x,fma(f1.y,xv.y,fma(f1.z,xv.z,fma(f1.w,xv.w,acc[1][r])))); \
+                acc[2][r]=fma(f2.x,xv.x,fma(f2.y,xv.y,fma(f2.z,xv.z,fma(f2.w,xv.w,acc[2][r])))); \
+                acc[3][r]=fma(f3.x,xv.x,fma(f3.y,xv.y,fma(f3.z,xv.z,fma(f3.w,xv.w,acc[3][r])))); } }
         S1S(idx4.x,sgn2.x,0u); S1S(idx4.y,sgn2.x>>16u,4u); S1S(idx4.z,sgn2.y,8u); S1S(idx4.w,sgn2.y>>16u,12u);
         #undef S1S
         if (g+1u<nblk) { idx4=ni; sgn2=ns; }
@@ -3190,7 +3190,7 @@ for (uint b=0u;b<nb256;++b) {
         float4 af=fabs(vf)*inv; uint bc=0u; float bs=-INFINITY;
         if (sc>0.0f) for (uint ci=0u;ci<256u;++ci) { float s4=dot(af,float4(tgLut[ci]))-tgN2[ci]; if (s4>bs) { bs=s4; bc=ci; } }
         tgI[rLoc][lane*2u+p]=uchar(bc); tgS[rLoc][lane*2u+p]=sb;
-        float4 qf=float4(as_type<half4>(as_type<ushort4>(tgLut[bc])^INK2_S4X[sb]))*sc, df=vf-qf;
+        float4 qf=float4(as_type<half4>(as_type<uint2>(tgLut[bc])^uint2(((uint(sb)&3u)*0x40008000u)&0x80008000u,((uint(sb)>>2u)*0x40008000u)&0x80008000u)))*sc, df=vf-qf;
         r2+=dot(df,df); q2+=dot(qf,qf); w2+=dot(vf,vf);
       }
       r2=ink2_sum8(r2); q2=ink2_sum8(q2); w2=ink2_sum8(w2);
@@ -3382,10 +3382,11 @@ if constexpr (USE_SIMT) {
     uint4 idx4=rw[lane]; uint2 sgn2=((const device uint2*)(rw+32u))[lane];
     for (uint g=0u;g<nblk;++g) {
       uint4 ni; uint2 ns; if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
-      auto u4d=[&](uint W, uint S, ushort B) { half4 h0,h1,h2,h3; ink2_u4d(W,S,h0,h1,h2,h3);
-        wCT[B+0]=h0.x; wCT[B+1]=h0.y; wCT[B+2]=h0.z; wCT[B+3]=h0.w; wCT[B+4]=h1.x; wCT[B+5]=h1.y; wCT[B+6]=h1.z; wCT[B+7]=h1.w;
-        wCT[B+8]=h2.x; wCT[B+9]=h2.y; wCT[B+10]=h2.z; wCT[B+11]=h2.w; wCT[B+12]=h3.x; wCT[B+13]=h3.y; wCT[B+14]=h3.z; wCT[B+15]=h3.w; };
-      u4d(idx4.x,sgn2.x,0); u4d(idx4.y,sgn2.x>>16u,16); u4d(idx4.z,sgn2.y,32); u4d(idx4.w,sgn2.y>>16u,48);
+      #define U4D_CT(W,S,B) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
+        wCT[(B)+0]=h0.x; wCT[(B)+1]=h0.y; wCT[(B)+2]=h0.z; wCT[(B)+3]=h0.w; wCT[(B)+4]=h1.x; wCT[(B)+5]=h1.y; wCT[(B)+6]=h1.z; wCT[(B)+7]=h1.w; \
+        wCT[(B)+8]=h2.x; wCT[(B)+9]=h2.y; wCT[(B)+10]=h2.z; wCT[(B)+11]=h2.w; wCT[(B)+12]=h3.x; wCT[(B)+13]=h3.y; wCT[(B)+14]=h3.z; wCT[(B)+15]=h3.w; }
+      U4D_CT(idx4.x,sgn2.x,0); U4D_CT(idx4.y,sgn2.x>>16u,16); U4D_CT(idx4.z,sgn2.y,32); U4D_CT(idx4.w,sgn2.y>>16u,48);
+      #undef U4D_CT
       auto sX=tX.slice<64,8>(int(g*64u),0); op.run(sX,wCT,cT);
       if (g+1u<nblk) { idx4=ni; sgn2=ns; }
     }
