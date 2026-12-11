@@ -471,6 +471,8 @@ public final class Inkling2DSparkModel: Module {
         let kvContext: QuantizedLinearWeights?
     }
 
+    private var groupedMaskEnabled = false
+
     // MARK: Environment switches (A/B knobs)
 
     private static func parseBitsEnv(_ name: String, allowed: [Int], default fallback: Int) -> Int {
@@ -1932,6 +1934,7 @@ public final class Inkling2DSparkModel: Module {
         source: """
         constexpr uint HALF = uint(HD / 2);
         const uint B = uint(q_shape[0]), BLOCK = uint(kv_shape[1]);
+        const uint outputBlock = GROUP_MASK ? 8u : BLOCK;
         const uint tg = threadgroup_position_in_grid.x, i = thread_index_in_threadgroup;
         bool isQ;
         uint b, tok, outHead;
@@ -1951,11 +1954,12 @@ public final class Inkling2DSparkModel: Module {
             } else {
                 const uint kvTg = tg - qTotal, kvH2 = uint(2 * KVH);
                 const uint head = kvTg % kvH2, bt = kvTg / kvH2;
-                tok = bt % BLOCK;
-                b = bt / BLOCK;
-                const size_t inBase = ((size_t(b) * BLOCK + tok) * TOTAL_H + uint(QH) + head) * uint(HD);
+                tok = bt % outputBlock;
+                b = bt / outputBlock;
+                const uint sourceToken = GROUP_MASK ? (tok < 3u ? tok : (tok < 5u ? 3u : 4u)) : tok;
+                const size_t inBase = ((size_t(b) * BLOCK + sourceToken) * TOTAL_H + uint(QH) + head) * uint(HD);
                 if (head >= uint(KVH)) {
-                    const size_t oBase = ((size_t(b) * uint(KVH) + (head - uint(KVH))) * BLOCK + tok) * uint(HD);
+                    const size_t oBase = ((size_t(b) * uint(KVH) + (head - uint(KVH))) * outputBlock + tok) * uint(HD);
                     vOut[oBase + i] = q[inBase + i];
                     vOut[oBase + i + HALF] = q[inBase + i + HALF];
                     return;
@@ -1978,11 +1982,12 @@ public final class Inkling2DSparkModel: Module {
             } else {
                 const uint kvTg = tg - qTotal, kvH2 = uint(2 * KVH);
                 const uint head = kvTg % kvH2, bt = kvTg / kvH2;
-                tok = bt % BLOCK;
-                b = bt / BLOCK;
-                const size_t inBase = (size_t(bt) * kvH2 + head) * uint(HD);
+                tok = bt % outputBlock;
+                b = bt / outputBlock;
+                const uint sourceToken = GROUP_MASK ? (tok < 3u ? tok : (tok < 5u ? 3u : 4u)) : tok;
+                const size_t inBase = ((size_t(b) * BLOCK + sourceToken) * kvH2 + head) * uint(HD);
                 if (head >= uint(KVH)) {
-                    const size_t oBase = ((size_t(b) * uint(KVH) + (head - uint(KVH))) * BLOCK + tok) * uint(HD);
+                    const size_t oBase = ((size_t(b) * uint(KVH) + (head - uint(KVH))) * outputBlock + tok) * uint(HD);
                     vOut[oBase + i] = kv[inBase + i];
                     vOut[oBase + i + HALF] = kv[inBase + i + HALF];
                     return;
@@ -2003,7 +2008,11 @@ public final class Inkling2DSparkModel: Module {
         const device bfloat16_t* nw = isQ ? qNorm : kNorm;
         const float n1 = float(static_cast<bfloat16_t>(x1 * invRms * float(nw[i])));
         const float n2 = float(static_cast<bfloat16_t>(x2 * invRms * float(nw[i + HALF])));
-        const float theta = float(positions[b] + (isQ ? Q_OFFSET : 0) + int(tok)) / freqs[i];
+        const uint offset = tok + (isQ ? uint(Q_OFFSET) : 0u);
+        // Queries represent positions 0,1,2,3,6. The eight key slots carry masses 1,1,1,2,3.
+        const uint position = !GROUP_MASK ? offset :
+            (isQ ? (offset == 4u ? 6u : offset) : (offset < 3u ? offset : (offset < 5u ? 3u : 6u)));
+        const float theta = float(positions[b] + int(position)) / freqs[i];
         const float c = metal::fast::cos(theta), s = metal::fast::sin(theta);
         const bfloat16_t r1 = static_cast<bfloat16_t>(n1 * c - n2 * s);
         const bfloat16_t r2 = static_cast<bfloat16_t>(n1 * s + n2 * c);
@@ -2012,7 +2021,7 @@ public final class Inkling2DSparkModel: Module {
             qOut[oBase + i] = r1;
             qOut[oBase + i + HALF] = r2;
         } else {
-            const size_t oBase = ((size_t(b) * uint(KVH) + outHead) * BLOCK + tok) * uint(HD);
+            const size_t oBase = ((size_t(b) * uint(KVH) + outHead) * outputBlock + tok) * uint(HD);
             kOut[oBase + i] = r1;
             kOut[oBase + i + HALF] = r2;
         }
@@ -4091,6 +4100,55 @@ public final class Inkling2DSparkModel: Module {
             featureNormAll = nil; kNormCtxAll = nil
         }
         eval(toEval)
+        calibrateGroupedMask()
+    }
+
+    private func calibrateGroupedMask() {
+        groupedMaskEnabled = false
+        let c = configuration
+        guard Self.boolEnvDefaultOn("INKLING2_DSPARK_GROUPED_MASK"),
+            canUseFusedContiguousSDPA, Self.lastLayerTrimEnabled,
+            c.hiddenSize == 2304, c.blockSize == 8, c.headDim == 128,
+            derivedLayers.count == layers.count, !derivedLayers.isEmpty,
+            derivedLayers.allSatisfy({ $0.qkv != nil && $0.q == nil }),
+            layers.allSatisfy({ $0.attention.qNorm.weight.dtype == .bfloat16 && $0.attention.kNorm.weight.dtype == .bfloat16 })
+        else { return }
+
+        for length in [256, 768] {
+            let anchor = MLXRandom.normal([1, c.hiddenSize], key: MLXRandom.key(UInt64(length))).asType(.bfloat16)
+            let shape = [1, c.numKeyValueHeads, length, c.headDim]
+            let buffers = layers.indices.map { i in
+                let seed = UInt64(4 * length + 2 * i)
+                let keys = MLXRandom.normal(shape, key: MLXRandom.key(seed)).asType(.bfloat16)
+                let values = MLXRandom.normal(shape, key: MLXRandom.key(seed + 1)).asType(.bfloat16)
+                return (keys: keys, values: values, startSlot: 0, ctxLen: length)
+            }
+            eval([anchor] + buffers.flatMap { [$0.keys, $0.values] })
+            func forward(_ grouped: Bool) -> MLXArray {
+                blockHiddenContiguous(anchor: anchor, position: length, contexts: buffers,
+                    activeDepth: 2, groupedMaskOverride: grouped)
+            }
+            for grouped in [false, true] {
+                let out = forward(grouped)
+                guard out.shape == [1, 2, c.hiddenSize],
+                    mean(out.asType(.float32) * out.asType(.float32)).item(Float.self).isFinite
+                else { return }
+            }
+            func elapsed(_ grouped: Bool) -> Double {
+                let start = DispatchTime.now().uptimeNanoseconds
+                eval(forward(grouped))
+                return Double(DispatchTime.now().uptimeNanoseconds - start)
+            }
+            var savings: [Double] = []
+            for i in 0 ..< 8 {
+                let groupedFirst = i % 2 == 1
+                let first = elapsed(groupedFirst), second = elapsed(!groupedFirst)
+                savings.append(groupedFirst ? second - first : first - second)
+            }
+            savings.sort()
+            guard savings[1] > 0, savings[2] >= 300_000, (savings[3] + savings[4]) * 0.5 >= 400_000 else { return }
+        }
+        groupedMaskEnabled = true
     }
 
     /// Folds `hidden_out` into the unembedding in fp32 chunks (the reference
@@ -4537,7 +4595,7 @@ public final class Inkling2DSparkModel: Module {
     private func projectQKV(
         layer index: Int, _ hFull: MLXArray, hTrim: MLXArray? = nil, qRowsOverride: Int? = nil,
         qOffset: Int = 0, positions: [Int], offsets: MLXArray, useDeviceOffsets: Bool = false,
-        slcDep: MLXArray? = nil
+        slcDep: MLXArray? = nil, groupedMask: Bool = false
     ) -> (q: MLXArray, k: MLXArray, v: MLXArray) {
         let c = configuration
         let attention = layers[index].attention
@@ -4549,23 +4607,25 @@ public final class Inkling2DSparkModel: Module {
             && attention.kNorm.weight.dtype == .bfloat16 && c.headDim % 64 == 0 && c.headDim <= 256
         func launchFused(_ qIn: MLXArray, _ kvIn: MLXArray, split: Bool) -> (MLXArray, MLXArray, MLXArray) {
             let half = c.headDim / 2, eb = Int(eps.bitPattern)
-            let totalTGs = batch * (qRows * c.numAttentionHeads + block * 2 * c.numKeyValueHeads)
+            let outputBlock = groupedMask ? 8 : block
+            let totalTGs = batch * (qRows * c.numAttentionHeads + outputBlock * 2 * c.numKeyValueHeads)
             let out = Self.runCached(
                 5, (batch << 12) | (qRows << 6) | block,
                 (c.numAttentionHeads << 12) | (c.numKeyValueHeads << 6) | (split ? 1 : 0),
-                (c.headDim << 8) | qOffset, eb,
+                (c.headDim << 8) | qOffset | (groupedMask ? 128 : 0), eb,
                 [qIn, kvIn, attention.qNorm.weight, attention.kNorm.weight, ropeFrequencies!, offsets]
             ) {
                 Self.qkvNormRoPEKernel.prepare(
                     template: [
                         ("QH", c.numAttentionHeads), ("KVH", c.numKeyValueHeads), ("HD", c.headDim),
                         ("Q_ROWS", qRows), ("SPLIT", split), ("Q_OFFSET", qOffset), ("EPS_BITS", eb),
+                        ("GROUP_MASK", groupedMask),
                     ],
                     grid: (totalTGs * half, 1, 1), threadGroup: (half, 1, 1),
                     outputShapes: [
                         [batch, c.numAttentionHeads, qRows, c.headDim],
-                        [batch, c.numKeyValueHeads, block, c.headDim],
-                        [batch, c.numKeyValueHeads, block, c.headDim],
+                        [batch, c.numKeyValueHeads, outputBlock, c.headDim],
+                        [batch, c.numKeyValueHeads, outputBlock, c.headDim],
                     ],
                     outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
             }
@@ -4780,7 +4840,8 @@ public final class Inkling2DSparkModel: Module {
         contexts: [(keys: MLXArray, values: MLXArray, startSlot: Int, ctxLen: Int)],
         activeDepth: Int? = nil, devicePositions: MLXArray? = nil,
         contextMetas: [MLXArray]? = nil,
-        preInit: (h: MLXArray, residual: MLXArray)? = nil
+        preInit: (h: MLXArray, residual: MLXArray)? = nil,
+        groupedMaskOverride: Bool? = nil
     ) -> MLXArray {
         let c = configuration
         let block = c.blockSize
@@ -4803,7 +4864,14 @@ public final class Inkling2DSparkModel: Module {
             Self.lastLayerTrimEnabled
             ? activeDepth.flatMap { ($0 >= 1 && $0 < block - 1) ? $0 : nil } : nil
         let gqa = c.numAttentionHeads / c.numKeyValueHeads
+        let useGroupedMask = (groupedMaskOverride ?? groupedMaskEnabled)
+            && (1 ... 3).contains(trimActive ?? 0)
         var (h, residual) = preInit ?? initBlockNorm(anchors: anchor)
+        if useGroupedMask {
+            // Seven input masks are identical before the first attention projection.
+            h = h[0..., 0 ..< 5, 0...]
+            residual = residual[0..., 0 ..< 5, 0...]
+        }
         var x = residual
         let offsets = devicePositions?.reshaped(1).asType(.int32) ?? MLXArray([Int32(position)])
         let dsparkSlcBytes = Inkling2BytesProjection.slcDsparkMB * 1024 * 1024
@@ -4813,7 +4881,7 @@ public final class Inkling2DSparkModel: Module {
             let ctx = contexts[index]
             let meta = contextMetas?[index] ?? MLXArray([Int32(ctx.startSlot), Int32(ctx.ctxLen)])
             let isTrim = index == layers.count - 1 && trimActive != nil
-            let qRows = isTrim ? trimActive! : block
+            let qRows = isTrim ? trimActive! : h.dim(1)
             let useMMA = !isTrim || qRows >= 2
             let sk = useMMA
                 ? (ctx.ctxLen >= (isTrim ? 256 : 384) ? 16 : (ctx.ctxLen >= 128 ? 8 : 4))
@@ -4822,7 +4890,7 @@ public final class Inkling2DSparkModel: Module {
                 layer: index, h, hTrim: isTrim ? h[0..., 1 ... qRows, 0...] : nil,
                 qRowsOverride: isTrim ? qRows : nil,
                 qOffset: isTrim ? 1 : 0, positions: [position], offsets: offsets,
-                useDeviceOffsets: devicePositions != nil, slcDep: slcDep)
+                useDeviceOffsets: devicePositions != nil, slcDep: slcDep, groupedMask: useGroupedMask)
             let directKV = Self.sdpaDirectKVEnabled
             let separateProbabilities =
                 useMMA && directKV && gqa == 3 && Self.sdpaSeparateProbabilitiesEnabled
