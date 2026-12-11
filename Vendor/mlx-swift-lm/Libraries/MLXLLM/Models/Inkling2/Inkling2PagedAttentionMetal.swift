@@ -2942,7 +2942,7 @@ enum Inkling2PagedAttentionMetal {
             threadgroup T tg_rel[PAIRS_CAP * DREL];
             threadgroup T tg_sk[PAIRS_CAP];
             alignas(16) threadgroup T tg_kn[4 * D];
-            threadgroup T tg_vn[4 * D];
+            alignas(16) threadgroup T tg_vn[4 * D];
 
             // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
             {
@@ -3051,7 +3051,126 @@ enum Inkling2PagedAttentionMetal {
                         }
                     }
                 }
-                if ((int)sg < pairs) {
+                // U4_OPT bit 2: in a threadgroup that runs K/V jobs, the query jobs run on the simdgroups with no
+                // K/V job (at most two each; both jobs' loads issue before either job's reductions). Each job's
+                // arithmetic is the record's; only the simdgroup that runs it changes.
+                const bool qjob_free = ((U4_OPT & 4) != 0) && need_kv && i1 < 3 && pairs <= 4 * (3 - i1);
+                if (qjob_free) {
+                    const int nfree = 2 * (3 - i1);
+                    const bool sg_free = (int)(sg & 3u) > i1;
+                    const int fidx = ((int)(sg & 3u) - (i1 + 1)) + ((sg >= 4u) ? (3 - i1) : 0);
+                    const int jA = sg_free ? fidx : pairs;
+                    const int jB = sg_free ? fidx + nfree : pairs;
+                    if (jA < pairs) {
+                        const bool hasB = jB < pairs;
+                        const int jBc = hasB ? jB : jA;
+                        const int tA = i0 + (QPT > 1 ? (jA / GQA) : 0);
+                        const int hA = kvh * GQA + (QPT > 1 ? (jA % GQA) : jA);
+                        const int tB = i0 + (QPT > 1 ? (jBc / GQA) : 0);
+                        const int hB = kvh * GQA + (QPT > 1 ? (jBc % GQA) : jBc);
+                        const bool liveA = (b * L + tA) < live_cap;
+                        const bool liveB = (b * L + tB) < live_cap;
+                        const device T* prA = prod + size_t(b * L + tA) * NTOT;
+                        const device T* prB = prod + size_t(b * L + tB) * NTOT;
+                        const device T* pqA = prA + QO + hA * D;
+                        const device T* pqB = prB + QO + hB * D;
+                        const auto pqsA = qs + hA * D;
+                        const auto pqsB = qs + hB * D;
+                        float qvA[DPL], qvB[DPL];
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < DPL; i++) {
+                            const int d = (int)lane + 32 * i;
+                            qvA[i] = float(pqA[d]) * float(pqsA[d]);
+                            qvB[i] = float(pqB[d]) * float(pqsB[d]);
+                        }
+                        const float rvA = ((int)lane < DREL) ? float(prA[RO + hA * DREL + lane]) * float(rsc[hA * DREL + lane]) : 0.0f;
+                        const float rvB = ((int)lane < DREL) ? float(prB[RO + hB * DREL + lane]) * float(rsc[hB * DREL + lane]) : 0.0f;
+                        const T skA = prA[SO + hA];
+                        const T skB = prB[SO + hB];
+                        {
+                            threadgroup T* q_tg = tg_q + jA * D;
+                            threadgroup T* rel_tg = tg_rel + jA * DREL;
+                            if (!liveA) {
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < DPL; i++) q_tg[(int)lane + 32 * i] = T(0);
+                                if ((int)lane < DREL) rel_tg[lane] = T(0);
+                                if (lane == 0) tg_sk[jA] = T(0);
+                            } else {
+                                float tau = 1.0f;
+                                if constexpr (FULL) {
+                                    const int t_pos = (sib && tA == 2) ? 1 : tA;
+                                    const float ratio = (float(qstart + t_pos) + 1.0f) / prm[3];
+                                    tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
+                                }
+                                float ss = 0.0f;
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < DPL; i++) ss = fma(qvA[i], qvA[i], ss);
+                                ss = simd_shuffle(ink2::prep_simd_total(ss), 0);
+                                const float fq = min(prm[0] / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < DPL; i++) {
+                                    const int d = (int)lane + 32 * i;
+                                    const float c = RR ? float(static_cast<T>(qvA[i] * fq)) : qvA[i] * fq;
+                                    q_tg[d] = static_cast<T>(c * tau);
+                                }
+                                float rss = rvA * rvA;
+                                rss += simd_shuffle_down(rss, 8);
+                                rss += simd_shuffle_down(rss, 4);
+                                rss += simd_shuffle_down(rss, 2);
+                                rss += simd_shuffle_down(rss, 1);
+                                rss = simd_shuffle(rss, 0);
+                                const float fr = min(prm[1] / (metal::precise::sqrt(rss) + 1e-6f), 1.0f);
+                                if ((int)lane < DREL) {
+                                    const float c = RR ? float(static_cast<T>(rvA * fr)) : rvA * fr;
+                                    rel_tg[lane] = static_cast<T>(c * tau);
+                                }
+                                if (lane == 0) tg_sk[jA] = skA;
+                            }
+                        }
+                        if (hasB) {
+                            {
+                                threadgroup T* q_tg = tg_q + jB * D;
+                                threadgroup T* rel_tg = tg_rel + jB * DREL;
+                                if (!liveB) {
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int i = 0; i < DPL; i++) q_tg[(int)lane + 32 * i] = T(0);
+                                    if ((int)lane < DREL) rel_tg[lane] = T(0);
+                                    if (lane == 0) tg_sk[jB] = T(0);
+                                } else {
+                                    float tau = 1.0f;
+                                    if constexpr (FULL) {
+                                        const int t_pos = (sib && tB == 2) ? 1 : tB;
+                                        const float ratio = (float(qstart + t_pos) + 1.0f) / prm[3];
+                                        tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
+                                    }
+                                    float ss = 0.0f;
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int i = 0; i < DPL; i++) ss = fma(qvB[i], qvB[i], ss);
+                                    ss = simd_shuffle(ink2::prep_simd_total(ss), 0);
+                                    const float fq = min(prm[0] / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int i = 0; i < DPL; i++) {
+                                        const int d = (int)lane + 32 * i;
+                                        const float c = RR ? float(static_cast<T>(qvB[i] * fq)) : qvB[i] * fq;
+                                        q_tg[d] = static_cast<T>(c * tau);
+                                    }
+                                    float rss = rvB * rvB;
+                                    rss += simd_shuffle_down(rss, 8);
+                                    rss += simd_shuffle_down(rss, 4);
+                                    rss += simd_shuffle_down(rss, 2);
+                                    rss += simd_shuffle_down(rss, 1);
+                                    rss = simd_shuffle(rss, 0);
+                                    const float fr = min(prm[1] / (metal::precise::sqrt(rss) + 1e-6f), 1.0f);
+                                    if ((int)lane < DREL) {
+                                        const float c = RR ? float(static_cast<T>(rvB * fr)) : rvB * fr;
+                                        rel_tg[lane] = static_cast<T>(c * tau);
+                                    }
+                                    if (lane == 0) tg_sk[jB] = skB;
+                                }
+                            }
+                        }
+                    }
+                } else if ((int)sg < pairs) {
                     const int t = i0 + (QPT > 1 ? ((int)sg / GQA) : 0);
                     const int h = kvh * GQA + (QPT > 1 ? ((int)sg % GQA) : (int)sg);
                     const int r = b * L + t;
@@ -3213,7 +3332,40 @@ enum Inkling2PagedAttentionMetal {
                         o[ci].thread_elements()[0] *= corr;
                         o[ci].thread_elements()[1] *= corr;
                     }
-                    if (act == 1) {
+                    if constexpr (sizeof(T) == 2 && C_PER_SG == 4) {
+                        // Four lanes sharing fc.y each fetch one aligned eight-value slice.
+                        // transpose_q4 returns word fc.x/2 from each slice, in the original ci order.
+                        const int col = (c_base + (fc.x >> 1)) * 8;
+                        const size_t off = (size_t)fc.y * D + col;
+                        uint4 a = uint4(0u), bval = uint4(0u);
+                        if (act == 1) {
+                            a = *reinterpret_cast<const device uint4*>(vpage + off);
+                            bval = *reinterpret_cast<const device uint4*>(vpage + off + 8 * D);
+                        } else {
+                            const int pv0 = p * PTOK + pg_slot * S + fc.y, pv1 = pv0 + 8;
+                            if (pv0 >= base && pv0 <= q_max) {
+                                a = pv0 >= qstart
+                                    ? *reinterpret_cast<const threadgroup uint4*>(tg_vn + (pv0 - qstart) * D + col)
+                                    : *reinterpret_cast<const device uint4*>(vpage + off);
+                            }
+                            if (pv1 >= base && pv1 <= q_max) {
+                                bval = pv1 >= qstart
+                                    ? *reinterpret_cast<const threadgroup uint4*>(tg_vn + (pv1 - qstart) * D + col)
+                                    : *reinterpret_cast<const device uint4*>(vpage + off + 8 * D);
+                            }
+                        }
+                        const uint4 va = ink2::transpose_q4(a, lane), vb = ink2::transpose_q4(bval, lane);
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < C_PER_SG; ci++) {
+                            const float2 v0 = float2(as_type<vec<T, 2>>(va[ci]));
+                            const float2 v1 = float2(as_type<vec<T, 2>>(vb[ci]));
+                            ink2::frag vf0, vf1;
+                            ink2::set_frag(vf0, v0.x, v0.y);
+                            simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                            ink2::set_frag(vf1, v1.x, v1.y);
+                            simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                        }
+                    } else if (act == 1) {
                         const device T* vp0 = vpage + (size_t)fc.y * D + c_base * 8 + fc.x;
                         const device T* vp1 = vp0 + 8 * D;
                         float2 va[C_PER_SG], vb[C_PER_SG];
