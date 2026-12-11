@@ -77,6 +77,12 @@ enum Inkling2PrefillOpt {
     /// - `216` / `232`: `tX0.slice<16|32>+wCT` on NVFP4 `DOWN` only (keeps `MX_BK64` on MXFP8 `DOWN`).
     /// - `316`: contiguous `aCT+wCT` `BK=16` on NVFP4 `DOWN` only (keeps `MX_BK64` on MXFP8 `DOWN`).
     static let moeDownBK: Int = envInt("DARKBLOOM_INKLING2_MOE_DOWN_BK", default: d74Enabled ? 316 : 0)
+    /// `DARKBLOOM_INKLING2_MOE_MX_ACT_OPT` (bitmask, default `1` when `D7_4 != 0`, else `0` = verbatim `35d0db66`):
+    /// - `1` (default): extend `#47` `MOE_DOWN_BK=316` contiguous `aCT+wCT` `BK=16, TIGHT=1` path (`Inkling2MoEPrefill.swift:4123-4350`,
+    ///        already mirrored in `regNaxMXFP8Kernel:4766-4934`) to MXFP8 `DOWN` (layers 20-23, replacing `BK64=1 USE_ACT=0`, leaving `UP` unchanged).
+    /// - `2` (opt-in via `=3`): narrow `regNaxMXFP8Kernel` `USE_ACT` chunk offsets (`nt_ch_base`/`ch_off`/`wbn`/`nco`) from `ulong` to `uint`
+    ///        (`static_assert` + runtime `<= UInt32.max` guard; `100x-199x` headroom; `104g / 0 B` across `DOWN` and `UP`).
+    static let moeMxActOpt: Int = envInt("DARKBLOOM_INKLING2_MOE_MX_ACT_OPT", default: d74Enabled ? 1 : 0)
     /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT` (default `1` when `D7_4 != 0`, else `0`):
     /// - `1`: mid-`r` deferred weight prefetch + split `s01`/`s23` shuffle (`-6..-8` live GPRs in `GATHER_BK > 0`).
     /// - `2`: `TIGHT=1` + dual-`16x32x16` (`aCT16` shared across `cT0`/`cT1` for `M0=32`, `-10..-12` live GPRs in `BK=16` `aCT`).
@@ -3177,7 +3183,14 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         case 132: return (32, false)
         case 216: return format == .nvfp4 ? (16, false) : (0, false)
         case 232: return format == .nvfp4 ? (32, false) : (0, false)
-        case 316: return format == .nvfp4 ? (16, true) : (0, false)
+        case 316:
+            if format == .nvfp4 { return (16, true) }
+            if format == .mxfp8, (Inkling2PrefillOpt.moeMxActOpt & 1) != 0,
+                ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_DOWN_BK"] == nil
+            {
+                return (16, true)
+            }
+            return (0, false)
         default: return (0, false)
         }
     }
@@ -3305,6 +3318,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let nvUnpackBitrev = !isMx && registerUnpack && pack.bitrev
         let nvNarrowMul = !isMx && registerUnpack && Inkling2PrefillOpt.nvNarrowMul
         let mxBK64 = isMx && effGatherBK == 0 && (opt & 16) != 0 && bank.inputs % 64 == 0 && bank.inputs % 288 == 0
+        let mxU32ChOff = isMx && effGatherBK > 0 && effUseACT && (Inkling2PrefillOpt.moeMxActOpt & 2) != 0
+            && UInt64(bank.experts) * UInt64(nTiles) * UInt64(bank.inputs / 288) * 584 <= UInt64(UInt32.max)
         let nvTilesSel = up ? Inkling2PrefillOpt.preGridTilesNum : Inkling2PrefillOpt.preGridTilesDn
         let nvGridNum: Int = nvTilesSel > 0
             ? nvTilesSel
@@ -3334,7 +3349,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (effUseACT ? 32768 : 0) + (effTight << 16) + (registerUnpack ? 1 << 20 : 0)
             + (nvUnpack12Op ? 1 << 21 : 0) + (nvNarrowMul ? 1 << 22 : 0)
             + (compactGrid ? 1 << 23 : 0) + (nvUnpackBitrev ? 1 << 24 : 0) + (banded ? 1 << 25 : 0)
-            + (colBand << 26)
+            + (colBand << 26) + (mxU32ChOff ? (1 << 30) : 0)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
@@ -3353,7 +3368,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
                         ("INLINE_RAW", inlineRaw), ("BK64", mxBK64),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
-                        ("COMPACT_GRID", compactGrid), ("COL_BAND", colBand),
+                        ("COMPACT_GRID", compactGrid), ("COL_BAND", colBand), ("U32_CHOFF", mxU32ChOff),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -4758,7 +4773,8 @@ const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
 const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
 const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
 constexpr uint N_CHUNKS = uint(K / 288);
-const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
+using ch_idx_t = metal::conditional_t<U32_CHOFF, uint, ulong>;
+const ch_idx_t nt_ch_base = (ch_idx_t(expert) * ch_idx_t(N >> 5) + ch_idx_t(nt)) * ch_idx_t(N_CHUNKS);
 
 auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     constexpr int M0 = decltype(tag_m0)::value;
@@ -4803,10 +4819,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             }
 
             auto run_mx_act = [&](thread auto& cT1_ref) __attribute__((always_inline)) {
-            ulong ch_off = nt_ch_base * 584ul;
+            if constexpr (U32_CHOFF) {
+                static_assert(ulong(E) * ulong(N >> 5) * ulong(K / 288) * 584ul <= 0xFFFFFFFFul, "U32_CHOFF overflow");
+            }
+            ch_idx_t ch_off = nt_ch_base * ch_idx_t(584u);
             uint sc_cur = reinterpret_cast<const device uint*>(chunk_buf + ch_off)[lane];
-            uint4 w0_cur = chunk_buf[ch_off + 8ul + lane * 2u + 0u];
-            uint4 w1_cur = chunk_buf[ch_off + 8ul + lane * 2u + 1u];
+            uint4 w0_cur = chunk_buf[ch_off + ch_idx_t(8u) + lane * 2u + 0u];
+            uint4 w1_cur = chunk_buf[ch_off + ch_idx_t(8u) + lane * 2u + 1u];
 
             for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
                 const uint bcode = sc_cur >> 27u, sbase = 96u + bcode;
@@ -4880,14 +4899,14 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         uint4 wh = uint4(w0u.y, w0u.w, w1u.y, w1u.w);
                         if constexpr (TIGHT >= 1) {
                             if (r + 1u < 9u) {
-                                const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
+                                const ch_idx_t wbn = ch_off + ch_idx_t(8u) + ch_idx_t(r + 1u) * ch_idx_t(64u);
                                 w0_cur = chunk_buf[wbn + lane * 2u + 0u];
                                 w1_cur = chunk_buf[wbn + lane * 2u + 1u];
                             } else if (ch + 1u < N_CHUNKS) {
-                                const ulong nco = ch_off + 584ul;
+                                const ch_idx_t nco = ch_off + ch_idx_t(584u);
                                 sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                                w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                                w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                                w0_cur = chunk_buf[nco + ch_idx_t(8u) + lane * 2u + 0u];
+                                w1_cur = chunk_buf[nco + ch_idx_t(8u) + lane * 2u + 1u];
                             }
                         }
                         if constexpr (DUAL16) {
@@ -4910,7 +4929,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         }
                     }
                 }
-                ch_off += 584ul;
+                ch_off += ch_idx_t(584u);
             }
             if constexpr (DUAL16) {
                 rnax::store_ct<UP, TABLE, false, N>(cT0, r_lo, r_lo, r_hi, 1u, nt, 1.0f, caps, out);
