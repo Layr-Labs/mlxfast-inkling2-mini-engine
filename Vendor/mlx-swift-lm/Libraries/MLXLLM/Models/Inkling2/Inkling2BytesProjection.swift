@@ -1537,11 +1537,37 @@ const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
 threadgroup uint tg_eid[32];
 threadgroup uint tg_uniq[33];
 if (tid < 32u) {
+    uint my_eid;
+    uint my_key = 0u;
+    if (T_OPT != 0) {
+        // DARKBLOOM_INKLING2_SLC_TOUCH_OPT: the ids load with predLiveRows (in bounds: PRED_LEN), and the support
+        // count compares lanes through simd_shuffle in a compile-time loop; same comparisons, same j order.
+        const uint raw_eid = (tid < uint(PRED_LEN)) ? uint(predIds[tid]) : 0u;
+        const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
+        my_eid = (tid < activeLen) ? min(raw_eid, uint(NUM_EXPERTS - 1)) : 0xFFFFu;
+        uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < uint(PRED_LEN); j++) {
+            const uint ej = simd_shuffle(my_eid, ushort(j));
+            if (j < activeLen && ej == my_eid) {
+                const uint jr = j >> 3u, jk = j & 7u;
+                rmask |= (1u << jr);
+                if (jk < best_k) best_k = jk;
+                rbonus += (8u - jk);
+                if (first_j == 32u) { first_j = j; first_r = jr; }
+            }
+        }
+        if (tid < activeLen && first_j == tid) {
+            const uint sup = uint(popcount(rmask));
+            const uint score = (sup << 16u) | ((7u - best_k) << 8u)
+                | (min(rbonus, 31u) << 3u) | (3u - first_r);
+            my_key = (score << 5u) | (31u - tid);
+        }
+    } else {
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
-    const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
+    my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
     tg_eid[tid] = my_eid;
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    uint my_key = 0u;
     if (tid < activeLen) {
         uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
         for (uint j = 0u; j < activeLen; j++) {
@@ -1559,6 +1585,7 @@ if (tid < 32u) {
                 | (min(rbonus, 31u) << 3u) | (3u - first_r);
             my_key = (score << 5u) | (31u - tid);
         }
+    }
     }
     uint count = 0u;
     for (uint sel = 0u; sel < uint(N_EXP); sel++) {
@@ -2574,6 +2601,16 @@ public enum Inkling2BytesProjection {
 
     /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_OPT=0|1`: the ranked touch's entry without its serial chain (the ids load
+    /// with `predLiveRows`; the support count through `simd_shuffle` in a compile-time loop). Same experts, same
+    /// order; the touch only orders work, so tokens never change (default `1`; `0` = the record's entry).
+    static let slcTouchOpt: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_OPT"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { return 1 }
+        return v != 0 ? 1 : 0
+    }()
+
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
         orderDep: MLXArray
@@ -2595,12 +2632,13 @@ public enum Inkling2BytesProjection {
         let key = LaunchKey(
             kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
-            flags: effStride | (predLen << 5))
+            flags: effStride | (predLen << 5) | (slcTouchOpt << 12))
         let launch = launches.launch(key) {
             Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
                 template: [
                     ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("T_OPT", slcTouchOpt),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
