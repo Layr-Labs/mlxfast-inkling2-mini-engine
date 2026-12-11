@@ -32,7 +32,7 @@ public enum Inkling2SiblingVerify {
         {
             return v
         }
-        return 0.28
+        return 0.24
     }()
 
     /// Zero-overhead device-only `p1`-gated fork-vs-chain mode (`DARKBLOOM_INKLING2_P1_FORK=0..3`, default `1`):
