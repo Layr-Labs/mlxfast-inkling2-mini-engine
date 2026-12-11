@@ -3905,9 +3905,18 @@ extension Inkling2Kernels {
         }
         let qkvTouch = qkvSlcOrderDep.map { (bytes: qkvSlcBytes, orderDep: $0) }
         let pairedPlan = distinct ? prep.pairedDistinct : prep.pairedShared
+        var splitGate: MLXArray?
+        var unsplitProducts: (() -> MLXArray)?
+        let splitWidth = step.engine != nil && Inkling2Diagnostics.section == nil
+            && prep.convKernel == 4 && Inkling2PagedAttention.fusedAttnPrepActive
+            && Inkling2BytesProjection.attnPregateEnabled && Inkling2BytesProjection.oProjPrepackEnabled
+            && Inkling2BytesProjection.PairedProjectionPlan.splitGateEnabled
+            ? attention.heads * attention.headDim : nil
         let products: MLXArray
         if let transformed { products = transformed }
-        else if let projectionPairs, let paired = pairedPlan?.product(projectionPairs, touch: qkvTouch) {
+        else if let projectionPairs, let paired = pairedPlan?.product(
+            projectionPairs, touch: qkvTouch, splitWidth: splitWidth, onGate: { splitGate = $0; unsplitProducts = $1 })
+        {
             products = paired
         } else {
             let viaScale = tailInputs.map { gateTailScale($0.partial, norms: $0.norms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) } ?? normed
@@ -3920,6 +3929,8 @@ extension Inkling2Kernels {
             }
             products = segmentedProduct(inputs, prepared: projSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc, projectionPairs: projectionPairs, slcDep: qkvSlcDep)
         }
+        // An exceptional attention or oProj fallback may require the original gate logits.
+        func productsIncludingGate() -> MLXArray { unsplitProducts?() ?? products }
         let ntot = prep.ntot, engine = step.engine, capture = step.capture, convKernel = prep.convKernel
         let (heads, kvHeads, headDim, rel) = (attention.heads, attention.kvHeads, attention.headDim, prep.rel)
         let kvWidth = kvHeads * headDim
@@ -3981,8 +3992,9 @@ extension Inkling2Kernels {
                         ntot: ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
                         kdo: prep.kdo, vdo: prep.vdo, isFull: isFull,
                         referenceRounding: referenceRounding, capture: capture)
-                    fp.gateOffset = pregateGO
+                    fp.gateOffset = splitGate == nil ? pregateGO : nil
                     fp.prepackOProj = oProjPrepack
+                    fp.packWithoutGate = splitGate != nil
                     return fp
                 }(),
                 fallback: {
@@ -4049,7 +4061,7 @@ extension Inkling2Kernels {
         if engine != nil, Inkling2Diagnostics.section == nil, convKernel == 4,
             let fusedPost = Inkling2BytesProjection.oProjPostAttnConv(
                 attended: flatAtt,
-                products: products,
+                products: attPrepacked ? products : productsIncludingGate(),
                 offset: go,
                 weight: attention.outputProjection.weight,
                 convState: postAttnPrev,
@@ -4064,6 +4076,7 @@ extension Inkling2Kernels {
                 pregated: attPregated,
                 prepacked: attPrepacked,
                 preResolvedBank: cachedOProjBank,
+                separateGate: attPrepacked ? splitGate : nil,
                 slcDep: oProjSlcDep)
         {
             residual = fusedPost.residual
@@ -4119,7 +4132,8 @@ extension Inkling2Kernels {
                 mlpInput = plane(post[0], 0)
             }
         } else {
-            precondition(!attPregated, "Inkling2 fused layer: pregated attention without the fused oProj")
+            precondition(!attPregated && !attPrepacked, "Inkling2 fused layer: packed or gated attention without the fused oProj")
+            let products = productsIncludingGate()
             let fusedProjected = rows == 1
                 ? prep.woSpec.flatMap {
                     transformedProduct(.outputGate(attended: flatAtt, products: products, offset: go),

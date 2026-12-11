@@ -95,6 +95,7 @@ public enum Inkling2PagedAttention {
         /// When true (with `gateOffset != nil`, BF16, `b * l <= 4`), stores the pregated output directly
         /// in W3 pair layout `[4, queryHeads * headDim]` for single-`uint4` zero-shuffle `oProj` loads.
         public var prepackOProj: Bool = false
+        public var packWithoutGate: Bool = false
 
         public init(
             products: MLXArray, queryScale: MLXArray, relativeScale: MLXArray,
@@ -957,7 +958,7 @@ public enum Inkling2PagedAttention {
             return nil
         }
         let rowLimited = liveRows != nil && b == 1 && l > 1
-        let doPrepack = prep.prepackOProj && prep.gateOffset != nil && dtype == .bfloat16
+        let doPrepack = prep.prepackOProj && (prep.gateOffset != nil || prep.packWithoutGate) && dtype == .bfloat16
             && b * l <= 4 && (!Inkling2RowSkip.enabled || rowLimited || b * l == 1)
         let prepVar = PrepVariant(
             kvHeads: kvHeads, ntot: prep.ntot, ro: prep.ro, so: prep.so, ko: prep.ko, vo: prep.vo,
