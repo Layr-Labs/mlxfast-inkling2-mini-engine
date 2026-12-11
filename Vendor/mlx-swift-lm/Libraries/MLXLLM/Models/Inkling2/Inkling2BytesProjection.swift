@@ -2761,7 +2761,14 @@ public enum Inkling2BytesProjection {
             self.planes = planes
         }
 
-        func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
+        func currentPreloadTile() -> MLXArray? {
+            lock.withLock { binding?.tile }
+        }
+
+        func product(
+            _ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?,
+            preloadedTile: MLXArray? = nil
+        ) -> MLXArray? {
             guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
                 pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
             else { return nil }
@@ -2793,7 +2800,8 @@ public enum Inkling2BytesProjection {
             }
             guard let bound else { return nil }
             var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
-            if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
+            if let touch, preloadedTile !== bound.tile,
+                let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
                 args.append(dep)
                 return bound.launchWithTouch(args)[0]
             }
