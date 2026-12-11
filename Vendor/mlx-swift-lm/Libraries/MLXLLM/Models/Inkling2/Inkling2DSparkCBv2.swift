@@ -56,7 +56,6 @@ extension Inkling2Model {
         source: """
             const uint gid = thread_position_in_grid.x;
             constexpr uint groupsPerRow = H / VEC;
-            if (gid >= uint(R) * groupsPerRow) return;
             const uint q = thread_position_in_grid.y, r = gid / groupsPerRow;
             const uint e = (gid % groupsPerRow) * uint(VEC);
             const device T* src = q == 0u ? a0 : q == 1u ? a1 : q == 2u ? a2 : a3;
@@ -93,8 +92,8 @@ extension Inkling2Model {
         let outShape = Array(a.shape.dropLast()) + [4 * h]
         return featuresOneCopyKernel(
             rows,
-            template: [("T", a.dtype), ("R", r), ("H", h), ("VEC", vec)],
-            grid: ((total + 255) / 256 * 256, 4, 1), threadGroup: (256, 1, 1),
+            template: [("T", a.dtype), ("H", h), ("VEC", vec)],
+            grid: (total, 4, 1), threadGroup: (min(total, 256), 1, 1),
             outputShapes: [outShape], outputDTypes: [a.dtype])[0]
     }
 }
