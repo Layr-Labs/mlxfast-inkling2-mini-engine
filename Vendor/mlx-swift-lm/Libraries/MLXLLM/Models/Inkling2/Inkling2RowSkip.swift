@@ -14,7 +14,15 @@ enum Inkling2RowSkip {
     }
 
     static let threshold1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T1") ?? 0.25
-    static let threshold2: Float =
+    /// W3 marginal verification time relative to a two-row round. Zero keeps
+    /// the fixed cutoff. The extra row pays when p(extra) >= cost * (1 + p(first)).
+    static let thirdRowCost: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_COST") ?? 0.18
+    static let eligibleFork = thirdRowCost > 0 ||
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ELIGIBLE_FORK"] == "1"
+    // The Markov head can only decrease joint probability. Use a conservative
+    // lower bound for the early-out shared by its three stages.
+    static let threshold2: Float = thirdRowCost > 0 ? thirdRowCost * (1 + threshold1) : fixedThreshold2
+    private static let fixedThreshold2: Float =
         parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T2")
         ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_THRESHOLD") ?? 0.35
     static let threshold3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T3") ?? 0.30

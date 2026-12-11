@@ -599,9 +599,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let verifyDepth: Int
             let blockDepth: Int
             let startWritten: Int
-            let ids: MLXArray
-            let rowCount: MLXArray?
-            let siblingFlag: MLXArray?
+            var ids: MLXArray
+            var rowCount: MLXArray?
+            var siblingFlag: MLXArray?
             let sibAware: Bool
             let projectedKV: [(keys: MLXArray, values: MLXArray)]?
             let nextContiguousKeys: [MLXArray]?
@@ -1649,6 +1649,29 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
     }
 }
 
+
+extension Inkling2DSparkDrafter: CBv2MTPHistoryRaceDrafter {
+    public func reselectConfirmedDraft(
+        for requestState: any CBv2MTPRequestState,
+        select: (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray, MLXArray)
+    ) -> Bool {
+        guard Inkling2RowSkip.enabled, Inkling2SiblingVerify.enabled, Inkling2Kernels.fusedLayerActive,
+            hasConfirmedSpeculation(requestState: requestState, depth: 2),
+            let s = requestState as? State, var spec = s.speculation,
+            let rows = spec.rowCount, let sibling = spec.siblingFlag,
+            spec.ids.shape == [1, 2], rows.shape == [1], sibling.shape == [1],
+            spec.ids.dtype == .int32, rows.dtype == .int32, sibling.dtype == .int32
+        else { return false }
+        // Context K/V contains only committed positions and the seed. Consume it
+        // via draftBlock as usual, with the new sibling bit for the next preamble.
+        let selected = select(spec.ids, rows, sibling)
+        spec.ids = selected.0
+        spec.rowCount = selected.1
+        spec.siblingFlag = selected.2
+        s.speculation = spec
+        return true
+    }
+}
 
 extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {

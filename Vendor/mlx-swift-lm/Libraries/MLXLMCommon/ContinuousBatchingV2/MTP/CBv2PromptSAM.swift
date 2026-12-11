@@ -17,6 +17,15 @@ public extension CBv2MTPSiblingFlagProvider {
     func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool { false }
 }
 
+/// A confirmed two-token draft can be reselected before consumption. Keep the
+/// three graph outputs together so verify and post-verify see the same tree.
+public protocol CBv2MTPHistoryRaceDrafter {
+    func reselectConfirmedDraft(
+        for state: any CBv2MTPRequestState,
+        select: (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray, MLXArray)
+    ) -> Bool
+}
+
 /// Device-resident `[1]` int32 flag (`0` = linear `[carry, d0, d1]`, `1` = sibling `[carry, d0_top1, d0_top2]`).
 public enum CBv2MTPSiblingVerifyFlag {
     public struct Value: @unchecked Sendable {
@@ -158,7 +167,8 @@ final class CBv2PromptSuffixIndex {
     func lookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int, maxN: Int, extendMinN: Int,
-        agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
+        agreeMode: Int = 0, agreeMinUncheckedN: Int = 5,
+        reportLength: ((Int) -> Void)? = nil
     ) -> [Int]? {
         let needsCarry = confirmed.last != carry
         let confirmedCount = confirmed.count
@@ -278,6 +288,7 @@ final class CBv2PromptSuffixIndex {
             let avail = end - (bestEndPos + 1)
             guard avail >= minK else { return nil }
             let take = (bestLen >= extendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+            reportLength?(bestLen)
             var out: [Int] = []
             out.reserveCapacity(take)
             for i in 0 ..< take {
@@ -298,7 +309,8 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
     func lookup(
         requestID: UInt64, confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int, maxN: Int, extendMinN: Int,
-        agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
+        agreeMode: Int = 0, agreeMinUncheckedN: Int = 5,
+        reportLength: ((Int) -> Void)? = nil
     ) -> [Int]? {
         lock.withLock {
             let idx: CBv2PromptSuffixIndex
@@ -316,7 +328,8 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
             return idx.lookup(
                 confirmed, carry: carry, minK: minK, maxK: maxK,
                 minN: minN, maxN: maxN, extendMinN: extendMinN,
-                agreeMode: agreeMode, agreeMinUncheckedN: agreeMinUncheckedN)
+                agreeMode: agreeMode, agreeMinUncheckedN: agreeMinUncheckedN,
+                reportLength: reportLength)
         }
     }
 }

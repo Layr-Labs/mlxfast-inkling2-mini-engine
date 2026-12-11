@@ -3418,6 +3418,15 @@ public final class Inkling2DSparkModel: Module {
     /// `1024` threads = `32` SGs; `ulong`-packed order-preserving bitonic top-K; supports `APPEND_PREV ∈ 0...3`,
     /// `GATE_STEP` dead-step early-return, and optional `STEP ∈ 0...3` cumulative + marginal + tail-calibrated row-skip gate).
     private static func makeExactTopKSource(rowSkip: Bool) -> String {
+        // Both top-k reductions and the early Markov exit must use the
+        // same marginal cost. All decisions stay in the existing GPU kernel.
+        let cost = Inkling2RowSkip.thirdRowCost
+        let price = cost > 0 ? "(\(cost)f * (1.0f + prevP))" : "rowSkipParams[2]"
+        let siblingCutoff = cost > 0
+            ? price
+            : "min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]))"
+        let forkWins = Inkling2RowSkip.eligibleFork
+            ? "(!linKeep3 || sibP2 * forkBias > cumP)" : "sibP2 * forkBias > cumP"
         let gatePrefix = rowSkip ? """
         if constexpr (GATE_STEP > 0) {
             if (previousRowCount[b] <= GATE_STEP || previousProbability[b] < rowSkipParams[GATE_STEP + 1]) {
@@ -3426,7 +3435,7 @@ public final class Inkling2DSparkModel: Module {
                     const float p1Gate = rowSkipParams_shape[0] > 12 ? rowSkipParams[12] : 0.0f;
                     const bool lowP1 = (p1Gate > 0.0f && prevP < p1Gate);
                     const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
-                    const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
+                    const float sibUpT = \(siblingCutoff);
                     const int sibTok = sibIn[0];
                     const float sibP2 = as_type<float>(sibIn[1]);
                     if (STEP == 1 && APPEND_PREV == 1 && previousRowCount[b] >= 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= max(sibMinP, sibUpT)) {
@@ -3497,13 +3506,13 @@ public final class Inkling2DSparkModel: Module {
                         rowCount[b] = (prevRows == 1 && cumP >= rowSkipParams[1] && p >= rowSkipParams[5]) ? 2 : prevRows;
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
                         const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
-                        const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
+                        const float sibUpT = \(siblingCutoff);
                         const float forkBias = lowP1 ? 1.25f : 1.0f;
                         const int sibTok = sibIn[0];
                         const float sibP2 = as_type<float>(sibIn[1]);
-                        const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
+                        const bool linKeep3 = (prevRows == 2 && cumP >= \(price) && p >= rowSkipParams[6]);
                         const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
-                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
+                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && \(forkWins)) {
                             token[2u * b + 1u] = sibTok;
                             rowCount[b] = 3;
                             sibOut[0] = 1; sibOut[1] = 0;
@@ -3580,13 +3589,13 @@ public final class Inkling2DSparkModel: Module {
                         rowCount[b] = (prevRows == 1 && cumP >= rowSkipParams[1] && p >= rowSkipParams[5]) ? 2 : prevRows;
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
                         const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
-                        const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
+                        const float sibUpT = \(siblingCutoff);
                         const float forkBias = lowP1 ? 1.25f : 1.0f;
                         const int sibTok = sibIn[0];
                         const float sibP2 = as_type<float>(sibIn[1]);
-                        const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
+                        const bool linKeep3 = (prevRows == 2 && cumP >= \(price) && p >= rowSkipParams[6]);
                         const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
-                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
+                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && \(forkWins)) {
                             token[2u * b + 1u] = sibTok;
                             rowCount[b] = 3;
                             sibOut[0] = 1; sibOut[1] = 0;

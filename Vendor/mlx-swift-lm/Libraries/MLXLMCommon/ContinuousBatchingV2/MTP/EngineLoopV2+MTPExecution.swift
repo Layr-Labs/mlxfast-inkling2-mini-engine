@@ -7,6 +7,33 @@ import Foundation
 import MLX
 import MLXFast
 
+/// Select one three-row graph. The two inputs at indices 0 and 1 of history
+/// are from this request. Index 2 selects the policy. Read no pruned suffix.
+private let cbv2MTPHistoryRaceKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_history_race",
+    inputNames: ["drafts", "rows", "sibling", "history"],
+    outputNames: ["chosen", "liveRows", "forkBit"],
+    source: """
+        const int n = rows[0];
+        const int first = drafts[0];
+        const bool agrees = first == history[0];
+        const bool fork = n == 2 && !agrees && history[2] == 2;
+        const bool copyPair = n == 1 || (n == 2 && agrees);
+        chosen[0] = copyPair ? history[0] : first;
+        chosen[1] = fork ? history[0] : (copyPair ? history[1] : drafts[1]);
+        liveRows[0] = (fork || copyPair) ? 3 : n;
+        forkBit[0] = fork ? 1 : (copyPair ? 0 : sibling[0]);
+        """)
+
+private func cbv2MTPHistoryRace(
+    _ ids: MLXArray, _ rows: MLXArray, _ sibling: MLXArray, _ history: [Int], _ mode: Int
+) -> [MLXArray] {
+    let proposal = MLXArray([Int32(history[0]), Int32(history[1]), Int32(mode)])
+    return cbv2MTPHistoryRaceKernel(
+        [ids, rows, sibling, proposal], grid: (1, 1, 1), threadGroup: (1, 1, 1),
+        outputShapes: [[1, 2], [1], [1]], outputDTypes: [.int32, .int32, .int32])
+}
+
 /// Fuses non-finite target invalidation (`flags[j] != 0 ? -1 : targets[j]`) and
 /// `[drafts, targets]` concatenation into one op so the acceptance packet rides
 /// the final target command buffer instead of splitting a tiny trailing CB.
@@ -805,6 +832,16 @@ extension EngineLoopV2 {
     }()
     static var mtpLookupSpecEnabled: Bool { mtpLookupSpecMode > 0 }
 
+    /// For short (4...7) lookup hits with a confirmed depth-2 draft:
+    /// 0 keeps lookup, 1 keeps DSpark. Modes 2 and 3 keep a full DSpark tree,
+    /// use history when no proposal survives, and fill an agreeing continuation.
+    /// Only 2 (default) also forks distinct roots when DSpark kept a single proposal.
+    static let mtpLookupRaceMode: Int = {
+        let mode = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_RACE"]
+            .flatMap(Int.init) ?? 2
+        return (1 ... 3).contains(mode) ? mode : 0
+    }()
+
     static let mtpLookupSkipDSparkEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SKIP_DSPARK"]?
             .lowercased()
@@ -879,7 +916,7 @@ extension EngineLoopV2 {
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
-        requestID: UInt64? = nil
+        requestID: UInt64? = nil, reportLength: ((Int) -> Void)? = nil
     ) -> [Int]? {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
@@ -891,7 +928,8 @@ extension EngineLoopV2 {
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
                 extendMinN: mtpLookupExtendMinN,
-                agreeMode: agreeMode, agreeMinUncheckedN: agreeMinN)
+                agreeMode: agreeMode, agreeMinUncheckedN: agreeMinN,
+                reportLength: reportLength)
         }
         let confirmedCount = confirmed.count
         let needsCarry = confirmed.last != carry
@@ -948,6 +986,7 @@ extension EngineLoopV2 {
                     if ambiguous { return nil }
                     let avail = end - (foundStart + n)
                     let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                    reportLength?(n)
                     var out: [Int] = []
                     out.reserveCapacity(take)
                     for i in 0 ..< take {
@@ -1164,13 +1203,35 @@ extension EngineLoopV2 {
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             let carry = verifyRows[0].carry
         {
+            let race = Self.mtpLookupRaceMode
+            var matched = 0
+            let report: ((Int) -> Void)? = race == 0 ? nil : { matched = $0 }
             lookupProposal =
                 mtp.takePlannedLookup(
                     id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
                     carryToken: carry.token, k: k)
                 ?? Self.mtpPromptLookup(
                     verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
-                    requestID: verifyRows[0].rec.id.raw)
+                    requestID: verifyRows[0].rec.id.raw, reportLength: report)
+            if race > 0, (4 ... 7).contains(matched), let history = lookupProposal,
+                k == 2, history.count == 2, mtp.config.fixedDraftTokens == 2,
+                mtp.config.maxDraftTokens == 2, mtp.config.verificationMode == .rectangularExact,
+                Self.mtpLookupExtendK == 0, Self.mtpLookupSkipDSparkEnabled,
+                nativeShutdownState == nil, logitDiagnostic == nil,
+                verifyRows[0].rec.request.tokenConstraint == nil,
+                verifyRows[0].rec.request.sampling.topLogprobs == 0,
+                rowMetadata[0].freeSpan == nil, let state = rowMetadata[0].assistantState,
+                let drafter = mtp.drafter as? any CBv2MTPHistoryRaceDrafter
+            {
+                let selected = drafter.reselectConfirmedDraft(for: state) { ids, rows, sibling in
+                    if race == 1 { return (ids, rows, sibling) }
+                    let result = cbv2MTPHistoryRace(ids, rows, sibling, history, race)
+                    return (result[0], result[1], result[2])
+                }
+                // Consume the confirmed draft normally. Clearing the lookup here
+                // prevents both the external bypass and the later replacement.
+                if selected { lookupProposal = nil }
+            }
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
@@ -1579,6 +1640,10 @@ extension EngineLoopV2 {
                 }
                 if !warmedPacketKernel {
                     let d0 = MLXArray.zeros([1, depth], dtype: .int32)
+                    if depth == 2, Self.mtpLookupRaceMode >= 2 {
+                        targets.append(contentsOf: cbv2MTPHistoryRace(
+                            d0, MLXArray([Int32(2)]), sibZero, [1, 2], Self.mtpLookupRaceMode))
+                    }
                     let t0 = MLXArray.zeros([width], dtype: .int32)
                     let f0 = MLXArray.zeros([width], dtype: .int32)
                     let tot = depth + width
