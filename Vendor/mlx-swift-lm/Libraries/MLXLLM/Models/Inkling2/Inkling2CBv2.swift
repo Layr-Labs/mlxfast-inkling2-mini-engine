@@ -108,7 +108,7 @@ enum Inkling2EarlySubmit {
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
     static let firstFlush: Int? = {
-        guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 1 }
+        guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 2 }
         return v > 0 ? v : nil
     }()
     @TaskLocal static var strideOverride: Int? = nil
