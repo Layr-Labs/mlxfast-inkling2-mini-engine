@@ -6,6 +6,10 @@ import Foundation
 import MLX
 
 extension EngineLoopV2 {
+    static let deferRecurrentDropEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEFER_RECURRENT_DROP"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     /// Runs before ordinary token finalization and any deferred request frees.
     /// Sample-token readback alone need not fence independent assistant roots
     /// submitted later. Only explicitly opted-in drafters pay this extra fence.
@@ -478,11 +482,16 @@ extension EngineLoopV2 {
                         kept.append(token)
                     }
                     let rejected = targetWidth - confirmed
+                    var deferredRecurrentDrops: [Any] = []
                     if let evaluations = verify.recurrentEvaluations[id] {
                         if evaluations.count == 1, evaluations[0].isCaptured {
                             do {
                                 let keepPos = (siblingBranch2 && confirmed == 2) ? 3 : confirmed
-                                try evaluations[0].commit(keepPositions: keepPos)
+                                if Self.deferRecurrentDropEnabled {
+                                    deferredRecurrentDrops = try evaluations[0].commitDeferringRelease(keepPositions: keepPos)
+                                } else {
+                                    try evaluations[0].commit(keepPositions: keepPos)
+                                }
                             } catch {
                                 preconditionFailure(
                                     "CBv2 captured MTP finalization failed for \(id): \(error)")
@@ -623,7 +632,10 @@ extension EngineLoopV2 {
                         // Hand the committed tokens to the stream now; only bookkeeping
                         // that no consumer reads waits for the next round's build.
                         commitRound()
-                        pendingMTPPostFinalize = { [self] in
+                        let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
+                        pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
+                        _ = deferredRecurrentDrops
+                        _ = deferredStep
                         forwardShapes?.complete(
                             wallNanos: readbackDone >= wallStarted
                                 ? readbackDone - wallStarted : nil)
@@ -636,7 +648,10 @@ extension EngineLoopV2 {
                             now: config.clock.now())
                         }
                     } else {
-                        pendingMTPPostFinalize = { [self] in
+                        let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
+                        pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
+                            _ = deferredRecurrentDrops
+                            _ = deferredStep
                             commitRound()
                         forwardShapes?.complete(
                             wallNanos: readbackDone >= wallStarted

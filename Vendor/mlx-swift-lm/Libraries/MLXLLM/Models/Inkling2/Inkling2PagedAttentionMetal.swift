@@ -19,6 +19,8 @@
 // registers. Both are bit-identical for every query, whatever the batch, the
 // number of query rows, or the chunking.
 
+import Foundation
+
 enum Inkling2PagedAttentionMetal {
 
     static let header = #"""
@@ -3326,4 +3328,65 @@ enum Inkling2PagedAttentionMetal {
                         reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;
                     }
         """#
+}
+
+// MARK: - Final-merge loop one partition per step (`DARKBLOOM_INKLING2_CS_ROLL`)
+
+extension Inkling2PagedAttentionMetal {
+    static func csOnce(_ s: String, _ old: String, _ new: String, from: String? = nil) -> String {
+        let words = old.split(whereSeparator: { $0 == " " || $0 == "\n" }).map {
+            NSRegularExpression.escapedPattern(for: String($0))
+        }
+        let rx = try! NSRegularExpression(pattern: words.joined(separator: "\\s+"))
+        let ns = s as NSString
+        let start = from.map { ns.range(of: $0).location } ?? 0
+        precondition(start != NSNotFound, "Inkling2 CS1 kernel source changed: \(from ?? "")")
+        let m = rx.firstMatch(in: s, range: NSRange(location: start, length: ns.length - start))
+        precondition(m != nil, "Inkling2 CS1 kernel source changed: \(old.prefix(60))")
+        return ns.replacingCharacters(in: m!.range, with: new)
+    }
+
+    private static let csNoUnroll = "_Pragma(\"clang loop unroll(disable)\")"
+
+    /// `fused8PrepBody` with the CS bits applied. 64: the final merge of the partitions takes one
+    /// partition per step, kept rolled (the record's step of two runs the same per-partition merges,
+    /// `merge_partition_scalars` then `fma`, in the same order on the same values: same bits, 0.57 KB
+    /// less kernel text on g17s).
+    static func fusedPrepBodyCS(bits: Int) -> String {
+        var b = fused8PrepBody
+        if bits & 64 != 0 {
+            // The final merge takes one partition per step (the record's step of two runs the same
+            // per-partition merges in the same order).
+            b = csOnce(b, """
+                for (int k0 = 0; k0 < limit; k0 += 2) {
+                    const VecF pv0 = (k0 == own_k)
+                        ? my_merged
+                        : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 0)) * D)[lane];
+                    const VecF pv1 = (k0 + 1 < limit)
+                        ? ((k0 + 1 == own_k)
+                            ? my_merged
+                            : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 1)) * D)[lane])
+                        : VecF(0.0f);
+                    float a, w;
+                    ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0)), simd_shuffle(pl, ushort(k0)), a, w);
+                    acc = fma(pv0, w, acc * a);
+                    if (k0 + 1 < limit) {
+                        ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0 + 1)), simd_shuffle(pl, ushort(k0 + 1)), a, w);
+                        acc = fma(pv1, w, acc * a);
+                    }
+                }
+                """, csNoUnroll + """
+
+                for (int k0 = 0; k0 < limit; k0++) {
+                    const VecF pv0 = (k0 == own_k)
+                        ? my_merged
+                        : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)k0) * D)[lane];
+                    float a, w;
+                    ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0)), simd_shuffle(pl, ushort(k0)), a, w);
+                    acc = fma(pv0, w, acc * a);
+                }
+                """)
+        }
+        return b
+    }
 }
