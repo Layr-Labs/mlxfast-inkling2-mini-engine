@@ -56,7 +56,9 @@ extension Inkling2Model {
         source: """
             const uint gid = thread_position_in_grid.x;
             constexpr uint groupsPerRow = H / VEC;
-            if (gid >= uint(R) * groupsPerRow) return;
+            uint rows = 1u;
+            for (int d = 0; d < a0_ndim - 1; d++) rows *= uint(a0_shape[d]);
+            if (gid >= rows * groupsPerRow) return;
             const uint q = thread_position_in_grid.y, r = gid / groupsPerRow;
             const uint e = (gid % groupsPerRow) * uint(VEC);
             const device T* src = q == 0u ? a0 : q == 1u ? a1 : q == 2u ? a2 : a3;
@@ -82,7 +84,15 @@ extension Inkling2Model {
             """,
         ensureRowContiguous: false)
 
-    private static func featuresOneCopy(_ rows: [MLXArray]) -> MLXArray? {
+    /// Pre-builds the one-copy feature-pack PSO for `rows` rows (the template carries `R`): the
+    /// first decode round packs the whole prompt's features, which otherwise compiles in a timed round.
+    static func prewarmFeaturesOneCopy(rows: Int, width: Int) {
+        guard featuresOneCopyEnabled, rows > 0, width > 0 else { return }
+        let z = MLXArray.zeros([rows, width], dtype: .bfloat16)
+        if let out = featuresOneCopy([z, z, z, z]) { eval(out) }
+    }
+
+    static func featuresOneCopy(_ rows: [MLXArray]) -> MLXArray? {
         guard rows.count == 4, let a = rows.first, a.ndim >= 1, a.ndim <= 4,
             rows.allSatisfy({ $0.shape == a.shape && $0.dtype == a.dtype })
         else { return nil }
@@ -93,7 +103,7 @@ extension Inkling2Model {
         let outShape = Array(a.shape.dropLast()) + [4 * h]
         return featuresOneCopyKernel(
             rows,
-            template: [("T", a.dtype), ("R", r), ("H", h), ("VEC", vec)],
+            template: [("T", a.dtype), ("H", h), ("VEC", vec)],
             grid: ((total + 255) / 256 * 256, 4, 1), threadGroup: (256, 1, 1),
             outputShapes: [outShape], outputDTypes: [a.dtype])[0]
     }
@@ -182,6 +192,7 @@ extension Inkling2DSparkDrafter {
             requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
             commitsAcceptedPrefixPerRow: true)
         model.prepareShortlistTouch(head: drafter.head)
+        if CBv2PrewarmAll.enabled { model.prewarmShortlistTouch() }
         return drafter
     }
 }

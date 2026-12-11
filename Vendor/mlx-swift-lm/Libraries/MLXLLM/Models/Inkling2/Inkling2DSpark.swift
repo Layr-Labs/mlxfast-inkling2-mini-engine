@@ -492,12 +492,13 @@ public final class Inkling2DSparkModel: Module {
         else { return nil }
         return v
     }()
-    /// Quantization bit-width for DSpark layer-0 MLP weights (`INKLING2_DSPARK_BITS`: 4, 5, 6, 8, or 16; default 6).
+    /// Quantization bit-width for DSpark layer-0 MLP weights (`INKLING2_DSPARK_BITS`: 4, 5, 6, 8, or 16; default 5).
     static let dsparkBits: Int = parseBitsEnv("INKLING2_DSPARK_BITS", allowed: [4, 5, 6, 8, 16], default: 5)
-    /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`INKLING2_DSPARK_DEEP_MLP_BITS`: 4, 5, 6, 8, or 16; default `dsparkBits` = 6).
+    /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`INKLING2_DSPARK_DEEP_MLP_BITS`:
+    /// 4, 5, 6, 8, or 16; default 4 unless `INKLING2_DSPARK_BITS` is explicitly overridden).
     static let dsparkDeepMlpBits: Int = parseBitsEnv(
         "INKLING2_DSPARK_DEEP_MLP_BITS", allowed: [4, 5, 6, 8, 16],
-        default: dsparkBits)
+        default: explicitDsparkBits ?? 4)
     /// Mixed-precision `gateUp` (`DARKBLOOM_INKLING2_DSPARK_GU4`, default ON -> 4-bit 2-step LS aff-Q4; 0 -> layer `mlpBits`).
     static let dsparkGateUpBits: Int? = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_GU4"] {
@@ -506,8 +507,35 @@ public final class Inkling2DSparkModel: Module {
         }
         return explicitDsparkBits == nil ? 4 : nil
     }()
-    /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
-    static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
+    /// Explicit `INKLING2_DSPARK_ATTN_BITS` override (`4`, `6`, `8`, or `16`) sets all attention & context projections.
+    private static let explicitDsparkAttnBits: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_ATTN_BITS"],
+            let v = Int(raw), [4, 6, 8, 16].contains(v)
+        else { return nil }
+        return v
+    }()
+    /// Explicit `INKLING2_DSPARK_ATTN_BLOCK_BITS` override (`4`, `6`, `8`, or `16`) sets transformer attention blocks.
+    private static let explicitDsparkAttnBlockBits: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_ATTN_BLOCK_BITS"],
+            let v = Int(raw), [4, 6, 8, 16].contains(v)
+        else { return nil }
+        return v
+    }()
+    /// Quantization bit-width for DSpark context bridge projections (`kvContext`, `markovContext` guard)
+    /// (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
+    static let dsparkAttnBits: Int = explicitDsparkAttnBits ?? 6
+    /// Quantization bit-width for DSpark layer-0 transformer attention blocks (`qkv`, `o_proj`)
+    /// (`INKLING2_DSPARK_ATTN_BLOCK_BITS`: 4, 6, 8, or 16; default `dsparkAttnBits`). Keeps `kvContext`
+    /// and `markovContext` bridge weights at `dsparkAttnBits`.
+    static let dsparkAttnBlockBits: Int = explicitDsparkAttnBlockBits ?? dsparkAttnBits
+    /// Quantization bit-width for deeper DSpark (L1..L2) transformer attention blocks (`qkv`, `o_proj`)
+    /// (`INKLING2_DSPARK_DEEP_ATTN_BITS`: 4, 6, 8, or 16; default 4 unless attention bits are explicitly overridden).
+    static let dsparkDeepAttnBits: Int = parseBitsEnv(
+        "INKLING2_DSPARK_DEEP_ATTN_BITS", allowed: [4, 6, 8, 16],
+        default: explicitDsparkAttnBlockBits ?? explicitDsparkAttnBits ?? 4)
+    /// Unlock `prepareAffQ4Input` + `affQ4GemmPrepared` for `outFeatures >= 2048` (`down_proj`/`o_proj`/`qkv`)
+    /// (`DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4_2K`, default ON).
+    static let prepAffQ42KEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4_2K")
     /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
     static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
     /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 6).
@@ -4022,9 +4050,10 @@ public final class Inkling2DSparkModel: Module {
         // bf16 models (hidden >= 512, intermediate >= 512) so tiny oracle unit tests keep exact bf16.
         if dtype == .bfloat16, c.hiddenSize >= 512, c.hiddenSize % 64 == 0,
             c.intermediateSize >= 512, c.intermediateSize % 64 == 0,
-            (Self.dsparkBits != 16 || Self.dsparkDeepMlpBits != 16 || Self.dsparkGateUpBits != nil || Self.dsparkAttnBits != 16)
+            (Self.dsparkBits != 16 || Self.dsparkDeepMlpBits != 16 || Self.dsparkGateUpBits != nil
+                || Self.dsparkAttnBits != 16 || Self.dsparkAttnBlockBits != 16 || Self.dsparkDeepAttnBits != 16)
         {
-            let attnBits = Self.dsparkAttnBits
+            let ctxBits = Self.dsparkAttnBits
             var built: [DerivedLayerWeights] = []
             built.reserveCapacity(c.numHiddenLayers)
             var kvCtxBF16List: [MLXArray] = []
@@ -4033,17 +4062,18 @@ public final class Inkling2DSparkModel: Module {
                 let attn = layer.attention
                 let isLast = (index == layers.count - 1)
                 let mlpBits = (index == 0) ? Self.dsparkBits : Self.dsparkDeepMlpBits
+                let blockAttnBits = (index == 0) ? Self.dsparkAttnBlockBits : Self.dsparkDeepAttnBits
                 let guBits = Self.dsparkGateUpBits ?? mlpBits
                 let qkvW = concatenated(
                     [attn.qProj.weight, attn.kProj.weight, attn.vProj.weight], axis: 0)
-                let qkvQ = Self.quantizeWeight(qkvW, bits: attnBits, tiled: true)
+                let qkvQ = Self.quantizeWeight(qkvW, bits: blockAttnBits, tiled: true)
                 let qOnlyQ: QuantizedLinearWeights? = nil
                 let kvOnlyQ: QuantizedLinearWeights? = nil
-                let oQ = Self.quantizeWeight(attn.oProj.weight, bits: attnBits, tiled: !isLast)
+                let oQ = Self.quantizeWeight(attn.oProj.weight, bits: blockAttnBits, tiled: !isLast)
                 let kvCtxW = concatenated(
                     [attn.kProjContext.weight, attn.vProjContext.weight], axis: 0)
                 kvCtxBF16List.append(kvCtxW)
-                let kvCtxQ = Self.quantizeWeight(kvCtxW, bits: attnBits, tiled: true)
+                let kvCtxQ = Self.quantizeWeight(kvCtxW, bits: ctxBits, tiled: true)
                 // Interleave [gate[0], up[0], gate[1], up[1], ...] for single-pass fused SwiGLU.
                 // Pre-tile all M=8 projections (`qkv`, `o` L0/L1, `gateUp` L0/L1, `down` L0..L1, `kvContext` L0..L2)
                 // for 100% coalesced 256B MMA bursts; keep L2 `o`, `gateUp`, and (when Q5_OPT>0) `down` row-major for fast M<=4 GEMV.
@@ -4207,19 +4237,22 @@ public final class Inkling2DSparkModel: Module {
                 outFlat = parts.count == 1 ? parts[0] : concatenated(parts, axis: 0)
             } else {
                 let sk: Int, nsg: Int
+                let usePrep = Self.prepAffQ4Enabled
+                    && q.outFeatures >= (Self.prepAffQ42KEnabled ? 2048 : 4096)
+                    && m <= 32 && k % 64 == 0
                 if siluMul || q.outFeatures >= 8192 || m >= 32 {
                     sk = 1; nsg = 1
                 } else if q.outFeatures >= 4096 {
                     sk = 2; nsg = 2
                 } else if k >= 4096 {
-                    sk = 8; nsg = 1
+                    sk = usePrep ? 4 : 8; nsg = 1
                 } else {
                     sk = k >= 2048 ? 4 : 2; nsg = 1
                 }
                 let groups = (q.outFeatures + 8 * nsg - 1) / (8 * nsg), threads = 32 * sk * nsg
                 let mTiles = (m + 7) / 8
                 let flags = (nsg << 6) | (sk << 2) | (siluMul ? 2 : 0) | 1
-                if Self.prepAffQ4Enabled, q.outFeatures >= 4096, m <= 32, k % 64 == 0 {
+                if usePrep {
                     let ng = k / 64
                     let prepGroups = (ng + 3) / 4
                     let prep = Self.runCached(122, m, k, mTiles, 0, [flat]) {
@@ -4229,8 +4262,9 @@ public final class Inkling2DSparkModel: Module {
                             outputShapes: [[mTiles * ng * 512], [mTiles * ng * 8]],
                             outputDTypes: [.float16, .float16])
                     }
+                    let p0 = slcDep.map { depends(input: prep[0], dependencies: [$0]) } ?? prep[0]
                     outFlat = Self.preparedAffQ4(
-                        prep[0], prep[1], q, rows: m, splitK: sk, outputGroups: nsg, siluMul: siluMul)
+                        p0, prep[1], q, rows: m, splitK: sk, outputGroups: nsg, siluMul: siluMul)
                 } else {
                     outFlat = Self.runCached(16, m, k, q.outFeatures, flags, [flat, q.weight, q.scales]) {
                         Self.affQ4GemmKernel.prepare(
@@ -4672,6 +4706,13 @@ public final class Inkling2DSparkModel: Module {
         }
         let mid = quantizedLinear(h, gateUp, siluMul: true, slcDep: slcDep)
         return (quantizedLinear(mid, down), sum)
+    }
+
+    /// Pre-builds the Q3 shortlist SLC-touch PSO (first used by the first speculated round).
+    func prewarmShortlistTouch() {
+        guard let prepared = shortlistTouchWeights else { return }
+        let dep = MLXArray.zeros([1, 2, 2304], dtype: .bfloat16)
+        eval(Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: dep))
     }
 
     func prepareShortlistTouch(head: Inkling2DSparkFoldedHead) {
