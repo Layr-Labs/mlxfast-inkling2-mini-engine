@@ -112,6 +112,20 @@ enum Inkling2EarlySubmit {
         return v > 0 ? v : nil
     }()
     @TaskLocal static var strideOverride: Int? = nil
+    /// Visits between the first verify flushes before `verifyStride` applies
+    /// (`DARKBLOOM_INKLING2_LAYER_SUBMIT_RAMP`, comma separated, default `1,2,4`; `0` turns it off).
+    static let verifyRamp: [Int] = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LAYER_SUBMIT_RAMP"] else {
+            return [1, 2, 4]
+        }
+        return raw.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            .filter { $0 > 0 }
+    }()
+
+    /// Visits from verify flush `done` (1-based) to the next one.
+    static func verifyStep(done: Int, stride: Int) -> Int {
+        strideOverride == nil && done <= verifyRamp.count ? verifyRamp[done - 1] : stride
+    }
 
     static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
         let s: Int
