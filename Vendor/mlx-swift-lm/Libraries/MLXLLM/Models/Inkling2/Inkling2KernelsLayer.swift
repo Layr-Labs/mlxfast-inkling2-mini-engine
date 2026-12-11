@@ -1610,13 +1610,14 @@ if (tid < OUTS * SK) {
     static let mixDownMultiRowEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_MULTI"] != "0"
 
-    /// `DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW=0` disables prologue `dw` weight hoisting in
-    /// `mixDownKernel` (default ON when `DARKBLOOM_INKLING2_D7_5 != 0`, 0-ULP).
+    /// `DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW=1` enables prologue `dw` weight hoisting in
+    /// `mixDownKernel` (default OFF — activation-before-weight-flood ordering avoids register
+    /// pressure and memory contention during row-mix/norm, 0-ULP).
     static let mixDownHoistDW: Bool = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW"]?.lowercased() {
             return !["0", "false", "off", "no"].contains(raw)
         }
-        return Inkling2PrefillOpt.d75Enabled
+        return false
     }()
 
     static func rowMixDown(
