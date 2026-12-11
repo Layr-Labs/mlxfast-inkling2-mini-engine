@@ -679,13 +679,15 @@ extension Inkling2Kernels {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MX8_PAIR6_DOWN"]?.lowercased()
         return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }()
-    /// Low-GPR `fusedDownPostSc5` (`TG=768`) prefetch (`0` default: avoids 64-GPR cliff in 24-SG TG).
-    static let fusedDownSc5PF: Int = {
+    /// Low-GPR `fusedDownPostSc5` prefetch override (`DARKBLOOM_INKLING2_FUSED_DOWN_SC5_PF=0|1|2`;
+    /// unset defaults to `1` for `DT=16` `Halb-Kachel` [`93-94` GPR, `0 B` spill] and `0` for `DT=32` `TG=768`).
+    static let fusedDownSc5PFOverride: Int? = {
         guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_SC5_PF"] ?? ""),
             (0 ... 2).contains(v)
-        else { return 0 }
+        else { return nil }
         return v
     }()
+    static var fusedDownSc5PF: Int { fusedDownSc5PFOverride ?? 0 }
     /// Low-GPR `fusedDownPostSc5` (`TG=768`) multi-pair opt (`1` default: drops `nwv` prefetch regs).
     static let fusedDownSc5Opt: Int = {
         guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_SC5_OPT"] ?? ""),
@@ -3679,31 +3681,41 @@ inline void ink2e_mxp6_dot_r1(
                     pairs = items[item * 3 + 2];
                 }
             }
-            if (expert >= 0) {
-                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off);
+            const int sgPairs = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(pairs) : pairs;
+            const int effExpert = (DT < 32 && PACK_PLAN && SINGLE && expert < 0) ? simd_max(expert) : expert;
+            if (effExpert >= 0) {
+                uint effPw = ink2_pw;
+                if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
+                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
+                    if (pairs == 0) effPw = 0u;
+                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
+                    else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
+                }
+                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
                 const int sub = int(tid) % SK;
                 const int nl = int(tid) / SK;
                 const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
                 const bool valid = n < N;
                 const uint row = valid ? uint(n) : 0u;
-                const size_t r0 = size_t(expert) * uint(N) + row;
-                const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
+                const size_t r0 = size_t(effExpert) * uint(N) + row;
+                const float inv = (gs[effExpert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
                 constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
                 const device uint* tileBase = sc5
-                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                    + (size_t(effExpert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
                 const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
                 const uint4 firstWeight = WTILE && sub < K / 32
                     ? *((const device uint4*)wBase) : uint4(0);
                 const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
                 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
-                    const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
+                    const int nb = SINGLE ? sgPairs : min(MAXP, pairs - first);
+                    const int storePairs = SINGLE ? pairs : min(MAXP, pairs - first);
                     float acc[MAXP];
                     ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
                         x, ink2_list + first, nb, wBase,
                         sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row & 3u, firstWeight);
                     #pragma unroll
                     for (int p = 0; p < MAXP; p++) {
-                        if (p >= nb) {
+                        if (p >= storePairs) {
                             break;
                         }
                         const float v = ink2e_chain_total<SK>(acc[p]);
@@ -3762,6 +3774,16 @@ inline void ink2e_mxp6_dot_r1(
                             hh[u] = (q < 3) ? mp[q * mps1 + mpe] : as_type<T>(shuf[u]);
                         }
                     }
+                    // AN_FIRST: the three carried-state values are read here, with the mp/cw
+                    // reads, instead of one at a time behind the out/rt/sn stores (an is an input,
+                    // never written by this kernel): same values, same stores, same order.
+                    T anv0 = T(0), anv1 = T(0), anv2 = T(0);
+                    if constexpr (AN_FIRST) {
+                        const size_t anB = size_t(t) * 3;
+                        anv0 = an[(anB + 0) * H + e];
+                        anv1 = an[(anB + 1) * H + e];
+                        anv2 = an[(anB + 2) * H + e];
+                    }
                     const float4 c4 = ((const device float4*)cw)[e];
                     const float norm = 1.0f / metal::precise::sqrt(float(5));
                     float acc = fma(float(hh[0]), c4.x, 0.0f);
@@ -3774,9 +3796,15 @@ inline void ink2e_mxp6_dot_r1(
                     out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
                     if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
                     const size_t base = size_t(t) * 3;
+                    if constexpr (AN_FIRST) {
+                        sn[(base + 0) * (2 * H) + e] = anv0; sn[(base + 0) * (2 * H) + H + e] = hh[1];
+                        sn[(base + 1) * (2 * H) + e] = anv1; sn[(base + 1) * (2 * H) + H + e] = hh[2];
+                        sn[(base + 2) * (2 * H) + e] = anv2; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    } else {
                     sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
                     sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
                     sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    }
                     return;
                 }
                 if (int(gtid) >= PT * live) return;
@@ -3784,6 +3812,13 @@ inline void ink2e_mxp6_dot_r1(
                 const int e = int(threadgroup_position_in_grid.x) * PT + j;
                 if (e >= H) return;
                 const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                T anv0 = T(0), anv1 = T(0), anv2 = T(0);
+                if constexpr (AN_FIRST) {
+                    const size_t anB = size_t(t) * 3;
+                    anv0 = an[(anB + 0) * H + e];
+                    anv1 = an[(anB + 1) * H + e];
+                    anv2 = an[(anB + 2) * H + e];
+                }
                 const float4 c4 = ((const device float4*)cw)[e];
                 const float norm = 1.0f / metal::precise::sqrt(float(5));
                 const int q0 = (sib && t == 2) ? 1 : t;
@@ -3821,9 +3856,15 @@ inline void ink2e_mxp6_dot_r1(
                 out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
                 if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
                 const size_t base = size_t(t) * 3;
+                if constexpr (AN_FIRST) {
+                    sn[(base + 0) * (2 * H) + e] = anv0; sn[(base + 0) * (2 * H) + H + e] = hh[1];
+                    sn[(base + 1) * (2 * H) + e] = anv1; sn[(base + 1) * (2 * H) + H + e] = hh[2];
+                    sn[(base + 2) * (2 * H) + e] = anv2; sn[(base + 2) * (2 * H) + H + e] = h3;
+                } else {
                 sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
                 sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
                 sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                }
                 return;
             }
             // The 1D capture post-MLP for this tile's elements.
@@ -3891,6 +3932,17 @@ inline void ink2e_mxp6_dot_r1(
     /// Same sums, same conv chain, same stores: same bits. 0 = the record's chain.
     static let fusedDownPostParallelRows =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS"] != "0"
+    /// `DARKBLOOM_INKLING2_POST_AN_FIRST` (default 1): in the `PARTAIL` tail of the fused down +
+    /// capture post-MLP each thread reads its three carried-state values (`an`, an input) up front
+    /// with its `mp`/`cw` reads instead of one at a time behind its own `out`/`rt`/`sn` stores (a
+    /// chain of three dependent load round trips). Same values, same stores. 0 = record.
+    static let fusedDownPostAnFirst =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POST_AN_FIRST"] != "0"
+    /// `DARKBLOOM_INKLING2_FUSED_DOWN_DT16=0` disables `Halb-Kachel` (`DT=16, PT=2, TG=384, PF1=1`)
+    /// on `W=3` packed-plan `fusedDownPostSc5` (default ON; `0-ULP`, halves TG size `768 -> 384` for
+    /// `2` concurrent TGs/core and `1,152` TGs with zero-divergence `simd_max(pairs)` pairing).
+    static let fusedDownPostDT16Enabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DT16"] != "0"
     /// `DARKBLOOM_INKLING2_PARTAIL_SHUF=0` disables reusing each live row's rounded `h3` MoE combine
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
@@ -4828,17 +4880,24 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
-                    let fPf = fusedDownSc5PF
+                    let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
+                        && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
+                    let fusedDT = useDT16 ? 16 : downThreads
+                    let fusedPT = useDT16 ? 2 : downPerTile
+                    let fPf = fusedDownSc5PFOverride ?? (useDT16 ? 1 : 0)
                     let fOpt = fusedDownSc5Opt
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
-                        && downPerTile * rows <= 32
+                        && fusedPT * rows <= 32
+                    let anFirst = fusedDownPostParallelRows && fusedDownPostAnFirst
                     let fusedKey = LaunchKey(
                         kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a + 16_000_000_000 * fPf + 64_000_000_000 * fOpt,
                         b: hidden, c: intermediate, d: experts, e: topK,
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
-                            + 80_000 * (parTailShuf ? 1 : 0))
+                            + 80_000 * (parTailShuf ? 1 : 0)
+                            + 160_000 * (useDT16 ? 1 : 0)
+                            + 320_000 * (anFirst ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
@@ -4846,13 +4905,14 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("NP4_OPT", moeBit4), ("WTILE", useWTile), ("PACK_PLAN", packedPlan),
                              ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                              ("NARROW_MUL", useNarrow),
-                             ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
+                             ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
-                             ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
+                             ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf),
+                             ("AN_FIRST", anFirst)]
                         return fusedDownPostSc5Kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
-                            grid: (hidden / downPerTile * slots * downThreads, 1, 1),
-                            threadGroup: (slots * downThreads, 1, 1),
+                            grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
+                            threadGroup: (slots * fusedDT, 1, 1),
                             outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
                             outputDTypes: [x.dtype, x.dtype, x.dtype])
                     }
