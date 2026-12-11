@@ -19,6 +19,12 @@ enum Inkling2PrefillGEMM {
     /// `DARKBLOOM_INKLING2_PRE_CTRL3_SHARED=0|1`: split shared `rh` plane + `qFast` 3-gate down GEMM
     /// on sliding controlled visits (`-94.4 MB` BF16 stores + L2-shared `rh` reads, `0-ULP` exact, default `1`).
     static let gate3SharedEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PRE_CTRL3_SHARED", default: true)
+    /// `DARKBLOOM_INKLING2_PF_GEMM_ALL64=0|1`: use `pp_64x64_2x2` across all dense prefill GEMMs
+    /// (`oProj` + QKV, 0-ULP verified on warmup, default `1`).
+    static let all64Enabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_GEMM_ALL64", default: true)
+    /// `DARKBLOOM_INKLING2_PF_MLP_GATE1=0|1`: use 4-SG interleaved thin-NAX `ppGate1DownKernel`
+    /// for single-gate MLP controller down (`[M, 4608] @ [4608, 64]`, boot-checked 0-ULP, default `1`).
+    static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
     private static var kvSplitActive: Bool { kvSplitEnabled }
     private static let logEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
     @TaskLocal static var override: Bool? = nil
@@ -139,7 +145,9 @@ enum Inkling2PrefillGEMM {
             let benchM = (k < 3 * max512) ? 512 : m
             let candidate: FastConfig? = Inkling2PrefillGEMM.envFastConfig.forced
                 ? Inkling2PrefillGEMM.envFastConfig.config
-                : Inkling2PrefillGEMM.pp32x128
+                : (Inkling2PrefillGEMM.all64Enabled
+                    ? Inkling2PrefillGEMM.pp64x64
+                    : Inkling2PrefillGEMM.pp32x128)
             guard let cfg = candidate, k % cfg.bk == 0 else { return nil }
             let xSynth = sin((MLXArray(0 ..< (benchM * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
                 .asType(dtype).reshaped(benchM, k)
@@ -329,6 +337,16 @@ enum Inkling2PrefillGEMM {
                 _ = gate3SharedResolver.ok(m: 64, n: n, k: k, dtype: w0.dtype, w0: w0, w1: w1, w2: w2)
                 _ = gate3SharedResolver.ok(m: 65, n: n, k: k, dtype: w0.dtype, w0: w0, w1: w1, w2: w2)
             }
+            if gate1DownEnabled {
+                let wm = ctrl.mlp.down
+                if wm.ndim == 2, wm.dtype == .bfloat16 || wm.dtype == .float16 {
+                    let mn = wm.dim(0), mk = wm.dim(1)
+                    if mk >= 256, mk % 64 == 0, mn >= 32, mn <= 128, mn % 32 == 0 {
+                        _ = gate1Resolver.ok(m: 64, n: mn, k: mk, dtype: wm.dtype, w: wm)
+                        _ = gate1Resolver.ok(m: 65, n: mn, k: mk, dtype: wm.dtype, w: wm)
+                    }
+                }
+            }
             break
         }
     }
@@ -447,6 +465,134 @@ enum Inkling2PrefillGEMM {
         return (out[0].reshaped(outShape), out[1].reshaped(outShape), out[2].reshaped(outShape))
     }
 
+    private static let gate1Launches = Gate3LaunchCache()
+    private final class Gate1Resolver: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [Gate3VerifyKey: Bool] = [:]
+        func ok(m: Int, n: Int, k: Int, dtype: DType, w: MLXArray) -> Bool {
+            let alignM = (m % 32 == 0)
+            let key = Gate3VerifyKey(n: n, k: k, alignM: alignM, dtype: dtype)
+            if let hit = lock.withLock({ cache[key] }) { return hit }
+            let vm = alignM ? 64 : 65
+            let x0 = sin((MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0017)) - Float(0.4)).asType(dtype).reshaped(vm, k)
+            eval(x0, w)
+            let out = Inkling2PrefillGEMM.runGate1(x0, w)
+            let ref = MLX.matmul(x0, w.T)
+            eval(out, ref)
+            let good = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
+            Memory.clearCache()
+            return lock.withLock { cache[key] = good; return good }
+        }
+    }
+    private static let gate1Resolver = Gate1Resolver()
+
+    private static func runGate1(_ x: MLXArray, _ w: MLXArray) -> MLXArray {
+        let m = x.dim(0), k = x.dim(1), n = w.dim(0)
+        let tilesM = (m + 31) / 32, tilesN = (n + 31) / 32
+        let launch = gate1Launches.launch(Gate3Key(m: m, n: n, k: k, dtype: x.dtype)) {
+            ppGate1DownKernel.prepare(
+                template: [
+                    ("T", x.dtype), ("N", n), ("K", k),
+                    ("ALIGN_M", m % 32 == 0), ("ALIGN_N", n % 32 == 0),
+                ],
+                grid: (tilesN * 128, tilesM, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[m, n]], outputDTypes: [x.dtype])
+        }
+        return launch([x, w])[0]
+    }
+
+    static func matmulGate1(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray? {
+        guard gate1DownEnabled, fastActive, !Inkling2RowExact.active,
+            x.ndim >= 2, w.ndim == 2,
+            x.dtype == .bfloat16 || x.dtype == .float16, w.dtype == x.dtype
+        else { return nil }
+        let shape = x.shape, k = shape.last!, m = x.size / max(k, 1), n = w.dim(0)
+        guard k == w.dim(1), k >= 256, k % 64 == 0, n >= 32, n <= 128, n % 32 == 0, m >= 32 else {
+            return nil
+        }
+        guard gate1Resolver.ok(m: m, n: n, k: k, dtype: x.dtype, w: w) else { return nil }
+        return runGate1(x.reshaped(m, k), w).reshaped(Array(shape.dropLast()) + [n])
+    }
+
+    private static let ppGate1DownKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gate1_down",
+        inputNames: ["x", "w"],
+        outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int r0 = int(threadgroup_position_in_grid.y) * 32;
+const int c0 = int(threadgroup_position_in_grid.x) * 32;
+const bool valid = (r0 < M && c0 < N);
+threadgroup float tgbuf[3 * 1024];
+auto t0 = dg::make_dst<T>(); auto t1 = dg::make_dst<T>(); dg::zero_dst(t0); dg::zero_dst(t1);
+vec<float, 8> c00, c01, c10, c11;
+const short2 fc = dg::coord(lane);
+if (valid) {
+    const device T* ap0 = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+    const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+    const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+    const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+    const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+    const device T* bp0 = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+    const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+    const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+    const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+    const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+    _Pragma("clang loop unroll(disable)")
+    for (int k0 = int(sg) * 64; k0 < K; k0 += 256) {
+        const device T* ap = ap0 + k0;
+        const device T* bp = bp0 + k0;
+        vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+        dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+        dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 64; s += 32) {
+            dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+            dg::mma_t<T>(t0, a0, b0_0, b0_1);
+            dg::load_frag(a0, ap + 16, ao0, ao1);
+            dg::mma_t<T>(t1, a1, b0_0, b0_1);
+            dg::load_frag(a1, ap + 16, ao2, ao3);
+            ap += 32; bp += 32;
+            if (s == 0) {
+                dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+                dg::mma_t<T>(t0, a0, b1_0, b1_1);
+                dg::load_frag(a0, ap, ao0, ao1);
+                dg::mma_t<T>(t1, a1, b1_0, b1_1);
+                dg::load_frag(a1, ap, ao2, ao3);
+            } else {
+                dg::mma_t<T>(t0, a0, b1_0, b1_1);
+                dg::mma_t<T>(t1, a1, b1_0, b1_1);
+            }
+        }
+    }
+}
+dg::unload_dst(t0, c00, c01); dg::unload_dst(t1, c10, c11);
+if (sg > 0u) {
+    threadgroup float* dst = tgbuf + (sg - 1u) * 1024u + lane;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 8; i++) {
+        dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
+        dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u && valid) {
+    _Pragma("clang loop unroll(full)")
+    for (uint p = 1u; p < 4u; p++) {
+        threadgroup float* src = tgbuf + (p - 1u) * 1024u + lane;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 8; i++) {
+            c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
+            c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
+        }
+    }
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+}
+"""#,
+        header: header, ensureRowContiguous: true)
+
     private static let ppGate3DownSharedKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gate3_down_shared",
         inputNames: ["rh", "m0", "m1", "m2", "w0", "w1", "w2"],
@@ -463,7 +609,8 @@ const int M = int(rh_shape[0]);
 const int r0 = int(threadgroup_position_in_grid.y) * 32;
 const bool valid = (r0 < M && c0 < N);
 threadgroup float tgbuf[3 * 1024];
-vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+auto t0 = dg::make_dst<T>(); auto t1 = dg::make_dst<T>(); dg::zero_dst(t0); dg::zero_dst(t1);
+vec<float, 8> c00, c01, c10, c11;
 const short2 fc = dg::coord(lane);
 if (valid) {
     const device T* rh0 = ALIGN_M ? (rh + size_t(r0 + int(fc.y)) * H + int(fc.x)) : (rh + size_t(r0) * H + int(fc.x));
@@ -487,24 +634,25 @@ if (valid) {
         _Pragma("clang loop unroll(full)")
         for (int s = 0; s < 64; s += 32) {
             dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-            dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+            dg::mma_t<T>(t0, a0, b0_0, b0_1);
             dg::load_frag(a0, ap + 16, ao0, ao1);
-            dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+            dg::mma_t<T>(t1, a1, b0_0, b0_1);
             dg::load_frag(a1, ap + 16, ao2, ao3);
             ap += 32; bp += 32;
             if (s == 0) {
                 dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-                dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                dg::mma_t<T>(t0, a0, b1_0, b1_1);
                 dg::load_frag(a0, ap, ao0, ao1);
-                dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+                dg::mma_t<T>(t1, a1, b1_0, b1_1);
                 dg::load_frag(a1, ap, ao2, ao3);
             } else {
-                dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-                dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+                dg::mma_t<T>(t0, a0, b1_0, b1_1);
+                dg::mma_t<T>(t1, a1, b1_0, b1_1);
             }
         }
     }
 }
+dg::unload_dst(t0, c00, c01); dg::unload_dst(t1, c10, c11);
 if (sg > 0u) {
     threadgroup float* dst = tgbuf + (sg - 1u) * 1024u + lane;
     _Pragma("clang loop unroll(full)")
@@ -545,7 +693,8 @@ const int r0 = int(threadgroup_position_in_grid.y) * 32;
 const int c0 = int(threadgroup_position_in_grid.x) * 32;
 const bool valid = (r0 < M && c0 < N);
 threadgroup float tgbuf[3 * 1024];
-vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+auto t0 = dg::make_dst<T>(); auto t1 = dg::make_dst<T>(); dg::zero_dst(t0); dg::zero_dst(t1);
+vec<float, 8> c00, c01, c10, c11;
 const short2 fc = dg::coord(lane);
 if (valid) {
     const device T* ap0 = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
@@ -568,24 +717,25 @@ if (valid) {
         _Pragma("clang loop unroll(full)")
         for (int s = 0; s < 64; s += 32) {
             dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-            dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+            dg::mma_t<T>(t0, a0, b0_0, b0_1);
             dg::load_frag(a0, ap + 16, ao0, ao1);
-            dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+            dg::mma_t<T>(t1, a1, b0_0, b0_1);
             dg::load_frag(a1, ap + 16, ao2, ao3);
             ap += 32; bp += 32;
             if (s == 0) {
                 dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-                dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                dg::mma_t<T>(t0, a0, b1_0, b1_1);
                 dg::load_frag(a0, ap, ao0, ao1);
-                dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+                dg::mma_t<T>(t1, a1, b1_0, b1_1);
                 dg::load_frag(a1, ap, ao2, ao3);
             } else {
-                dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-                dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+                dg::mma_t<T>(t0, a0, b1_0, b1_1);
+                dg::mma_t<T>(t1, a1, b1_0, b1_1);
             }
         }
     }
 }
+dg::unload_dst(t0, c00, c01); dg::unload_dst(t1, c10, c11);
 if (sg > 0u) {
     threadgroup float* dst = tgbuf + (sg - 1u) * 1024u + lane;
     _Pragma("clang loop unroll(full)")
@@ -624,7 +774,8 @@ if (ty * (WM * 32) >= M || tx * (WN * 32) >= N) return;
 const int r0 = ty * (WM * 32) + (sg / WN) * 32, c0 = tx * (WN * 32) + (sg % WN) * 32;
 const bool valid = (r0 < M && c0 < N);
 threadgroup float tgbuf[(NP - 1) * 4096];
-vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+auto t0 = dg::make_dst<T>(); auto t1 = dg::make_dst<T>(); dg::zero_dst(t0); dg::zero_dst(t1);
+vec<float, 8> c00, c01, c10, c11;
 const short2 fc = dg::coord(lane);
 if (valid) {
 const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
@@ -645,25 +796,26 @@ dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
 _Pragma("clang loop unroll(disable)")
 for (int k0 = 0; k0 < plen - 32; k0 += 32) {
     dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+    dg::mma_t<T>(t0, a0, b0_0, b0_1);
     dg::load_frag(a0, ap + 16, ao0, ao1);
-    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+    dg::mma_t<T>(t1, a1, b0_0, b0_1);
     dg::load_frag(a1, ap + 16, ao2, ao3);
     ap += 32; bp += 32;
     dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-    dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+    dg::mma_t<T>(t0, a0, b1_0, b1_1);
     dg::load_frag(a0, ap, ao0, ao1);
-    dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+    dg::mma_t<T>(t1, a1, b1_0, b1_1);
     dg::load_frag(a1, ap, ao2, ao3);
 }
 dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+dg::mma_t<T>(t0, a0, b0_0, b0_1);
 dg::load_frag(a0, ap + 16, ao0, ao1);
-dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+dg::mma_t<T>(t1, a1, b0_0, b0_1);
 dg::load_frag(a1, ap + 16, ao2, ao3);
-dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+dg::mma_t<T>(t0, a0, b1_0, b1_1);
+dg::mma_t<T>(t1, a1, b1_0, b1_1);
 }
+dg::unload_dst(t0, c00, c01); dg::unload_dst(t1, c10, c11);
 if (part > 0) {
     threadgroup float* dst = tgbuf + (part - 1) * 4096 + sg * 1024 + lane;
     _Pragma("clang loop unroll(full)")
@@ -712,31 +864,33 @@ const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
 const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
 const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
 const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
-vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+auto t0 = dg::make_dst<T>(); auto t1 = dg::make_dst<T>(); dg::zero_dst(t0); dg::zero_dst(t1);
+vec<float, 8> c00, c01, c10, c11;
 vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
 dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
 dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
 _Pragma("clang loop unroll(disable)")
 for (int k0 = 0; k0 < K - 32; k0 += 32) {
     dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+    dg::mma_t<T>(t0, a0, b0_0, b0_1);
     dg::load_frag(a0, ap + 16, ao0, ao1);
-    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+    dg::mma_t<T>(t1, a1, b0_0, b0_1);
     dg::load_frag(a1, ap + 16, ao2, ao3);
     ap += 32; bp += 32;
     dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-    dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+    dg::mma_t<T>(t0, a0, b1_0, b1_1);
     dg::load_frag(a0, ap, ao0, ao1);
-    dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+    dg::mma_t<T>(t1, a1, b1_0, b1_1);
     dg::load_frag(a1, ap, ao2, ao3);
 }
 dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+dg::mma_t<T>(t0, a0, b0_0, b0_1);
 dg::load_frag(a0, ap + 16, ao0, ao1);
-dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+dg::mma_t<T>(t1, a1, b0_0, b0_1);
 dg::load_frag(a1, ap + 16, ao2, ao3);
-dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+dg::mma_t<T>(t0, a0, b1_0, b1_1);
+dg::mma_t<T>(t1, a1, b1_0, b1_1);
+dg::unload_dst(t0, c00, c01); dg::unload_dst(t1, c10, c11);
 dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
 dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
 """#,
@@ -782,6 +936,38 @@ inline void mma(thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const
     op.run(ta, tb, tc);
     _Pragma("clang loop unroll(full)")
     for (short i = 0; i < 8; i++) { c0[i] = tc[i]; c1[i] = tc[8 + i]; }
+}
+template <typename AT>
+inline auto make_dst() {
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ta = op.template get_left_input_cooperative_tensor<AT, AT, float>();
+    auto tb = op.template get_right_input_cooperative_tensor<AT, AT, float>();
+    return op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(ta)>, metal::remove_addrspace_t<decltype(tb)>, float>();
+}
+template <typename TC>
+inline void zero_dst(thread TC& tc) {
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 16; i++) tc[i] = 0.0f;
+}
+template <typename TC>
+inline void unload_dst(thread TC& tc, thread vec<float, 8>& c0, thread vec<float, 8>& c1) {
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 8; i++) { c0[i] = tc[i]; c1[i] = tc[8 + i]; }
+}
+template <typename AT, typename TC>
+inline void mma_t(thread TC& tc, thread const vec<AT, 8>& a,
+                  thread const vec<AT, 8>& b0, thread const vec<AT, 8>& b1) {
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ta = op.template get_left_input_cooperative_tensor<AT, AT, float>();
+    auto tb = op.template get_right_input_cooperative_tensor<AT, AT, float>();
+    _Pragma("clang loop unroll(full)")
+    for (short i = 0; i < 8; i++) { ta[i] = a[i]; tb[i] = b0[i]; tb[8 + i] = b1[i]; }
+    op.run(ta, tb, tc);
 }
 template <typename T, int N, bool ALIGN_M, bool ALIGN_N>
 inline void store_frag16x32(

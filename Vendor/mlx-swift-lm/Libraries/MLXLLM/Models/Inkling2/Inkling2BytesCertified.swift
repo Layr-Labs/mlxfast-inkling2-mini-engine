@@ -44,6 +44,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         else { return 3 }
         return max(0, min(v, 3))
     }()
+    /// Certified `half2` per-block FMA in Stage-1 SIMT K-loop (`INKLING2_CERTIFIED_NAX_HACC2=0|1`, default `1`):
+    /// accumulates 4 `half4` steps per 64-K block in `half2` (8 terms/lane, `|sum| <= 1808 << 65504`, Higham bound
+    /// `gamma_8^(16) = 3.92e-3`, certified `qEps = 5.0e-3` in `rnorm4`), flushing to FP32 once per block.
+    static let naxHalfAcc2: Bool = {
+        let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_NAX_HACC2"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     /// Draft-seeded NAX H256+4D-SignSym LM head mode (`DARKBLOOM_INKLING2_DRAFT_SEED_NAX=0|1|2`, default `2`):
     /// `0` = unseeded baseline, `1` = draft-seeded exact (no L2R abort), `2` = draft-seeded + exact L2R abort.
     static let draftSeedNaxMode: Int = {
@@ -3078,7 +3085,32 @@ uint mx=ml!=0u?ink2_float_to_ord(lf):0u;
 if (mx>atomic_load_explicit(A32(meta)+lane,MOR)) atomic_fetch_max_explicit(A32(meta)+lane,mx,MOR);
 if (bp>reinterpret_cast<const device ulong*>(meta+48u)[lane]) atomic_max_explicit(A64(meta+48u)+lane,bp,MOR);
 }
-template <int ACTIVE_R, int RC, int K>
+template <int ACTIVE_R, int RC, int K, bool HACC2, bool IS0>
+IA void ink2_nax_s1_acc(
+    half4 H0, half4 H1, half4 H2, half4 H3, const device half4* x4, uint gbOff,
+    thread float (&acc)[4][RC], thread half2 (&ha2)[4][ACTIVE_R]) {
+    if constexpr (HACC2) {
+        #pragma unroll
+        for (int r=0;r<ACTIVE_R;++r) {
+            half4 xh=x4[size_t(r)*(uint(K)>>2u)+gbOff];
+            if constexpr (IS0) {
+                ha2[0][r]=fma(H0.xy,xh.xy,H0.zw*xh.zw); ha2[1][r]=fma(H1.xy,xh.xy,H1.zw*xh.zw);
+                ha2[2][r]=fma(H2.xy,xh.xy,H2.zw*xh.zw); ha2[3][r]=fma(H3.xy,xh.xy,H3.zw*xh.zw);
+            } else {
+                ha2[0][r]=fma(H0.xy,xh.xy,fma(H0.zw,xh.zw,ha2[0][r])); ha2[1][r]=fma(H1.xy,xh.xy,fma(H1.zw,xh.zw,ha2[1][r]));
+                ha2[2][r]=fma(H2.xy,xh.xy,fma(H2.zw,xh.zw,ha2[2][r])); ha2[3][r]=fma(H3.xy,xh.xy,fma(H3.zw,xh.zw,ha2[3][r]));
+            }
+        }
+    } else {
+        float4 f0=float4(H0), f1=float4(H1), f2=float4(H2), f3=float4(H3);
+        #pragma unroll
+        for (int r=0;r<ACTIVE_R;++r) {
+            float4 xv=float4(x4[size_t(r)*(uint(K)>>2u)+gbOff]);
+            acc[0][r]+=dot(f0,xv); acc[1][r]+=dot(f1,xv); acc[2][r]+=dot(f2,xv); acc[3][r]+=dot(f3,xv);
+        }
+    }
+}
+template <int ACTIVE_R, int RC, int K, bool HACC2>
 IA void ink2_nax_s1_simt_kloop(
     const device uint4* rw, const device half4* x4, uint k0, uint lane, thread float (&acc)[4][RC]) {
     constexpr uint nblk=uint(K)>>6u;
@@ -3088,11 +3120,14 @@ IA void ink2_nax_s1_simt_kloop(
         uint4 ni; uint2 ns;
         if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
         uint gb=g*16u+k0;
-        #define S1S(W,S,OFF) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
-            for (int r=0;r<ACTIVE_R;++r) { float4 xv=float4(x4[size_t(r)*(uint(K)>>2u)+gb+(OFF)]); \
-                acc[0][r]+=dot(float4(h0),xv); acc[1][r]+=dot(float4(h1),xv); acc[2][r]+=dot(float4(h2),xv); acc[3][r]+=dot(float4(h3),xv); } }
-        S1S(idx4.x,sgn2.x,0u); S1S(idx4.y,sgn2.x>>16u,4u); S1S(idx4.z,sgn2.y,8u); S1S(idx4.w,sgn2.y>>16u,12u);
+        half2 ha2[4][ACTIVE_R];
+        #define S1S(W,S,OFF,IS0) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); ink2_nax_s1_acc<ACTIVE_R,RC,K,HACC2,IS0>(h0,h1,h2,h3,x4,gb+(OFF),acc,ha2); }
+        S1S(idx4.x,sgn2.x,0u,true); S1S(idx4.y,sgn2.x>>16u,4u,false); S1S(idx4.z,sgn2.y,8u,false); S1S(idx4.w,sgn2.y>>16u,12u,false);
         #undef S1S
+        if constexpr (HACC2) {
+            #pragma unroll
+            for (int t=0;t<4;++t) for (int r=0;r<ACTIVE_R;++r) acc[t][r]+=float(ha2[t][r].x)+float(ha2[t][r].y);
+        }
         if (g+1u<nblk) { idx4=ni; sgn2=ns; }
     }
 }
@@ -3176,7 +3211,7 @@ if (tid<32u) {
   rowScale[myR]=bad?0.0h:tgSc[tid]; device half4* rnOut=(device half4*)rnorm4;
   if (!ok) rnOut[myR]=half4(0.0h);
   else if (bad) rnOut[myR]=half4(as_type<half>(ushort(0x7C00u)));
-  else { half4 o; for (uint q=0u;q<4u;++q) o[q]=ink2_f16c((sqrt(tgAcc[tid][q*3u])+4e-4f*(sqrt(tgAcc[tid][q*3u+1u])+sqrt(tgAcc[tid][q*3u+2u])+wbQNorm[q]))*1.005f+1e-5f); rnOut[myR]=o; }
+  else { constexpr float qEps=HACC2?5.0e-3f:4e-4f; half4 o; for (uint q=0u;q<4u;++q) o[q]=ink2_f16c((sqrt(tgAcc[tid][q*3u])+qEps*sqrt(tgAcc[tid][q*3u+1u])+4e-4f*(sqrt(tgAcc[tid][q*3u+2u])+wbQNorm[q]))*1.005f+1e-5f); rnOut[myR]=o; }
 }
 """, header: naxH256Header)
 
@@ -3268,9 +3303,9 @@ if constexpr (USE_SIMT) {
   if (n32<totalN32) {
     const device half4* x4=(const device half4*)xHalf;
     const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
-    if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
-    else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
-    else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
+    if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K, HACC2>(rw, x4, k0, lane, acc); }
+    else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K, HACC2>(rw, x4, k0, lane, acc); }
+    else { ink2_nax_s1_simt_kloop<1, RC, K, HACC2>(rw, x4, k0, lane, acc); }
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
   }
   threadgroup uint tgLb[8][RC]; threadgroup ulong tgBp[8][RC];
@@ -3644,7 +3679,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let wBar = w.asType(.float32).mean(axis: 0)
         let wbQNorm = sqrt(sum(wBar.reshaped([4, k / 4]) * wBar.reshaped([4, k / 4]), axis: 1))
         let out = Self.naxBuildH256Kernel(
-            [w, wBar, wbQNorm], template: [("N", n), ("K", k)],
+            [w, wBar, wbQNorm], template: [("N", n), ("K", k), ("HACC2", Self.naxHalfAcc2)],
             grid: (numN32 * 128, 1, 1), threadGroup: (128, 1, 1),
             outputShapes: [[numN32, nblk, 192], [vPad32], [vPad32, 4]], outputDTypes: [.uint32, .float16, .float16])
         return (out[0], out[1], out[2], wBar)
@@ -3865,11 +3900,15 @@ for (int c=int(tid);c<lr;c+=NT) {
         }([hidden, weight, wBar, softcapTable, upperEnvelope, draftsIn, lrIn, sibIn])
         let xHalf = prep[0], xMeta = prep[1], meta = prep[2]
         let vPad32 = (rows + 31) & ~31, hi4Stride = (rows + 3) & ~3, numBlks = (vPad32 + 255) / 256
+        let hacc2 = Self.naxHalfAcc2
         let s1 = Self.launchCache.launch(
-            LaunchKey(kind: 21, a: r, b: columns, c: rows, d: (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
+            LaunchKey(kind: 21, a: r, b: columns, c: rows, d: (hacc2 ? 4 : 0) | (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
         ) {
             Self.nax4dStage1Kernel.prepare(
-                template: [("K", columns), ("N", rows), ("USE_SIMT", useSimt), ("RC", rc), ("HAS_LIVE_ROWS", hasLR)],
+                template: [
+                    ("K", columns), ("N", rows), ("USE_SIMT", useSimt), ("RC", rc), ("HAS_LIVE_ROWS", hasLR),
+                    ("HACC2", hacc2),
+                ],
                 grid: (numBlks * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[r, hi4Stride], [8, 512]], outputDTypes: [.uint16, .uint32])
         }([pack4d, rowSc, rn4, xHalf, xMeta, lowerEnvelope, lrIn, meta])
