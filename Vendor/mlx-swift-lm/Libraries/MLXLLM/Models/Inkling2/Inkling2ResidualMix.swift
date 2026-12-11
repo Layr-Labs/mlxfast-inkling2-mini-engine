@@ -94,11 +94,17 @@ enum Inkling2ResidualMix {
     }
     private static let kernels = Kernels()
 
-    private static func passProlog(_ states: Int) -> String {
-        """
+    private static let simdMixWeightsEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIMD_MIX_WEIGHTS"] != "0"
+
+    private static func passProlog(_ states: Int, localWeights: Bool = false) -> String {
+        let workspace = localWeights
+            ? "threadgroup float partial[NQ*S*SIMDS], stat[S*SIMDS];\nfloat weights[NQ*S];"
+            : "threadgroup float partial[NQ*S*SIMDS], stat[S*SIMDS], weights[NQ*S];"
+        return """
 constexpr int S=\(states), T=\(threads), PER=(H+T-1)/T, SIMDS=T/32;
 constexpr float EPS=1e-6f; const float SCALE=1.0f/sqrt(float(H));
-threadgroup float partial[NQ*S*SIMDS], stat[S*SIMDS], weights[NQ*S];
+\(workspace)
 const uint row=threadgroup_position_in_grid.y, tid=thread_position_in_threadgroup.x;
 const uint lane=thread_index_in_simdgroup, simd=simdgroup_index_in_threadgroup;
 const size_t base=size_t(row)*H;
@@ -113,6 +119,29 @@ float sum=0.0f; for (int s=0; s<S; ++s) { score[s]=exp(score[s]-top); sum+=score
 for (int s=0; s<S; ++s) weights[q*S+s]=score[s]/sum;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+
+    // One query, at most five scores. Each wave folds the same eight partials in
+    // index order. Lane s owns state s until the normalized weights are broadcast.
+    private static let singleQuerySIMDSoftmaxTail = """
+static_assert(NQ == 1 && S >= 2 && S <= 5, "single-query residual geometry");
+threadgroup_barrier(mem_flags::mem_threadgroup);
+float score = 0.0f;
+if (lane < uint(S)) {
+    float total = 0.0f;
+    for (int g = 0; g < SIMDS; ++g) total += partial[g * S + int(lane)];
+    score = total * SCALE;
+}
+float top = -INFINITY;
+#pragma clang loop unroll(full)
+for (int s = 0; s < S; ++s) top = max(top, simd_shuffle(score, ushort(s)));
+const float numerator = exp((lane < uint(S) ? score : top) - top);
+float sum = 0.0f;
+#pragma clang loop unroll(full)
+for (int s = 0; s < S; ++s) sum += simd_shuffle(numerator, ushort(s));
+const float normalized = numerator / sum;
+#pragma clang loop unroll(full)
+for (int s = 0; s < S; ++s) weights[s] = simd_shuffle(normalized, ushort(s));
 """
 
     private static func pass1AndSoftmax(states: Int) -> String {
@@ -134,12 +163,19 @@ for (int q=0; q<NQ; ++q) { float acc=0.0f; for (int j=0; j<PER; ++j) { const int
 """
     }
 
-    private static func singlePassAndSoftmax(states: Int, lastStateExpr: String? = nil) -> String {
+    private static func singlePassAndSoftmax(
+        states: Int, lastStateExpr: String? = nil, singleQuery: Bool = false
+    ) -> String {
+        let localWeights = singleQuery && simdMixWeightsEnabled && (2 ... 5).contains(states)
         let r = 0 ..< states
         let loadLines = r.map { i in
             let expr = (i == states - 1 && lastStateExpr != nil) ? lastStateExpr! : "float(s\(i)[base+h])"
             return "const float x\(i)=h<H?\(expr):0.0f; v\(i)[j]=x\(i); ss\(i)=fma(x\(i),x\(i),ss\(i));"
         }.joined(separator: "\n")
+        let writePartial = r.map { i in
+            let slot = localWeights ? "simd*S+\(i)" : "(q*S+\(i))*SIMDS+simd"
+            return "partial[\(slot)]=a\(i);"
+        }.joined()
         let rmsFold: String
         if parRmsFoldEnabled {
             rmsFold = """
@@ -162,7 +198,7 @@ const float \(r.map { "is\($0)=rsqrt(t\($0)/float(H)+EPS)" }.joined(separator: "
 """
         }
         return """
-\(passProlog(states))
+\(passProlog(states, localWeights: localWeights))
 float \(r.map { "v\($0)[PER]" }.joined(separator: ",")); float \(r.map { "ss\($0)=0.0f" }.joined(separator: ","));
 for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; \(loadLines) }
 \(r.map { "ss\($0)=simd_sum(ss\($0));" }.joined(separator: ""))
@@ -172,9 +208,9 @@ for (int q=0; q<NQ; ++q) {
 float \(r.map { "a\($0)=0.0f" }.joined(separator: ","));
 for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; const float qv=h<H?queries[q*H+h]:0.0f; \(r.map { "a\($0)=fma(v\($0)[j],qv,a\($0));" }.joined(separator: "")) }
 \(r.map { "a\($0)=simd_sum(a\($0));" }.joined(separator: ""))
-if (lane==0) { \(r.map { "partial[(q*S+\($0))*SIMDS+simd]=a\($0);" }.joined(separator: "")) }
+if (lane==0) { \(writePartial) }
 }
-\(softmaxTail)
+\(localWeights ? singleQuerySIMDSoftmaxTail : softmaxTail)
 """
     }
 
@@ -258,7 +294,9 @@ else { op[c0]=ov[0]; op[c0+1]=ov[1]; op[c0+2]=ov[2]; op[c0+3]=ov[3]; }
         let wNames = (0 ..< outputs).map { "w\($0)" }
         let oNames = (0 ..< outputs).map { "o\($0)" }
         let singlePass = states >= 2 && states <= 5
-        let pass1 = singlePass ? singlePassAndSoftmax(states: states) : pass1AndSoftmax(states: states)
+        let pass1 = singlePass
+            ? singlePassAndSoftmax(states: states, singleQuery: outputs == 1)
+            : pass1AndSoftmax(states: states)
         let mixLine: String
         if singlePass {
             let wLoads = (0 ..< states).map { "wq\($0)=weights[q*S+\($0)]" }.joined(separator: ", ")
@@ -557,7 +595,7 @@ p0[i]=rh; p0[H+i]=bfloat(m0*im0); p1[i]=rh; p1[H+i]=bfloat(m1*im1); p2[i]=rh; p2
             outputNames: ["resOut", "convNext", "mlpOut"],
             source: """
 constexpr int NQ=1, NG=H/128; const int L=int(threadgroups_per_grid.y);
-\(singlePassAndSoftmax(states: states, lastStateExpr: convLastExpr))
+\(singlePassAndSoftmax(states: states, lastStateExpr: convLastExpr, singleQuery: true))
 threadgroup float tmp[H], sh[32]; const float \(wLoads);
 for (int j=0; j<PER; ++j) { const int h=int(tid)+j*T; if (h<H) { float acc=0.0f; \(fmas) tmp[h]=acc; } }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -578,7 +616,7 @@ device Y* op=mlpOut+base;
             inputNames: inBase + ["queries", "ms0", "ms1", "inv0", "inv1", "mw"],
             outputNames: ["resOut", "convNext", "mlpInOut", "giOut"],
             source: "constexpr int NQ=1; const int L=int(threadgroups_per_grid.y);\n"
-                + singlePassAndSoftmax(states: states, lastStateExpr: convLastExpr) + "\n" + tail,
+                + singlePassAndSoftmax(states: states, lastStateExpr: convLastExpr, singleQuery: true) + "\n" + tail,
             header: postAttnConvHeader, ensureRowContiguous: true)
     }
 
@@ -749,7 +787,7 @@ const size_t base_g=size_t(row_g)*H;
 constexpr int T_G=\(threads), PER_G=(H+T_G-1)/T_G, SIMDS_G=T_G/32;
 float xh[PER_G]; float sh=0.0f;
 {
-\(singlePassAndSoftmax(states: states))
+\(singlePassAndSoftmax(states: states, singleQuery: true))
 const float \(wLoadsS);
 for (int j=0; j<PER; ++j) {
 const int i=int(tid)+j*T;
