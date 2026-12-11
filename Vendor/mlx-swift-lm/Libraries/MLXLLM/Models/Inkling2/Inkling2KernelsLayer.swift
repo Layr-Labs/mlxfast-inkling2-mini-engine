@@ -1391,30 +1391,38 @@ if constexpr (MD_MMA_OK) {
             if (lane == 0) red[s * RSTR + sgi] = a;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < S) {
+        float localScale = 0.0f;
+        if (LOCAL_FOLD ? lane < S : tid < S) {
+            const int state = LOCAL_FOLD ? lane : tid;
             float t = 0.0f;
             #pragma unroll
-            for (int s = 0; s < NSGP; s++) t += red[tid * RSTR + s];
-            red[S * RSTR + tid] = metal::precise::rsqrt(t * rinv + 1e-6f);
+            for (int s = 0; s < NSGP; s++) t += red[state * RSTR + s];
+            const float scale = metal::precise::rsqrt(t * rinv + 1e-6f);
+            if constexpr (LOCAL_FOLD) localScale = scale;
+            else red[S * RSTR + tid] = scale;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (!LOCAL_FOLD) threadgroup_barrier(mem_flags::mem_threadgroup);
+        // MMA scratch is idle until all waves have staged xs and crossed its barrier.
+        static_assert(!MD_MMA_OK || OUTS * 64 >= S * RSTR);
+        threadgroup float* scorePart = LOCAL_FOLD ? mma_out : red;
         float qv[EPT];
         #pragma unroll
         for (int i = 0; i < EPT; i++) { const int e = tid + NT * i; qv[i] = e < H ? qy[qsel * H + e] : 0.0f; }
         #pragma unroll
         for (int s = 0; s < S; s++) {
-            const float scale = red[S * RSTR + s];
+            const float scale = LOCAL_FOLD ? simd_shuffle(localScale, ushort(s)) : red[S * RSTR + s];
             float d = 0.0f;
             #pragma unroll
             for (int i = 0; i < EPT; i++) { st[s][i] *= scale; d = fma(st[s][i], qv[i], d); }
             d = ink2_simd_total(d);
-            if (lane == 0) red[s * RSTR + sgi] = d;
+            if (lane == 0) scorePart[s * RSTR + sgi] = d;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sgi == 0 && lane < S) {
+        float localWeight = 0.0f;
+        if ((LOCAL_FOLD || sgi == 0) && lane < S) {
             float t = 0.0f;
             #pragma unroll
-            for (int s = 0; s < NSGP; s++) t += red[lane * RSTR + s];
+            for (int s = 0; s < NSGP; s++) t += scorePart[lane * RSTR + s];
             t *= metal::precise::rsqrt(float(H));
             float mx = t;
             #pragma unroll
@@ -1423,12 +1431,13 @@ if constexpr (MD_MMA_OK) {
             float tot = 0.0f;
             #pragma unroll
             for (int k = 0; k < S; k++) tot += simd_shuffle(ex, ushort(k));
-            red[S * RSTR + lane] = ex / tot;
+            if constexpr (LOCAL_FOLD) localWeight = ex / tot;
+            else red[S * RSTR + lane] = ex / tot;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (!LOCAL_FOLD) threadgroup_barrier(mem_flags::mem_threadgroup);
         float ws[S];
         #pragma unroll
-        for (int s = 0; s < S; s++) ws[s] = red[S * RSTR + s];
+        for (int s = 0; s < S; s++) ws[s] = LOCAL_FOLD ? simd_shuffle(localWeight, ushort(s)) : red[S * RSTR + s];
         #pragma unroll
         for (int i = 0; i < EPT; i++) {
             float v = 0.0f;
@@ -1452,14 +1461,19 @@ if constexpr (MD_MMA_OK) {
     const float t0 = ink2_simd_total(g0), t1 = ink2_simd_total(g1);
     if (lane == 0) { red[0 * RSTR + sgi] = t0; red[1 * RSTR + sgi] = t1; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 2) {
+    float localRMS = 0.0f;
+    if (LOCAL_FOLD ? lane < 2 : tid < 2) {
+        const int item = LOCAL_FOLD ? lane : tid;
         float t = 0.0f;
         #pragma unroll
-        for (int s = 0; s < NSGP; s++) t += red[tid * RSTR + s];
-        red[2 * RSTR + tid] = metal::precise::rsqrt(t * rinv + 1e-6f);
+        for (int s = 0; s < NSGP; s++) t += red[item * RSTR + s];
+        const float scale = metal::precise::rsqrt(t * rinv + 1e-6f);
+        if constexpr (LOCAL_FOLD) localRMS = scale;
+        else red[2 * RSTR + tid] = scale;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float hs = red[2 * RSTR], ms = red[2 * RSTR + 1];
+    if constexpr (!LOCAL_FOLD) threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float hs = LOCAL_FOLD ? simd_shuffle(localRMS, ushort(0)) : red[2 * RSTR];
+    const float ms = LOCAL_FOLD ? simd_shuffle(localRMS, ushort(1)) : red[2 * RSTR + 1];
     #pragma unroll
     for (int i = 0; i < EPT; i++) {
         const int e = tid + NT * i;
@@ -1600,6 +1614,8 @@ if (tid < OUTS * SK) {
         else { return nil }
         return v
     }()
+    private static let mixDownLocalFold =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_LOCAL_FOLD"] != "0"
     static let mixDownOutputs: Int = mixDownOutputsOverride ?? 8
     /// Threadgroups of 1024 threads that one wave of the ranked machine (40-core M5 Max) holds
     /// (`DARKBLOOM_INKLING2_ONE_WAVE_TGS`).
@@ -1672,7 +1688,7 @@ if (tid < OUTS * SK) {
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
                 ("MSG0", msg0), ("MT", messages.dtype), ("PO", gateInputType), ("DWT", dwType),
                 ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt), ("DOT", downType),
-                ("MMA_DOWN", mmaDown), ("HOIST_DW", hoistDW),
+                ("MMA_DOWN", mmaDown), ("HOIST_DW", hoistDW), ("LOCAL_FOLD", mixDownLocalFold),
             ]
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
