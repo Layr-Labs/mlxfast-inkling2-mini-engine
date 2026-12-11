@@ -1506,6 +1506,9 @@ if constexpr (MD_MMA_OK) {
     return;
 }
 """
+        // The given variant's idle MMA-path simdgroups read the next message-gate tail's forget / gain weights.
+        // The convolved variant keeps the record's source (its argument list is near Metal's buffer limit).
+        let mmaFast = convolved ? mmaFastPath : replacingOnce(mmaFastPath, "    if (!isMMA) return;\n", mixDownTouchSource)
         let body = """
 const int tgi = int(threadgroup_position_in_grid.x), gsel = (tgi * OUTS) / RANK, qsel = NQ == 3 ? gsel : 0;
 if (writer) {
@@ -1578,9 +1581,9 @@ if (tid < OUTS * SK) {
             inputNames: partialInputs + [
                 "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
                 "dw0", "dw1", "dw2",
-            ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
+            ] + (convolved ? [] : ["tfg0", "tfg1", "tfg2", "tfg3", "tfg4", "tfg5"]) + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
             outputNames: outputs,
-            source: head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mmaFastPath + "\n" + mixBody + "\n" + body,
+            source: head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mmaFast + "\n" + mixBody + "\n" + body,
             header: rowHeader + stagedLoaderHeader + mmaHelper,
             ensureRowContiguous: !convolved)
     }
@@ -1588,6 +1591,47 @@ if (tid < OUTS * SK) {
     private static let mixDownKernels = [
         mixDownKernel(convolved: false), mixDownKernel(convolved: true),
     ]
+
+    /// Idle simdgroups of the given mix + gate-down launch (`!isMMA`, MMA fast path) on row 0's threadgroups read the
+    /// following message-gate tail's forget / gain arrays (`tfg0`...`tfg5`, `MD_TOUCH` of them, `TFL` uint4 each) at one
+    /// 16-byte load per 64 bytes, all arrays' loads issued before any use. The loaded words only feed a store whose
+    /// condition never holds (`liveRows[0] < -65536`), so no output and no arithmetic changes.
+    private static let mixDownTouchSource = """
+    if (!isMMA) {
+        if constexpr (MD_TOUCH > 0) {
+            if (r == 0) {
+                constexpr int MDT_STEP = 4;
+                constexpr int MDT_NIDLE = NSGP - OUTS;
+                const int mdt_gidx = (md_tgi * MDT_NIDLE + (sgi - OUTS)) * 32 + lane;
+                const int mdt_gtot = int(threadgroups_per_grid.x) * MDT_NIDLE * 32;
+                const device uint4* mdt_q0 = (const device uint4*)tfg0;
+                const device uint4* mdt_q1 = (const device uint4*)tfg1;
+                const device uint4* mdt_q2 = (const device uint4*)tfg2;
+                const device uint4* mdt_q3 = (const device uint4*)tfg3;
+                const device uint4* mdt_q4 = (const device uint4*)tfg4;
+                const device uint4* mdt_q5 = (const device uint4*)tfg5;
+                uint mdt_acc = 0u;
+                for (int mdt_u = mdt_gidx * MDT_STEP; mdt_u < TFL; mdt_u += mdt_gtot * MDT_STEP) {
+                    const uint4 mdt_w0 = mdt_q0[mdt_u];
+                    const uint4 mdt_w1 = mdt_q1[mdt_u];
+                    uint4 mdt_w2 = uint4(0u), mdt_w3 = uint4(0u), mdt_w4 = uint4(0u), mdt_w5 = uint4(0u);
+                    if constexpr (MD_TOUCH > 2) {
+                        mdt_w2 = mdt_q2[mdt_u];
+                        mdt_w3 = mdt_q3[mdt_u];
+                        mdt_w4 = mdt_q4[mdt_u];
+                        mdt_w5 = mdt_q5[mdt_u];
+                    }
+                    mdt_acc ^= (mdt_w0.x ^ mdt_w0.w) ^ (mdt_w1.x ^ mdt_w1.w) ^ (mdt_w2.x ^ mdt_w2.w) ^ (mdt_w3.x ^ mdt_w3.w) ^ (mdt_w4.x ^ mdt_w4.w) ^ (mdt_w5.x ^ mdt_w5.w);
+                }
+                if (mdt_acc == 0x9E3779B9u && liveRows[0] < -65536) {
+                    dn[0] = static_cast<DOT>(float(mdt_acc));
+                }
+            }
+        }
+        return;
+    }
+
+"""
 
     /// Down-projection outputs per threadgroup of the fused mix + down
     /// (`DARKBLOOM_INKLING2_MIXDOWN_OUTS`: 4, 8, 16 or 32; default adaptive
@@ -1610,14 +1654,20 @@ if (tid < OUTS * SK) {
     static let mixDownMultiRowEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_MULTI"] != "0"
 
-    /// `DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW=0` disables prologue `dw` weight hoisting in
-    /// `mixDownKernel` (default ON when `DARKBLOOM_INKLING2_D7_5 != 0`, 0-ULP).
+    /// `DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW=1` enables prologue `dw` weight hoisting in
+    /// `mixDownKernel` (default OFF — activation-before-weight-flood ordering avoids register
+    /// pressure and memory contention during row-mix/norm, 0-ULP).
     static let mixDownHoistDW: Bool = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW"]?.lowercased() {
             return !["0", "false", "off", "no"].contains(raw)
         }
-        return Inkling2PrefillOpt.d75Enabled
+        return false
     }()
+
+    /// `DARKBLOOM_INKLING2_MIXDOWN_TOUCH_FG=0` disables the read of the following message-gate tail's forget / gain
+    /// weights by the given mix + gate-down launch's idle simdgroups (default on; loads only, 0-ULP).
+    static let mixDownTouchFG =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_TOUCH_FG"] != "0"
 
     static func rowMixDown(
         partial: MLXArray?,
@@ -1626,7 +1676,8 @@ if (tid < OUTS * SK) {
         messages: MLXArray, msg0: Int, eps: Float, dtype: DType, rows: Int, hidden: Int,
         capture: Bool = false, flatWeight: MLXArray? = nil, convKernel: Int? = nil,
         preValidatedDown: (downs3: [MLXArray], rank: Int, dtype: DType)? = nil,
-        epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil
+        epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
+        touchFG: [MLXArray]? = nil
     ) -> [MLXArray]? {
         let nn = norms.count, maxRows = mixDownMultiRowEnabled ? 8 : 1
         guard mixDownEnabled, rows >= 1, rows <= maxRows, (mixDownMultiRowEnabled || !capture), gates.count == nn, nn <= 3 else { return nil }
@@ -1665,7 +1716,16 @@ if (tid < OUTS * SK) {
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
         let hoistDW = mixDownHoistDW
-        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0) + (hoistDW ? 200_000 : 0)
+        let touchArrays: [MLXArray]? = {
+            guard convolved == nil, mixDownTouchFG, mmaDown, let fg = touchFG, fg.count == 6 else { return nil }
+            let nb = fg[0].nbytes
+            guard nb > 0, nb % 16 == 0, fg.allSatisfy({ $0.nbytes == nb && $0.dtype == fg[0].dtype }) else { return nil }
+            return fg
+        }()
+        let touchN = touchArrays == nil ? 0 : 2 * nn
+        let touchL = touchArrays.map { $0[0].nbytes / 16 } ?? 0
+        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0) + (hoistDW ? 200_000 : 0) + 400_000 * touchN
+        key.e += 10_000 * touchL
         let kernel = mixDownKernels[convolved == nil ? 0 : 1]
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
@@ -1674,6 +1734,7 @@ if (tid < OUTS * SK) {
                 ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt), ("DOT", downType),
                 ("MMA_DOWN", mmaDown), ("HOIST_DW", hoistDW),
             ]
+            if convolved == nil { t += [("MD_TOUCH", touchN), ("TFL", touchL)] }
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
             let outShapes = [[nn, rows, hidden], [rows, nn * rank]] + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
@@ -1683,10 +1744,11 @@ if (tid < OUTS * SK) {
         }
         let dT = layerConstants.dummy(dtype), ln = nn - 1
         var inp: [MLXArray] = convolved.map { [$0.a, $0.state, flatWeight ?? $0.weight.reshaped(-1), $0.hidden] } ?? [partial!]
-        inp.reserveCapacity(convolved == nil ? 17 : 21)
+        inp.reserveCapacity(convolved == nil ? 23 : 21)
         for i in 0 ..< 6 { inp.append(i < blocks.count ? blocks[i] : dT) }
         inp += [queries ?? layerConstants.dummy(.float32), norms[0], norms[min(1, ln)], norms[min(2, ln)], messages, epsParams ?? layerConstants.param(eps)]
         inp += preValidatedDown?.downs3 ?? [gates[0].down, gates[min(1, ln)].down, gates[min(2, ln)].down]
+        if convolved == nil { inp += touchArrays ?? [MLXArray](repeating: dT, count: 6) }
         if let c = convolved { inp.append(tokensParams ?? layerConstants.tokenCount(c.tokens)) }
         inp.append(liveRowsScalar(allowSkip: rows > 1))
         return launch(inp)
@@ -3864,7 +3926,8 @@ extension Inkling2Kernels {
             let fusedDown = rowMixDown(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: gateModules, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
-                preValidatedDown: prep.attnGateDown, epsParams: prep.epsParams, launchCache: lc)
+                preValidatedDown: prep.attnGateDown, epsParams: prep.epsParams, launchCache: lc,
+                touchFG: prep.attnGateFG?.arrays)
             let prepOut = fusedDown ?? rowMix(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.mixNorms,
                 gates: true, messages: msg, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
@@ -4073,7 +4136,8 @@ extension Inkling2Kernels {
                 let postDown = rowMixDown(
                     partial: residual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: [mlpGate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
-                    preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, launchCache: lc)
+                    preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, launchCache: lc,
+                    touchFG: prep.mlpGateFG?.arrays)
                 let post = postDown ?? rowMix(
                     partial: residual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: true, messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
