@@ -4674,6 +4674,13 @@ public final class Inkling2DSparkModel: Module {
         return (quantizedLinear(mid, down), sum)
     }
 
+    /// Pre-builds the Q3 shortlist SLC-touch PSO (first used by the first speculated round).
+    func prewarmShortlistTouch() {
+        guard let prepared = shortlistTouchWeights else { return }
+        let dep = MLXArray.zeros([1, 2, 2304], dtype: .bfloat16)
+        eval(Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: dep))
+    }
+
     func prepareShortlistTouch(head: Inkling2DSparkFoldedHead) {
         guard Self.slcTouch, head.certified == nil, let shortlist = head.shortlist,
             let approx = head.approxBaseHead,

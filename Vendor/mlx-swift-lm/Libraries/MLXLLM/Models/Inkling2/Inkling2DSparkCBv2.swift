@@ -82,7 +82,15 @@ extension Inkling2Model {
             """,
         ensureRowContiguous: false)
 
-    private static func featuresOneCopy(_ rows: [MLXArray]) -> MLXArray? {
+    /// Pre-builds the one-copy feature-pack PSO for `rows` rows (the template carries `R`): the
+    /// first decode round packs the whole prompt's features, which otherwise compiles in a timed round.
+    static func prewarmFeaturesOneCopy(rows: Int, width: Int) {
+        guard featuresOneCopyEnabled, rows > 0, width > 0 else { return }
+        let z = MLXArray.zeros([rows, width], dtype: .bfloat16)
+        if let out = featuresOneCopy([z, z, z, z]) { eval(out) }
+    }
+
+    static func featuresOneCopy(_ rows: [MLXArray]) -> MLXArray? {
         guard rows.count == 4, let a = rows.first, a.ndim >= 1, a.ndim <= 4,
             rows.allSatisfy({ $0.shape == a.shape && $0.dtype == a.dtype })
         else { return nil }
@@ -182,6 +190,7 @@ extension Inkling2DSparkDrafter {
             requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
             commitsAcceptedPrefixPerRow: true)
         model.prepareShortlistTouch(head: drafter.head)
+        if CBv2PrewarmAll.enabled { model.prewarmShortlistTouch() }
         return drafter
     }
 }

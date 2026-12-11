@@ -111,6 +111,22 @@ enum Inkling2EarlySubmit {
         guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 2 }
         return v > 0 ? v : nil
     }()
+    static let flushRamp: [Int]? = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FLUSH_RAMP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
+        {
+            if ["0", "false", "off", "no"].contains(raw.lowercased()) { return nil }
+            let vals = raw.split(separator: ",").compactMap {
+                Int($0.trimmingCharacters(in: .whitespaces))
+            }.filter { $0 > 0 }
+            return vals.isEmpty ? nil : vals
+        }
+        guard d74Enabled,
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LAYER_SUBMIT"] == nil,
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST"] == nil
+        else { return nil }
+        return [1, 2, 4, 7]
+    }()
     @TaskLocal static var strideOverride: Int? = nil
 
     static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
@@ -702,7 +718,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static let mtpCommandBufferOperations: Int? = {
         let d74 = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
         guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else {
-            return d74 ? 200 : 80
+            return d74 ? 400 : 80
         }
         return v > 0 ? v : nil
     }()
