@@ -706,7 +706,7 @@ extension Inkling2Kernels {
     /// grouped experts (`gateUpSc5`, `fusedDownPostSc5`, `plannedDownGroupBlocksSc5`), keeping `MAXP == 1`
     /// (`gemv2Sc5`) and all FP32 FMA order bit-identical.
     private static let expertPlaneStream =
-        expertGroupKnob("DARKBLOOM_INKLING2_MOE_PLANE_STREAM", default: 1) != 0
+        expertGroupKnob("DARKBLOOM_INKLING2_MOE_PLANE_STREAM", default: 0) != 0
 
     /// `0-ULP` decode NVFP4 scale-word running right-shift (`INK2_DEC_SW_SHIFT=0|1`, default `1`):
     /// replaces per-iteration `it * 10` variable shifts in `ink2e_sc5_f2` with a running `sw >>= 10` (`8` for mode 2).
@@ -781,7 +781,7 @@ extension Inkling2Kernels {
     }
     private static let expertPairDecodeEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_PAIR_DECODE"]
-            .map { $0 == "1" } ?? true
+            .map { $0 == "1" } ?? false
 
     /// Helpers of the version-2 one-row kernels. Each lane runs split-K chain
     /// `ks` (superblocks ks, ks + SK, ...) of R weight rows at once: one wide
