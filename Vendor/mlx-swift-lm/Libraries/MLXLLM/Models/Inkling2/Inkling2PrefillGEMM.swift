@@ -25,6 +25,8 @@ enum Inkling2PrefillGEMM {
     /// `DARKBLOOM_INKLING2_PF_MLP_GATE1=0|1`: use 4-SG interleaved thin-NAX `ppGate1DownKernel`
     /// for single-gate MLP controller down (`[M, 4608] @ [4608, 64]`, boot-checked 0-ULP, default `1`).
     static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
+    /// `DARKBLOOM_INKLING2_PF_SPLIT2_REG=0|1`: zero-TG-SRAM, zero-barrier `32x64` `64t` in-register split-K (`PSZ+REM`, 0-ULP, default `1`).
+    static let split2RegEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_SPLIT2_REG", default: true)
     private static var kvSplitActive: Bool { kvSplitEnabled }
     private static let logEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
     @TaskLocal static var override: Bool? = nil
@@ -241,6 +243,22 @@ enum Inkling2PrefillGEMM {
     private static func runSplit(_ xFlat: MLXArray, weight w: MLXArray, partitions np: Int) -> MLXArray {
         let m = xFlat.dim(0), k = xFlat.dim(1), n = w.dim(0)
         let psz = splitPartitionSize(k: k)
+        if split2RegEnabled && np == 2 && k - psz >= 32 && (k - psz) % 32 == 0 {
+            let tilesM = (m + 31) / 32, tilesN = (n + 63) / 64
+            let swiz = (tilesM >= 8 && tilesN >= 2) ? 3 : ((tilesM >= 4 && tilesN >= 4) ? 2 : 0)
+            let launch = splitLaunches.launch(SplitKey(m: m, n: n, k: k, np: np, dtype: xFlat.dtype)) {
+                let span = 1 << swiz
+                return ppSplit2RegKernel.prepare(
+                    template: [
+                        ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz), ("PSZ", psz),
+                        ("ALIGN_M", m % 32 == 0), ("ALIGN_N", n % 64 == 0),
+                    ],
+                    grid: ((tilesN * span) * 64, (tilesM + span - 1) / span, 1),
+                    threadGroup: (64, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
+            }
+            return launch([xFlat, w])[0]
+        }
         let tilesM = (m + 63) / 64, tilesN = (n + 63) / 64
         let swiz = (tilesM >= 4 && tilesN >= 4) ? 2 : 0
         let launch = splitLaunches.launch(SplitKey(m: m, n: n, k: k, np: np, dtype: xFlat.dtype)) {
@@ -830,6 +848,92 @@ if (part == 0 && valid) {
     dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
     dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
 }
+"""#,
+        header: header, ensureRowContiguous: true)
+
+    private static let ppSplit2RegKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_split2_reg",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+const int r0 = ty * 32, c0 = tx * 64 + int(sg) * 32;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const device T* ap0 = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+const device T* bp0 = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+vec<float, 8> p0_00 = 0.0f, p0_01 = 0.0f, p0_10 = 0.0f, p0_11 = 0.0f;
+{
+    const device T* ap = ap0;
+    const device T* bp = bp0;
+    vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+    dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+    dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+    _Pragma("clang loop unroll(disable)")
+    for (int k0 = 0; k0 < PSZ - 32; k0 += 32) {
+        dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+        dg::mma<T>(p0_00, p0_01, a0, b0_0, b0_1);
+        dg::load_frag(a0, ap + 16, ao0, ao1);
+        dg::mma<T>(p0_10, p0_11, a1, b0_0, b0_1);
+        dg::load_frag(a1, ap + 16, ao2, ao3);
+        ap += 32; bp += 32;
+        dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+        dg::mma<T>(p0_00, p0_01, a0, b1_0, b1_1);
+        dg::load_frag(a0, ap, ao0, ao1);
+        dg::mma<T>(p0_10, p0_11, a1, b1_0, b1_1);
+        dg::load_frag(a1, ap, ao2, ao3);
+    }
+    dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+    dg::mma<T>(p0_00, p0_01, a0, b0_0, b0_1);
+    dg::load_frag(a0, ap + 16, ao0, ao1);
+    dg::mma<T>(p0_10, p0_11, a1, b0_0, b0_1);
+    dg::load_frag(a1, ap + 16, ao2, ao3);
+    dg::mma<T>(p0_00, p0_01, a0, b1_0, b1_1);
+    dg::mma<T>(p0_10, p0_11, a1, b1_0, b1_1);
+}
+vec<float, 8> p1_00 = 0.0f, p1_01 = 0.0f, p1_10 = 0.0f, p1_11 = 0.0f;
+{
+    constexpr int REM = K - PSZ;
+    const device T* ap = ap0 + PSZ;
+    const device T* bp = bp0 + PSZ;
+    vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+    dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+    dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+    _Pragma("clang loop unroll(disable)")
+    for (int k0 = 0; k0 < REM - 32; k0 += 32) {
+        dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+        dg::mma<T>(p1_00, p1_01, a0, b0_0, b0_1);
+        dg::load_frag(a0, ap + 16, ao0, ao1);
+        dg::mma<T>(p1_10, p1_11, a1, b0_0, b0_1);
+        dg::load_frag(a1, ap + 16, ao2, ao3);
+        ap += 32; bp += 32;
+        dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+        dg::mma<T>(p1_00, p1_01, a0, b1_0, b1_1);
+        dg::load_frag(a0, ap, ao0, ao1);
+        dg::mma<T>(p1_10, p1_11, a1, b1_0, b1_1);
+        dg::load_frag(a1, ap, ao2, ao3);
+    }
+    dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+    dg::mma<T>(p1_00, p1_01, a0, b0_0, b0_1);
+    dg::load_frag(a0, ap + 16, ao0, ao1);
+    dg::mma<T>(p1_10, p1_11, a1, b0_0, b0_1);
+    dg::load_frag(a1, ap + 16, ao2, ao3);
+    dg::mma<T>(p1_00, p1_01, a0, b1_0, b1_1);
+    dg::mma<T>(p1_10, p1_11, a1, b1_0, b1_1);
+}
+p0_00 += p1_00; p0_01 += p1_01; p0_10 += p1_10; p0_11 += p1_11;
+dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, p0_00, p0_01);
+dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, p0_10, p0_11);
 """#,
         header: header, ensureRowContiguous: true)
 

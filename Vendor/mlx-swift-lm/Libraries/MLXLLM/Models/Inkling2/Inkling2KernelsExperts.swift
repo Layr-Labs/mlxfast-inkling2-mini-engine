@@ -3762,6 +3762,16 @@ inline void ink2e_mxp6_dot_r1(
                             hh[u] = (q < 3) ? mp[q * mps1 + mpe] : as_type<T>(shuf[u]);
                         }
                     }
+                    // AN_FIRST: the three carried-state values are read here, with the mp/cw
+                    // reads, instead of one at a time behind the out/rt/sn stores (an is an input,
+                    // never written by this kernel): same values, same stores, same order.
+                    T anv0 = T(0), anv1 = T(0), anv2 = T(0);
+                    if constexpr (AN_FIRST) {
+                        const size_t anB = size_t(t) * 3;
+                        anv0 = an[(anB + 0) * H + e];
+                        anv1 = an[(anB + 1) * H + e];
+                        anv2 = an[(anB + 2) * H + e];
+                    }
                     const float4 c4 = ((const device float4*)cw)[e];
                     const float norm = 1.0f / metal::precise::sqrt(float(5));
                     float acc = fma(float(hh[0]), c4.x, 0.0f);
@@ -3774,9 +3784,15 @@ inline void ink2e_mxp6_dot_r1(
                     out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
                     if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
                     const size_t base = size_t(t) * 3;
+                    if constexpr (AN_FIRST) {
+                        sn[(base + 0) * (2 * H) + e] = anv0; sn[(base + 0) * (2 * H) + H + e] = hh[1];
+                        sn[(base + 1) * (2 * H) + e] = anv1; sn[(base + 1) * (2 * H) + H + e] = hh[2];
+                        sn[(base + 2) * (2 * H) + e] = anv2; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    } else {
                     sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
                     sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
                     sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    }
                     return;
                 }
                 if (int(gtid) >= PT * live) return;
@@ -3784,6 +3800,13 @@ inline void ink2e_mxp6_dot_r1(
                 const int e = int(threadgroup_position_in_grid.x) * PT + j;
                 if (e >= H) return;
                 const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                T anv0 = T(0), anv1 = T(0), anv2 = T(0);
+                if constexpr (AN_FIRST) {
+                    const size_t anB = size_t(t) * 3;
+                    anv0 = an[(anB + 0) * H + e];
+                    anv1 = an[(anB + 1) * H + e];
+                    anv2 = an[(anB + 2) * H + e];
+                }
                 const float4 c4 = ((const device float4*)cw)[e];
                 const float norm = 1.0f / metal::precise::sqrt(float(5));
                 const int q0 = (sib && t == 2) ? 1 : t;
@@ -3821,9 +3844,15 @@ inline void ink2e_mxp6_dot_r1(
                 out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
                 if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
                 const size_t base = size_t(t) * 3;
+                if constexpr (AN_FIRST) {
+                    sn[(base + 0) * (2 * H) + e] = anv0; sn[(base + 0) * (2 * H) + H + e] = hh[1];
+                    sn[(base + 1) * (2 * H) + e] = anv1; sn[(base + 1) * (2 * H) + H + e] = hh[2];
+                    sn[(base + 2) * (2 * H) + e] = anv2; sn[(base + 2) * (2 * H) + H + e] = h3;
+                } else {
                 sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
                 sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
                 sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                }
                 return;
             }
             // The 1D capture post-MLP for this tile's elements.
@@ -3891,6 +3920,12 @@ inline void ink2e_mxp6_dot_r1(
     /// Same sums, same conv chain, same stores: same bits. 0 = the record's chain.
     static let fusedDownPostParallelRows =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS"] != "0"
+    /// `DARKBLOOM_INKLING2_POST_AN_FIRST` (default 1): in the `PARTAIL` tail of the fused down +
+    /// capture post-MLP each thread reads its three carried-state values (`an`, an input) up front
+    /// with its `mp`/`cw` reads instead of one at a time behind its own `out`/`rt`/`sn` stores (a
+    /// chain of three dependent load round trips). Same values, same stores. 0 = record.
+    static let fusedDownPostAnFirst =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POST_AN_FIRST"] != "0"
     /// `DARKBLOOM_INKLING2_PARTAIL_SHUF=0` disables reusing each live row's rounded `h3` MoE combine
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
@@ -4832,13 +4867,15 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     let fOpt = fusedDownSc5Opt
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
                         && downPerTile * rows <= 32
+                    let anFirst = fusedDownPostParallelRows && fusedDownPostAnFirst
                     let fusedKey = LaunchKey(
                         kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a + 16_000_000_000 * fPf + 64_000_000_000 * fOpt,
                         b: hidden, c: intermediate, d: experts, e: topK,
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
-                            + 80_000 * (parTailShuf ? 1 : 0))
+                            + 80_000 * (parTailShuf ? 1 : 0)
+                            + 160_000 * (anFirst ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
@@ -4848,7 +4885,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("NARROW_MUL", useNarrow),
                              ("DT", downThreads), ("PT", downPerTile), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
-                             ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
+                             ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf),
+                             ("AN_FIRST", anFirst)]
                         return fusedDownPostSc5Kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / downPerTile * slots * downThreads, 1, 1),
