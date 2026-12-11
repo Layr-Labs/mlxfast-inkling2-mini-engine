@@ -3138,25 +3138,23 @@ inline void dec_w_bitf8_narrow(half4 hs, uint p0, uint p1, ushort b, thread WCT&
     const half2 s01 = half2(hs[0], hs[1]);
     const half2 s23 = half2(hs[2], hs[3]);
     auto pair = [&](uint t, half2 sf, ushort off) __attribute__((always_inline)) {
-        half2 h0, h1, h2, h3;
         if constexpr (UNPACK_12OP) {
             const uint u = ((t << 1u) & 0x1E1E1E1Eu) + 0x70707070u;
+            { half2 h = as_type<half2>((u & 0x008E008Eu) << 8u) * sf; wCT[off + 0u] = bfloat(h.x); wCT[off + 4u] = bfloat(h.y); }
+            { half2 h = as_type<half2>(u & 0x8E008E00u) * sf;         wCT[off + 2u] = bfloat(h.x); wCT[off + 6u] = bfloat(h.y); }
             const uint v = ((t >> 3u) & 0x1E1E1E1Eu) + 0x70707070u;
-            h0 = as_type<half2>((u & 0x008E008Eu) << 8u);
-            h1 = as_type<half2>((v & 0x008E008Eu) << 8u);
-            h2 = as_type<half2>(u & 0x8E008E00u);
-            h3 = as_type<half2>(v & 0x8E008E00u);
+            { half2 h = as_type<half2>((v & 0x008E008Eu) << 8u) * sf; wCT[off + 1u] = bfloat(h.x); wCT[off + 5u] = bfloat(h.y); }
+            { half2 h = as_type<half2>(v & 0x8E008E00u) * sf;         wCT[off + 3u] = bfloat(h.x); wCT[off + 7u] = bfloat(h.y); }
         } else {
-            h0 = as_type<half2>((((t << 9u) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u);
-            h1 = as_type<half2>((((t << 5u) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u);
-            h2 = as_type<half2>((((t << 1u) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u);
-            h3 = as_type<half2>((t & 0x80008000u) | ((t & 0x70007000u) >> 3u));
+            half2 h0 = as_type<half2>((((t << 9u) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u) * sf;
+            half2 h1 = as_type<half2>((((t << 5u) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u) * sf;
+            half2 h2 = as_type<half2>((((t << 1u) & 0x1E001E00u) + 0x70007000u) & 0x8E008E00u) * sf;
+            half2 h3 = as_type<half2>((t & 0x80008000u) | ((t & 0x70007000u) >> 3u)) * sf;
+            wCT[off + 0u] = bfloat(h0.x); wCT[off + 4u] = bfloat(h0.y);
+            wCT[off + 1u] = bfloat(h1.x); wCT[off + 5u] = bfloat(h1.y);
+            wCT[off + 2u] = bfloat(h2.x); wCT[off + 6u] = bfloat(h2.y);
+            wCT[off + 3u] = bfloat(h3.x); wCT[off + 7u] = bfloat(h3.y);
         }
-        h0 *= sf; h1 *= sf; h2 *= sf; h3 *= sf;
-        wCT[off + 0u] = bfloat(h0.x); wCT[off + 4u] = bfloat(h0.y);
-        wCT[off + 1u] = bfloat(h1.x); wCT[off + 5u] = bfloat(h1.y);
-        wCT[off + 2u] = bfloat(h2.x); wCT[off + 6u] = bfloat(h2.y);
-        wCT[off + 3u] = bfloat(h3.x); wCT[off + 7u] = bfloat(h3.y);
     };
     pair(p0, s01, b);
     pair(p1, s23, b + 8u);
@@ -3636,7 +3634,7 @@ const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
 const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u), sh_b = k_slot * 2u;
 constexpr uint N_CHUNKS = uint(K / 384);
 const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
-const float inv = (gs[expert] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f);
+// inv deferred past K-loop (Keller-Trockner v2)
 
 auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     constexpr int M0 = decltype(tag_m0)::value;
@@ -3681,6 +3679,79 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             }
 
             auto run_nv_act = [&](thread auto& cT1_ref) __attribute__((always_inline)) {
+            if constexpr (GATHER_BK == 16 && !DUAL16 && TIGHT == 1 && !RANK_CB) {
+                for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+                    const ulong ch_off = (nt_ch_base + ulong(ch)) * 416ul;
+                    uchar4 b_u4 = uchar4(0u);
+                    if constexpr (!DIRECT_RANK) {
+                        const uint4 sc0 = chunk_buf[ch_off + lane];
+                        const uint sh_b_l = ((lane & 1u) | (((lane >> 3u) & 1u) << 1u)) * 2u;
+                        const uint bp = ((sc0.x >> 30u) << sh_b_l) | (((sc0.y >> 30u) << sh_b_l) << 8u) |
+                                        (((sc0.z >> 30u) << sh_b_l) << 16u) | (((sc0.w >> 30u) << sh_b_l) << 24u);
+                        uint bases = bp | simd_shuffle_xor(bp, 1u);
+                        bases |= simd_shuffle_xor(bases, 8u);
+                        b_u4 = as_type<uchar4>(bases);
+                    }
+                    #pragma clang loop unroll(disable)
+                    for (uint r = 0u; r < 6u; ++r) {
+                        const uint kt = ch * 6u + r;
+                        const uint4 sc_r = chunk_buf[ch_off + lane] >> (r * 5u);
+                        uchar4 s_u4 = DIRECT_RANK
+                            ? uchar4(uchar(sc_r.x & 31u), uchar(sc_r.y & 31u), uchar(sc_r.z & 31u), uchar(sc_r.w & 31u))
+                            : (b_u4 + uchar4(uchar(sc_r.x & 31u), uchar(sc_r.y & 31u), uchar(sc_r.z & 31u), uchar(sc_r.w & 31u)));
+                        if constexpr (!ALL_FIT && !DIRECT_RANK) {
+                            if (__builtin_expect(b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u, 0)) {
+                                const uint ex_l = uint(tiles[item * 4]);
+                                const uint nb_l = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+                                const uint ks_l = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
+                                const ulong er0 = ulong(ex_l) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + ks_l);
+                                if constexpr (UP) {
+                                    const uint g0 = nt * 16u + nb_l;
+                                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
+                                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
+                                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
+                                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
+                                } else {
+                                    const uint r0 = nt * 32u + nb_l;
+                                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
+                                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
+                                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
+                                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+                                }
+                            }
+                        }
+                        const uint2 sc_self = (REGISTER_UNPACK && NARROW_MUL)
+                            ? as_type<uint2>(rnax::hw_e4m3x4_h128(s_u4))
+                            : as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                        const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
+                        const bool hy = (((lane >> 3u) & 1u) != 0u), h1 = ((lane & 1u) != 0u);
+                        const device uint2* wb2 = reinterpret_cast<const device uint2*>(
+                            chunk_buf + ch_off + 32ul + ulong(r) * 64ul + lane * 2u);
+                        #pragma clang loop unroll(disable)
+                        for (uint half_k = 0u; half_k < 2u; ++half_k) {
+                            const bool use_s23 = (half_k != 0u);
+                            const uint2 sa = (hy != use_s23) ? sc_x8 : sc_self;
+                            const uint2 sb = simd_shuffle_xor(sa, 1u);
+                            {
+                                const uint2 p = wb2[half_k * 2u + 0u];
+                                rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(h1 ? sb : sa, p.x, p.y, 0u, tg_lut, wCT);
+                            }
+                            rnax::load_act_bk16<M0>(aCT, x + kt * 64u + half_k * 32u + 0u, ao0, ao1, ao2, ao3);
+                            op0.run(aCT, wCT, cT0);
+                            {
+                                const uint2 p = wb2[half_k * 2u + 1u];
+                                rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(h1 ? sa : sb, p.x, p.y, 0u, tg_lut, wCT);
+                            }
+                            rnax::load_act_bk16<M0>(aCT, x + kt * 64u + half_k * 32u + 16u, ao0, ao1, ao2, ao3);
+                            op0.run(aCT, wCT, cT0);
+                        }
+                    }
+                }
+                const float inv_ep = (gs[tiles[item * 4]] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f);
+                rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, uint(M0 / 16), nt, inv_ep, caps, out);
+                return;
+            }
+            const float inv = (gs[expert] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f);
             ulong ch_off = nt_ch_base * 416ul;
             uint4 sc_cur = chunk_buf[ch_off + lane];
             uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
@@ -4002,7 +4073,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 }
                 ch_off += 416ul;
             }
-            rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+            const float inv_fb = (gs[expert] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f);
+            rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv_fb, caps, out);
         }
     } else {
     const uint total_rows = uint(x_shape[0]);
@@ -4227,7 +4299,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
         }
         ch_off += 416ul;
     }
-    rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+    const float inv_fb = (gs[expert] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f);
+            rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv_fb, caps, out);
     }
 };
 if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});

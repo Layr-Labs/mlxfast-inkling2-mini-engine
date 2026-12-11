@@ -721,7 +721,10 @@ const float \(wLoadsQ);
 
     private static func makeAttnMixGate3Shared(states: Int) -> MLXFast.MLXFastKernel {
         let sNames = (0 ..< states).map { "s\($0)" }
-        let (wLoadsS, fmasS) = fmaSnippet(states)
+        let (wLoadsS, _) = fmaSnippet(states)
+        let fmasS = (0 ..< states).map {
+            "acc=fma(wq\($0),float(s\($0)[base+i])*inv[\($0)],acc);"
+        }.joined()
         let fold = parRmsFoldEnabled
             ? """
 if (lane==0) { gstat[simd*4]=sh; gstat[simd*4+1]=sm0; gstat[simd*4+2]=sm1; gstat[simd*4+3]=sm2; }
@@ -747,25 +750,24 @@ const uint row_g=threadgroup_position_in_grid.y, tid_g=thread_position_in_thread
 const uint lane_g=thread_index_in_simdgroup, simd_g=simdgroup_index_in_threadgroup;
 const size_t base_g=size_t(row_g)*H;
 constexpr int T_G=\(threads), PER_G=(H+T_G-1)/T_G, SIMDS_G=T_G/32;
-float xh[PER_G]; float sh=0.0f;
+float sh=0.0f;
 {
-\(singlePassAndSoftmax(states: states))
+\(pass1AndSoftmax(states: states))
 const float \(wLoadsS);
 for (int j=0; j<PER; ++j) {
 const int i=int(tid)+j*T;
 float hv=0.0f; if (i<H) { float acc=0.0f; \(fmasS) hv=acc; hOut[base+i]=hv; }
-xh[j]=hv; sh=fma(hv,hv,sh);
+sh=fma(hv,hv,sh);
 }
 }
 threadgroup float gstat[4*SIMDS_G];
 const uint lane=lane_g, simd=simd_g; constexpr int SIMDS=SIMDS_G;
 const float i0=inv0[row_g], i1=inv1[row_g];
 const float w00=mw[row_g*8], w01=mw[row_g*8+1], w10=mw[row_g*8+2], w11=mw[row_g*8+3], w20=mw[row_g*8+4], w21=mw[row_g*8+5];
-float mv0[PER_G], mv1[PER_G]; float sm0=0.0f, sm1=0.0f, sm2=0.0f;
+float sm0=0.0f, sm1=0.0f, sm2=0.0f;
 for (int j=0; j<PER_G; ++j) {
 const int i=int(tid_g)+j*T_G;
 const float a=i<H?(float(ms0[base_g+i])*i0):0.0f, b=i<H?(float(ms1[base_g+i])*i1):0.0f;
-mv0[j]=a; mv1[j]=b;
 float m0=0.0f; m0=fma(w00,a,m0); m0=fma(w01,b,m0); sm0=fma(m0,m0,sm0);
 float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1); sm1=fma(m1,m1,sm1);
 float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2); sm2=fma(m2,m2,sm2);
@@ -776,8 +778,8 @@ device bfloat *prh=rhOut+base_g, *pm0=m0Out+base_g, *pm1=m1Out+base_g, *pm2=m2Ou
 for (int j=0; j<PER_G; ++j) {
 const int i=int(tid_g)+j*T_G;
 if (i<H) {
-prh[i]=bfloat(xh[j]*ih);
-const float a=mv0[j], b=mv1[j];
+prh[i]=bfloat(hOut[base_g+i]*ih);
+const float a=float(ms0[base_g+i])*i0, b=float(ms1[base_g+i])*i1;
 float m0=0.0f; m0=fma(w00,a,m0); m0=fma(w01,b,m0);
 float m1=0.0f; m1=fma(w10,a,m1); m1=fma(w11,b,m1);
 float m2=0.0f; m2=fma(w20,a,m2); m2=fma(w21,b,m2);

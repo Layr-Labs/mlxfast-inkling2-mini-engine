@@ -3078,9 +3078,9 @@ uint mx=ml!=0u?ink2_float_to_ord(lf):0u;
 if (mx>atomic_load_explicit(A32(meta)+lane,MOR)) atomic_fetch_max_explicit(A32(meta)+lane,mx,MOR);
 if (bp>reinterpret_cast<const device ulong*>(meta+48u)[lane]) atomic_max_explicit(A64(meta+48u)+lane,bp,MOR);
 }
-template <int ACTIVE_R, int RC, int K>
+template <int RC, int K>
 IA void ink2_nax_s1_simt_kloop(
-    const device uint4* rw, const device half4* x4, uint k0, uint lane, thread float (&acc)[4][RC]) {
+    const device uint4* rw, const device half4* x4, uint k0, uint lane, int activeRows, thread float (&acc)[4][RC]) {
     constexpr uint nblk=uint(K)>>6u;
     uint4 idx4=rw[lane]; uint2 sgn2=((const device uint2*)(rw+32u))[lane];
     #pragma clang loop unroll(disable)
@@ -3088,11 +3088,16 @@ IA void ink2_nax_s1_simt_kloop(
         uint4 ni; uint2 ns;
         if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
         uint gb=g*16u+k0;
-        #define S1S(W,S,OFF) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
-            for (int r=0;r<ACTIVE_R;++r) { float4 xv=float4(x4[size_t(r)*(uint(K)>>2u)+gb+(OFF)]); \
-                acc[0][r]+=dot(float4(h0),xv); acc[1][r]+=dot(float4(h1),xv); acc[2][r]+=dot(float4(h2),xv); acc[3][r]+=dot(float4(h3),xv); } }
-        S1S(idx4.x,sgn2.x,0u); S1S(idx4.y,sgn2.x>>16u,4u); S1S(idx4.z,sgn2.y,8u); S1S(idx4.w,sgn2.y>>16u,12u);
-        #undef S1S
+        #pragma clang loop unroll(disable)
+        for (uint u=0; u<4; ++u) {
+            half4 h0,h1,h2,h3;
+            ink2_u4d(idx4[u],sgn2[u>>1] >> (16u*(u&1u)),h0,h1,h2,h3);
+            for (int r=0; r<activeRows; ++r) {
+                float4 xv=float4(x4[size_t(r)*(uint(K)>>2u)+gb+u*4u]);
+                acc[0][r]+=dot(float4(h0),xv); acc[1][r]+=dot(float4(h1),xv);
+                acc[2][r]+=dot(float4(h2),xv); acc[3][r]+=dot(float4(h3),xv);
+            }
+        }
         if (g+1u<nblk) { idx4=ni; sgn2=ns; }
     }
 }
@@ -3268,9 +3273,8 @@ if constexpr (USE_SIMT) {
   if (n32<totalN32) {
     const device half4* x4=(const device half4*)xHalf;
     const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
-    if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
-    else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
-    else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
+    const int activeRows=(!HAS_LIVE_ROWS || lr>=RC) ? RC : ((RC>=3 && lr==2) ? 2 : 1);
+    ink2_nax_s1_simt_kloop<RC,K>(rw,x4,k0,lane,activeRows,acc);
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
   }
   threadgroup uint tgLb[8][RC]; threadgroup ulong tgBp[8][RC];

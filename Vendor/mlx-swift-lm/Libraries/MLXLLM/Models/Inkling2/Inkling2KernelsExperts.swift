@@ -622,9 +622,14 @@ extension Inkling2Kernels {
     }()
     /// Multi-pair (`np == 2, 3`) direct-`float2` contiguous `uint4` optimization
     /// for NVFP4 Sc5 grouped GEMV (`DARKBLOOM_INKLING2_MOE_SC5_OPT`):
-    /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
+    /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default for down, `PF=1`),
+    /// 3 (default for gateUp, Klammer-Bruch 100% `uint4` `<=63` GPR).
     nonisolated(unsafe) static var expertSc5MultiPairOpt: Int = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_SC5_OPT", default: 2)
+    nonisolated(unsafe) static var expertSc5UpMultiPairOpt: Int = {
+        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_MOE_SC5_OPT", default: 3)
+        return expertGroupKnob("DARKBLOOM_INKLING2_MOE_SC5_UP_OPT", default: fallback)
+    }()
     /// NVFP4 packed scales: take the raw-scale fallback once per lane, before the K-loop, instead of
     /// testing for it in every iteration (`DARKBLOOM_INKLING2_MOE_SC5_SPLIT`, default 1; 0 = in the loop).
     nonisolated(unsafe) static var expertSc5Split: Bool = expertGroupKnob(
@@ -636,9 +641,14 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MOE_ACT_TABLE", default: 1) != 0
     /// Multi-pair (`np == 2, 3`) compile-time decode + contiguous `uint4` load
     /// optimization for MXFP8 grouped GEMV (`DARKBLOOM_INKLING2_MOE_MXFP8_OPT`):
-    /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
+    /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default for down, `PF=1`),
+    /// 3 (default for gateUp, Klammer-Bruch 100% `uint4` `<=63` GPR).
     nonisolated(unsafe) static var expertMxfp8MultiPairOpt: Int = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_MXFP8_OPT", default: 2)
+    nonisolated(unsafe) static var expertMxfp8UpMultiPairOpt: Int = {
+        let fallback = expertGroupKnob("DARKBLOOM_INKLING2_MOE_MXFP8_OPT", default: 3)
+        return expertGroupKnob("DARKBLOOM_INKLING2_MOE_MXFP8_UP_OPT", default: fallback)
+    }()
     /// Threadgroup size for zero-TG-memory planned grouped MoE GEMVs
     /// (`DARKBLOOM_INKLING2_MOE_GROUP_TG`, per-proj `_UP_TG`/`_DN_TG`: 32, 64, 128;
     /// `_UP_TG` defaults to 64 when `DARKBLOOM_INKLING2_D7_4 != 0`, else 32).
@@ -733,10 +743,12 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_EXPERT_NP1_PF": 0 ... 2,
         "DARKBLOOM_INKLING2_NVFP4_SC5_UP_PF": 0 ... 2,
         "DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF": 0 ... 2,
-        "DARKBLOOM_INKLING2_MOE_SC5_OPT": 0 ... 2,
+        "DARKBLOOM_INKLING2_MOE_SC5_OPT": 0 ... 3,
+        "DARKBLOOM_INKLING2_MOE_SC5_UP_OPT": 0 ... 3,
         "DARKBLOOM_INKLING2_MOE_SC5_SPLIT": 0 ... 1,
         "DARKBLOOM_INKLING2_MOE_ACT_TABLE": 0 ... 1,
-        "DARKBLOOM_INKLING2_MOE_MXFP8_OPT": 0 ... 2,
+        "DARKBLOOM_INKLING2_MOE_MXFP8_OPT": 0 ... 3,
+        "DARKBLOOM_INKLING2_MOE_MXFP8_UP_OPT": 0 ... 3,
         "DARKBLOOM_INKLING2_MOE_GROUP_TG": 32 ... 128,
         "DARKBLOOM_INKLING2_MOE_UP_TG": 32 ... 128,
         "DARKBLOOM_INKLING2_MOE_DN_TG": 32 ... 128,
@@ -2221,6 +2233,53 @@ extension Inkling2Kernels {
                     acc[0] = a0;
                     return;
                 }
+                if constexpr (MPOPT == 3 && MAXP >= 2) {
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    const uint o1 = (MAXP >= 2 && np > 1) ? ((uint(list[1]) / uint(DIV)) * uint(K / 8)) : o0;
+                    const uint o2 = (MAXP >= 3 && np > 2) ? ((uint(list[2]) / uint(DIV)) * uint(K / 8)) : o0;
+                    const uint o3 = (MAXP >= 4 && np > 3) ? ((uint(list[3]) / uint(DIV)) * uint(K / 8)) : o0;
+                    uint sw = sc.sw0;
+                    uint it = 0u;
+                    #pragma clang loop unroll(disable)
+                    for (int s = ks; s < K / 32; s += SK, it++) {
+                        const uint4 wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile);
+                        const float2 sab = ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it);
+                        const float sa = sab.x, sb_ = sab.y;
+                        #pragma clang loop unroll(disable)
+                        for (int pr = 0; pr < np; pr++) {
+                            uint ro = (pr == 0) ? o0 : ((pr == 1) ? o1 : o2);
+                            if constexpr (MAXP >= 4) { if (pr == 3) ro = o3; }
+                            const device uint4* xp = xb + ro + uint(s) * 4u;
+                            const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                            float a = (pr == 0) ? a0 : ((pr == 1) ? a1 : a2);
+                            if constexpr (MAXP >= 4) { if (pr == 3) a = a3; }
+                            #pragma clang loop unroll(disable)
+                            for (int j = 0; j < 4; j++) {
+                                const uint sh = uint(j) * 8u;
+                                const uint ux0 = (j == 0 ? x0.x : (j == 1 ? x0.y : (j == 2 ? x0.z : x0.w)));
+                                const uint ux1 = (j == 0 ? x1.x : (j == 1 ? x1.y : (j == 2 ? x1.z : x1.w)));
+                                const uint ux2 = (j == 0 ? x2.x : (j == 1 ? x2.y : (j == 2 ? x2.z : x2.w)));
+                                const uint ux3 = (j == 0 ? x3.x : (j == 1 ? x3.y : (j == 2 ? x3.z : x3.w)));
+                                if constexpr (DEC_BITREV) {
+                                    a = ink2e_fma_f2<T>(ink2e_uv_pair<0>(wv.x >> sh, metal::reverse_bits(wv.x << sh)) * sa,  ux0, a);
+                                    a = ink2e_fma_f2<T>(ink2e_uv_pair<0>(wv.y >> sh, metal::reverse_bits(wv.y << sh)) * sa,  ux1, a);
+                                    a = ink2e_fma_f2<T>(ink2e_uv_pair<0>(wv.z >> sh, metal::reverse_bits(wv.z << sh)) * sb_, ux2, a);
+                                    a = ink2e_fma_f2<T>(ink2e_uv_pair<0>(wv.w >> sh, metal::reverse_bits(wv.w << sh)) * sb_, ux3, a);
+                                } else {
+                                    a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(wv.x >> sh) * sa,  ux0, a);
+                                    a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(wv.y >> sh) * sa,  ux1, a);
+                                    a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(wv.z >> sh) * sb_, ux2, a);
+                                    a = ink2e_fma_f2<T>(ink2e_e2m1_byte<0>(wv.w >> sh) * sb_, ux3, a);
+                                }
+                            }
+                            if (pr == 0) a0 = a; else if (pr == 1) a1 = a; else if constexpr (MAXP >= 4) { if (pr == 3) a3 = a; else a2 = a; } else a2 = a;
+                        }
+                    }
+                    acc[0] = a0; acc[accStride] = a1;
+                    if constexpr (MAXP >= 3) acc[2 * accStride] = a2;
+                    if constexpr (MAXP >= 4) acc[3 * accStride] = a3;
+                    return;
+                }
                 const uint o1 = (uint(list[1]) / uint(DIV)) * uint(K / 8);
                 if (MAXP == 2 || np == 2) {
                     float a0 = 0.0f, a1 = 0.0f;
@@ -2730,6 +2789,45 @@ inline void ink2e_group_mxfp8_sc3_r1(
                 }
             }
             acc[0] = a0;
+            return;
+        }
+        if constexpr (MXOPT == 3 && MAXP >= 2) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            const uint u0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
+            const uint u1 = (MAXP >= 2 && np > 1) ? ((uint(list[1]) / uint(DIV)) * uint(K / 8)) : u0;
+            const uint u2 = (MAXP >= 3 && np > 2) ? ((uint(list[2]) / uint(DIV)) * uint(K / 8)) : u0;
+            const uint u3 = (MAXP >= 4 && np > 3) ? ((uint(list[3]) / uint(DIV)) * uint(K / 8)) : u0;
+            uint sw = sc.sw;
+            #pragma clang loop unroll(disable)
+            for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
+                const uint4 c0 = wq[s * 2], c1 = wq[s * 2 + 1];
+                const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw);
+                #pragma clang loop unroll(disable)
+                for (int pr = 0; pr < np; pr++) {
+                    uint ro = (pr == 0) ? u0 : ((pr == 1) ? u1 : u2);
+                    if constexpr (MAXP >= 4) { if (pr == 3) ro = u3; }
+                    const device uint4* xp = xb4 + ro + uint(s) * 4u;
+                    const uint4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
+                    float a = (pr == 0) ? a0 : ((pr == 1) ? a1 : a2);
+                    if constexpr (MAXP >= 4) { if (pr == 3) a = a3; }
+                    #pragma clang loop unroll(disable)
+                    for (int j = 0; j < 4; j++) {
+                        const uint sh = uint(j & 1) * 16u;
+                        const uint b0 = (((j < 2) ? c0.x : c0.y) >> sh) & 0xFFFFu;
+                        const uint b1 = (((j < 2) ? c0.z : c0.w) >> sh) & 0xFFFFu;
+                        const uint b2 = (((j < 2) ? c1.x : c1.y) >> sh) & 0xFFFFu;
+                        const uint b3 = (((j < 2) ? c1.z : c1.w) >> sh) & 0xFFFFu;
+                        a = ink2e_fma_f2<T>(ink2e_mxfp8_half_pair(b0, false) * sf, x0[j], a);
+                        a = ink2e_fma_f2<T>(ink2e_mxfp8_half_pair(b1, false) * sf, x1[j], a);
+                        a = ink2e_fma_f2<T>(ink2e_mxfp8_half_pair(b2, false) * sf, x2[j], a);
+                        a = ink2e_fma_f2<T>(ink2e_mxfp8_half_pair(b3, false) * sf, x3[j], a);
+                    }
+                    if (pr == 0) a0 = a; else if (pr == 1) a1 = a; else if constexpr (MAXP >= 4) { if (pr == 3) a3 = a; else a2 = a; } else a2 = a;
+                }
+            }
+            acc[0] = a0; acc[accStride] = a1;
+            if constexpr (MAXP >= 3) acc[2 * accStride] = a2;
+            if constexpr (MAXP >= 4) acc[3 * accStride] = a3;
             return;
         }
         if constexpr (MAXP >= 2) {
@@ -4400,7 +4498,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let actTable = expertActTable && x.dtype == .bfloat16
                     && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
                 let pf = isMx ? expertMxSc3UpPrefetch : expertSc5UpPrefetch
-                let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
+                let mpOpt = isMx ? expertMxfp8UpMultiPairOpt : expertSc5UpMultiPairOpt
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let hasTouch = slcDep != nil

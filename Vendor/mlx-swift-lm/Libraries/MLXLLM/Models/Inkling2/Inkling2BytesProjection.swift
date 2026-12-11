@@ -2369,7 +2369,7 @@ public enum Inkling2BytesProjection {
         return raw.flatMap(Int.init).map { max(0, min($0, 32)) } ?? (d76Enabled ? 6 : 0)
     }()
 
-    private struct BankEntry {
+    fileprivate struct BankEntry {
         let snapshots: [MLXArray]
         let bank: Inkling2BytesRows?
     }
@@ -2730,14 +2730,23 @@ public enum Inkling2BytesProjection {
     }
 
     final class PairedProjectionPlan: @unchecked Sendable {
-        private struct Binding {
-            let ids: [UInt]
-            let entry: BankEntry
+        struct Binding {
+            fileprivate let ids: [UInt]
+            fileprivate let entry: BankEntry
             let tile: MLXArray
             let bankInputs: [MLXArray]
             let launch, launchWithTouch: MLXFast.MLXFastKernel.Launch
 
-            func matches(_ segments: [Inkling2Kernels.Segment]) -> Bool {
+            func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray {
+                var args = [pairs, pairs, pairs] + bankInputs + [Inkling2Kernels.liveRowsScalar()]
+                if let touch, let dep = slcTouch(tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
+                    args.append(dep)
+                    return launchWithTouch(args)[0]
+                }
+                return launch(args)[0]
+            }
+
+            fileprivate func matches(_ segments: [Inkling2Kernels.Segment]) -> Bool {
                 for i in 0 ..< ids.count {
                     if weightIdentity(segments[i].weight) != ids[i] { return false }
                 }
@@ -2761,11 +2770,10 @@ public enum Inkling2BytesProjection {
             self.planes = planes
         }
 
-        func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
-            guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
-                pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
-            else { return nil }
-            let bound: Binding? = lock.withLock {
+        /// Resolve the consumer before the producer chooses whether to emit dense norms.
+        func bind(planes count: Int, hidden: Int) -> Binding? {
+            guard projectionPairsEnabled, count == planes, hidden == spec.k else { return nil }
+            return lock.withLock {
                 if let binding, binding.matches(spec.segments) { return binding }
                 binding = nil
                 for i in spec.segments.indices {
@@ -2791,13 +2799,6 @@ public enum Inkling2BytesProjection {
                 binding = result
                 return result
             }
-            guard let bound else { return nil }
-            var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
-            if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
-                args.append(dep)
-                return bound.launchWithTouch(args)[0]
-            }
-            return bound.launch(args)[0]
         }
     }
 
