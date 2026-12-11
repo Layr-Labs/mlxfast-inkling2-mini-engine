@@ -2302,7 +2302,7 @@ public enum Inkling2BytesProjection {
     }()
 
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_QKV_MB`: MB of QKV `packedPreTile` to pre-load into SLC
-    /// concurrently with the immediately preceding low-occupancy norm/scale kernel (default `4`
+    /// concurrently with the immediately preceding low-occupancy norm/scale kernel (default `3`
     /// when `DARKBLOOM_INKLING2_D7_5 != 0`, else `0`; 0-ULP).
     static let slcTouchQkvMB: Int = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_QKV_MB"]?
@@ -2311,7 +2311,7 @@ public enum Inkling2BytesProjection {
         {
             return max(0, min(v, 32))
         }
-        return Inkling2PrefillOpt.d75Enabled ? 4 : 0
+        return Inkling2PrefillOpt.d75Enabled ? 3 : 0
     }()
 
     /// Tile-interleaved NR=2 Pre-Add `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_PRE`, default ON; 0 = NR=3 strided).
@@ -2327,7 +2327,7 @@ public enum Inkling2BytesProjection {
         ProcessInfo.processInfo.environment["INK2_OPROJ_PREPACK"] != "0"
 
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB`: MB of `oProj` `packedPreTile` to pre-load into SLC
-    /// concurrently with `attendFusedPrep` (default `4` when `oProjPreEnabled && slcTouchQkvMB > 0`, else `0`; 0-ULP).
+    /// concurrently with `attendFusedPrep` (default `5` when `oProjPreEnabled && slcTouchQkvMB > 0`, else `0`; 0-ULP).
     static let slcTouchOProjMB: Int = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2335,7 +2335,7 @@ public enum Inkling2BytesProjection {
         {
             return max(0, min(v, 16))
         }
-        return (oProjPreEnabled && slcTouchQkvMB > 0) ? 4 : 0
+        return (oProjPreEnabled && slcTouchQkvMB > 0) ? 5 : 0
     }()
 
     /// Master toggle for D7-6 decode optimizations (`DARKBLOOM_INKLING2_D7_6`, default ON; `"0"` reverts
