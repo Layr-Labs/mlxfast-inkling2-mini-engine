@@ -508,8 +508,8 @@ public final class Inkling2DSparkModel: Module {
     }()
     /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
     static let dsparkAttnBits: Int = parseBitsEnv("INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
-    /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
-    static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
+    /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4).
+    static let dsparkFoldBits: Int = parseBitsEnv("INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 4)
     /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 6).
     /// `INKLING2_DSPARK_APPROX_BASE=0` maps to 16 (full bf16 unembedding).
     static let dsparkBaseBits: Int = {
@@ -4060,12 +4060,13 @@ public final class Inkling2DSparkModel: Module {
             unembedding: unembedding, foldWeight: foldWeight, foldBias: foldBias)
     }
 
-    /// Builds fast 1-thread-per-row SWAR packed shortlist `foldWeight` (`SymQ2` or `SymQ4`) on `head`.
+    /// Builds fast 1-thread-per-row SWAR packed shortlist `foldWeight` (`SymQ2`) on `head`. Other bit
+    /// widths use the gathered affine shortlist rows.
     func prepareShortlistFold(_ head: inout Inkling2DSparkFoldedHead) {
         guard Self.fusedKernelsEnabled, configuration.markovRank == 256,
             let shortlist = head.shortlist, shortlist.count >= 8192,
             head.foldWeight.dtype == .bfloat16,
-            (Self.dsparkFoldBits == 2 || Self.dsparkFoldBits == 4)
+            Self.dsparkFoldBits == 2
         else { return }
         let bits = Self.dsparkFoldBits
         let v = shortlist.count

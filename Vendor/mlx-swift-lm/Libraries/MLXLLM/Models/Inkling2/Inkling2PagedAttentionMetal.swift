@@ -3232,6 +3232,13 @@ enum Inkling2PagedAttentionMetal {
                 const VecF h1v = reinterpret_cast<threadgroup const VecF*>(tg_o + (PAIRS_CAP + (int)sg) * D)[lane];
                 my_merged = fma(h1v, mw, h0v * ma);
             }
+            // Load the output-gate logits before the partition merge; the gate math stays at the store.
+            vec<T, E> ogv = vec<T, E>(T(0));
+            if (OGATE && (int)sg < pairs) {
+                const device T* gp = prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D + lane * E;
+                _Pragma("clang loop unroll(full)")
+                for (int e = 0; e < E; e++) ogv[e] = gp[e];
+            }
         """# + "\n" + fused8Epilogue.replacingOccurrences(
             of: "sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]", with: "tg_sk[sg]")
             .replacingOccurrences(of: fused8OutStore, with: fusedPrepGatedOutStore)
@@ -3245,10 +3252,9 @@ enum Inkling2PagedAttentionMetal {
     /// with one `uint4` load per lane/K32 and zero SIMD shuffles (`0-ULP` exact).
     private static let fusedPrepGatedOutStore = #"""
                     if constexpr (OGATE) {
-                        const device T* gp = prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D + lane * E;
                         _Pragma("clang loop unroll(full)")
                         for (int e = 0; e < E; e++) {
-                            const float gv = float(gp[e]);
+                            const float gv = float(ogv[e]);
                             const float gy = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
                             ov[e] = T(float(ov[e]) * (gv < 0.0f ? gy : 1.0f - gy));
                         }
