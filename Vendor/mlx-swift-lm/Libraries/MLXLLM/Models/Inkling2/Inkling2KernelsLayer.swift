@@ -1921,7 +1921,7 @@ if (tid < OUTS * SK) {
         name: "inkling2_gate_tail_flat",
         inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
         outputNames: ["vals"],
-        source: """
+        source: gateTailFlatSource("""
 alignas(16) threadgroup float dv[ROWS * RANK];
 const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
 constexpr bool hwLayout = (H % 16 == 0) && (TA % 32 == 0);
@@ -2086,7 +2086,7 @@ for (int r = 0; r < ROWS; r++) {
     }
 }
 }
-""",
+"""),
         header: rowHeader)
 
     /// `DARKBLOOM_INKLING2_SK_HOIST` (bitmask, default 46 = 2 | 4 | 8 | 32; 0 = the previous
@@ -2099,6 +2099,39 @@ for (int r = 0; r < ROWS; r++) {
     /// 32 = given-rows mix + norms (queries and norm weights before the state reductions).
     static let skHoist: Int =
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SK_HOIST"] ?? "") ?? 46
+
+    /// `DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST` (default 1): in the `ROWSPLIT` tail of
+    /// `inkling2_gate_tail_flat` each lane reads `hg`/`m` (inputs) for all of its rows before its
+    /// tanh values and stores, instead of each later row's loads sitting behind the previous
+    /// row's `vals` store (`hg` and `vals` are both FP32: may alias). Same values, same expression,
+    /// same stores; the loads live only in the tail, after the dot product. 0 = record.
+    static let gateTailLoadsFirst =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST"] != "0"
+
+    private static func gateTailFlatSource(_ src: String) -> String {
+        guard gateTailLoadsFirst else { return src }
+        var s = replacingOnce(src, """
+    float tf[ROWS], tgn[ROWS];
+""", """
+    constexpr int NJ = (ROWS + 1) / 2;
+    float hgv[NJ], mvv[NJ];
+    #pragma unroll
+    for (int j = 0; j < NJ; j++) {
+        const int r = 2 * j + isG;
+        hgv[j] = 0.0f; mvv[j] = 0.0f;
+        if (r < lr) {
+            const size_t base = (size_t(g) * ROWS + r) * H;
+            hgv[j] = hg[base + e];
+            mvv[j] = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+        }
+    }
+    float tf[ROWS], tgn[ROWS];
+""")
+        s = replacingOnce(
+            s, "vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);",
+            "vals[base + e] = (1.0f - fv) * hgv[j] + gv * mvv[j];")
+        return s
+    }
 
     /// `DARKBLOOM_INKLING2_GATE_TAIL_ROWSPLIT` (default 1): in `inkling2_gate_tail_flat` the gain
     /// lane of each (forget, gain) pair finishes the odd rows instead of idling while the forget lane
@@ -2625,12 +2658,47 @@ for (int r = 0; r < ROWS; r++) {
     private static let gateTailScaleReduceKernel = gateTailScaleReduce(projectionPairs: false)
     private static let pairedProjectionScaleKernel = gateTailScaleReduce(projectionPairs: true)
 
+    /// `DARKBLOOM_INKLING2_SCALE_NW_FIRST` (default 1): `inkling2_gate_tail_scale_reduce(_pairs)`
+    /// reads each thread's norm weights (an input) with its `vals` before the row sum instead of
+    /// one at a time behind its own `out`/`packedX` stores (same element type: may alias), a chain
+    /// of three dependent load round trips after the sum. Same values, same expressions, same
+    /// stores. 0 = record.
+    static let scaleReduceNwFirst =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SCALE_NW_FIRST"] != "0"
+
     private static func gateTailScaleReduce(projectionPairs: Bool) -> MLXFast.MLXFastKernel {
         MLXFast.metalKernel(
             name: "inkling2_gate_tail_scale_reduce" + (projectionPairs ? "_pairs" : ""),
             inputNames: ["vals", "nw0", "nw1", "nw2", "prm", "liveRows"],
             outputNames: projectionPairs ? ["out", "packedX"] : ["out"],
-            source: (projectionPairs ? "#define INK2_PROJECTION_PAIRS 1\n" : "") + """
+            source: (projectionPairs ? "#define INK2_PROJECTION_PAIRS 1\n" : "")
+                + (scaleReduceNwFirst ? scaleReduceNwFirstSource : scaleReduceSource),
+            header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : ""))
+    }
+
+    private static let scaleReduceNwFirstSource: String = {
+        var s = replacingOnce(scaleReduceSource, """
+float vs[EPT], ss = 0.0f;
+#pragma unroll
+for (int i = 0; i < EPT; i++) {
+    const int e = tid + NT * i;
+    if (e < H) { const float v = vals[row * H + e]; vs[i] = v; ss = fma(v, v, ss); } else vs[i] = 0.0f;
+}
+""", """
+float vs[EPT], ss = 0.0f;
+NWT nv[EPT];
+#pragma unroll
+for (int i = 0; i < EPT; i++) {
+    const int e = tid + NT * i;
+    if (e < H) { const float v = vals[row * H + e]; vs[i] = v; nv[i] = nw[e]; ss = fma(v, v, ss); } else { vs[i] = 0.0f; nv[i] = NWT(0); }
+}
+""")
+        s = replacingOnce(s, "const T value = static_cast<T>(float(nw[e]) * (vs[i] * scale));",
+            "const T value = static_cast<T>(float(nv[i]) * (vs[i] * scale));")
+        return s
+    }()
+
+    private static let scaleReduceSource = """
 constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
 threadgroup float red[NSGP + 1];
 const int tid = int(thread_index_in_threadgroup), lane = int(thread_index_in_simdgroup);
@@ -2668,9 +2736,7 @@ for (int i = 0; i < EPT; i++) {
 #endif
     }
 }
-""",
-            header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : ""))
-    }
+"""
 
     private static let gateTailScaleKernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_scale",
@@ -3240,7 +3306,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
         name: "inkling2_post_mlp_cap1d",
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag"],
         outputNames: ["out", "rt", "sn"],
-        source: """
+        source: capture1DSource("""
             const int e = int(thread_position_in_grid.x);
             const int ltid = int(thread_index_in_threadgroup);
             const int live = min(ROWS, max(1, liveRows[0]));
@@ -3309,9 +3375,50 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                 h0 = h1; h1 = h2; h2 = h3;
                 if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
-            """,
+            """),
         header: rowHeader,
         ensureRowContiguous: false)
+
+    /// `DARKBLOOM_INKLING2_CAP1D_AN_FIRST` (default 1): `inkling2_post_mlp_cap1d` copies the carried
+    /// state `an` (an input) into the first half of `sn` for all live rows up front, its loads
+    /// issued together with the `mp`/`cw` reads, instead of three loads per row inside the row
+    /// chain, each behind that thread's own `out`/`rt`/`sn` stores (same element type: may alias).
+    /// The per-row chain keeps one load round trip (`y`, `res`) instead of four. Same values, same
+    /// stored words (each `sn` element written once either way). The copied values live only
+    /// before the row chain. 0 = record.
+    static let capture1DAnFirst =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CAP1D_AN_FIRST"] != "0"
+
+    private static func capture1DSource(_ src: String) -> String {
+        guard capture1DAnFirst else { return src }
+        var s = replacingOnce(src, "T sh0 = h0, sh1 = h1, sh2 = h2;\n", """
+T sh0 = h0, sh1 = h1, sh2 = h2;
+T anv[ROWS][3];
+#pragma unroll
+for (int t = 0; t < ROWS; t++) {
+    if (t < live) {
+        anv[t][0] = an[(size_t(t) * 3 + 0) * H + e];
+        anv[t][1] = an[(size_t(t) * 3 + 1) * H + e];
+        anv[t][2] = an[(size_t(t) * 3 + 2) * H + e];
+    } else {
+        anv[t][0] = T(0); anv[t][1] = T(0); anv[t][2] = T(0);
+    }
+}
+#pragma unroll
+for (int t = 0; t < ROWS; t++) {
+    if (t < live) {
+        sn[(size_t(t) * 3 + 0) * (2 * H) + e] = anv[t][0];
+        sn[(size_t(t) * 3 + 1) * (2 * H) + e] = anv[t][1];
+        sn[(size_t(t) * 3 + 2) * (2 * H) + e] = anv[t][2];
+    }
+}
+
+""")
+        s = replacingOnce(s, "sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; ", "")
+        s = replacingOnce(s, "sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; ", "")
+        s = replacingOnce(s, "sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; ", "")
+        return s
+    }
 }
 
 // MARK: Layer application
