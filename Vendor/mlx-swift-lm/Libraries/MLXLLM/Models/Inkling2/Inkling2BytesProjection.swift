@@ -1374,12 +1374,12 @@ if constexpr (NR == 2) {
 """,
         header: header)
 
-    fileprivate static let segmentedPreSource = """
+    fileprivate static let segmentedPreSource = (Inkling2BytesProjection.projDeferLiveRows ? "#define INK2_PROJ_DEFER_LR 1\n" : "#define INK2_PROJ_DEFER_LR 0\n") + """
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
 const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
-const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
+const int lr = (INK2_PROJ_DEFER_LR && PAIRED_X) ? 3 : min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
 const int gtile = int(threadgroup_position_in_grid.x);
@@ -1898,12 +1898,12 @@ if constexpr (PAREPI) {
         header: transformedHeader,
         ensureRowContiguous: false)
 
-    fileprivate static let oProjPostAttnConvPreSource = """
+    fileprivate static let oProjPostAttnConvPreSource = (Inkling2BytesProjection.projDeferLiveRows ? "#define INK2_PROJ_DEFER_LR 1\n" : "#define INK2_PROJ_DEFER_LR 0\n") + """
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
 const int ks = int(simdgroup_index_in_threadgroup), count = PREPACKED ? prod_shape[0] : att_shape[0];
-const int lr = min(count, max(1, liveRows[0]));
+const int lr_pre = (INK2_PROJ_DEFER_LR && PREPACKED) ? 3 : min(count, max(1, liveRows[0]));
 const int gtile = int(threadgroup_position_in_grid.x);
 const int first0 = gtile * 16;
 const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
@@ -1937,10 +1937,10 @@ if (ks < NSB) {
     } else {
         const uint sh = (fm & 1u) ? 16u : 0u;
         const uint xoff = (fm >> 1) * 8u;
-        const uint myR = min(sub, uint(lr - 1)), baseLane = lane & ~9u;
+        const uint myR = min(sub, uint(lr_pre - 1)), baseLane = lane & ~9u;
         const uint aBase = myR * uint(K) + xoff;
         const uint pBase = myR * uint(PNTOT) + uint(GO) + xoff;
-        const uint r0 = min(fn, uint(lr - 1)), r1 = min(fn + 1u, uint(lr - 1));
+        const uint r0 = min(fn, uint(lr_pre - 1)), r1 = min(fn + 1u, uint(lr_pre - 1));
         const bool sameR = (r1 == r0);
         const uint a0Base = r0 * uint(K) + xoff, a1Base = r1 * uint(K) + xoff;
         const uint p0Base = r0 * uint(PNTOT) + uint(GO) + xoff, p1Base = r1 * uint(PNTOT) + uint(GO) + xoff;
@@ -1965,6 +1965,7 @@ threadgroup float* mine = buf + ks * 128;
 simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
 threadgroup_barrier(mem_flags::mem_threadgroup);
 const int tid = int(thread_index_in_threadgroup);
+const int lr = (INK2_PROJ_DEFER_LR && PREPACKED) ? min(count, max(1, liveRows[0])) : lr_pre;
 if constexpr (PAREPI) {
     constexpr int NC = 16;
     if (tid < NC * lr) {
@@ -2323,6 +2324,14 @@ public enum Inkling2BytesProjection {
     /// `INK2_OPROJ_PREPACK=0|1` (default `1`): store pregated BF16 attention output from `attendFusedPrep`
     /// directly in W3 pair layout so `oProjPostAttnConvPreKernel` uses one `uint4` load/lane/K32 and drops
     /// 4 SIMD shuffles (`0-ULP`, `0 B` extra wired RAM).
+    /// `DARKBLOOM_INKLING2_PROJ_DEFER_LR=0` restores the `35d0db66` prologue `liveRows[0]` load
+    /// in QKV (`PAIRED_X`, dead volatile load) and OProj (`PREPACKED`, unused until after barrier).
+    /// Default ON (0-ULP bit-identical, 0 extra DRAM).
+    static let projDeferLiveRows: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROJ_DEFER_LR"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     static let oProjPrepackEnabled: Bool =
         ProcessInfo.processInfo.environment["INK2_OPROJ_PREPACK"] != "0"
 

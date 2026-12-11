@@ -77,6 +77,16 @@ enum Inkling2PrefillOpt {
     /// - `216` / `232`: `tX0.slice<16|32>+wCT` on NVFP4 `DOWN` only (keeps `MX_BK64` on MXFP8 `DOWN`).
     /// - `316`: contiguous `aCT+wCT` `BK=16` on NVFP4 `DOWN` only (keeps `MX_BK64` on MXFP8 `DOWN`).
     static let moeDownBK: Int = envInt("DARKBLOOM_INKLING2_MOE_DOWN_BK", default: d74Enabled ? 316 : 0)
+    /// `DARKBLOOM_INKLING2_MOE_DN_EISEN=0|1|2` (`Eisen-Koffer`, default `1`): zero-spill `0-ULP` hardware-`tX0`
+    /// NVFP4 `DOWN` (`1` = `BK=32` `2×` fewer NAX MMAs `124g/0B`, `2` = `BK=16` `125g/0B`, `0` = verbatim `35d0db66`).
+    static let moeDnEisenMode: Int = {
+        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_DOWN_BK"] != nil { return 0 }
+        let v = envInt("DARKBLOOM_INKLING2_MOE_DN_EISEN", default: d75Enabled ? 1 : 0)
+        return (0 ... 2).contains(v) ? v : 1
+    }()
+    /// `DARKBLOOM_INKLING2_MOE_UP_EISEN=0|1` (`Ober-Koffer`, default `1`): zero-spill `0-ULP` unified-`OP_M=16`
+    /// NVFP4 `UP` (`144 B -> 0 B` spill, `-42%` `_agc.main` bytes; `0` = verbatim `35d0db66`).
+    static let moeUpEisen: Bool = envInt("DARKBLOOM_INKLING2_MOE_UP_EISEN", default: d75Enabled ? 1 : 0) != 0
     /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT` (default `1` when `D7_4 != 0`, else `0`):
     /// - `1`: mid-`r` deferred weight prefetch + split `s01`/`s23` shuffle (`-6..-8` live GPRs in `GATHER_BK > 0`).
     /// - `2`: `TIGHT=1` + dual-`16x32x16` (`aCT16` shared across `cT0`/`cT1` for `M0=32`, `-10..-12` live GPRs in `BK=16` `aCT`).
@@ -3170,6 +3180,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     }
 
     private static func downBKSpec(forFormat format: Inkling2ExpertFormat) -> (bk: Int, useACT: Bool) {
+        if format == .nvfp4 && Inkling2PrefillOpt.moeDnEisenMode != 0 {
+            return (Inkling2PrefillOpt.moeDnEisenMode == 2 ? 16 : 32, false)
+        }
         switch Inkling2PrefillOpt.moeDownBK {
         case 16: return (16, true)
         case 32: return (32, true)
@@ -3192,7 +3205,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             return gatherRegBK(forFormat: format) == 16 && (Inkling2PrefillOpt.registerUnpackMask & 1) != 0
         }
         let dn = downBKSpec(forFormat: format)
-        return dn.bk == 16 && dn.useACT && (Inkling2PrefillOpt.registerUnpackMask & 2) != 0
+        let dnOk = (dn.bk == 16 && dn.useACT)
+            || (!dn.useACT && Inkling2PrefillOpt.moeDnEisenMode != 0 && (dn.bk == 32 || dn.bk == 16))
+        return dnOk && (Inkling2PrefillOpt.registerUnpackMask & 2) != 0
     }
 
     private static func runPlan(
@@ -3296,14 +3311,20 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let effGatherBK = (gatherBK == 16 || gatherBK == 32) ? gatherBK : 0
         let effUseACT = effGatherBK > 0 && (up || useACT)
         let rawTight = max(0, min(2, up ? Inkling2PrefillOpt.moeBK16TightUp : Inkling2PrefillOpt.moeBK16Tight))
-        let effTight = effGatherBK > 0
+        let dnEisenRaw = !isMx && !up && !effUseACT && !rankCB && !directRank
+            && Inkling2PrefillOpt.moeDnEisenMode != 0 && (effGatherBK == 32 || effGatherBK == 16)
+            && (Inkling2PrefillOpt.registerUnpackMask & 2) != 0 && Inkling2PrefillOpt.nvNarrowMul
+        let effTight = dnEisenRaw ? 0 : (effGatherBK > 0
             ? ((rawTight == 2 && (effGatherBK != 16 || !effUseACT)) ? 1 : rawTight)
-            : 0
-        let registerUnpack = !isMx && effGatherBK == 16 && effUseACT
+            : 0)
+        let registerUnpack = !isMx && ((effGatherBK == 16 && effUseACT) || dnEisenRaw)
             && (Inkling2PrefillOpt.registerUnpackMask & (up ? 1 : 2)) != 0
         let nvUnpack12Op = !isMx && registerUnpack && Inkling2PrefillOpt.nvUnpack12Op
         let nvUnpackBitrev = !isMx && registerUnpack && pack.bitrev
         let nvNarrowMul = !isMx && registerUnpack && Inkling2PrefillOpt.nvNarrowMul
+        let dnEisen = dnEisenRaw && registerUnpack && nvNarrowMul
+        let upEisen = !isMx && up && effGatherBK == 16 && effUseACT && effTight == 2
+            && !rankCB && !directRank && registerUnpack && nvNarrowMul && Inkling2PrefillOpt.moeUpEisen
         let mxBK64 = isMx && effGatherBK == 0 && (opt & 16) != 0 && bank.inputs % 64 == 0 && bank.inputs % 288 == 0
         let nvTilesSel = up ? Inkling2PrefillOpt.preGridTilesNum : Inkling2PrefillOpt.preGridTilesDn
         let nvGridNum: Int = nvTilesSel > 0
@@ -3334,7 +3355,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (effUseACT ? 32768 : 0) + (effTight << 16) + (registerUnpack ? 1 << 20 : 0)
             + (nvUnpack12Op ? 1 << 21 : 0) + (nvNarrowMul ? 1 << 22 : 0)
             + (compactGrid ? 1 << 23 : 0) + (nvUnpackBitrev ? 1 << 24 : 0) + (banded ? 1 << 25 : 0)
-            + (colBand << 26)
+            + (colBand << 26) + (dnEisen ? 1 << 31 : 0) + (upEisen ? 1 << 32 : 0)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
@@ -3370,6 +3391,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("UNPACK_BITREV", nvUnpackBitrev), ("NARROW_MUL", nvNarrowMul),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
                         ("COMPACT_GRID", compactGrid), ("BAND_16", banded), ("COL_BAND", colBand),
+                        ("DN_EISEN", dnEisen), ("UP_EISEN", upEisen),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -4093,21 +4115,151 @@ if constexpr (!REGISTER_UNPACK) {
 for (uint i = thread_index_in_threadgroup; i < 256u; i += NT)
     tg_lut[i] = vec<bfloat, 2>(rnax::E2M1_BF[i & 15u], rnax::E2M1_BF[i >> 4u]);
 }
+constexpr bool EISEN_ANY = DN_EISEN || UP_EISEN;
 threadgroup bfloat tg_sc[RANK_CB ? 64 : 1];
+threadgroup uint tg_meta[EISEN_ANY ? 2 * SGN : 1][EISEN_ANY ? 6 : 1];
+threadgroup uint tg_ao[UP_EISEN ? NT : 1][UP_EISEN ? 4 : 1];
+threadgroup int tg_loop[EISEN_ANY ? 2 : 1];
 if constexpr (RANK_CB) {
     if (thread_index_in_threadgroup < 64u) tg_sc[thread_index_in_threadgroup] = sc_lut[thread_index_in_threadgroup];
 }
-if constexpr (!REGISTER_UNPACK || RANK_CB) threadgroup_barrier(mem_flags::mem_threadgroup);
+if constexpr (EISEN_ANY) {
+    if (thread_index_in_threadgroup == 0u) { tg_loop[0] = item0; tg_loop[1] = int(xblk); }
+}
+if constexpr (!REGISTER_UNPACK || RANK_CB || EISEN_ANY) threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma clang loop unroll(disable)
-for (int item = item0; ; ) {
+for (int item = (EISEN_ANY ? tg_loop[0] : item0); ; ) {
 const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
 const int expert = tmeta.x;
 if (expert < 0) break;
 const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
+if constexpr (EISEN_ANY) {
+    if (thread_index_in_simdgroup == 0u) tg_meta[simdgroup_index_in_threadgroup][5] = uint(item);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
 
 uint nt = 0u, m_off = 0u, m_rem = 0u;
-if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
+if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, (EISEN_ANY ? uint(tg_loop[1]) : xblk), nt, m_off, m_rem)) {
+if constexpr (UP_EISEN) {
+    const uint sg_id = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = thread_index_in_threadgroup;
+    const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
+    constexpr uint N_CHUNKS = uint(K / 384);
+    const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
+    const bool has_m1 = (m_rem > 16u);
+    if (lane == 0u) {
+        tg_meta[sg_id][0] = has_m1 ? 1u : 0u;
+        tg_meta[sg_id][1] = r_lo;
+        tg_meta[sg_id][2] = r_hi;
+        tg_meta[sg_id][3] = nt;
+        tg_meta[sg_id][4] = uint(expert);
+    }
+    constexpr auto desc0 = rnax::matmul2d_descriptor(
+        16, 32, 16, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+    rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
+    auto wCT = op0.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto aCT = op0.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto cT0 = op0.template get_destination_cooperative_tensor<
+        rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
+    auto cT1 = op0.template get_destination_cooperative_tensor<
+        rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT0.get_capacity(); ++i) {
+        if (cT0.is_valid_element(i)) { cT0[i] = 0.0f; cT1[i] = 0.0f; }
+    }
+    tg_ao[tid][0] = rnax::a_group_off<0u, true>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+    tg_ao[tid][1] = rnax::a_group_off<4u, true>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+    tg_ao[tid][2] = has_m1 ? rnax::a_group_off<0u, true>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK)) : 0u;
+    tg_ao[tid][3] = has_m1 ? rnax::a_group_off<4u, true>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK)) : 0u;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint ch_off = uint((ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS) * 416u;
+    uint4 sc_cur = chunk_buf[ch_off + lane];
+    uint4 w_cur = chunk_buf[ch_off + 32u + lane * 2u + 0u];
+    #pragma clang loop unroll(disable)
+    for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+        const uint sh_loc = ((lane & 1u) | (((lane >> 3u) & 1u) << 1u)) * 2u;
+        const uint bp = ((sc_cur.x >> 30u) << sh_loc) | (((sc_cur.y >> 30u) << sh_loc) << 8u)
+            | (((sc_cur.z >> 30u) << sh_loc) << 16u) | (((sc_cur.w >> 30u) << sh_loc) << 24u);
+        uint bases = bp | simd_shuffle_xor(bp, 1u);
+        bases |= simd_shuffle_xor(bases, 8u);
+        const uchar4 b_u4 = as_type<uchar4>(bases);
+        const bool any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+        #pragma clang loop unroll(disable)
+        for (uint r = 0u; r < 6u; ++r) {
+            const uint kt = ch * 6u + r;
+            uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
+            sc_cur >>= 5u;
+            if constexpr (!ALL_FIT) {
+                if (__builtin_expect(any_raw, 0)) {
+                    const uint nb_c = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+                    const uint ks_c = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
+                    const ulong er0 = ulong(tg_meta[sg_id][4]) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + ks_c);
+                    const uint g0 = tg_meta[sg_id][3] * 16u + nb_c;
+                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
+                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
+                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
+                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
+                }
+            }
+            const uint2 sc_self = as_type<uint2>(rnax::hw_e4m3x4_h128(s_u4));
+            const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
+            const bool hy = (((lane >> 3u) & 1u) != 0u), h1 = ((lane & 1u) != 0u);
+            const uint2 s01a = hy ? sc_x8 : sc_self, s23a = hy ? sc_self : sc_x8;
+            const uint2 s01b = simd_shuffle_xor(s01a, 1u);
+            const bool hm1 = (tg_meta[sg_id][0] != 0u);
+            const uint o0 = tg_ao[tid][0], o1 = tg_ao[tid][1], o2 = tg_ao[tid][2], o3 = tg_ao[tid][3];
+            const uint w_this1 = ch_off + 32u + r * 64u + lane * 2u + 1u;
+            const bool has_next = (r + 1u < 6u) || (ch + 1u < N_CHUNKS);
+            const uint w_next0 = ch_off + ((r + 1u < 6u) ? (32u + (r + 1u) * 64u) : 448u) + lane * 2u;
+
+            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, o0, o1, 0u, 0u);
+            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s01b : s01a, w_cur.x, w_cur.y, 0u, tg_lut, wCT);
+            op0.run(aCT, wCT, cT0);
+            if (hm1) {
+                rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, o2, o3, 0u, 0u);
+                op0.run(aCT, wCT, cT1);
+            }
+            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, o0, o1, 0u, 0u);
+            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s01a : s01b, w_cur.z, w_cur.w, 0u, tg_lut, wCT);
+            w_cur = chunk_buf[w_this1];
+            op0.run(aCT, wCT, cT0);
+            if (hm1) {
+                rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, o2, o3, 0u, 0u);
+                op0.run(aCT, wCT, cT1);
+            }
+
+            const uint2 s23b = simd_shuffle_xor(s23a, 1u);
+            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, o0, o1, 0u, 0u);
+            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s23b : s23a, w_cur.x, w_cur.y, 0u, tg_lut, wCT);
+            op0.run(aCT, wCT, cT0);
+            if (hm1) {
+                rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, o2, o3, 0u, 0u);
+                op0.run(aCT, wCT, cT1);
+            }
+            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, o0, o1, 0u, 0u);
+            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s23a : s23b, w_cur.z, w_cur.w, 0u, tg_lut, wCT);
+            if (has_next) {
+                w_cur = chunk_buf[w_next0];
+                if (r == 5u) sc_cur = chunk_buf[ch_off + 416u + lane];
+            }
+            op0.run(aCT, wCT, cT0);
+            if (hm1) {
+                rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, o2, o3, 0u, 0u);
+                op0.run(aCT, wCT, cT1);
+            }
+        }
+        ch_off += 416u;
+    }
+    const uint m_rlo = tg_meta[sg_id][1], m_rhi = tg_meta[sg_id][2], m_nt = tg_meta[sg_id][3], m_exp = tg_meta[sg_id][4];
+    const float m_inv = (gs[m_exp] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f);
+    rnax::store_ct<UP, TABLE, true, N>(cT0, m_rlo, m_rlo, m_rhi, 1u, m_nt, m_inv, caps, out);
+    if (tg_meta[sg_id][0] != 0u) {
+        rnax::store_ct<UP, TABLE, true, N>(cT1, m_rlo + 16u, m_rlo, m_rhi, 1u, m_nt, m_inv, caps, out);
+    }
+} else {
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
 const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
@@ -4115,7 +4267,7 @@ const uint n_base = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
 const uint k_slot = (lane & 1u) | (((lane >> 3u) & 1u) << 1u), sh_b = k_slot * 2u;
 constexpr uint N_CHUNKS = uint(K / 384);
 const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
-const float inv = (gs[expert] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f);
+const float inv = DN_EISEN ? 0.0f : ((gs[expert] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f));
 
 auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     constexpr int M0 = decltype(tag_m0)::value;
@@ -4347,6 +4499,100 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 int dummy_ct1 = 0;
                 run_nv_act(dummy_ct1);
             }
+        } else if constexpr (DN_EISEN) {
+            const uint total_rows = uint(x_shape[0]);
+            const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
+            const uint sg_id = simdgroup_index_in_threadgroup;
+            if (lane == 0u) {
+                tg_meta[sg_id][0] = base_row; tg_meta[sg_id][1] = r_lo;
+                tg_meta[sg_id][2] = r_hi; tg_meta[sg_id][3] = nt; tg_meta[sg_id][4] = uint(expert);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            metal::tensor<device bfloat, metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>, metal::tensor_inline> tX0(
+                const_cast<device bfloat*>(x + size_t(base_row) * uint(K)),
+                metal::extents<int, metal::dynamic_extent, metal::dynamic_extent>(K, M0));
+            auto sX0 = tX0.template slice<GATHER_BK, M0>(0, 0);
+            auto cT0 = op0.template get_destination_cooperative_tensor<
+                rnax::strip_as_t<decltype(sX0)>, rnax::strip_as_t<decltype(wCT)>, float>();
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
+            uint ch_off = uint(nt_ch_base) * 416u;
+            uint4 sc_cur = chunk_buf[ch_off + lane];
+            uint4 w0_cur = chunk_buf[ch_off + 32u + lane * 2u + 0u];
+            uint4 w1_cur = chunk_buf[ch_off + 32u + lane * 2u + 1u];
+            #pragma clang loop unroll(disable)
+            for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
+                const uint sh_loc = ((lane & 1u) | (((lane >> 3u) & 1u) << 1u)) * 2u;
+                const uint bp = ((sc_cur.x >> 30u) << sh_loc) | (((sc_cur.y >> 30u) << sh_loc) << 8u)
+                    | (((sc_cur.z >> 30u) << sh_loc) << 16u) | (((sc_cur.w >> 30u) << sh_loc) << 24u);
+                uint bases = bp | simd_shuffle_xor(bp, 1u);
+                bases |= simd_shuffle_xor(bases, 8u);
+                const uchar4 b_u4 = as_type<uchar4>(bases);
+                const bool any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+                #pragma clang loop unroll(disable)
+                for (uint r = 0u; r < 6u; ++r) {
+                    const uint kt = ch * 6u + r;
+                    uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
+                    sc_cur >>= 5u;
+                    const uint4 w0 = w0_cur, w1 = w1_cur;
+                    if (r + 1u < 6u) {
+                        const uint wbn = ch_off + 32u + (r + 1u) * 64u;
+                        w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                        w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                    } else if (ch + 1u < N_CHUNKS) {
+                        const uint nco = ch_off + 416u;
+                        sc_cur = chunk_buf[nco + lane];
+                        w0_cur = chunk_buf[nco + 32u + lane * 2u + 0u];
+                        w1_cur = chunk_buf[nco + 32u + lane * 2u + 1u];
+                    }
+                    if constexpr (!ALL_FIT) {
+                        if (__builtin_expect(any_raw, 0)) {
+                            const uint nb_c = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+                            const uint ks_c = (lane & 1u) | (((lane >> 3u) & 1u) << 1u);
+                            const ulong er0 = ulong(tg_meta[sg_id][4]) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + ks_c);
+                            const uint r0 = tg_meta[sg_id][3] * 32u + nb_c;
+                            if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
+                            if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
+                            if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
+                            if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+                        }
+                    }
+                    const uint2 sc_self = as_type<uint2>(rnax::hw_e4m3x4_h128(s_u4));
+                    const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
+                    const bool hy = (((lane >> 3u) & 1u) != 0u), h1 = ((lane & 1u) != 0u);
+                    const uint2 s01a = hy ? sc_x8 : sc_self, s23a = hy ? sc_self : sc_x8;
+                    const uint2 s01b = simd_shuffle_xor(s01a, 1u);
+                    if constexpr (GATHER_BK == 32) {
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s01b : s01a, w0.x, w0.y, 0u,  tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s01a : s01b, w0.z, w0.w, 16u, tg_lut, wCT);
+                        auto sa0 = tX0.template slice<32, M0>(int(kt * 64u + 0u), 0);
+                        op0.run(sa0, wCT, cT0);
+                        const uint2 s23b = simd_shuffle_xor(s23a, 1u);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s23b : s23a, w1.x, w1.y, 0u,  tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
+                        auto sa2 = tX0.template slice<32, M0>(int(kt * 64u + 32u), 0);
+                        op0.run(sa2, wCT, cT0);
+                    } else {
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s01b : s01a, w0.x, w0.y, 0u, tg_lut, wCT);
+                        auto sa0 = tX0.template slice<16, M0>(int(kt * 64u + 0u), 0);
+                        op0.run(sa0, wCT, cT0);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s01a : s01b, w0.z, w0.w, 0u, tg_lut, wCT);
+                        auto sa1 = tX0.template slice<16, M0>(int(kt * 64u + 16u), 0);
+                        op0.run(sa1, wCT, cT0);
+                        const uint2 s23b = simd_shuffle_xor(s23a, 1u);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
+                        auto sa2 = tX0.template slice<16, M0>(int(kt * 64u + 32u), 0);
+                        op0.run(sa2, wCT, cT0);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(h1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
+                        auto sa3 = tX0.template slice<16, M0>(int(kt * 64u + 48u), 0);
+                        op0.run(sa3, wCT, cT0);
+                    }
+                }
+                ch_off += 416u;
+            }
+            const uint m_br = tg_meta[sg_id][0], m_rlo = tg_meta[sg_id][1], m_rhi = tg_meta[sg_id][2], m_nt = tg_meta[sg_id][3], m_exp = tg_meta[sg_id][4];
+            const float m_inv = (gs[m_exp] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f);
+            rnax::store_ct<UP, TABLE, true, N>(cT0, m_br, m_rlo, m_rhi, uint(M0 / 16), m_nt, m_inv, caps, out);
         } else {
             const uint total_rows = uint(x_shape[0]);
             const uint base_row = (r_lo + uint(M0) <= total_rows) ? r_lo : (total_rows - uint(M0));
@@ -4712,10 +4958,12 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
 if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
 else              run_shape(metal::integral_constant<int, 32>{});
 }
+}
 if constexpr (!COMPACT_GRID) {
     break;
 } else {
-    item += int(GRIDXY ? threadgroups_per_grid.y : threadgroups_per_grid.x);
+    item = (EISEN_ANY ? int(tg_meta[simdgroup_index_in_threadgroup][5]) : item)
+        + int(GRIDXY ? threadgroups_per_grid.y : threadgroups_per_grid.x);
     if (item >= (int(tiles_shape[0]) >> 2)) break;
 }
 }
