@@ -66,6 +66,7 @@ enum Inkling2PrefillOpt {
     /// `DARKBLOOM_INKLING2_NV_UNPACK_12OP=0` disables 12-op shared-bias NVFP4 register unpack in `dec_w_bitf8` (`0-ULP`, default ON).
     static let nvUnpack12Op: Bool = envInt("DARKBLOOM_INKLING2_NV_UNPACK_12OP", default: 1) != 0
     /// `DARKBLOOM_INKLING2_NV_NARROW_MUL=0` disables narrow `half2` NVFP4 weight-scale multiply (`h * half2(s * 128)` + epilogue `inv * 128.0f`, `0-ULP`, default ON).
+    static let pairedExpertColumns = envInt("DARKBLOOM_INKLING2_PAIRED_EXPERT_COLUMNS", default: 1) != 0
     static let nvNarrowMul: Bool = envInt("DARKBLOOM_INKLING2_NV_NARROW_MUL", default: 1) != 0
 
     static let moeGatherReg: Int = envInt("DARKBLOOM_INKLING2_MOE_GATHER_REG", default: d74Enabled ? 2 : 0)
@@ -2859,7 +2860,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let effLmode = (cfg.lmode == 1 && nTiles % 4 != 0) ? 0 : cfg.lmode
         let effSgN = (effLmode == 1) ? 2 : ((nTiles % cfg.sgN == 0) ? cfg.sgN : 2)
         let effThreads = 2 * effSgN * 32
-        let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
+        let singleGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
         let allFit = allFitOverride ?? pack.allFit
         let fastDeq = (Inkling2PrefillOpt.regNaxOpt & 1) != 0
         let interleave = (effLmode == 1) && ((opt & 6) != 0)
@@ -2876,6 +2877,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             && (Inkling2PrefillOpt.registerUnpackMask & (up ? 1 : 2)) != 0
         let nvUnpack12Op = !isMx && registerUnpack && Inkling2PrefillOpt.nvUnpack12Op
         let nvNarrowMul = !isMx && registerUnpack && Inkling2PrefillOpt.nvNarrowMul
+        let pairColumns = Inkling2PrefillOpt.pairedExpertColumns && nvNarrowMul && !rankCB
+            && effLmode == 1 && interleave && effTight == 1 && nTiles % 8 == 0
+        let nGroups = pairColumns ? singleGroups / 2 : singleGroups
         let mxBK64 = isMx && effGatherBK == 0 && (opt & 16) != 0 && bank.inputs % 64 == 0 && bank.inputs % 288 == 0
         let nvGridNum: Int = Inkling2PrefillOpt.preGridTilesNum > 0
             ? Inkling2PrefillOpt.preGridTilesNum
@@ -2895,7 +2899,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (effGatherBK == 32 ? 8192 : (effGatherBK == 16 ? 16384 : 0))
             + (effUseACT ? 32768 : 0) + (effTight << 16) + (registerUnpack ? 1 << 20 : 0)
             + (nvUnpack12Op ? 1 << 21 : 0) + (nvNarrowMul ? 1 << 22 : 0)
-            + (compactGrid ? 1 << 23 : 0)
+            + (compactGrid ? 1 << 23 : 0) + (pairColumns ? 1 << 24 : 0)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
@@ -2928,6 +2932,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
                         ("INLINE_RAW", inlineRaw), ("RANK_CB", rankCB), ("DIRECT_RANK", directRank),
                         ("REGISTER_UNPACK", registerUnpack), ("UNPACK_12OP", nvUnpack12Op), ("NARROW_MUL", nvNarrowMul),
+                        ("PAIRED_COLUMNS", pairColumns),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
                         ("COMPACT_GRID", compactGrid),
                     ],
@@ -3628,7 +3633,8 @@ if (expert < 0) break;
 const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
 const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt = 0u, m_off = 0u, m_rem = 0u;
-if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
+if (cnt > 0u && rnax::assign_tile<LMODE, SGN, (PAIRED_COLUMNS ? N / 2 : N), INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
+if constexpr (PAIRED_COLUMNS) nt *= 2u;
 const uint lane = thread_index_in_simdgroup;
 const device uint4* chunk_buf = reinterpret_cast<const device uint4*>(chunks);
 const bool hi_y = (((lane >> 3u) & 1u) != 0u), hi_1 = ((lane & 1u) != 0u);
@@ -3638,6 +3644,100 @@ constexpr uint N_CHUNKS = uint(K / 384);
 const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
 const float inv = (gs[expert] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f);
 
+if constexpr (PAIRED_COLUMNS) {
+    // Two neighboring output tiles consume precisely the same routed activation fragment.
+    auto run_pair = [&](auto height) __attribute__((always_inline)) {
+        constexpr int M0 = decltype(height)::value;
+        constexpr auto desc = rnax::matmul2d_descriptor(
+            M0, 32, 16, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+        rnax::matmul2d<desc, metal::execution_simdgroup> op;
+        auto a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto w = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto c0 = op.template get_destination_cooperative_tensor<
+            rnax::strip_as_t<decltype(a)>, rnax::strip_as_t<decltype(w)>, float>();
+        auto c1 = op.template get_destination_cooperative_tensor<
+            rnax::strip_as_t<decltype(a)>, rnax::strip_as_t<decltype(w)>, float>();
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < c0.get_capacity(); ++i) {
+            if (c0.is_valid_element(i)) { c0[i] = 0.0f; c1[i] = 0.0f; }
+        }
+        const uint lo = start + m_off, hi = lo + m_rem;
+        const uint a0 = rnax::a_group_off<0u, UP>(a, order, lo, hi, uint(K), uint(TOPK));
+        const uint a1 = rnax::a_group_off<4u, UP>(a, order, lo, hi, uint(K), uint(TOPK));
+        uint a2 = 0, a3 = 0;
+        if constexpr (M0 == 32) {
+            a2 = rnax::a_group_off<8u, UP>(a, order, lo, hi, uint(K), uint(TOPK));
+            a3 = rnax::a_group_off<12u, UP>(a, order, lo, hi, uint(K), uint(TOPK));
+        }
+        auto scale_base = [&](uint4 packed) __attribute__((always_inline)) {
+            const uint bits = ((packed.x >> 30u) << sh_b) | (((packed.y >> 30u) << sh_b) << 8u)
+                | (((packed.z >> 30u) << sh_b) << 16u) | (((packed.w >> 30u) << sh_b) << 24u);
+            uint v = bits | simd_shuffle_xor(bits, 1u);
+            v |= simd_shuffle_xor(v, 8u);
+            return as_type<uchar4>(v);
+        };
+        auto scale_word = [&](thread uint4& packed, uchar4 base, uint ntile, uint kt)
+            __attribute__((always_inline)) {
+            uchar4 s = base + uchar4(uchar(packed.x & 31u), uchar(packed.y & 31u),
+                uchar(packed.z & 31u), uchar(packed.w & 31u));
+            packed >>= 5u;
+            if constexpr (!ALL_FIT) {
+                if (__builtin_expect(any(base == uchar4(255u)), 0)) {
+                    const ulong bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                    const uint row = UP ? (ntile * 16u + n_base) * 2u : ntile * 32u + n_base;
+                    const ulong r0 = ulong(expert) * uint(N) + row;
+                    if (base.x == 255u) s.x = raw_s[r0 * bpr + col];
+                    if (base.y == 255u) s.y = raw_s[(r0 + (UP ? 16u : 8u)) * bpr + col];
+                    if (base.z == 255u) s.z = raw_s[(r0 + (UP ? 1u : 16u)) * bpr + col];
+                    if (base.w == 255u) s.w = raw_s[(r0 + (UP ? 17u : 24u)) * bpr + col];
+                }
+            }
+            return as_type<uint2>(rnax::hw_e4m3x4_h128(s));
+        };
+        const device uint4* bank0 = chunk_buf + nt_ch_base * 416ul;
+        const device uint4* bank1 = bank0 + ulong(N_CHUNKS) * 416ul;
+        for (uint ch = 0; ch < N_CHUNKS; ++ch) {
+            const device uint4* p0 = bank0 + ulong(ch) * 416ul;
+            const device uint4* p1 = bank1 + ulong(ch) * 416ul;
+            uint4 ps0 = p0[lane], ps1 = p1[lane];
+            const uchar4 bases0 = scale_base(ps0), bases1 = scale_base(ps1);
+            #pragma clang loop unroll(disable)
+            for (uint r = 0; r < 6u; ++r) {
+                const uint kt = ch * 6u + r;
+                const uint2 sc0 = scale_word(ps0, bases0, nt, kt);
+                const uint2 sc1 = scale_word(ps1, bases1, nt + 1u, kt);
+                const uint2 sx0 = simd_shuffle_xor(sc0, 8u), sx1 = simd_shuffle_xor(sc1, 8u);
+                #pragma clang loop unroll(full)
+                for (uint part = 0; part < 2u; ++part) {
+                    const uint wb = 32u + r * 64u + lane * 2u + part;
+                    const uint4 w0 = p0[wb], w1 = p1[wb];
+                    const uint2 s0 = (hi_y != (part != 0u)) ? sx0 : sc0;
+                    const uint2 s1 = (hi_y != (part != 0u)) ? sx1 : sc1;
+                    const uint2 other0 = simd_shuffle_xor(s0, 1u), other1 = simd_shuffle_xor(s1, 1u);
+                    const device bfloat* xpart = x + kt * 64u + part * 32u;
+                    rnax::load_act_bk16<M0>(a, xpart, a0, a1, a2, a3);
+                    rnax::gather_weights<true, UNPACK_12OP, true>(
+                        hi_1 ? other0 : s0, w0.x, w0.y, 0u, tg_lut, w);
+                    op.run(a, w, c0);
+                    rnax::gather_weights<true, UNPACK_12OP, true>(
+                        hi_1 ? other1 : s1, w1.x, w1.y, 0u, tg_lut, w);
+                    op.run(a, w, c1);
+                    rnax::load_act_bk16<M0>(a, xpart + 16u, a0, a1, a2, a3);
+                    rnax::gather_weights<true, UNPACK_12OP, true>(
+                        hi_1 ? s0 : other0, w0.z, w0.w, 0u, tg_lut, w);
+                    op.run(a, w, c0);
+                    rnax::gather_weights<true, UNPACK_12OP, true>(
+                        hi_1 ? s1 : other1, w1.z, w1.w, 0u, tg_lut, w);
+                    op.run(a, w, c1);
+                }
+            }
+        }
+        rnax::store_ct<UP, TABLE, true, N>(c0, lo, lo, hi, uint(M0 / 16), nt, inv, caps, out);
+        rnax::store_ct<UP, TABLE, true, N>(c1, lo, lo, hi, uint(M0 / 16), nt + 1u, inv, caps, out);
+    };
+    if (m_rem <= 16u) run_pair(metal::integral_constant<int, 16>{});
+    else run_pair(metal::integral_constant<int, 32>{});
+} else {
 auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     constexpr int M0 = decltype(tag_m0)::value;
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
@@ -4232,6 +4332,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
 };
 if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
 else              run_shape(metal::integral_constant<int, 32>{});
+}
 }
 if constexpr (!COMPACT_GRID) {
     break;
