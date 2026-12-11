@@ -346,7 +346,7 @@ public final class Inkling2TextModel: Module {
             output = finalNorm(blocks: blocks, hidden: hidden, dtype: inputs.dtype)
         }
         if !capture.isEmpty, capture.contains(c.visitCount) { captured[c.visitCount] = output }
-        if isLongPrefill, let engine {
+        if isLongPrefill, let engine, captured.isEmpty || !engine.canDeferCapturedPrefill() {
             Self.withPrefillLimits { engine.flushEarly(hidden: output) }
         }
         return (output, captured)
@@ -511,6 +511,7 @@ public final class Inkling2Model: Module, LLMModel {
         }
         Inkling2BytesProjection.warm(self)
         Inkling2NVFP4Scales5.warm(self)
+        Inkling2Kernels.prepareThreeRowGateUp(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections

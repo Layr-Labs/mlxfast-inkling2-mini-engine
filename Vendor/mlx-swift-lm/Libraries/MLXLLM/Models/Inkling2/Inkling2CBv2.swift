@@ -148,6 +148,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private var pendingFlushSlots: [Int] = []
     private var seenFlushIDs = Set<ObjectIdentifier>()
     var hasPendingFlushSlots: Bool { !pendingFlushSlots.isEmpty }
+    var callerFlushesCaptures = false
 
     init(
         configuration: Inkling2TextConfiguration, caches: [any CBv2AttendingLayerCache],
@@ -373,6 +374,15 @@ final class Inkling2EngineStepState: Inkling2StepState {
         return gatheredCaches.map { g in pendingFlushSlots.contains { g[$0]?.qwen4HasWriteFault == true } } ?? false
     }
 
+    /// The captured prefill caller submits the hidden state, captures, unflushed
+    /// recurrence and every paged cache together under the same command buffer limits.
+    func canDeferCapturedPrefill() -> Bool {
+        guard callerFlushesCaptures, let pagedCaches,
+              !pagedCaches.contains(where: { $0.qwen4HasWriteFault }) else { return false }
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        return !pagedCaches.contains(where: { $0.qwen4HasWriteFault })
+    }
+
     func flushEarly(hidden: MLXArray) {
         guard !hasPendingWriteFault() else { return }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
@@ -487,6 +497,7 @@ extension Inkling2Model {
             }
         }
         if usePrefillLimits {
+            state.callerFlushesCaptures = !capture.isEmpty
             func flushRemaining() -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
                 let res = runModel()
                 if (!res.captured.isEmpty || state.flushedStagedRootCount < state.stagedRoots.count
