@@ -905,7 +905,7 @@ public enum Inkling2PagedAttention {
     }
 
     /// Fused `attentionPrep` + `fused8Body`: computes Q/K/V/rel/sinks in TG SRAM, writes new K/V
-    /// directly to KV pages and updated conv state `cn` on `z == 0`, and executes 0-ULP `fused8Body`.
+    /// to KV pages and updated conv state `cn` from each live token's partition, then runs `fused8Body`.
     /// Returns `nil` when any fused8 constraint is unmet so the caller falls back cleanly.
     public static func attendFusedPrep(
         prep: FusedPrepInputs,

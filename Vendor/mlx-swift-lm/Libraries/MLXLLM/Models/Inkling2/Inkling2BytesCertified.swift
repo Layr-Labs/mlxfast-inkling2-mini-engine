@@ -44,6 +44,33 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         else { return 3 }
         return max(0, min(v, 3))
     }()
+    /// Certified `half2` per-block FMA in Stage-1 SIMT K-loop (`INKLING2_CERTIFIED_NAX_HACC2=0|1`, default `1`):
+    /// accumulates 4 `half4` steps per 64-K block in `half2` (8 terms/lane, `|sum| <= 1808 << 65504`, Higham bound
+    /// `gamma_8^(16) = 3.92e-3`, certified `qEps = 5.0e-3` in `rnorm4`), flushing to FP32 once per block.
+    static let naxHalfAcc2: Bool = {
+        let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_NAX_HACC2"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// SIMT Stage-1 simdgroups/TG (`DARKBLOOM_INKLING2_CERT_S1_SG=1|2|4|8`, default `4` for `USE_SIMT`; 0-ULP).
+    static let naxS1SimtSG: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_S1_SG"],
+            let v = Int(raw), v == 1 || v == 2 || v == 4 || v == 8
+        else { return 4 }
+        return v
+    }()
+    /// Coalesced 32-lane Stage-1 epilogue (`DARKBLOOM_INKLING2_CERT_S1_COAL=0|1`, default `1` for `USE_SIMT`; 0-ULP).
+    /// Loads `rowScale`/`rnorm4` once per row across all 32 lanes and writes contiguous 64 B `hi4` lines.
+    static let naxS1CoalEpi: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_S1_COAL"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// Draft-seeded `rowCand1` overflow threshold (`DARKBLOOM_INKLING2_CERT_RC1_CAP`, default `512`, `0...512`; 0-ULP).
+    static let naxRc1Cap: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_RC1_CAP"],
+            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 512).contains(v)
+        else { return 512 }
+        return v
+    }()
     /// Draft-seeded NAX H256+4D-SignSym LM head mode (`DARKBLOOM_INKLING2_DRAFT_SEED_NAX=0|1|2`, default `2`):
     /// `0` = unseeded baseline, `1` = draft-seeded exact (no L2R abort), `2` = draft-seeded + exact L2R abort.
     static let draftSeedNaxMode: Int = {
@@ -3060,7 +3087,7 @@ TGB; return tgM[0];
 }
 IA ushort ink2_nax_s1_row(uint ri, uint r, float dotVal, float xS, float wb, float xN, float xf, float4 xq,
 bool hs, uint st, uint mh, const device half* rowScale, const device half4* rn4,
-device uint* meta, device uint* rowCand1, thread uint& bl, thread ulong& bp) {
+device uint* meta, device uint* rowCand1, thread uint& bl, thread ulong& bp, uint rc1Cap = 512u) {
 float rsc=float(rowScale[ri]), ai=fma(dotVal*xS,rsc,wb); half4 rn=rn4[ri];
 float err=(isfinite(xN)&&!any(isnan(rn))&&!any(isinf(rn)))?fma(xf,rsc,dot(float4(rn),xq)):INFINITY;
 uint lb,hb; ink2_bound_bits(ai,err,isfinite(err)?1.0f:INFINITY,lb,hb);
@@ -3068,7 +3095,7 @@ uint lo=ink2_bf16_to_ord(lb), ho=ink2_bf16_to_ord(hb); bl=max(bl,lo);
 uint oa=ink2_float_to_ord(ai); if (oa!=0u) bp=max(bp,(ulong(oa)<<32)|ulong(ri));
 if (hs&&ri!=st&&ho>=mh&&atomic_load_explicit(A32(meta+40u+r),MOR)==0u) {
 uint sl=atomic_fetch_add_explicit(A32(meta+32u+r),1u,MOR);
-if (sl<512u) rowCand1[r*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+r),1u,MOR);
+if (sl<rc1Cap) rowCand1[r*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+r),1u,MOR);
 }
 return ushort(ho);
 }
@@ -3078,7 +3105,32 @@ uint mx=ml!=0u?ink2_float_to_ord(lf):0u;
 if (mx>atomic_load_explicit(A32(meta)+lane,MOR)) atomic_fetch_max_explicit(A32(meta)+lane,mx,MOR);
 if (bp>reinterpret_cast<const device ulong*>(meta+48u)[lane]) atomic_max_explicit(A64(meta+48u)+lane,bp,MOR);
 }
-template <int ACTIVE_R, int RC, int K>
+template <int ACTIVE_R, int RC, int K, bool HACC2, bool IS0>
+IA void ink2_nax_s1_acc(
+    half4 H0, half4 H1, half4 H2, half4 H3, const device half4* x4, uint gbOff,
+    thread float (&acc)[4][RC], thread half2 (&ha2)[4][ACTIVE_R]) {
+    if constexpr (HACC2) {
+        #pragma unroll
+        for (int r=0;r<ACTIVE_R;++r) {
+            half4 xh=x4[size_t(r)*(uint(K)>>2u)+gbOff];
+            if constexpr (IS0) {
+                ha2[0][r]=fma(H0.xy,xh.xy,H0.zw*xh.zw); ha2[1][r]=fma(H1.xy,xh.xy,H1.zw*xh.zw);
+                ha2[2][r]=fma(H2.xy,xh.xy,H2.zw*xh.zw); ha2[3][r]=fma(H3.xy,xh.xy,H3.zw*xh.zw);
+            } else {
+                ha2[0][r]=fma(H0.xy,xh.xy,fma(H0.zw,xh.zw,ha2[0][r])); ha2[1][r]=fma(H1.xy,xh.xy,fma(H1.zw,xh.zw,ha2[1][r]));
+                ha2[2][r]=fma(H2.xy,xh.xy,fma(H2.zw,xh.zw,ha2[2][r])); ha2[3][r]=fma(H3.xy,xh.xy,fma(H3.zw,xh.zw,ha2[3][r]));
+            }
+        }
+    } else {
+        float4 f0=float4(H0), f1=float4(H1), f2=float4(H2), f3=float4(H3);
+        #pragma unroll
+        for (int r=0;r<ACTIVE_R;++r) {
+            float4 xv=float4(x4[size_t(r)*(uint(K)>>2u)+gbOff]);
+            acc[0][r]+=dot(f0,xv); acc[1][r]+=dot(f1,xv); acc[2][r]+=dot(f2,xv); acc[3][r]+=dot(f3,xv);
+        }
+    }
+}
+template <int ACTIVE_R, int RC, int K, bool HACC2>
 IA void ink2_nax_s1_simt_kloop(
     const device uint4* rw, const device half4* x4, uint k0, uint lane, thread float (&acc)[4][RC]) {
     constexpr uint nblk=uint(K)>>6u;
@@ -3088,11 +3140,14 @@ IA void ink2_nax_s1_simt_kloop(
         uint4 ni; uint2 ns;
         if (g+1u<nblk) { const device uint4* nrg=rw+(g+1u)*48u; ni=nrg[lane]; ns=((const device uint2*)(nrg+32u))[lane]; }
         uint gb=g*16u+k0;
-        #define S1S(W,S,OFF) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); \
-            for (int r=0;r<ACTIVE_R;++r) { float4 xv=float4(x4[size_t(r)*(uint(K)>>2u)+gb+(OFF)]); \
-                acc[0][r]+=dot(float4(h0),xv); acc[1][r]+=dot(float4(h1),xv); acc[2][r]+=dot(float4(h2),xv); acc[3][r]+=dot(float4(h3),xv); } }
-        S1S(idx4.x,sgn2.x,0u); S1S(idx4.y,sgn2.x>>16u,4u); S1S(idx4.z,sgn2.y,8u); S1S(idx4.w,sgn2.y>>16u,12u);
+        half2 ha2[4][ACTIVE_R];
+        #define S1S(W,S,OFF,IS0) { half4 h0,h1,h2,h3; ink2_u4d((W),(S),h0,h1,h2,h3); ink2_nax_s1_acc<ACTIVE_R,RC,K,HACC2,IS0>(h0,h1,h2,h3,x4,gb+(OFF),acc,ha2); }
+        S1S(idx4.x,sgn2.x,0u,true); S1S(idx4.y,sgn2.x>>16u,4u,false); S1S(idx4.z,sgn2.y,8u,false); S1S(idx4.w,sgn2.y>>16u,12u,false);
         #undef S1S
+        if constexpr (HACC2) {
+            #pragma unroll
+            for (int t=0;t<4;++t) for (int r=0;r<ACTIVE_R;++r) acc[t][r]+=float(ha2[t][r].x)+float(ha2[t][r].y);
+        }
         if (g+1u<nblk) { idx4=ni; sgn2=ns; }
     }
 }
@@ -3176,7 +3231,7 @@ if (tid<32u) {
   rowScale[myR]=bad?0.0h:tgSc[tid]; device half4* rnOut=(device half4*)rnorm4;
   if (!ok) rnOut[myR]=half4(0.0h);
   else if (bad) rnOut[myR]=half4(as_type<half>(ushort(0x7C00u)));
-  else { half4 o; for (uint q=0u;q<4u;++q) o[q]=ink2_f16c((sqrt(tgAcc[tid][q*3u])+4e-4f*(sqrt(tgAcc[tid][q*3u+1u])+sqrt(tgAcc[tid][q*3u+2u])+wbQNorm[q]))*1.005f+1e-5f); rnOut[myR]=o; }
+  else { constexpr float qEps=HACC2?5.0e-3f:4e-4f; half4 o; for (uint q=0u;q<4u;++q) o[q]=ink2_f16c((sqrt(tgAcc[tid][q*3u])+qEps*sqrt(tgAcc[tid][q*3u+1u])+4e-4f*(sqrt(tgAcc[tid][q*3u+2u])+wbQNorm[q]))*1.005f+1e-5f); rnOut[myR]=o; }
 }
 """, header: naxH256Header)
 
@@ -3258,7 +3313,7 @@ uint mh=ink2_nax_minhb(tgTau[0],upper,tgMin,tid,sg,lane); if (tid==0u) meta[8u+r
 const uint blk=threadgroup_position_in_grid.x, sgid=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
 const int R_raw=int(meta[64u]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
 constexpr uint nblk=uint(K)>>6u, vPad32=(uint(N)+31u)&~31u, totalN32=vPad32>>5u, nStride=(uint(N)+3u)&~3u;
-const uint n32=blk*8u+sgid, row0=n32*32u;
+const uint n32=blk*uint(SG)+sgid, row0=n32*32u;
 const device half4* rn4=(const device half4*)rnorm4;
 if constexpr (USE_SIMT) {
   const uint wNb=((lane>>1u)&3u)|((lane>>2u)&4u), k0=(lane&1u)|((lane>>2u)&2u);
@@ -3268,29 +3323,64 @@ if constexpr (USE_SIMT) {
   if (n32<totalN32) {
     const device half4* x4=(const device half4*)xHalf;
     const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
-    if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
-    else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
-    else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
+    if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K, HACC2>(rw, x4, k0, lane, acc); }
+    else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K, HACC2>(rw, x4, k0, lane, acc); }
+    else { ink2_nax_s1_simt_kloop<1, RC, K, HACC2>(rw, x4, k0, lane, acc); }
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
   }
-  threadgroup uint tgLb[8][RC]; threadgroup ulong tgBp[8][RC];
-  for (int r=0;r<RC;++r) {
-    uint bl=0u; ulong bp=0ull;
-    if (n32<totalN32 && (!HAS_LIVE_ROWS||r<lr) && (lane&9u)==0u) {
-      float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
-      float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
-      bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u); uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
-      device ushort* hiR=hi4+size_t(r)*nStride;
-      for (uint t=0u;t<4u;++t) { uint ri=row0+wNb+t*8u; if (ri<uint(N)) hiR[ri]=ink2_nax_s1_row(ri,uint(r),acc[t][r],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bl,bp); }
+  threadgroup uint tgLb[SG][RC]; threadgroup ulong tgBp[SG][RC];
+  if constexpr (COAL_EPI) {
+    const uint myT=lane>>3u, myW=lane&7u, ri=row0+lane;
+    const ushort srcLane=ushort(((myW&3u)<<1u)|((myW&4u)<<2u));
+    const bool validRow=(n32<totalN32)&&(ri<uint(N));
+    const float rsc=validRow?float(rowScale[ri]):0.0f;
+    const half4 rn=validRow?rn4[ri]:half4(0.0h);
+    const bool rnOk=!any(isnan(rn))&&!any(isinf(rn));
+    const float4 rnf=float4(rn);
+    for (int r=0;r<RC;++r) {
+      uint bl=0u; ulong bp=0ull;
+      const float d0=simd_shuffle(acc[0][r],srcLane), d1=simd_shuffle(acc[1][r],srcLane);
+      const float d2=simd_shuffle(acc[2][r],srcLane), d3=simd_shuffle(acc[3][r],srcLane);
+      if (validRow && (!HAS_LIVE_ROWS||r<lr)) {
+        const float dotVal=(myT==0u)?d0:((myT==1u)?d1:((myT==2u)?d2:d3));
+        float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
+        float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
+        bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u);
+        uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
+        float ai=fma(dotVal*xS,rsc,wb);
+        float err=(isfinite(xN)&&rnOk)?fma(xf,rsc,dot(rnf,xq)):INFINITY;
+        uint lb,hb; ink2_bound_bits(ai,err,isfinite(err)?1.0f:INFINITY,lb,hb);
+        uint lo=ink2_bf16_to_ord(lb), ho=ink2_bf16_to_ord(hb); bl=lo;
+        uint oa=ink2_float_to_ord(ai); if (oa!=0u) bp=(ulong(oa)<<32)|ulong(ri);
+        if (hs&&ri!=st&&ho>=mh&&atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u) {
+          uint sl=atomic_fetch_add_explicit(A32(meta+32u+uint(r)),1u,MOR);
+          if (sl<uint(RC1_CAP)) rowCand1[uint(r)*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+uint(r)),1u,MOR);
+        }
+        hi4[size_t(r)*nStride+ri]=ushort(ho);
+      }
+      bl=simd_max(bl);
+      for (ushort d=16u;d>0u;d>>=1u) bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),d)));
+      if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
     }
-    bl=max(bl,SXX(bl,2u)); bl=max(bl,SXX(bl,4u)); bl=max(bl,SXX(bl,16u));
-    bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),2u))); bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),4u))); bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),16u)));
-    if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
+  } else {
+    for (int r=0;r<RC;++r) {
+      uint bl=0u; ulong bp=0ull;
+      if (n32<totalN32 && (!HAS_LIVE_ROWS||r<lr) && (lane&9u)==0u) {
+        float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
+        float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
+        bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u); uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
+        device ushort* hiR=hi4+size_t(r)*nStride;
+        for (uint t=0u;t<4u;++t) { uint ri=row0+wNb+t*8u; if (ri<uint(N)) hiR[ri]=ink2_nax_s1_row(ri,uint(r),acc[t][r],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bl,bp,uint(RC1_CAP)); }
+      }
+      bl=max(bl,SXX(bl,2u)); bl=max(bl,SXX(bl,4u)); bl=max(bl,SXX(bl,16u));
+      bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),2u))); bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),4u))); bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),16u)));
+      if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
+    }
   }
   TGB;
   if (sgid==0u && int(lane)<lr) {
     uint ml=tgLb[0][lane]; ulong bp=tgBp[0][lane];
-    for (int s=1;s<8;++s) { ml=max(ml,tgLb[s][lane]); bp=max(bp,tgBp[s][lane]); }
+    for (int s=1;s<SG;++s) { ml=max(ml,tgLb[s][lane]); bp=max(bp,tgBp[s][lane]); }
     ink2_nax_s1_commit(ml,bp,lane,lower,meta);
   }
 } else {
@@ -3321,7 +3411,7 @@ if constexpr (USE_SIMT) {
       device ushort* hiR=hi4+size_t(myM)*nStride;
       auto emit4=[&](uint nOff, ushort cOff) {
         uint rB=row0+nOff; ushort hp[4];
-        for (ushort j=0u;j<4u;++j) { uint ri=rB+j; hp[j]=(ri<uint(N))?ink2_nax_s1_row(ri,myM,cT[cOff+j],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bestLb,bestPair):0u; }
+        for (ushort j=0u;j<4u;++j) { uint ri=rB+j; hp[j]=(ri<uint(N))?ink2_nax_s1_row(ri,myM,cT[cOff+j],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bestLb,bestPair,uint(RC1_CAP)):0u; }
         if (rB+3u<uint(N)) *((device ushort4*)(hiR+rB))=ushort4(hp[0],hp[1],hp[2],hp[3]);
         else for (uint j=0u;j<4u&&rB+j<uint(N);++j) hiR[rB+j]=hp[j];
       };
@@ -3644,7 +3734,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let wBar = w.asType(.float32).mean(axis: 0)
         let wbQNorm = sqrt(sum(wBar.reshaped([4, k / 4]) * wBar.reshaped([4, k / 4]), axis: 1))
         let out = Self.naxBuildH256Kernel(
-            [w, wBar, wbQNorm], template: [("N", n), ("K", k)],
+            [w, wBar, wbQNorm], template: [("N", n), ("K", k), ("HACC2", Self.naxHalfAcc2)],
             grid: (numN32 * 128, 1, 1), threadGroup: (128, 1, 1),
             outputShapes: [[numN32, nblk, 192], [vPad32], [vPad32, 4]], outputDTypes: [.uint32, .float16, .float16])
         return (out[0], out[1], out[2], wBar)
@@ -3864,13 +3954,24 @@ for (int c=int(tid);c<lr;c+=NT) {
                 outputShapes: [[8, columns], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
         }([hidden, weight, wBar, softcapTable, upperEnvelope, draftsIn, lrIn, sibIn])
         let xHalf = prep[0], xMeta = prep[1], meta = prep[2]
-        let vPad32 = (rows + 31) & ~31, hi4Stride = (rows + 3) & ~3, numBlks = (vPad32 + 255) / 256
+        let vPad32 = (rows + 31) & ~31, hi4Stride = (rows + 3) & ~3
+        let s1SG = useSimt ? Self.naxS1SimtSG : 8
+        let coalEpi = useSimt && Self.naxS1CoalEpi
+        let rc1Cap = Self.naxRc1Cap
+        let hacc2 = Self.naxHalfAcc2
+        let numBlks = (vPad32 + s1SG * 32 - 1) / (s1SG * 32)
         let s1 = Self.launchCache.launch(
-            LaunchKey(kind: 21, a: r, b: columns, c: rows, d: (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
+            LaunchKey(
+                kind: 21, a: r, b: columns, c: rows,
+                d: (rc1Cap << 8) | (s1SG << 3) | (hacc2 ? 1 << 20 : 0) | (coalEpi ? 4 : 0) | (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
         ) {
             Self.nax4dStage1Kernel.prepare(
-                template: [("K", columns), ("N", rows), ("USE_SIMT", useSimt), ("RC", rc), ("HAS_LIVE_ROWS", hasLR)],
-                grid: (numBlks * 256, 1, 1), threadGroup: (256, 1, 1),
+                template: [
+                    ("K", columns), ("N", rows), ("USE_SIMT", useSimt), ("RC", rc),
+                    ("HAS_LIVE_ROWS", hasLR), ("SG", s1SG), ("COAL_EPI", coalEpi), ("RC1_CAP", rc1Cap),
+                    ("HACC2", hacc2),
+                ],
+                grid: (numBlks * s1SG * 32, 1, 1), threadGroup: (s1SG * 32, 1, 1),
                 outputShapes: [[r, hi4Stride], [8, 512]], outputDTypes: [.uint16, .uint32])
         }([pack4d, rowSc, rn4, xHalf, xMeta, lowerEnvelope, lrIn, meta])
         let hi4 = s1[0], rowCand1 = s1[1]
