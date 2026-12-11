@@ -8,8 +8,9 @@ import MLXLMCommon
 
 public enum Inkling2SiblingVerify {
     public static let enabled: Bool = {
+        // Default off: p(d0_top2) is overconfident, and the forked row costs more than it commits.
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIBLING_VERIFY"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? false
     }()
 
     /// Minimum `p(d0_top2)` required to fork slot 2 to `d0_top2` when `p2 > p1 * p_step1`
