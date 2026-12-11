@@ -505,6 +505,8 @@ weights[size_t(row)*TOPK+dst]=wt;
     )
 
     private static let useUpperAnchors = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_UPPER_ANCHORS"] != "0"
+    /// `DARKBLOOM_INKLING2_ROUTER_S2_BURST4=0` reverts Stage-2 exact FMA loop to 1-ahead SW-pipelining (default ON: 4-wide `uint4` burst loads, exact sequential FMA order, 0-ULP).
+    private static let routerS2Burst4Enabled = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_S2_BURST4"] != "0"
 
     private static func makeRouterCertNaxKernel(diag: Bool) -> MLXFast.MLXFastKernel {
         let diagInit = diag ? "threadgroup atomic_uint tg_badRows;\nif (tid == 0u) atomic_store_explicit(&tg_badRows, 0u, memory_order_relaxed);\n" : ""
@@ -830,25 +832,42 @@ for (int taskIdx = int(tid); taskIdx < totalTasks; taskIdx += NT) {
     const device uint4* xp = (const device uint4*)(x + size_t(r0 + tlr) * K);
     const device uint4* wp = (const device uint4*)(w + size_t(te) * K);
     float acc = 0.0f;
-    uint4 xu = xp[0], wu = wp[0];
     constexpr int K8 = K / 8;
-    _Pragma("clang loop unroll_count(orderedK32 ? 4 : 1)")
-    for (int c = 0; c < K8 - 1; ++c) {
-        const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
+    if constexpr (\(routerS2Burst4Enabled ? "true" : "false") && (K % 32 == 0)) {
+        auto fma8 = [&](uint4 xu, uint4 wu) __attribute__((always_inline)) {
+            const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+            acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+            acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+            const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+            acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+            acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+        };
+        _Pragma("clang loop unroll_count(4)")
+        for (int c = 0; c < K8; c += 4) {
+            const uint4 x0 = xp[c + 0], x1 = xp[c + 1], x2 = xp[c + 2], x3 = xp[c + 3];
+            const uint4 w0 = wp[c + 0], w1 = wp[c + 1], w2 = wp[c + 2], w3 = wp[c + 3];
+            fma8(x0, w0); fma8(x1, w1); fma8(x2, w2); fma8(x3, w3);
+        }
+    } else {
+        uint4 xu = xp[0], wu = wp[0];
+        _Pragma("clang loop unroll_count(orderedK32 ? 4 : 1)")
+        for (int c = 0; c < K8 - 1; ++c) {
+            const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
+            const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+            acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+            acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+            const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+            acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+            acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+            xu = xn; wu = wn_;
+        }
         const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
         acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
         acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
         const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
         acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
         acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
-        xu = xn; wu = wn_;
     }
-    const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
-    acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
-    acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
-    const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
-    acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
-    acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
     tg_logits[tlr][te] = acc;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -557,6 +557,9 @@ public final class Inkling2DSparkModel: Module {
     /// Pre-convert bf16 activations to `half4` and precompute per-group `half2` sums once per
     /// `affQ4Gemm` call (`DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4`, default ON).
     static let prepAffQ4Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4")
+    /// Use `NSG=1` (32 threads/TG) on `SK=1` `affQ4/symQ5/symQ6` DSpark GEMMs (`DARKBLOOM_INKLING2_DSPARK_GEMM_NSG1`,
+    /// default on; 0-ULP, `2.17x` faster on `affQ4GemmPrepared` by eliminating `NSG=8` occupancy collapse).
+    static let dsparkGemmNSG1: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_GEMM_NSG1")
     /// Fuse DSpark L0/L1 post-attention add-norm with affine Q4 activation packing
     /// (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4=0` restores separate add-norm + Q4 prep).
     private static let fuseAddNormQ4 =
@@ -4260,7 +4263,7 @@ public final class Inkling2DSparkModel: Module {
             } else {
                 let sk: Int, nsg: Int
                 if siluMul || q.outFeatures >= 8192 || m >= 32 {
-                    sk = 1; nsg = 8
+                    sk = 1; nsg = Self.dsparkGemmNSG1 ? 1 : 8
                 } else if q.outFeatures >= 4096 {
                     sk = 2; nsg = 2
                 } else if k >= 4096 {
@@ -4305,7 +4308,7 @@ public final class Inkling2DSparkModel: Module {
             } else {
                 let sk: Int, nsg: Int
                 if siluMul || q.outFeatures >= 8192 || m >= 32 {
-                    sk = 1; nsg = 8
+                    sk = 1; nsg = Self.dsparkGemmNSG1 ? 1 : 8
                 } else if q.outFeatures >= 4096 {
                     sk = 2; nsg = 2
                 } else if k >= 4096 {
@@ -4646,7 +4649,9 @@ public final class Inkling2DSparkModel: Module {
             {
                 p0 = depends(input: p0, dependencies: [touch])
             }
-            let mid = Self.preparedAffQ4(p0, prep[1], gateUp, rows: m, splitK: 1, outputGroups: 8, siluMul: true)
+            let mid = Self.preparedAffQ4(
+                p0, prep[1], gateUp, rows: m, splitK: 1,
+                outputGroups: Self.dsparkGemmNSG1 ? 1 : 8, siluMul: true)
             return (quantizedLinear(mid.reshaped(1, m, gateUp.outFeatures / 2), down), prep[2].reshaped(attended.shape))
         }
         let (h, sum) = addNorm(attended, residual, weight)

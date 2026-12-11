@@ -673,6 +673,7 @@ public enum Inkling2PagedAttention {
             && Inkling2PrefillOpt.prefillAttnOgateLut && Inkling2StageFusion.sigmoidLutEnabled
         let prefillReg8 = pass == .prefill && densePrefill && headDim == 128 && gqa <= 3
             && Inkling2PrefillOpt.prefillAttnReg8
+        let prefillNS3 = prefillReg8 && gqa == 3 && blocks == 3 && Self.prefillAttnNS3Enabled
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
@@ -681,8 +682,9 @@ public enum Inkling2PagedAttention {
             hasGate: fusedGate != nil,
             hasGateLut: hasGateLut,
             prefillReg8: prefillReg8,
+            prefillNS3: prefillNS3,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
-                && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
+                && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled && !prefillNS3,
             u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
@@ -711,12 +713,15 @@ public enum Inkling2PagedAttention {
             return Output(output: outputs[0], writeFence: outputs[1])
         }
         if pass == .prefill {
+            let ns = variant.prefillSimdgroups
+            let tgX = ns * 32
+            let gridX = (ns == 1) ? (kvHeads * groups * blocks * 32) : (kvHeads * groups * tgX)
             let launch = launches.launch(
                 .init(pass: .prefill, variant: variant, b: b, l: l, heads: queryHeads, parts: 0)
             ) {
                 $0.prepare(
                     template: variant.template(pass: .prefill),
-                    grid: (kvHeads * groups * blocks * 32, b, 1), threadGroup: (32, 1, 1),
+                    grid: (gridX, b, 1), threadGroup: (tgX, 1, 1),
                     outputShapes: [[b, l, queryHeads * headDim], [1]],
                     outputDTypes: [dtype, .int32])
             }
@@ -1163,6 +1168,10 @@ public enum Inkling2PagedAttention {
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
 
+    /// `DARKBLOOM_INKLING2_PF_ATTN_NS3=0` reverts dense `PREFILL_REG8` (`GQA=3`) to `NS=1` + 2 bias barriers (default ON: `NS=3` 96t L1 K/V/proj sharing + single bias barrier, 0-ULP).
+    static let prefillAttnNS3Enabled =
+        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PF_ATTN_NS3"] ?? "1") != "0"
+
     private static let densePrefillValueStagesEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1") == "1"
 
@@ -1211,6 +1220,8 @@ public enum Inkling2PagedAttention {
         var hasGateLut: Bool = false
         /// All-register `REG_NF=8, STAGE_NF=0` + pipelined `Q*K^T`/`P*V` prefill attention.
         var prefillReg8: Bool = false
+        /// 3-SG (96t) K/V/proj L1-sharing TG + single bias barrier on dense `PREFILL_REG8` (`GQA=3`).
+        var prefillNS3: Bool = false
         var combinePrefillValueStages: Bool = false
         var u4Opt: Int = 0
         var prep: PrepVariant? = nil
@@ -1224,8 +1235,8 @@ public enum Inkling2PagedAttention {
         }
 
         var blocks: Int { (qpt * gqa + 7) / 8 }
-        /// Simdgroups of a prefill threadgroup: 1 SG/TG (32 threads) maximizes M5 Max TG-SRAM occupancy.
-        var prefillSimdgroups: Int { 1 }
+        /// Simdgroups of a prefill threadgroup: 3 SGs/TG (96t) when `prefillNS3` shares K/V/proj in L1 (`STAGE_NF=0`), else 1 SG/TG.
+        var prefillSimdgroups: Int { prefillNS3 ? 3 : 1 }
 
         func template(pass: Pass) -> [(String, any KernelTemplateArg)] {
             if pass == .merge || pass == .mergeAfter {
@@ -1240,6 +1251,7 @@ public enum Inkling2PagedAttention {
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
                     ("DENSE_PREFILL", densePrefill), ("PREFILL_REG8", prefillReg8),
+                    ("ONE_BAR", prefillNS3),
                 ]
             }
             if pass == .fusedPrep, let p = prep {

@@ -1444,6 +1444,7 @@ enum Inkling2PagedAttentionMetal {
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const int k_beg = (kmin / BK) * BK;
             uint pg_cur = (!DENSE_PREFILL && tlen > 0u) ? ((uint(k_beg) / uint(S)) % tlen) : 0u;
+            bool prev_did_bias = false;
             for (int k0 = k_beg; k0 <= qlast; k0 += BK) {
                 const uint pg_next = (!DENSE_PREFILL && pg_cur + 1u < tlen) ? (pg_cur + 1u) : 0u;
                 const bool interior = k0 >= kall_lo && (DENSE_PREFILL || k0 >= base) && k0 + BK - 1 <= kall_hi;
@@ -1455,6 +1456,8 @@ enum Inkling2PagedAttentionMetal {
                 if (do_bias) {
                     if constexpr (!S_IN_REG) {
                         simdgroup_barrier(mem_flags::mem_threadgroup);
+                    } else if constexpr (ONE_BAR) {
+                        if (prev_did_bias) simdgroup_barrier(mem_flags::mem_threadgroup);
                     }
                     const vec<T, 8> rf = rf_hoisted;
                     if (dbase + 32 > 0) {
@@ -1610,7 +1613,11 @@ enum Inkling2PagedAttentionMetal {
                             if (uint(dA1 - 16) < uint(REL)) s1[4 + e] += bB1[e] * na::kLog2e;
                         }
                     }
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    if constexpr (!ONE_BAR || !S_IN_REG) {
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    } else {
+                        prev_did_bias = true;
+                    }
                 }
                 if (!interior) {
                     const int lor0 = DENSE_PREFILL ? 0 : (qpos0 >= 0 ? ink2::lowest_key(qpos0, base, window) : 0x7fffffff);

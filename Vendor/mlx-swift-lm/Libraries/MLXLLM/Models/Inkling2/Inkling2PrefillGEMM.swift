@@ -25,6 +25,9 @@ enum Inkling2PrefillGEMM {
     /// `DARKBLOOM_INKLING2_PF_MLP_GATE1=0|1`: use 4-SG interleaved thin-NAX `ppGate1DownKernel`
     /// for single-gate MLP controller down (`[M, 4608] @ [4608, 64]`, boot-checked 0-ULP, default `1`).
     static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
+    /// `DARKBLOOM_INKLING2_PF_GATE1_BM16=0|1`: use `BM=16` (64 TGs at M=512, 6 KiB TG SRAM) in `ppGate1DownKernel`
+    /// so all 40 cores stay filled (boot-checked 0-ULP, default `1`).
+    static let gate1BM16Enabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_GATE1_BM16", default: true)
     private static var kvSplitActive: Bool { kvSplitEnabled }
     private static let logEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
     @TaskLocal static var override: Bool? = nil
@@ -470,7 +473,8 @@ enum Inkling2PrefillGEMM {
         private let lock = NSLock()
         private var cache: [Gate3VerifyKey: Bool] = [:]
         func ok(m: Int, n: Int, k: Int, dtype: DType, w: MLXArray) -> Bool {
-            let alignM = (m % 32 == 0)
+            let bm = Inkling2PrefillGEMM.gate1BM16Enabled ? 16 : 32
+            let alignM = (m % bm == 0)
             let key = Gate3VerifyKey(n: n, k: k, alignM: alignM, dtype: dtype)
             if let hit = lock.withLock({ cache[key] }) { return hit }
             let vm = alignM ? 64 : 65
@@ -488,9 +492,19 @@ enum Inkling2PrefillGEMM {
 
     private static func runGate1(_ x: MLXArray, _ w: MLXArray) -> MLXArray {
         let m = x.dim(0), k = x.dim(1), n = w.dim(0)
-        let tilesM = (m + 31) / 32, tilesN = (n + 31) / 32
+        let bm = gate1BM16Enabled ? 16 : 32
+        let tilesM = (m + bm - 1) / bm, tilesN = (n + 31) / 32
         let launch = gate1Launches.launch(Gate3Key(m: m, n: n, k: k, dtype: x.dtype)) {
-            ppGate1DownKernel.prepare(
+            if gate1BM16Enabled {
+                return ppGate1DownBM16Kernel.prepare(
+                    template: [
+                        ("T", x.dtype), ("N", n), ("K", k),
+                        ("ALIGN_M", m % 16 == 0), ("ALIGN_N", n % 32 == 0),
+                    ],
+                    grid: (tilesN * 128, tilesM, 1), threadGroup: (128, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [x.dtype])
+            }
+            return ppGate1DownKernel.prepare(
                 template: [
                     ("T", x.dtype), ("N", n), ("K", k),
                     ("ALIGN_M", m % 32 == 0), ("ALIGN_N", n % 32 == 0),
@@ -513,6 +527,73 @@ enum Inkling2PrefillGEMM {
         guard gate1Resolver.ok(m: m, n: n, k: k, dtype: x.dtype, w: w) else { return nil }
         return runGate1(x.reshaped(m, k), w).reshaped(Array(shape.dropLast()) + [n])
     }
+
+    private static let ppGate1DownBM16Kernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gate1_down_bm16",
+        inputNames: ["x", "w"],
+        outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int r0 = int(threadgroup_position_in_grid.y) * 16;
+const int c0 = int(threadgroup_position_in_grid.x) * 32;
+const bool valid = (r0 < M && c0 < N);
+threadgroup float tgbuf[3 * 512];
+vec<float, 8> c00 = 0.0f, c01 = 0.0f;
+const short2 fc = dg::coord(lane);
+if (valid) {
+    const device T* ap0 = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+    const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+    const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+    const device T* bp0 = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+    const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+    const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+    const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+    const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+    _Pragma("clang loop unroll(disable)")
+    for (int k0 = int(sg) * 64; k0 < K; k0 += 256) {
+        const device T* ap = ap0 + k0;
+        const device T* bp = bp0 + k0;
+        vec<T, 8> a0, b0_0, b0_1, b1_0, b1_1;
+        dg::load_frag(a0, ap, ao0, ao1);
+        dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 64; s += 32) {
+            dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+            dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+            dg::load_frag(a0, ap + 16, ao0, ao1);
+            ap += 32; bp += 32;
+            if (s == 0) {
+                dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+                dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                dg::load_frag(a0, ap, ao0, ao1);
+            } else {
+                dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+            }
+        }
+    }
+}
+if (sg > 0u) {
+    threadgroup float* dst = tgbuf + (sg - 1u) * 512u + lane;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 8; i++) {
+        dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (sg == 0u && valid) {
+    _Pragma("clang loop unroll(full)")
+    for (uint p = 1u; p < 4u; p++) {
+        threadgroup float* src = tgbuf + (p - 1u) * 512u + lane;
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 8; i++) {
+            c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
+        }
+    }
+    dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
+}
+"""#,
+        header: header, ensureRowContiguous: true)
 
     private static let ppGate1DownKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gate1_down",
