@@ -618,7 +618,9 @@ extension Inkling2Kernels {
     }()
     nonisolated(unsafe) static var expertSc5DownPrefetch: Int = {
         let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 1)
-        return expertGroupKnob("DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF", default: fallback)
+        return expertGroupKnob(
+            "DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF",
+            default: ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_NP1_PF"] == nil ? 0 : fallback)
     }()
     /// Multi-pair (`np == 2, 3`) direct-`float2` contiguous `uint4` optimization
     /// for NVFP4 Sc5 grouped GEMV (`DARKBLOOM_INKLING2_MOE_SC5_OPT`):

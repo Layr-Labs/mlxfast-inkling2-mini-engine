@@ -1917,22 +1917,39 @@ if (ks < NSB) {
     const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
     uint4 wA = ((const device uint4*)tp)[lane];
     uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+    uint4 opf_pA = uint4(0u); uint2 opf_pB = uint2(0u);
+    if constexpr (OPF >= 2) {
+        if (ks + SK < NSB) {
+            opf_pA = ((const device uint4*)(tp + SK * 192u))[lane];
+            opf_pB = ((const device uint2*)(tp + SK * 192u + 128u))[lane];
+        }
+    }
     if constexpr (PREPACKED) {
         const device uint4* pairAtt = (const device uint4*)(att + (fn != 0u ? 2u * uint(K) : 0u))
             + uint(ks) * 8u + fm;
         #pragma clang loop unroll(disable)
         for (int s = ks; s < NSB; s += SK) {
             uint4 nA = uint4(0u); uint2 nB = uint2(0u);
-            if (s + SK < NSB) {
+            if constexpr (OPF >= 2) {
+                if (s + 2 * SK < NSB) {
+                    const device uint* opf_tq = tp + 2u * SK * 192u;
+                    nA = ((const device uint4*)opf_tq)[lane];
+                    nB = ((const device uint2*)(opf_tq + 128u))[lane];
+                }
                 tp += SK * 192u;
-                nA = ((const device uint4*)tp)[lane];
-                nB = ((const device uint2*)(tp + 128u))[lane];
+            } else {
+                if (s + SK < NSB) {
+                    tp += SK * 192u;
+                    nA = ((const device uint4*)tp)[lane];
+                    nB = ((const device uint2*)(tp + 128u))[lane];
+                }
             }
             const uint4 xy = *pairAtt; pairAtt += SK * 8u;
             const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
             const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
             bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
-            wA = nA; wB = nB; em >>= 1;
+            if constexpr (OPF >= 2) { wA = opf_pA; wB = opf_pB; opf_pA = nA; opf_pB = nB; } else { wA = nA; wB = nB; }
+            em >>= 1;
         }
     } else {
         const uint sh = (fm & 1u) ? 16u : 0u;
@@ -1949,15 +1966,25 @@ if (ks < NSB) {
         #pragma clang loop unroll(disable)
         for (int s = ks; s < NSB; s += SK) {
             uint4 nA = uint4(0u); uint2 nB = uint2(0u);
-            if (s + SK < NSB) {
+            if constexpr (OPF >= 2) {
+                if (s + 2 * SK < NSB) {
+                    const device uint* opf_tq = tp + 2u * SK * 192u;
+                    nA = ((const device uint4*)opf_tq)[lane];
+                    nB = ((const device uint2*)(opf_tq + 128u))[lane];
+                }
                 tp += SK * 192u;
-                nA = ((const device uint4*)tp)[lane];
-                nB = ((const device uint2*)(tp + 128u))[lane];
+            } else {
+                if (s + SK < NSB) {
+                    tp += SK * 192u;
+                    nA = ((const device uint4*)tp)[lane];
+                    nB = ((const device uint2*)(tp + 128u))[lane];
+                }
             }
             bfloat4 ub, vb;
             bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
             bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
-            wA = nA; wB = nB; em >>= 1;
+            if constexpr (OPF >= 2) { wA = opf_pA; wB = opf_pB; opf_pA = nA; opf_pB = nB; } else { wA = nA; wB = nB; }
+            em >>= 1;
         }
     }
 }
@@ -2325,6 +2352,13 @@ public enum Inkling2BytesProjection {
     /// 4 SIMD shuffles (`0-ULP`, `0 B` extra wired RAM).
     static let oProjPrepackEnabled: Bool =
         ProcessInfo.processInfo.environment["INK2_OPROJ_PREPACK"] != "0"
+
+    /// `DARKBLOOM_INKLING2_OPROJ_PF` (default `2`; `1` = one iteration ahead): how many iterations ahead
+    /// `oProjPostAttnConvPreSource` issues its weight loads (template `OPF`; exact, load timing only).
+    static let oProjPF: Int = {
+        if let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PF"] ?? ""), v == 1 { return 1 }
+        return 2
+    }()
 
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB`: MB of `oProj` `packedPreTile` to pre-load into SLC
     /// concurrently with `attendFusedPrep` (default `4` when `oProjPreEnabled && slcTouchQkvMB > 0`, else `0`; 0-ULP).
@@ -3068,7 +3102,7 @@ public enum Inkling2BytesProjection {
                 | (parRows ? 1 << 23 : 0)
                 | (prepacked ? 1 << 24 : 0)
             let key = LaunchKey(
-                kind: hasTouch ? 18 : 11, k: k, rows: rows, total: n, base: bank.base, sk: sk,
+                kind: (hasTouch ? 18 : 11) + (oProjPF == 2 ? 1000 : 0), k: k, rows: rows, total: n, base: bank.base, sk: sk,
                 sizesHash: pntot, sourcesHash: offset, flags: flags)
             let outStateRows = capture ? rows : rows / tokens
             let launch = launches.launch(key) {
@@ -3081,7 +3115,7 @@ public enum Inkling2BytesProjection {
                         ("PNTOT", pntot), ("GO", offset), ("SHUF", shuf),
                         ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
                         ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
-                        ("PREPACKED", prepacked),
+                        ("PREPACKED", prepacked), ("OPF", oProjPF),
                     ],
                     grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                     outputShapes: [[rows, n], [outStateRows, 3, n]],
