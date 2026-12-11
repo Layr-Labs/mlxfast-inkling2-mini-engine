@@ -1846,6 +1846,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_Q3_LOWREG"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// Simdgroups per TG for `dsparkBaseQ3GemvKernel` (`DARKBLOOM_INKLING2_DSPARK_Q3_BM=1|2|4|8`, default `2`; 0-ULP).
+    /// `BM=2` eliminates `BM=8` register-pressure occupancy collapse (`102 -> 261 GB/s`, `diffs=0`).
+    private static let dsparkQ3BM: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_Q3_BM"],
+            let v = Int(raw), v == 1 || v == 2 || v == 4 || v == 8
+        else { return 2 }
+        return v
+    }()
     private static let certifiedLm16P2: Bool = {
         let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_LM16_P2"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
@@ -1976,11 +1984,23 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
         if (lane == 0u) {
             const float4 rsc = ((const device float4*)rowScale3)[blk];
-            #pragma unroll
-            for (int t = 0; t < 4; t++) if (base + uint(t) < uint(N)) {
-                const float s = rsc[t];
+            if (base + 3u < uint(N)) {
                 #pragma unroll
-                for (int r = 0; r < R_CONST; r++) out[size_t(r) * N + base + uint(t)] = static_cast<bfloat16_t>(acc[t][r] * s);
+                for (int r = 0; r < R_CONST; r++) {
+                    ushort4 v(
+                        as_type<ushort>(static_cast<bfloat16_t>(acc[0][r] * rsc.x)),
+                        as_type<ushort>(static_cast<bfloat16_t>(acc[1][r] * rsc.y)),
+                        as_type<ushort>(static_cast<bfloat16_t>(acc[2][r] * rsc.z)),
+                        as_type<ushort>(static_cast<bfloat16_t>(acc[3][r] * rsc.w)));
+                    *((device ushort4*)(out + size_t(r) * N + base)) = v;
+                }
+            } else {
+                #pragma unroll
+                for (int t = 0; t < 4; t++) if (base + uint(t) < uint(N)) {
+                    const float s = rsc[t];
+                    #pragma unroll
+                    for (int r = 0; r < R_CONST; r++) out[size_t(r) * N + base + uint(t)] = static_cast<bfloat16_t>(acc[t][r] * s);
+                }
             }
         }
         """, header: certifiedHeader)
@@ -4832,7 +4852,7 @@ for (int c=int(tid);c<lr;c+=NT) {
     func dsparkShortlistQ3Logits(_ inputRows: MLXArray, weights q3: ShortlistQ3) -> MLXArray {
         let v = inputRows.dim(0), outCols = q3.list.dim(0)
         let blks = (outCols + 3) / 4, p2 = Self.dsparkQ3P2Lut
-        let bm = 8, groups = (blks + bm - 1) / bm, threads = 32 * bm
+        let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
         let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
         return Self.launchCache.launch(
             LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))

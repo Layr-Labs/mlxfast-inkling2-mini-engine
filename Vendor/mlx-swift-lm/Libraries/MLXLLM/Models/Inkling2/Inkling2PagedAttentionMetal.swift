@@ -3049,7 +3049,126 @@ enum Inkling2PagedAttentionMetal {
                         }
                     }
                 }
-                if ((int)sg < pairs) {
+                // U4_OPT bit 2: in a threadgroup that runs K/V jobs, the query jobs run on the simdgroups with no
+                // K/V job (at most two each; both jobs' loads issue before either job's reductions). Each job's
+                // arithmetic is the record's; only the simdgroup that runs it changes.
+                const bool qjob_free = ((U4_OPT & 4) != 0) && need_kv && i1 < 3 && pairs <= 4 * (3 - i1);
+                if (qjob_free) {
+                    const int nfree = 2 * (3 - i1);
+                    const bool sg_free = (int)(sg & 3u) > i1;
+                    const int fidx = ((int)(sg & 3u) - (i1 + 1)) + ((sg >= 4u) ? (3 - i1) : 0);
+                    const int jA = sg_free ? fidx : pairs;
+                    const int jB = sg_free ? fidx + nfree : pairs;
+                    if (jA < pairs) {
+                        const bool hasB = jB < pairs;
+                        const int jBc = hasB ? jB : jA;
+                        const int tA = i0 + (QPT > 1 ? (jA / GQA) : 0);
+                        const int hA = kvh * GQA + (QPT > 1 ? (jA % GQA) : jA);
+                        const int tB = i0 + (QPT > 1 ? (jBc / GQA) : 0);
+                        const int hB = kvh * GQA + (QPT > 1 ? (jBc % GQA) : jBc);
+                        const bool liveA = (b * L + tA) < live_cap;
+                        const bool liveB = (b * L + tB) < live_cap;
+                        const device T* prA = prod + size_t(b * L + tA) * NTOT;
+                        const device T* prB = prod + size_t(b * L + tB) * NTOT;
+                        const device T* pqA = prA + QO + hA * D;
+                        const device T* pqB = prB + QO + hB * D;
+                        const auto pqsA = qs + hA * D;
+                        const auto pqsB = qs + hB * D;
+                        float qvA[DPL], qvB[DPL];
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < DPL; i++) {
+                            const int d = (int)lane + 32 * i;
+                            qvA[i] = float(pqA[d]) * float(pqsA[d]);
+                            qvB[i] = float(pqB[d]) * float(pqsB[d]);
+                        }
+                        const float rvA = ((int)lane < DREL) ? float(prA[RO + hA * DREL + lane]) * float(rsc[hA * DREL + lane]) : 0.0f;
+                        const float rvB = ((int)lane < DREL) ? float(prB[RO + hB * DREL + lane]) * float(rsc[hB * DREL + lane]) : 0.0f;
+                        const T skA = prA[SO + hA];
+                        const T skB = prB[SO + hB];
+                        {
+                            threadgroup T* q_tg = tg_q + jA * D;
+                            threadgroup T* rel_tg = tg_rel + jA * DREL;
+                            if (!liveA) {
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < DPL; i++) q_tg[(int)lane + 32 * i] = T(0);
+                                if ((int)lane < DREL) rel_tg[lane] = T(0);
+                                if (lane == 0) tg_sk[jA] = T(0);
+                            } else {
+                                float tau = 1.0f;
+                                if constexpr (FULL) {
+                                    const int t_pos = (sib && tA == 2) ? 1 : tA;
+                                    const float ratio = (float(qstart + t_pos) + 1.0f) / prm[3];
+                                    tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
+                                }
+                                float ss = 0.0f;
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < DPL; i++) ss = fma(qvA[i], qvA[i], ss);
+                                ss = simd_shuffle(ink2::prep_simd_total(ss), 0);
+                                const float fq = min(prm[0] / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
+                                _Pragma("clang loop unroll(full)")
+                                for (int i = 0; i < DPL; i++) {
+                                    const int d = (int)lane + 32 * i;
+                                    const float c = RR ? float(static_cast<T>(qvA[i] * fq)) : qvA[i] * fq;
+                                    q_tg[d] = static_cast<T>(c * tau);
+                                }
+                                float rss = rvA * rvA;
+                                rss += simd_shuffle_down(rss, 8);
+                                rss += simd_shuffle_down(rss, 4);
+                                rss += simd_shuffle_down(rss, 2);
+                                rss += simd_shuffle_down(rss, 1);
+                                rss = simd_shuffle(rss, 0);
+                                const float fr = min(prm[1] / (metal::precise::sqrt(rss) + 1e-6f), 1.0f);
+                                if ((int)lane < DREL) {
+                                    const float c = RR ? float(static_cast<T>(rvA * fr)) : rvA * fr;
+                                    rel_tg[lane] = static_cast<T>(c * tau);
+                                }
+                                if (lane == 0) tg_sk[jA] = skA;
+                            }
+                        }
+                        if (hasB) {
+                            {
+                                threadgroup T* q_tg = tg_q + jB * D;
+                                threadgroup T* rel_tg = tg_rel + jB * DREL;
+                                if (!liveB) {
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int i = 0; i < DPL; i++) q_tg[(int)lane + 32 * i] = T(0);
+                                    if ((int)lane < DREL) rel_tg[lane] = T(0);
+                                    if (lane == 0) tg_sk[jB] = T(0);
+                                } else {
+                                    float tau = 1.0f;
+                                    if constexpr (FULL) {
+                                        const int t_pos = (sib && tB == 2) ? 1 : tB;
+                                        const float ratio = (float(qstart + t_pos) + 1.0f) / prm[3];
+                                        tau = 1.0f + prm[4] * metal::precise::log(max(ratio, 1.0f));
+                                    }
+                                    float ss = 0.0f;
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int i = 0; i < DPL; i++) ss = fma(qvB[i], qvB[i], ss);
+                                    ss = simd_shuffle(ink2::prep_simd_total(ss), 0);
+                                    const float fq = min(prm[0] / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int i = 0; i < DPL; i++) {
+                                        const int d = (int)lane + 32 * i;
+                                        const float c = RR ? float(static_cast<T>(qvB[i] * fq)) : qvB[i] * fq;
+                                        q_tg[d] = static_cast<T>(c * tau);
+                                    }
+                                    float rss = rvB * rvB;
+                                    rss += simd_shuffle_down(rss, 8);
+                                    rss += simd_shuffle_down(rss, 4);
+                                    rss += simd_shuffle_down(rss, 2);
+                                    rss += simd_shuffle_down(rss, 1);
+                                    rss = simd_shuffle(rss, 0);
+                                    const float fr = min(prm[1] / (metal::precise::sqrt(rss) + 1e-6f), 1.0f);
+                                    if ((int)lane < DREL) {
+                                        const float c = RR ? float(static_cast<T>(rvB * fr)) : rvB * fr;
+                                        rel_tg[lane] = static_cast<T>(c * tau);
+                                    }
+                                    if (lane == 0) tg_sk[jB] = skB;
+                                }
+                            }
+                        }
+                    }
+                } else if ((int)sg < pairs) {
                     const int t = i0 + (QPT > 1 ? ((int)sg / GQA) : 0);
                     const int h = kvh * GQA + (QPT > 1 ? ((int)sg % GQA) : (int)sg);
                     const int r = b * L + t;
