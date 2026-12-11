@@ -306,7 +306,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
 
     /// Raises Metal's wired residency budget once per process so model weights
     /// stay resident across steps without page-in stalls. Clamped to the memory
-    /// active at the first engine build, at most min(48 GiB, 80% of
+    /// active at the first engine build, at most min(64 GiB, 80% of
     /// maxRecommendedWorkingSetSize), and never
     /// lowers a higher limit already installed; `Memory.clearCache()` still
     /// drains cached buffers to 0.
@@ -318,7 +318,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         guard Device.defaultDevice().deviceType == .gpu else { return }
         let maxRec = GPU.deviceInfo().maxRecommendedWorkingSetSize
         guard maxRec > 0 else { return }
-        let ceiling = UInt64(48) * 1024 * 1024 * 1024
+        let ceiling = UInt64(64) * 1024 * 1024 * 1024
         let fraction = UInt64(Double(maxRec) * 0.80)
         // Wire only what is allocated when the first engine is built (the weights).
         // Past the limit MLX tracks a new buffer but leaves it out of the residency
