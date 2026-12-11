@@ -28,6 +28,22 @@ public enum Inkling2PagedAttention {
     public static let pageSize = 16
     /// Tokens per partition. Part of the arithmetic: changing it changes bits.
     public static let partitionTokens = 128
+    /// Queries per threadgroup of the split-phase-8 / fused-prep attention (`DARKBLOOM_INKLING2_FUSED8_QPT`, default `1`).
+    /// Each query row of a verify window gets its own threadgroup group (3 groups at L = 3 instead of 2), which gives
+    /// the latency-bound decode attention more threadgroups per partition. Grouping queries never changes a query's
+    /// arithmetic (see `queriesPerThreadgroup`). `DARKBLOOM_INKLING2_FUSED8_QPT=0` restores the record's choice
+    /// (2 when L >= 2 and 2 * GQA <= 8, else 1); 2...4 force that grouping.
+    static let fused8QPTSetting: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED8_QPT"], let v = Int(raw), (0 ... 4).contains(v)
+        else { return 1 }
+        return v
+    }()
+    static func fused8QPT(l: Int, gqa: Int) -> Int {
+        let record = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
+        let v = fused8QPTSetting
+        if v == 0 { return record }
+        return min(v, max(1, l), max(1, 8 / max(1, gqa)))
+    }
     /// Keys per online-softmax tile (one page). Part of the arithmetic.
     public static let tileKeys = 16
     /// Inkling 2's relative-bias extent (distances `0 ..< 1024` carry a bias)
@@ -551,7 +567,7 @@ public enum Inkling2PagedAttention {
         let canSplitPhase8 =
             headDim % 32 == 0 && gqa <= 8 && relativeWidth <= maximumRelativeDim
             && pageSize == 16 && partitionTokens == 128
-        let splitPhase8QPT = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
+        let splitPhase8QPT = Self.fused8QPT(l: l, gqa: gqa)
         let useFused8 = canSplitPhase8 && subPartitions == nil
         let fusedQPT = useFused8 ? splitPhase8QPT : splitQPT
         var fusedStates =
@@ -935,7 +951,7 @@ public enum Inkling2PagedAttention {
         else { return nil }
         let gqa = queryHeads / kvHeads
         guard gqa <= 8 else { return nil }
-        let qpt = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
+        let qpt = Self.fused8QPT(l: l, gqa: gqa)
         let groups = (l + qpt - 1) / qpt
         let fusedStates = b * kvHeads * groups * qpt * gqa * plan.maxPartitions * (headDim + 2)
         guard fusedStates * 4 <= fusedWorkspaceLimit else { return nil }
