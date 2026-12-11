@@ -726,6 +726,25 @@ extension Inkling2Kernels {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// `DARKBLOOM_INKLING2_GATE_UP_SC5_LOWGPR=0` disables `Tor-Kachel` low-GPR NVFP4 `gateUpSc5`
+    /// (`94-96g -> 62g/57g`, `0 B` spill g17s+g16s, `16-20 -> 32` SGs/core, `0-ULP`, default ON).
+    static let gateUpSc5LowGprEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_UP_SC5_LOWGPR"] != "0"
+    /// `Tor-Kachel` NVFP4 `gateUpSc5` threadgroup size (`DARKBLOOM_INKLING2_GATE_UP_SC5_LOWGPR_TG=32|64`, default `32`).
+    static let gateUpSc5LowGprThreads: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_UP_SC5_LOWGPR_TG"] ?? "") ?? 32
+        return (v == 32 || v == 64) ? v : 32
+    }()
+    /// `Tor-Kachel` NVFP4 `gateUpSc5` multi-pair weight prefetch (`DARKBLOOM_INKLING2_GATE_UP_SC5_LOWGPR_PFM=1|2`, default `2`).
+    static let gateUpSc5LowGprPfm: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_UP_SC5_LOWGPR_PFM"] ?? "") ?? 2
+        return (v == 1 || v == 2) ? v : 2
+    }()
+    /// `Tor-Kachel` NVFP4 `gateUpSc5` np=1 path (`DARKBLOOM_INKLING2_GATE_UP_SC5_LOWGPR_NP1=0|1|3`, default `1` = verbatim d4e72604 plane_h2).
+    static let gateUpSc5LowGprNp1: Int = {
+        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_UP_SC5_LOWGPR_NP1"] ?? "") ?? 1
+        return (v == 0 || v == 1 || v == 3) ? v : 1
+    }()
     /// Decode MoE `MX_U4` + `np==4` bitmask (`DARKBLOOM_INKLING2_MOE_R2_OPT`, default `4` = ON;
     /// set `0` for A/B): bit 4 = isolated `MX_U4` on MXFP8 Sc3 + upgraded `np==4` `uint4`/PF1 on NVFP4 & MXFP8.
     nonisolated(unsafe) static var expertMoeR2OptEnv = expertGroupKnob(
@@ -2921,6 +2940,189 @@ inline void ink2e_group_nvfp4_sc5_r1(
         x, list, np, row, srow, sc, ks, acc, accStride, rowInTile, firstWeight);
 }
 
+// 0-ULP low-GPR NVFP4 sc5 grouped dot (`Tor-Kachel`): exact half2 narrow-mul unpack on rolled-j
+// np=2,3 + verbatim d4e72604 plane_h2 np=1 + low-GPR SPLIT fallback, dropping 94-96g -> 62g/57g (0B spill g17s+g16s).
+__attribute__((always_inline))
+inline float2 ink2e_uv_h2_nscale(uint u, uint v, uint sh, half2 hs) {
+    const uint e16 = ((u >> sh) << 8) & 0x8e00u;
+    const uint o16 = ((v >> sh) << 8) & 0x8e00u;
+    return float2(as_type<half2>(e16 | (o16 << 16)) * hs);
+}
+
+template <typename T, bool DEC_BITREV = true>
+__attribute__((always_inline))
+inline float ink2e_dot_nvfp4_rj_f2(uint4 wv, float2 sab, const device uint* x1, float a) {
+    const uint u0 = DEC_BITREV ? wv.x : (((wv.x << 1) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint u1 = DEC_BITREV ? wv.y : (((wv.y << 1) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint u2 = DEC_BITREV ? wv.z : (((wv.z << 1) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint u3 = DEC_BITREV ? wv.w : (((wv.w << 1) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint v0 = DEC_BITREV ? metal::reverse_bits(wv.x) : (((wv.x >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint v1 = DEC_BITREV ? metal::reverse_bits(wv.y) : (((wv.y >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint v2 = DEC_BITREV ? metal::reverse_bits(wv.z) : (((wv.z >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint v3 = DEC_BITREV ? metal::reverse_bits(wv.w) : (((wv.w >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+    const float sa = sab.x, sb_ = sab.y;
+    #pragma clang loop unroll(disable)
+    for (int j = 0; j < 4; j++) {
+        const uint sh = uint(j) * 8u;
+        a = ink2e_fma_f2<T>(ink2e_uv_pair<0>(u0 >> sh, v0 >> sh) * sa,  x1[j],      a);
+        a = ink2e_fma_f2<T>(ink2e_uv_pair<0>(u1 >> sh, v1 >> sh) * sa,  x1[j + 4],  a);
+        a = ink2e_fma_f2<T>(ink2e_uv_pair<0>(u2 >> sh, v2 >> sh) * sb_, x1[j + 8],  a);
+        a = ink2e_fma_f2<T>(ink2e_uv_pair<0>(u3 >> sh, v3 >> sh) * sb_, x1[j + 12], a);
+    }
+    return a;
+}
+
+template <typename T, bool DEC_BITREV = true>
+__attribute__((always_inline))
+inline float ink2e_dot_nvfp4_rj_h2(uint4 wv, half2 hab, const device uint* x1, float a) {
+    const uint u0 = DEC_BITREV ? wv.x : (((wv.x << 1) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint u1 = DEC_BITREV ? wv.y : (((wv.y << 1) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint u2 = DEC_BITREV ? wv.z : (((wv.z << 1) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint u3 = DEC_BITREV ? wv.w : (((wv.w << 1) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint v0 = DEC_BITREV ? metal::reverse_bits(wv.x) : (((wv.x >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint v1 = DEC_BITREV ? metal::reverse_bits(wv.y) : (((wv.y >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint v2 = DEC_BITREV ? metal::reverse_bits(wv.z) : (((wv.z >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+    const uint v3 = DEC_BITREV ? metal::reverse_bits(wv.w) : (((wv.w >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+    const half2 hsa = half2(hab.x), hsb = half2(hab.y);
+    #pragma clang loop unroll(disable)
+    for (int j = 0; j < 4; j++) {
+        const uint sh = uint(j) * 8u;
+        a = ink2e_fma_f2<T>(ink2e_uv_h2_nscale(u0, v0, sh, hsa), x1[j],      a);
+        a = ink2e_fma_f2<T>(ink2e_uv_h2_nscale(u1, v1, sh, hsa), x1[j + 4],  a);
+        a = ink2e_fma_f2<T>(ink2e_uv_h2_nscale(u2, v2, sh, hsb), x1[j + 8],  a);
+        a = ink2e_fma_f2<T>(ink2e_uv_h2_nscale(u3, v3, sh, hsb), x1[j + 12], a);
+    }
+    return a;
+}
+
+template <
+    typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
+    int PF_MULTI, bool ALL_FIT, bool SPLIT, bool DEC_BITREV, bool SW_SHIFT,
+    int NP1_MODE, typename PL>
+__attribute__((always_inline))
+inline void ink2e_group_nvfp4_sc5_lowgpr_r1(
+    const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
+    ink2e_sc5_regs sc, int ks, thread float* acc, int accStride) {
+    const device uint4* xb = (const device uint4*)x;
+    const device uint4* wq = (const device uint4*)row;
+    if constexpr (SPLIT && !ALL_FIT) {
+        if (__builtin_expect(sc.baseP1072 == 0u, 0)) {
+            #pragma clang loop unroll(disable)
+            for (int p = 0; p < min(np, MAXP); p++) {
+                const device uint4* xp = xb + (uint(list[p]) / uint(DIV)) * uint(K / 8);
+                float a = 0.0f;
+                #pragma clang loop unroll(disable)
+                for (int s = ks; s < K / 32; s += SK) {
+                    const uint s16 = uint(((const device ushort*)srow)[s]);
+                    const float2 sab = float2(
+                        ink2_e4m3_shifted(s16 & 0xFFu) * 32768.0f,
+                        ink2_e4m3_shifted(s16 >> 8) * 32768.0f);
+                    a = ink2e_dot_nvfp4_rj_f2<T, DEC_BITREV>(wq[s], sab, (const device uint*)(xp + s * 4), a);
+                }
+                acc[p * accStride] = a;
+            }
+            return;
+        }
+    }
+    constexpr bool AF = ALL_FIT || SPLIT;
+    const uint o0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
+    if (np == 1) {
+        float a0 = 0.0f;
+        const device uint4* xp0 = xb + o0;
+        uint sw = sc.sw0;
+        uint4 wv = (PF1 > 0 && ks < K / 32) ? wq[ks] : uint4(0);
+        uint it = 0u;
+        for (int s = ks; s < K / 32; s += SK, it++) {
+            if constexpr (PF1 == 0) { wv = wq[s]; }
+            uint4 nwv;
+            if constexpr (PF1 > 0) { nwv = (s + SK < K / 32) ? wq[s + SK] : uint4(0); }
+            const half2 hab = ink2e_sc5_h2<MODE, AF, SW_SHIFT>(sc, sw, srow, s, it);
+            if constexpr (NP1_MODE == 0) {
+                a0 = ink2e_dot_nvfp4_u4_h2<T, DEC_BITREV>(wv, hab, xp0 + s * 4, a0);
+            } else if constexpr (NP1_MODE == 1) {
+                a0 = ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(wv, hab, xp0 + s * 4, a0);
+            } else {
+                a0 = ink2e_dot_nvfp4_rj_h2<T, DEC_BITREV>(wv, hab, (const device uint*)(xp0 + s * 4), a0);
+            }
+            if constexpr (PF1 > 0) { wv = nwv; }
+        }
+        acc[0] = a0;
+        return;
+    }
+    const uint o1 = (uint(list[1]) / uint(DIV)) * uint(K / 8);
+    if (MAXP == 2 || np == 2) {
+        float a0 = 0.0f, a1 = 0.0f;
+        uint sw = sc.sw0;
+        uint4 wv = (PF_MULTI == 2 && ks < K / 32) ? wq[ks] : uint4(0);
+        uint it = 0u;
+        for (int s = ks; s < K / 32; s += SK, it++) {
+            if constexpr (PF_MULTI == 1) { wv = wq[s]; }
+            uint4 nwv;
+            if constexpr (PF_MULTI == 2) { nwv = (s + SK < K / 32) ? wq[s + SK] : uint4(0); }
+            const half2 hab = ink2e_sc5_h2<MODE, AF, SW_SHIFT>(sc, sw, srow, s, it);
+            const half2 hsa = half2(hab.x), hsb = half2(hab.y);
+            const uint u0 = DEC_BITREV ? wv.x : (((wv.x << 1) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint u1 = DEC_BITREV ? wv.y : (((wv.y << 1) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint u2 = DEC_BITREV ? wv.z : (((wv.z << 1) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint u3 = DEC_BITREV ? wv.w : (((wv.w << 1) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint v0 = DEC_BITREV ? metal::reverse_bits(wv.x) : (((wv.x >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint v1 = DEC_BITREV ? metal::reverse_bits(wv.y) : (((wv.y >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint v2 = DEC_BITREV ? metal::reverse_bits(wv.z) : (((wv.z >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint v3 = DEC_BITREV ? metal::reverse_bits(wv.w) : (((wv.w >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+            const device uint* p0 = (const device uint*)(xb + o0 + s * 4);
+            const device uint* p1 = (const device uint*)(xb + o1 + s * 4);
+            #pragma clang loop unroll(disable)
+            for (int j = 0; j < 4; j++) {
+                const uint sh = uint(j) * 8u;
+                float2 w;
+                w = ink2e_uv_h2_nscale(u0, v0, sh, hsa); a0 = ink2e_fma_f2<T>(w, p0[j],      a0); a1 = ink2e_fma_f2<T>(w, p1[j],      a1);
+                w = ink2e_uv_h2_nscale(u1, v1, sh, hsa); a0 = ink2e_fma_f2<T>(w, p0[j + 4],  a0); a1 = ink2e_fma_f2<T>(w, p1[j + 4],  a1);
+                w = ink2e_uv_h2_nscale(u2, v2, sh, hsb); a0 = ink2e_fma_f2<T>(w, p0[j + 8],  a0); a1 = ink2e_fma_f2<T>(w, p1[j + 8],  a1);
+                w = ink2e_uv_h2_nscale(u3, v3, sh, hsb); a0 = ink2e_fma_f2<T>(w, p0[j + 12], a0); a1 = ink2e_fma_f2<T>(w, p1[j + 12], a1);
+            }
+            if constexpr (PF_MULTI == 2) { wv = nwv; }
+        }
+        acc[0] = a0; acc[accStride] = a1;
+        return;
+    }
+    if constexpr (MAXP >= 3) {
+        const uint o2 = (uint(list[2]) / uint(DIV)) * uint(K / 8);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+        uint sw = sc.sw0;
+        uint4 wv = (PF_MULTI == 2 && ks < K / 32) ? wq[ks] : uint4(0);
+        uint it = 0u;
+        for (int s = ks; s < K / 32; s += SK, it++) {
+            if constexpr (PF_MULTI == 1) { wv = wq[s]; }
+            uint4 nwv;
+            if constexpr (PF_MULTI == 2) { nwv = (s + SK < K / 32) ? wq[s + SK] : uint4(0); }
+            const half2 hab = ink2e_sc5_h2<MODE, AF, SW_SHIFT>(sc, sw, srow, s, it);
+            const half2 hsa = half2(hab.x), hsb = half2(hab.y);
+            const uint u0 = DEC_BITREV ? wv.x : (((wv.x << 1) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint u1 = DEC_BITREV ? wv.y : (((wv.y << 1) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint u2 = DEC_BITREV ? wv.z : (((wv.z << 1) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint u3 = DEC_BITREV ? wv.w : (((wv.w << 1) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint v0 = DEC_BITREV ? metal::reverse_bits(wv.x) : (((wv.x >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint v1 = DEC_BITREV ? metal::reverse_bits(wv.y) : (((wv.y >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint v2 = DEC_BITREV ? metal::reverse_bits(wv.z) : (((wv.z >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+            const uint v3 = DEC_BITREV ? metal::reverse_bits(wv.w) : (((wv.w >> 3) & 0x1e1e1e1eu) + 0x70707070u);
+            const device uint* p0 = (const device uint*)(xb + o0 + s * 4);
+            const device uint* p1 = (const device uint*)(xb + o1 + s * 4);
+            const device uint* p2 = (const device uint*)(xb + o2 + s * 4);
+            #pragma clang loop unroll(disable)
+            for (int j = 0; j < 4; j++) {
+                const uint sh = uint(j) * 8u;
+                float2 w;
+                w = ink2e_uv_h2_nscale(u0, v0, sh, hsa); a0 = ink2e_fma_f2<T>(w, p0[j],      a0); a1 = ink2e_fma_f2<T>(w, p1[j],      a1); a2 = ink2e_fma_f2<T>(w, p2[j],      a2);
+                w = ink2e_uv_h2_nscale(u1, v1, sh, hsa); a0 = ink2e_fma_f2<T>(w, p0[j + 4],  a0); a1 = ink2e_fma_f2<T>(w, p1[j + 4],  a1); a2 = ink2e_fma_f2<T>(w, p2[j + 4],  a2);
+                w = ink2e_uv_h2_nscale(u2, v2, sh, hsb); a0 = ink2e_fma_f2<T>(w, p0[j + 8],  a0); a1 = ink2e_fma_f2<T>(w, p1[j + 8],  a1); a2 = ink2e_fma_f2<T>(w, p2[j + 8],  a2);
+                w = ink2e_uv_h2_nscale(u3, v3, sh, hsb); a0 = ink2e_fma_f2<T>(w, p0[j + 12], a0); a1 = ink2e_fma_f2<T>(w, p1[j + 12], a1); a2 = ink2e_fma_f2<T>(w, p2[j + 12], a2);
+            }
+            if constexpr (PF_MULTI == 2) { wv = nwv; }
+        }
+        acc[0] = a0; acc[accStride] = a1; acc[2 * accStride] = a2;
+    }
+}
+
 // Preloaded 3-bit packed MXFP8 E8M0 scales (0 K-loop scale loads, -55.6% scale DRAM).
 struct ink2e_mxsc3_regs { uint sw, baseP8; };
 
@@ -3682,9 +3884,15 @@ inline void ink2e_mxp6_dot_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
-                    x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row & 3u, firstWeight);
+                if constexpr (LOWGPR_UP && NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV) && !WTILE && MAXP <= 3) {
+                    ink2e_group_nvfp4_sc5_lowgpr_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, LOWGPR_PFM, ALL_FIT, SPLIT, DEC_BITREV, SW_SHIFT, LOWGPR_NP1>(
+                        x, ink2_list + first, nb, wBase,
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1);
+                } else {
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                        x, ink2_list + first, nb, wBase,
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row & 3u, firstWeight);
+                }
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -4862,11 +5070,17 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                let useLowGprUp = !isMx && gateUpSc5LowGprEnabled && planeProbe == nil
+                    && !useWTile && useNarrow && (expertDecUnpack >= 1 || useBitrev) && maxPairs <= 3
+                let effUpThreads = useLowGprUp ? gateUpSc5LowGprThreads : upThreads
+                let effUpPerTile = effUpThreads / expertSK(hidden) / (3 - gru)
+                let lowGprPfm = gateUpSc5LowGprPfm
+                let lowGprNp1 = gateUpSc5LowGprNp1
                 let upKey = LaunchKey(
-                    kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
-                    a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
+                    kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (useLowGprUp ? (hasTouch ? 598 : 98) : (hasTouch ? 578 : 78)))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                    a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * (useLowGprUp ? (lowGprPfm + 3 * lowGprNp1) : mpOpt)
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
-                        + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
+                        + (actTable ? 400_000 : 0) + 1_000_000 * effUpThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
                         + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
@@ -4879,7 +5093,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
-                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
+                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3),
+                               ("LOWGPR_UP", useLowGprUp), ("LOWGPR_PFM", lowGprPfm), ("LOWGPR_NP1", lowGprNp1)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
@@ -4887,8 +5102,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             ? (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel)
                             : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel))
                     return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
-                        threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
+                        grid: ((intermediate + effUpPerTile - 1) / effUpPerTile * effUpThreads, slots, 1),
+                        threadGroup: (effUpThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let pIn = expertRoutingInputs(
                     p6.map { [weight, ps.packed, gateUp.scales!, $0.packed, $0.warpOff, $0.escapes, $0.lut32] }
