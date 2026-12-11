@@ -113,6 +113,8 @@ enum Inkling2MoEPrefill {
     static let enabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_PREFILL")
 
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
+    /// Store a prompt down projection in 256-column tiles for the vectorized post-MLP reader.
+    static let columnTileOutput = ProcessInfo.processInfo.environment["INK2_PREFILL_DOWN_COLUMN_TILES"] != "0"
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
     static let packedSSMEnabled = (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_SSM"] ?? "1") == "1"
 
@@ -485,10 +487,16 @@ enum Inkling2MoEPrefill {
         }
         Inkling2Diagnostics.section?("router", [indices, weights])
         let pairs = b * l * topK
+        let useCombineU4 = (Inkling2PrefillOpt.regNaxOpt & 2) != 0
+            && x.dtype == .bfloat16 && dtype == .bfloat16 && hidden % 8 == 0 && topK <= 16
+        let requestColumnTiles = useCombineU4 && columnTileOutput && pairs >= 32
+            && hidden % 256 == 0 && down.format == .nvfp4
         let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32)).reshaped(pairs)
         let (projected, invOrder) = expertsProjected(
             flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, routerHist: routerHist)
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, routerHist: routerHist,
+            columnTiles: requestColumnTiles)
+        let columnTiles = projected.ndim == 3
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
@@ -501,15 +509,14 @@ enum Inkling2MoEPrefill {
             return next
         }()
         let packedSSM = attentionNext != nil
-        let useCombineU4 = (Inkling2PrefillOpt.regNaxOpt & 2) != 0
-            && x.dtype == .bfloat16 && dtype == .bfloat16 && hidden % 8 == 0 && topK <= 16
         func combineLaunch(prefetch: Bool, u4: Bool) -> MLXFast.MLXFastKernel.Launch {
             let tgEff = u4
                 ? (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil ? tg : 32)
                 : tg
             let key = Key(
                 kind: (packedSSM ? 6 : 4) + (u4 ? 200 : (prefetch ? 100 : 0)),
-                format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
+                format: (columnTiles && u4 ? 1 << 16 : 0) | (kConv << 5) | (twCode << 2)
+                    | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
                 n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
             return launches.launch(key) {
                 let kernel: MLXFast.MLXFastKernel
@@ -525,7 +532,7 @@ enum Inkling2MoEPrefill {
                     template: [
                         ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
                         ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
-                        ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
+                        ("COLUMN_TILES", columnTiles && u4), ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
                     ],
                     grid: ((cols + tgEff - 1) / tgEff * tgEff, chunks * b, 1), threadGroup: (tgEff, 1, 1),
                     outputShapes: [[b, l, hidden], [b, kConv - 1, packedSSM ? 2 * hidden : hidden]],
@@ -538,9 +545,13 @@ enum Inkling2MoEPrefill {
         if let attentionNext { inputs.append(attentionNext) }
         let out = launch(inputs)
         if (prefetch || useCombineU4) && combinePrefetchCheck {
+            var referenceInputs = inputs
+            if columnTiles {
+                referenceInputs[0] = projected.transposed(1, 0, 2).reshaped(pairs, hidden).contiguous()
+            }
             checkCombinePrefetch(
                 variant: (packedSSM ? 2 : 0) | (hasPrev ? 1 : 0) | (useCombineU4 ? 4 : 0),
-                out, combineLaunch(prefetch: false, u4: false)(inputs))
+                out, combineLaunch(prefetch: false, u4: false)(referenceInputs))
         }
         if attentionNext != nil, let engine {
             engine.stagePrefillPackedSSM(slot: slot, ssm: out[1], length: l)
@@ -552,10 +563,11 @@ enum Inkling2MoEPrefill {
 
     /// Runs plan + gate/up + down prefill GEMMs returning `projected` `[R * topK, H]` in sorted
     /// expert order plus `invOrder` mapping token-pair index `i` -> sorted row `slot`.
+    /// The optional tiled result has shape [H / 256, R * topK, 256].
     static func expertsProjected(
         _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
         gateCap: Float, upCap: Float, tile: Tile,
-        routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
+        routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil, columnTiles: Bool = false
     ) -> (projected: MLXArray, invOrder: MLXArray) {
         let rows = x.dim(0)
         let pairs = rows * topK
@@ -568,7 +580,7 @@ enum Inkling2MoEPrefill {
             return expertsProjectedRegNax(
                 x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
                 upPack: upPack, dnPack: dnPack, gateCap: gateCap, upCap: upCap,
-                routerHist: routerHist)
+                routerHist: routerHist, columnTiles: columnTiles)
         }
         let maximumTiles = pairs / tile.rows + min(experts, pairs)
         let downTile: Tile = {
@@ -2036,6 +2048,13 @@ if (tEnd == L) {
             source: #"""
 #pragma clang fp contract(off)
 const int B = res_shape[0], L = res_shape[1], n = int(thread_position_in_grid.x) * 8;
+auto projected_offset = [&](uint slot) -> size_t {
+    if constexpr (COLUMN_TILES) {
+        return (size_t(uint(n) / 256u) * size_t(B) * L * TOPK + slot) * 256u + (uint(n) % 256u);
+    } else {
+        return size_t(slot) * N + n;
+    }
+};
 const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
 const int chunks = (L + BT - 1) / BT, cy = int(threadgroup_position_in_grid.y);
 const int b = cy / chunks, chunk = cy - b * chunks;
@@ -2120,7 +2139,7 @@ for (int h = 0; h < HM; ++h) {
             for (int j = 0; j < 4; ++j) {
                 const int k = kb + j;
                 if (k < TOPK) {
-                    rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);
+                    rv[j] = *(const device uint4*)(y + projected_offset(uint(s_row[base + k])));
                     wv[j] = s_wt[base + k];
                 }
             }
@@ -2150,7 +2169,7 @@ for (int t = t0; t < tEnd; ++t) {
         for (int j = 0; j < 4; ++j) {
             const int k = kb + j;
             if (k < TOPK) {
-                rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);
+                rv[j] = *(const device uint4*)(y + projected_offset(uint(s_row[base + k])));
                 wv[j] = s_wt[base + k];
             }
         }
@@ -2848,7 +2867,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     private static func runRegNaxOne(
         _ input: MLXArray, tiles: MLXArray, order: MLXArray, bank: Bank, pack: RegNaxBank,
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
-        gatherBK: Int = 0, useACT: Bool = false,
+        gatherBK: Int = 0, useACT: Bool = false, columnTiles: Bool = false,
         allFitOverride: Bool? = nil, rankCBOverride: Bool? = nil,
         directRankOverride: Bool? = nil, caps: MLXArray
     ) -> MLXArray {
@@ -2896,9 +2915,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (effUseACT ? 32768 : 0) + (effTight << 16) + (registerUnpack ? 1 << 20 : 0)
             + (nvUnpack12Op ? 1 << 21 : 0) + (nvNarrowMul ? 1 << 22 : 0)
             + (compactGrid ? 1 << 23 : 0)
+        let layoutKind = columnTiles ? kind | (1 << 24) : kind
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
-            kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
+            kind: layoutKind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
             tile: Tile(rows: 64, columns: 32, depth: tileDepth, rowGroups: 2, columnGroups: effSgN, padding: 0))
         let gx = cfg.gridXY ? (nGroups * effThreads) : (gridTiles * effThreads)
@@ -2929,10 +2949,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("INLINE_RAW", inlineRaw), ("RANK_CB", rankCB), ("DIRECT_RANK", directRank),
                         ("REGISTER_UNPACK", registerUnpack), ("UNPACK_12OP", nvUnpack12Op), ("NARROW_MUL", nvNarrowMul),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
-                        ("COMPACT_GRID", compactGrid),
+                        ("COMPACT_GRID", compactGrid), ("COLUMN_ROWS", columnTiles ? pairs : 0),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
-                    outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
+                    outputShapes: [columnTiles ? [bank.outputs / 256, pairs, 256]
+                        : [outRows, up ? bank.outputs / 2 : bank.outputs]],
                     outputDTypes: [.bfloat16])
             }
         }
@@ -2947,7 +2968,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     private static func expertsProjectedRegNax(
         _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
         upPack: RegNaxBank, dnPack: RegNaxBank, gateCap: Float, upCap: Float,
-        routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
+        routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil, columnTiles: Bool = false
     ) -> (projected: MLXArray, invOrder: MLXArray) {
         let rows = x.dim(0), pairs = rows * topK, experts = gateUp.experts, bm = 64
         let adaptOk = regNaxUsesAdapt && gateUp.outputs % 128 == 0 && down.outputs % 128 == 0
@@ -2981,7 +3002,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let projected = runRegNaxOne(
             activated, tiles: plan[0], order: plan[1], bank: down, pack: dnPack,
             topK: topK, pairs: pairs, maxTiles: maximumTiles, up: false, table: false,
-            gatherBK: dnSpec.bk, useACT: dnSpec.useACT, caps: constants.caps(gateCap, upCap))
+            gatherBK: dnSpec.bk, useACT: dnSpec.useACT, columnTiles: columnTiles,
+            caps: constants.caps(gateCap, upCap))
         Inkling2Diagnostics.section?("moe-down", [projected])
         return (projected, plan[2])
     }
@@ -3192,7 +3214,7 @@ inline void dec_w_bf(uint s, uint p0, uint p1, ushort b,
     wCT[b+12u]=l3[0]; wCT[b+13u]=l3[1]; wCT[b+14u]=h3[0]; wCT[b+15u]=h3[1];
 }
 
-template <bool UP, bool TABLE, bool USE_INV, int N, typename CT, typename CapsPtr>
+template <bool UP, bool TABLE, bool USE_INV, int N, int COLUMN_ROWS = 0, typename CT, typename CapsPtr>
 __attribute__((always_inline))
 inline void store_ct(
     thread CT& cT, uint base_row, uint r_lo, uint r_hi, uint m_blk, uint nt, float inv,
@@ -3220,7 +3242,14 @@ inline void store_ct(
                 }
                 *(device vec<bfloat, 4>*)(out + size_t(gr) * uint(N >> 1) + nt * 16u + c0) = o;
             } else {
-                device bfloat* dst = out + size_t(gr) * uint(N) + nt * 32u + c0;
+                const uint col = nt * 32u + c0;
+                size_t offset;
+                if constexpr (COLUMN_ROWS > 0) {
+                    offset = (size_t(col / 256u) * COLUMN_ROWS + gr) * 256u + (col % 256u);
+                } else {
+                    offset = size_t(gr) * uint(N) + col;
+                }
+                device bfloat* dst = out + offset;
                 vec<bfloat, 4> o0, o1;
                 #pragma clang loop unroll(full)
                 for (int j = 0; j < 4; ++j) {
@@ -3850,12 +3879,12 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 ch_off += 416ul;
             }
             if constexpr (DUAL16) {
-                rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, 1u, nt, inv, caps, out);
+                rnax::store_ct<UP, TABLE, true, N, COLUMN_ROWS>(cT0, r_lo, r_lo, r_hi, 1u, nt, inv, caps, out);
                 if constexpr (M0 == 32) {
-                    rnax::store_ct<UP, TABLE, true, N>(cT1_ref, r_lo + 16u, r_lo, r_hi, 1u, nt, inv, caps, out);
+                    rnax::store_ct<UP, TABLE, true, N, COLUMN_ROWS>(cT1_ref, r_lo + 16u, r_lo, r_hi, 1u, nt, inv, caps, out);
                 }
             } else {
-                rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+                rnax::store_ct<UP, TABLE, true, N, COLUMN_ROWS>(cT0, r_lo, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
             }
             };
             if constexpr (DUAL16 && M0 == 32) {
@@ -4002,7 +4031,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 }
                 ch_off += 416ul;
             }
-            rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+            rnax::store_ct<UP, TABLE, true, N, COLUMN_ROWS>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
         }
     } else {
     const uint total_rows = uint(x_shape[0]);
@@ -4227,7 +4256,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
         }
         ch_off += 416ul;
     }
-    rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+    rnax::store_ct<UP, TABLE, true, N, COLUMN_ROWS>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
     }
 };
 if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
