@@ -111,15 +111,36 @@ enum Inkling2EarlySubmit {
         guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 1 }
         return v > 0 ? v : nil
     }()
+    /// Geometric early-flush ramp for verify rounds (`DARKBLOOM_INKLING2_LAYER_SUBMIT_RAMP`):
+    /// eliminates the ~680 us GPU idle bubble between `visit 0` (`firstFlush = 1`) and `visits 1..6`
+    /// while preserving earliest first-CB launch and 40-core M5 Max safety (`1,1,2,2,3,4,5,6...`).
+    static let verifyRamp: [Int]? = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LAYER_SUBMIT_RAMP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch raw {
+        case "0", "off", "false":
+            return nil
+        case "2":
+            return [2, 4, 8, 12, 18, 24, 30, 36, 42]
+        case "3":
+            return [1, 3, 6, 10, 16, 22, 28, 34, 40]
+        case nil, "", "1", "on", "true":
+            return [1, 2, 4, 6, 9, 13, 18, 24, 30, 36, 42]
+        default:
+            let parsed = raw!.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }.filter { $0 > 0 }
+            return parsed.isEmpty ? nil : parsed
+        }
+    }()
     @TaskLocal static var strideOverride: Int? = nil
 
-    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
+    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int, ramp: [Int]?)? {
         let s: Int
         if let o = strideOverride { s = max(0, o) }
         else if prefill { guard length > 16 else { return nil }; s = prefillStride }
         else if rowExact { s = length >= 2 ? verifyStride : serialStride }
         else { return nil }
-        return s > 0 ? (prefill ? s : (firstFlush ?? s), s) : nil
+        let useRamp = (!prefill && rowExact && length >= 2 && strideOverride == nil) ? verifyRamp : nil
+        return s > 0 ? (prefill ? s : (useRamp?.first ?? firstFlush ?? s), s, useRamp) : nil
     }
 }
 

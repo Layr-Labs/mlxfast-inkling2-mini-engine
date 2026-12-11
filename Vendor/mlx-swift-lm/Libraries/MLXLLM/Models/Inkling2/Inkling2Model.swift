@@ -221,6 +221,8 @@ public final class Inkling2TextModel: Module {
             && Inkling2Diagnostics.section == nil
         let early = (rowExact && engine != nil && Inkling2Diagnostics.section == nil)
             ? Inkling2EarlySubmit.plan(length: inputs.dim(1), prefill: false, rowExact: true) : nil
+        let flushRamp = early?.ramp
+        var flushRampIndex = 0
         var nextFlush = early?.first ?? 0
         let flushStride = early?.stride ?? 0
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
@@ -272,7 +274,12 @@ public final class Inkling2TextModel: Module {
             visit += 1
             if nextFlush > 0 && visit == nextFlush && visit < totalVisits {
                 engine?.flushEarly(hidden: next)
-                nextFlush += flushStride
+                if let flushRamp {
+                    flushRampIndex += 1
+                    nextFlush = flushRampIndex < flushRamp.count ? flushRamp[flushRampIndex] : nextFlush + flushStride
+                } else {
+                    nextFlush += flushStride
+                }
             } else if nextPrefillFlush > 0 && visit == nextPrefillFlush && visit < totalVisits {
                 Self.withPrefillLimits {
                     if let engine { engine.flushEarly(hidden: next) } else { asyncEval(next) }
@@ -511,6 +518,7 @@ public final class Inkling2Model: Module, LLMModel {
         }
         Inkling2BytesProjection.warm(self)
         Inkling2NVFP4Scales5.warm(self)
+        Inkling2Kernels.prepareThreeRowGateUp(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections
