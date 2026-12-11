@@ -558,6 +558,13 @@ public final class Inkling2DSparkModel: Module {
     /// (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4=0` restores separate add-norm + Q4 prep).
     private static let fuseAddNormQ4 =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4"] != "0"
+    /// Native `half4` FP16 dot-product ALU in DSpark Q4/Q5/Q6 GEMV & Markov context kernels
+    /// (`DARKBLOOM_INKLING2_DSPARK_F16_ALU=0` restores FP32 `float4` dot ALU; 0 acceptance change).
+    static let dsparkF16AluEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_F16_ALU")
+    /// Terminal Markov-context elision (`DARKBLOOM_INKLING2_DSPARK_TERMINAL=0` disables): skips
+    /// dead gate/candidate (`c < 2*(C/3)`) final-row context MACs in `draftBlock`/`finishDraft`
+    /// where the final Markov state is discarded (`0-ULP` identical latent bits).
+    static let dsparkTerminalEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_TERMINAL")
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
@@ -597,6 +604,11 @@ public final class Inkling2DSparkModel: Module {
             uint4 u, thread float4& lo, thread float4& hi) {
             lo = float4(as_type<bfloat4>(u.xy));
             hi = float4(as_type<bfloat4>(u.zw));
+        }
+        static inline __attribute__((always_inline)) void dspark_u4_bf16_f16(
+            uint4 u, thread half4& lo, thread half4& hi) {
+            lo = half4(as_type<bfloat4>(u.xy));
+            hi = half4(as_type<bfloat4>(u.zw));
         }
         static inline __attribute__((always_inline)) uint dspark_pack2(float a, float b) {
             return uint(as_type<ushort>(static_cast<bfloat16_t>(a)))
@@ -1099,19 +1111,33 @@ public final class Inkling2DSparkModel: Module {
                 const half2 a1 = fma(as_type<half2>((u0 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
                 const half2 a2 = as_type<half2>((v0 & 0x000F000Fu) | 0x64006400u) + bias0;
                 const half2 a3 = fma(as_type<half2>((v0 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-                const float4 w0lo = float4(half4(a0.x, a0.y, a1.x, a1.y)), w0hi = float4(half4(a2.x, a2.y, a3.x, a3.y));
                 const half2 b0 = as_type<half2>((u1 & 0x000F000Fu) | 0x64006400u) + bias0;
                 const half2 b1 = fma(as_type<half2>((u1 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
                 const half2 b2 = as_type<half2>((v1 & 0x000F000Fu) | 0x64006400u) + bias0;
                 const half2 b3 = fma(as_type<half2>((v1 & 0x00F000F0u) | 0x64006400u), sc1, bias1);
-                const float4 w1lo = float4(half4(b0.x, b0.y, b1.x, b1.y)), w1hi = float4(half4(b2.x, b2.y, b3.x, b3.y));
                 const float s0x = float(sb0.x), s0y = float(sb0.y), s1x = float(sb1.x), s1y = float(sb1.y);
-                #pragma unroll
-                for (int m = 0; m < M_CONST; m++) {
-                    float4 xlo, xhi; dspark_u4_bf16(x4[size_t(m) * K8 + i], xlo, xhi);
-                    const float xs = ((xlo.x + xlo.y) + (xlo.z + xlo.w)) + ((xhi.x + xhi.y) + (xhi.z + xhi.w));
-                    acc0[m] = fma(s0y, xs, fma(s0x, dot(w0lo, xlo) + dot(w0hi, xhi), acc0[m]));
-                    acc1[m] = fma(s1y, xs, fma(s1x, dot(w1lo, xlo) + dot(w1hi, xhi), acc1[m]));
+                if constexpr (F16_ALU) {
+                    const half4 w0lo = half4(a0.x, a0.y, a1.x, a1.y), w0hi = half4(a2.x, a2.y, a3.x, a3.y);
+                    const half4 w1lo = half4(b0.x, b0.y, b1.x, b1.y), w1hi = half4(b2.x, b2.y, b3.x, b3.y);
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; m++) {
+                        half4 xlo, xhi; dspark_u4_bf16_f16(x4[size_t(m) * K8 + i], xlo, xhi);
+                        const half4 sx = xlo + xhi;
+                        const float xs = float(sx.x + sx.y) + float(sx.z + sx.w);
+                        const half4 p0 = fma(w0lo, xlo, w0hi * xhi), p1 = fma(w1lo, xlo, w1hi * xhi);
+                        acc0[m] = fma(s0y, xs, fma(s0x, float(p0.x + p0.y) + float(p0.z + p0.w), acc0[m]));
+                        acc1[m] = fma(s1y, xs, fma(s1x, float(p1.x + p1.y) + float(p1.z + p1.w), acc1[m]));
+                    }
+                } else {
+                    const float4 w0lo = float4(half4(a0.x, a0.y, a1.x, a1.y)), w0hi = float4(half4(a2.x, a2.y, a3.x, a3.y));
+                    const float4 w1lo = float4(half4(b0.x, b0.y, b1.x, b1.y)), w1hi = float4(half4(b2.x, b2.y, b3.x, b3.y));
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; m++) {
+                        float4 xlo, xhi; dspark_u4_bf16(x4[size_t(m) * K8 + i], xlo, xhi);
+                        const float xs = ((xlo.x + xlo.y) + (xlo.z + xlo.w)) + ((xhi.x + xhi.y) + (xhi.z + xhi.w));
+                        acc0[m] = fma(s0y, xs, fma(s0x, dot(w0lo, xlo) + dot(w0hi, xhi), acc0[m]));
+                        acc1[m] = fma(s1y, xs, fma(s1x, dot(w1lo, xlo) + dot(w1hi, xhi), acc1[m]));
+                    }
                 }
             }
         }
@@ -1471,16 +1497,31 @@ public final class Inkling2DSparkModel: Module {
                     lo0C = w0p[gN * 12u + subN]; hi0C = uint(((const device ushort*)(w0p + gN * 12u + 8u))[subN]);
                     lo1C = w1p[gN * 12u + subN]; hi1C = uint(((const device ushort*)(w1p + gN * 12u + 8u))[subN]);
                 }
-                const float4 w0e = float4(as_type<char4>(((lo0 << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi0 & 0xFFu)));
-                const float4 w0o = float4(as_type<char4>(((lo0 >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi0 >> 8)));
-                const float4 w1e = float4(as_type<char4>(((lo1 << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi1 & 0xFFu)));
-                const float4 w1o = float4(as_type<char4>(((lo1 >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi1 >> 8)));
-                #pragma unroll
-                for (int m = 0; m < M_CONST; m++) {
-                    float4 x0, x1; dspark_u4_bf16(x4[size_t(m) * K8 + i], x0, x1);
-                    const float4 xe = float4(x0.x, x0.z, x1.x, x1.z), xo = float4(x0.y, x0.w, x1.y, x1.w);
-                    acc0[m] = fma(sc0, dot(w0e, xe) + dot(w0o, xo), acc0[m]);
-                    acc1[m] = fma(sc1, dot(w1e, xe) + dot(w1o, xo), acc1[m]);
+                if constexpr (F16_ALU) {
+                    const half4 w0e = half4(as_type<char4>(((lo0 << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi0 & 0xFFu)));
+                    const half4 w0o = half4(as_type<char4>(((lo0 >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi0 >> 8)));
+                    const half4 w1e = half4(as_type<char4>(((lo1 << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi1 & 0xFFu)));
+                    const half4 w1o = half4(as_type<char4>(((lo1 >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi1 >> 8)));
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; m++) {
+                        half4 x0, x1; dspark_u4_bf16_f16(x4[size_t(m) * K8 + i], x0, x1);
+                        const half4 xe = half4(x0.x, x0.z, x1.x, x1.z), xo = half4(x0.y, x0.w, x1.y, x1.w);
+                        const half4 p0 = fma(w0e, xe, w0o * xo), p1 = fma(w1e, xe, w1o * xo);
+                        acc0[m] = fma(sc0, float(p0.x + p0.y) + float(p0.z + p0.w), acc0[m]);
+                        acc1[m] = fma(sc1, float(p1.x + p1.y) + float(p1.z + p1.w), acc1[m]);
+                    }
+                } else {
+                    const float4 w0e = float4(as_type<char4>(((lo0 << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi0 & 0xFFu)));
+                    const float4 w0o = float4(as_type<char4>(((lo0 >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi0 >> 8)));
+                    const float4 w1e = float4(as_type<char4>(((lo1 << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi1 & 0xFFu)));
+                    const float4 w1o = float4(as_type<char4>(((lo1 >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(hi1 >> 8)));
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; m++) {
+                        float4 x0, x1; dspark_u4_bf16(x4[size_t(m) * K8 + i], x0, x1);
+                        const float4 xe = float4(x0.x, x0.z, x1.x, x1.z), xo = float4(x0.y, x0.w, x1.y, x1.w);
+                        acc0[m] = fma(sc0, dot(w0e, xe) + dot(w0o, xo), acc0[m]);
+                        acc1[m] = fma(sc1, dot(w1e, xe) + dot(w1o, xo), acc1[m]);
+                    }
                 }
             }
         }
@@ -1700,16 +1741,31 @@ public final class Inkling2DSparkModel: Module {
                     lo0C = w0p[gN * 10u + subN]; hi0C = uint(((const device uchar*)(w0p + gN * 10u + 8u))[subN]);
                     lo1C = w1p[gN * 10u + subN]; hi1C = uint(((const device uchar*)(w1p + gN * 10u + 8u))[subN]);
                 }
-                const float4 w0e = float4(as_type<char4>(((lo0 << 3) & 0x78787878u) | dspark_q5_hi_expand(hi0 & 0xFu)));
-                const float4 w0o = float4(as_type<char4>(((lo0 >> 1) & 0x78787878u) | dspark_q5_hi_expand(hi0 >> 4)));
-                const float4 w1e = float4(as_type<char4>(((lo1 << 3) & 0x78787878u) | dspark_q5_hi_expand(hi1 & 0xFu)));
-                const float4 w1o = float4(as_type<char4>(((lo1 >> 1) & 0x78787878u) | dspark_q5_hi_expand(hi1 >> 4)));
-                #pragma unroll
-                for (int m = 0; m < M_CONST; m++) {
-                    float4 x0, x1; dspark_u4_bf16(x4[size_t(m) * K8 + i], x0, x1);
-                    const float4 xe = float4(x0.x, x0.z, x1.x, x1.z), xo = float4(x0.y, x0.w, x1.y, x1.w);
-                    acc0[m] = fma(sc0, dot(w0e, xe) + dot(w0o, xo), acc0[m]);
-                    acc1[m] = fma(sc1, dot(w1e, xe) + dot(w1o, xo), acc1[m]);
+                if constexpr (F16_ALU) {
+                    const half4 w0e = half4(as_type<char4>(((lo0 << 3) & 0x78787878u) | dspark_q5_hi_expand(hi0 & 0xFu)));
+                    const half4 w0o = half4(as_type<char4>(((lo0 >> 1) & 0x78787878u) | dspark_q5_hi_expand(hi0 >> 4)));
+                    const half4 w1e = half4(as_type<char4>(((lo1 << 3) & 0x78787878u) | dspark_q5_hi_expand(hi1 & 0xFu)));
+                    const half4 w1o = half4(as_type<char4>(((lo1 >> 1) & 0x78787878u) | dspark_q5_hi_expand(hi1 >> 4)));
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; m++) {
+                        half4 x0, x1; dspark_u4_bf16_f16(x4[size_t(m) * K8 + i], x0, x1);
+                        const half4 xe = half4(x0.x, x0.z, x1.x, x1.z), xo = half4(x0.y, x0.w, x1.y, x1.w);
+                        const half4 p0 = fma(w0e, xe, w0o * xo), p1 = fma(w1e, xe, w1o * xo);
+                        acc0[m] = fma(sc0, float(p0.x + p0.y) + float(p0.z + p0.w), acc0[m]);
+                        acc1[m] = fma(sc1, float(p1.x + p1.y) + float(p1.z + p1.w), acc1[m]);
+                    }
+                } else {
+                    const float4 w0e = float4(as_type<char4>(((lo0 << 3) & 0x78787878u) | dspark_q5_hi_expand(hi0 & 0xFu)));
+                    const float4 w0o = float4(as_type<char4>(((lo0 >> 1) & 0x78787878u) | dspark_q5_hi_expand(hi0 >> 4)));
+                    const float4 w1e = float4(as_type<char4>(((lo1 << 3) & 0x78787878u) | dspark_q5_hi_expand(hi1 & 0xFu)));
+                    const float4 w1o = float4(as_type<char4>(((lo1 >> 1) & 0x78787878u) | dspark_q5_hi_expand(hi1 >> 4)));
+                    #pragma unroll
+                    for (int m = 0; m < M_CONST; m++) {
+                        float4 x0, x1; dspark_u4_bf16(x4[size_t(m) * K8 + i], x0, x1);
+                        const float4 xe = float4(x0.x, x0.z, x1.x, x1.z), xo = float4(x0.y, x0.w, x1.y, x1.w);
+                        acc0[m] = fma(sc0, dot(w0e, xe) + dot(w0o, xo), acc0[m]);
+                        acc1[m] = fma(sc1, dot(w1e, xe) + dot(w1o, xo), acc1[m]);
+                    }
                 }
             }
         }
@@ -2718,15 +2774,31 @@ public final class Inkling2DSparkModel: Module {
         outputNames: ["out"],
         source: """
     constexpr uint H8 = uint(H / 8), HG = uint(H / 64);
-    const uint S = uint(rows_shape[1]), sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint SR = uint(rows_shape[1]), sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint tg = threadgroup_position_in_grid.x, tgsPerB = (uint(C) + 3u) >> 2;
     const uint b = tg / tgsPerB, c = (tg % tgsPerB) * 4u + sg;
     if (c >= uint(C)) return;
+    const bool deadTail = TERMINAL && (c < 2u * (uint(C) / 3u));
+    const uint S = deadTail ? (SR - 1u) : SR;
     const device uint2 *rw2 = (const device uint2*)wq + size_t(c) * (2u * H8), *fw2 = rw2 + H8;
     const device half *rs = scales + size_t(c) * (2u * HG), *fs = rs + HG;
     const device uint4* f4 = (const device uint4*)(feat + size_t(b) * uint(H));
-    const device uint4* r4 = (const device uint4*)(rows + size_t(b) * S * uint(H));
-    if (S == 2u) {
+    const device uint4* r4 = (const device uint4*)(rows + size_t(b) * SR * uint(H));
+    if (S == 1u) {
+        float fAcc = 0.0f, a0 = 0.0f;
+        for (uint i = lane; i < H8; i += 32u) {
+            const uint g = i >> 3;
+            const uint2 fu = fw2[i], ru = rw2[i];
+            const float fsc = float(fs[g]), rsc = float(rs[g]);
+            float4 x0, x1;
+            dspark_u4_bf16(f4[i], x0, x1);
+            fAcc = fma(fsc, dot(float4(as_type<char4>(fu.x)), x0) + dot(float4(as_type<char4>(fu.y)), x1), fAcc);
+            dspark_u4_bf16(r4[i], x0, x1);
+            a0 = fma(rsc, dot(float4(as_type<char4>(ru.x)), x0) + dot(float4(as_type<char4>(ru.y)), x1), a0);
+        }
+        const float v0 = bias[c] + simd_sum(fAcc) + simd_sum(a0);
+        if (lane == 0u) { const size_t ob = size_t(b) * SR * uint(C) + c; out[ob] = v0; if (deadTail) out[ob + uint(C)] = 0.0f; }
+    } else if (S == 2u) {
         float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
             const uint g = i >> 3;
@@ -2741,7 +2813,7 @@ public final class Inkling2DSparkModel: Module {
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1);
-        if (lane == 0u) { const size_t ob = size_t(b) * 2u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; }
+        if (lane == 0u) { const size_t ob = size_t(b) * SR * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; if (deadTail) out[ob + 2u * uint(C)] = 0.0f; }
     } else if (S == 3u) {
         float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
@@ -2758,7 +2830,7 @@ public final class Inkling2DSparkModel: Module {
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2);
-        if (lane == 0u) { const size_t ob = size_t(b) * 3u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; }
+        if (lane == 0u) { const size_t ob = size_t(b) * SR * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; if (deadTail) out[ob + 3u * uint(C)] = 0.0f; }
     } else if (S == 4u) {
         float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
@@ -2776,7 +2848,7 @@ public final class Inkling2DSparkModel: Module {
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2), v3 = baseVal + simd_sum(a3);
-        if (lane == 0u) { const size_t ob = size_t(b) * 4u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; out[ob + 3u * uint(C)] = v3; }
+        if (lane == 0u) { const size_t ob = size_t(b) * SR * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; out[ob + 3u * uint(C)] = v3; if (deadTail) out[ob + 4u * uint(C)] = 0.0f; }
     } else {
         float fAcc = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
@@ -2793,8 +2865,9 @@ public final class Inkling2DSparkModel: Module {
                 a0 = fma(float(rs[i >> 3]), dot(float4(as_type<char4>(ru.x)), x0) + dot(float4(as_type<char4>(ru.y)), x1), a0);
             }
             const float v0 = baseVal + simd_sum(a0);
-            if (lane == 0u) out[(size_t(b) * S + s) * uint(C) + c] = v0;
+            if (lane == 0u) out[(size_t(b) * SR + s) * uint(C) + c] = v0;
         }
+        if (deadTail && lane == 0u) out[(size_t(b) * SR + S) * uint(C) + c] = 0.0f;
     }
     """,
         header: metalHeader)
@@ -2806,15 +2879,94 @@ public final class Inkling2DSparkModel: Module {
         outputNames: ["out"],
         source: """
     constexpr uint H8 = uint(H / 8), HG = uint(H / 64);
-    const uint S = uint(rows_shape[1]), sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint SR = uint(rows_shape[1]), sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     const uint tg = threadgroup_position_in_grid.x, tgsPerB = (uint(C) + 3u) >> 2;
     const uint b = tg / tgsPerB, c = (tg % tgsPerB) * 4u + sg;
     if (c >= uint(C)) return;
+    const bool deadTail = TERMINAL && (c < 2u * (uint(C) / 3u));
+    const uint S = deadTail ? (SR - 1u) : SR;
     const device uint *rw = wq + size_t(c) * (2u * HG) * 12u, *fw = rw + HG * 12u;
     const device half *rs = scales + size_t(c) * (2u * HG), *fs = rs + HG;
     const device uint4* f4 = (const device uint4*)(feat + size_t(b) * uint(H));
-    const device uint4* r4 = (const device uint4*)(rows + size_t(b) * S * uint(H));
-    if (S == 2u) {
+    const device uint4* r4 = (const device uint4*)(rows + size_t(b) * SR * uint(H));
+    if (S == 1u) {
+        float fAcc = 0.0f, a0 = 0.0f;
+        if constexpr (PREFETCH) {
+            if (lane < H8) {
+                uint gC = lane >> 3, subC = lane & 7u;
+                half fscC = fs[gC], rscC = rs[gC];
+                uint floC = fw[gC * 12u + subC], fhiC = uint(((const device ushort*)(fw + gC * 12u + 8u))[subC]);
+                uint rloC = rw[gC * 12u + subC], rhiC = uint(((const device ushort*)(rw + gC * 12u + 8u))[subC]);
+                #pragma clang loop unroll(disable)
+                for (uint i = lane; i < H8; i += 32u) {
+                    const float fsc = float(fscC), rsc = float(rscC);
+                    const uint flo = floC, fhi = fhiC, rlo = rloC, rhi = rhiC;
+                    const uint iN = i + 32u;
+                    if (iN < H8) {
+                        const uint gN = iN >> 3, subN = iN & 7u;
+                        fscC = fs[gN]; rscC = rs[gN];
+                        floC = fw[gN * 12u + subN]; fhiC = uint(((const device ushort*)(fw + gN * 12u + 8u))[subN]);
+                        rloC = rw[gN * 12u + subN]; rhiC = uint(((const device ushort*)(rw + gN * 12u + 8u))[subN]);
+                    }
+                    if constexpr (F16_ALU) {
+                        half4 x0, x1;
+                        dspark_u4_bf16_f16(f4[i], x0, x1);
+                        const half4 fwe = half4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu)));
+                        const half4 fwo = half4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8)));
+                        const half4 fp = fma(fwe, half4(x0.x, x0.z, x1.x, x1.z), fwo * half4(x0.y, x0.w, x1.y, x1.w));
+                        fAcc = fma(fsc, float(fp.x + fp.y) + float(fp.z + fp.w), fAcc);
+                        const half4 we = half4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                        const half4 wo = half4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                        dspark_u4_bf16_f16(r4[i], x0, x1);
+                        const half4 p0 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                        a0 = fma(rsc, float(p0.x + p0.y) + float(p0.z + p0.w), a0);
+                    } else {
+                        float4 x0, x1;
+                        dspark_u4_bf16(f4[i], x0, x1);
+                        fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                                      + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+                        const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                        const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                        dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+                    }
+                }
+            }
+        } else {
+            for (uint i = lane; i < H8; i += 32u) {
+                const uint g = i >> 3, sub = i & 7u;
+                const float fsc = float(fs[g]), rsc = float(rs[g]);
+                const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
+                const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
+                if constexpr (F16_ALU) {
+                    half4 x0, x1;
+                    dspark_u4_bf16_f16(f4[i], x0, x1);
+                    const half4 fwe = half4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu)));
+                    const half4 fwo = half4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8)));
+                    const half4 fp = fma(fwe, half4(x0.x, x0.z, x1.x, x1.z), fwo * half4(x0.y, x0.w, x1.y, x1.w));
+                    fAcc = fma(fsc, float(fp.x + fp.y) + float(fp.z + fp.w), fAcc);
+                    const half4 we = half4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                    const half4 wo = half4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                    dspark_u4_bf16_f16(r4[i], x0, x1);
+                    const half4 p0 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                    a0 = fma(rsc, float(p0.x + p0.y) + float(p0.z + p0.w), a0);
+                } else {
+                    float4 x0, x1;
+                    dspark_u4_bf16(f4[i], x0, x1);
+                    fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                                  + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+                    const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                    const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                    dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+                }
+            }
+        }
+        const float v0 = bias[c] + simd_sum(fAcc) + simd_sum(a0);
+        if (lane == 0u) {
+            const size_t ob = size_t(b) * SR * uint(C) + c;
+            out[ob] = v0;
+            if (deadTail) out[ob + uint(C)] = 0.0f;
+        }
+    } else if (S == 2u) {
         float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f;
         if constexpr (PREFETCH) {
             if (lane < H8) {
@@ -2833,6 +2985,55 @@ public final class Inkling2DSparkModel: Module {
                         floC = fw[gN * 12u + subN]; fhiC = uint(((const device ushort*)(fw + gN * 12u + 8u))[subN]);
                         rloC = rw[gN * 12u + subN]; rhiC = uint(((const device ushort*)(rw + gN * 12u + 8u))[subN]);
                     }
+                    if constexpr (F16_ALU) {
+                        half4 x0, x1;
+                        dspark_u4_bf16_f16(f4[i], x0, x1);
+                        const half4 fwe = half4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu)));
+                        const half4 fwo = half4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8)));
+                        const half4 fp = fma(fwe, half4(x0.x, x0.z, x1.x, x1.z), fwo * half4(x0.y, x0.w, x1.y, x1.w));
+                        fAcc = fma(fsc, float(fp.x + fp.y) + float(fp.z + fp.w), fAcc);
+                        const half4 we = half4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                        const half4 wo = half4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                        dspark_u4_bf16_f16(r4[i], x0, x1);
+                        const half4 p0 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                        a0 = fma(rsc, float(p0.x + p0.y) + float(p0.z + p0.w), a0);
+                        dspark_u4_bf16_f16(r4[H8 + i], x0, x1);
+                        const half4 p1 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                        a1 = fma(rsc, float(p1.x + p1.y) + float(p1.z + p1.w), a1);
+                    } else {
+                        float4 x0, x1;
+                        dspark_u4_bf16(f4[i], x0, x1);
+                        fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                                      + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+                        const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                        const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                        dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+                        dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+                    }
+                }
+            }
+        } else {
+            for (uint i = lane; i < H8; i += 32u) {
+                const uint g = i >> 3, sub = i & 7u;
+                const float fsc = float(fs[g]), rsc = float(rs[g]);
+                const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
+                const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
+                if constexpr (F16_ALU) {
+                    half4 x0, x1;
+                    dspark_u4_bf16_f16(f4[i], x0, x1);
+                    const half4 fwe = half4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu)));
+                    const half4 fwo = half4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8)));
+                    const half4 fp = fma(fwe, half4(x0.x, x0.z, x1.x, x1.z), fwo * half4(x0.y, x0.w, x1.y, x1.w));
+                    fAcc = fma(fsc, float(fp.x + fp.y) + float(fp.z + fp.w), fAcc);
+                    const half4 we = half4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                    const half4 wo = half4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                    dspark_u4_bf16_f16(r4[i], x0, x1);
+                    const half4 p0 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                    a0 = fma(rsc, float(p0.x + p0.y) + float(p0.z + p0.w), a0);
+                    dspark_u4_bf16_f16(r4[H8 + i], x0, x1);
+                    const half4 p1 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                    a1 = fma(rsc, float(p1.x + p1.y) + float(p1.z + p1.w), a1);
+                } else {
                     float4 x0, x1;
                     dspark_u4_bf16(f4[i], x0, x1);
                     fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
@@ -2843,12 +3044,36 @@ public final class Inkling2DSparkModel: Module {
                     dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
                 }
             }
-        } else {
-            for (uint i = lane; i < H8; i += 32u) {
-                const uint g = i >> 3, sub = i & 7u;
-                const float fsc = float(fs[g]), rsc = float(rs[g]);
-                const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
-                const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
+        }
+        const float baseVal = bias[c] + simd_sum(fAcc);
+        const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1);
+        if (lane == 0u) { const size_t ob = size_t(b) * SR * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; if (deadTail) out[ob + 2u * uint(C)] = 0.0f; }
+    } else if (S == 3u) {
+        float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+        for (uint i = lane; i < H8; i += 32u) {
+            const uint g = i >> 3, sub = i & 7u;
+            const float fsc = float(fs[g]), rsc = float(rs[g]);
+            const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
+            const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
+            if constexpr (F16_ALU) {
+                half4 x0, x1;
+                dspark_u4_bf16_f16(f4[i], x0, x1);
+                const half4 fwe = half4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu)));
+                const half4 fwo = half4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8)));
+                const half4 fp = fma(fwe, half4(x0.x, x0.z, x1.x, x1.z), fwo * half4(x0.y, x0.w, x1.y, x1.w));
+                fAcc = fma(fsc, float(fp.x + fp.y) + float(fp.z + fp.w), fAcc);
+                const half4 we = half4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                const half4 wo = half4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                dspark_u4_bf16_f16(r4[i], x0, x1);
+                const half4 p0 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                a0 = fma(rsc, float(p0.x + p0.y) + float(p0.z + p0.w), a0);
+                dspark_u4_bf16_f16(r4[H8 + i], x0, x1);
+                const half4 p1 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                a1 = fma(rsc, float(p1.x + p1.y) + float(p1.z + p1.w), a1);
+                dspark_u4_bf16_f16(r4[2u * H8 + i], x0, x1);
+                const half4 p2 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                a2 = fma(rsc, float(p2.x + p2.y) + float(p2.z + p2.w), a2);
+            } else {
                 float4 x0, x1;
                 dspark_u4_bf16(f4[i], x0, x1);
                 fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
@@ -2857,31 +3082,12 @@ public final class Inkling2DSparkModel: Module {
                 const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
                 dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
                 dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+                dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
             }
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
-        const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1);
-        if (lane == 0u) { const size_t ob = size_t(b) * 2u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; }
-    } else if (S == 3u) {
-        float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-        for (uint i = lane; i < H8; i += 32u) {
-            const uint g = i >> 3, sub = i & 7u;
-            const float fsc = float(fs[g]), rsc = float(rs[g]);
-            const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
-            const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
-            float4 x0, x1;
-            dspark_u4_bf16(f4[i], x0, x1);
-            fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
-                          + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
-            const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
-            const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
-            dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
-            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
-            dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
-        }
-        const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2);
-        if (lane == 0u) { const size_t ob = size_t(b) * 3u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; }
+        if (lane == 0u) { const size_t ob = size_t(b) * SR * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; if (deadTail) out[ob + 3u * uint(C)] = 0.0f; }
     } else if (S == 4u) {
         float fAcc = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
@@ -2889,20 +3095,43 @@ public final class Inkling2DSparkModel: Module {
             const float fsc = float(fs[g]), rsc = float(rs[g]);
             const uint flo = fw[g * 12u + sub], fhi = uint(((const device ushort*)(fw + g * 12u + 8u))[sub]);
             const uint rlo = rw[g * 12u + sub], rhi = uint(((const device ushort*)(rw + g * 12u + 8u))[sub]);
-            float4 x0, x1;
-            dspark_u4_bf16(f4[i], x0, x1);
-            fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
-                          + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
-            const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
-            const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
-            dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
-            dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
-            dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
-            dspark_u4_bf16(r4[3u * H8 + i], x0, x1); a3 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a3);
+            if constexpr (F16_ALU) {
+                half4 x0, x1;
+                dspark_u4_bf16_f16(f4[i], x0, x1);
+                const half4 fwe = half4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu)));
+                const half4 fwo = half4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8)));
+                const half4 fp = fma(fwe, half4(x0.x, x0.z, x1.x, x1.z), fwo * half4(x0.y, x0.w, x1.y, x1.w));
+                fAcc = fma(fsc, float(fp.x + fp.y) + float(fp.z + fp.w), fAcc);
+                const half4 we = half4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                const half4 wo = half4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                dspark_u4_bf16_f16(r4[i], x0, x1);
+                const half4 p0 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                a0 = fma(rsc, float(p0.x + p0.y) + float(p0.z + p0.w), a0);
+                dspark_u4_bf16_f16(r4[H8 + i], x0, x1);
+                const half4 p1 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                a1 = fma(rsc, float(p1.x + p1.y) + float(p1.z + p1.w), a1);
+                dspark_u4_bf16_f16(r4[2u * H8 + i], x0, x1);
+                const half4 p2 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                a2 = fma(rsc, float(p2.x + p2.y) + float(p2.z + p2.w), a2);
+                dspark_u4_bf16_f16(r4[3u * H8 + i], x0, x1);
+                const half4 p3 = fma(we, half4(x0.x, x0.z, x1.x, x1.z), wo * half4(x0.y, x0.w, x1.y, x1.w));
+                a3 = fma(rsc, float(p3.x + p3.y) + float(p3.z + p3.w), a3);
+            } else {
+                float4 x0, x1;
+                dspark_u4_bf16(f4[i], x0, x1);
+                fAcc = fma(fsc, dot(float4(as_type<char4>(((flo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi & 0xFFu))), float4(x0.x, x0.z, x1.x, x1.z))
+                              + dot(float4(as_type<char4>(((flo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(fhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), fAcc);
+                const float4 we = float4(as_type<char4>(((rlo << 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi & 0xFFu)));
+                const float4 wo = float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8)));
+                dspark_u4_bf16(r4[i], x0, x1); a0 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a0);
+                dspark_u4_bf16(r4[H8 + i], x0, x1); a1 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a1);
+                dspark_u4_bf16(r4[2u * H8 + i], x0, x1); a2 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a2);
+                dspark_u4_bf16(r4[3u * H8 + i], x0, x1); a3 = fma(rsc, dot(we, float4(x0.x, x0.z, x1.x, x1.z)) + dot(wo, float4(x0.y, x0.w, x1.y, x1.w)), a3);
+            }
         }
         const float baseVal = bias[c] + simd_sum(fAcc);
         const float v0 = baseVal + simd_sum(a0), v1 = baseVal + simd_sum(a1), v2 = baseVal + simd_sum(a2), v3 = baseVal + simd_sum(a3);
-        if (lane == 0u) { const size_t ob = size_t(b) * 4u * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; out[ob + 3u * uint(C)] = v3; }
+        if (lane == 0u) { const size_t ob = size_t(b) * SR * uint(C) + c; out[ob] = v0; out[ob + uint(C)] = v1; out[ob + 2u * uint(C)] = v2; out[ob + 3u * uint(C)] = v3; if (deadTail) out[ob + 4u * uint(C)] = 0.0f; }
     } else {
         float fAcc = 0.0f;
         for (uint i = lane; i < H8; i += 32u) {
@@ -2923,8 +3152,9 @@ public final class Inkling2DSparkModel: Module {
                                      + dot(float4(as_type<char4>(((rlo >> 2) & 0x3C3C3C3Cu) | dspark_q6_hi_expand(rhi >> 8))), float4(x0.y, x0.w, x1.y, x1.w)), a0);
             }
             const float v0 = baseVal + simd_sum(a0);
-            if (lane == 0u) out[(size_t(b) * S + s) * uint(C) + c] = v0;
+            if (lane == 0u) out[(size_t(b) * SR + s) * uint(C) + c] = v0;
         }
+        if (deadTail && lane == 0u) out[(size_t(b) * SR + S) * uint(C) + c] = 0.0f;
     }
     """,
         header: metalHeader)
@@ -4122,13 +4352,13 @@ public final class Inkling2DSparkModel: Module {
                 while row < m {
                     let chunk = min(4, m - row)
                     let sub = (row == 0 && chunk == m) ? flat : flat[row ..< (row + chunk), 0...]
-                    let flags = (chunk << 1) | (siluMul ? 1 : 0)
+                    let flags = (chunk << 1) | (siluMul ? 1 : 0) | (Self.dsparkF16AluEnabled ? 16 : 0)
                     let dep = row == 0 ? slcDep : nil
                     let inputs = [sub, q.weight, q.scales] + (dep.map { [$0] } ?? [])
                     parts.append(Self.runCached(15, chunk, k, q.outFeatures, flags | (dep == nil ? 0 : 1 << 16), inputs) {
                         let kernel = dep == nil ? Self.affQ4GemvKernel : Self.affQ4GemvTouchKernel
                         return kernel.prepare(
-                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul)],
+                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul), ("F16_ALU", Self.dsparkF16AluEnabled)],
                             grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
                             outputShapes: [[chunk, outCols]], outputDTypes: [.bfloat16])
                     }[0])
@@ -4181,10 +4411,10 @@ public final class Inkling2DSparkModel: Module {
                 while row < m {
                     let chunk = min(4, m - row)
                     let sub = (row == 0 && chunk == m) ? flat : flat[row ..< (row + chunk), 0...]
-                    let flags = (chunk << 1) | (siluMul ? 1 : 0)
+                    let flags = (chunk << 1) | (siluMul ? 1 : 0) | (Self.dsparkF16AluEnabled ? 16 : 0)
                     parts.append(Self.runCached(28, chunk, k, q.outFeatures, flags, [sub, q.weight, q.scales]) {
                         Self.symQ5GemvKernel.prepare(
-                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul)],
+                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul), ("F16_ALU", Self.dsparkF16AluEnabled)],
                             grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
                             outputShapes: [[chunk, outCols]], outputDTypes: [.bfloat16])
                     }[0])
@@ -4226,10 +4456,10 @@ public final class Inkling2DSparkModel: Module {
                 while row < m {
                     let chunk = min(4, m - row)
                     let sub = (row == 0 && chunk == m) ? flat : flat[row ..< (row + chunk), 0...]
-                    let flags = (chunk << 1) | (siluMul ? 1 : 0)
+                    let flags = (chunk << 1) | (siluMul ? 1 : 0) | (Self.dsparkF16AluEnabled ? 16 : 0)
                     parts.append(Self.runCached(25, chunk, k, q.outFeatures, flags, [sub, q.weight, q.scales]) {
                         Self.symQ6GemvKernel.prepare(
-                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul), ("BATCHED", false)],
+                            template: [("K", k), ("N", q.outFeatures), ("M_CONST", chunk), ("SILU_MUL", siluMul), ("BATCHED", false), ("F16_ALU", Self.dsparkF16AluEnabled)],
                             grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
                             outputShapes: [[chunk, outCols]], outputDTypes: [.bfloat16])
                     }[0])
@@ -4803,23 +5033,26 @@ public final class Inkling2DSparkModel: Module {
             weight: markovHead.featureNorm.weight)
     }
 
-    func markovContext(rows: MLXArray, markovFeatures: MLXArray) -> MLXArray {
+    func markovContext(rows: MLXArray, markovFeatures: MLXArray, terminal: Bool = false) -> MLXArray {
         let (batch, steps, hidden) = (rows.dim(0), rows.dim(1), rows.dim(2)), outCols = 3 * configuration.markovRank
+        let useTerminal = terminal && Self.dsparkTerminalEnabled && steps >= 2 && outCols % 3 == 0
         if Self.fusedKernelsEnabled, let q = rnnContextQ8, (q.fastKind == 6 || q.fastKind == 8),
             rows.dtype == .bfloat16, markovFeatures.dtype == .bfloat16, hidden % 64 == 0, hidden > 0, steps > 0
         {
             let tgsPerB = (outCols + 3) / 4
             if q.fastKind == 6 {
                 let pf = true
-                return Self.runCached(30, batch, steps, hidden, (outCols << 1) | (pf ? 1 : 0), [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
+                let keyFlags = (outCols << 3) | (pf ? 1 : 0) | (Self.dsparkF16AluEnabled ? 2 : 0) | (useTerminal ? 4 : 0)
+                return Self.runCached(30, batch, steps, hidden, keyFlags, [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
                     Self.markovContextSymQ6Kernel.prepare(
-                        template: [("H", hidden), ("C", outCols), ("PREFETCH", pf)], grid: (batch * tgsPerB * 128, 1, 1),
+                        template: [("H", hidden), ("C", outCols), ("PREFETCH", pf), ("F16_ALU", Self.dsparkF16AluEnabled), ("TERMINAL", useTerminal)],
+                        grid: (batch * tgsPerB * 128, 1, 1),
                         threadGroup: (128, 1, 1), outputShapes: [[batch, steps, outCols]], outputDTypes: [.float32])
                 }[0]
             }
-            return Self.runCached(24, batch, steps, hidden, outCols, [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
+            return Self.runCached(24, batch, steps, hidden, (outCols << 1) | (useTerminal ? 1 : 0), [rows, markovFeatures, q.weight, q.scales, rnnBias!]) {
                 Self.markovContextSymQ8Kernel.prepare(
-                    template: [("H", hidden), ("C", outCols)], grid: (batch * tgsPerB * 128, 1, 1),
+                    template: [("H", hidden), ("C", outCols), ("TERMINAL", useTerminal)], grid: (batch * tgsPerB * 128, 1, 1),
                     threadGroup: (128, 1, 1), outputShapes: [[batch, steps, outCols]], outputDTypes: [.float32])
             }[0]
         }
@@ -4848,12 +5081,12 @@ public final class Inkling2DSparkModel: Module {
     }
 
     /// Base logits and recurrent context for the mask rows `rows` [B, S, hidden].
-    func markovPlan(rows: MLXArray, markovFeatures: MLXArray, head: Inkling2DSparkFoldedHead)
+    func markovPlan(rows: MLXArray, markovFeatures: MLXArray, head: Inkling2DSparkFoldedHead, terminal: Bool = false)
         -> Inkling2DSparkMarkovPlan
     {
         let (batch, steps, hidden) = (rows.dim(0), rows.dim(1), rows.dim(2))
         let flat = rows.reshaped(batch * steps, hidden)
-        let context = markovContext(rows: rows, markovFeatures: markovFeatures)
+        let context = markovContext(rows: rows, markovFeatures: markovFeatures, terminal: terminal)
         if let certified = head.certified, flat.dtype == .bfloat16,
             batch * steps <= Inkling2DSparkCertifiedUnembed.rowLimit,
             certified.head.columns == hidden, certified.head.rows == head.unembedding.dim(0)
