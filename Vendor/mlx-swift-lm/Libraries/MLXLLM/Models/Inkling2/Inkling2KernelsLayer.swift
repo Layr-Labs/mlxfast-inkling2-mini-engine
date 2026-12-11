@@ -1333,7 +1333,8 @@ extension Inkling2Kernels {
         head += """
             constexpr bool MD_MMA_OK = MMA_DOWN && sizeof(PO) == 2 && metal::is_same_v<PO, DWT> && metal::is_same_v<OPT, PO>;
             constexpr int MD_NITER = MD_MMA_OK ? ((KD / 32) / SK) : 1;
-            constexpr int MD_PF = (OUTS == 8 && MD_NITER >= 6) ? 6 : (MD_NITER < 3 ? MD_NITER : 3);
+            constexpr int MD_PF_DEF = (OUTS == 8 && MD_NITER >= 6) ? 6 : (MD_NITER < 3 ? MD_NITER : 3);
+            constexpr int MD_PF = (PF_OV > 0) ? (MD_NITER < PF_OV ? MD_NITER : PF_OV) : MD_PF_DEF;
             constexpr int MD_HOIST_PF = (HOIST_DW && MD_MMA_OK) ? (MD_PF < 3 ? MD_PF : 3) : 0;
             const int md_tgi = int(threadgroup_position_in_grid.x), md_nb0 = md_tgi * OUTS;
             const int md_gsel = md_nb0 / RANK, md_nbLocal = md_nb0 % RANK;
@@ -1610,13 +1611,26 @@ if (tid < OUTS * SK) {
     static let mixDownMultiRowEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_MULTI"] != "0"
 
-    /// `DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW=0` disables prologue `dw` weight hoisting in
-    /// `mixDownKernel` (default ON when `DARKBLOOM_INKLING2_D7_5 != 0`, 0-ULP).
+    /// `DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW=1` enables prologue `dw` weight hoisting in
+    /// `mixDownKernel` (default OFF — activation-before-weight-flood ordering avoids register
+    /// pressure and memory contention during row-mix/norm, 0-ULP).
     static let mixDownHoistDW: Bool = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW"]?.lowercased() {
             return !["0", "false", "off", "no"].contains(raw)
         }
-        return Inkling2PrefillOpt.d75Enabled
+        return false
+    }()
+
+    /// `DARKBLOOM_INKLING2_MIXDOWN_PF=0|1|2|3|6` sets `mixDownKernel` MMA weight prefetch depth
+    /// (`0` = legacy `6/3`, default `1` -> cuts `uint4 md_wb[6/3]` -> `md_wb[1]` at `NT=1024`, 0-ULP).
+    static let mixDownPF: Int = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_PF"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw), (0 ... 6).contains(v)
+        {
+            return v
+        }
+        return 1
     }()
 
     static func rowMixDown(
@@ -1664,15 +1678,15 @@ if (tid < OUTS * SK) {
             + (partialType == .float32 ? 8 : 0) + (normType == .float32 ? 16 : 0)
             + (messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 32 : 64)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
-        let hoistDW = mixDownHoistDW
-        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0) + (hoistDW ? 200_000 : 0)
+        let hoistDW = mixDownHoistDW, pfOv = mixDownPF
+        key.f = outs + 1000 * rows + (mmaDown ? 100_000 : 0) + (hoistDW ? 200_000 : 0) + pfOv * 1_000_000
         let kernel = mixDownKernels[convolved == nil ? 0 : 1]
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s), ("NQ", nq), ("NN", nn),
                 ("MSG0", msg0), ("MT", messages.dtype), ("PO", gateInputType), ("DWT", dwType),
                 ("RANK", rank), ("OUTS", outs), ("SK", sk), ("OPT", opt), ("DOT", downType),
-                ("MMA_DOWN", mmaDown), ("HOIST_DW", hoistDW),
+                ("MMA_DOWN", mmaDown), ("HOIST_DW", hoistDW), ("PF_OV", pfOv),
             ]
             if let c = convolved { t += [("KS", ks), ("LC", c.tokens == 1 ? 1 : 0), ("RR", referenceRounding), ("BOUNDARY", c.boundary), ("CAP", capture)] }
             else { t.append(("PT", partialType)) }
@@ -2043,6 +2057,24 @@ for (int r = 0; r < ROWS; r++) {
         else { return 16 }
         return v
     }()
+    /// `DARKBLOOM_INKLING2_ROUTER_HOIST_W=1` hoists router `rw` weight prefetch before RMSNorm in
+    /// `mixNormRouterKernel` (default OFF — activation-before-weight-flood at `NT=1024`, 0-ULP).
+    static let fusedMlpRouterHoistW: Bool = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_HOIST_W"]?.lowercased() {
+            return !["0", "false", "off", "no"].contains(raw)
+        }
+        return false
+    }()
+    /// `DARKBLOOM_INKLING2_ROUTER_PF=1|2|3` sets fused router MMA weight prefetch depth (default `1`, 0-ULP).
+    static let fusedMlpRouterPF: Int = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_PF"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            let v = Int(raw), (1 ... 3).contains(v)
+        {
+            return v
+        }
+        return 1
+    }()
 
     private static let fusedMlpRouterHeader =
         rowHeader + """
@@ -2288,7 +2320,7 @@ for (int r = 0; r < ROWS; r++) {
         let head = """
             constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
             constexpr int RSTR = NSGP + 1, G = E / OPG, NG = OPG / 8, PAIRS = ROWS * TOPK;
-            constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
+            constexpr int NITER = (H / 32) / SK, PF = NITER < RPF ? NITER : RPF;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
             threadgroup float red[S * RSTR + S + 4];
             threadgroup float mma_buf[NG * SK * 64];
@@ -2380,7 +2412,23 @@ for (int r = 0; r < ROWS; r++) {
                     mv[i] = v;
                 }
             }
-            """ + "\n" + fusedRouterPrefetchDecl + "\n" + """
+            const bool isMMA = (sgi < NG * SK);
+            const int og = sgi / SK, ks = sgi % SK, nb0 = grp * OPG + og * 8;
+            const int qid = lane / 4, fm = (qid & 4) + ((lane / 2) % 4), fn = (qid & 2) * 2 + (lane % 2) * 2;
+            const uint sh = (fm & 1) ? 16u : 0u;
+            const int sub = fn / 2, xoff = (fm / 2) * 8;
+            const device uint4* wp = isMMA ? (const device uint4*)(rw + size_t(nb0 + fm) * H + sub * 8) : nullptr;
+            uint4 wb[PF];
+            if constexpr (HOIST_RW) {
+                if (tid < E) {
+                    atomic_store_explicit(&mlo[tid], 0u, memory_order_relaxed);
+                    if constexpr (PAIRS > 32) atomic_store_explicit(&mhi[tid], 0u, memory_order_relaxed);
+                }
+                if (isMMA) {
+                    #pragma unroll
+                    for (int p = 0; p < PF; p++) wb[p] = wp[(ks + p * SK) * 4];
+                }
+            }
             float ns = 0.0f;
             #pragma unroll
             for (int i = 0; i < EPT; i++) ns = fma(mv[i], mv[i], ns);
@@ -2402,6 +2450,16 @@ for (int r = 0; r < ROWS; r++) {
                     const T xv = static_cast<T>(float(nw0[e]) * (mv[i] * nscale));
                     xs[e] = xv;
                     if (writer) mlpOut[rH + e] = xv;
+                }
+            }
+            if constexpr (!HOIST_RW) {
+                if (tid < E) {
+                    atomic_store_explicit(&mlo[tid], 0u, memory_order_relaxed);
+                    if constexpr (PAIRS > 32) atomic_store_explicit(&mhi[tid], 0u, memory_order_relaxed);
+                }
+                if (isMMA) {
+                    #pragma unroll
+                    for (int p = 0; p < PF; p++) wb[p] = wp[(ks + p * SK) * 4];
                 }
             }
             """
@@ -2434,7 +2492,7 @@ for (int r = 0; r < ROWS; r++) {
         source: """
             constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
             constexpr int G = E / OPG, NG = OPG / 8, PAIRS = ROWS * TOPK;
-            constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
+            constexpr int NITER = (H / 32) / SK, PF = NITER < RPF ? NITER : RPF;
             threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
             threadgroup float red[NSGP + 1];
             threadgroup float mma_buf[NG * SK * 64];
@@ -3416,17 +3474,17 @@ extension Inkling2Kernels {
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
-        let opg = fusedMlpRouterOPG
+        let opg = fusedMlpRouterOPG, rpf = fusedMlpRouterPF, hoistRW = fusedMlpRouterHoistW
         let packed = packPlan && rows <= 3 && topK == 8
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
-        key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
+        key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0) + (hoistRW ? 16 : 0) + rpf * 32
         key.e = experts + 1000 * opg
         let launch = launchCache.launch(key) {
             mixGivenNormRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("RPF", rpf), ("HOIST_RW", hoistRW),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3472,11 +3530,12 @@ extension Inkling2Kernels {
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
-        let opg = fusedMlpRouterOPG
+        let opg = fusedMlpRouterOPG, rpf = fusedMlpRouterPF, hoistRW = fusedMlpRouterHoistW
         let packed = packPlan && rows <= 3 && topK == 8
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
             + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (packed ? 128 : 0)
+            + (hoistRW ? 256 : 0) + rpf * 512
         key.e = ks + 100 * experts + 100_000 * opg
         let launch = launchCache.launch(key) {
             mixConvNormRouterKernel.prepare(
@@ -3485,7 +3544,7 @@ extension Inkling2Kernels {
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
                     ("BOUNDARY", convolved.boundary), ("CAP", capture),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("RPF", rpf), ("HOIST_RW", hoistRW),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
@@ -3555,17 +3614,17 @@ extension Inkling2Kernels {
         let (counters, slot) = nextRouterWorkspace(router)
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
-        let opg = fusedMlpRouterOPG
+        let opg = fusedMlpRouterOPG, rpf = fusedMlpRouterPF
         let packed = packPlan && rows <= 3 && topK == 8
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
+        rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0) + rpf * 16
         rkey.e = opg
         let launch = launchCache.launch(rkey) {
             gateTailScaleRouterKernel.prepare(
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("RPF", rpf),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
