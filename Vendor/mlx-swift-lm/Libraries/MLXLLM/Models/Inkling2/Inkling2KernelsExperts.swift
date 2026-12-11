@@ -2586,11 +2586,11 @@ inline float2 ink2e_mxfp8_half_pair(uint w, bool hi) {
 // 0-ULP paired E4M3 decode (MXFP8 only; half the bit-ops vs byte extract, zero stack alloca).
 __attribute__((always_inline))
 inline half2 ink2e_e4m3_even(uint w) {
-    return as_type<half2>(((w & 0x007F007Fu) << 7) | ((w & 0x00800080u) << 8));
+    return as_type<half2>(as_type<uint>(as_type<short2>(w << 8) >> 1) & 0xBF80BF80u);
 }
 __attribute__((always_inline))
 inline half2 ink2e_e4m3_odd(uint w) {
-    return as_type<half2>(((w & 0x7F007F00u) >> 1) | (w & 0x80008000u));
+    return as_type<half2>(as_type<uint>(as_type<short2>(w) >> 1) & 0xBF80BF80u);
 }
 
 template <typename T>
