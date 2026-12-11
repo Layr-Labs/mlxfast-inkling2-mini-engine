@@ -22,6 +22,11 @@ extension Inkling2Kernels {
     /// once across all rows in the step (`DARKBLOOM_INKLING2_TAIL_SHARED=0`
     /// keeps one row per threadgroup). `DARKBLOOM_INKLING2_TAIL_MULTI_TA`
     /// chooses its threadgroup size (32, 64, 128 or 256; default 64 -> 16 TGs
+    private static let nvfp4RoutedPreloadEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_EXP"]
+        return raw.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.map { $0 > 0 } ?? false
+    }()
+
     /// per gate, 48 for attention).
     static let gateTailSharedEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_SHARED"] != "0"
@@ -4191,6 +4196,7 @@ extension Inkling2Kernels {
             : nil
         var moeSlcOrderDep: MLXArray? = nil
         let moeSlcActive = rows >= 2 && rows <= 4 && Inkling2Diagnostics.section == nil
+            && (prep.gateUp.format != .nvfp4 || nvfp4RoutedPreloadEnabled)
             && Inkling2BytesProjection.slcMoeExp > 0
         if engine != nil, Inkling2Diagnostics.section == nil, convKernel == 4,
             let fusedPost = Inkling2BytesProjection.oProjPostAttnConv(
