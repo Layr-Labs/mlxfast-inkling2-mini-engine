@@ -652,7 +652,7 @@ extension Inkling2Kernels {
     }()
     nonisolated(unsafe) static var expertGroupDownThreads: Int = {
         let raw = expertGroupKnob("DARKBLOOM_INKLING2_MOE_GROUP_TG", default: 32)
-        let val = expertGroupKnob("DARKBLOOM_INKLING2_MOE_DN_TG", default: raw)
+        let val = expertGroupKnob("DARKBLOOM_INKLING2_MOE_DN_TG", default: 64)
         return [32, 64, 128].contains(val) ? val : 32
     }()
     /// Superblock prefetch depth for 1-pair MXFP8 Sc3 chains (gateUp default 1; down default 0).
