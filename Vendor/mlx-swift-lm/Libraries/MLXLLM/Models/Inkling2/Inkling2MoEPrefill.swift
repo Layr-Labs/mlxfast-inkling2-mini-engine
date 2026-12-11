@@ -65,8 +65,6 @@ enum Inkling2PrefillOpt {
     static let registerUnpackMask = envInt("DARKBLOOM_INKLING2_NV_REGISTER_UNPACK", default: d75Enabled ? 3 : 0)
     /// `DARKBLOOM_INKLING2_NV_UNPACK_12OP=0` disables 12-op shared-bias NVFP4 register unpack in `dec_w_bitf8` (`0-ULP`, default ON).
     static let nvUnpack12Op: Bool = envInt("DARKBLOOM_INKLING2_NV_UNPACK_12OP", default: 1) != 0
-    /// `DARKBLOOM_INKLING2_NV_UNPACK_BITREV=0` disables 7-op `reverse_bits` NVFP4 register unpack in `regNaxNVFP4` (`0-ULP`, `0 B` extra RAM, default ON).
-    static let nvUnpackBitrev: Bool = envInt("DARKBLOOM_INKLING2_NV_UNPACK_BITREV", default: 1) != 0
     /// `DARKBLOOM_INKLING2_NV_NARROW_MUL=0` disables narrow `half2` NVFP4 weight-scale multiply (`h * half2(s * 128)` + epilogue `inv * 128.0f`, `0-ULP`, default ON).
     static let nvNarrowMul: Bool = envInt("DARKBLOOM_INKLING2_NV_NARROW_MUL", default: 1) != 0
 
@@ -81,17 +79,6 @@ enum Inkling2PrefillOpt {
     /// - `1`: mid-`r` deferred weight prefetch + split `s01`/`s23` shuffle (`-6..-8` live GPRs in `GATHER_BK > 0`).
     /// - `2`: `TIGHT=1` + dual-`16x32x16` (`aCT16` shared across `cT0`/`cT1` for `M0=32`, `-10..-12` live GPRs in `BK=16` `aCT`).
     static let moeBK16Tight: Int = envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT", default: d74Enabled ? 1 : 0)
-    /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP` (default `2` when `D7_4 != 0` and `MOE_BK16_TIGHT` is unset, else `moeBK16Tight`):
-    /// uses `DUAL16` (`TIGHT=2`) on `UP` (`K=2304, N=2304`) while keeping `TIGHT=1` on `DOWN`.
-    static let moeBK16TightUp: Int = {
-        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP"] != nil {
-            return envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP", default: moeBK16Tight)
-        }
-        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_BK16_TIGHT"] != nil {
-            return moeBK16Tight
-        }
-        return d74Enabled ? 2 : 0
-    }()
     static let moeUpGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: d74Enabled ? 1 : 0) != 0
     static let moeDownGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY", default: 1) != 0
     /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `0` = baseline 1-TG 1024t `planKernel`):
@@ -110,18 +97,6 @@ enum Inkling2PrefillOpt {
     static let preGridTilesNum: Int = {
         let v = envInt("INK2_PRE_GRID_TILES", default: 176)
         return (1 ... 256).contains(v) ? v : 0
-    }()
-    /// `INK2_PRE_GRID_TILES_DN` (default `160` when `INK2_PRE_GRID_TILES` is unset, else `preGridTilesNum`):
-    /// compact tile-row ratio for NVFP4 `DOWN` (`160/256` saves tail launch overhead vs `176/256`).
-    static let preGridTilesDn: Int = {
-        if ProcessInfo.processInfo.environment["INK2_PRE_GRID_TILES_DN"] != nil {
-            let v = envInt("INK2_PRE_GRID_TILES_DN", default: 160)
-            return (1 ... 256).contains(v) ? v : 0
-        }
-        if ProcessInfo.processInfo.environment["INK2_PRE_GRID_TILES"] != nil {
-            return preGridTilesNum
-        }
-        return 160
     }()
     /// `INK2_PRE_MX_GRID_COMPACT` (`0|1`, default `1`): also compact `regNaxMXFP8Kernel` (L20..L23)
     /// using the active NV ratio (or `160/256` if `INK2_PRE_GRID_TILES=0` and `INK2_PRE_MX_GRID_COMPACT=1`).
@@ -2536,10 +2511,6 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
 
     // MARK: - Register-to-NAX cap64 1-Dispatch MoE Prefill (NVFP4-sc5 & MXFP8-UE3 + HW FP8)
 
-    enum GateUpTraversal: Int, Sendable {
-        case columnsFirst, tilesFirst, bands16
-    }
-
     final class RegNaxBank: @unchecked Sendable {
         let format: Inkling2ExpertFormat
         let experts: Int
@@ -2550,14 +2521,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let allFit: Bool
         let rankLut: MLXArray?
         let directRank: Bool
-        let bitrev: Bool
-        let gateUpTraversal: GateUpTraversal?
 
         init(
             format: Inkling2ExpertFormat, experts: Int, outputs: Int, inputs: Int,
             isW13: Bool, chunks: MLXArray, allFit: Bool,
-            rankLut: MLXArray? = nil, directRank: Bool = false, bitrev: Bool = false,
-            gateUpTraversal: GateUpTraversal? = nil
+            rankLut: MLXArray? = nil, directRank: Bool = false
         ) {
             self.format = format
             self.experts = experts
@@ -2568,8 +2536,6 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             self.allFit = allFit
             self.rankLut = rankLut
             self.directRank = directRank
-            self.bitrev = bitrev
-            self.gateUpTraversal = gateUpTraversal
         }
     }
 
@@ -2666,123 +2632,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         }
         if let s = sampleNV { warmSample(s, variants: nvVariants) }
         if let s = sampleMX { warmSample(s, variants: mxVariants) }
-        prepareGateUpGrid(model)
         Memory.clearCache()
         ensureWiredResidency()
-    }
-
-    private static let gateUpGridLock = NSLock()
-    /// Boot-time prefill gate/up grid traversal tune (ported from submission `e426eca7`):
-    /// `columnsFirst` / `tilesFirst` / `bands16` visit the same (tile, column-block) items in a
-    /// different dispatch order. An alternative is kept only if it is bit-identical (`uint16`) to the
-    /// baseline on two synthetic 24x/40x-occupancy plans and >= 4% faster (median of 8 ABBA pairs).
-    /// `DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE=0` (or legacy `INK2_PREFILL_TUNE_GRID=0`) disables.
-    private static let tuneGateUpGrid = ProcessInfo.processInfo.environment["INK2_PREFILL_TUNE_GRID"] != "0"
-        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE"] != "0"
-        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_UP_GRIDXY"] == nil
-
-    private struct GridSample {
-        let x, tiles, order: MLXArray
-        let pairs, maximumTiles: Int
-    }
-
-    private static func gridSample(rows: Int, k: Int, experts: Int, topK: Int, seed: Int) -> GridSample {
-        let pairs = rows * topK
-        let maxTiles = pairs / 32 + min(experts, pairs)
-        var state = UInt32(seed)
-        func draw(_ bound: Int) -> Int {
-            state = state &* 1664525 &+ 1013904223
-            return Int((UInt64(state) * UInt64(bound)) >> 32)
-        }
-        var ids = [UInt32]()
-        ids.reserveCapacity(pairs)
-        for _ in 0 ..< rows {
-            var selected = Set<Int>()
-            while selected.count < topK {
-                let hot = draw(4) < 2
-                let e = (draw(hot ? experts / 4 : experts) + seed) % experts
-                if selected.insert(e).inserted { ids.append(UInt32(e)) }
-            }
-        }
-        let x = MLXRandom.normal([rows, k], key: MLXRandom.key(UInt64(seed))).asType(.bfloat16)
-        let plan = runPlan(flatIndices: MLXArray(ids), rows: rows, pairs: pairs,
-            experts: experts, topK: topK, bm: 64, adaptMode: regNaxAdaptMode,
-            maximumTiles: maxTiles, routerHist: nil)
-        eval(x, plan[0], plan[1])
-        return GridSample(x: x, tiles: plan[0], order: plan[1], pairs: pairs, maximumTiles: maxTiles)
-    }
-
-    private static func prepareGateUpGrid(_ model: Inkling2Model) {
-        guard tuneGateUpGrid, regNaxUsesAdapt, regNaxAdaptMode > 0, useActivationFactors,
-            (Inkling2PrefillOpt.moePrefillOpt & 32) == 0, Device.defaultDevice().deviceType == .gpu
-        else { return }
-        gateUpGridLock.withLock {
-            var samples = [GridSample]()
-            for layer in model.model.layers {
-                let mlp = layer.mlp
-                guard let q = mlp.experts.gateUp as? Inkling2QuantizedExpertBank, q.format == .nvfp4,
-                    let bank = Bank(q), bank.inputs == 2304, bank.outputs == 2304, bank.experts == 128,
-                    mlp.router.topK == 8, gatherRegBK(for: bank) == 16,
-                    let pack = regNaxLookup(q.weight), pack.isW13, pack.gateUpTraversal == nil,
-                    mlp.gateSoftcap > 0, mlp.gateSoftcap.isFinite, mlp.upSoftcap > 0, mlp.upSoftcap.isFinite
-                else { continue }
-                if samples.isEmpty {
-                    samples = [(24, 31), (40, 73)].map { occupancy, seed in
-                        gridSample(rows: occupancy * bank.experts / mlp.router.topK,
-                            k: bank.inputs, experts: bank.experts, topK: mlp.router.topK, seed: seed)
-                    }
-                }
-                let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
-                let baseline: GateUpTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
-                let opposite: GateUpTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
-                let selected = [opposite, .bands16].first { other in
-                    samples.allSatisfy { sample in
-                        prefersAlternateGrid(sample: sample, bank: bank, pack: pack, caps: caps,
-                            baseline: baseline, other: other)
-                    }
-                } ?? baseline
-                let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
-                    outputs: pack.outputs, inputs: pack.inputs, isW13: true, chunks: pack.chunks,
-                    allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
-                    bitrev: pack.bitrev, gateUpTraversal: selected)
-                regNaxLock.withLock {
-                    let id = ObjectIdentifier(q.weight)
-                    if let entry = regNaxBanks[id], entry.0 === q.weight, entry.1 === pack {
-                        regNaxBanks[id] = (q.weight, tuned)
-                    }
-                }
-            }
-        }
-    }
-
-    private static func prefersAlternateGrid(
-        sample: GridSample, bank: Bank, pack: RegNaxBank, caps: MLXArray, baseline: GateUpTraversal, other: GateUpTraversal
-    ) -> Bool {
-        func project(_ traversal: GateUpTraversal) -> MLXArray {
-            runRegNaxOne(sample.x, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
-                topK: 8, pairs: sample.pairs, maxTiles: sample.maximumTiles, up: true, table: true,
-                gatherBK: 16, useACT: true, traversalOverride: traversal, caps: caps)
-        }
-        let original = project(baseline), trial = project(other)
-        eval(original, trial)
-        guard original.shape == [sample.pairs, bank.outputs / 2], trial.shape == original.shape,
-            all(isFinite(original)).item(Bool.self),
-            all(original.view(dtype: .uint16) .== trial.view(dtype: .uint16)).item(Bool.self)
-        else { return false }
-        func elapsed(_ traversal: GateUpTraversal) -> Double {
-            let start = DispatchTime.now().uptimeNanoseconds
-            eval(project(traversal))
-            return Double(DispatchTime.now().uptimeNanoseconds - start)
-        }
-        var ratios = [Double]()
-        for i in 0 ..< 8 {
-            let first = i.isMultiple(of: 2) ? baseline : other
-            let a = elapsed(first), b = elapsed(first == baseline ? other : baseline)
-            guard a > 0, b > 0 else { return false }
-            ratios.append(first == baseline ? b / a : a / b)
-        }
-        ratios.sort()
-        return ratios[5] < 1 && (ratios[3] + ratios[4]) * 0.5 <= 0.96
     }
 
     /// Wires resident model weights + `RegNaxBank` buffers at load time (mirroring `EngineV2`)
@@ -2791,7 +2642,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         guard Device.defaultDevice().deviceType == .gpu else { return }
         let maxRec = GPU.deviceInfo().maxRecommendedWorkingSetSize
         guard maxRec > 0 else { return }
-        let ceiling = UInt64(64) * 1024 * 1024 * 1024
+        let ceiling = UInt64(48) * 1024 * 1024 * 1024
         let fraction = UInt64(Double(maxRec) * 0.80)
         let active = UInt64(max(0, Memory.activeMemory)) + (16 << 20)
         let desired = min(min(ceiling, fraction), active)
@@ -2854,7 +2705,6 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         else { return nil }
         let nChunks = k / chunkK
         let gx = ((nChunks + 3) / 4) * 128
-        let useBitrev = regNaxUsesBitrev(format: bank.format, isW13: isW13)
         if !isMx, (Inkling2PrefillOpt.moePrefillOpt & 8) != 0,
             let cb = buildRegNaxRankCodebook(bank.scales)
         {
@@ -2862,12 +2712,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             let prmRank = MLXArray([UInt32(e), UInt32(n), UInt32(k), isW13 ? 1 : 0, direct ? 1 : 0, 0, 0, 0], [8])
             let packed = regNaxPackNVFP4RankKernel(
                 [bank.weight, bank.scales, cb.rankMap, prmRank],
-                template: [("BITREV", useBitrev)],
                 grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
                 outputShapes: [[e, nTiles, nChunks, chunkU4 * 4]], outputDTypes: [.uint32])[0]
             let stats = regNaxVerifyNVFP4RankKernel(
                 [bank.weight, bank.scales, packed, cb.lutByte, prmRank],
-                template: [("BITREV", useBitrev)],
                 grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
                 outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
             eval(packed, stats)
@@ -2875,37 +2723,24 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             if st[0] == 0 {
                 return RegNaxBank(
                     format: bank.format, experts: e, outputs: n, inputs: k, isW13: isW13,
-                    chunks: packed, allFit: st[1] == 0, rankLut: cb.lutBF16, directRank: direct,
-                    bitrev: useBitrev)
+                    chunks: packed, allFit: st[1] == 0, rankLut: cb.lutBF16, directRank: direct)
             }
         }
         let prm = MLXArray([UInt32(e), UInt32(n), UInt32(k), isW13 ? 1 : 0], [4])
-        let packed = isMx
-            ? regNaxPackMXFP8Kernel(
-                [bank.weight, bank.scales, prm],
-                grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
-                outputShapes: [[e, nTiles, nChunks, chunkU4 * 4]], outputDTypes: [.uint32])[0]
-            : regNaxPackNVFP4Kernel(
-                [bank.weight, bank.scales, prm],
-                template: [("BITREV", useBitrev)],
-                grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
-                outputShapes: [[e, nTiles, nChunks, chunkU4 * 4]], outputDTypes: [.uint32])[0]
-        let stats = isMx
-            ? regNaxVerifyMXFP8Kernel(
-                [bank.weight, bank.scales, packed, prm],
-                grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
-                outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
-            : regNaxVerifyNVFP4Kernel(
-                [bank.weight, bank.scales, packed, prm],
-                template: [("BITREV", useBitrev)],
-                grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
-                outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
+        let packed = (isMx ? regNaxPackMXFP8Kernel : regNaxPackNVFP4Kernel)(
+            [bank.weight, bank.scales, prm],
+            grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
+            outputShapes: [[e, nTiles, nChunks, chunkU4 * 4]], outputDTypes: [.uint32])[0]
+        let stats = (isMx ? regNaxVerifyMXFP8Kernel : regNaxVerifyNVFP4Kernel)(
+            [bank.weight, bank.scales, packed, prm],
+            grid: (gx, nTiles, e), threadGroup: (128, 1, 1),
+            outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
         eval(packed, stats)
         let st = stats.asArray(UInt32.self)
         guard st[0] == 0 else { return nil }
         return RegNaxBank(
             format: bank.format, experts: e, outputs: n, inputs: k, isW13: isW13,
-            chunks: packed, allFit: st[1] == 0, bitrev: useBitrev)
+            chunks: packed, allFit: st[1] == 0)
     }
 
     private static var regNaxUsesAdapt: Bool { regNaxMode == 0 }
@@ -2922,44 +2757,27 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         return regNaxMode == 0 ? (1, 2, baseGrid) : (0, up ? 4 : 2, baseGrid)
     }
 
-    private static func gatherRegBK(forFormat format: Inkling2ExpertFormat) -> Int {
+    private static func gatherRegBK(for bank: Bank) -> Int {
         switch Inkling2PrefillOpt.moeGatherReg {
         case 1: return 32
         case 2: return 16
-        case 3: return format == .nvfp4 ? 32 : 0
-        case 4: return format == .nvfp4 ? 16 : 0
+        case 3: return bank.format == .nvfp4 ? 32 : 0
+        case 4: return bank.format == .nvfp4 ? 16 : 0
         default: return 0
         }
     }
 
-    private static func gatherRegBK(for bank: Bank) -> Int {
-        gatherRegBK(forFormat: bank.format)
-    }
-
-    private static func downBKSpec(forFormat format: Inkling2ExpertFormat) -> (bk: Int, useACT: Bool) {
+    private static func downBKSpec(for bank: Bank) -> (bk: Int, useACT: Bool) {
         switch Inkling2PrefillOpt.moeDownBK {
         case 16: return (16, true)
         case 32: return (32, true)
         case 116: return (16, false)
         case 132: return (32, false)
-        case 216: return format == .nvfp4 ? (16, false) : (0, false)
-        case 232: return format == .nvfp4 ? (32, false) : (0, false)
-        case 316: return format == .nvfp4 ? (16, true) : (0, false)
+        case 216: return bank.format == .nvfp4 ? (16, false) : (0, false)
+        case 232: return bank.format == .nvfp4 ? (32, false) : (0, false)
+        case 316: return bank.format == .nvfp4 ? (16, true) : (0, false)
         default: return (0, false)
         }
-    }
-
-    private static func downBKSpec(for bank: Bank) -> (bk: Int, useACT: Bool) {
-        downBKSpec(forFormat: bank.format)
-    }
-
-    private static func regNaxUsesBitrev(format: Inkling2ExpertFormat, isW13: Bool) -> Bool {
-        guard format == .nvfp4, Inkling2PrefillOpt.nvUnpackBitrev else { return false }
-        if isW13 {
-            return gatherRegBK(forFormat: format) == 16 && (Inkling2PrefillOpt.registerUnpackMask & 1) != 0
-        }
-        let dn = downBKSpec(forFormat: format)
-        return dn.bk == 16 && dn.useACT && (Inkling2PrefillOpt.registerUnpackMask & 2) != 0
     }
 
     private static func runPlan(
@@ -3032,16 +2850,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
         gatherBK: Int = 0, useACT: Bool = false,
         allFitOverride: Bool? = nil, rankCBOverride: Bool? = nil,
-        directRankOverride: Bool? = nil, traversalOverride: GateUpTraversal? = nil, caps: MLXArray
+        directRankOverride: Bool? = nil, caps: MLXArray
     ) -> MLXArray {
         let isMx = bank.format == .mxfp8
         let opt = Inkling2PrefillOpt.moePrefillOpt
         let cfg = regNaxConfig(up: up)
-        let tuned = up && !isMx && gatherBK == 16 && useACT && table
-            && pairs >= 24 * bank.experts && pairs <= 40 * bank.experts
-        let traversal = traversalOverride ?? (tuned ? pack.gateUpTraversal : nil)
-        let gridXY = traversal.map { $0 != .tilesFirst } ?? cfg.gridXY
-        let banded = traversal == .bands16
         let nTiles = bank.outputs / 32
         let effLmode = (cfg.lmode == 1 && nTiles % 4 != 0) ? 0 : cfg.lmode
         let effSgN = (effLmode == 1) ? 2 : ((nTiles % cfg.sgN == 0) ? cfg.sgN : 2)
@@ -3055,47 +2868,41 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let directRank = rankCB && (directRankOverride ?? pack.directRank)
         let effGatherBK = (gatherBK == 16 || gatherBK == 32) ? gatherBK : 0
         let effUseACT = effGatherBK > 0 && (up || useACT)
-        let rawTight = max(0, min(2, up ? Inkling2PrefillOpt.moeBK16TightUp : Inkling2PrefillOpt.moeBK16Tight))
+        let rawTight = max(0, min(2, Inkling2PrefillOpt.moeBK16Tight))
         let effTight = effGatherBK > 0
             ? ((rawTight == 2 && (effGatherBK != 16 || !effUseACT)) ? 1 : rawTight)
             : 0
         let registerUnpack = !isMx && effGatherBK == 16 && effUseACT
             && (Inkling2PrefillOpt.registerUnpackMask & (up ? 1 : 2)) != 0
         let nvUnpack12Op = !isMx && registerUnpack && Inkling2PrefillOpt.nvUnpack12Op
-        let nvUnpackBitrev = !isMx && registerUnpack && pack.bitrev
         let nvNarrowMul = !isMx && registerUnpack && Inkling2PrefillOpt.nvNarrowMul
         let mxBK64 = isMx && effGatherBK == 0 && (opt & 16) != 0 && bank.inputs % 64 == 0 && bank.inputs % 288 == 0
-        let nvTilesSel = up ? Inkling2PrefillOpt.preGridTilesNum : Inkling2PrefillOpt.preGridTilesDn
-        let nvGridNum: Int = nvTilesSel > 0
-            ? nvTilesSel
-            : (Inkling2PrefillOpt.preGridCompactMode == 1 ? 128
-                : (Inkling2PrefillOpt.preGridCompactMode == 2 ? 160 : 0))
-        let mxBaseGridNum: Int = Inkling2PrefillOpt.preGridTilesNum > 0
+        let nvGridNum: Int = Inkling2PrefillOpt.preGridTilesNum > 0
             ? Inkling2PrefillOpt.preGridTilesNum
             : (Inkling2PrefillOpt.preGridCompactMode == 1 ? 128
                 : (Inkling2PrefillOpt.preGridCompactMode == 2 ? 160 : 0))
         let gridNum = isMx
-            ? (Inkling2PrefillOpt.preMxGridCompact ? (mxBaseGridNum > 0 ? mxBaseGridNum : 160) : 0)
+            ? (Inkling2PrefillOpt.preMxGridCompact ? (nvGridNum > 0 ? nvGridNum : 160) : 0)
             : nvGridNum
         let gridTiles = (gridNum > 0 && gridNum < 256)
             ? min(maxTiles, max(1, (maxTiles * gridNum + 255) / 256))
             : maxTiles
         let compactGrid = gridTiles < maxTiles
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
-            + (gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
+            + (cfg.gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
             + (interleave ? 256 : 0) + (inlineRaw ? 512 : 0)
             + (rankCB ? 1024 : 0) + (directRank ? 2048 : 0) + (mxBK64 ? 4096 : 0)
             + (effGatherBK == 32 ? 8192 : (effGatherBK == 16 ? 16384 : 0))
             + (effUseACT ? 32768 : 0) + (effTight << 16) + (registerUnpack ? 1 << 20 : 0)
             + (nvUnpack12Op ? 1 << 21 : 0) + (nvNarrowMul ? 1 << 22 : 0)
-            + (compactGrid ? 1 << 23 : 0) + (nvUnpackBitrev ? 1 << 24 : 0) + (banded ? 1 << 25 : 0)
+            + (compactGrid ? 1 << 23 : 0)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
             tile: Tile(rows: 64, columns: 32, depth: tileDepth, rowGroups: 2, columnGroups: effSgN, padding: 0))
-        let gx = gridXY ? (nGroups * effThreads) : (gridTiles * effThreads)
-        let gy = gridXY ? gridTiles : nGroups
+        let gx = cfg.gridXY ? (nGroups * effThreads) : (gridTiles * effThreads)
+        let gy = cfg.gridXY ? gridTiles : nGroups
         let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
         let launch = launches.launch(key) {
             if isMx {
@@ -3103,7 +2910,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     template: [
                         ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                         ("TOPK", topK), ("LMODE", effLmode), ("SGN", effSgN),
-                        ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", gridXY),
+                        ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
                         ("INLINE_RAW", inlineRaw), ("BK64", mxBK64),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
@@ -3117,13 +2924,12 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     template: [
                         ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                         ("TOPK", topK), ("LMODE", effLmode), ("SGN", effSgN),
-                        ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", gridXY),
+                        ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", cfg.gridXY),
                         ("FAST_DEQ", fastDeq), ("INTERLEAVE_FLAG", interleave),
                         ("INLINE_RAW", inlineRaw), ("RANK_CB", rankCB), ("DIRECT_RANK", directRank),
-                        ("REGISTER_UNPACK", registerUnpack), ("UNPACK_12OP", nvUnpack12Op),
-                        ("UNPACK_BITREV", nvUnpackBitrev), ("NARROW_MUL", nvNarrowMul),
+                        ("REGISTER_UNPACK", registerUnpack), ("UNPACK_12OP", nvUnpack12Op), ("NARROW_MUL", nvNarrowMul),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
-                        ("COMPACT_GRID", compactGrid), ("BAND_16", banded),
+                        ("COMPACT_GRID", compactGrid),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -3192,11 +2998,6 @@ inline void lane_rows(uint nt, uint n_base, uint is_w13, thread uint* rows) {
         const uint r0 = nt * 32u + n_base;
         rows[0] = r0; rows[1] = r0 + 8u; rows[2] = r0 + 16u; rows[3] = r0 + 24u;
     }
-}
-inline uint pack_bitrev_u32(uint t) {
-    const uint u = ((t << 1u) & 0x1E1E1E1Eu) + 0x70707070u;
-    const uint v = ((t >> 3u) & 0x1E1E1E1Eu) + 0x70707070u;
-    return (u & 0x8E8E8E8Eu) | metal::reverse_bits(v & 0x8E8E8E8Eu);
 }
 }
 
@@ -3302,20 +3103,14 @@ inline void dec_w_bf_sc(vec<bfloat, 4> sc, uint p0, uint p1, ushort b,
     wCT[b+12u]=l3[0]; wCT[b+13u]=l3[1]; wCT[b+14u]=h3[0]; wCT[b+15u]=h3[1];
 }
 
-template <bool UNPACK_12OP = false, bool UNPACK_BITREV = false, typename WCT>
+template <bool UNPACK_12OP = false, typename WCT>
 __attribute__((always_inline))
 inline void dec_w_bitf8(float4 sc14, uint p0, uint p1, ushort b, thread WCT& wCT) {
     const float2 s01 = float2(sc14[0], sc14[1]);
     const float2 s23 = float2(sc14[2], sc14[3]);
     auto pair = [&](uint t, float2 sf, ushort off) __attribute__((always_inline)) {
         float2 v0, v1, v2, v3;
-        if constexpr (UNPACK_BITREV) {
-            const uint r = metal::reverse_bits(t);
-            v0 = float2(as_type<half2>((t << 8u) & 0x8E008E00u)) * sf;
-            v1 = float2(as_type<half2>((r << 8u) & 0x8E008E00u)) * sf;
-            v2 = float2(as_type<half2>(t & 0x8E008E00u)) * sf;
-            v3 = float2(as_type<half2>(r & 0x8E008E00u)) * sf;
-        } else if constexpr (UNPACK_12OP) {
+        if constexpr (UNPACK_12OP) {
             const uint u = ((t << 1u) & 0x1E1E1E1Eu) + 0x70707070u;
             const uint v = ((t >> 3u) & 0x1E1E1E1Eu) + 0x70707070u;
             v0 = float2(as_type<half2>((u & 0x008E008Eu) << 8u)) * sf;
@@ -3337,20 +3132,14 @@ inline void dec_w_bitf8(float4 sc14, uint p0, uint p1, ushort b, thread WCT& wCT
     pair(p1, s23, b + 8u);
 }
 
-template <bool UNPACK_12OP = false, bool UNPACK_BITREV = false, typename WCT>
+template <bool UNPACK_12OP = false, typename WCT>
 __attribute__((always_inline))
 inline void dec_w_bitf8_narrow(half4 hs, uint p0, uint p1, ushort b, thread WCT& wCT) {
     const half2 s01 = half2(hs[0], hs[1]);
     const half2 s23 = half2(hs[2], hs[3]);
     auto pair = [&](uint t, half2 sf, ushort off) __attribute__((always_inline)) {
         half2 h0, h1, h2, h3;
-        if constexpr (UNPACK_BITREV) {
-            const uint r = metal::reverse_bits(t);
-            h0 = as_type<half2>((t << 8u) & 0x8E008E00u);
-            h1 = as_type<half2>((r << 8u) & 0x8E008E00u);
-            h2 = as_type<half2>(t & 0x8E008E00u);
-            h3 = as_type<half2>(r & 0x8E008E00u);
-        } else if constexpr (UNPACK_12OP) {
+        if constexpr (UNPACK_12OP) {
             const uint u = ((t << 1u) & 0x1E1E1E1Eu) + 0x70707070u;
             const uint v = ((t >> 3u) & 0x1E1E1E1Eu) + 0x70707070u;
             h0 = as_type<half2>((u & 0x008E008Eu) << 8u);
@@ -3373,15 +3162,15 @@ inline void dec_w_bitf8_narrow(half4 hs, uint p0, uint p1, ushort b, thread WCT&
     pair(p1, s23, b + 8u);
 }
 
-template <bool REGISTER_UNPACK, bool UNPACK_12OP = false, bool NARROW_MUL = false, bool UNPACK_BITREV = false, typename WCT>
+template <bool REGISTER_UNPACK, bool UNPACK_12OP = false, bool NARROW_MUL = false, typename WCT>
 __attribute__((always_inline))
 inline void gather_weights(uint2 scale_raw, uint p0, uint p1, ushort offset,
                            threadgroup const vec<bfloat, 2>* lut, thread WCT& dest) {
     if constexpr (REGISTER_UNPACK) {
         if constexpr (NARROW_MUL) {
-            dec_w_bitf8_narrow<UNPACK_12OP, UNPACK_BITREV>(as_type<half4>(scale_raw), p0, p1, offset, dest);
+            dec_w_bitf8_narrow<UNPACK_12OP>(as_type<half4>(scale_raw), p0, p1, offset, dest);
         } else {
-            dec_w_bitf8<UNPACK_12OP, UNPACK_BITREV>(float4(as_type<vec<bfloat, 4>>(scale_raw)) * 16384.0f, p0, p1, offset, dest);
+            dec_w_bitf8<UNPACK_12OP>(float4(as_type<vec<bfloat, 4>>(scale_raw)) * 16384.0f, p0, p1, offset, dest);
         }
     } else {
         dec_w_bf_sc(as_type<vec<bfloat, 4>>(scale_raw), p0, p1, offset, lut, dest);
@@ -3547,11 +3336,8 @@ for (uint r = 0u; r < 6u; ++r) {
     uint ww[8];
     for (uint ki = 0u; ki < 4u; ++ki) {
         const ulong c = ulong((ch * 6u + r) * 64u + ki * 16u + k_base) >> 2u;
-        uint w0v = uint(sw[(er0 + rows[0]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[1]) * (K >> 2u) + c]) << 16u);
-        uint w1v = uint(sw[(er0 + rows[2]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[3]) * (K >> 2u) + c]) << 16u);
-        if constexpr (BITREV) { w0v = rnaxp::pack_bitrev_u32(w0v); w1v = rnaxp::pack_bitrev_u32(w1v); }
-        ww[ki * 2u + 0u] = w0v;
-        ww[ki * 2u + 1u] = w1v;
+        ww[ki * 2u + 0u] = uint(sw[(er0 + rows[0]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[1]) * (K >> 2u) + c]) << 16u);
+        ww[ki * 2u + 1u] = uint(sw[(er0 + rows[2]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[3]) * (K >> 2u) + c]) << 16u);
     }
     const ulong wb = ch_off + 32ul + ulong(r) * 64ul;
     d4[wb + lane * 2u + 0u] = uint4(ww[0], ww[1], ww[2], ww[3]);
@@ -3594,9 +3380,8 @@ for (uint r = 0u; r < 6u; ++r) {
     const uint ww[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
     for (uint ki = 0u; ki < 4u; ++ki) {
         const ulong c = ulong(kt * 64u + ki * 16u + k_base) >> 2u;
-        uint e0 = uint(sw[(er0 + rows[0]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[1]) * (K >> 2u) + c]) << 16u);
-        uint e1 = uint(sw[(er0 + rows[2]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[3]) * (K >> 2u) + c]) << 16u);
-        if constexpr (BITREV) { e0 = rnaxp::pack_bitrev_u32(e0); e1 = rnaxp::pack_bitrev_u32(e1); }
+        const uint e0 = uint(sw[(er0 + rows[0]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[1]) * (K >> 2u) + c]) << 16u);
+        const uint e1 = uint(sw[(er0 + rows[2]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[3]) * (K >> 2u) + c]) << 16u);
         if (ww[ki * 2u + 0u] != e0 || ww[ki * 2u + 1u] != e1) ++err;
     }
 }
@@ -3750,11 +3535,8 @@ for (uint r = 0u; r < 6u; ++r) {
     uint ww[8];
     for (uint ki = 0u; ki < 4u; ++ki) {
         const ulong c = ulong((ch * 6u + r) * 64u + ki * 16u + k_base) >> 2u;
-        uint w0v = uint(sw[(er0 + rows[0]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[1]) * (K >> 2u) + c]) << 16u);
-        uint w1v = uint(sw[(er0 + rows[2]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[3]) * (K >> 2u) + c]) << 16u);
-        if constexpr (BITREV) { w0v = rnaxp::pack_bitrev_u32(w0v); w1v = rnaxp::pack_bitrev_u32(w1v); }
-        ww[ki * 2u + 0u] = w0v;
-        ww[ki * 2u + 1u] = w1v;
+        ww[ki * 2u + 0u] = uint(sw[(er0 + rows[0]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[1]) * (K >> 2u) + c]) << 16u);
+        ww[ki * 2u + 1u] = uint(sw[(er0 + rows[2]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[3]) * (K >> 2u) + c]) << 16u);
     }
     const ulong wb = ch_off + 32ul + ulong(r) * 64ul;
     d4[wb + lane * 2u + 0u] = uint4(ww[0], ww[1], ww[2], ww[3]);
@@ -3803,9 +3585,8 @@ for (uint r = 0u; r < 6u; ++r) {
     const uint ww[8] = { w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w };
     for (uint ki = 0u; ki < 4u; ++ki) {
         const ulong c = ulong(kt * 64u + ki * 16u + k_base) >> 2u;
-        uint e0 = uint(sw[(er0 + rows[0]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[1]) * (K >> 2u) + c]) << 16u);
-        uint e1 = uint(sw[(er0 + rows[2]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[3]) * (K >> 2u) + c]) << 16u);
-        if constexpr (BITREV) { e0 = rnaxp::pack_bitrev_u32(e0); e1 = rnaxp::pack_bitrev_u32(e1); }
+        const uint e0 = uint(sw[(er0 + rows[0]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[1]) * (K >> 2u) + c]) << 16u);
+        const uint e1 = uint(sw[(er0 + rows[2]) * (K >> 2u) + c]) | (uint(sw[(er0 + rows[3]) * (K >> 2u) + c]) << 16u);
         if (ww[ki * 2u + 0u] != e0 || ww[ki * 2u + 1u] != e1) ++err;
     }
 }
@@ -3818,15 +3599,7 @@ if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory
         inputNames: ["x", "tiles", "order", "chunks", "raw_s", "gs", "caps", "sc_lut"],
         outputNames: ["out"],
         source: #"""
-int item0 = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
-uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
-if constexpr (BAND_16) {
-    const uint start = threadgroup_position_in_grid.y & ~15u;
-    const uint width = min(16u, threadgroups_per_grid.y - start);
-    const uint index = (threadgroup_position_in_grid.y - start) * threadgroups_per_grid.x + threadgroup_position_in_grid.x;
-    item0 = int(start + index % width);
-    xblk = index / width;
-}
+const int item0 = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
 if constexpr (COMPACT_GRID) {
     if (tiles[item0 * 4] < 0) return;
 } else {
@@ -3853,7 +3626,7 @@ const int4 tmeta = *reinterpret_cast<const device int4*>(tiles + item * 4);
 const int expert = tmeta.x;
 if (expert < 0) break;
 const uint start = uint(tmeta.y), cnt = uint(tmeta.z), flag = uint(tmeta.w);
-
+const uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 uint nt = 0u, m_off = 0u, m_rem = 0u;
 if (cnt > 0u && rnax::assign_tile<LMODE, SGN, N, INTERLEAVE_FLAG>(cnt, flag, simdgroup_index_in_threadgroup, xblk, nt, m_off, m_rem)) {
 const uint lane = thread_index_in_simdgroup;
@@ -4005,19 +3778,19 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     const uint4 w0_use = (TIGHT == 0) ? w0 : w0_cur;
                     if constexpr (GATHER_BK == 32) {
                         rnax::load_act_bk32<M0>(aCT, x + kt * 64u, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 16u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     } else if constexpr (DUAL16) {
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao0, ao1, 0u, 0u);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao0, ao1, 0u, 0u);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao2, ao3, 0u, 0u);
@@ -4025,10 +3798,10 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         }
                     } else {
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 0u,  ao0, ao1, ao2, ao3);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 16u, ao0, ao1, ao2, ao3);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     }
                     if constexpr (TIGHT >= 1) {
@@ -4047,19 +3820,19 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     const uint2 s23b = simd_shuffle_xor(s23a, 1u);
                     if constexpr (GATHER_BK == 32) {
                         rnax::load_act_bk32<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u,  tg_lut, wCT);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u,  tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     } else if constexpr (DUAL16) {
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao0, ao1, 0u, 0u);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao0, ao1, 0u, 0u);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao2, ao3, 0u, 0u);
@@ -4067,10 +3840,10 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         }
                     } else {
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 48u, ao0, ao1, ao2, ao3);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     }
                 }
@@ -4187,15 +3960,15 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     const uint2 s01b = simd_shuffle_xor(s01a, 1u);
                     const uint4 w0_use = (TIGHT == 0) ? w0 : w0_cur;
                     if constexpr (GATHER_BK == 32) {
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 16u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 16u, tg_lut, wCT);
                         auto sa0 = tX0.template slice<32, M0>(int(kt * 64u), 0);
                         op0.run(sa0, wCT, cT0);
                     } else {
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         auto sa0 = tX0.template slice<16, M0>(int(kt * 64u + 0u), 0);
                         op0.run(sa0, wCT, cT0);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         auto sa1 = tX0.template slice<16, M0>(int(kt * 64u + 16u), 0);
                         op0.run(sa1, wCT, cT0);
                     }
@@ -4214,15 +3987,15 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     }
                     const uint2 s23b = simd_shuffle_xor(s23a, 1u);
                     if constexpr (GATHER_BK == 32) {
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u,  tg_lut, wCT);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u,  tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
                         auto sa2 = tX0.template slice<32, M0>(int(kt * 64u + 32u), 0);
                         op0.run(sa2, wCT, cT0);
                     } else {
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         auto sa2 = tX0.template slice<16, M0>(int(kt * 64u + 32u), 0);
                         op0.run(sa2, wCT, cT0);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
+                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         auto sa3 = tX0.template slice<16, M0>(int(kt * 64u + 48u), 0);
                         op0.run(sa3, wCT, cT0);
                     }

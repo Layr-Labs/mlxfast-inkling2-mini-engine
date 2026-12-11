@@ -511,7 +511,6 @@ public final class Inkling2Model: Module, LLMModel {
         }
         Inkling2BytesProjection.warm(self)
         Inkling2NVFP4Scales5.warm(self)
-        Inkling2Kernels.prepareThreeRowGateUp(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections

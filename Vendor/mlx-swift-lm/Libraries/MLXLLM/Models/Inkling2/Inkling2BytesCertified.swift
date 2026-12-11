@@ -44,26 +44,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         else { return 3 }
         return max(0, min(v, 3))
     }()
-    /// SIMT Stage-1 simdgroups/TG (`DARKBLOOM_INKLING2_CERT_S1_SG=1|2|4|8`, default `4` for `USE_SIMT`; 0-ULP).
-    static let naxS1SimtSG: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_S1_SG"],
-            let v = Int(raw), v == 1 || v == 2 || v == 4 || v == 8
-        else { return 4 }
-        return v
-    }()
-    /// Coalesced 32-lane Stage-1 epilogue (`DARKBLOOM_INKLING2_CERT_S1_COAL=0|1`, default `1` for `USE_SIMT`; 0-ULP).
-    /// Loads `rowScale`/`rnorm4` once per row across all 32 lanes and writes contiguous 64 B `hi4` lines.
-    static let naxS1CoalEpi: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_S1_COAL"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    /// Draft-seeded `rowCand1` overflow threshold (`DARKBLOOM_INKLING2_CERT_RC1_CAP`, default `512`, `0...512`; 0-ULP).
-    static let naxRc1Cap: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_RC1_CAP"],
-            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 512).contains(v)
-        else { return 512 }
-        return v
-    }()
     /// Draft-seeded NAX H256+4D-SignSym LM head mode (`DARKBLOOM_INKLING2_DRAFT_SEED_NAX=0|1|2`, default `2`):
     /// `0` = unseeded baseline, `1` = draft-seeded exact (no L2R abort), `2` = draft-seeded + exact L2R abort.
     static let draftSeedNaxMode: Int = {
@@ -1846,14 +1826,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_Q3_LOWREG"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
-    /// Simdgroups per TG for `dsparkBaseQ3GemvKernel` (`DARKBLOOM_INKLING2_DSPARK_Q3_BM=1|2|4|8`, default `2`; 0-ULP).
-    /// `BM=2` eliminates `BM=8` register-pressure occupancy collapse (`102 -> 261 GB/s`, `diffs=0`).
-    private static let dsparkQ3BM: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_Q3_BM"],
-            let v = Int(raw), v == 1 || v == 2 || v == 4 || v == 8
-        else { return 2 }
-        return v
-    }()
     private static let certifiedLm16P2: Bool = {
         let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_LM16_P2"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
@@ -1984,23 +1956,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
         if (lane == 0u) {
             const float4 rsc = ((const device float4*)rowScale3)[blk];
-            if (base + 3u < uint(N)) {
+            #pragma unroll
+            for (int t = 0; t < 4; t++) if (base + uint(t) < uint(N)) {
+                const float s = rsc[t];
                 #pragma unroll
-                for (int r = 0; r < R_CONST; r++) {
-                    ushort4 v(
-                        as_type<ushort>(static_cast<bfloat16_t>(acc[0][r] * rsc.x)),
-                        as_type<ushort>(static_cast<bfloat16_t>(acc[1][r] * rsc.y)),
-                        as_type<ushort>(static_cast<bfloat16_t>(acc[2][r] * rsc.z)),
-                        as_type<ushort>(static_cast<bfloat16_t>(acc[3][r] * rsc.w)));
-                    *((device ushort4*)(out + size_t(r) * N + base)) = v;
-                }
-            } else {
-                #pragma unroll
-                for (int t = 0; t < 4; t++) if (base + uint(t) < uint(N)) {
-                    const float s = rsc[t];
-                    #pragma unroll
-                    for (int r = 0; r < R_CONST; r++) out[size_t(r) * N + base + uint(t)] = static_cast<bfloat16_t>(acc[t][r] * s);
-                }
+                for (int r = 0; r < R_CONST; r++) out[size_t(r) * N + base + uint(t)] = static_cast<bfloat16_t>(acc[t][r] * s);
             }
         }
         """, header: certifiedHeader)
@@ -3100,7 +3060,7 @@ TGB; return tgM[0];
 }
 IA ushort ink2_nax_s1_row(uint ri, uint r, float dotVal, float xS, float wb, float xN, float xf, float4 xq,
 bool hs, uint st, uint mh, const device half* rowScale, const device half4* rn4,
-device uint* meta, device uint* rowCand1, thread uint& bl, thread ulong& bp, uint rc1Cap = 512u) {
+device uint* meta, device uint* rowCand1, thread uint& bl, thread ulong& bp) {
 float rsc=float(rowScale[ri]), ai=fma(dotVal*xS,rsc,wb); half4 rn=rn4[ri];
 float err=(isfinite(xN)&&!any(isnan(rn))&&!any(isinf(rn)))?fma(xf,rsc,dot(float4(rn),xq)):INFINITY;
 uint lb,hb; ink2_bound_bits(ai,err,isfinite(err)?1.0f:INFINITY,lb,hb);
@@ -3108,7 +3068,7 @@ uint lo=ink2_bf16_to_ord(lb), ho=ink2_bf16_to_ord(hb); bl=max(bl,lo);
 uint oa=ink2_float_to_ord(ai); if (oa!=0u) bp=max(bp,(ulong(oa)<<32)|ulong(ri));
 if (hs&&ri!=st&&ho>=mh&&atomic_load_explicit(A32(meta+40u+r),MOR)==0u) {
 uint sl=atomic_fetch_add_explicit(A32(meta+32u+r),1u,MOR);
-if (sl<rc1Cap) rowCand1[r*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+r),1u,MOR);
+if (sl<512u) rowCand1[r*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+r),1u,MOR);
 }
 return ushort(ho);
 }
@@ -3298,7 +3258,7 @@ uint mh=ink2_nax_minhb(tgTau[0],upper,tgMin,tid,sg,lane); if (tid==0u) meta[8u+r
 const uint blk=threadgroup_position_in_grid.x, sgid=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
 const int R_raw=int(meta[64u]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
 constexpr uint nblk=uint(K)>>6u, vPad32=(uint(N)+31u)&~31u, totalN32=vPad32>>5u, nStride=(uint(N)+3u)&~3u;
-const uint n32=blk*uint(SG)+sgid, row0=n32*32u;
+const uint n32=blk*8u+sgid, row0=n32*32u;
 const device half4* rn4=(const device half4*)rnorm4;
 if constexpr (USE_SIMT) {
   const uint wNb=((lane>>1u)&3u)|((lane>>2u)&4u), k0=(lane&1u)|((lane>>2u)&2u);
@@ -3313,59 +3273,24 @@ if constexpr (USE_SIMT) {
     else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
   }
-  threadgroup uint tgLb[SG][RC]; threadgroup ulong tgBp[SG][RC];
-  if constexpr (COAL_EPI) {
-    const uint myT=lane>>3u, myW=lane&7u, ri=row0+lane;
-    const ushort srcLane=ushort(((myW&3u)<<1u)|((myW&4u)<<2u));
-    const bool validRow=(n32<totalN32)&&(ri<uint(N));
-    const float rsc=validRow?float(rowScale[ri]):0.0f;
-    const half4 rn=validRow?rn4[ri]:half4(0.0h);
-    const bool rnOk=!any(isnan(rn))&&!any(isinf(rn));
-    const float4 rnf=float4(rn);
-    for (int r=0;r<RC;++r) {
-      uint bl=0u; ulong bp=0ull;
-      const float d0=simd_shuffle(acc[0][r],srcLane), d1=simd_shuffle(acc[1][r],srcLane);
-      const float d2=simd_shuffle(acc[2][r],srcLane), d3=simd_shuffle(acc[3][r],srcLane);
-      if (validRow && (!HAS_LIVE_ROWS||r<lr)) {
-        const float dotVal=(myT==0u)?d0:((myT==1u)?d1:((myT==2u)?d2:d3));
-        float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
-        float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
-        bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u);
-        uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
-        float ai=fma(dotVal*xS,rsc,wb);
-        float err=(isfinite(xN)&&rnOk)?fma(xf,rsc,dot(rnf,xq)):INFINITY;
-        uint lb,hb; ink2_bound_bits(ai,err,isfinite(err)?1.0f:INFINITY,lb,hb);
-        uint lo=ink2_bf16_to_ord(lb), ho=ink2_bf16_to_ord(hb); bl=lo;
-        uint oa=ink2_float_to_ord(ai); if (oa!=0u) bp=(ulong(oa)<<32)|ulong(ri);
-        if (hs&&ri!=st&&ho>=mh&&atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u) {
-          uint sl=atomic_fetch_add_explicit(A32(meta+32u+uint(r)),1u,MOR);
-          if (sl<uint(RC1_CAP)) rowCand1[uint(r)*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+uint(r)),1u,MOR);
-        }
-        hi4[size_t(r)*nStride+ri]=ushort(ho);
-      }
-      bl=simd_max(bl);
-      for (ushort d=16u;d>0u;d>>=1u) bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),d)));
-      if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
+  threadgroup uint tgLb[8][RC]; threadgroup ulong tgBp[8][RC];
+  for (int r=0;r<RC;++r) {
+    uint bl=0u; ulong bp=0ull;
+    if (n32<totalN32 && (!HAS_LIVE_ROWS||r<lr) && (lane&9u)==0u) {
+      float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
+      float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
+      bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u); uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
+      device ushort* hiR=hi4+size_t(r)*nStride;
+      for (uint t=0u;t<4u;++t) { uint ri=row0+wNb+t*8u; if (ri<uint(N)) hiR[ri]=ink2_nax_s1_row(ri,uint(r),acc[t][r],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bl,bp); }
     }
-  } else {
-    for (int r=0;r<RC;++r) {
-      uint bl=0u; ulong bp=0ull;
-      if (n32<totalN32 && (!HAS_LIVE_ROWS||r<lr) && (lane&9u)==0u) {
-        float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
-        float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
-        bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u); uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
-        device ushort* hiR=hi4+size_t(r)*nStride;
-        for (uint t=0u;t<4u;++t) { uint ri=row0+wNb+t*8u; if (ri<uint(N)) hiR[ri]=ink2_nax_s1_row(ri,uint(r),acc[t][r],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bl,bp,uint(RC1_CAP)); }
-      }
-      bl=max(bl,SXX(bl,2u)); bl=max(bl,SXX(bl,4u)); bl=max(bl,SXX(bl,16u));
-      bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),2u))); bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),4u))); bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),16u)));
-      if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
-    }
+    bl=max(bl,SXX(bl,2u)); bl=max(bl,SXX(bl,4u)); bl=max(bl,SXX(bl,16u));
+    bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),2u))); bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),4u))); bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),16u)));
+    if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
   }
   TGB;
   if (sgid==0u && int(lane)<lr) {
     uint ml=tgLb[0][lane]; ulong bp=tgBp[0][lane];
-    for (int s=1;s<SG;++s) { ml=max(ml,tgLb[s][lane]); bp=max(bp,tgBp[s][lane]); }
+    for (int s=1;s<8;++s) { ml=max(ml,tgLb[s][lane]); bp=max(bp,tgBp[s][lane]); }
     ink2_nax_s1_commit(ml,bp,lane,lower,meta);
   }
 } else {
@@ -3396,7 +3321,7 @@ if constexpr (USE_SIMT) {
       device ushort* hiR=hi4+size_t(myM)*nStride;
       auto emit4=[&](uint nOff, ushort cOff) {
         uint rB=row0+nOff; ushort hp[4];
-        for (ushort j=0u;j<4u;++j) { uint ri=rB+j; hp[j]=(ri<uint(N))?ink2_nax_s1_row(ri,myM,cT[cOff+j],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bestLb,bestPair,uint(RC1_CAP)):0u; }
+        for (ushort j=0u;j<4u;++j) { uint ri=rB+j; hp[j]=(ri<uint(N))?ink2_nax_s1_row(ri,myM,cT[cOff+j],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bestLb,bestPair):0u; }
         if (rB+3u<uint(N)) *((device ushort4*)(hiR+rB))=ushort4(hp[0],hp[1],hp[2],hp[3]);
         else for (uint j=0u;j<4u&&rB+j<uint(N);++j) hiR[rB+j]=hp[j];
       };
@@ -3939,22 +3864,13 @@ for (int c=int(tid);c<lr;c+=NT) {
                 outputShapes: [[8, columns], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
         }([hidden, weight, wBar, softcapTable, upperEnvelope, draftsIn, lrIn, sibIn])
         let xHalf = prep[0], xMeta = prep[1], meta = prep[2]
-        let vPad32 = (rows + 31) & ~31, hi4Stride = (rows + 3) & ~3
-        let s1SG = useSimt ? Self.naxS1SimtSG : 8
-        let coalEpi = useSimt && Self.naxS1CoalEpi
-        let rc1Cap = Self.naxRc1Cap
-        let numBlks = (vPad32 + s1SG * 32 - 1) / (s1SG * 32)
+        let vPad32 = (rows + 31) & ~31, hi4Stride = (rows + 3) & ~3, numBlks = (vPad32 + 255) / 256
         let s1 = Self.launchCache.launch(
-            LaunchKey(
-                kind: 21, a: r, b: columns, c: rows,
-                d: (rc1Cap << 8) | (s1SG << 3) | (coalEpi ? 4 : 0) | (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
+            LaunchKey(kind: 21, a: r, b: columns, c: rows, d: (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
         ) {
             Self.nax4dStage1Kernel.prepare(
-                template: [
-                    ("K", columns), ("N", rows), ("USE_SIMT", useSimt), ("RC", rc),
-                    ("HAS_LIVE_ROWS", hasLR), ("SG", s1SG), ("COAL_EPI", coalEpi), ("RC1_CAP", rc1Cap),
-                ],
-                grid: (numBlks * s1SG * 32, 1, 1), threadGroup: (s1SG * 32, 1, 1),
+                template: [("K", columns), ("N", rows), ("USE_SIMT", useSimt), ("RC", rc), ("HAS_LIVE_ROWS", hasLR)],
+                grid: (numBlks * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[r, hi4Stride], [8, 512]], outputDTypes: [.uint16, .uint32])
         }([pack4d, rowSc, rn4, xHalf, xMeta, lowerEnvelope, lrIn, meta])
         let hi4 = s1[0], rowCand1 = s1[1]
@@ -4852,7 +4768,7 @@ for (int c=int(tid);c<lr;c+=NT) {
     func dsparkShortlistQ3Logits(_ inputRows: MLXArray, weights q3: ShortlistQ3) -> MLXArray {
         let v = inputRows.dim(0), outCols = q3.list.dim(0)
         let blks = (outCols + 3) / 4, p2 = Self.dsparkQ3P2Lut
-        let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
+        let bm = 8, groups = (blks + bm - 1) / bm, threads = 32 * bm
         let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
         return Self.launchCache.launch(
             LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))

@@ -425,7 +425,7 @@ extension EngineLoopV2 {
                         0 ..< 1, hiddenColumn ..< (hiddenColumn + 1), 0...]
                     let nextRemaining = rec.request.maxTokens - (rec.generatedTokenCount + confirmed)
                     var speculationConfirmed = false
-                    if !verify.skippedDrafter || Self.mtpLookupSpecEnabled,
+                    if !verify.skippedDrafter,
                         let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
                         let state = metadata.assistantState
                     {
@@ -505,7 +505,7 @@ extension EngineLoopV2 {
                         }
                     }
                     if siblingBranch2 && confirmed == 2 {
-                        PagedSequenceKV.promoteSiblingBranch2(rows: metadata.storageRows)
+                        for sequence in metadata.storageRows { sequence.promoteSiblingBranch2() }
                     } else if rejected > 0 {
                         for sequence in metadata.storageRows { sequence.rollback(rejected) }
                     }
@@ -1117,7 +1117,7 @@ extension EngineLoopV2 {
                 }
             }
             if outcome.siblingBranch2 && confirmed == 2 {
-                PagedSequenceKV.promoteSiblingBranch2(rows: metadata.storageRows)
+                for sequence in metadata.storageRows { sequence.promoteSiblingBranch2() }
                 anyRejected = true
             } else if rejected > 0 {
                 for sequence in metadata.storageRows { sequence.rollback(rejected) }
@@ -1362,7 +1362,7 @@ extension EngineLoopV2 {
         _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver
     ) {
         guard Self.mtpPostVerifySpeculationEnabled,
-            !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled) || Self.mtpLookupSpecEnabled,
+            !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled),
             nativeShutdownState == nil,
             verify.rows.count == 1,
             verify.k > 0,
@@ -1378,17 +1378,13 @@ extension EngineLoopV2 {
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
         let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
         guard nextDraftDepth > 0 else { return }
-        let roots = CBv2MTPLookupSpeculation.$exactAfterLookup.withValue(
-            verify.skippedDrafter && Self.mtpLookupSpecMode == 2
-        ) {
-            speculator.speculateNextRound(
-                targetTokens: targetTokens,
-                targetHidden: verify.lastHidden,
-                draftTokens: draftTokens,
-                depth: k,
-                draftDepth: nextDraftDepth,
-                requestState: state)
-        }
+        let roots = speculator.speculateNextRound(
+            targetTokens: targetTokens,
+            targetHidden: verify.lastHidden,
+            draftTokens: draftTokens,
+            depth: k,
+            draftDepth: nextDraftDepth,
+            requestState: state)
         guard !roots.isEmpty else { return }
         do {
             try withSpeculativeCommandBuffers {

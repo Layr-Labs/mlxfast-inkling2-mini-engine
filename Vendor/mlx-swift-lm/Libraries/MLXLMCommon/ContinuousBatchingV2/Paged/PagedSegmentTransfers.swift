@@ -217,38 +217,6 @@ enum PagedSegmentTransfers {
         }
     }
 
-    /// `gatherCombined` over an arbitrary list of pool slots (`page * S + slot`):
-    /// output `[2, 1, H, slots.count, D]`, token `i` read from `slots[i]`.
-    static func gatherSlots(group: PagedKVGroup, slots: [Int32]) -> MLXArray {
-        precondition(!group.key.isAsymmetric && group.key.quantization == nil && !slots.isEmpty)
-        let h = group.key.kvHeads
-        let d = group.key.headDim
-        let output = MLXArray.zeros([2, 1, h, slots.count, d], dtype: group.dtype)
-        var fence = group.writeFence
-        let rVec = (v2Enabled && d % 4 == 0) ? 4 : 1
-        let rdx = d / rVec
-        let rtx = min(256, rdx)
-        let rty = min(h, max(1, 256 / rtx))
-        for (segment, triples) in buckets(group: group, slots: slots) {
-            fence =
-                kernel(reading: true, dtype: group.dtype)(
-                    [segment.storage, records(triples), output, fence],
-                    template: [
-                        ("T", group.dtype), ("H", h), ("D", d),
-                        ("S", group.pageSize), ("VBASE", segment.valueOffset), ("V", rVec),
-                    ],
-                    grid: (rdx, h, triples.count / 3),
-                    threadGroup: (rtx, rty, 1),
-                    outputShapes: [[1]], outputDTypes: [.int32])[0]
-        }
-        fence =
-            completionKernel(
-                [fence], grid: (1, 1, 1), threadGroup: (1, 1, 1),
-                outputShapes: [[1]], outputDTypes: [.int32])[0]
-        group.writeFence = fence
-        return depends(input: output, dependencies: [fence])
-    }
-
     static func gather(group: PagedKVGroup, pages: [Int32], firstSlot: Int, count: Int)
         -> (keys: MLXArray, values: MLXArray)
     {
