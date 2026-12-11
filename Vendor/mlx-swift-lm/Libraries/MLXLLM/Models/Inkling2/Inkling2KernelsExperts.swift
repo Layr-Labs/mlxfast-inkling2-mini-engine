@@ -4036,6 +4036,12 @@ inline void ink2e_mxp6_dot_r1(
     /// `2` concurrent TGs/core and `1,152` TGs with zero-divergence `simd_max(pairs)` pairing).
     static let fusedDownPostDT16Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DT16"] != "0"
+    /// `DARKBLOOM_INKLING2_FUSED_DOWN_DT8=0` restores `Halb-Kachel`'s `DT=16, PT=2`. Default ON
+    /// (Viertel ohni Diät): where `Halb-Kachel` applies, `DT=8, PT=1` (`TG=192`, one output per group,
+    /// four work items per simdgroup). Same kernel body: each output is still reduced by the same eight
+    /// lanes in the same order, so the bits are the same.
+    static let fusedDownPostDT8Enabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DT8"] != "0"
     /// `DARKBLOOM_INKLING2_PARTAIL_SHUF=0` disables reusing each live row's rounded `h3` MoE combine
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
@@ -4975,8 +4981,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 {
                     let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
-                    let fusedDT = useDT16 ? 16 : downThreads
-                    let fusedPT = useDT16 ? 2 : downPerTile
+                    let useDT8 = useDT16 && fusedDownPostDT8Enabled
+                    let fusedDT = useDT8 ? 8 : (useDT16 ? 16 : downThreads)
+                    let fusedPT = useDT8 ? 1 : (useDT16 ? 2 : downPerTile)
                     let fPf = fusedDownSc5PFOverride ?? (useDT16 ? 1 : 0)
                     let fOpt = fusedDownSc5Opt
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
@@ -4988,7 +4995,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
                             + 80_000 * (parTailShuf ? 1 : 0)
-                            + 160_000 * (useDT16 ? 1 : 0))
+                            + 160_000 * (useDT16 ? 1 : 0) + 320_000 * (useDT8 ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
