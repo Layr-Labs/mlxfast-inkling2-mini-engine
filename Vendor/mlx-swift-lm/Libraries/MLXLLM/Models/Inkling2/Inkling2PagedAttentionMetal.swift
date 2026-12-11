@@ -2875,13 +2875,15 @@ enum Inkling2PagedAttentionMetal {
             int pairs = (i1 - i0 + 1) * GQA;
             bool has_second = (QPT > 1) && (i1 > i0);
             const int maxp = tables_shape[1];
+            const device int32_t* info = rowinfo + b * 8;
+            const int qstart = info[0], base = info[1], tlen = info[2], window = info[3];
+            const float sc_l2e = as_type<float>(info[4]);
+            // The fence write after the rowinfo loads: SG0 of TG (0,0,0) no longer waits on the wfence load
+            // before it issues them (same thread, same value).
             if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0
                 && thread_position_in_grid.z == 0) {
                 fence[0] = wfence[0] + 1;
             }
-            const device int32_t* info = rowinfo + b * 8;
-            const int qstart = info[0], base = info[1], tlen = info[2], window = info[3];
-            const float sc_l2e = as_type<float>(info[4]);
             const device int32_t* table = tables + (size_t)b * maxp;
             const int live_cap = LIVE_CAP_EXPR;
             const bool sib = (L == 3) && (info[7] != 0);
