@@ -62,11 +62,13 @@ public enum Inkling2PagedAttention {
     public static var fusedAttnPrepActive: Bool { fusedAttnPrepOverride ?? fusedAttnPrepEnabled }
 
     /// Coalesced `uint4` K/Q in-warp transpose for `fused8Body`/`fused8PrepBody`/`split8Core`
-    /// (`DARKBLOOM_INKLING2_FUSED8_U4_OPT`, default `1` = K/Q `uint4` ON; set `0` for A/B).
+    /// (`DARKBLOOM_INKLING2_FUSED8_U4_OPT`, default `3`: bit 0 = K/Q `uint4` ON for the full key pages;
+    /// bit 1 = the page holding `qstart` in the same `uint4` form in the fused-prep attention; `1` = the
+    /// record's behaviour, `0` for A/B).
     nonisolated(unsafe) public static var fused8U4Opt: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED8_U4_OPT"],
             let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-        else { return 1 }
+        else { return 3 }
         return v
     }()
 
@@ -968,7 +970,7 @@ public enum Inkling2PagedAttention {
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
-            write: write, psub: 8, rowLimited: rowLimited, u4Opt: Self.fused8U4Opt & 1, prep: prepVar)
+            write: write, psub: 8, rowLimited: rowLimited, u4Opt: Self.fused8U4Opt & 3, prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
