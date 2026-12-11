@@ -1534,18 +1534,16 @@ const uint tid = thread_index_in_threadgroup;
 const uint gid = thread_position_in_grid.x;
 const uint stride = threads_per_grid.x;
 const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
-threadgroup uint tg_eid[32];
 threadgroup uint tg_uniq[33];
 if (tid < 32u) {
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
     const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
-    tg_eid[tid] = my_eid;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
     uint my_key = 0u;
-    if (tid < activeLen) {
+    {
         uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
         for (uint j = 0u; j < activeLen; j++) {
-            if (tg_eid[j] == my_eid) {
+            const uint ej = simd_shuffle(my_eid, ushort(j));
+            if (tid < activeLen && ej == my_eid) {
                 const uint jr = j >> 3u, jk = j & 7u;
                 rmask |= (1u << jr);
                 if (jk < best_k) best_k = jk;
@@ -1553,11 +1551,13 @@ if (tid < 32u) {
                 if (first_j == 32u) { first_j = j; first_r = jr; }
             }
         }
+        if (tid < activeLen) {
         if (first_j == tid) {
             const uint sup = uint(popcount(rmask));
             const uint score = (sup << 16u) | ((7u - best_k) << 8u)
                 | (min(rbonus, 31u) << 3u) | (3u - first_r);
             my_key = (score << 5u) | (31u - tid);
+        }
         }
     }
     uint count = 0u;
@@ -2302,7 +2302,7 @@ public enum Inkling2BytesProjection {
     }()
 
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_QKV_MB`: MB of QKV `packedPreTile` to pre-load into SLC
-    /// concurrently with the immediately preceding low-occupancy norm/scale kernel (default `4`
+    /// concurrently with the immediately preceding low-occupancy norm/scale kernel (default `3`
     /// when `DARKBLOOM_INKLING2_D7_5 != 0`, else `0`; 0-ULP).
     static let slcTouchQkvMB: Int = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_QKV_MB"]?
@@ -2311,7 +2311,7 @@ public enum Inkling2BytesProjection {
         {
             return max(0, min(v, 32))
         }
-        return Inkling2PrefillOpt.d75Enabled ? 4 : 0
+        return Inkling2PrefillOpt.d75Enabled ? 3 : 0
     }()
 
     /// Tile-interleaved NR=2 Pre-Add `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_PRE`, default ON; 0 = NR=3 strided).
@@ -2327,7 +2327,7 @@ public enum Inkling2BytesProjection {
         ProcessInfo.processInfo.environment["INK2_OPROJ_PREPACK"] != "0"
 
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB`: MB of `oProj` `packedPreTile` to pre-load into SLC
-    /// concurrently with `attendFusedPrep` (default `4` when `oProjPreEnabled && slcTouchQkvMB > 0`, else `0`; 0-ULP).
+    /// concurrently with `attendFusedPrep` (default `5` when `oProjPreEnabled && slcTouchQkvMB > 0`, else `0`; 0-ULP).
     static let slcTouchOProjMB: Int = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2335,7 +2335,7 @@ public enum Inkling2BytesProjection {
         {
             return max(0, min(v, 16))
         }
-        return (oProjPreEnabled && slcTouchQkvMB > 0) ? 4 : 0
+        return (oProjPreEnabled && slcTouchQkvMB > 0) ? 5 : 0
     }()
 
     /// Master toggle for D7-6 decode optimizations (`DARKBLOOM_INKLING2_D7_6`, default ON; `"0"` reverts
