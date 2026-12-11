@@ -252,6 +252,12 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     let ws0 = model.markovStep(state: wf, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...], zeroState: true)
                     let ws = model.markovStep(state: ws0.state, previous: MLXArray([Int32(0)]), context: wc[0..., 0, 0...])
                     var warmStep: [MLXArray] = [wi.h, wi.residual, wc, wc3, wc4, ws0.state, ws0.latent, ws.state, ws.latent]
+                    // TERMINAL plans (`draftBlock` / `finishDraft`): JIT the dead-tail variants up front.
+                    for wk in [1, 2, 3, 4] {
+                        warmStep.append(model.markovContext(
+                            rows: MLXArray.zeros([1, wk, c.hiddenSize], dtype: .bfloat16), markovFeatures: wf,
+                            terminal: true))
+                    }
                     if Inkling2RowSkip.enabled && Inkling2RowSkip.gateDeadSteps, let rowSkipParameters {
                         for gs in [1, 2, 3] {
                             let wsg = model.markovStep(
@@ -1082,10 +1088,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             batch == 1
             ? hidden[0].reshaped(1, c.featureWidth)
             : concatenated(hidden, axis: 0).reshaped(batch, c.featureWidth)
+        // Every chain below (coupled selection, `compiledChain`, row-skip/greedy loop) discards
+        // its Markov state after the last step, whose context row only feeds the latent bank,
+        // so the plan's last row is TERMINAL. `needNextState` gating is unchanged.
         let plan = model.markovPlan(
             rows: maskRows,
             markovFeatures: model.markovFeatures(hiddenFlat),
-            head: head)
+            head: head, terminal: Inkling2DSparkModel.terminalContextEnabled)
         if Self.pipelinedSubmission {
             // The engine's round submission joins these; nothing waits here.
             asyncEval(
@@ -1349,7 +1358,8 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         var nextRowCount: MLXArray?
         var nextSiblingFlag: MLXArray?
         func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
-            let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head)
+            // Last proposal's state is discarded (latent-only): TERMINAL plan.
+            let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head, terminal: Inkling2DSparkModel.terminalContextEnabled)
             var markov: MLXArray? = nil
             var previous = seed.reshaped(1)
             var proposals: [MLXArray] = []
