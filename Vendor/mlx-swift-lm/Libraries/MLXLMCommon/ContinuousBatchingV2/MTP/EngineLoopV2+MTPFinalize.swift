@@ -345,7 +345,7 @@ extension EngineLoopV2 {
         let draftCount = verify.rows.count * k
         let targetWidth = 1 + k
         let isSiblingRound =
-            verify.hasSiblingFlag && verify.rows.count == 1 && k == 2
+            verify.hasSiblingFlag && verify.rows.count == 1 && (k == 2 || k == 3)
             && host.count > draftCount + targetWidth && host[draftCount + targetWidth] != 0
 
         // Fast path for an active single-stream continuing MTP verify round:
@@ -505,7 +505,10 @@ extension EngineLoopV2 {
                         }
                     }
                     if siblingBranch2 && confirmed == 2 {
-                        for sequence in metadata.storageRows { sequence.promoteSiblingBranch2() }
+                        for sequence in metadata.storageRows {
+                            if k > 2 { sequence.rollback(k - 2) }
+                            sequence.promoteSiblingBranch2()
+                        }
                     } else if rejected > 0 {
                         for sequence in metadata.storageRows { sequence.rollback(rejected) }
                     }
@@ -1117,7 +1120,10 @@ extension EngineLoopV2 {
                 }
             }
             if outcome.siblingBranch2 && confirmed == 2 {
-                for sequence in metadata.storageRows { sequence.promoteSiblingBranch2() }
+                for sequence in metadata.storageRows {
+                    if k > 2 { sequence.rollback(k - 2) }
+                    sequence.promoteSiblingBranch2()
+                }
                 anyRejected = true
             } else if rejected > 0 {
                 for sequence in metadata.storageRows { sequence.rollback(rejected) }

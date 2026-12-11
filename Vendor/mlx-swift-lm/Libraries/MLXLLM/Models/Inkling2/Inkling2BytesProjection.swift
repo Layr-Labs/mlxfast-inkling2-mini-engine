@@ -1378,7 +1378,7 @@ if constexpr (NR == 2) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
+const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? PAIRED_ROWS : x0_shape[0];
 const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
@@ -1445,7 +1445,7 @@ if (ks < NSB) {
 threadgroup float* mine = buf + ks * 128;
 simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int countE = min(PAIRED_X ? 3 : int(x0_shape[0]), max(1, liveRows[0]));
+const int countE = min(PAIRED_X ? PAIRED_ROWS : int(x0_shape[0]), max(1, liveRows[0]));
 int tileE = int(threadgroup_position_in_grid.x), segE = 0, colE = 0;
 for (; segE < NSEG - 1; segE++) {
     const int tiles = (sizes[segE] + 15) / 16;
@@ -1808,7 +1808,7 @@ if constexpr (PAREPI) {
         const int r = tid / NC, cl = tid - r * NC;
         const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
         const int L = LC > 0 ? LC : int(lp[0]);
-        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const bool sib = (L == 3 || L == 4) && (lp[1] != 0.0f);
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
@@ -1858,7 +1858,7 @@ if constexpr (PAREPI) {
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
     const int L = LC > 0 ? LC : int(lp[0]);
-    const bool sib = (L == 3) && (lp[1] != 0.0f);
+    const bool sib = (L == 3 || L == 4) && (lp[1] != 0.0f);
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
@@ -1971,7 +1971,7 @@ if constexpr (PAREPI) {
         const int r = tid / NC, cl = tid - r * NC;
         const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
         const int L = LC > 0 ? LC : int(lp[0]);
-        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const bool sib = (L == 3 || L == 4) && (lp[1] != 0.0f);
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         const int baseAt = h * 64 + nl * 8;
@@ -2018,7 +2018,7 @@ if constexpr (PAREPI) {
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
     const int L = LC > 0 ? LC : int(lp[0]);
-    const bool sib = (L == 3) && (lp[1] != 0.0f);
+    const bool sib = (L == 3 || L == 4) && (lp[1] != 0.0f);
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
@@ -2717,7 +2717,7 @@ public enum Inkling2BytesProjection {
         var template: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
             ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-            ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs),
+            ("SHUF", shuf), ("PAIRED_X", paired), ("PAIRED_ROWS", paired ? rows : 0), ("FLAT_PAIRS", flatPairs),
         ]
         for i in 0 ..< 8 {
             template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -2735,7 +2735,7 @@ public enum Inkling2BytesProjection {
             let entry: BankEntry
             let tile: MLXArray
             let bankInputs: [MLXArray]
-            let launch, launchWithTouch: MLXFast.MLXFastKernel.Launch
+            let launch3, launch3WithTouch, launch4, launch4WithTouch: MLXFast.MLXFastKernel.Launch
 
             func matches(_ segments: [Inkling2Kernels.Segment]) -> Bool {
                 for i in 0 ..< ids.count {
@@ -2761,8 +2761,8 @@ public enum Inkling2BytesProjection {
             self.planes = planes
         }
 
-        func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
-            guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
+        func product(_ pairs: MLXArray, rows: Int = 3, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
+            guard projectionPairsEnabled, (rows == 3 || rows == 4), pairs.dtype == .bfloat16, pairs.ndim == 3,
                 pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
             else { return nil }
             let bound: Binding? = lock.withLock {
@@ -2779,15 +2779,16 @@ public enum Inkling2BytesProjection {
                     bank.preTileSK == spec.sk, bank.preTileSizes == spec.sizes,
                     let tile = bank.packedPreTile, let mask = bank.preEscMask
                 else { return nil }
-                func prepare(touch: Bool) -> MLXFast.MLXFastKernel.Launch {
+                func prepare(rows: Int, touch: Bool) -> MLXFast.MLXFastKernel.Launch {
                     preparePreProduct(
                         segments: spec.segments, sizes: spec.sizes, k: spec.k, sk: spec.sk,
-                        rows: 3, total: spec.total, bank: bank, outType: .bfloat16,
+                        rows: rows, total: spec.total, bank: bank, outType: .bfloat16,
                         shuf: true, paired: true, flatPairs: true, touch: touch)
                 }
                 let result = Binding(
                     ids: ids, entry: entry, tile: tile, bankInputs: [tile, bank.escapes, bank.rowOffsets, mask],
-                    launch: prepare(touch: false), launchWithTouch: prepare(touch: true))
+                    launch3: prepare(rows: 3, touch: false), launch3WithTouch: prepare(rows: 3, touch: true),
+                    launch4: prepare(rows: 4, touch: false), launch4WithTouch: prepare(rows: 4, touch: true))
                 binding = result
                 return result
             }
@@ -2795,9 +2796,9 @@ public enum Inkling2BytesProjection {
             var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
             if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
                 args.append(dep)
-                return bound.launchWithTouch(args)[0]
+                return (rows == 4 ? bound.launch4WithTouch : bound.launch3WithTouch)(args)[0]
             }
-            return bound.launch(args)[0]
+            return (rows == 4 ? bound.launch4 : bound.launch3)(args)[0]
         }
     }
 
@@ -2869,7 +2870,7 @@ public enum Inkling2BytesProjection {
             bank.preTileSK == sk, bank.preTileSizes == sizes,
             let preTile = bank.packedPreTile, let escMask = bank.preEscMask
         {
-            let paired = rows == 3 && projectionPairs?.shape == [inputs.count, 4, k]
+            let paired = (rows == 3 || rows == 4) && projectionPairs?.shape == [inputs.count, 4, k]
                 && projectionPairs?.dtype == .bfloat16
             let hasTouch = slcDep != nil
             let key = LaunchKey(

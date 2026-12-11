@@ -2446,7 +2446,7 @@ public final class Inkling2DSparkModel: Module {
         """, header: metalHeader)
 
     private static let specPreambleMixBody = """
-        const bool sib = (K == 2) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
+        const bool sib = (K == 2 || K == 3) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
         const bool isM = (tg >= 3u * uint(N));
         uint row;
         if (isM) {
@@ -2510,7 +2510,7 @@ public final class Inkling2DSparkModel: Module {
             const device uint4* inW4 = (const device uint4*)inputNormW;
             float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f); float ss = 0.0f;
             if (pos == 0u) {
-                const bool sib = (K == 2) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
+                const bool sib = (K == 2 || K == 3) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
                 int col = 0;
                 if (sib) {
                     if (drafts[0] == targets[0]) col = 1;
@@ -3359,10 +3359,15 @@ public final class Inkling2DSparkModel: Module {
                     const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
                     const int sibTok = sibIn[0];
                     const float sibP2 = as_type<float>(sibIn[1]);
-                    if (STEP == 1 && APPEND_PREV == 1 && previousRowCount[b] >= 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= max(sibMinP, sibUpT)) {
-                        token[2u * b] = prev0[b];
-                        token[2u * b + 1u] = sibTok;
-                        probability[b] = prevP;
+                    if (STEP == 1 && (APPEND_PREV == 0 || APPEND_PREV == 1) && previousRowCount[b] >= 2 && sibTok >= 0 && (APPEND_PREV == 0 || sibTok != prev0[b]) && sibP2 >= max(sibMinP, sibUpT)) {
+                        if constexpr (APPEND_PREV == 1) {
+                            token[2u * b] = prev0[b];
+                            token[2u * b + 1u] = sibTok;
+                            probability[b] = prevP;
+                        } else {
+                            token[b] = sibTok;
+                            probability[b] = -1.0f;
+                        }
                         rowCount[b] = 3;
                         sibOut[0] = 1; sibOut[1] = 0;
                     } else {
@@ -3372,7 +3377,7 @@ public final class Inkling2DSparkModel: Module {
                         else { token[4u * b] = prev0[b]; token[4u * b + 1u] = prev1[b]; token[4u * b + 2u] = prev2[b]; token[4u * b + 3u] = 0; }
                         probability[b] = prevP;
                         rowCount[b] = previousRowCount[b];
-                        sibOut[0] = 0; sibOut[1] = 0;
+                        sibOut[0] = (STEP == 2 && sibIn[0] == 1) ? 1 : 0; sibOut[1] = 0;
                     }
                 }
                 return;
@@ -3425,7 +3430,7 @@ public final class Inkling2DSparkModel: Module {
                         sibOut[0] = (gi2 != 0xFFFFFFFFu) ? int(gi2) : -1;
                         sibOut[1] = as_type<int>(p2);
                         rowCount[b] = (prevRows == 1 && cumP >= rowSkipParams[1] && p >= rowSkipParams[5]) ? 2 : prevRows;
-                    } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
+                    } else if constexpr (STEP == 1 && (APPEND_PREV == 0 || APPEND_PREV == 1)) {
                         const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
                         const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
                         const float forkBias = lowP1 ? 1.25f : 1.0f;
@@ -3433,12 +3438,27 @@ public final class Inkling2DSparkModel: Module {
                         const float sibP2 = as_type<float>(sibIn[1]);
                         const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
                         const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
-                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
-                            token[2u * b + 1u] = sibTok;
+                        if (prevRows == 2 && sibTok >= 0 && (APPEND_PREV == 0 || sibTok != prev0[b]) && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
+                            if constexpr (APPEND_PREV == 1) {
+                                token[2u * b + 1u] = sibTok;
+                            } else {
+                                token[b] = sibTok;
+                                probability[b] = -1.0f;
+                            }
                             rowCount[b] = 3;
                             sibOut[0] = 1; sibOut[1] = 0;
                         } else {
                             rowCount[b] = linKeep3 ? 3 : prevRows;
+                            sibOut[0] = 0; sibOut[1] = 0;
+                        }
+                    } else if constexpr (STEP == 2) {
+                        if (prevP < 0.0f) {
+                            if constexpr (APPEND_PREV == 2) { token[3u * b + 2u] = 0; }
+                            probability[b] = prevP;
+                            rowCount[b] = prevRows;
+                            sibOut[0] = (sibIn[0] == 1) ? 1 : 0; sibOut[1] = 0;
+                        } else {
+                            rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
                             sibOut[0] = 0; sibOut[1] = 0;
                         }
                     } else {
@@ -3508,7 +3528,7 @@ public final class Inkling2DSparkModel: Module {
                         sibOut[0] = (gi2 != 0xFFFFFFFFu) ? int(gi2) : -1;
                         sibOut[1] = as_type<int>(p2);
                         rowCount[b] = (prevRows == 1 && cumP >= rowSkipParams[1] && p >= rowSkipParams[5]) ? 2 : prevRows;
-                    } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
+                    } else if constexpr (STEP == 1 && (APPEND_PREV == 0 || APPEND_PREV == 1)) {
                         const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
                         const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
                         const float forkBias = lowP1 ? 1.25f : 1.0f;
@@ -3516,12 +3536,27 @@ public final class Inkling2DSparkModel: Module {
                         const float sibP2 = as_type<float>(sibIn[1]);
                         const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
                         const float sibThresh = linKeep3 ? sibMinP : max(sibMinP, sibUpT);
-                        if (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
-                            token[2u * b + 1u] = sibTok;
+                        if (prevRows == 2 && sibTok >= 0 && (APPEND_PREV == 0 || sibTok != prev0[b]) && sibP2 >= sibThresh && sibP2 * forkBias > cumP) {
+                            if constexpr (APPEND_PREV == 1) {
+                                token[2u * b + 1u] = sibTok;
+                            } else {
+                                token[b] = sibTok;
+                                probability[b] = -1.0f;
+                            }
                             rowCount[b] = 3;
                             sibOut[0] = 1; sibOut[1] = 0;
                         } else {
                             rowCount[b] = linKeep3 ? 3 : prevRows;
+                            sibOut[0] = 0; sibOut[1] = 0;
+                        }
+                    } else if constexpr (STEP == 2) {
+                        if (prevP < 0.0f) {
+                            if constexpr (APPEND_PREV == 2) { token[3u * b + 2u] = 0; }
+                            probability[b] = prevP;
+                            rowCount[b] = prevRows;
+                            sibOut[0] = (sibIn[0] == 1) ? 1 : 0; sibOut[1] = 0;
+                        } else {
+                            rowCount[b] = (prevRows == STEP + 1 && cumP >= rowSkipParams[STEP + 1] && p >= rowSkipParams[STEP + 5]) ? (STEP + 2) : prevRows;
                             sibOut[0] = 0; sibOut[1] = 0;
                         }
                     } else {
@@ -4965,13 +5000,13 @@ public final class Inkling2DSparkModel: Module {
         blockInit: (h: MLXArray, residual: MLXArray)?
     ) {
         let c = configuration, n = k + 1, eb = Int(eps.bitPattern), block = c.blockSize
-        let directSib = k == 2 && siblingFlag != nil
+        let directSib = (k == 2 || k == 3) && siblingFlag != nil
         let params: MLXArray
         let sibIn: MLXArray
         if directSib {
             params = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
             sibIn = siblingFlag!
-        } else if k == 2, let sf = siblingFlag {
+        } else if (k == 2 || k == 3), let sf = siblingFlag {
             let baseParams = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
             params = concatenated([baseParams, sf.asType(.int32).reshaped([1])], axis: 0)
             sibIn = Self.dummyI32
