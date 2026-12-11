@@ -296,10 +296,9 @@ final class Inkling2Attention: Module {
         ]
         let queryRows = queryWeights.map { $0.dim(0) }.reduce(0, +)
         let padAlign = Inkling2PrefillGEMM.alignNPadEnabled && Inkling2PrefillGEMM.fastActive
-        let padStep = Inkling2PrefillGEMM.alignNPadStep
         func concatPadded(_ parts: [MLXArray]) -> (exact: MLXArray, padded: MLXArray?) {
             let total = parts.reduce(0) { $0 + $1.dim(0) }
-            let pad = padAlign ? ((padStep - (total % padStep)) % padStep) : 0
+            let pad = padAlign ? ((128 - (total % 128)) % 128) : 0
             guard pad > 0 else { return (concatenated(parts, axis: 0), nil) }
             let full = concatenated(
                 parts + [MLXArray.zeros([pad, parts[0].dim(1)], dtype: parts[0].dtype)], axis: 0)
@@ -343,7 +342,7 @@ final class Inkling2Attention: Module {
             _decodeProjections.shared = shared
             _decodeProjections.sharedPadded = sharedPadded
             _decodeProjections.query = shared[0 ..< queryRows]
-            let queryAligned = ((queryRows + padStep - 1) / padStep) * padStep
+            let queryAligned = ((queryRows + 127) / 128) * 128
             if let sp = sharedPadded, queryAligned <= sp.dim(0) {
                 _decodeProjections.queryPadded = sp[0 ..< queryAligned]
             }

@@ -2098,7 +2098,7 @@ for (int r = 0; r < ROWS; r++) {
     /// 8 = mix_down MMA path (messages, queries and every prefetched down-weight block before the mix),
     /// 32 = given-rows mix + norms (queries and norm weights before the state reductions).
     static let skHoist: Int =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SK_HOIST"] ?? "") ?? 46
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SK_HOIST"] ?? "") ?? 14
 
     /// `DARKBLOOM_INKLING2_GATE_TAIL_ROWSPLIT` (default 1): in `inkling2_gate_tail_flat` the gain
     /// lane of each (forget, gain) pair finishes the odd rows instead of idling while the forget lane

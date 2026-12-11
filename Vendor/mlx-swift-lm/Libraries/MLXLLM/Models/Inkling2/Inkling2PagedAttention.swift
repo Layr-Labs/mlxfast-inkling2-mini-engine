@@ -72,11 +72,6 @@ public enum Inkling2PagedAttention {
         return v
     }()
 
-    /// `DARKBLOOM_INKLING2_CS_ROLL` (default 64; 0 = the record's kernel): the fused-prep attention's
-    /// final partition merge one partition per step, same arithmetic in the same order (`fusedPrepBodyCS`).
-    public static let csRoll: Int =
-        (Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CS_ROLL"] ?? "") ?? 64) & 64
-
     /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
     public struct FusedPrepInputs {
         public let products: MLXArray
@@ -975,8 +970,7 @@ public enum Inkling2PagedAttention {
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
-            write: write, psub: 8, rowLimited: rowLimited,
-            u4Opt: (Self.fused8U4Opt & 3) | ((Self.csRoll & 0xFF) << 8), prep: prepVar)
+            write: write, psub: 8, rowLimited: rowLimited, u4Opt: Self.fused8U4Opt & 3, prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
@@ -1367,7 +1361,7 @@ public enum Inkling2PagedAttention {
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
                         outputNames: ["out", "fence", "cn"],
-                        source: Inkling2PagedAttentionMetal.fusedPrepBodyCS(bits: variant.u4Opt >> 8)
+                        source: Inkling2PagedAttentionMetal.fused8PrepBody
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
