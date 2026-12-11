@@ -1614,6 +1614,25 @@ extension EngineLoopV2 {
                     }
                 }
             }
+            if CBv2PrewarmAll.enabled {
+                // Kernels a timed round otherwise compiles lazily: the seed/draft join, and the
+                // paged segment gather (+ its completion witness) used by history reads.
+                var pw: [MLXArray] = []
+                let seed = MLXArray.zeros([1, 1], dtype: .int32), db = MLXArray.zeros([1, depth], dtype: .int32)
+                pw.append(cbv2MTPJoinSeedDraftKernel(
+                    [seed, db], grid: (width, 1, 1), threadGroup: (min(width, 32), 1, 1),
+                    outputShapes: [[1, width]], outputDTypes: [.int32])[0])
+                eval(pw)
+                var pools = Set<ObjectIdentifier>()
+                for row in storageRows {
+                    guard let paged = row as? PagedSequenceKV,
+                        pools.insert(ObjectIdentifier(paged.pool)).inserted
+                    else { continue }
+                    for group in paged.pool.groups.values {
+                        PagedSegmentTransfers.prewarmReads(group: group)
+                    }
+                }
+            }
             try? recState.release()
             for c in serializing {
                 c.mtpSerializesRectangularAttention = false
