@@ -12,7 +12,7 @@ import MLX
 enum Inkling2ExpertWeightTiles {
     static let downEnabled = enabled("DOWN", default: true)
     static let tileUpEnabled = enabled("UP", default: false)
-    /// `0-ULP` NVFP4 `BITREV_PACK` (`DARKBLOOM_INKLING2_DEC_BITREV=0|1|2`, default `2`):
+    /// `0-ULP` NVFP4 `BITREV_PACK` (`DARKBLOOM_INKLING2_DEC_BITREV=0|1|2`, default `1`):
     /// - `0`: off (raw NVFP4 words).
     /// - `1`: bitrev-pack both `gateUp` (row-major unless `EXPERT_WTILE_UP=1`, auto `slcTouch` via `upEnabled`)
     ///        and `down` (folded into `WTILE_DOWN` for `0 B` extra RAM).
@@ -20,7 +20,7 @@ enum Inkling2ExpertWeightTiles {
     static let bitrevMode: Int = {
         guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEC_BITREV"] ?? ""),
             (0 ... 2).contains(v)
-        else { return 2 }
+        else { return 1 }
         return v
     }()
     static var upEnabled: Bool { tileUpEnabled || bitrevMode == 1 }
