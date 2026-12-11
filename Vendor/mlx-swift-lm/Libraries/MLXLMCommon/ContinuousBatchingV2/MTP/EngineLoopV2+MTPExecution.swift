@@ -827,13 +827,12 @@ extension EngineLoopV2 {
     }()
     /// Optional extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`,
     /// default `0` to preserve `f62c46a`'s W=3 fast path with zero `MAXP=4` MoE or overlap penalty).
-    static let mtpLookupExtendK: Int = {
+    static let mtpLookupExtendK: Int? = {
         let raw =
             ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
             ?? ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_K"].flatMap(Int.init)
-            ?? 0
-        guard raw > 0 else { return 0 }
-        return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
+        guard let raw else { return nil }
+        return min(max(raw, 0), min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
     /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `8`).
     static let mtpLookupExtendMinN: Int = {
@@ -866,7 +865,7 @@ extension EngineLoopV2 {
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
         minN: Int = mtpLookupMinN, maxN: Int = mtpLookupMaxN,
-        requestID: UInt64? = nil
+        extendMinN: Int = mtpLookupExtendMinN, shortCopyMinN: Int? = nil, requestID: UInt64? = nil
     ) -> [Int]? {
         guard mtpPromptLookupEnabled, minK > 0, maxK >= minK, minN > 0, maxN >= minN else {
             return nil
@@ -877,7 +876,7 @@ extension EngineLoopV2 {
             return CBv2PromptSuffixStore.shared.lookup(
                 requestID: rid, confirmed: confirmed, carry: carry,
                 minK: minK, maxK: maxK, minN: minN, maxN: maxN,
-                extendMinN: mtpLookupExtendMinN,
+                extendMinN: extendMinN, shortCopyMinN: shortCopyMinN,
                 agreeMode: agreeMode, agreeMinUncheckedN: agreeMinN)
         }
         let confirmedCount = confirmed.count
@@ -934,7 +933,9 @@ extension EngineLoopV2 {
                 if foundStart >= 0 {
                     if ambiguous { return nil }
                     let avail = end - (foundStart + n)
-                    let take = (n >= mtpLookupExtendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+                    let take = CBv2PromptSuffixIndex.proposalDepth(
+                        matchLength: n, available: avail, minK: minK, maxK: maxK,
+                        extendMinN: extendMinN, shortCopyMinN: shortCopyMinN)
                     var out: [Int] = []
                     out.reserveCapacity(take)
                     for i in 0 ..< take {
@@ -1482,13 +1483,10 @@ extension EngineLoopV2 {
     /// `DARKBLOOM_INKLING2_WARM_VERIFY` is on) and `rows = EXTEND_K + 1` (when `PL_EXTEND_K > 0`)
     /// once per process before timed decode begins.
     func warmExtendKVerifyWidthIfNeeded() {
-        let extK =
-            (Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled)
-            ? Self.mtpLookupExtendK : 0
-        guard (extK > 0 || Self.mtpWarmVerifyEnabled),
-            nativeShutdownState == nil,
-            let mtp
-        else { return }
+        guard let mtp, nativeShutdownState == nil else { return }
+        let extK = Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled
+            ? (Self.mtpLookupExtendK ?? 0) : 0
+        guard extK > 0 || Self.mtpWarmVerifyEnabled else { return }
         let baseDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
         guard baseDepth > 0,
             let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
@@ -1497,6 +1495,7 @@ extension EngineLoopV2 {
         else { return }
         var requestedDepths: [Int] = []
         if Self.mtpWarmVerifyEnabled || (extK > baseDepth && mtp.drafter is any CBv2MTPExternalDraftBypassing) {
+            if mtp.schedulesCopyDepth { requestedDepths.append(contentsOf: [2, 3]) }
             requestedDepths.append(baseDepth)
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {

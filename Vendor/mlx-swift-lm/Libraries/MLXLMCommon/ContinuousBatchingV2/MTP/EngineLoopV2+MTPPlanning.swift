@@ -234,7 +234,7 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
-            let extK = Self.mtpLookupExtendK
+            let extK = Self.mtpLookupExtendK ?? 0
             if extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
@@ -400,6 +400,30 @@ extension EngineLoopV2 {
             depth = newDepth
             isExploration = false
             clamp?(newDepth, reason)
+        }
+        if mtp.schedulesCopyDepth, depth == 7, mtp.planDepthLimitForTesting == nil,
+            rows.count == 1, let rec = eligibleRows.first,
+            mtp.config.acceptance == .exact,
+            rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            rec.request.tokenConstraint == nil, rec.request.stopStrings.isEmpty,
+            rec.request.sampling.topLogprobs == 0
+        {
+            var proposedDepth = 2
+            if rec.request.maxTokens - rec.generatedTokenCount >= 8,
+                let carry = rec.tokens.last, mtp.hasValidCarry(for: rec),
+                let proposal = Self.mtpPromptLookup(
+                    rec.tokens, carry: carry, minK: 2, maxK: depth,
+                    extendMinN: max(12, Self.mtpLookupExtendMinN), shortCopyMinN: 6,
+                    requestID: rec.id.raw)
+            {
+                proposedDepth = proposal.count
+                if clamp != nil {
+                    mtp.storePlannedLookup(
+                        id: rec.id, tokensCount: rec.tokens.count, carryToken: carry,
+                        proposal: proposal)
+                }
+            }
+            lower(to: proposedDepth, reason: "history_proposal_depth")
         }
         if depth > 0, mtpPromptLimitHoldsPlan(eligibleRows, driver: mtp) {
             lower(to: 0, reason: "prompt_limit")

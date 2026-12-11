@@ -31,6 +31,19 @@ public enum CBv2MTPSiblingVerifyFlag {
 /// linked lists so any `minN >= 4` longest exact suffix match (`minN ... maxN`, tie-broken by
 /// most recent occurrence) is found with 100.000% exact recall vs full backward scan in O(1) time.
 final class CBv2PromptSuffixIndex {
+    /// A shorter exact copy can still fit when the longest window has too little
+    /// history or the matching suffix supplies less context.
+    static func proposalDepth(
+        matchLength: Int, available: Int, minK: Int, maxK: Int,
+        extendMinN: Int, shortCopyMinN: Int?
+    ) -> Int {
+        if maxK > minK, matchLength >= extendMinN, available >= maxK { return maxK }
+        if let shortCopyMinN, minK == 2, maxK == 7, matchLength >= shortCopyMinN,
+            available >= 3
+        { return 3 }
+        return minK
+    }
+
     private var lastOcc8: [UInt64: Int] = [:]
     private var prevOcc8: [Int] = []
     private var indexedCount8: Int = 0
@@ -157,7 +170,7 @@ final class CBv2PromptSuffixIndex {
     /// Exact 100% recall for every `minN >= 4`.
     func lookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
-        minN: Int, maxN: Int, extendMinN: Int,
+        minN: Int, maxN: Int, extendMinN: Int, shortCopyMinN: Int? = nil,
         agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
     ) -> [Int]? {
         let needsCarry = confirmed.last != carry
@@ -277,7 +290,9 @@ final class CBv2PromptSuffixIndex {
             if agreeFilter && bestLen < agreeMinUncheckedN && bestAmbiguous { return nil }
             let avail = end - (bestEndPos + 1)
             guard avail >= minK else { return nil }
-            let take = (bestLen >= extendMinN && maxK > minK && avail >= maxK) ? maxK : minK
+            let take = Self.proposalDepth(
+                matchLength: bestLen, available: avail, minK: minK, maxK: maxK,
+                extendMinN: extendMinN, shortCopyMinN: shortCopyMinN)
             var out: [Int] = []
             out.reserveCapacity(take)
             for i in 0 ..< take {
@@ -297,7 +312,7 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
 
     func lookup(
         requestID: UInt64, confirmed: [Int], carry: Int, minK: Int, maxK: Int,
-        minN: Int, maxN: Int, extendMinN: Int,
+        minN: Int, maxN: Int, extendMinN: Int, shortCopyMinN: Int? = nil,
         agreeMode: Int = 0, agreeMinUncheckedN: Int = 5
     ) -> [Int]? {
         lock.withLock {
@@ -315,7 +330,7 @@ final class CBv2PromptSuffixStore: @unchecked Sendable {
             }
             return idx.lookup(
                 confirmed, carry: carry, minK: minK, maxK: maxK,
-                minN: minN, maxN: maxN, extendMinN: extendMinN,
+                minN: minN, maxN: maxN, extendMinN: extendMinN, shortCopyMinN: shortCopyMinN,
                 agreeMode: agreeMode, agreeMinUncheckedN: agreeMinUncheckedN)
         }
     }

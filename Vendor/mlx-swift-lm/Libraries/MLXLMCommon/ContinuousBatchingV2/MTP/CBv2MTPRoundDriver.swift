@@ -306,6 +306,13 @@ struct CBv2MTPSeedCostLedger {
 final class CBv2MTPRoundDriver {
 
     let config: CBv2MTPConfig
+    let schedulesCopyDepth: Bool
+
+    /// This is only a guess for asynchronous prelaunch; the next scheduler plan
+    /// supplies the actual requested depth before a result can be adopted.
+    var anticipatedDraftDepth: Int {
+        schedulesCopyDepth ? 2 : (config.fixedDraftTokens ?? config.maxDraftTokens)
+    }
     let drafter: any CBv2MTPDrafter
     /// The engine's model, downcast once at build (verify forwards go
     /// through `forwardWithHidden`).
@@ -460,6 +467,12 @@ final class CBv2MTPRoundDriver {
             && stateful?.requiresCommittedObservationFence == false
         self.depthZeroChaining =
             Self.envDepthZeroChaining && stateful?.supportsDepthZeroChaining == true
+        self.schedulesCopyDepth = config.fixedDraftTokens == 7 && config.maxDraftTokens == 7
+            && config.maxSpeculativeBatch == 1 && config.verificationMode == .rectangularExact
+            && config.fixedDraftTokensByDecodeRows?.isEmpty != false
+            && drafter is any CBv2MTPExternalDraftBypassing
+            && EngineLoopV2.mtpPromptLookupEnabled && EngineLoopV2.mtpLookupSkipDSparkEnabled
+            && EngineLoopV2.mtpLookupExtendK == nil
         self.config = config
         self.drafter = drafter
         self.model = model
