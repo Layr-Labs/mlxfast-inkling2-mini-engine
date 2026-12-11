@@ -2597,7 +2597,7 @@ enum Inkling2PagedAttentionMetal {
             return v;
         }
 
-        template <int NF, int REL, int DREL, int BIAS, int D, int GQA, int QK_U, bool U4_KQ = false, bool U4_SLOW = false, typename T, typename PT>
+        template <int NF, int REL, int DREL, int BIAS, int D, int GQA, int QK_U, bool U4_KQ = false, bool U4_SLOW = false, bool KPF = false, typename T, typename PT>
         inline float page_qk_bias_tmax_tg(
             thread frag& s0, thread frag& s1, int kp0, bool is_fast,
             const device T* kpage, const threadgroup T* kn_tg,
@@ -2615,10 +2615,28 @@ enum Inkling2PagedAttentionMetal {
                     const int sub = fc.x >> 1;
                     const device T* kp0_row = kpage + (size_t)(fc.x + (fc.y & 1)) * D + (fc.y >> 1) * 8;
                     const device T* kp1_row = kp0_row + (size_t)8 * D;
+                    // U4_OPT bit 9 (KPF): the next chunk's two page loads issue before this chunk's transposes and
+                    // MMAs (the last iteration re-reads the last chunk); same values, same MMA order.
+                    uint4 k0_nx = uint4(0u), k1_nx = uint4(0u);
+                    if constexpr (KPF) {
+                        k0_nx = *reinterpret_cast<const device uint4*>(kp0_row);
+                        k1_nx = *reinterpret_cast<const device uint4*>(kp1_row);
+                    }
+                    (void)k0_nx;
+                    (void)k1_nx;
                     #pragma clang loop unroll(disable)
                     for (int c0 = 0; c0 < NF; c0 += 4) {
-                        const uint4 k0_raw = *reinterpret_cast<const device uint4*>(kp0_row + c0 * 8);
-                        const uint4 k1_raw = *reinterpret_cast<const device uint4*>(kp1_row + c0 * 8);
+                        uint4 k0_raw, k1_raw;
+                        if constexpr (KPF) {
+                            k0_raw = k0_nx;
+                            k1_raw = k1_nx;
+                            const int cn = min(c0 + 4, NF - 4);
+                            k0_nx = *reinterpret_cast<const device uint4*>(kp0_row + cn * 8);
+                            k1_nx = *reinterpret_cast<const device uint4*>(kp1_row + cn * 8);
+                        } else {
+                            k0_raw = *reinterpret_cast<const device uint4*>(kp0_row + c0 * 8);
+                            k1_raw = *reinterpret_cast<const device uint4*>(kp1_row + c0 * 8);
+                        }
                         const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8), lane);
                         const uint4 k0t = transpose_k4(k0_raw, lane);
                         _Pragma("clang loop unroll(full)")
@@ -3155,7 +3173,7 @@ enum Inkling2PagedAttentionMetal {
                 if (my_page_active) {
                     const threadgroup T* qptr = present ? (tg_q + fc.y * D + fc.x) : (tg_q + fc.x);
                     const threadgroup T* rel_ptr = present ? (tg_rel + fc.y * DREL) : tg_rel;
-                    const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0), ((U4_OPT & 2) != 0)>(
+                    const float tmax = ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0), ((U4_OPT & 2) != 0), ((U4_OPT & 512) != 0)>(
                         s0, s1, my_kp0, is_fast, pages.key_page(pg_entry) + head, tg_kn,
                         qptr, sc_l2e, q0, has_second, qpos_row, lo_row, qstart, base, i1 + 1, rel_ptr, present, proj, lane,
                         sib_skip_k, sib_self_k);

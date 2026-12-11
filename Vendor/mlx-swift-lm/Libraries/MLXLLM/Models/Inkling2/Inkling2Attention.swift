@@ -372,6 +372,11 @@ final class Inkling2Attention: Module {
             }
             if let key = buffers.keyPadded ?? buffers.key {
                 Inkling2PrefillGEMM.warmFast(weight: key)
+                if let value = buffers.valuePadded ?? buffers.value {
+                    Inkling2PrefillGEMM.warmPair(w0: key, w1: value)
+                }
+            } else {
+                Inkling2PrefillGEMM.warmPair(w0: keyProjection.weight, w1: valueProjection.weight)
             }
             Inkling2PrefillGEMM.warmFast(weight: outputProjection.weight)
         }
@@ -462,8 +467,21 @@ final class Inkling2Attention: Module {
         let queryProducts = products?.query ?? project(queryProjection, xQuery)
         let relativeProducts = products?.relative ?? project(relativeLinear, xQuery)
         let sinkProducts = products?.sink ?? project(sinkProjection, xQuery)
-        let keyProducts = products?.key ?? project(keyProjection, keyInput)
-        let valueProducts = products?.value ?? project(valueProjection, valueInput)
+        let keyProducts: MLXArray
+        let valueProducts: MLXArray
+        if let kp = products?.key, let vp = products?.value {
+            keyProducts = kp
+            valueProducts = vp
+        } else if products?.key == nil, products?.value == nil,
+            let (kp, vp) = Inkling2PrefillGEMM.fastMatmulPair(
+                keyInput, w0: keyProjection.weight, valueInput, w1: valueProjection.weight)
+        {
+            keyProducts = kp
+            valueProducts = vp
+        } else {
+            keyProducts = products?.key ?? project(keyProjection, keyInput)
+            valueProducts = products?.value ?? project(valueProjection, valueInput)
+        }
 
         let queries: MLXArray
         let relativeStates: MLXArray
@@ -630,9 +648,19 @@ final class Inkling2Attention: Module {
         if let keyWeight = buffers.key, let valueWeight = buffers.value {
             let kvRows = keyProjection.weight.dim(0), kTotal = keyWeight.dim(0)
             let vRows = valueProjection.weight.dim(0), vTotal = valueWeight.dim(0)
-            let k = matmulProj(key, transposedWeight: keyWeight, paddedWeight: buffers.keyPadded)
-            let v = matmulProj(
-                value, transposedWeight: valueWeight, paddedWeight: buffers.valuePadded)
+            let k: MLXArray
+            let v: MLXArray
+            if let (kf, vf) = Inkling2PrefillGEMM.fastMatmulPair(
+                key, w0: buffers.keyPadded ?? keyWeight,
+                value, w1: buffers.valuePadded ?? valueWeight)
+            {
+                k = kf
+                v = vf
+            } else {
+                k = matmulProj(key, transposedWeight: keyWeight, paddedWeight: buffers.keyPadded)
+                v = matmulProj(
+                    value, transposedWeight: valueWeight, paddedWeight: buffers.valuePadded)
+            }
             products.key = k[.ellipsis, ..<kvRows]
             products.keyDynamic = k[.ellipsis, kvRows ..< kTotal]
             products.value = v[.ellipsis, ..<vRows]
