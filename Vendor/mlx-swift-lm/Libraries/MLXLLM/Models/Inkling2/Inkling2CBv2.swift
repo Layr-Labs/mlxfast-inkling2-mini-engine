@@ -111,15 +111,31 @@ enum Inkling2EarlySubmit {
         guard let v = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") else { return 1 }
         return v > 0 ? v : nil
     }()
+    static let customSchedule: [Int]? = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LAYER_SUBMIT_SCHEDULE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        {
+            if raw == "0" || raw.lowercased() == "off" || raw.isEmpty { return nil }
+            let pts = raw.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }.filter { $0 > 0 }
+            return pts.isEmpty ? nil : pts
+        }
+        if env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") != nil || env("DARKBLOOM_INKLING2_LAYER_SUBMIT") != nil {
+            return nil
+        }
+        return [1, 3, 6, 11, 18, 26, 34, 42]
+    }()
     @TaskLocal static var strideOverride: Int? = nil
 
-    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int)? {
+    static func plan(length: Int, prefill: Bool, rowExact: Bool) -> (first: Int, stride: Int, schedule: [Int]?)? {
         let s: Int
         if let o = strideOverride { s = max(0, o) }
         else if prefill { guard length > 16 else { return nil }; s = prefillStride }
         else if rowExact { s = length >= 2 ? verifyStride : serialStride }
         else { return nil }
-        return s > 0 ? (prefill ? s : (firstFlush ?? s), s) : nil
+        if !prefill, rowExact, length >= 2, strideOverride == nil, let sched = customSchedule {
+            return (sched[0], 0, sched)
+        }
+        return s > 0 ? (prefill ? s : (firstFlush ?? s), s, nil) : nil
     }
 }
 

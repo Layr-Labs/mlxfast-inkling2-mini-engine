@@ -540,7 +540,9 @@ public final class CBv2RecurrentRequestState {
         bindingOpen = false
     }
 
-    fileprivate func commit(generation: UInt64, keepPositions: Int? = nil) throws {
+    fileprivate func commit(
+        generation: UInt64, keepPositions: Int? = nil, deferredReleases: inout [Any]?
+    ) throws {
         guard !isReleased, let first = pending.first, first.id == generation else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "recurrent commits must follow evaluation order")
@@ -553,7 +555,12 @@ public final class CBv2RecurrentRequestState {
             committedTransitionRetainedByteCount = 0
             committedTransitionAliasesCommitted = false
             if !committedTransitionRetainedRoots.isEmpty {
-                committedTransitionRetainedRoots.removeAll(keepingCapacity: false)
+                if deferredReleases != nil {
+                    deferredReleases!.append(committedTransitionRetainedRoots)
+                    committedTransitionRetainedRoots = []
+                } else {
+                    committedTransitionRetainedRoots.removeAll(keepingCapacity: false)
+                }
             }
         }
         if let captured = first.capturedPositions {
@@ -564,6 +571,9 @@ public final class CBv2RecurrentRequestState {
             }
             clearOlderTransitionRetention()
             let sliceRange = (keep - 1) ..< keep
+            if deferredReleases != nil, !committed.isEmpty {
+                deferredReleases!.append(committed)
+            }
             committed = first.layers
             committedSliceRange = sliceRange
             if captured > 1 {
@@ -879,7 +889,8 @@ public final class CBv2RecurrentStateEvaluation {
         else {
             throw CBv2RecurrentStateError.lifecycleViolation("invalid recurrent commit")
         }
-        try owner.commit(generation: generation)
+        var noDefer: [Any]? = nil
+        try owner.commit(generation: generation, deferredReleases: &noDefer)
         finalized = true
         input.removeAll(keepingCapacity: false)
         staged.removeAll(keepingCapacity: false)
@@ -895,11 +906,31 @@ public final class CBv2RecurrentStateEvaluation {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "captured commit on a non-captured recurrent transaction")
         }
-        try owner.commit(generation: generation, keepPositions: keepPositions)
+        var noDefer: [Any]? = nil
+        try owner.commit(generation: generation, keepPositions: keepPositions, deferredReleases: &noDefer)
         finalized = true
         input.removeAll(keepingCapacity: false)
         staged.removeAll(keepingCapacity: false)
         stagedPrefixReplay = nil
+    }
+
+    /// Commits a captured verify transaction while returning the previous committed/input/staged
+    /// `MLXArray` containers so the caller can release them after the next round submits to GPU.
+    public func commitDeferringRelease(keepPositions: Int) throws -> [Any] {
+        guard evaluated, !finalized,
+            stagedCapturedPositions != nil || stagedPrefixReplayCount > 0
+        else {
+            throw CBv2RecurrentStateError.lifecycleViolation(
+                "captured commit on a non-captured recurrent transaction")
+        }
+        var deferred: [Any]? = []
+        deferred!.reserveCapacity(5)
+        try owner.commit(generation: generation, keepPositions: keepPositions, deferredReleases: &deferred)
+        finalized = true
+        if !input.isEmpty { deferred!.append(input); input = [] }
+        if !staged.isEmpty { deferred!.append(staged); staged = [] }
+        if let replay = stagedPrefixReplay { deferred!.append(replay); stagedPrefixReplay = nil }
+        return deferred!
     }
 
     public func rollback() throws {
