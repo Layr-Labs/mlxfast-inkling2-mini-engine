@@ -399,7 +399,8 @@ final class Inkling2DecoderLayer: Module {
                         h: mlpIn, messages: factoredMessages, qIndex: 3,
                         dtype: controllers.mlp.down.dtype),
                     let fused = Inkling2StageFusion.messageGateNormCastFactored(
-                        Inkling2RowExact.matmul(gi, transposedWeight: controllers.mlp.down),
+                        Inkling2PrefillGEMM.matmulGate1(gi, transposedWeight: controllers.mlp.down)
+                            ?? Inkling2RowExact.matmul(gi, transposedWeight: controllers.mlp.down),
                         wf: controllers.mlp.forget, wg: controllers.mlp.gain, h: mlpIn,
                         messages: factoredMessages, qIndex: 3, norm: mlpNorm, dtype: dtype)
                 {
