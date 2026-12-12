@@ -2599,7 +2599,7 @@ enum Inkling2PagedAttentionMetal {
             return v;
         }
 
-        template <int NF, int REL, int DREL, int BIAS, int D, int GQA, int QK_U, bool U4_KQ = false, bool U4_SLOW = false, typename T, typename PT>
+        template <int NF, int REL, int DREL, int BIAS, int D, int GQA, int QK_U, bool U4_KQ = false, bool U4_SLOW = false, bool KV_HOIST = false, typename T, typename PT>
         inline float page_qk_bias_tmax_tg(
             thread frag& s0, thread frag& s1, int kp0, bool is_fast,
             const device T* kpage, const threadgroup T* kn_tg,
@@ -2617,30 +2617,61 @@ enum Inkling2PagedAttentionMetal {
                     const int sub = fc.x >> 1;
                     const device T* kp0_row = kpage + (size_t)(fc.x + (fc.y & 1)) * D + (fc.y >> 1) * 8;
                     const device T* kp1_row = kp0_row + (size_t)8 * D;
-                    #pragma clang loop unroll(disable)
-                    for (int c0 = 0; c0 < NF; c0 += 4) {
-                        const uint4 k0_raw = *reinterpret_cast<const device uint4*>(kp0_row + c0 * 8);
-                        const uint4 k1_raw = *reinterpret_cast<const device uint4*>(kp1_row + c0 * 8);
-                        const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8), lane);
-                        const uint4 k0t = transpose_k4(k0_raw, lane);
-                        _Pragma("clang loop unroll(full)")
-                        for (int ci = 0; ci < 4; ci++) {
-                            const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
-                            const vec<T, 2> kv0 = as_type<vec<T, 2>>(k0t[ci]);
-                            frag qc, kt0;
-                            set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
-                            set_frag(kt0, float(kv0[0]), float(kv0[1]));
-                            simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                    if constexpr (KV_HOIST && NF >= 4) {
+                        uint4 k0_raw = *reinterpret_cast<const device uint4*>(kp0_row);
+                        uint4 k1_raw = *reinterpret_cast<const device uint4*>(kp1_row);
+                        #pragma clang loop unroll(disable)
+                        for (int c0 = 0; c0 < NF; c0 += 4) {
+                            const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8), lane);
+                            const uint4 k0t = transpose_k4(k0_raw, lane);
+                            if (c0 + 4 < NF) k0_raw = *reinterpret_cast<const device uint4*>(kp0_row + (c0 + 4) * 8);
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < 4; ci++) {
+                                const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                                const vec<T, 2> kv0 = as_type<vec<T, 2>>(k0t[ci]);
+                                frag qc, kt0;
+                                set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                                set_frag(kt0, float(kv0[0]), float(kv0[1]));
+                                simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                            }
+                            const uint4 k1t = transpose_k4(k1_raw, lane);
+                            if (c0 + 4 < NF) k1_raw = *reinterpret_cast<const device uint4*>(kp1_row + (c0 + 4) * 8);
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < 4; ci++) {
+                                const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                                const vec<T, 2> kv1 = as_type<vec<T, 2>>(k1t[ci]);
+                                frag qc, kt1;
+                                set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                                set_frag(kt1, float(kv1[0]), float(kv1[1]));
+                                simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                            }
                         }
-                        const uint4 k1t = transpose_k4(k1_raw, lane);
-                        _Pragma("clang loop unroll(full)")
-                        for (int ci = 0; ci < 4; ci++) {
-                            const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
-                            const vec<T, 2> kv1 = as_type<vec<T, 2>>(k1t[ci]);
-                            frag qc, kt1;
-                            set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
-                            set_frag(kt1, float(kv1[0]), float(kv1[1]));
-                            simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                    } else {
+                        #pragma clang loop unroll(disable)
+                        for (int c0 = 0; c0 < NF; c0 += 4) {
+                            const uint4 k0_raw = *reinterpret_cast<const device uint4*>(kp0_row + c0 * 8);
+                            const uint4 k1_raw = *reinterpret_cast<const device uint4*>(kp1_row + c0 * 8);
+                            const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8), lane);
+                            const uint4 k0t = transpose_k4(k0_raw, lane);
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < 4; ci++) {
+                                const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                                const vec<T, 2> kv0 = as_type<vec<T, 2>>(k0t[ci]);
+                                frag qc, kt0;
+                                set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                                set_frag(kt0, float(kv0[0]), float(kv0[1]));
+                                simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                            }
+                            const uint4 k1t = transpose_k4(k1_raw, lane);
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < 4; ci++) {
+                                const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                                const vec<T, 2> kv1 = as_type<vec<T, 2>>(k1t[ci]);
+                                frag qc, kt1;
+                                set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                                set_frag(kt1, float(kv1[0]), float(kv1[1]));
+                                simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                            }
                         }
                     }
                 } else {
@@ -2741,56 +2772,109 @@ enum Inkling2PagedAttentionMetal {
                 const bool all_in = !has_self && (dbase >= 0 && dbase + 15 + (has_second ? 1 : 0) < REL);
                 const int d_extra = q0 - kp0 + 1;
                 constexpr int NKC = (DREL + 7) / 8;
-                _Pragma("clang loop unroll(full)")
-                for (int kc = 0; kc < NKC; kc++) {
-                    const int rt = kc * 8 + fc.x;
-                    float r0 = 0.0f, r1 = 0.0f;
-                    if (DREL == 16) {
-                        const vec<T, 2> rv = present ? *reinterpret_cast<const threadgroup vec<T, 2>*>(rel_ptr + rt) : vec<T, 2>(T(0));
-                        r0 = float(rv[0]) * kLog2e;
-                        r1 = float(rv[1]) * kLog2e;
-                    } else if (present) {
-                        r0 = (rt < DREL) ? float(rel_ptr[rt]) * kLog2e : 0.0f;
-                        r1 = (rt + 1 < DREL) ? float(rel_ptr[rt + 1]) * kLog2e : 0.0f;
-                    }
-                    frag rf; set_frag(rf, r0, r1);
-                    const int kr = kc * 8 + fc.y;
-                    const bool live = (DREL == 16) || (kr < DREL);
-                    const device PT* pr = proj + ((DREL == 16) ? kr : min(kr, DREL - 1)) * REL;
-                    if (all_in && (DREL == 16 || live)) {
-                        const int d0a = q0 - (kp0 + fc.x);
-                        const int d0b = d0a - 8;
-                        frag pfr0, pfr1;
-                        set_frag(pfr0, float(pr[d0a]), float(pr[d0a - 1]));
-                        simdgroup_multiply_accumulate(a0, rf, pfr0, a0);
-                        set_frag(pfr1, float(pr[d0b]), float(pr[d0b - 1]));
-                        simdgroup_multiply_accumulate(a1, rf, pfr1, a1);
-                        if (has_second) {
-                            frag pfr2;
-                            set_frag(pfr2, fc.x == 0 ? float(pr[d_extra]) : 0.0f, 0.0f);
-                            simdgroup_multiply_accumulate(a2, rf, pfr2, a2);
-                        }
+                if constexpr (KV_HOIST && DREL == 16) {
+                    if (all_in) {
+                        const int d0a = q0 - (kp0 + fc.x), d0b = d0a - 8;
+                        const device PT* pr_k0 = proj + fc.y * REL;
+                        const device PT* pr_k1 = proj + (8 + fc.y) * REL;
+                        const PT p0_0a = pr_k0[d0a], p0_0m = pr_k0[d0a - 1], p0_1a = pr_k0[d0b], p0_1m = pr_k0[d0b - 1];
+                        const PT p0_ex = (has_second && fc.x == 0) ? pr_k0[d_extra] : PT(0);
+                        const PT p1_0a = pr_k1[d0a], p1_0m = pr_k1[d0a - 1], p1_1a = pr_k1[d0b], p1_1m = pr_k1[d0b - 1];
+                        const PT p1_ex = (has_second && fc.x == 0) ? pr_k1[d_extra] : PT(0);
+                        const vec<T, 2> rv0 = present ? *reinterpret_cast<const threadgroup vec<T, 2>*>(rel_ptr + fc.x) : vec<T, 2>(T(0));
+                        const vec<T, 2> rv1 = present ? *reinterpret_cast<const threadgroup vec<T, 2>*>(rel_ptr + 8 + fc.x) : vec<T, 2>(T(0));
+                        frag rf0, rf1, pfr0, pfr1;
+                        set_frag(rf0, float(rv0[0]) * kLog2e, float(rv0[1]) * kLog2e);
+                        set_frag(pfr0, float(p0_0a), float(p0_0m)); simdgroup_multiply_accumulate(a0, rf0, pfr0, a0);
+                        set_frag(pfr1, float(p0_1a), float(p0_1m)); simdgroup_multiply_accumulate(a1, rf0, pfr1, a1);
+                        if (has_second) { frag pfr2; set_frag(pfr2, fc.x == 0 ? float(p0_ex) : 0.0f, 0.0f); simdgroup_multiply_accumulate(a2, rf0, pfr2, a2); }
+                        set_frag(rf1, float(rv1[0]) * kLog2e, float(rv1[1]) * kLog2e);
+                        set_frag(pfr0, float(p1_0a), float(p1_0m)); simdgroup_multiply_accumulate(a0, rf1, pfr0, a0);
+                        set_frag(pfr1, float(p1_1a), float(p1_1m)); simdgroup_multiply_accumulate(a1, rf1, pfr1, a1);
+                        if (has_second) { frag pfr2; set_frag(pfr2, fc.x == 0 ? float(p1_ex) : 0.0f, 0.0f); simdgroup_multiply_accumulate(a2, rf1, pfr2, a2); }
                     } else {
-                        int d0a = q0 - (kp0 + fc.x), d0b = d0a - 1;
-                        int d1a = d0a - 8, d1b = d1a - 1;
-                        if (has_self) {
-                            const int kx = kp0 + fc.x;
-                            if (kx == sib_self_k) d0a = 0;
-                            if (kx + 1 == sib_self_k) d0b = 0;
-                            if (kx + 8 == sib_self_k) d1a = 0;
-                            if (kx + 9 == sib_self_k) d1b = 0;
+                        _Pragma("clang loop unroll(full)")
+                        for (int kc = 0; kc < NKC; kc++) {
+                            const int rt = kc * 8 + fc.x;
+                            const vec<T, 2> rv = present ? *reinterpret_cast<const threadgroup vec<T, 2>*>(rel_ptr + rt) : vec<T, 2>(T(0));
+                            frag rf; set_frag(rf, float(rv[0]) * kLog2e, float(rv[1]) * kLog2e);
+                            const int kr = kc * 8 + fc.y;
+                            const device PT* pr = proj + kr * REL;
+                            int d0a = q0 - (kp0 + fc.x), d0b = d0a - 1;
+                            int d1a = d0a - 8, d1b = d1a - 1;
+                            if (has_self) {
+                                const int kx = kp0 + fc.x;
+                                if (kx == sib_self_k) d0a = 0;
+                                if (kx + 1 == sib_self_k) d0b = 0;
+                                if (kx + 8 == sib_self_k) d1a = 0;
+                                if (kx + 9 == sib_self_k) d1b = 0;
+                            }
+                            frag pfr0, pfr1;
+                            set_frag(pfr0, (d0a >= 0 && d0a < REL) ? float(pr[d0a]) : 0.0f,
+                                           (d0b >= 0 && d0b < REL) ? float(pr[d0b]) : 0.0f);
+                            simdgroup_multiply_accumulate(a0, rf, pfr0, a0);
+                            set_frag(pfr1, (d1a >= 0 && d1a < REL) ? float(pr[d1a]) : 0.0f,
+                                           (d1b >= 0 && d1b < REL) ? float(pr[d1b]) : 0.0f);
+                            simdgroup_multiply_accumulate(a1, rf, pfr1, a1);
+                            if (has_second) {
+                                frag pfr2;
+                                set_frag(pfr2, (fc.x == 0 && d_extra >= 0 && d_extra < REL) ? float(pr[d_extra]) : 0.0f, 0.0f);
+                                simdgroup_multiply_accumulate(a2, rf, pfr2, a2);
+                            }
                         }
-                        frag pfr0, pfr1;
-                        set_frag(pfr0, (live && d0a >= 0 && d0a < REL) ? float(pr[d0a]) : 0.0f,
-                                       (live && d0b >= 0 && d0b < REL) ? float(pr[d0b]) : 0.0f);
-                        simdgroup_multiply_accumulate(a0, rf, pfr0, a0);
-                        set_frag(pfr1, (live && d1a >= 0 && d1a < REL) ? float(pr[d1a]) : 0.0f,
-                                       (live && d1b >= 0 && d1b < REL) ? float(pr[d1b]) : 0.0f);
-                        simdgroup_multiply_accumulate(a1, rf, pfr1, a1);
-                        if (has_second) {
-                            frag pfr2;
-                            set_frag(pfr2, (live && fc.x == 0 && d_extra >= 0 && d_extra < REL) ? float(pr[d_extra]) : 0.0f, 0.0f);
-                            simdgroup_multiply_accumulate(a2, rf, pfr2, a2);
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (int kc = 0; kc < NKC; kc++) {
+                        const int rt = kc * 8 + fc.x;
+                        float r0 = 0.0f, r1 = 0.0f;
+                        if (DREL == 16) {
+                            const vec<T, 2> rv = present ? *reinterpret_cast<const threadgroup vec<T, 2>*>(rel_ptr + rt) : vec<T, 2>(T(0));
+                            r0 = float(rv[0]) * kLog2e;
+                            r1 = float(rv[1]) * kLog2e;
+                        } else if (present) {
+                            r0 = (rt < DREL) ? float(rel_ptr[rt]) * kLog2e : 0.0f;
+                            r1 = (rt + 1 < DREL) ? float(rel_ptr[rt + 1]) * kLog2e : 0.0f;
+                        }
+                        frag rf; set_frag(rf, r0, r1);
+                        const int kr = kc * 8 + fc.y;
+                        const bool live = (DREL == 16) || (kr < DREL);
+                        const device PT* pr = proj + ((DREL == 16) ? kr : min(kr, DREL - 1)) * REL;
+                        if (all_in && (DREL == 16 || live)) {
+                            const int d0a = q0 - (kp0 + fc.x);
+                            const int d0b = d0a - 8;
+                            frag pfr0, pfr1;
+                            set_frag(pfr0, float(pr[d0a]), float(pr[d0a - 1]));
+                            simdgroup_multiply_accumulate(a0, rf, pfr0, a0);
+                            set_frag(pfr1, float(pr[d0b]), float(pr[d0b - 1]));
+                            simdgroup_multiply_accumulate(a1, rf, pfr1, a1);
+                            if (has_second) {
+                                frag pfr2;
+                                set_frag(pfr2, fc.x == 0 ? float(pr[d_extra]) : 0.0f, 0.0f);
+                                simdgroup_multiply_accumulate(a2, rf, pfr2, a2);
+                            }
+                        } else {
+                            int d0a = q0 - (kp0 + fc.x), d0b = d0a - 1;
+                            int d1a = d0a - 8, d1b = d1a - 1;
+                            if (has_self) {
+                                const int kx = kp0 + fc.x;
+                                if (kx == sib_self_k) d0a = 0;
+                                if (kx + 1 == sib_self_k) d0b = 0;
+                                if (kx + 8 == sib_self_k) d1a = 0;
+                                if (kx + 9 == sib_self_k) d1b = 0;
+                            }
+                            frag pfr0, pfr1;
+                            set_frag(pfr0, (live && d0a >= 0 && d0a < REL) ? float(pr[d0a]) : 0.0f,
+                                           (live && d0b >= 0 && d0b < REL) ? float(pr[d0b]) : 0.0f);
+                            simdgroup_multiply_accumulate(a0, rf, pfr0, a0);
+                            set_frag(pfr1, (live && d1a >= 0 && d1a < REL) ? float(pr[d1a]) : 0.0f,
+                                           (live && d1b >= 0 && d1b < REL) ? float(pr[d1b]) : 0.0f);
+                            simdgroup_multiply_accumulate(a1, rf, pfr1, a1);
+                            if (has_second) {
+                                frag pfr2;
+                                set_frag(pfr2, (live && fc.x == 0 && d_extra >= 0 && d_extra < REL) ? float(pr[d_extra]) : 0.0f, 0.0f);
+                                simdgroup_multiply_accumulate(a2, rf, pfr2, a2);
+                            }
                         }
                     }
                 }
@@ -2944,10 +3028,37 @@ enum Inkling2PagedAttentionMetal {
             alignas(16) threadgroup T tg_kn[4 * D];
             threadgroup T tg_vn[4 * D];
 
+        #if INK2_PREP_HOIST
+            threadgroup int tg_page_id[8];
+            threadgroup uchar tg_page_act[8];
+            const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
+            const int p = pfirst + z;
+            const int q0 = qstart + ((sib && i0 == 2) ? 1 : i0), q_max = qstart + i1;
+            const int lo_min = ink2::lowest_key(q0, base, window);
+            const int klo = max(p * PTOK, lo_min), khi = min((p + 1) * PTOK - 1, q_max);
+            const bool part_active = klo <= khi;
+            const int h_idx = (int)(sg >> 2), pk = (int)(sg & 3u);
+            const int my_kp0 = p * PTOK + (int)sg * S;
+            bool my_page_active = false, is_fast = false;
+            int pg_entry = 0;
+            if (part_active) {
+                const int hlo = max(klo, p * PTOK + h_idx * HALF), hhi = min(khi, p * PTOK + (h_idx + 1) * HALF - 1);
+                const int kp_beg = (hlo / S) * S, kp_end = (hhi / S) * S;
+                my_page_active = (hlo <= hhi) && (my_kp0 >= kp_beg) && (my_kp0 <= kp_end);
+                const int fast_beg = max(kp_beg, ((base + S - 1) / S) * S), fast_end = min(kp_end, (qstart / S - 1) * S);
+                is_fast = my_page_active && (my_kp0 >= fast_beg) && (my_kp0 <= fast_end);
+                if (my_page_active) pg_entry = is_fast ? table[(my_kp0 / S) % tlen] : ink2::page_of(table, my_kp0, S, tlen, qstart, base);
+                if (lane == 0) { tg_page_act[sg] = my_page_active ? (is_fast ? 1 : 2) : 0; tg_page_id[sg] = pg_entry; }
+            }
+            // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
+            {
+                const bool need_kv = (z == 0) || ((p + 1) * PTOK > qstart && p * PTOK <= qstart + i1);
+        #else
             // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
             {
                 const int p_est = ink2::lowest_key(qstart, base, window) / PTOK + z;
                 const bool need_kv = (z == 0) || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + i1);
+        #endif
                 if (need_kv) {
                     const bool isKey = sg < 4u;
                     const int t = (int)(sg & 3u);
@@ -3056,6 +3167,11 @@ enum Inkling2PagedAttentionMetal {
                     const int h = kvh * GQA + (QPT > 1 ? ((int)sg % GQA) : (int)sg);
                     const int r = b * L + t;
                     const bool r_live = r < live_cap;
+        #if INK2_PREP_HOIST
+                    if (!part_active) {
+                        if (lane == 0) tg_sk[sg] = r_live ? prod[size_t(r) * NTOT + SO + h] : T(0);
+                    } else {
+        #endif
                     threadgroup T* q_tg = tg_q + (int)sg * D;
                     threadgroup T* rel_tg = tg_rel + (int)sg * DREL;
                     if (!r_live) {
@@ -3075,12 +3191,24 @@ enum Inkling2PagedAttentionMetal {
                         const auto pqs = qs + h * D;
                         float qv[DPL];
                         float ss = 0.0f;
+        #if INK2_PREP_HOIST
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < DPL; i++) {
+                            const int d = (int)lane + 32 * i;
+                            qv[i] = float(pq[d]) * float(pqs[d]);
+                        }
+                        const float rv = ((int)lane < DREL) ? float(pr[RO + h * DREL + lane]) * float(rsc[h * DREL + lane]) : 0.0f;
+                        const T sk_val = pr[SO + h];
+                        _Pragma("clang loop unroll(full)")
+                        for (int i = 0; i < DPL; i++) ss = fma(qv[i], qv[i], ss);
+        #else
                         _Pragma("clang loop unroll(full)")
                         for (int i = 0; i < DPL; i++) {
                             const int d = (int)lane + 32 * i;
                             qv[i] = float(pq[d]) * float(pqs[d]);
                             ss = fma(qv[i], qv[i], ss);
                         }
+        #endif
                         ss = simd_shuffle(ink2::prep_simd_total(ss), 0);
                         const float fq = min(prm[0] / (metal::precise::sqrt(ss) + 1e-6f), 1.0f);
                         _Pragma("clang loop unroll(full)")
@@ -3089,7 +3217,9 @@ enum Inkling2PagedAttentionMetal {
                             const float c = RR ? float(static_cast<T>(qv[i] * fq)) : qv[i] * fq;
                             q_tg[d] = static_cast<T>(c * tau);
                         }
+        #if !INK2_PREP_HOIST
                         const float rv = ((int)lane < DREL) ? float(pr[RO + h * DREL + lane]) * float(rsc[h * DREL + lane]) : 0.0f;
+        #endif
                         float rss = rv * rv;
                         rss += simd_shuffle_down(rss, 8);
                         rss += simd_shuffle_down(rss, 4);
@@ -3101,18 +3231,27 @@ enum Inkling2PagedAttentionMetal {
                             const float c = RR ? float(static_cast<T>(rv * fr)) : rv * fr;
                             rel_tg[lane] = static_cast<T>(c * tau);
                         }
+        #if INK2_PREP_HOIST
+                        if (lane == 0) tg_sk[sg] = sk_val;
+        #else
                         if (lane == 0) tg_sk[sg] = pr[SO + h];
+        #endif
                     }
+        #if INK2_PREP_HOIST
+                    }
+        #endif
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        #if !INK2_PREP_HOIST
             const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
             const int p = pfirst + z;
             const int q0 = qstart + ((sib && i0 == 2) ? 1 : i0), q_max = qstart + i1;
             const int lo_min = ink2::lowest_key(q0, base, window);
             const int klo = max(p * PTOK, lo_min), khi = min((p + 1) * PTOK - 1, q_max);
             const bool part_active = klo <= khi;
+        #endif
 
             threadgroup float tg_pf[8 * 128];
             threadgroup float tg_o[2 * PAIRS_CAP * D];
@@ -3121,8 +3260,10 @@ enum Inkling2PagedAttentionMetal {
             threadgroup float tg_ps[8 * 8];
             threadgroup float tg_hm[16];
             threadgroup float tg_hl[16];
+        #if !INK2_PREP_HOIST
             threadgroup int tg_page_id[8];
             threadgroup uchar tg_page_act[8];
+        #endif
 
             const short2 fc = ink2::frag_coord(lane);
             const bool present = fc.y < pairs;
@@ -3132,14 +3273,19 @@ enum Inkling2PagedAttentionMetal {
             const int lo_row = present ? ink2::lowest_key(qpos_row, base, window) : 0;
             const int sib_skip_k = (sib && i0 == 2) ? (qstart + 1) : -1;
             const int sib_self_k = (sib && i0 == 2) ? (qstart + 2) : -1;
+        #if !INK2_PREP_HOIST
             const int h_idx = (int)(sg >> 2);
             const int pk = (int)(sg & 3u);
+        #endif
             const size_t head = (size_t)kvh * S * D;
 
             ink2::frag s0, s1;
+        #if !INK2_PREP_HOIST
             bool my_page_active = false;
             const int my_kp0 = p * PTOK + (int)sg * S;
+        #endif
             if (part_active) {
+        #if !INK2_PREP_HOIST
                 const int hlo = max(klo, p * PTOK + h_idx * HALF);
                 const int hhi = min(khi, p * PTOK + (h_idx + 1) * HALF - 1);
                 const int kp_beg = (hlo / S) * S, kp_end = (hhi / S) * S;
@@ -3154,6 +3300,7 @@ enum Inkling2PagedAttentionMetal {
                     tg_page_act[sg] = my_page_active ? (is_fast ? 1 : 2) : 0;
                     tg_page_id[sg] = pg_entry;
                 }
+        #endif
                 if (my_page_active) {
                     const threadgroup T* qptr = present ? (tg_q + fc.y * D + fc.x) : (tg_q + fc.x);
                     const threadgroup T* rel_ptr = present ? (tg_rel + fc.y * DREL) : tg_rel;
@@ -3352,8 +3499,33 @@ extension Inkling2PagedAttentionMetal {
     /// partition per step, kept rolled (the record's step of two runs the same per-partition merges,
     /// `merge_partition_scalars` then `fma`, in the same order on the same values: same bits, 0.57 KB
     /// less kernel text on g17s).
-    static func fusedPrepBodyCS(bits: Int) -> String {
+    static func fusedPrepBodyCS(bits: Int, prepHoist: Bool = false) -> String {
         var b = fused8PrepBody
+        if prepHoist {
+            b = csOnce(b, #"""
+                const float sink_val = float(tg_sk[sg]);
+"""#, #"""
+                const float sink_val = float(tg_sk[sg]);
+                T gv_hoist[E];
+                if constexpr (OGATE) {
+                    const device T* gp = prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D + lane * E;
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < E; e++) gv_hoist[e] = gp[e];
+                }
+"""#, from: "if (arrival[0] != uint(maxparts - 1)) return;")
+            b = csOnce(b, #"""
+                    if constexpr (OGATE) {
+                        const device T* gp = prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D + lane * E;
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < E; e++) {
+                            const float gv = float(gp[e]);
+"""#, #"""
+                    if constexpr (OGATE) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < E; e++) {
+                            const float gv = float(gv_hoist[e]);
+"""#, from: "if (arrival[0] != uint(maxparts - 1)) return;")
+        }
         if bits & 64 != 0 {
             // The final merge takes one partition per step (the record's step of two runs the same
             // per-partition merges in the same order).
@@ -3386,6 +3558,196 @@ extension Inkling2PagedAttentionMetal {
                     acc = fma(pv0, w, acc * a);
                 }
                 """)
+        }
+        if bits & 32 != 0 {
+            // Seiten-Vorlauf (`DARKBLOOM_INKLING2_PAGED_KV_HOIST`, bit 32, 0-ULP exact, -1g on g17s SWA & FULL):
+            // (A1+A4) enable `KV_HOIST` in `page_qk_bias_tmax_tg` (in-place `c0 + 4` K-page sector pipeline +
+            //         `all_in && DREL == 16` rel-bias `proj` pre-load);
+            // (A2) 2-GPR `ci = 0` cache-line-lead prefetch (`va_pf0, vb_pf0`, touching 32/32 = 100% of the 128 B
+            //      DRAM cache lines of the 4 KiB V-page) hoisted above Softmax + Barrier #3 (`j = 0`) and ahead of
+            //      `j`'s 8x PV MMAs (`j + 1`), keeping `va_cur/vb_cur` packed as `vec<T, 2>`;
+            // (A3) pipeline `k0 + 1` coherent `vbase` load ahead of `merge_partition_scalars` + `fma`.
+            b = csOnce(b, "((U4_OPT & 2) != 0)>(", "((U4_OPT & 2) != 0), true>(")
+            b = csOnce(b, #"""
+            if (part_active && my_page_active) {
+                float m_prev = -FLT_MAX;
+                for (int j = 0; j < pk; j++) {
+                    if (tg_page_act[h_idx * 4 + j] != 0) m_prev = max(m_prev, tg_tmax[(h_idx * 4 + j) * 8 + fc.y]);
+                }
+                const float mn = max(m_prev, tg_tmax[sg * 8 + fc.y]);
+                const float corr = exp2(m_prev - mn);
+                const float4 pfv(
+                    exp2(s0.thread_elements()[0] - mn), exp2(s0.thread_elements()[1] - mn),
+                    exp2(s1.thread_elements()[0] - mn), exp2(s1.thread_elements()[1] - mn));
+                *reinterpret_cast<threadgroup float4*>(tg_pf + sg * 128 + lane * 4) = pfv;
+                float ps = (pfv.x + pfv.y) + (pfv.z + pfv.w);
+                ps += simd_shuffle_xor(ps, ushort(1));
+                ps += simd_shuffle_xor(ps, ushort(8));
+                if (fc.x == 0) {
+                    tg_corr[sg * 8 + fc.y] = corr;
+                    tg_ps[sg * 8 + fc.y] = ps;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const int d_blk = pk, c_base = d_blk * C_PER_SG;
+            ink2::frag o[C_PER_SG];
+            _Pragma("clang loop unroll(full)")
+            for (int ci = 0; ci < C_PER_SG; ci++) o[ci] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            float half_m = -FLT_MAX, half_l = 0.0f;
+            if (part_active) {
+                for (int j = 0; j < 4; j++) {
+                    const int pg_slot = h_idx * 4 + j;
+                    const uchar act = tg_page_act[pg_slot];
+                    if (act == 0) continue;
+                    const float corr = tg_corr[pg_slot * 8 + fc.y];
+                    const float ps = tg_ps[pg_slot * 8 + fc.y];
+                    half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
+                    half_l = fma(half_l, corr, ps);
+                    const float4 pfv = *reinterpret_cast<threadgroup const float4*>(tg_pf + pg_slot * 128 + lane * 4);
+                    ink2::frag pf0, pf1;
+                    ink2::set_frag(pf0, pfv.x, pfv.y);
+                    ink2::set_frag(pf1, pfv.z, pfv.w);
+                    const device T* vpage = pages.value_page(tg_page_id[pg_slot]) + head;
+                    _Pragma("clang loop unroll(full)")
+                    for (int ci = 0; ci < C_PER_SG; ci++) {
+                        o[ci].thread_elements()[0] *= corr;
+                        o[ci].thread_elements()[1] *= corr;
+                    }
+                    if (act == 1) {
+                        const device T* vp0 = vpage + (size_t)fc.y * D + c_base * 8 + fc.x;
+                        const device T* vp1 = vp0 + 8 * D;
+                        float2 va[C_PER_SG], vb[C_PER_SG];
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < C_PER_SG; ci++) {
+                            va[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));
+                            vb[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));
+                        }
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < C_PER_SG; ci++) {
+                            ink2::frag vf0, vf1;
+                            ink2::set_frag(vf0, va[ci].x, va[ci].y);
+                            simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                            ink2::set_frag(vf1, vb[ci].x, vb[ci].y);
+                            simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                        }
+                    } else {
+                        const int kp0 = p * PTOK + pg_slot * S;
+"""#, #"""
+            const int d_blk = pk, c_base = d_blk * C_PER_SG;
+            vec<T, 2> va_pf0, vb_pf0;
+            bool pf_ready = part_active && (tg_page_act[h_idx * 4] == 1);
+            if (pf_ready) {
+                const device T* vp0 = pages.value_page(tg_page_id[h_idx * 4]) + head + (size_t)fc.y * D + c_base * 8 + fc.x;
+                va_pf0 = *reinterpret_cast<const device vec<T, 2>*>(vp0);
+                vb_pf0 = *reinterpret_cast<const device vec<T, 2>*>(vp0 + 8 * D);
+            }
+            if (part_active && my_page_active) {
+                float m_prev = -FLT_MAX;
+                for (int j = 0; j < pk; j++) {
+                    if (tg_page_act[h_idx * 4 + j] != 0) m_prev = max(m_prev, tg_tmax[(h_idx * 4 + j) * 8 + fc.y]);
+                }
+                const float mn = max(m_prev, tg_tmax[sg * 8 + fc.y]);
+                const float corr = exp2(m_prev - mn);
+                const float4 pfv(
+                    exp2(s0.thread_elements()[0] - mn), exp2(s0.thread_elements()[1] - mn),
+                    exp2(s1.thread_elements()[0] - mn), exp2(s1.thread_elements()[1] - mn));
+                *reinterpret_cast<threadgroup float4*>(tg_pf + sg * 128 + lane * 4) = pfv;
+                float ps = (pfv.x + pfv.y) + (pfv.z + pfv.w);
+                ps += simd_shuffle_xor(ps, ushort(1));
+                ps += simd_shuffle_xor(ps, ushort(8));
+                if (fc.x == 0) {
+                    tg_corr[sg * 8 + fc.y] = corr;
+                    tg_ps[sg * 8 + fc.y] = ps;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            ink2::frag o[C_PER_SG];
+            _Pragma("clang loop unroll(full)")
+            for (int ci = 0; ci < C_PER_SG; ci++) o[ci] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            float half_m = -FLT_MAX, half_l = 0.0f;
+            if (part_active) {
+                for (int j = 0; j < 4; j++) {
+                    const int pg_slot = h_idx * 4 + j;
+                    const uchar act = tg_page_act[pg_slot];
+                    if (act == 0) { pf_ready = false; continue; }
+                    const float corr = tg_corr[pg_slot * 8 + fc.y];
+                    const float ps = tg_ps[pg_slot * 8 + fc.y];
+                    half_m = max(half_m, tg_tmax[pg_slot * 8 + fc.y]);
+                    half_l = fma(half_l, corr, ps);
+                    const float4 pfv = *reinterpret_cast<threadgroup const float4*>(tg_pf + pg_slot * 128 + lane * 4);
+                    ink2::frag pf0, pf1;
+                    ink2::set_frag(pf0, pfv.x, pfv.y);
+                    ink2::set_frag(pf1, pfv.z, pfv.w);
+                    _Pragma("clang loop unroll(full)")
+                    for (int ci = 0; ci < C_PER_SG; ci++) {
+                        o[ci].thread_elements()[0] *= corr;
+                        o[ci].thread_elements()[1] *= corr;
+                    }
+                    const bool next_fast = (j + 1 < 4) && (tg_page_act[pg_slot + 1] == 1);
+                    if (act == 1) {
+                        const device T* vp0 = pages.value_page(tg_page_id[pg_slot]) + head + (size_t)fc.y * D + c_base * 8 + fc.x;
+                        vec<T, 2> va_cur[C_PER_SG], vb_cur[C_PER_SG];
+                        va_cur[0] = pf_ready ? va_pf0 : *reinterpret_cast<const device vec<T, 2>*>(vp0);
+                        vb_cur[0] = pf_ready ? vb_pf0 : *reinterpret_cast<const device vec<T, 2>*>(vp0 + 8 * D);
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 1; ci < C_PER_SG; ci++) {
+                            va_cur[ci] = *reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8);
+                            vb_cur[ci] = *reinterpret_cast<const device vec<T, 2>*>(vp0 + 8 * D + ci * 8);
+                        }
+                        if (next_fast) {
+                            const device T* nvp0 = pages.value_page(tg_page_id[pg_slot + 1]) + head + (size_t)fc.y * D + c_base * 8 + fc.x;
+                            va_pf0 = *reinterpret_cast<const device vec<T, 2>*>(nvp0);
+                            vb_pf0 = *reinterpret_cast<const device vec<T, 2>*>(nvp0 + 8 * D);
+                        }
+                        pf_ready = next_fast;
+                        _Pragma("clang loop unroll(full)")
+                        for (int ci = 0; ci < C_PER_SG; ci++) {
+                            const float2 va = float2(va_cur[ci]), vb = float2(vb_cur[ci]);
+                            ink2::frag vf0, vf1;
+                            ink2::set_frag(vf0, va.x, va.y);
+                            simdgroup_multiply_accumulate(o[ci], pf0, vf0, o[ci]);
+                            ink2::set_frag(vf1, vb.x, vb.y);
+                            simdgroup_multiply_accumulate(o[ci], pf1, vf1, o[ci]);
+                        }
+                    } else {
+                        if (next_fast) {
+                            const device T* nvp0 = pages.value_page(tg_page_id[pg_slot + 1]) + head + (size_t)fc.y * D + c_base * 8 + fc.x;
+                            va_pf0 = *reinterpret_cast<const device vec<T, 2>*>(nvp0);
+                            vb_pf0 = *reinterpret_cast<const device vec<T, 2>*>(nvp0 + 8 * D);
+                        }
+                        pf_ready = next_fast;
+                        const device T* vpage = pages.value_page(tg_page_id[pg_slot]) + head;
+                        const int kp0 = p * PTOK + pg_slot * S;
+"""#)
+            if bits & 64 != 0 {
+                b = csOnce(b, #"""
+                _Pragma("clang loop unroll(disable)")
+                for (int k0 = 0; k0 < limit; k0++) {
+                    const VecF pv0 = (k0 == own_k)
+                        ? my_merged
+                        : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)k0) * D)[lane];
+                    float a, w;
+                    ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0)), simd_shuffle(pl, ushort(k0)), a, w);
+                    acc = fma(pv0, w, acc * a);
+                }
+"""#, #"""
+                VecF pv_cur = (limit > 0)
+                    ? ((0 == own_k) ? my_merged : reinterpret_cast<const device coherent(device) VecF*>(vbase + s0 * D)[lane])
+                    : VecF(0.0f);
+                _Pragma("clang loop unroll(disable)")
+                for (int k0 = 0; k0 < limit; k0++) {
+                    const VecF pv_next = (k0 + 1 < limit)
+                        ? (((k0 + 1) == own_k) ? my_merged : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 1)) * D)[lane])
+                        : VecF(0.0f);
+                    float a, w;
+                    ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0)), simd_shuffle(pl, ushort(k0)), a, w);
+                    acc = fma(pv_cur, w, acc * a);
+                    pv_cur = pv_next;
+                }
+"""#, from: "if (arrival[0] != uint(maxparts - 1)) return;")
+            }
         }
         return b
     }
