@@ -14,6 +14,12 @@
 import Foundation
 import MLX
 
+/// Scope of a one-row teacher-forced paged forward. The engine guards its
+/// entire synchronous forward with false, including nested adapter calls.
+public enum CBv2StepperForward {
+    @TaskLocal public static var active: Bool? = nil
+}
+
 /// `CBv2SteppableModel` over any `LanguageModel` whose forward path
 /// understands `CBv2AttendingLayerCache` (Gemma 4, GPT-OSS, test fixtures).
 public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
@@ -137,6 +143,17 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
         guard let recurrent = model as? any CBv2RecurrentLanguageModelForwardable else {
             preconditionFailure(
                 "CBv2 recurrent forward reached a model without recurrent-state support")
+        }
+        // Inkling2PagedStepper consumes only the top eight. Keep the public
+        // contiguous stepper's forwardLogits diagnostic on the dense route.
+        if CBv2StepperForward.active == nil, tokens.ndim == 2, tokens.dim(0) == 1,
+            tokens.dim(1) > 16, recurrentState.count == 1,
+            caches.contains(where: { $0 is PagedLayerCache })
+        {
+            return CBv2StepperForward.$active.withValue(true) {
+                recurrent.cbv2Forward(
+                    tokens, caches: asKVCaches(caches), recurrentState: recurrentState)
+            }
         }
         return recurrent.cbv2Forward(
             tokens, caches: asKVCaches(caches), recurrentState: recurrentState)

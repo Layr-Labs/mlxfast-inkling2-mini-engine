@@ -407,6 +407,14 @@ public final class Inkling2Model: Module, LLMModel {
             }
             if let placeholder { return placeholder }
         }
+        if CBv2StepperForward.active == true, CBv2CertifiedTokenRequest.current == nil,
+            !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
+            Inkling2CertifiedHead.stepperTop8Enabled,
+            hidden.dtype == .bfloat16, hidden.size == lmHead.weight.dim(1),
+            let head = certifiedHeadIfSupported(), let y = head.stepperTop8(hidden)
+        {
+            return y
+        }
         if !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
             let coded = Inkling2BytesProjection.prefillGemv(hidden, lmHead.weight)
         {
@@ -688,5 +696,211 @@ public enum Inkling2Checkpoint {
             }
         }
         return out
+    }
+}
+
+// Certified top-eight logits for the teacher-forced paged stepper only.
+// Reuses the certified head's existing proxy and upper softcap envelope.
+import Foundation
+import MLX
+
+extension Inkling2CertifiedHead {
+    static let stepperTop8Enabled: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STEPPER_TOPK"]
+        else { return true }
+        return !["0", "false", "off", "no"].contains(raw.lowercased())
+    }()
+
+    // A SIMD group owns four rows. Assign them to a common bucket so that
+    // computing the local argmax first saves three out of four atomic updates.
+    private static let top8Bounds = MLXFast.metalKernel(
+        name: "inkling2_top8_bounds",
+        inputNames: ["codes", "scales", "meta", "x", "hnorm", "buckets"],
+        outputNames: ["hi"],
+        source: """
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup;
+        const uint base = group * 4u;
+        if (base >= uint(N)) return;
+        float acc[4][1] = {};
+        ink2_lm16_kloop<1, 4, K, N, 1, true, WARPBLK>(codes, scales, x, base, lane, acc);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j][0] = simd_sum(acc[j][0]);
+        if (lane == 0u) {
+            ulong best = 0ul;
+            ushort4 keys;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint row = base + uint(j);
+                const float2 m = reinterpret_cast<const device float2*>(meta)[row];
+                const float proxy = acc[j][0] * m.x;
+                uint lb, hb;
+                ink2_bound_bits(proxy, m.y, hnorm[0], lb, hb);
+                keys[j] = ushort(ink2_bf16_to_ord(hb));
+                const uint ord = ink2_float_to_ord(proxy);
+                if (ord != 0u) best = max(best, (ulong(ord) << 32) | ulong(row));
+            }
+            reinterpret_cast<device ushort4*>(hi)[group] = keys;
+            if (best != 0ul) atomic_max_explicit(
+                reinterpret_cast<device atomic_ulong*>(buckets + 64) + (group & 63u),
+                best, memory_order_relaxed);
+        }
+        """, header: certifiedHeader, mutableInputs: ["buckets"])
+
+    // Same four FMAs in lane order and same five shuffles as prefillGemv.
+    // Read the original BF16 weight directly for the small set of survivors.
+    private static let top8Dot = """
+
+        template <int WIDTH>
+        static inline __attribute__((always_inline)) uint ink2_top8_dot(
+            const device bfloat* w, const device bfloat* x, uint row, uint lane)
+        {
+            const device bfloat4* wp = reinterpret_cast<const device bfloat4*>(
+                w + size_t(row) * WIDTH);
+            const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(x);
+            float a = 0.0f;
+            #pragma clang loop unroll(disable)
+            for (uint col = lane; col < uint(WIDTH / 4); col += 32u) {
+                const float4 u = float4(wp[col]), v = float4(xp[col]);
+                a = fma(u.x, v.x, a);
+                a = fma(u.y, v.y, a);
+                a = fma(u.z, v.z, a);
+                a = fma(u.w, v.w, a);
+            }
+            #pragma unroll
+            for (ushort d = 16; d >= 1; d >>= 1) a += simd_shuffle_down(a, d);
+            return uint(as_type<ushort>(static_cast<bfloat>(a)));
+        }
+        """
+
+    // Distinct buckets imply distinct seeds. Their eighth largest exact
+    // logit is a valid lower bound irrespective of proxy/seed quality.
+    private static let top8Threshold = MLXFast.metalKernel(
+        name: "inkling2_top8_threshold",
+        inputNames: ["hi", "buckets", "w", "x", "table", "upper"],
+        outputNames: ["state"],
+        source: """
+        (void)hi; // MLX data dependency on bounds and its bucket writes.
+        threadgroup float sample[64];
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        for (uint b = sg; b < 64u; b += 8u) {
+            const ulong pair = reinterpret_cast<const device ulong*>(buckets + 64)[b];
+            const uint row = uint(pair);
+            float score = -INFINITY;
+            if (pair != 0ul && row < uint(N)) {
+                const uint bits = ink2_top8_dot<K>(w, x, row, lane);
+                if (lane == 0u) score = table[bits];
+            }
+            if (lane == 0u) sample[b] = score;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (thread_index_in_threadgroup == 0u) {
+            float top[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) top[j] = -INFINITY;
+            bool failed = false;
+            #pragma clang loop unroll(disable)
+            for (int b = 0; b < 64; ++b) {
+                float v = sample[b];
+                if (isnan(v)) { failed = true; break; }
+                if (v <= top[7]) continue;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float prior = top[j];
+                    top[j] = max(v, prior);
+                    v = min(v, prior);
+                }
+            }
+            // Search in BF16 numeric order, including both signed zeros.
+            // upper is monotone even at a local dip in the softcap table.
+            uint lo = ink2_bf16_to_ord(0xff80u);
+            uint end = ink2_bf16_to_ord(0x7f80u);
+            if (!failed && top[7] > -INFINITY) {
+                while (lo < end) {
+                    const uint mid = (lo + end) >> 1;
+                    if (upper[ink2_ord_to_bf16(mid)] < top[7]) lo = mid + 1u;
+                    else end = mid;
+                }
+            }
+            state[0] = 0u;
+            state[1] = lo;
+        }
+        """, header: certifiedHeader + top8Dot)
+
+    // Strict pruning only. Keep all ties, including at the eighth logit.
+    private static let top8List = MLXFast.metalKernel(
+        name: "inkling2_top8_list",
+        inputNames: ["hi", "state"], outputNames: ["ids"],
+        source: """
+        const uint base = thread_position_in_grid.x * 4u;
+        const uint threshold = state[1];
+        uint mask = 0u;
+        if (base < uint(N)) {
+            const ushort4 v = reinterpret_cast<const device ushort4*>(hi)[base / 4u];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) if (uint(v[j]) >= threshold) mask |= 1u << j;
+        }
+        const uint vote = popcount(mask), total = simd_sum(vote);
+        if (total != 0u) {
+            uint start = 0u;
+            if (thread_index_in_simdgroup == 0u) {
+                start = atomic_fetch_add_explicit(
+                    reinterpret_cast<device atomic_uint*>(state), total, memory_order_relaxed);
+            }
+            uint out = simd_broadcast_first(start) + simd_prefix_exclusive_sum(vote);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) if (mask & (1u << j)) ids[out++] = base + uint(j);
+        }
+        """, mutableInputs: ["state"])
+
+    // A strided loop handles any list length up to the entire vocabulary.
+    private static let top8Finish = MLXFast.metalKernel(
+        name: "inkling2_top8_finish",
+        inputNames: ["ids", "state", "w", "x", "table"], outputNames: ["out"],
+        source: """
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup;
+        const uint count = state[0];
+        for (uint pos = group; pos < count; pos += uint(GROUPS)) {
+            const uint row = ids[pos];
+            const uint bits = ink2_top8_dot<K>(w, x, row, lane);
+            if (lane == 0u) out[row] = table[bits];
+        }
+        """, header: top8Dot)
+
+    func stepperTop8(_ hidden: MLXArray) -> MLXArray? {
+        let n = rows, k = columns
+        guard n >= 8, n % 4 == 0, k > 0, k % 256 == 0,
+            hidden.dtype == .bfloat16, hidden.ndim > 0,
+            hidden.dim(-1) == k, hidden.size == k
+        else { return nil }
+
+        let x = hidden.reshaped([1, k])
+        let (norm, buckets) = Self.upperNormWithTau(x)
+        let warp = Self.lm16WarpBlkActive && codes4WarpBlk != nil && scales4WarpBlk != nil
+        let codes = warp ? codes4WarpBlk! : codes4
+        let scales = warp ? scales4WarpBlk! : scales4
+        let hi = Self.top8Bounds(
+            [codes, scales, rowMeta4, x, norm, buckets],
+            template: [("K", k), ("N", n), ("WARPBLK", warp)],
+            grid: (((n + 31) / 32) * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[n]], outputDTypes: [.uint16])[0]
+        let state = Self.top8Threshold(
+            [hi, buckets, weight, x, softcapTable, upperEnvelope],
+            template: [("K", k), ("N", n)],
+            grid: (256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[8]], outputDTypes: [.uint32])[0]
+        let ids = Self.top8List(
+            [hi, state], template: [("N", n)],
+            grid: (((n + 1023) / 1024) * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[n]], outputDTypes: [.uint32])[0]
+        let groups = 2048
+        let out = Self.top8Finish(
+            [ids, state, weight, x, softcapTable],
+            template: [("K", k), ("GROUPS", groups)],
+            grid: (groups * 32, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[n]], outputDTypes: [.float32], initValue: -Float.infinity)[0]
+        return out.reshaped(Array(hidden.shape.dropLast()) + [n])
     }
 }

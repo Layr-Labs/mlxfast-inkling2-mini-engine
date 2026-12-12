@@ -686,6 +686,7 @@ public enum Inkling2PagedAttention {
             hasGate: fusedGate != nil,
             hasGateLut: hasGateLut,
             prefillReg8: prefillReg8,
+            prefillGrid: prefillReg8 ? Self.prefillAttnGrid : 0,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
                 && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
             u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0)
@@ -1169,6 +1170,13 @@ public enum Inkling2PagedAttention {
     static let densePrefillEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
 
+    // Yukon f02a4193. Bit 0 traverses KV heads first. Bit 1 reads the
+    // first pair of value fragments before the last query-key operation.
+    private static let prefillAttnGrid: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ATTN_GRID"] ?? "3"
+        return (Int(raw) ?? 0) & 3
+    }()
+
     private static let densePrefillValueStagesEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1") == "1"
 
@@ -1217,6 +1225,11 @@ public enum Inkling2PagedAttention {
         var hasGateLut: Bool = false
         /// All-register `REG_NF=8, STAGE_NF=0` + pipelined `Q*K^T`/`P*V` prefill attention.
         var prefillReg8: Bool = false
+        var prefillGrid: Int = 0
+        var activePrefillGrid: Int {
+            densePrefill && prefillReg8 && prefillSimdgroups == 1 && headDim == 128 && gqa <= 3
+                ? prefillGrid : 0
+        }
         var combinePrefillValueStages: Bool = false
         var u4Opt: Int = 0
         var prep: PrepVariant? = nil
@@ -1290,12 +1303,14 @@ public enum Inkling2PagedAttention {
                     + (p.prepackOProj ? "_pp" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
+                let gridSuffix = (activePrefillGrid & 1 != 0 ? "_qb" : "")
+                    + (activePrefillGrid & 2 != 0 ? "_ve" : "")
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
                     + (psub > 1 ? "_p\(psub)" : "")
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
                     + (hasGate ? (hasGateLut ? "_oglut" : "_og") : "")
-                    + (prefillReg8 ? "_r8" : "")
+                    + (prefillReg8 ? "_r8" : "") + gridSuffix
                     + (combinePrefillValueStages ? "_pv_stage" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             }
@@ -1391,7 +1406,8 @@ public enum Inkling2PagedAttention {
                             : Inkling2PagedAttentionMetal.fusedBody
                     case .prefill:
                         body = Inkling2PagedAttentionMetal.prefillSource(
-                            combineValueStages: variant.combinePrefillValueStages)
+                            combineValueStages: variant.combinePrefillValueStages,
+                            grid: variant.activePrefillGrid)
                     default:
                         body =
                             variant.psub == 8
