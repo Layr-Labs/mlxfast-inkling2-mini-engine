@@ -51,8 +51,8 @@ enum Inkling2PrefillOpt {
         "DARKBLOOM_INKLING2_PREFILL_CTRL_OPT", default: d71Enabled ? 1 : 0)
     /// `DARKBLOOM_INKLING2_MOE_PREFILL_OPT` bitmask (default `20` = `PLAN_HYBRID32 | MX_BK64`):
     /// - `1`: `INLINE_RAW` (single-loop inline raw fallback, fixes outlined-lambda `alloca 57->22` spill).
-    /// - `2`: `PLAN_CONTIG` (4-tier expert-contiguous LPT `ADAPT=2` + interleaved `flag=1/2` `nt=4*xblk+{0,1}/{2,3}`).
-    /// - `4`: `PLAN_HYBRID32` (expert-contiguous LPT `ADAPT=3`: `>48 -> 2x2`, `33..48 -> lockstep 1x4 32+(1..16)`).
+    /// - `2`: `PLAN_CONTIG` (4-tier expert-contiguous LPT `ADAPT=2` + interleaved column blocks for `flag=1/2`).
+    /// - `4`: `PLAN_HYBRID32` (expert-contiguous LPT `ADAPT=3`, split columns above 48 rows and emit 32 + remainder for 33...48 rows).
     /// - `8`: `CB5_RANK` (5-bit E4M3 rank-codebook NVFP4 scale packing, `D<=64`, `tg_sc[64]` BF16 LUT, `DIRECT_RANK` for `D<=32`).
     /// - `16`: `MX_BK64` (`BK=64` NAX loop for `regNaxMXFP8` over unchanged `584 u4` chunks).
     /// - `32`: `ACT_ALU` (bypass 512 KiB `activationFactors` L2-thrashing LUT, exact `0-ULP` ALU SwiGLU).
@@ -94,6 +94,8 @@ enum Inkling2PrefillOpt {
     }()
     static let moeUpGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: d74Enabled ? 1 : 0) != 0
     static let moeDownGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY", default: 1) != 0
+    /// Use two SIMD groups for adaptive NVFP4 down projections. Zero restores four.
+    static let pairNVDown: Bool = envInt("INK2_PRE_NV_DOWN_PAIR", default: 1) != 0
     /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `0` = baseline 1-TG 1024t `planKernel`):
     /// - `1`: 1-TG 512t (16-SG) privatized histogram + register-cached `uint4` + zero-atomic Phase-3 scatter (`planFastKernel`).
     /// - `2`: router-epilogue per-TG histogram (`Inkling2ExactFP32`) + multi-TG zero-atomic parallel scatter (`planParKernel`).
@@ -172,7 +174,7 @@ enum Inkling2MoEPrefill {
     static var regNaxActive: Bool {
         active && (regNaxOverride ?? regNaxEnabled) && tileOverride == nil && envTile == nil && envDownTile == nil
     }
-    /// `0` (default) = ADAPT 1x4/2x2 + 3-bucket LPT (`xitem` W13, `xnt` W2, zero-IPF);
+    /// `0` (default) = adaptive 1x4/2x2 (1x2/2x1 for paired NVFP4 down);
     /// `1` = fixed `2x4` (`xitem`) W13 + `2x2` (`xnt`) W2 (zero-IPF).
     static let regNaxMode: Int = {
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_REGNAX_MODE"] ?? "") ?? 0
@@ -3284,9 +3286,16 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let banded = traversal == .bands16
         let nTiles = bank.outputs / 32
         let effLmode = (cfg.lmode == 1 && nTiles % 4 != 0) ? 0 : cfg.lmode
-        let effSgN = (effLmode == 1) ? 2 : ((nTiles % cfg.sgN == 0) ? cfg.sgN : 2)
+        // SGN counts columns per 32-row half. The launch key and LUT stride
+        // already track SGN, so keep a single source of the group width.
+        let effSgN: Int
+        if effLmode == 1 {
+            effSgN = !up && !isMx && Inkling2PrefillOpt.pairNVDown ? 1 : 2
+        } else {
+            effSgN = nTiles % cfg.sgN == 0 ? cfg.sgN : 2
+        }
         let effThreads = 2 * effSgN * 32
-        let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
+        let nGroups = nTiles / (effLmode == 1 ? 2 * effSgN : effSgN)
         let allFit = allFitOverride ?? pack.allFit
         let fastDeq = (Inkling2PrefillOpt.regNaxOpt & 1) != 0
         let interleave = (effLmode == 1) && ((opt & 6) != 0)
@@ -3513,24 +3522,23 @@ __attribute__((always_inline))
 inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
                         thread uint& nt, thread uint& m_off, thread uint& m_rem) {
     constexpr uint N_TILES = uint(N >> 5);
-    if constexpr (LMODE == 0) {
-        m_off = (sgid / uint(SGN)) * 32u;
-        if (m_off >= cnt) return false;
-        m_rem = min(32u, cnt - m_off);
-        nt = xblk * uint(SGN) + (sgid % uint(SGN));
-    } else if (flag == 0u) {
-        m_off = 0u; m_rem = cnt;
-        nt = xblk * 4u + sgid;
-    } else {
-        m_off = (sgid >> 1u) * 32u;
-        if (m_off >= cnt) return false;
-        m_rem = min(32u, cnt - m_off);
-        if constexpr (INTERLEAVE_FLAG) {
-            nt = xblk * 4u + ((flag == 2u) ? 2u : 0u) + (sgid & 1u);
-        } else {
-            nt = ((flag == 2u) ? (N_TILES >> 1u) : 0u) + xblk * 2u + (sgid & 1u);
+    constexpr uint width = uint(SGN);
+    if constexpr (LMODE == 1) {
+        if (flag == 0u) {
+            m_off = 0u;
+            m_rem = cnt;
+            nt = xblk * (2u * width) + sgid;
+            return nt < N_TILES;
         }
+        // Fold each split descriptor into a fixed-layout column block.
+        // With width one, both SIMD groups consume the same packed weight tile.
+        const uint side = uint(flag == 2u);
+        xblk = INTERLEAVE_FLAG ? 2u * xblk + side : xblk + side * (N_TILES / (2u * width));
     }
+    m_off = (sgid / width) * 32u;
+    if (m_off >= cnt) return false;
+    m_rem = min(32u, cnt - m_off);
+    nt = xblk * width + sgid % width;
     return nt < N_TILES;
 }
 
@@ -4058,7 +4066,7 @@ for (uint r = 0u; r < 6u; ++r) {
 if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory_order_relaxed);
 """#, header: regNaxPackHeader)
 
-    // Runtime Register-to-NAX cap64 1-dispatch NVFP4-sc5 kernel (ADAPT 1x4/2x2, BK=64 or zero-tgX GATHER_BK=32/16, zero-IPF)
+    // Runtime Register-to-NAX cap64 1-dispatch NVFP4-sc5 kernel (ADAPT 1x(2*SGN)/2xSGN, BK=64 or zero-tgX GATHER_BK=32/16, zero-IPF)
     private static let regNaxNVFP4Kernel = MLXFast.metalKernel(
         name: "inkling2_regnax_nvfp4",
         inputNames: ["x", "tiles", "order", "chunks", "raw_s", "gs", "caps", "sc_lut"],
@@ -4080,7 +4088,11 @@ if constexpr (BAND_16) {
     item0 = int(index / width);
 }
 if constexpr (COMPACT_GRID) {
-    if (tiles[item0 * 4] < 0) return;
+    // No shared setup on the paired register path. The loop's first int4
+    // already contains the sentinel, so skip the separate scalar probe.
+    if constexpr (SGN != 1 || !REGISTER_UNPACK || RANK_CB) {
+        if (tiles[item0 * 4] < 0) return;
+    }
 } else {
     const int4 tmeta0 = *reinterpret_cast<const device int4*>(tiles + item0 * 4);
     if (tmeta0.x < 0) return;
