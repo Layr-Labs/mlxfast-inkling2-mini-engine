@@ -481,6 +481,9 @@ public protocol CBv2SequenceKV: AnyObject {
     /// Promote W=3 sibling branch 2 (physical slot `offset - 1`) into `offset - 2`
     /// and retreat cursor by 1, preserving exact KV history when branch 2 wins.
     func promoteSiblingBranch2()
+    /// Generalized tree-branch promotion: copy physical slot `offset - srcBack` into
+    /// `offset - dstBack` and retreat cursor by `rollbackCount`.
+    func promoteSiblingSlot(srcBack: Int, dstBack: Int, rollbackCount: Int)
 
     // MARK: Speculative (MTP) writes
 
@@ -536,6 +539,7 @@ extension CBv2SequenceKV {
     /// Default: no-op (rows whose plain rollback is already value-exact).
     public func beginSpeculativeWrite() {}
     public func promoteSiblingBranch2() { rollback(1) }
+    public func promoteSiblingSlot(srcBack: Int, dstBack: Int, rollbackCount: Int) { rollback(rollbackCount) }
     /// Default: no-op.
     public func commitSpeculativeWrite() {}
 }

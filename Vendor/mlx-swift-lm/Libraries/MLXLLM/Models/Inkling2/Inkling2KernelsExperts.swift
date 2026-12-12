@@ -298,7 +298,7 @@ extension Inkling2Kernels {
         if constexpr (PACK_PLAN) {
             (void)order;
             ink2_pw = uint(items[ink2_iy]);
-            pairs = int((ink2_pw >> 7u) & 3u);
+            pairs = int((ink2_pw >> 7u) & 7u);
             if (pairs == 0) {
                 return;
             }
@@ -1780,7 +1780,7 @@ extension Inkling2Kernels {
                 int off;
                 __attribute__((always_inline)) inline int operator[](int i) const {
                     if constexpr (PACK_PLAN) {
-                        return int((word >> uint(9 + (off + i) * 5)) & 31u);
+                        return int((word >> uint(10 + (off + i) * 5)) & 31u);
                     } else {
                         return int(ord[off + i]);
                     }
@@ -1796,7 +1796,7 @@ extension Inkling2Kernels {
                 int off;
                 __attribute__((always_inline)) inline int operator[](int i) const {
                     if constexpr (PACK_PLAN) {
-                        return int((word >> uint(9 + (off + i) * 5)) & 31u);
+                        return int((word >> uint(10 + (off + i) * 5)) & 31u);
                     } else {
                         return int(ord[off + i]);
                     }
@@ -3773,7 +3773,7 @@ inline void ink2e_mxp6_dot_r1(
             const uint nt = uint(DT);
             const int item = int(gtid / uint(DT));
             const int live = min(ROWS, max(1, liveRows[0]));
-            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            const int sibMode = (ROWS == 3 || ROWS == 4) ? sibFlag[0] : 0;
             threadgroup T ysh[ROWS * TOPK][PT];
             threadgroup int rk_order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
@@ -3802,7 +3802,7 @@ inline void ink2e_mxp6_dot_r1(
             int expert = -1, pairs = 0, ink2_off = 0;
             if constexpr (PACK_PLAN) {
                 ink2_pw = uint(items[item]);
-                pairs = int((ink2_pw >> 7u) & 3u);
+                pairs = int((ink2_pw >> 7u) & 7u);
                 expert = (pairs > 0) ? int(ink2_pw & 127u) : -1;
             } else {
                 expert = items[item * 3];
@@ -3816,10 +3816,11 @@ inline void ink2e_mxp6_dot_r1(
             if (effExpert >= 0) {
                 uint effPw = ink2_pw;
                 if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
-                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
+                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 10u) & 31u) : 0u;
                     if (pairs == 0) effPw = 0u;
-                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
-                    else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
+                    else if (pairs == 1) effPw = (ink2_pw & 0x00007FFFu) | (s0 << 15u) | (s0 << 20u) | (s0 << 25u);
+                    else if (pairs == 2) effPw = (ink2_pw & 0x000FFFFFu) | (s0 << 20u) | (s0 << 25u);
+                    else if (pairs == 3) effPw = (ink2_pw & 0x01FFFFFFu) | (s0 << 25u);
                 }
                 const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
                 const int sub = int(tid) % SK;
@@ -3879,7 +3880,7 @@ inline void ink2e_mxp6_dot_r1(
                         h3 = static_cast<T>(sum);
                     }
                     const ushort h3_bits = as_type<ushort>(h3);
-                    const int q0 = (sib && t == 2) ? 1 : t;
+                    const int q0 = (sibMode == 1 && t == 2) ? 1 : ((ROWS == 4 && t == 3 && (sibMode == 2 || sibMode == 3)) ? (sibMode - 1) : t);
                     T hh[3];
                     if constexpr (ROWS <= 3) {
                         const T h3_r0 = as_type<T>(simd_shuffle(h3_bits, ushort(j)));
@@ -3928,7 +3929,7 @@ inline void ink2e_mxp6_dot_r1(
                 const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
                 const float4 c4 = ((const device float4*)cw)[e];
                 const float norm = 1.0f / metal::precise::sqrt(float(5));
-                const int q0 = (sib && t == 2) ? 1 : t;
+                const int q0 = (sibMode == 1 && t == 2) ? 1 : ((ROWS == 4 && t == 3 && (sibMode == 2 || sibMode == 3)) ? (sibMode - 1) : t);
                 T hh[3];
                 #pragma unroll
                 for (int u = 0; u < 3; u++) {
@@ -3976,9 +3977,10 @@ inline void ink2e_mxp6_dot_r1(
             const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
             T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
-            T sh0 = h0, sh1 = h1, sh2 = h2;
+            T sh1_0 = h0, sh1_1 = h1, sh1_2 = h2, sh2_0 = h0, sh2_1 = h1, sh2_2 = h2;
             for (int t = 0; t < live; t++) {
-                if (sib && t == 2) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                if ((sibMode == 1 && t == 2) || (sibMode == 2 && t == 3)) { h0 = sh1_0; h1 = sh1_1; h2 = sh1_2; }
+                else if (sibMode == 3 && t == 3) { h0 = sh2_0; h1 = sh2_1; h2 = sh2_2; }
                 float sum = 0.0f;
                 #pragma unroll
                 for (int k = 0; k < TOPK; k++) {
@@ -4000,7 +4002,8 @@ inline void ink2e_mxp6_dot_r1(
                 sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
                 sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
                 h0 = h1; h1 = h2; h2 = h3;
-                if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+                if (t == 0) { sh1_0 = h0; sh1_1 = h1; sh1_2 = h2; }
+                if (t == 1) { sh2_0 = h0; sh2_1 = h1; sh2_2 = h2; }
             }
             """,
         header: expertsGemvHeader,
@@ -4975,7 +4978,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
-                    let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
+                    let useDT16 = fusedDownPostDT16Enabled && (rows == 3 || rows == 4) && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
                     let fusedDT = useDT16 ? 16 : downThreads
                     let fusedPT = useDT16 ? 2 : downPerTile

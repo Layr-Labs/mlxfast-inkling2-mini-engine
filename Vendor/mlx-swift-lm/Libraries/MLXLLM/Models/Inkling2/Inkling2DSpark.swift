@@ -2452,14 +2452,29 @@ public final class Inkling2DSparkModel: Module {
         """, header: metalHeader)
 
     private static let specPreambleMixBody = """
-        const bool sib = (K == 2) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
+        const int sibMode = (K == 2 || K == 3) ? (HAS_SIB ? sibFlag[0] : ((params_shape[0] > 4) ? params[4] : 0)) : 0;
         const bool isM = (tg >= 3u * uint(N));
         uint row;
         if (isM) {
             int acc = 0, col = 0;
-            if (sib) {
+            if (sibMode == 1) {
                 if (drafts[0] == targets[0]) { acc = 1; col = 1; }
                 else if (drafts[1] == targets[0]) { acc = 1; col = 2; }
+            } else if (K == 3 && sibMode == 2) {
+                if (drafts[0] == targets[0]) {
+                    acc = (drafts[1] == targets[1]) ? 2 : 1; col = acc;
+                } else if (drafts[2] == targets[0]) {
+                    acc = 1; col = 3;
+                }
+            } else if (K == 3 && sibMode == 3) {
+                if (drafts[0] == targets[0]) {
+                    if (drafts[1] == targets[1]) { acc = 2; col = 2; }
+                    else if (drafts[2] == targets[1]) { acc = 2; col = 3; }
+                    else { acc = 1; col = 1; }
+                }
+            } else if (K == 3 && sibMode == 4) {
+                for (int i = 0; i < 2; i++) { if (drafts[i] == targets[i]) acc++; else break; }
+                col = acc;
             } else {
                 for (int i = 0; i < K; i++) { if (drafts[i] == targets[i]) acc++; else break; }
                 col = acc;
@@ -2473,8 +2488,12 @@ public final class Inkling2DSparkModel: Module {
             }
         } else {
             row = tg % uint(N);
-            if (sib && row == 1u && drafts[0] != targets[0] && drafts[1] == targets[0]) {
+            if (sibMode == 1 && row == 1u && drafts[0] != targets[0] && drafts[1] == targets[0]) {
                 row = 2u;
+            } else if (K == 3 && sibMode == 2 && row == 1u && drafts[0] != targets[0] && drafts[2] == targets[0]) {
+                row = 3u;
+            } else if (K == 3 && sibMode == 3 && row == 2u && drafts[0] == targets[0] && drafts[1] != targets[1] && drafts[2] == targets[1]) {
+                row = 3u;
             }
         }
         const uint ai = isM ? 3u : (tg / uint(N));
@@ -2516,11 +2535,22 @@ public final class Inkling2DSparkModel: Module {
             const device uint4* inW4 = (const device uint4*)inputNormW;
             float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f); float ss = 0.0f;
             if (pos == 0u) {
-                const bool sib = (K == 2) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
+                const int sibMode = (K == 2 || K == 3) ? (HAS_SIB ? sibFlag[0] : ((params_shape[0] > 4) ? params[4] : 0)) : 0;
                 int col = 0;
-                if (sib) {
+                if (sibMode == 1) {
                     if (drafts[0] == targets[0]) col = 1;
                     else if (drafts[1] == targets[0]) col = 2;
+                } else if (K == 3 && sibMode == 2) {
+                    if (drafts[0] == targets[0]) col = (drafts[1] == targets[1]) ? 2 : 1;
+                    else if (drafts[2] == targets[0]) col = 3;
+                } else if (K == 3 && sibMode == 3) {
+                    if (drafts[0] == targets[0]) {
+                        if (drafts[1] == targets[1]) col = 2;
+                        else if (drafts[2] == targets[1]) col = 3;
+                        else col = 1;
+                    }
+                } else if (K == 3 && sibMode == 4) {
+                    for (int i = 0; i < 2; i++) { if (drafts[i] == targets[i]) col++; else break; }
                 } else {
                     for (int i = 0; i < K; i++) { if (drafts[i] == targets[i]) col++; else break; }
                 }
@@ -3429,19 +3459,26 @@ public final class Inkling2DSparkModel: Module {
                     const int sibTok = sibIn[0];
                     const float sibP2 = as_type<float>(sibIn[1]);
                     if (STEP == 1 && APPEND_PREV == 1 && previousRowCount[b] >= 2 && sibTok >= 0 && sibTok != prev0[b] && sibP2 >= max(sibMinP, sibUpT)) {
-                        token[2u * b] = prev0[b];
-                        token[2u * b + 1u] = sibTok;
+                        if constexpr (W4_TREE) {
+                            token[3u * b] = prev0[b];
+                            token[3u * b + 1u] = sibTok;
+                            token[3u * b + 2u] = prev0[b];
+                        } else {
+                            token[2u * b] = prev0[b];
+                            token[2u * b + 1u] = sibTok;
+                        }
                         probability[b] = prevP;
                         rowCount[b] = 3;
                         sibOut[0] = 1; sibOut[1] = 0;
                     } else {
                         if constexpr (APPEND_PREV == 0) { token[b] = 0; }
+                        else if constexpr (APPEND_PREV == 1 && W4_TREE) { token[3u * b] = prev0[b]; token[3u * b + 1u] = 0; token[3u * b + 2u] = 0; }
                         else if constexpr (APPEND_PREV == 1) { token[2u * b] = prev0[b]; token[2u * b + 1u] = 0; }
                         else if constexpr (APPEND_PREV == 2) { token[3u * b] = prev0[b]; token[3u * b + 1u] = prev1[b]; token[3u * b + 2u] = 0; }
                         else { token[4u * b] = prev0[b]; token[4u * b + 1u] = prev1[b]; token[4u * b + 2u] = prev2[b]; token[4u * b + 3u] = 0; }
                         probability[b] = prevP;
                         rowCount[b] = previousRowCount[b];
-                        sibOut[0] = 0; sibOut[1] = 0;
+                        sibOut[0] = W4_TREE ? 4 : 0; sibOut[1] = 0;
                     }
                 }
                 return;
@@ -3475,8 +3512,8 @@ public final class Inkling2DSparkModel: Module {
                         }
                     }
                 }
-                ulong gk2 = (STEP == 0 && validCand && tk != gi) ? dspark_pack_cand(sc, tk) : 0ul;
-                if constexpr (STEP == 0) {
+                ulong gk2 = ((STEP == 0 || (W4_TREE && STEP == 1)) && validCand && tk != gi) ? dspark_pack_cand(sc, tk) : 0ul;
+                if constexpr (STEP == 0 || (W4_TREE && STEP == 1)) {
                     #pragma unroll
                     for (ushort d = 8; d > 0; d >>= 1) gk2 = max(gk2, dspark_shuf_u64(gk2, d));
                 }
@@ -3494,6 +3531,59 @@ public final class Inkling2DSparkModel: Module {
                         sibOut[0] = (gi2 != 0xFFFFFFFFu) ? int(gi2) : -1;
                         sibOut[1] = as_type<int>(p2);
                         rowCount[b] = (prevRows == 1 && cumP >= rowSkipParams[1] && p >= rowSkipParams[5]) ? 2 : prevRows;
+                    } else if constexpr (STEP == 1 && APPEND_PREV == 1 && W4_TREE) {
+                        const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
+                        const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
+                        const float treeMinP = rowSkipParams_shape[0] > 13 ? rowSkipParams[13] : 2.0f;
+                        const bool allowS1Fork = (rowSkipParams_shape[0] > 14 && rowSkipParams[14] > 0.5f);
+                        const int sibTok = sibIn[0];
+                        const float sibP2 = as_type<float>(sibIn[1]);
+                        const uint gi2 = dspark_unpack_idx(gk2);
+                        const float sc2 = dspark_unpack_val(gk2);
+                        const float c2 = (gi2 != 0xFFFFFFFFu && isfinite(sc2)) ? (cap > 0.0f ? metal::precise::tanh(sc2 / cap) * cap : sc2) : -INFINITY;
+                        const float p2_s1 = (gi2 != 0xFFFFFFFFu && isfinite(top) && mass >= 1.0f) ? min(1.0f, metal::precise::exp((c2 - cappedTop) * effInvT) / mass) : 0.0f;
+                        const float cumP2 = prevP * p2_s1;
+                        const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
+                        const bool hasRootSib = (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b]);
+                        const bool hasS1Sib = (allowS1Fork && prevRows == 2 && gi2 != 0xFFFFFFFFu && gi2 != gi);
+                        const int tok1 = int(gi == 0xFFFFFFFFu ? (HAS_MAP ? tokenMap[0] : 0u) : gi);
+                        if (linKeep3) {
+                            const float evRoot = (hasRootSib && sibP2 >= treeMinP) ? sibP2 : 0.0f;
+                            const float evS1 = (hasS1Sib && cumP2 >= treeMinP) ? cumP2 : 0.0f;
+                            if (evRoot > 0.0f && evRoot >= evS1) {
+                                token[3u * b + 1u] = tok1;
+                                token[3u * b + 2u] = sibTok;
+                                rowCount[b] = 4;
+                                sibOut[0] = 2; sibOut[1] = 0;
+                            } else if (evS1 > 0.0f) {
+                                token[3u * b + 1u] = tok1;
+                                token[3u * b + 2u] = int(gi2);
+                                rowCount[b] = 4;
+                                sibOut[0] = 3; sibOut[1] = 0;
+                            } else {
+                                token[3u * b + 1u] = tok1;
+                                token[3u * b + 2u] = prev0[b];
+                                rowCount[b] = 3;
+                                sibOut[0] = 4; sibOut[1] = 0;
+                            }
+                        } else if (hasRootSib && sibP2 >= max(sibMinP, sibUpT)) {
+                            if (cumP >= treeMinP && p >= rowSkipParams[6]) {
+                                token[3u * b + 1u] = tok1;
+                                token[3u * b + 2u] = sibTok;
+                                rowCount[b] = 4;
+                                sibOut[0] = 2; sibOut[1] = 0;
+                            } else {
+                                token[3u * b + 1u] = sibTok;
+                                token[3u * b + 2u] = prev0[b];
+                                rowCount[b] = 3;
+                                sibOut[0] = 1; sibOut[1] = 0;
+                            }
+                        } else {
+                            token[3u * b + 1u] = tok1;
+                            token[3u * b + 2u] = prev0[b];
+                            rowCount[b] = prevRows;
+                            sibOut[0] = 4; sibOut[1] = 0;
+                        }
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
                         const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
                         const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
@@ -3533,7 +3623,7 @@ public final class Inkling2DSparkModel: Module {
                         const float value = cap > 0.0f ? metal::precise::tanh(raw / cap) * cap : raw;
                         mass += metal::precise::exp((value - cappedTop) * effInvT);
                         minSc = min(minSc, value);
-                        if constexpr (STEP == 0) {
+                        if constexpr (STEP == 0 || (W4_TREE && STEP == 1)) {
                             if (candTok[k] != gi) gk2 = max(gk2, dspark_pack_cand(raw, candTok[k]));
                         }
                     }
@@ -3562,6 +3652,9 @@ public final class Inkling2DSparkModel: Module {
                     }
                     #pragma unroll
                     for (ushort d = 16; d > 0; d >>= 1) gk2 = max(gk2, dspark_shuf_u64(gk2, d));
+                } else if constexpr (W4_TREE && STEP == 1) {
+                    #pragma unroll
+                    for (ushort d = 16; d > 0; d >>= 1) gk2 = max(gk2, dspark_shuf_u64(gk2, d));
                 }
                 if (lane == 0u) {
                     if (alpha > 0.0f && isfinite(minSc)) mass += alpha * metal::precise::exp((minSc - cappedTop) * effInvT);
@@ -3577,6 +3670,59 @@ public final class Inkling2DSparkModel: Module {
                         sibOut[0] = (gi2 != 0xFFFFFFFFu) ? int(gi2) : -1;
                         sibOut[1] = as_type<int>(p2);
                         rowCount[b] = (prevRows == 1 && cumP >= rowSkipParams[1] && p >= rowSkipParams[5]) ? 2 : prevRows;
+                    } else if constexpr (STEP == 1 && APPEND_PREV == 1 && W4_TREE) {
+                        const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
+                        const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
+                        const float treeMinP = rowSkipParams_shape[0] > 13 ? rowSkipParams[13] : 2.0f;
+                        const bool allowS1Fork = (rowSkipParams_shape[0] > 14 && rowSkipParams[14] > 0.5f);
+                        const int sibTok = sibIn[0];
+                        const float sibP2 = as_type<float>(sibIn[1]);
+                        const uint gi2 = dspark_unpack_idx(gk2);
+                        const float sc2 = dspark_unpack_val(gk2);
+                        const float c2 = (gi2 != 0xFFFFFFFFu && isfinite(sc2)) ? (cap > 0.0f ? metal::precise::tanh(sc2 / cap) * cap : sc2) : -INFINITY;
+                        const float p2_s1 = (gi2 != 0xFFFFFFFFu && isfinite(top) && mass >= 1.0f) ? min(1.0f, metal::precise::exp((c2 - cappedTop) * effInvT) / mass) : 0.0f;
+                        const float cumP2 = prevP * p2_s1;
+                        const bool linKeep3 = (prevRows == 2 && cumP >= rowSkipParams[2] && p >= rowSkipParams[6]);
+                        const bool hasRootSib = (prevRows == 2 && sibTok >= 0 && sibTok != prev0[b]);
+                        const bool hasS1Sib = (allowS1Fork && prevRows == 2 && gi2 != 0xFFFFFFFFu && gi2 != gi);
+                        const int tok1 = int(gi == 0xFFFFFFFFu ? (HAS_MAP ? tokenMap[0] : 0u) : gi);
+                        if (linKeep3) {
+                            const float evRoot = (hasRootSib && sibP2 >= treeMinP) ? sibP2 : 0.0f;
+                            const float evS1 = (hasS1Sib && cumP2 >= treeMinP) ? cumP2 : 0.0f;
+                            if (evRoot > 0.0f && evRoot >= evS1) {
+                                token[3u * b + 1u] = tok1;
+                                token[3u * b + 2u] = sibTok;
+                                rowCount[b] = 4;
+                                sibOut[0] = 2; sibOut[1] = 0;
+                            } else if (evS1 > 0.0f) {
+                                token[3u * b + 1u] = tok1;
+                                token[3u * b + 2u] = int(gi2);
+                                rowCount[b] = 4;
+                                sibOut[0] = 3; sibOut[1] = 0;
+                            } else {
+                                token[3u * b + 1u] = tok1;
+                                token[3u * b + 2u] = prev0[b];
+                                rowCount[b] = 3;
+                                sibOut[0] = 4; sibOut[1] = 0;
+                            }
+                        } else if (hasRootSib && sibP2 >= max(sibMinP, sibUpT)) {
+                            if (cumP >= treeMinP && p >= rowSkipParams[6]) {
+                                token[3u * b + 1u] = tok1;
+                                token[3u * b + 2u] = sibTok;
+                                rowCount[b] = 4;
+                                sibOut[0] = 2; sibOut[1] = 0;
+                            } else {
+                                token[3u * b + 1u] = sibTok;
+                                token[3u * b + 2u] = prev0[b];
+                                rowCount[b] = 3;
+                                sibOut[0] = 1; sibOut[1] = 0;
+                            }
+                        } else {
+                            token[3u * b + 1u] = tok1;
+                            token[3u * b + 2u] = prev0[b];
+                            rowCount[b] = prevRows;
+                            sibOut[0] = 4; sibOut[1] = 0;
+                        }
                     } else if constexpr (STEP == 1 && APPEND_PREV == 1) {
                         const float sibMinP = lowP1 ? 0.12f : (rowSkipParams_shape[0] > 10 ? rowSkipParams[10] : 2.0f);
                         const float sibUpT = min(rowSkipParams[2], lowP1 ? 0.24f : (rowSkipParams_shape[0] > 11 ? rowSkipParams[11] : rowSkipParams[2]));
@@ -3794,7 +3940,7 @@ public final class Inkling2DSparkModel: Module {
                 if (lane == 0u) {
                     const int tok = int(gi == 0xFFFFFFFFu ? (HAS_MAP ? tokenMap[0] : 0u) : gi);
                     if constexpr (APPEND_PREV == 0) { token[b] = tok; }
-                    else if constexpr (APPEND_PREV == 1) { token[2u * b] = prev0[b]; token[2u * b + 1u] = tok; }
+                    else if constexpr (APPEND_PREV == 1) { \(rowSkip ? "if constexpr (W4_TREE) { token[3u * b] = prev0[b]; token[3u * b + 1u] = tok; token[3u * b + 2u] = 0; } else " : ""){ token[2u * b] = prev0[b]; token[2u * b + 1u] = tok; } }
                     else if constexpr (APPEND_PREV == 2) { token[3u * b] = prev0[b]; token[3u * b + 1u] = prev1[b]; token[3u * b + 2u] = tok; }
                     else { token[4u * b] = prev0[b]; token[4u * b + 1u] = prev1[b]; token[4u * b + 2u] = prev2[b]; token[4u * b + 3u] = tok; }
                 }
@@ -3833,7 +3979,7 @@ public final class Inkling2DSparkModel: Module {
                 if (lane == 0u) {
                     const int tok = int(gi == 0xFFFFFFFFu ? (HAS_MAP ? tokenMap[0] : 0u) : gi);
                     if constexpr (APPEND_PREV == 0) { token[b] = tok; }
-                    else if constexpr (APPEND_PREV == 1) { token[2u * b] = prev0[b]; token[2u * b + 1u] = tok; }
+                    else if constexpr (APPEND_PREV == 1) { \(rowSkip ? "if constexpr (W4_TREE) { token[3u * b] = prev0[b]; token[3u * b + 1u] = tok; token[3u * b + 2u] = 0; } else " : ""){ token[2u * b] = prev0[b]; token[2u * b + 1u] = tok; } }
                     else if constexpr (APPEND_PREV == 2) { token[3u * b] = prev0[b]; token[3u * b + 1u] = prev1[b]; token[3u * b + 2u] = tok; }
                     else { token[4u * b] = prev0[b]; token[4u * b + 1u] = prev1[b]; token[4u * b + 2u] = prev2[b]; token[4u * b + 3u] = tok; }
                 }
@@ -4665,7 +4811,7 @@ public final class Inkling2DSparkModel: Module {
                 tgsOverride: 16, strideOverride: 8)
         } else {
             slcDep =
-                index == 2 && gateUp.fastKind == 4 && canTouch(attended, rows: 2)
+                index == 2 && gateUp.fastKind == 4 && (canTouch(attended, rows: 2) || canTouch(attended, rows: 3))
                 ? Inkling2BytesProjection.slcTouch(gateUp.weight, byteCount: 415 * 1024, orderDep: attended)
                 : nil
         }
@@ -4690,7 +4836,7 @@ public final class Inkling2DSparkModel: Module {
 
     private func finalNorm(_ down: MLXArray, residual: MLXArray) -> MLXArray {
         let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
-        guard canTouch(down, rows: 2), let prepared = shortlistTouchWeights else { return hidden }
+        guard (canTouch(down, rows: 2) || canTouch(down, rows: 3)), let prepared = shortlistTouchWeights else { return hidden }
         let touch = Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: down)
         // The hidden input carries the touch into Q3 without a dispatch. The normal
         // norm-to-consumer buffer barrier covers both producers on the concurrent encoder.
@@ -5065,13 +5211,13 @@ public final class Inkling2DSparkModel: Module {
         blockInit: (h: MLXArray, residual: MLXArray)?
     ) {
         let c = configuration, n = k + 1, eb = Int(eps.bitPattern), block = c.blockSize
-        let directSib = k == 2 && siblingFlag != nil
+        let directSib = (k == 2 || k == 3) && siblingFlag != nil
         let params: MLXArray
         let sibIn: MLXArray
         if directSib {
             params = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
             sibIn = siblingFlag!
-        } else if k == 2, let sf = siblingFlag {
+        } else if (k == 2 || k == 3), let sf = siblingFlag {
             let baseParams = MLXArray([Int32(start), Int32(slots.0), Int32(slots.1), Int32(slots.2)], [4])
             params = concatenated([baseParams, sf.asType(.int32).reshaped([1])], axis: 0)
             sibIn = Self.dummyI32
@@ -5426,7 +5572,8 @@ public final class Inkling2DSparkModel: Module {
         base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead,
         hiddenRow: MLXArray?, shortlist: Inkling2DSparkShortlist?, step: Int,
         previousProbability: MLXArray, previousRowCount: MLXArray, parameters: MLXArray,
-        appendPrev: [MLXArray] = [], gateStep: Int = 0, previousSiblingState: MLXArray? = nil
+        appendPrev: [MLXArray] = [], gateStep: Int = 0, previousSiblingState: MLXArray? = nil,
+        w4Tree: Bool = false
     ) -> Inkling2DSparkRowSelection {
         let c = configuration
         func fallback() -> Inkling2DSparkRowSelection {
@@ -5511,12 +5658,13 @@ public final class Inkling2DSparkModel: Module {
         inputs.append(contentsOf: [head.foldWeight, latent, head.foldBias, shortlist?.rows ?? part[1], prev0, prev1, prev2])
         inputs.append(contentsOf: [previousProbability, previousRowCount, parameters, previousSiblingState ?? Inkling2RowSkip.emptySibling])
         let topKThreads = totalCands <= 512 ? 512 : 1024
-        let out = Self.runCached(115, (step << 4) | activeGate, totalCands, topK, (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0), inputs) {
+        let useW4Tree = w4Tree && step == 1 && nPrev == 1
+        let out = Self.runCached(115, (step << 4) | activeGate | (useW4Tree ? 256 : 0), totalCands, topK, (hiddenRow.dim(1) << 3) | (nPrev << 1) | (hasMap ? 1 : 0), inputs) {
             let template: [(String, any KernelTemplateArg)] = [
                 ("M", totalCands), ("K_TOP", topK), ("K_DIM", hiddenRow.dim(1)), ("HAS_MAP", hasMap),
-                ("APPEND_PREV", nPrev), ("STEP", step), ("GATE_STEP", activeGate),
+                ("APPEND_PREV", nPrev), ("STEP", step), ("GATE_STEP", activeGate), ("W4_TREE", useW4Tree),
             ]
-            let tokShape = nPrev > 0 ? [1, nPrev + 1] : [1]
+            let tokShape = useW4Tree ? [1, 3] : (nPrev > 0 ? [1, nPrev + 1] : [1])
             let shapes: [[Int]] = [tokShape, [1], [1], [2]]
             let dtypes: [DType] = [.int32, .float32, .int32, .int32]
             return Self.rowSkipTopKKernel.prepare(
@@ -5531,7 +5679,7 @@ public final class Inkling2DSparkModel: Module {
         plan: Inkling2DSparkMarkovPlan, step: Int, latent: MLXArray,
         head: Inkling2DSparkFoldedHead, previousProbability: MLXArray, previousRowCount: MLXArray,
         parameters: MLXArray, appendPrev: [MLXArray] = [], gateStep: Int = 0,
-        previousSiblingState: MLXArray? = nil
+        previousSiblingState: MLXArray? = nil, w4Tree: Bool = false
     ) -> Inkling2DSparkRowSelection {
         let stepRange = step ..< (step + 1)
         if let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
@@ -5554,7 +5702,7 @@ public final class Inkling2DSparkModel: Module {
                 hiddenRow: plan.rows.map { $0[0..., stepRange, 0...].squeezed(axis: 1) },
                 shortlist: shortlist, step: step, previousProbability: previousProbability,
                 previousRowCount: previousRowCount, parameters: parameters, appendPrev: appendPrev,
-                gateStep: gateStep, previousSiblingState: previousSiblingState)
+                gateStep: gateStep, previousSiblingState: previousSiblingState, w4Tree: w4Tree)
         }
         return .init(
             ids: draftTokens(plan: plan, step: step, latent: latent, head: head, appendPrev: appendPrev),

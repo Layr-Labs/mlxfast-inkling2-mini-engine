@@ -1808,7 +1808,7 @@ if constexpr (PAREPI) {
         const int r = tid / NC, cl = tid - r * NC;
         const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
         const int L = LC > 0 ? LC : int(lp[0]);
-        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const int sibMode = (L == 3 || L == 4) ? int(lp[1]) : 0;
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
@@ -1817,10 +1817,7 @@ if constexpr (PAREPI) {
         const float hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
         const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
         const int64_t eb = b * aps0 + int64_t(n) * aps2;
-        // The batch's sequence is [ap0, ap1, ap2, h3(row b*L), h3(row b*L + 1), ...]; row t
-        // convolves entries q0 .. q0 + 2 with its own h3: q0 = t, or 1 for a sibling third row
-        // (the state after the batch's first row), as the record's shift and sibling copies do.
-        const int q0 = (sib && t == 2) ? 1 : t;
+        const int q0 = (sibMode == 1 && t == 2) ? 1 : ((L == 4 && t == 3 && (sibMode == 2 || sibMode == 3)) ? (sibMode - 1) : t);
         bfloat hh[3];
         #pragma unroll
         for (int j = 0; j < 3; j++) {
@@ -1858,19 +1855,22 @@ if constexpr (PAREPI) {
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
     const int L = LC > 0 ? LC : int(lp[0]);
-    const bool sib = (L == 3) && (lp[1] != 0.0f);
+    const int sibMode = (L == 3 || L == 4) ? int(lp[1]) : 0;
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
-    bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
+    bfloat sh1_0 = bfloat(0), sh1_1 = bfloat(0), sh1_2 = bfloat(0);
+    bfloat sh2_0 = bfloat(0), sh2_1 = bfloat(0), sh2_2 = bfloat(0);
     for (int r = 0; r < lr; r++) {
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         if (t == 0) {
             const int64_t eb = b * aps0 + int64_t(n) * aps2;
             h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
-        } else if (sib && t == 2) {
-            h0 = sh0; h1 = sh1; h2 = sh2;
+        } else if ((sibMode == 1 && t == 2) || (L == 4 && sibMode == 2 && t == 3)) {
+            h0 = sh1_0; h1 = sh1_1; h2 = sh1_2;
+        } else if (L == 4 && sibMode == 3 && t == 3) {
+            h0 = sh2_0; h1 = sh2_1; h2 = sh2_2;
         }
         const int at = baseAt + r;
         float v = buf[at];
@@ -1891,7 +1891,8 @@ if constexpr (PAREPI) {
             an[(base + 2) * N + n] = h3;
         }
         h0 = h1; h1 = h2; h2 = h3;
-        if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+        if (t == 0) { sh1_0 = h0; sh1_1 = h1; sh1_2 = h2; }
+        if (t == 1) { sh2_0 = h0; sh2_1 = h1; sh2_2 = h2; }
     }
 }
 """,
@@ -1920,13 +1921,13 @@ if constexpr (PAREPI && OHOIST) {
     if (tid0 < 16 * lr) {
         const int r = tid0 / 16, n = first0 + (tid0 - r * 16);
         const int L = LC > 0 ? LC : int(lp[0]);
-        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const int sibMode = (L == 3 || L == 4) ? int(lp[1]) : 0;
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         oh_c4 = ((const device float4*)cw)[n];
         oh_hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
         const int64_t eb = b * ap_strides[0] + int64_t(n) * ap_strides[2];
-        const int q0 = (sib && t == 2) ? 1 : t;
+        const int q0 = (sibMode == 1 && t == 2) ? 1 : ((L == 4 && t == 3 && (sibMode == 2 || sibMode == 3)) ? (sibMode - 1) : t);
         #pragma unroll
         for (int j = 0; j < 3; j++) {
             if (q0 + j < 3) oh_hh[j] = ap[eb + (q0 + j) * ap_strides[1]];
@@ -1993,7 +1994,7 @@ if constexpr (PAREPI) {
         const int r = tid / NC, cl = tid - r * NC;
         const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
         const int L = LC > 0 ? LC : int(lp[0]);
-        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const int sibMode = (L == 3 || L == 4) ? int(lp[1]) : 0;
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         const int baseAt = h * 64 + nl * 8;
@@ -2002,7 +2003,7 @@ if constexpr (PAREPI) {
         const float hv = OHOIST ? oh_hv : (BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]));
         const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
         const int64_t eb = b * aps0 + int64_t(n) * aps2;
-        const int q0 = (sib && t == 2) ? 1 : t;
+        const int q0 = (sibMode == 1 && t == 2) ? 1 : ((L == 4 && t == 3 && (sibMode == 2 || sibMode == 3)) ? (sibMode - 1) : t);
         bfloat hh[3];
         #pragma unroll
         for (int j = 0; j < 3; j++) {
@@ -2040,19 +2041,22 @@ if constexpr (PAREPI) {
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
     const int L = LC > 0 ? LC : int(lp[0]);
-    const bool sib = (L == 3) && (lp[1] != 0.0f);
+    const int sibMode = (L == 3 || L == 4) ? int(lp[1]) : 0;
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
-    bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
+    bfloat sh1_0 = bfloat(0), sh1_1 = bfloat(0), sh1_2 = bfloat(0);
+    bfloat sh2_0 = bfloat(0), sh2_1 = bfloat(0), sh2_2 = bfloat(0);
     for (int r = 0; r < lr; r++) {
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         if (t == 0) {
             const int64_t eb = b * aps0 + int64_t(n) * aps2;
             h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
-        } else if (sib && t == 2) {
-            h0 = sh0; h1 = sh1; h2 = sh2;
+        } else if ((sibMode == 1 && t == 2) || (L == 4 && sibMode == 2 && t == 3)) {
+            h0 = sh1_0; h1 = sh1_1; h2 = sh1_2;
+        } else if (L == 4 && sibMode == 3 && t == 3) {
+            h0 = sh2_0; h1 = sh2_1; h2 = sh2_2;
         }
         const int at = baseAt + r;
         float v = buf[at];
@@ -2073,7 +2077,8 @@ if constexpr (PAREPI) {
             an[(base + 2) * N + n] = h3;
         }
         h0 = h1; h1 = h2; h2 = h3;
-        if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+        if (t == 0) { sh1_0 = h0; sh1_1 = h1; sh1_2 = h2; }
+        if (t == 1) { sh2_0 = h0; sh2_1 = h1; sh2_2 = h2; }
     }
 }
 """
@@ -2895,7 +2900,7 @@ public enum Inkling2BytesProjection {
             bank.preTileSK == sk, bank.preTileSizes == sizes,
             let preTile = bank.packedPreTile, let escMask = bank.preEscMask
         {
-            let paired = rows == 3 && projectionPairs?.shape == [inputs.count, 4, k]
+            let paired = (rows == 3 || rows == 4) && projectionPairs?.shape == [inputs.count, 4, k]
                 && projectionPairs?.dtype == .bfloat16
             let hasTouch = slcDep != nil
             let key = LaunchKey(

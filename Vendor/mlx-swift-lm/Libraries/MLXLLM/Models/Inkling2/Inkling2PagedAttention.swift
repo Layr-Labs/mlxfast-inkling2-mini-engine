@@ -241,6 +241,7 @@ public enum Inkling2PagedAttention {
         /// the plan's partitions per row and its row count.
         let rowInfo: MLXArray
         private let siblingFlagAnchor: MLXArray?
+        public var hasSiblingFlag: Bool { siblingFlagAnchor != nil }
         let maxPartitions: Int
         /// Arrival counters and partition states of the fused kernel, shared by
         /// the plan's calls (which run one after another on one stream).
@@ -268,7 +269,7 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
+                if (queries == 3 || queries == 4), let sib = siblingFlag {
                     self.siblingFlagAnchor = sib
                     let baseInfo = MLXArray(
                         [
@@ -558,7 +559,7 @@ public enum Inkling2PagedAttention {
         let canSplitPhase8 =
             headDim % 32 == 0 && gqa <= 8 && relativeWidth <= maximumRelativeDim
             && pageSize == 16 && partitionTokens == 128
-        let splitPhase8QPT = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
+        let splitPhase8QPT = (l >= 2 && 2 * gqa <= 8 && !(l == 4 && plan.hasSiblingFlag)) ? 2 : 1
         let useFused8 = canSplitPhase8 && subPartitions == nil
         let fusedQPT = useFused8 ? splitPhase8QPT : splitQPT
         var fusedStates =
@@ -942,7 +943,7 @@ public enum Inkling2PagedAttention {
         else { return nil }
         let gqa = queryHeads / kvHeads
         guard gqa <= 8 else { return nil }
-        let qpt = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
+        let qpt = (l >= 2 && 2 * gqa <= 8 && !(l == 4 && plan.hasSiblingFlag)) ? 2 : 1
         let groups = (l + qpt - 1) / qpt
         let fusedStates = b * kvHeads * groups * qpt * gqa * plan.maxPartitions * (headDim + 2)
         guard fusedStates * 4 <= fusedWorkspaceLimit else { return nil }

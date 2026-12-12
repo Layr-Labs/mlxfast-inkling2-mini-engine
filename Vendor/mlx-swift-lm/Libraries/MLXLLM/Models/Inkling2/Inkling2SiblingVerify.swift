@@ -12,6 +12,33 @@ public enum Inkling2SiblingVerify {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
+    /// W=4 zero-extra-DSpark dual-mode tree verification (`DARKBLOOM_INKLING2_W4_TREE`, default ON):
+    /// from the same 2-step DSpark forward pass (`activeDepth = 2`), emits a 3-draft (W=4) adaptive tree:
+    /// - `sibMode = 1` (liveRows=3): W=3 root-fork `[carry, d0_top1, d0_top2]`
+    /// - `sibMode = 2` (liveRows=4): Root-Hybrid `[carry, d0_top1, d1_top1, d0_top2]` (row 3 parent=0)
+    /// - `sibMode = 3` (liveRows=4): Step-1-Fork `[carry, d0_top1, d1_top1, d1_top2]` (row 3 parent=1)
+    /// - `sibMode = 4` (liveRows<=3): Linear-2 `[carry, d0_top1, d1_top1]` (row 3 skipped)
+    public static let w4TreeEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W4_TREE"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Minimum marginal probability (`p(d0_top2)` or `p1 * p(d1_top2)`) to activate row 3 in W=4 tree.
+    public static let w4TreeMinProb: Float = {
+        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W4_TREE_MIN_P"],
+           let v = Float(raw), v.isFinite
+        {
+            return v
+        }
+        return 0.14
+    }()
+
+    /// Enable Step-1-Fork (`sibMode = 3`, `[carry, d0_top1, d1_top1, d1_top2]`) alongside Root-Hybrid (`sibMode = 2`).
+    public static let w4Step1ForkEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W4_STEP1_FORK"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     /// Minimum `p(d0_top2)` required to fork slot 2 to `d0_top2` when `p2 > p1 * p_step1`
     /// (zero overlap penalty thanks to sibling-aware post-verify `speculateNextRound`).
     public static let minSecondProb: Float = {
