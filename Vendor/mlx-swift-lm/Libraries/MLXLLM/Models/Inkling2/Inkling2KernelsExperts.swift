@@ -708,6 +708,11 @@ extension Inkling2Kernels {
     private static let expertPlaneStream =
         expertGroupKnob("DARKBLOOM_INKLING2_MOE_PLANE_STREAM", default: 1) != 0
 
+    // The paired layout is a replacement for the tiled, narrow SC5 gate/up path.
+    // Keep the original storage when running the optional plane tuner.
+    static let crossRowGateUpEnabled = expertPlaneStream && expertDecNarrowMul
+        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CROSS_ROW_GATE_UP"] != "0"
+
     /// `0-ULP` decode NVFP4 scale-word running right-shift (`INK2_DEC_SW_SHIFT=0|1`, default `1`):
     /// replaces per-iteration `it * 10` variable shifts in `ink2e_sc5_f2` with a running `sw >>= 10` (`8` for mode 2).
     static let expertDecSwShift: Bool = {
@@ -3714,6 +3719,136 @@ inline void ink2e_mxp6_dot_r1(
         header: expertsGemvHeader)
     }
 
+    // One half2 is (gate, up) at the same K. The two components retain their
+    // own FP32 FMA chains and the original ascending split-K reduction.
+    private static let crossRowHeader = """
+        inline float2 ink2e_cross_fma(float2 a, float2 w0, float2 w1, uint x) {
+            const float2 v = ink2e_pair<bfloat>(x);
+            return fma(w1, float2(v.y), fma(w0, float2(v.x), a));
+        }
+
+        template <int NP, int SM, bool SHIFT, typename PL>
+        __attribute__((always_inline))
+        inline void ink2e_cross_dot(
+            const device uint* x, PL list, const device uint4* weights, uint sub,
+            ink2e_sc5_regs g, ink2e_sc5_regs u, thread float2* acc) {
+            uint offsets[NP];
+            #pragma unroll
+            for (int p = 0; p < NP; ++p) {
+                offsets[p] = (uint(list[p]) / 8u) * 1152u + sub * 16u;
+                acc[p] = float2(0);
+            }
+            uint gw = g.sw0, uw = u.sw0;
+            #pragma clang loop unroll(disable)
+            for (uint it = 0; it < 9; ++it) {
+                // Both lanes fit. MODE 6 has already expanded its pool entries to MODE 1.
+                const half2 gs = ink2e_sc5_h2<SM, true, SHIFT>(g, gw, nullptr, 0, it);
+                const half2 us = ink2e_sc5_h2<SM, true, SHIFT>(u, uw, nullptr, 0, it);
+                #pragma unroll
+                for (uint h = 0; h < 2; ++h) {
+                    const uint4 plane = weights[it * 64u + h * 32u];
+                    #pragma unroll
+                    for (uint w = 0; w < 4; ++w) {
+                        const uint b = w & 1u;
+                        const uint j = 2u * h + w / 2u;
+                        const auto v = ink2e_unpack_h8_hscale<true>(plane[w], half2(gs[b], us[b]));
+                        const float2 a = float2(v.eu), c = float2(v.ev);
+                        const float2 d = float2(v.ou), e = float2(v.ov);
+                        #pragma unroll
+                        for (int p = 0; p < NP; ++p) {
+                            const uint k = offsets[p] + it * 128u + j + b * 8u;
+                            const float2 prev = ink2e_cross_fma(acc[p], a, c, x[k]);
+                            acc[p] = ink2e_cross_fma(prev, d, e, x[k + 4u]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // A raw sentinel belongs to just one output row. Preserve the split
+        // path's float multiply there and the half multiply on a fitting peer.
+        inline float2 ink2e_cross_scale(half2 v, uint g, uint u, bool rawG, bool rawU) {
+            return float2(
+                rawG ? float(v.x) * (ink2_e4m3_shifted(g) * 32768.0f) : float(v.x * ink2e_e4m3_h128(g)),
+                rawU ? float(v.y) * (ink2_e4m3_shifted(u) * 32768.0f) : float(v.y * ink2e_e4m3_h128(u)));
+        }
+        inline float2 ink2e_cross_exception(
+            const device uint* x, const device uint4* weights, const device uchar* scales,
+            uint sub, bool rawG, bool rawU) {
+            float2 sum = float2(0);
+            #pragma clang loop unroll(disable)
+            for (uint it = 0; it < 9; ++it) {
+                const uint s = sub + it * 8u;
+                #pragma clang loop unroll(disable)
+                for (uint w = 0; w < 8; ++w) {
+                    const uint b = w & 1u, j = w / 2u;
+                    const uint code = ((const device uint*)weights)[it * 256u + (w / 4u) * 128u + w % 4u];
+                    const auto v = ink2e_unpack_h8<true>(code);
+                    const uint g = scales[2u * s + b], u = scales[144u + 2u * s + b];
+                    const uint k = s * 16u + j + b * 8u;
+                    sum = ink2e_cross_fma(sum, ink2e_cross_scale(v.eu, g, u, rawG, rawU),
+                        ink2e_cross_scale(v.ev, g, u, rawG, rawU), x[k]);
+                    sum = ink2e_cross_fma(sum, ink2e_cross_scale(v.ou, g, u, rawG, rawU),
+                        ink2e_cross_scale(v.ov, g, u, rawG, rawU), x[k + 4u]);
+                }
+            }
+            return sum;
+        }
+        """
+
+    private static let crossRowGateUpKernel = makeCrossRowGateUp(withTouch: false)
+    private static let crossRowGateUpTouchKernel = makeCrossRowGateUp(withTouch: true)
+
+    private static func makeCrossRowGateUp(withTouch: Bool) -> MLXFast.MLXFastKernel {
+        rowLimitedKernel(
+            name: withTouch ? "inkling2_experts_gate_up_cross_sc5_touch" : "inkling2_experts_gate_up_cross_sc5",
+            inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
+            outputNames: ["out"],
+            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
+
+            const uint sub = tid % 8u;
+            const uint i = threadgroup_position_in_grid.x * (nt / 8u) + tid / 8u;
+            const uint pair = uint(expert) * 1152u + i;
+            const device uint4* weights = (const device uint4*)w
+                + (pair / 4u) * 576u + (pair % 4u) * 8u + sub;
+            constexpr uint stride = MODE == 1 ? 96u : 80u;
+            constexpr int sm = MODE == 6 ? 1 : MODE;
+            const device uint* tile = sc5 + (pair / 2u) * stride;
+            const uint row = (pair % 2u) * 2u;
+            const auto g = ink2e_sc5_preload<MODE>(tile, row, sub);
+            const auto u = ink2e_sc5_preload<MODE>(tile, row + 1u, sub);
+            const device uint* xx = (const device uint*)x;
+            float2 acc[3];
+            if (!ALL_FIT && __builtin_expect(g.baseP1072 == 0u || u.baseP1072 == 0u, 0)) {
+                #pragma unroll
+                for (int p = 0; p < 3; ++p) {
+                    if (p >= pairs) break;
+                    acc[p] = ink2e_cross_exception(xx + (uint(ink2_list[p]) / 8u) * 1152u,
+                        weights, sc + pair * 288u, sub, g.baseP1072 == 0u, u.baseP1072 == 0u);
+                }
+            } else if (pairs == 1) {
+                ink2e_cross_dot<1, sm, SW_SHIFT>(xx, ink2_list, weights, sub, g, u, acc);
+            } else if (pairs == 2) {
+                ink2e_cross_dot<2, sm, SW_SHIFT>(xx, ink2_list, weights, sub, g, u, acc);
+            } else {
+                ink2e_cross_dot<3, sm, SW_SHIFT>(xx, ink2_list, weights, sub, g, u, acc);
+            }
+            const float inv = (gs[expert] / 2688.0f) * 128.0f;
+            #pragma unroll
+            for (int p = 0; p < 3; ++p) {
+                if (p >= pairs) break;
+                const float gate = ink2e_chain_total<8>(acc[p].x);
+                const float up = ink2e_chain_total<8>(acc[p].y);
+                if (sub == 0u) {
+                    const T gt = static_cast<T>(gate * inv), ut = static_cast<T>(up * inv);
+                    out[size_t(ink2_list[p]) * 1152u + i] = static_cast<T>(
+                        caps[as_type<ushort>(gt)] * caps[65536u + as_type<ushort>(ut)]);
+                }
+            }
+            """,
+            header: expertsGemvHeader + "\n" + crossRowHeader)
+    }
+
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedDownGroupBlocksSc5Kernel = rowLimitedKernel(
         name: "inkling2_experts_down_group_blocks_sc5",
@@ -4846,16 +4981,24 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             let activated: MLXArray
             if let ps = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true) {
                 let isMx = ps.isMX
+                let actTable = expertActTable && x.dtype == .bfloat16
+                    && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
+                // The packed descriptor limits each expert to three different input rows.
+                // Other consumers get the original buffer when this bank has paired tiles.
+                let canPair = !isMx && crossRowGateUpEnabled && packedPlan && singleBlock
+                    && expertSc5Split && actTable && planeProbe == nil && upThreads == 64
+                    && (rows == 2 || rows == 3) && topK == 8 && experts == 128
+                    && hidden == 2304 && gateUp.outputs == 2304
+                    && (ps.mode == 1 || ps.mode == 2 || ps.mode == 6)
                 let wtEntry = !isMx && Inkling2ExpertWeightTiles.upEnabled
-                    ? Inkling2ExpertWeightTiles.lookupEntry(gateUp.weight) : nil
+                    ? Inkling2ExpertWeightTiles.lookupEntry(gateUp.weight, allowCrossRow: canPair) : nil
+                let crossRow = wtEntry?.crossRow == true
                 let weight = wtEntry?.packed ?? gateUp.weight
                 let useWTile = wtEntry?.isTiled ?? false
                 let useBitrev = wtEntry?.isBitrev ?? false
                 let useSwShift = !isMx && expertDecSwShift
                 let useNarrow = !isMx && expertDecNarrowMul && (expertDecUnpack >= 1 || useBitrev)
                 let moeBit4 = (expertMoeR2Opt & 4) != 0
-                let actTable = expertActTable && x.dtype == .bfloat16
-                    && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
                 let pf = isMx ? expertMxSc3UpPrefetch : expertSc5UpPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
@@ -4864,8 +5007,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                let upKind = p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))
                 let upKey = LaunchKey(
-                    kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                    kernel: (crossRow ? (hasTouch ? 592 : 92) : upKind) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
@@ -4874,6 +5018,16 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
                 let upLaunch = launches.launch(upKey) {
+                    if crossRow {
+                        let kern = hasTouch ? crossRowGateUpTouchKernel : crossRowGateUpKernel
+                        let pairedPerTile = upThreads / expertSK(hidden)
+                        return kern.prepare(
+                            template: [("T", x.dtype), ("MODE", ps.mode), ("ALL_FIT", ps.allFit),
+                                       ("PACK_PLAN", true), ("SW_SHIFT", useSwShift)],
+                            grid: (intermediate / pairedPerTile * upThreads, slots, 1),
+                            threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]],
+                            outputDTypes: [x.dtype])
+                    }
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
                          ("ACT_TABLE", actTable), ("PACK_PLAN", packedPlan)]

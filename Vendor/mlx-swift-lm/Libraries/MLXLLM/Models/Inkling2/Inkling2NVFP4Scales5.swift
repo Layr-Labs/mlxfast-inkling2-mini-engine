@@ -31,6 +31,7 @@ enum Inkling2ExpertWeightTiles {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let crossRow: Bool
     }
 
     private static func enabled(_ projection: String, default fallback: Bool) -> Bool {
@@ -45,6 +46,7 @@ enum Inkling2ExpertWeightTiles {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let crossRow: Bool
     }
 
     private static let lock = NSLock()
@@ -63,18 +65,23 @@ enum Inkling2ExpertWeightTiles {
         return lock.withLock { entries[id]?.packed }
     }
 
-    static func lookupEntry(_ weight: MLXArray) -> WeightEntry? {
+    static func lookupEntry(_ weight: MLXArray, allowCrossRow: Bool = false) -> WeightEntry? {
         guard let id = identity(weight) else { return nil }
         return lock.withLock {
-            entries[id].map { WeightEntry(packed: $0.packed, isTiled: $0.isTiled, isBitrev: $0.isBitrev) }
+            guard let e = entries[id], allowCrossRow || !e.crossRow else { return nil }
+            return WeightEntry(packed: e.packed, isTiled: e.isTiled, isBitrev: e.isBitrev, crossRow: e.crossRow)
         }
     }
 
     @discardableResult
-    static func warm(_ weight: MLXArray, tiled requestedTiling: Bool = true, bitrev: Bool = false) -> MLXArray? {
+    static func warm(
+        _ weight: MLXArray, tiled requestedTiling: Bool = true, bitrev: Bool = false,
+        pairGateUp: Bool = false
+    ) -> MLXArray? {
         guard weight.ndim == 3 else { return nil }
         let tileRows = weight.dim(2) == 2304 / 8 ? 8 : 4
         let tiled = requestedTiling && weight.dim(1).isMultiple(of: tileRows)
+        let crossRow = pairGateUp && tiled && bitrev && weight.shape == [128, 2304, 2304 / 8]
         guard tiled || bitrev,
             Device.defaultDevice().deviceType == .gpu, weight.dtype == .uint32,
             weight.dim(0) > 0, weight.dim(1) > 0,
@@ -88,13 +95,14 @@ enum Inkling2ExpertWeightTiles {
             entries = entries.filter { key, entry in
                 entry.owner != nil && (entry.owner !== weight || key == id)
             }
-            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev {
+            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev, hit.crossRow == crossRow {
                 return hit.packed
             }
 
             let template: [(String, any KernelTemplateArg)] = [
                 ("SB", source.dim(2) / 4), ("COUNT", source.size / 4),
                 ("TILED", tiled), ("BITREV", bitrev), ("TILE_ROWS", tileRows),
+                ("CROSS_ROW", crossRow),
             ]
             let grid = (source.size / 4, 1, 1)
             let packed = packKernel(
@@ -105,7 +113,8 @@ enum Inkling2ExpertWeightTiles {
                 outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
             guard errors.item(UInt32.self) == 0 else { return nil }
             entries[id] = Entry(
-                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev)
+                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev,
+                crossRow: crossRow)
             return packed
         }
     }
@@ -119,7 +128,30 @@ enum Inkling2ExpertWeightTiles {
             const uint i = thread_position_in_grid.x;
             if (i >= COUNT) return;
             uint4 v;
-            if constexpr (TILED) {
+            if constexpr (CROSS_ROW) {
+                // Each 8-row tile contains four gate/up pairs. Each lane writes both
+                // planes of its superblock, in the same allocation as regular WTILE.
+                if (i >= COUNT / 2) return;
+                const uint lane = i % 32u, tile = i / 32u, it = tile % 9u;
+                const uint pair = (tile / 9u) * 4u + lane / 8u;
+                const uint s = it * 8u + lane % 8u;
+                const device uint4* src = (const device uint4*)raw + pair * (2u * SB) + s;
+                const uint4 g = src[0], u = src[SB];
+                #pragma unroll
+                for (uint h = 0; h < 2; ++h) {
+                    uint4 words;
+                    #pragma unroll
+                    for (uint w = 0; w < 4; ++w) {
+                        const uint shift = (2u * h + w / 2u) * 8u, q = (w & 1u) * 2u;
+                        const uint4 bytes = (uint4(g[q], g[q + 1], u[q], u[q + 1]) >> shift) & 255u;
+                        words[w] = bytes.x | (bytes.y << 8) | (bytes.z << 16) | (bytes.w << 24);
+                    }
+                    const uint4 lo = ((words & 0x07070707u) << 1) | ((words & 0x08080808u) << 4);
+                    const uint4 hi = ((words & 0x70707070u) >> 3) | (words & 0x80808080u);
+                    ((device uint4*)packed)[i * 2u - lane + h * 32u] = lo | metal::reverse_bits(hi);
+                }
+                return;
+            } else if constexpr (TILED) {
                 constexpr uint STEP = TILE_ROWS * 8;
                 constexpr uint FULL = SB / 8 * STEP;
                 const uint tile = i / (TILE_ROWS * SB), offset = i % (TILE_ROWS * SB);
@@ -150,7 +182,30 @@ enum Inkling2ExpertWeightTiles {
             const uint i = thread_position_in_grid.x;
             if (i >= COUNT) return;
             uint offset = i;
-            if constexpr (TILED) {
+            if constexpr (CROSS_ROW) {
+                // Walk the original row-major storage independently of the pack grid.
+                const uint row = i / SB, s = i % SB;
+                const uint first = ((row / 8u) * 9u + s / 8u) * 64u + ((row / 2u) % 4u) * 8u + s % 8u;
+                uint4 restored = uint4(0);
+                #pragma unroll
+                for (uint h = 0; h < 2; ++h) {
+                    const uint4 z = ((const device uint4*)packed)[first + 32u * h];
+                    const uint4 r = metal::reverse_bits(z);
+                    const uint4 bytes = ((z >> 1) & 0x07070707u) | ((z >> 4) & 0x08080808u)
+                        | ((r << 3) & 0x70707070u) | (r & 0x80808080u);
+                    #pragma unroll
+                    for (uint q = 0; q < 4; ++q) {
+                        const uint sh = (row & 1u) * 16u + (q & 1u) * 8u;
+                        const uint a = (bytes[q / 2u] >> sh) & 255u;
+                        const uint b = (bytes[2u + q / 2u] >> sh) & 255u;
+                        restored[q] |= (a | (b << 8)) << (16u * h);
+                    }
+                }
+                if (any(((const device uint4*)raw)[i] != restored)) {
+                    atomic_fetch_or_explicit((device atomic_uint*)errors, 1u, memory_order_relaxed);
+                }
+                return;
+            } else if constexpr (TILED) {
                 const uint row = i / SB, s = i % SB;
                 const uint step = s / 8, width = min(8u, uint(SB) - step * 8);
                 offset = (row / TILE_ROWS) * (TILE_ROWS * SB) + step * (8 * TILE_ROWS) + (row % TILE_ROWS) * width + s % 8;
@@ -316,7 +371,10 @@ enum Inkling2NVFP4Scales5 {
                     let doTile = bi == 0 ? tileUp : tileDown
                     let doBitrev = bi == 0 ? bitrevUp : bitrevDown
                     if doTile || doBitrev {
-                        if Inkling2ExpertWeightTiles.warm(q.weight, tiled: doTile, bitrev: doBitrev) != nil, doBitrev {
+                        let pairGateUp = bi == 0 && Inkling2Kernels.crossRowGateUpEnabled
+                        if Inkling2ExpertWeightTiles.warm(
+                            q.weight, tiled: doTile, bitrev: doBitrev, pairGateUp: pairGateUp
+                        ) != nil, doBitrev {
                             bitrevCount += 1
                         }
                     }
