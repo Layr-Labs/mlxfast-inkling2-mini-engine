@@ -1690,6 +1690,75 @@ if (thread_index_in_simdgroup == 0u) {
 """,
         ensureRowContiguous: false)
 
+    /// W3: each SIMD group consumes the winning addresses directly. Equal IDs
+    /// share a ballot intersection (arihantbansal, 9155c80a). The original
+    /// order of the router IDs matters even when the product uses packed slots.
+    fileprivate static let slcTouchExpertsSIMDKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_experts_simd",
+        inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
+        outputNames: ["out"],
+        source: """
+(void)orderDep;
+const device uint4* base = (const device uint4*)weights + FIRST_V4;
+const uint lane = thread_index_in_simdgroup;
+const uint gid = thread_position_in_grid.x;
+const uint stride = threads_per_grid.x;
+const uint live = min(3u, uint(max(1, predLiveRows[0]))) * 8u;
+const uint eid = lane < uint(PRED_LEN) ? min(uint(predIds[lane]), 127u) : 0u;
+uint hits = (1u << live) - 1u;
+#pragma unroll
+for (uint b = 0u; b < 7u; ++b) {
+    const bool on = ((eid >> b) & 1u) != 0u;
+    const uint voters = uint(simd_vote::vote_t(simd_ballot(on)));
+    hits &= on ? voters : ~voters;
+}
+const uint n = uint(hits & 255u ? 1 : 0) + uint(hits & 65280u ? 1 : 0)
+    + uint(hits & 16711680u ? 1 : 0);
+const uint first = ctz(hits | 0x80000000u);
+const uint best = ctz(hits | (hits >> 8u) | (hits >> 16u) | 128u);
+// Sum the three rank bits independently across all matching router positions.
+const uint bonus = 8u * popcount(hits) - popcount(hits & 0xaaaaaau)
+    - 2u * popcount(hits & 0xccccccu) - 4u * popcount(hits & 0xf0f0f0u);
+const uint score = (n << 16u) | ((7u - best) << 8u)
+    | (min(bonus, 31u) << 3u) | (3u - (lane >> 3u));
+uint key = hits != 0u && lane == first
+    ? (score << 12u) | ((31u - lane) << 7u) | eid : 0u;
+uint4 acc = uint4(0);
+// A complete set of winners lets us issue all reads without an
+// intervening branch. Keep the checked loop for incomplete groups.
+const bool full = BURST && popcount(uint(simd_vote::vote_t(simd_ballot(key != 0u)))) >= uint(N_EXP);
+if (full) {
+    #pragma unroll
+    for (uint i = 0u; i < uint(N_EXP); ++i) {
+        const uint winner = simd_max(key);
+        key = key == winner ? 0u : key;
+        const device uint4* src = base + size_t(winner & 127u) * size_t(EXP_V4)
+            + size_t(gid) * uint(STRIDE);
+        const uint step = stride * uint(STRIDE);
+        const uint4 a = src[0], b = src[step], c = src[2u * step], d = src[3u * step];
+        acc ^= (a ^ b) ^ (c ^ d);
+    }
+} else {
+    #pragma clang loop unroll_count(2)
+    for (uint i = 0u; i < uint(N_EXP); ++i) {
+        const uint winner = simd_max(key);
+        key = key == winner ? 0u : key;
+        if (winner != 0u) {
+            const device uint4* src = base + size_t(winner & 127u) * size_t(EXP_V4)
+                + size_t(gid) * uint(STRIDE);
+            const uint step = stride * uint(STRIDE);
+            const uint4 a = src[0], b = src[step], c = src[2u * step], d = src[3u * step];
+            acc ^= (a ^ b) ^ (c ^ d);
+        }
+    }
+}
+const uint checksum = simd_xor((acc.x ^ acc.y) ^ (acc.z ^ acc.w));
+if (lane == 0u) {
+    out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = checksum;
+}
+""",
+        ensureRowContiguous: false)
+
     /// Fused `outputGate` + coded BF16 `oProj` for `1 ... 8` rows (`NR = 2, PF = 2`, 144 TGs for N=2304;
     /// `SHUF = true` for `1...4` rows at 56 GPR g17s / 50 GPR g15d, direct for `5...8` rows at 57 GPR, 0 B spill).
     fileprivate static let outputGateSegmentedKernel = MLXFast.metalKernel(
@@ -2708,6 +2777,9 @@ public enum Inkling2BytesProjection {
         return launch([buffer, orderDep])[0]
     }
 
+    private static let simdExpertWalk = ProcessInfo.processInfo.environment["INKLING2_SIMD_EXPERT_WALK"] != "0"
+    private static let simdExpertBurst = ProcessInfo.processInfo.environment["INKLING2_SIMD_EXPERT_BURST"] != "0"
+
     // Three separate Metal barrier intervals are available on the two revisits.
     // 1 retains the original walk, 2 overlaps the mix and router, 3 adds the flat gate.
     static let expertTouchWaves: Int = {
@@ -2739,15 +2811,20 @@ public enum Inkling2BytesProjection {
         guard stepsPerExp > 0 else { return nil }
         // One unrolled group of four strided loads per worker.
         let tgs = max(1, min(8, stepsPerExp / 1024))
+        let simdWalk = simdExpertWalk && predLen == 24 && experts == 128 && nExp == 6
+            && stepsPerExp == tgs * 256 * 4
         let key = LaunchKey(
-            kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
+            kind: simdWalk ? (simdExpertBurst ? 24 : 23) : 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
             flags: effStride | (predLen << 5) | (startKB << 12))
         let launch = launches.launch(key) {
-            Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
+            let kernel = simdWalk ? Inkling2BytesRows.slcTouchExpertsSIMDKernel
+                : Inkling2BytesRows.slcTouchExpertsRankedKernel
+            return kernel.prepare(
                 template: [
                     ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("BURST", simdWalk && simdExpertBurst),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
