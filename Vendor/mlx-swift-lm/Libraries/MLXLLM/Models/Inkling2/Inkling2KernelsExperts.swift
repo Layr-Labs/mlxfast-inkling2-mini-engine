@@ -3684,6 +3684,55 @@ inline void ink2e_mxp6_dot_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
+            """ + (withTouch ? """
+
+            #ifdef INK2E_PLANE_STREAM
+                // Vierergutsch (cooperative singleton activation loads).
+                // Keep both eight-lane dot products per output. Each lane supplies one
+                // aligned uint4 of the 32-vector activation block. All lanes participate.
+                if (FMT == 1 && K == 2304 && N == 2304 && SK == 8 && TOPK == 8 && SINGLE && MODE == 6 &&
+                    ((MAXP == 3 && PACK_PLAN) || (MAXP == 4 && !PACK_PLAN)) &&
+                    ACT_TABLE && PF1 == 1 && WTILE && DEC_BITREV && NARROW_MUL && SPLIT && SW_SHIFT &&
+                    nb == 1 && simd_sum(1u) == 32u && (ALL_FIT || !simd_any(scRegs.baseP1072 == 0u))) {
+                    const uint lane = simd_prefix_exclusive_sum(1u);
+                    const ushort owner = ushort(sub * 4);
+                    const device uint4* stream = (const device uint4*)x + uint(ink2_list[0] / TOPK) * (K / 8);
+                    const device uint4* qw = (const device uint4*)wBase;
+                    uint sw = scRegs.sw0;
+                    uint4 wv = firstWeight;
+                    float a = 0.0f;
+                    for (uint it = 0; it < 9u; ++it) {
+                        const uint4 part = stream[it * 32u + lane];
+                        const uint4 nextWeight = it < 8u ? qw[(it + 1u) * 64u] : uint4(0);
+                        const half2 hab = ink2e_sc5_h2<1, true, SW_SHIFT>(scRegs, sw, sc, sub + it * SK, it);
+                        const half2 hsa = half2(hab.x), hsb = half2(hab.y);
+                        const ink2e_e2m1_h8 h0 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.x, hsa);
+                        const ink2e_e2m1_h8 h1 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.y, hsa);
+                        const ink2e_e2m1_h8 h2 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.z, hsb);
+                        const ink2e_e2m1_h8 h3 = ink2e_unpack_h8_hscale<DEC_BITREV>(wv.w, hsb);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<0>(h0), simd_shuffle(part.x, ushort(owner + 0)),  a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<0>(h1), simd_shuffle(part.x, ushort(owner + 1)),  a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<0>(h2), simd_shuffle(part.x, ushort(owner + 2)),  a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<0>(h3), simd_shuffle(part.x, ushort(owner + 3)), a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<1>(h0), simd_shuffle(part.y, ushort(owner + 0)),  a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<1>(h1), simd_shuffle(part.y, ushort(owner + 1)),  a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<1>(h2), simd_shuffle(part.y, ushort(owner + 2)),  a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<1>(h3), simd_shuffle(part.y, ushort(owner + 3)), a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<2>(h0), simd_shuffle(part.z, ushort(owner + 0)),  a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<2>(h1), simd_shuffle(part.z, ushort(owner + 1)),  a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<2>(h2), simd_shuffle(part.z, ushort(owner + 2)), a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<2>(h3), simd_shuffle(part.z, ushort(owner + 3)), a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<3>(h0), simd_shuffle(part.w, ushort(owner + 0)),  a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<3>(h1), simd_shuffle(part.w, ushort(owner + 1)),  a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<3>(h2), simd_shuffle(part.w, ushort(owner + 2)), a);
+                        a = ink2e_fma_f2<T>(ink2e_h8_pair<3>(h3), simd_shuffle(part.w, ushort(owner + 3)), a);
+                        wv = nextWeight;
+                    }
+                    acc[0] = a;
+                } else
+            #endif
+            """ : "") + """
+
                 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
                     x, ink2_list + first, nb, wBase,
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
