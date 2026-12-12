@@ -4345,6 +4345,13 @@ extension Inkling2Kernels {
         }
     }
 
+    // KiB per wave for four-row gated revisits. Zero keeps the single 1024 KiB touch.
+    private static let r4ExpertTouchKB: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_R4_KB"]
+        let kb = raw.flatMap(Int.init) ?? 512
+        return kb == 512 || kb == 768 ? kb : 0
+    }()
+
     static func prepareLayer(_ layer: Inkling2DecoderLayer, dtype: DType, hidden: Int) -> PreparedLayer? {
         PreparedLayer(layer, dtype: dtype, hidden: hidden)
     }
@@ -4609,14 +4616,22 @@ extension Inkling2Kernels {
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
                     predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
             }
-            let waves = (b == 1 && rows == 3 && canPackPlan && mlpGate != nil && msg != nil
-                && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
-                ? Inkling2BytesProjection.expertTouchWaves : 1
+            let gatedNV =
+                b == 1 && mlpGate != nil && msg != nil
+                && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152
+            // R4 keeps the unpacked route. Only the weight touches use the two gated intervals.
+            let r4KB =
+                gatedNV && rows == 4 && Inkling2BytesProjection.expertTouchWaves > 1
+                ? Self.r4ExpertTouchKB : 0
+            let waves =
+                gatedNV && rows == 3 && canPackPlan
+                ? Inkling2BytesProjection.expertTouchWaves : (r4KB > 0 ? 2 : 1)
             if waves == 1 { moeSlcDep = touch(residual, 0, 1024) }
             if let mlpGate, let msg {
                 // Depends aliases the original input. The next kernel binds only
                 // that buffer. The touch and the mix both read the residual.
-                let early = waves > 1 ? touch(residual, 0, 768) : nil
+                let spanKB = r4KB > 0 ? r4KB : 768
+                let early = waves > 1 ? touch(residual, 0, spanKB) : nil
                 let mixInput = early.map { depends(input: residual, dependencies: [$0]) } ?? residual
                 let postDown = rowMixDown(
                     partial: mixInput, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
@@ -4632,7 +4647,7 @@ extension Inkling2Kernels {
                 // The last span retains the existing direct dependency into gate/up.
                 // Its predecessor has already crossed a mix or gate buffer barrier.
                 if let early {
-                    moeSlcDep = touch(middle ?? early, middle == nil ? 768 : 1152, 768)
+                    moeSlcDep = touch(middle ?? early, middle == nil ? spanKB : 1152, spanKB)
                 }
                 if rows >= 2, let fr = messageGatesFlatScaleAndRouter(
                     mlpGate, pre: postDown == nil ? post[0] : nil, down: postDown?[1],
