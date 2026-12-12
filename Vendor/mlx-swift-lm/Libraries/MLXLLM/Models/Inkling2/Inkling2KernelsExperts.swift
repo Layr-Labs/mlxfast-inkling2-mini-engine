@@ -2084,15 +2084,13 @@ extension Inkling2Kernels {
                         return half2(ink2e_e4m3_h128(s16 & 0xFFu), ink2e_e4m3_h128(s16 >> 8));
                     }
                 }
-                const uint baseP184 = sc.baseP1072 - 952u;
+                const uint baseH2 = (sc.baseP1072 - 952u) * 0x00800080u;
                 if constexpr (SW_SHIFT) {
                     if constexpr (MODE == 2) {
                         sw = (it == 4u) ? sc.sw1 : ((it == 8u) ? sc.sw2 : sw);
                         const uint pair = sw;
                         sw >>= 8u;
-                        return half2(
-                            as_type<half>(ushort((baseP184 + (pair & 15u)) << 7)),
-                            as_type<half>(ushort((baseP184 + ((pair >> 4) & 15u)) << 7)));
+                        return as_type<half2>(baseH2 + (((pair & 15u) << 7) | ((pair & 0xF0u) << 19)));
                     }
                     if constexpr (MODE == 1) {
                         sw = (it == 3u) ? sc.sw1 : ((it == 6u) ? sc.sw2 : sw);
@@ -2101,18 +2099,14 @@ extension Inkling2Kernels {
                     }
                     const uint pair = sw;
                     sw >>= 10u;
-                    return half2(
-                        as_type<half>(ushort((baseP184 + (pair & 31u)) << 7)),
-                        as_type<half>(ushort((baseP184 + ((pair >> 5) & 31u)) << 7)));
+                    return as_type<half2>(baseH2 + (((pair & 31u) << 7) | ((pair & 0x3E0u) << 18)));
                 }
                 (void)sw;
                 if constexpr (MODE == 2) {
                     const uint pair = (it < 4u)
                         ? (sc.sw0 >> (it * 8u))
                         : ((it < 8u) ? (sc.sw1 >> ((it - 4u) * 8u)) : sc.sw2);
-                    return half2(
-                        as_type<half>(ushort((baseP184 + (pair & 15u)) << 7)),
-                        as_type<half>(ushort((baseP184 + ((pair >> 4) & 15u)) << 7)));
+                    return as_type<half2>(baseH2 + (((pair & 15u) << 7) | ((pair & 0xF0u) << 19)));
                 }
                 uint pair;
                 if constexpr (MODE == 1) {
@@ -2122,9 +2116,7 @@ extension Inkling2Kernels {
                 } else {
                     pair = (it < 3u) ? (sc.sw0 >> (it * 10u)) : (sc.sw1 >> ((it - 3u) * 10u));
                 }
-                return half2(
-                    as_type<half>(ushort((baseP184 + (pair & 31u)) << 7)),
-                    as_type<half>(ushort((baseP184 + ((pair >> 5) & 31u)) << 7)));
+                return as_type<half2>(baseH2 + (((pair & 31u) << 7) | ((pair & 0x3E0u) << 18)));
             }
             template <int J>
             __attribute__((always_inline))
