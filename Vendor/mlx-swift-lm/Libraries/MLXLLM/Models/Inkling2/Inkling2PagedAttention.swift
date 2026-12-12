@@ -58,6 +58,10 @@ public enum Inkling2PagedAttention {
     /// Fused `attentionPrep` + `fused8Body` toggle (`DARKBLOOM_INKLING2_FUSED_ATTN_PREP=0` disables).
     public static let fusedAttnPrepEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_ATTN_PREP"] != "0"
+    /// Single-group (`groups = 1`, `40 TGs` = 1 wave on M5 Max) fused-prep decode attention for `L = 3, 4`
+    /// (`DARKBLOOM_INKLING2_FUSED_SINGLE_GROUP=0` restores the 2-group dispatch).
+    public static let fusedSingleGroupEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_SINGLE_GROUP"] != "0"
     @TaskLocal public static var fusedAttnPrepOverride: Bool? = nil
     public static var fusedAttnPrepActive: Bool { fusedAttnPrepOverride ?? fusedAttnPrepEnabled }
 
@@ -688,6 +692,8 @@ public enum Inkling2PagedAttention {
             prefillReg8: prefillReg8,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
                 && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
+            prefillGridMode: pass == .prefill && densePrefill && prefillReg8
+                ? Self.prefillAttnGridMask : 0,
             u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
@@ -944,6 +950,8 @@ public enum Inkling2PagedAttention {
         guard gqa <= 8 else { return nil }
         let qpt = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
         let groups = (l + qpt - 1) / qpt
+        let singleGroup = Self.fusedSingleGroupEnabled && b == 1 && groups == 2 && qpt == 2 && l <= 4 && gqa <= 4
+        let dispatchGroups = singleGroup ? 1 : groups
         let fusedStates = b * kvHeads * groups * qpt * gqa * plan.maxPartitions * (headDim + 2)
         guard fusedStates * 4 <= fusedWorkspaceLimit else { return nil }
         if (qpt * gqa + 7) / 8 > 1, let cap = fusedMultiBlockCap, plan.maxPartitions > cap {
@@ -971,21 +979,21 @@ public enum Inkling2PagedAttention {
             kdo: prep.isFull ? prep.kdo : 0, vdo: prep.isFull ? prep.vdo : 0,
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
             qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
-            gateOffset: prep.gateOffset ?? -1, prepackOProj: doPrepack)
+            gateOffset: prep.gateOffset ?? -1, prepackOProj: doPrepack, singleGroup: singleGroup)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
             write: write, psub: 8, rowLimited: rowLimited,
             u4Opt: (Self.fused8U4Opt & 3) | ((Self.csRoll & 0xFF) << 8), prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
-            counters: b * kvHeads * groups, states: fusedStates)
+            counters: b * kvHeads * dispatchGroups, states: fusedStates)
         let threads = 256
         let launch = launches.launch(
             .init(pass: .fusedPrep, variant: variant, b: b, l: l, heads: queryHeads, parts: plan.maxPartitions)
         ) {
             $0.prepare(
                 template: variant.template(pass: .fusedPrep),
-                grid: (kvHeads * groups * threads, b, plan.maxPartitions),
+                grid: (kvHeads * dispatchGroups * threads, b, plan.maxPartitions),
                 threadGroup: (threads, 1, 1),
                 outputShapes: [
                     doPrepack ? [4, queryHeads * headDim] : [b, l, queryHeads * headDim], [1],
@@ -1172,6 +1180,14 @@ public enum Inkling2PagedAttention {
     private static let densePrefillValueStagesEnabled =
         (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1") == "1"
 
+    /// `DARKBLOOM_INKLING2_PREFILL_ATTN_GRID` (bitmask, default 3):
+    /// bit 0 = `kvh`-innermost TG order in dense r8 prefill;
+    /// bit 1 = early first V load between the last two `Q K^T` MMAs.
+    static let prefillAttnGridMask: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ATTN_GRID"]
+        return ((raw.flatMap(Int.init) ?? 3) & 3)
+    }()
+
     struct PrepVariant: Hashable {
         let kvHeads: Int
         let ntot: Int
@@ -1190,6 +1206,8 @@ public enum Inkling2PagedAttention {
         var gateOffset: Int = -1
         /// Direct W3 pair-layout output store (`PPACK`) for zero-shuffle `oProj`.
         var prepackOProj: Bool = false
+        /// Single-group (`groups = 1`) processing both 2-token subgroups in one threadgroup.
+        var singleGroup: Bool = false
     }
 
     /// Everything a kernel's source and template depend on.
@@ -1218,6 +1236,7 @@ public enum Inkling2PagedAttention {
         /// All-register `REG_NF=8, STAGE_NF=0` + pipelined `Q*K^T`/`P*V` prefill attention.
         var prefillReg8: Bool = false
         var combinePrefillValueStages: Bool = false
+        var prefillGridMode: Int = 0
         var u4Opt: Int = 0
         var prep: PrepVariant? = nil
 
@@ -1288,6 +1307,7 @@ public enum Inkling2PagedAttention {
                     + "_\(dtypeName(p.qScaleDType))_\(dtypeName(p.rScaleDType))"
                     + (p.gateOffset >= 0 ? "_og\(p.gateOffset)" : "")
                     + (p.prepackOProj ? "_pp" : "")
+                    + (p.singleGroup ? "_sg1" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
@@ -1297,6 +1317,8 @@ public enum Inkling2PagedAttention {
                     + (hasGate ? (hasGateLut ? "_oglut" : "_og") : "")
                     + (prefillReg8 ? "_r8" : "")
                     + (combinePrefillValueStages ? "_pv_stage" : "")
+                    + ((prefillGridMode & 1) != 0 ? "_qb" : "")
+                    + ((prefillGridMode & 2) != 0 ? "_ve" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             }
         }
@@ -1367,7 +1389,9 @@ public enum Inkling2PagedAttention {
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
                         outputNames: ["out", "fence", "cn"],
-                        source: Inkling2PagedAttentionMetal.fusedPrepBodyCS(bits: variant.u4Opt >> 8)
+                        source: (variant.prep?.singleGroup == true
+                            ? Inkling2PagedAttentionMetal.fused8PrepSingleGroupBody
+                            : Inkling2PagedAttentionMetal.fusedPrepBodyCS(bits: variant.u4Opt >> 8))
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
@@ -1391,7 +1415,8 @@ public enum Inkling2PagedAttention {
                             : Inkling2PagedAttentionMetal.fusedBody
                     case .prefill:
                         body = Inkling2PagedAttentionMetal.prefillSource(
-                            combineValueStages: variant.combinePrefillValueStages)
+                            combineValueStages: variant.combinePrefillValueStages,
+                            gridMode: variant.prefillGridMode)
                     default:
                         body =
                             variant.psub == 8

@@ -121,6 +121,14 @@ extension CBv2SteppableLanguageModelAdapter: CBv2PositionedSteppableModel {
 
 // MARK: - Request-owned recurrent state
 
+/// Task-local flag distinguishing single-row teacher-forced stepper forwards
+/// (which consume only top-k logits via `CBv2SingleRowStepper.stepOutput`)
+/// from engine forwards (`EngineLoopV2.checkedModelForward`).
+public enum CBv2StepperForward {
+    @TaskLocal public static var active: Bool? = nil
+    public static var isActive: Bool { active == true }
+}
+
 extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
     public var cbv2Capabilities: CBv2ModelCapabilities {
         (model as? any CBv2ModelCapabilityProviding)?.cbv2Capabilities ?? .attentionOnly
@@ -138,8 +146,10 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
             preconditionFailure(
                 "CBv2 recurrent forward reached a model without recurrent-state support")
         }
-        return recurrent.cbv2Forward(
-            tokens, caches: asKVCaches(caches), recurrentState: recurrentState)
+        return CBv2StepperForward.$active.withValue(CBv2StepperForward.active ?? true) {
+            recurrent.cbv2Forward(
+                tokens, caches: asKVCaches(caches), recurrentState: recurrentState)
+        }
     }
 }
 

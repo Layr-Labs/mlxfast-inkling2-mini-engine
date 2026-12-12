@@ -56,7 +56,9 @@ extension Inkling2Model {
         source: """
             const uint gid = thread_position_in_grid.x;
             constexpr uint groupsPerRow = H / VEC;
-            if (gid >= uint(R) * groupsPerRow) return;
+            uint R_rt = 1u;
+            for (int d = 0; d < a0_ndim - 1; d++) R_rt *= uint(a0_shape[d]);
+            if (gid >= R_rt * groupsPerRow) return;
             const uint q = thread_position_in_grid.y, r = gid / groupsPerRow;
             const uint e = (gid % groupsPerRow) * uint(VEC);
             const device T* src = q == 0u ? a0 : q == 1u ? a1 : q == 2u ? a2 : a3;
@@ -82,8 +84,7 @@ extension Inkling2Model {
             """,
         ensureRowContiguous: false)
 
-    /// Pre-builds the one-copy feature-pack PSO for `rows` rows (the template carries `R`): the
-    /// first decode round packs the whole prompt's features, which otherwise compiles in a timed round.
+    /// Pre-builds the one-copy feature-pack PSO (runtime row count `R_rt` covers all prompt lengths).
     static func prewarmFeaturesOneCopy(rows: Int, width: Int) {
         guard featuresOneCopyEnabled, rows > 0, width > 0 else { return }
         let z = MLXArray.zeros([rows, width], dtype: .bfloat16)
@@ -101,7 +102,7 @@ extension Inkling2Model {
         let outShape = Array(a.shape.dropLast()) + [4 * h]
         return featuresOneCopyKernel(
             rows,
-            template: [("T", a.dtype), ("R", r), ("H", h), ("VEC", vec)],
+            template: [("T", a.dtype), ("H", h), ("VEC", vec)],
             grid: ((total + 255) / 256 * 256, 4, 1), threadGroup: (256, 1, 1),
             outputShapes: [outShape], outputDTypes: [a.dtype])[0]
     }
