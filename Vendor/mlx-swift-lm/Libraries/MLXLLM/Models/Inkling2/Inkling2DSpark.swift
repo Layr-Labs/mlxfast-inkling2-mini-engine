@@ -568,7 +568,9 @@ public final class Inkling2DSparkModel: Module {
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
-    private static let slcTouchQKV = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV")
+    private static let slcTouchQKV: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV"]
+            .map { !["0", "false", "off", "no"].contains($0.lowercased()) } ?? false
     /// Fuse `addNorm` + `prepareAffQ4InputKernel` on `M=8` layers (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP`, default ON).
     static let fuseAddNormPrepEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP")
 
