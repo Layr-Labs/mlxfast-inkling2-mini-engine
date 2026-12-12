@@ -556,7 +556,9 @@ public final class Inkling2DSparkModel: Module {
     }()
     /// Pre-convert bf16 activations to `half4` and precompute per-group `half2` sums once per
     /// `affQ4Gemm` call (`DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4`, default ON).
-    static let prepAffQ4Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4")
+    static let prepAffQ4Enabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4"]
+            .map { !["0", "false", "off", "no"].contains($0.lowercased()) } ?? false
     /// Use `NSG=1` (32 threads/TG) on `SK=1` `affQ4/symQ5/symQ6` DSpark GEMMs (`DARKBLOOM_INKLING2_DSPARK_GEMM_NSG1`,
     /// default on; 0-ULP, `2.17x` faster on `affQ4GemmPrepared` by eliminating `NSG=8` occupancy collapse).
     /// The symQ5 / symQ6 single-split GEMMs use it for decode rows only (`m < 32`); the drafter's prompt pass keeps `NSG=8`.
