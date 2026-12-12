@@ -3656,6 +3656,8 @@ inline void ink2e_mxp6_dot_r1(
         header: expertsGemvHeader)
 
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
+    private static let directScalesThree =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DIRECT_SC"] != "0"
     private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
     private static func makePlannedGateUpSc5Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
@@ -3680,13 +3682,31 @@ inline void ink2e_mxp6_dot_r1(
             const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
             const uint4 firstWeight = WTILE && sub < K / 32
                 ? *((const device uint4*)wBase) : uint4(0);
-            const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+            // A mode 6 tile stores exactly the mode 2 layout except where base code 63
+            // redirects the lane to wider scales. Keep the four-bit words intact only
+            // when every lane can consume them. Overflow and raw scales use the old path.
+            constexpr bool TRY_DIRECT = DIRECT_SC && MODE == 6 && PACK_PLAN && SINGLE && K == 2304;
+            ink2e_sc5_regs scRegs;
+            bool compact = false;
+            if constexpr (TRY_DIRECT) {
+                scRegs = ink2e_sc5_preload<2>(tileBase, row & 3u, uint(sub));
+                compact = simd_all(scRegs.baseP1072 != 0u);
+                if (!compact) scRegs = ink2e_sc5_preload<6>(tileBase, row & 3u, uint(sub));
+            } else {
+                scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
+            }
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
-                    x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                if (TRY_DIRECT && compact) {
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, 2, PF1, MPOPT, true, false, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                        x, ink2_list + first, nb, wBase,
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                } else {
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                        x, ink2_list + first, nb, wBase,
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                }
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -3780,8 +3800,11 @@ inline void ink2e_mxp6_dot_r1(
             if constexpr (PACK_PLAN) {
                 (void)idx;
                 (void)order;
-                if (int(gtid) < live * TOPK) {
-                    wl_ord[int(gtid) / TOPK][int(gtid) % TOPK] = wts[gtid];
+                // In W3 the last SIMD groups generally have no experts to project.
+                // Optional bit 1 gives the penultimate one the route-weight loads.
+                const uint routeLane = gtid - ((W3_TAIL & 2) ? 320u : 0u);
+                if (routeLane < uint(live * TOPK)) {
+                    wl_ord[int(routeLane) / TOPK][int(routeLane) % TOPK] = wts[routeLane];
                 }
             } else {
                 // Ranks of each row's TOPK slots (the 1D kernel's PAR_RANK form: same ranks, same order).
@@ -3855,6 +3878,17 @@ inline void ink2e_mxp6_dot_r1(
                     }
                 }
             }
+            // The first half of the captured state is independent of the expert
+            // projection. Only the final W3 SIMD group copies it. These addresses
+            // are disjoint from the post-convolution writes after the barrier.
+            if constexpr ((W3_TAIL & 1) != 0) {
+                const uint lane = gtid - 352u;
+                if (lane < uint(PT * 3 * live)) {
+                    const uint a = lane / uint(PT);
+                    const uint e = threadgroup_position_in_grid.x * uint(PT) + lane % uint(PT);
+                    sn[a * (2u * uint(H)) + e] = an[a * uint(H) + e];
+                }
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if constexpr (PARTAIL) {
                 // One thread per (live row, element) instead of one thread per element walking the
@@ -3916,9 +3950,12 @@ inline void ink2e_mxp6_dot_r1(
                     out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
                     if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
                     const size_t base = size_t(t) * 3;
-                    sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
-                    sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
-                    sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    if constexpr ((W3_TAIL & 1) == 0) { sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; }
+                    sn[(base + 0) * (2 * H) + H + e] = hh[1];
+                    if constexpr ((W3_TAIL & 1) == 0) { sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; }
+                    sn[(base + 1) * (2 * H) + H + e] = hh[2];
+                    if constexpr ((W3_TAIL & 1) == 0) { sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; }
+                    sn[(base + 2) * (2 * H) + H + e] = h3;
                     return;
                 }
                 if (int(gtid) >= PT * live) return;
@@ -4038,6 +4075,12 @@ inline void ink2e_mxp6_dot_r1(
     /// `2` concurrent TGs/core and `1,152` TGs with zero-divergence `simd_max(pairs)` pairing).
     static let fusedDownPostDT16Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DT16"] != "0"
+    // 0 is stock, 1 overlaps cache copies, 2 relocates weight loads, 3 does both.
+    private static let w3TailMode: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W3_TAIL"]
+        guard let mode = raw.flatMap(Int.init), (0...3).contains(mode) else { return 1 }
+        return mode
+    }()
     /// `DARKBLOOM_INKLING2_PARTAIL_SHUF=0` disables reusing each live row's rounded `h3` MoE combine
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
@@ -4864,9 +4907,12 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                let directUp = directScalesThree && !isMx && ps.mode == 6
+                    && x.dtype == .bfloat16 && rows == 3 && hidden == 2304 && topK == 8
+                    && packedPlan && singleBlock && useWTile && useNarrow && useSwShift
                 let upKey = LaunchKey(
                     kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
-                    a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
+                    a: (directUp ? 2_048_000_000_000_000 : 0) + ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
                         + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
@@ -4881,7 +4927,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
-                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
+                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3), ("DIRECT_SC", directUp)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
@@ -4983,6 +5029,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     let fOpt = fusedDownSc5Opt
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
                         && fusedPT * rows <= 32
+                    let w3Tail = useDT16 && parTailShuf && fusedPT == 2 && topK == 8
+                        && slots == 24 && hidden == 2304 && intermediate == 1152
+                        && x.dtype == .bfloat16 && (expertMoeR3Opt & 4) != 0 ? w3TailMode : 0
                     let fusedKey = LaunchKey(
                         kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a + 16_000_000_000 * fPf + 64_000_000_000 * fOpt,
@@ -4990,7 +5039,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
                             + 80_000 * (parTailShuf ? 1 : 0)
-                            + 160_000 * (useDT16 ? 1 : 0))
+                            + 160_000 * (useDT16 ? 1 : 0) + 320_000 * w3Tail)
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
@@ -4998,7 +5047,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("NP4_OPT", moeBit4), ("WTILE", useWTile), ("PACK_PLAN", packedPlan),
                              ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                              ("NARROW_MUL", useNarrow),
-                             ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
+                             ("DT", fusedDT), ("PT", fusedPT), ("H", hidden), ("W3_TAIL", w3Tail),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
                         return fusedDownPostSc5Kernel.prepare(

@@ -418,7 +418,7 @@ extension EngineLoopV2 {
                         !rejectionObserved && confirmed <= accepted && confirmed < k
                     mtp.observeFastAdaptiveAcceptance(
                         id: id, draftedDepth: k, acceptedDepth: observedAccepted,
-                        endedByTruncation: acceptanceTruncated)
+                        endedByTruncation: acceptanceTruncated, afterLookup: verify.skippedDrafter)
                     let committedDraftCount = min(accepted, max(0, confirmed - 1))
                     let hiddenColumn =
                         (siblingBranch2 && confirmed == 2)
@@ -946,7 +946,7 @@ extension EngineLoopV2 {
                         let rej = outcome.accepted < k && emittedCount > outcome.accepted
                         mtp.observeFastAdaptiveAcceptance(
                             id: outcome.metadata.id, draftedDepth: k, acceptedDepth: obs,
-                            endedByTruncation: !rej && emittedCount <= outcome.accepted && emittedCount < k)
+                            endedByTruncation: !rej && emittedCount <= outcome.accepted && emittedCount < k, afterLookup: verify.skippedDrafter)
                     }
                     fastAdaptiveObserved = true
                 }
@@ -1265,7 +1265,7 @@ extension EngineLoopV2 {
                     id: id,
                     draftedDepth: k,
                     acceptedDepth: observedAccepted,
-                    endedByTruncation: acceptanceTruncated)
+                    endedByTruncation: acceptanceTruncated, afterLookup: verify.skippedDrafter)
             }
 
             if let finishReason {
@@ -1391,7 +1391,9 @@ extension EngineLoopV2 {
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
-        let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let nextDraftDepth = mtp.usesBurstDepth
+            ? mtp.nextBurstDepth(for: verify.rows[0].id, afterLookup: verify.skippedDrafter)
+            : (mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens)
         guard nextDraftDepth > 0 else { return }
         let roots = CBv2MTPLookupSpeculation.$exactAfterLookup.withValue(
             verify.skippedDrafter && Self.mtpLookupSpecMode == 2

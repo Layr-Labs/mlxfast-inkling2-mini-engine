@@ -1,7 +1,32 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXFast
 import MLXNN
+
+/// A wide Markov chain uses its own first choice at every level. If it
+/// shrinks to two proposals, revive the original root alternative only on
+/// the three-row sibling-aware verifier. Never reinterpret a longer block.
+private let inkling2NarrowBranch = MLXFast.metalKernel(
+    name: "inkling2_narrow_branch",
+    inputNames: ["chain", "limit", "root", "joint", "rival", "params"],
+    outputNames: ["tokens", "rows", "forked"],
+    source: """
+        if (thread_position_in_grid.x != 0u) return;
+        const int live = clamp(limit[0], 1, 3);
+        const float p = root[0];
+        const float q = as_type<float>(rival[1]);
+        const bool soft = params[12] > 0.0f && p < params[12];
+        const float floorP = soft ? 0.12f : params[10];
+        const float price = min(params[2], soft ? 0.24f : params[11]);
+        const float gate = live == 3 ? floorP : max(floorP, price);
+        const bool take = live >= 2 && rival[0] >= 0 && rival[0] != chain[0]
+            && q >= gate && (p < params[2] || q * (soft ? 1.25f : 1.0f) > joint[0]);
+        tokens[0] = chain[0];
+        tokens[1] = take ? rival[0] : chain[1];
+        rows[0] = take ? 3 : live;
+        forked[0] = int(take);
+        """)
 
 /// CBv2 request-stateful adapter for the Inkling 2 DSpark drafter.
 ///
@@ -225,6 +250,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             base: listed[0 ..< 1], latent: latent, head: folded,
                             hiddenRow: hidden[0 ..< 1], shortlist: shortlist, appendPrev: [tok, tok, tok]))
                         if let rowSkipParameters {
+                            // Compile the optional contraction on synthetic inputs with the other draft kernels.
+                            warm.append(contentsOf: inkling2NarrowBranch(
+                                [MLXArray.zeros([1, 4], dtype: .int32), Inkling2RowSkip.five,
+                                 Inkling2RowSkip.one, Inkling2RowSkip.one, Inkling2RowSkip.emptySibling,
+                                 rowSkipParameters],
+                                template: [], grid: (32, 1, 1), threadGroup: (32, 1, 1),
+                                outputShapes: [[1, 2], [1], [1]], outputDTypes: [.int32, .int32, .int32]))
                             for (step, prev) in [
                                 (0, [] as [MLXArray]), (1, []), (1, [tok]),
                                 (2, []), (2, [tok, tok]), (3, [tok, tok, tok]),
@@ -642,6 +674,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             /// Built behind a lookup verify under `CBv2MTPLookupSpeculation`: a drafter
             /// round of the same depth may take it; a lookup round never adopts it.
             var afterLookup = false
+            var narrow: (root: MLXArray, joint: MLXArray, rival: MLXArray)? = nil
         }
         var paged: PagedState?
         var contiguous: ContiguousState?
@@ -1032,10 +1065,28 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.frontier = nil
                 s.pending.removeAll(keepingCapacity: true)
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
-                let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
+                let drafted: MLXArray
                 s.stagedInputCount = depth
-                s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
-                s.siblingFlag = (spec.blockDepth == 2 && depth == 2) ? spec.siblingFlag : nil
+                if spec.blockDepth == 4, depth == 2, !spec.afterLookup,
+                    let option = spec.narrow, let limit = spec.rowCount, let params = rowSkipParameters
+                {
+                    let out = inkling2NarrowBranch(
+                        [spec.ids, limit, option.root, option.joint, option.rival, params],
+                        template: [], grid: (32, 1, 1), threadGroup: (32, 1, 1),
+                        outputShapes: [[1, 2], [1], [1]],
+                        outputDTypes: [.int32, .int32, .int32])
+                    drafted = out[0]
+                    s.rowCount = out[1]
+                    s.siblingFlag = out[2]
+                } else {
+                    drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
+                    if spec.blockDepth > depth, depth >= 2, !spec.afterLookup, let limit = spec.rowCount {
+                        s.rowCount = MLX.minimum(limit, depth == 2 ? Inkling2RowSkip.three : Inkling2RowSkip.four)
+                    } else {
+                        s.rowCount = (spec.blockDepth == depth && (2 ... 4).contains(depth)) ? spec.rowCount : nil
+                    }
+                    s.siblingFlag = (spec.blockDepth == 2 && depth == 2) ? spec.siblingFlag : nil
+                }
                 s.roots.append(drafted)
                 return drafted
             }
@@ -1393,6 +1444,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 
         var nextRowCount: MLXArray?
         var nextSiblingFlag: MLXArray?
+        var narrow: (root: MLXArray, joint: MLXArray, rival: MLXArray)?
         func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
             // Last proposal's state is discarded (latent-only): TERMINAL plan.
             let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head, terminal: Inkling2DSparkModel.terminalContextEnabled)
@@ -1421,6 +1473,11 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                         parameters: rowSkipParameters,
                         appendPrev: isFinalAppend ? proposals : [], gateStep: gStep,
                         previousSiblingState: depth == 2 ? sibState : nil)
+                    if depth == 4 && step == 1, Inkling2SiblingVerify.enabled,
+                        Inkling2Kernels.fusedLayerActive, let root = probability, let rival = sibState
+                    {
+                        narrow = (root, selected.probability, rival)
+                    }
                     previous = selected.ids
                     probability = selected.probability
                     nextRowCount = selected.rowCount
@@ -1482,6 +1539,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
                     projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                s.speculation?.narrow = narrow
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
@@ -1681,6 +1739,16 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
     }
 }
 
+
+extension Inkling2DSparkDrafter: CBv2MTPBranchPlanner {
+    public func confirmedBranchDepth(for requestState: any CBv2MTPRequestState) -> Int? {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self),
+            !s.released, let plan = s.speculation, plan.blockDepth == 4, !plan.afterLookup,
+            plan.confirmedAccepted != nil, let live = plan.rowCount
+        else { return nil }
+        return min(4, max(2, Int(live.item(Int32.self)) - 1))
+    }
+}
 
 extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {

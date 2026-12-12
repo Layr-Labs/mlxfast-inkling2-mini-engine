@@ -77,7 +77,7 @@ public enum Inkling2PagedAttention {
     public static let csRoll: Int =
         (Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CS_ROLL"] ?? "") ?? 64) & 64
 
-    /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
+    /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, up to five queries).
     public struct FusedPrepInputs {
         public let products: MLXArray
         public let queryScale: MLXArray
@@ -928,7 +928,8 @@ public enum Inkling2PagedAttention {
     ) -> FusedPrepOutput? {
         guard fusedAttnPrepActive else { return nil }
         let b = plan.rows.count, l = plan.queries, dtype = cache.dtype
-        guard b >= 1, b <= fusedMaximumBatch, l >= 1, l <= 4,
+        guard b >= 1, b <= fusedMaximumBatch, l >= 1,
+            l <= 4 || (l == 5 && b == 1 && prep.capture && dtype == .bfloat16 && headDim == 128),
             supportedHeadDims.contains(headDim), headDim % 32 == 0,
             kvHeads > 0, queryHeads % kvHeads == 0,
             plan.maxPartitions <= fusedMaximumPartitions,
@@ -984,7 +985,8 @@ public enum Inkling2PagedAttention {
             .init(pass: .fusedPrep, variant: variant, b: b, l: l, heads: queryHeads, parts: plan.maxPartitions)
         ) {
             $0.prepare(
-                template: variant.template(pass: .fusedPrep),
+                // Launch keys already include l. Keep the original storage size on narrow tiles.
+                template: variant.template(pass: .fusedPrep) + [("KV_ROWS", l == 5 ? 5 : 4)],
                 grid: (kvHeads * groups * threads, b, plan.maxPartitions),
                 threadGroup: (threads, 1, 1),
                 outputShapes: [

@@ -4496,7 +4496,8 @@ extension Inkling2Kernels {
                     bank: $0, k: heads * headDim, n: attention.outputProjection.weight.dim(0))
             } ?? false)
         if Inkling2PagedAttention.fusedAttnPrepActive, let engine, let convSlot,
-            convKernel == 4, l <= 4, rel <= Inkling2PagedAttention.maximumRelativeDim,
+            convKernel == 4, l <= 4 || (l == 5 && b == 1 && capture && dtype == .bfloat16 && headDim == 128),
+            rel <= Inkling2PagedAttention.maximumRelativeDim,
             Inkling2PagedAttention.supportedHeadDims.contains(headDim),
             b <= Inkling2PagedAttention.fusedMaximumBatch,
             let fusedRes = engine.attendFusedPrep(

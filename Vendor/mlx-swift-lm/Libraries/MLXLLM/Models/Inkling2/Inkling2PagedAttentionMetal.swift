@@ -2847,7 +2847,7 @@ enum Inkling2PagedAttentionMetal {
 
         """#
 
-    /// Fused `attentionPrep` + `fused8Body` (`PSUB == 8`, `KS == 4`, `L <= 4`, `D % 32 == 0`, `DREL <= 16`).
+    /// Fused `attentionPrep` + `fused8Body` (`PSUB == 8`, `KS == 4`, `L <= 5`, `D % 32 == 0`, `DREL <= 16`).
     /// Eliminates `attentionPrepKernel` dispatch and all intermediate Q/K/V/rel/sink DRAM round-trips;
     /// stages prepared Q/rel/sinks/new-KV in TG SRAM (`< 15 KB`, `63-68 GPRs`, `0 B` spill on `g17s`),
     /// writes new K/V directly to pages and updated conv states to `cn` on `z == 0`. 0-ULP exact.
@@ -2941,17 +2941,21 @@ enum Inkling2PagedAttentionMetal {
             alignas(16) threadgroup T tg_q[PAIRS_CAP * D];
             threadgroup T tg_rel[PAIRS_CAP * DREL];
             threadgroup T tg_sk[PAIRS_CAP];
-            alignas(16) threadgroup T tg_kn[4 * D];
-            threadgroup T tg_vn[4 * D];
+            alignas(16) threadgroup T tg_kn[KV_ROWS * D];
+            threadgroup T tg_vn[KV_ROWS * D];
 
             // Fused attentionPrep preamble (lexically scoped so all prep GPRs die before Phase 1).
             {
                 const int p_est = ink2::lowest_key(qstart, base, window) / PTOK + z;
-                const bool need_kv = (z == 0) || ((p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + i1);
-                if (need_kv) {
+                const bool overlaps = (p_est + 1) * PTOK > qstart && p_est * PTOK <= qstart + i1;
+                if (z == 0 || overlaps) {
+                    // Four SIMD groups per bank. The last tile needs all five rows
+                    // on a partition containing new tokens. Groups 0 and 4
+                    // revisit the fifth row with the original reduction order.
+                    // A disjoint writer needs only its own tile's cache updates.
                     const bool isKey = sg < 4u;
-                    const int t = (int)(sg & 3u);
-                    if (t <= i1) {
+                    const int start = (KV_ROWS == 5 && !overlaps) ? i0 : 0;
+                    for (int t = start + int(sg & 3u); t < KV_ROWS && t <= i1; t += 4) {
                         const int r = b * L + t;
                         const bool r_live = r < live_cap;
                         const int c0 = kvh * D;

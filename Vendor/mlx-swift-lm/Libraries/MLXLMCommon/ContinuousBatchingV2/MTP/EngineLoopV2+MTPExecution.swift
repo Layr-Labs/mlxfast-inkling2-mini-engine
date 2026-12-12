@@ -792,7 +792,7 @@ extension EngineLoopV2 {
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
 
-    /// `DARKBLOOM_INKLING2_PL_SPEC` (default 2; 0 = off) also launches the drafter's post-verify
+    /// `DARKBLOOM_INKLING2_PL_SPEC` (default 1; 0 = off) also launches the drafter's post-verify
     /// speculation behind a prompt-lookup verify, as after a drafter verify, so the next round
     /// starts behind already-queued GPU work. `1`: the fused speculation; a drafter round takes
     /// it, another lookup round adopts its context K/V (drafter numerics can differ from the
@@ -801,7 +801,7 @@ extension EngineLoopV2 {
     static let mtpLookupSpecMode: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SPEC"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(Int.init).map { (0 ... 2).contains($0) ? $0 : 0 } ?? 2
+        return raw.flatMap(Int.init).map { (0 ... 2).contains($0) ? $0 : 0 } ?? 1
     }()
     static var mtpLookupSpecEnabled: Bool { mtpLookupSpecMode > 0 }
 
@@ -813,7 +813,7 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `8...16`).
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `6...16`).
     /// The longest match wins. Shorter matches propose worse tokens than the drafter they replace.
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
@@ -824,8 +824,12 @@ extension EngineLoopV2 {
         {
             return max(0, legacy)
         }
-        return 4
+        return 6
     }()
+    // Only strengthen the suffix requirement for an already confirmed
+    // four-proposal DSpark chain. A zero global minimum still disables lookup.
+    private static let burstWideMinN = max(
+        0, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_WIDE_N"].flatMap(Int.init) ?? 6)
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_N"].flatMap(Int.init) {
@@ -1164,12 +1168,20 @@ extension EngineLoopV2 {
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             let carry = verifyRows[0].carry
         {
+            var minN = Self.mtpLookupMinN
+            if k == 4, minN > 0, minN < Self.burstWideMinN, mtp.usesBurstDepth,
+                let assistant = rowMetadata[0].assistantState,
+                let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating,
+                speculator.hasConfirmedSpeculation(requestState: assistant, depth: k)
+            {
+                minN = Self.burstWideMinN
+            }
             lookupProposal =
                 mtp.takePlannedLookup(
                     id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
                     carryToken: carry.token, k: k)
                 ?? Self.mtpPromptLookup(
-                    verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
+                    verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k, minN: minN,
                     requestID: verifyRows[0].rec.id.raw)
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
@@ -1510,6 +1522,7 @@ extension EngineLoopV2 {
         else { return }
         var requestedDepths: [Int] = []
         if Self.mtpWarmVerifyEnabled || (extK > baseDepth && mtp.drafter is any CBv2MTPExternalDraftBypassing) {
+            if mtp.usesBurstDepth { requestedDepths.append(contentsOf: [2, 3]) }
             requestedDepths.append(baseDepth)
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
