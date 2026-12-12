@@ -2559,12 +2559,13 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     // MARK: - Register-to-NAX cap64 1-Dispatch MoE Prefill (NVFP4-sc5 & MXFP8-UE3 + HW FP8)
 
     enum GateUpTraversal: Int, Sendable {
-        case columnsFirst, tilesFirst, bands16, colBand2, colBand3, colBand6, colBand9
+        case columnsFirst, tilesFirst, bands16, colBand2, colBand3, colBand6, colBand9, colBand4
 
         var colBand: Int {
             switch self {
             case .colBand2: return 2
             case .colBand3: return 3
+            case .colBand4: return 4
             case .colBand6: return 6
             case .colBand9: return 9
             default: return 0
@@ -2746,6 +2747,21 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         ensureWiredResidency()
     }
 
+    // Restrict the extra comparisons to supported devices during preparation.
+    // The existing grid, format and occupancy guards still apply.
+    private static var canCheckEvenBands: Bool {
+        #if os(macOS)
+        guard #available(macOS 26.2, *), envFlag("DARKBLOOM_INKLING2_PREFILL_EVEN_BANDS"),
+            Device.defaultDevice().deviceType == .gpu
+        else { return false }
+        let gpu = GPU.deviceInfo()
+        let limit = min(Int(clamping: gpu.maxRecommendedWorkingSetSize), Memory.memoryLimit)
+        return gpu.architecture.hasSuffix("17s") && limit - Memory.activeMemory >= (1 << 30)
+        #else
+        return false
+        #endif
+    }
+
     private static let gateUpGridLock = NSLock()
     /// Boot-time prefill gate/up grid traversal tune (ported from submission `e426eca7`):
     /// `columnsFirst` / `tilesFirst` / `bands16` visit the same (tile, column-block) items in a
@@ -2792,6 +2808,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             (Inkling2PrefillOpt.moePrefillOpt & 32) == 0, Device.defaultDevice().deviceType == .gpu
         else { return }
         gateUpGridLock.withLock {
+            let bands: [GateUpTraversal] = canCheckEvenBands ? [.colBand2, .colBand4] : []
             var samples = [GridSample]()
             for layer in model.model.layers {
                 let mlp = layer.mlp
@@ -2810,12 +2827,21 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
                 let baseline: GateUpTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
                 let opposite: GateUpTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
-                let selected = [opposite, .bands16].first { other in
+                let incumbent = [opposite, .bands16].first { other in
                     samples.allSatisfy { sample in
                         prefersAlternateGrid(sample: sample, bank: bank, pack: pack, caps: caps,
                             baseline: baseline, other: other)
                     }
                 } ?? baseline
+                // Compare against the actual winner, including a nondefault winner.
+                // Two adjacent column blocks can share gathered rows. Four groups
+                // trade more sharing for less concurrency across distinct experts.
+                let selected = bands.first { other in
+                    samples.allSatisfy { sample in
+                        prefersAlternateGrid(sample: sample, bank: bank, pack: pack, caps: caps,
+                            baseline: incumbent, other: other)
+                    }
+                } ?? incumbent
                 let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
                     outputs: pack.outputs, inputs: pack.inputs, isW13: true, chunks: pack.chunks,
                     allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
@@ -2905,7 +2931,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         else { return (nil, nil) }
 
         return gateUpGridLock.withLock {
-            let baseline: GateUpTraversal = regNaxConfig(up: false).gridXY ? .columnsFirst : .tilesFirst
+            let configured: GateUpTraversal = regNaxConfig(up: false).gridXY ? .columnsFirst : .tilesFirst
             var nvRep: (Bank, RegNaxBank, MLXArray)?
             var mxRep: (Bank, RegNaxBank, MLXArray)?
             for layer in model.model.layers {
@@ -2933,7 +2959,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             eval(xDn)
 
             func tuneOne(
-                _ rep: (Bank, RegNaxBank, MLXArray), candidates: [GateUpTraversal], tag: String
+                _ rep: (Bank, RegNaxBank, MLXArray), candidates: [GateUpTraversal], tag: String,
+                baseline: GateUpTraversal, maxRatio: Double = 0.985
             ) -> GateUpTraversal {
                 let (bank, pack, caps) = rep
                 let dnSpec = downBKSpec(for: bank)
@@ -2975,7 +3002,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         if Inkling2PrefillOpt.preDnTuneLog {
                             fputs("[moe-dn-tune] \(tag) cand=\(cand) med=\(String(format: "%.4f", med)) p75=\(String(format: "%.4f", ratios[5]))\n", stderr)
                         }
-                        guard ratios[5] < 1.0 && med <= 0.985 else { allGood = false; break }
+                        guard ratios[5] < 1.0 && med <= maxRatio else { allGood = false; break }
                         sumMed += med
                     }
                     if allGood {
@@ -2993,8 +3020,21 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 return best
             }
 
-            let nvSel = nvRep.map { tuneOne($0, candidates: [.colBand3, .colBand6, .colBand2, .colBand9, .tilesFirst], tag: "nvfp4") }
-            let mxSel = mxRep.map { tuneOne($0, candidates: [.colBand3, .colBand2, .colBand6, .colBand9, .tilesFirst], tag: "mxfp8") }
+            let nvSel = nvRep.map { rep -> GateUpTraversal in
+                let incumbent = tuneOne(rep,
+                    candidates: [.colBand3, .colBand6, .colBand2, .colBand9, .tilesFirst],
+                    tag: "nvfp4", baseline: configured)
+                let spec = downBKSpec(for: rep.0)
+                guard spec.bk == 16, spec.useACT, canCheckEvenBands else { return incumbent }
+                // This search already includes two columns. Require a clear
+                // head-to-head win at width four on both routing plans.
+                return tuneOne(rep, candidates: [.colBand4], tag: "nvfp4-4",
+                    baseline: incumbent, maxRatio: 0.975)
+            }
+            let mxSel = mxRep.map {
+                tuneOne($0, candidates: [.colBand3, .colBand2, .colBand6, .colBand9, .tilesFirst],
+                    tag: "mxfp8", baseline: configured)
+            }
 
             for layer in model.model.layers {
                 guard let q = layer.mlp.experts.down as? Inkling2QuantizedExpertBank,

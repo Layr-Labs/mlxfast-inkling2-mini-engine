@@ -118,6 +118,12 @@ enum Inkling2PrefillGEMM {
         ) {
             let span = 1 << swiz
             let gx = (tilesN * span) * config.threads, gy = (tilesM + span - 1) / span
+            if config == refillConfig {
+                return refillKernel.prepare(
+                    template: [("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz)],
+                    grid: (gx, gy, 1), threadGroup: (config.threads, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [xFlat.dtype])
+            }
             return ppFastKernel.prepare(
                 template: [
                     ("T", xFlat.dtype), ("N", n), ("K", k), ("SWIZ", swiz),
@@ -130,11 +136,103 @@ enum Inkling2PrefillGEMM {
         return launch([xFlat, w])[0]
     }
 
+    // Permit a different scheduling of the same regular NAX operation only
+    // after preparation has seen several distinct layers of a given shape.
+    private static let refillConfig = FastConfig(
+        name: "refill_64x64_2x2", bm: 64, bn: 64, bk: 16, wm: 2, wn: 2, swizMax: 3)
+
+    private static func checkRefill(_ weights: [MLXArray]) -> Bool {
+        guard weights.count == 4 else { return false }
+        let k = weights[0].dim(1)
+        for rows in [384, 768] {
+            let inputs = weights.indices.map { i in
+                MLXRandom.normal([rows, k], key: MLXRandom.key(UInt64(473 + 97 * i + rows)))
+                    .asType(.bfloat16)
+            }
+            eval(inputs)
+            for i in inputs.indices {
+                let base = runFast(inputs[i], weight: weights[i], config: pp64x64)
+                let trial = runFast(inputs[i], weight: weights[i], config: refillConfig)
+                eval(base, trial)
+                let finite = all(isFinite(base))
+                let same = (base.view(dtype: .uint16) .== trial.view(dtype: .uint16)).all()
+                eval(finite, same)
+                guard finite.item(Bool.self), same.item(Bool.self) else { return false }
+            }
+            // Alternate order. Each interval streams a complete four-layer
+            // batch of distinct matrices. No request or prompt is involved.
+            func elapsed(_ trial: Bool) -> Double {
+                let config = trial ? refillConfig : pp64x64
+                let ys = inputs.indices.map { runFast(inputs[$0], weight: weights[$0], config: config) }
+                let start = DispatchTime.now().uptimeNanoseconds
+                eval(ys)
+                return Double(DispatchTime.now().uptimeNanoseconds - start)
+            }
+            var ratios = [Double]()
+            var losses = 0
+            for i in 0 ..< 6 {
+                let first = i.isMultiple(of: 2)
+                let a = elapsed(first), b = elapsed(!first)
+                guard a > 0, b > 0 else { return false }
+                let ratio = first ? a / b : b / a
+                if ratio >= 1 { losses += 1 }
+                guard losses < 2 else { return false }
+                ratios.append(ratio)
+            }
+            ratios.sort()
+            guard (ratios[2] + ratios[3]) * 0.5 <= 0.975 else { return false }
+        }
+        return true
+    }
+
     /// Deterministic pinned selection with one-shot 0-ULP parity guard + pipeline warm per shape.
     private final class FastResolver: @unchecked Sendable {
         struct ShapeKey: Hashable { let n: Int; let k: Int; let dtype: DType }
         private let lock = NSLock()
         private var cache: [ShapeKey: FastConfig?] = [:]
+
+        private final class PreparedWeight {
+            weak var value: MLXArray?
+            init(_ weight: MLXArray) { value = weight }
+        }
+        private var samples = [ShapeKey: [PreparedWeight]]()
+        private var tested = Set<ShapeKey>()
+
+        func considerRefill(_ w: MLXArray) {
+            #if os(macOS)
+            let n = w.dim(0), k = w.dim(1)
+            guard #available(macOS 26.2, *), Inkling2PrefillGEMM.all64Enabled,
+                !Inkling2PrefillGEMM.envFastConfig.forced,
+                w.dtype == .bfloat16, n >= 2048, n % 64 == 0,
+                k >= 32, k <= 4096, k % 32 == 0,
+                Inkling2PrefillGEMM.envFlag("DARKBLOOM_INKLING2_PREFILL_REFILL"),
+                Device.defaultDevice().deviceType == .gpu
+            else { return }
+            let gpu = GPU.deviceInfo()
+            let limit = min(Int(clamping: gpu.maxRecommendedWorkingSetSize), Memory.memoryLimit)
+            guard gpu.architecture.hasSuffix("17s"), limit - Memory.activeMemory >= (1 << 30)
+            else { return }
+            let key = ShapeKey(n: n, k: k, dtype: w.dtype)
+            let weights: [MLXArray]? = lock.withLock {
+                guard !tested.contains(key) else { return nil }
+                var live = (samples[key] ?? []).compactMap(\.value)
+                guard !live.contains(where: { $0 === w }) else { return nil }
+                live.append(w)
+                if live.count < 4 {
+                    samples[key] = live.map { PreparedWeight($0) }
+                    return nil
+                }
+                samples.removeValue(forKey: key)
+                tested.insert(key)
+                return live
+            }
+            guard let weights else { return }
+            // Never hold the resolver lock over kernel preparation or evaluation.
+            let accepted = Inkling2PrefillGEMM.checkRefill(weights)
+            if accepted { lock.withLock { cache[key] = Inkling2PrefillGEMM.refillConfig } }
+            Memory.clearCache()
+            #endif
+        }
 
         func resolve(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
             let key = ShapeKey(n: w.dim(0), k: w.dim(1), dtype: dtype)
@@ -191,7 +289,9 @@ enum Inkling2PrefillGEMM {
     static func warmFast(weight w: MLXArray) {
         guard fastActive, w.ndim == 2, w.dtype == .bfloat16 || w.dtype == .float16 else { return }
         guard matchesRegularNAX(rows: 512, n: w.dim(0), k: w.dim(1)) else { return }
-        _ = fastResolver.resolve(m: 512, weight: w, dtype: w.dtype)
+        if fastResolver.resolve(m: 512, weight: w, dtype: w.dtype) == pp64x64 {
+            fastResolver.considerRefill(w)
+        }
     }
 
     static func fastMatmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray? {
@@ -203,7 +303,12 @@ enum Inkling2PrefillGEMM {
         if matchesRegularNAX(rows: rows, n: n, k: k),
             let config = fastResolver.resolve(m: rows, weight: w, dtype: x.dtype)
         {
-            return runFast(x.reshaped(rows, k), weight: w, config: config)
+            // A cached result is per weight shape. Only dispatch on full
+            // tiles in the calibrated long-row regime; use the verified
+            // original for shorter requests and partial edge tiles.
+            let selected = config == refillConfig && (rows < 256 || rows % 64 != 0)
+                ? pp64x64 : config
+            return runFast(x.reshaped(rows, k), weight: w, config: selected)
                 .reshaped(Array(shape.dropLast()) + [n])
         }
         // pp parity rejected (MLX uses NAX split-K for this shape): reproduce MLX's split-K bits in one launch.
@@ -942,6 +1047,44 @@ dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, p0_10, p0_11)
         header: header, ensureRowContiguous: true)
 
     // MARK: - Kernel
+
+    // Refill one K16 at a time. Stage the next weight pair before the
+    // current two MMAs, and replace each activation as soon as it is used.
+    // The host checks complete 64×64 tiles, K <= 4096 and 32-bit offsets.
+    private static let refillKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_refill",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1));
+const int tx = int(threadgroup_position_in_grid.x) >> SWIZ;
+const int r0 = ty * 64 + int(sg / 2) * 32, c0 = tx * 64 + int(sg % 2) * 32;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const uint x0 = uint(r0 + int(fc.y)) * K + uint(fc.x);
+const uint w0 = uint(c0 + int(fc.y)) * K + uint(fc.x);
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+vec<T, 8> a0, a1, b0, b1;
+dg::load_pair(b0, b1, w + w0, 0, 8 * K, 16 * K, 24 * K);
+dg::load_pair(a0, a1, x + x0, 0, 8 * K, 16 * K, 24 * K);
+_Pragma("clang loop unroll(disable)")
+for (ushort k0 = 16; k0 < K; k0 += 16) {
+    vec<T, 8> next0, next1;
+    dg::load_pair(next0, next1, w + (w0 + k0), 0, 8 * K, 16 * K, 24 * K);
+    dg::mma<T>(c00, c01, a0, b0, b1);
+    dg::load_frag(a0, x + (x0 + k0), 0, 8 * K);
+    dg::mma<T>(c10, c11, a1, b0, b1);
+    dg::load_frag(a1, x + (x0 + k0), 16 * K, 24 * K);
+    b0 = next0;
+    b1 = next1;
+}
+dg::mma<T>(c00, c01, a0, b0, b1);
+dg::mma<T>(c10, c11, a1, b0, b1);
+dg::store_frag16x32<T, N, true, true>(y, M, r0, c0, fc, c00, c01);
+dg::store_frag16x32<T, N, true, true>(y, M, r0 + 16, c0, fc, c10, c11);
+"""#,
+        header: header, ensureRowContiguous: true)
 
     private static let ppFastKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_pp64x128",

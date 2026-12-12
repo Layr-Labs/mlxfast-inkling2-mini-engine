@@ -32,6 +32,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     let nax4dPack: MLXArray?
     private let naxPackedSigned: Bool
     private let naxSharedInput: Bool
+    private let useThreeRowFragments: Bool
     let naxRowScale: MLXArray?
     let naxRnorm4: MLXArray?
     let naxWBar: MLXArray?
@@ -225,11 +226,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             nax4dPack = selected.0
             naxPackedSigned = selected.1
             naxSharedInput = selected.2
+            useThreeRowFragments = Self.preferThreeRowFragments(
+                pack: selected.0, signed: selected.1, shared: selected.2, rowScale: rowSc, rnorm4: rn4,
+                wBar: wBar, weight: weight, envelope: envelope,
+                codes4: codes4, scales4: scales4, rowMeta4: rowMeta4)
             warmNaxGreedy()
         } else {
             nax4dPack = nil
             naxPackedSigned = false
             naxSharedInput = false
+            useThreeRowFragments = false
             naxRowScale = nil
             naxRnorm4 = nil
             naxWBar = nil
@@ -3508,7 +3514,8 @@ if constexpr (USE_SIMT) {
         outputNames: ["hi4", "rowCand1"],
         source: nax4dStage1Body, header: makeNaxHeader(naxSignedDecoder, share: true), mutableInputs: ["meta"])
 
-    private static func naxStage1(signed: Bool, shared: Bool) -> MLXFast.MLXFastKernel {
+    private static func naxStage1(signed: Bool, shared: Bool, fragments: Bool = false) -> MLXFast.MLXFastKernel {
+        if fragments { return signed ? naxFragmentSignedStage1Kernel : naxFragmentStage1Kernel }
         if shared { return signed ? naxSharedSignedStage1Kernel : naxSharedStage1Kernel }
         return signed ? naxSignedStage1Kernel : nax4dStage1Kernel
     }
@@ -3671,6 +3678,322 @@ dst[lane]=iw;
     }
 
 
+
+    // Retile only the first-pass proxy dot products for three slots.
+    // Both packings use the same fragment order and their original decoder.
+    private static let naxFragmentStage1Body = """
+const uint blk=threadgroup_position_in_grid.x, sgid=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
+const int R_raw=int(meta[64u]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
+constexpr uint nblk=uint(K)>>6u, vPad32=(uint(N)+31u)&~31u, totalN32=vPad32>>5u, nStride=(uint(N)+3u)&~3u;
+const uint n32=blk*uint(SG)+sgid, row0=n32*32u;
+const device half4* rn4=(const device half4*)rnorm4;
+// The right fragment consumes the original four signed groups in each
+// 16-column step. One operand repeats the first input in rows 0 through
+// 7. Rows 8 through 11 carry input 1 and rows 12 through 15 carry input 2.
+constexpr auto desc=matmul2d_descriptor(16,32,16,false,true,true,matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc,execution_simdgroup> op;
+auto src=op.get_left_input_cooperative_tensor<half,half,float>();
+auto wt=op.get_right_input_cooperative_tensor<half,half,float>();
+auto sums=op.get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(src)>,metal::remove_addrspace_t<decltype(wt)>,float>();
+const uint fm=((lane>>1u)&3u)|((lane>>2u)&4u);
+const uint fn=((lane&1u)|((lane>>2u)&2u))<<2u;
+const uint off=fm&3u;
+const bool high=fm>=4u;
+const uint ri=row0+fn+off+(high?16u:0u);
+const bool validRow=n32<totalN32&&ri<uint(N);
+#pragma clang loop unroll(full)
+for (ushort i=0u;i<16u;++i) sums[i]=0.0f;
+if (n32<totalN32) {
+    const device uint4* rw=(const device uint4*)pack4d+size_t(n32)*nblk*48u;
+    const device half4* first=((const device half4*)xHalf)+(fn>>2u);
+    const device half4* other=first+(high?uint(K/2):uint(K/4));
+    uint4 idx4=rw[lane];
+    uint2 sgn2=((const device uint2*)(rw+32u))[lane];
+    #pragma clang loop unroll(disable)
+    for (uint g=0u;g<nblk;++g) {
+        uint4 look; uint2 signs;
+        if (g+1u<nblk) {
+            const device uint4* next=rw+(g+1u)*48u;
+            look=next[lane]; signs=((const device uint2*)(next+32u))[lane];
+        }
+        #pragma clang loop unroll(disable)
+        for (uint part=0u;part<4u;++part) {
+            const uint i=g*16u+part*4u;
+            const half4 a=first[i], b=other[i];
+            half4 w0,w1,w2,w3;
+            ink2_u4d(idx4.x,sgn2.x,w0,w1,w2,w3);
+            idx4=idx4.yzwx; sgn2=uint2((sgn2.x>>16u)|(sgn2.y<<16u),sgn2.y>>16u);
+            #pragma clang loop unroll(full)
+            for (ushort j=0u;j<4u;++j) {
+                src[j]=a[j]; src[j+4u]=b[j];
+                wt[j]=w0[j]; wt[j+4u]=w1[j]; wt[j+8u]=w2[j]; wt[j+12u]=w3[j];
+            }
+            op.run(src,wt,sums);
+        }
+        if (g+1u<nblk) { idx4=look; sgn2=signs; }
+    }
+}
+// The two halves of the SIMD group own adjacent 16-column ranges.
+// Each lane holds the first input and one other input for its column.
+// Its partner 16 lanes away holds the third value at the opposing offset.
+const float4 lo0(sums[0],sums[1],sums[2],sums[3]), lo1(sums[4],sums[5],sums[6],sums[7]);
+const float4 hi0(sums[8],sums[9],sums[10],sums[11]), hi1(sums[12],sums[13],sums[14],sums[15]);
+const float d0=(high?hi0:lo0)[off];
+const float nearby=(high?hi1:lo1)[off];
+const float remote=SXX((high?lo1:hi1)[off],16u);
+const float d1=high?remote:nearby, d2=high?nearby:remote;
+threadgroup uint tgLb[SG][RC]; threadgroup ulong tgBp[SG][RC];
+const float rsc=validRow?float(rowScale[ri]):0.0f;
+const half4 rn=validRow?rn4[ri]:half4(0.0h);
+const bool rnOk=!any(isnan(rn))&&!any(isinf(rn));
+const float4 rnf=float4(rn);
+for (int r=0;r<RC;++r) {
+  uint bl=0u; ulong bp=0ull;
+  if (validRow && (!HAS_LIVE_ROWS||r<lr)) {
+    const float dotVal=r==0?d0:(r==1?d1:d2);
+    float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
+    float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
+    bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u);
+    uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
+    float ai=fma(dotVal*xS,rsc,wb);
+    float err=(isfinite(xN)&&rnOk)?fma(xf,rsc,dot(rnf,xq)):INFINITY;
+    uint lb,hb; ink2_bound_bits(ai,err,isfinite(err)?1.0f:INFINITY,lb,hb);
+    uint lo=ink2_bf16_to_ord(lb), ho=ink2_bf16_to_ord(hb); bl=lo;
+    uint oa=ink2_float_to_ord(ai); if (oa!=0u) bp=(ulong(oa)<<32)|ulong(ri);
+    if (hs&&ri!=st&&ho>=mh&&atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u) {
+      uint sl=atomic_fetch_add_explicit(A32(meta+32u+uint(r)),1u,MOR);
+      if (sl<uint(RC1_CAP)) rowCand1[uint(r)*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+uint(r)),1u,MOR);
+    }
+    hi4[size_t(r)*nStride+ri]=ushort(ho);
+  }
+  bl=simd_max(bl);
+  for (ushort d=16u;d>0u;d>>=1u) bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),d)));
+  if (lane==0u) { tgLb[sgid][r]=bl; tgBp[sgid][r]=bp; }
+}
+TGB;
+if (sgid==0u && int(lane)<lr) {
+  uint ml=tgLb[0][lane]; ulong bp=tgBp[0][lane];
+  for (int s=1;s<SG;++s) { ml=max(ml,tgLb[s][lane]); bp=max(bp,tgBp[s][lane]); }
+  ink2_nax_s1_commit(ml,bp,lane,lower,meta);
+}
+"""
+
+    private static let naxFragmentStage1Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_stage1_fragments",
+        inputNames: ["pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta"],
+        outputNames: ["hi4", "rowCand1"],
+        source: naxFragmentStage1Body, header: naxH256Header, mutableInputs: ["meta"])
+
+    private static let naxFragmentSignedStage1Kernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_stage1_fragments_s12",
+        inputNames: ["pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta"],
+        outputNames: ["hi4", "rowCand1"],
+        source: naxFragmentStage1Body, header: naxSignedStageHeader, mutableInputs: ["meta"])
+
+    private static let naxFragmentLayoutKernel = MLXFast.metalKernel(
+        name: "inkling2_certified_nax_fragment_layout",
+        inputNames: ["zero"], outputNames: ["flags"],
+        source: """
+// Check the new left, right and accumulator layout on all lanes,
+// including the original 64-column right operand used in the index.
+const uint lane=thread_index_in_simdgroup;
+constexpr auto small=matmul2d_descriptor(16,32,16,false,true,true,matmul2d_descriptor::mode::multiply_accumulate);
+constexpr auto wide=matmul2d_descriptor(8,32,64,false,true,true,matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<small,execution_simdgroup> op;
+matmul2d<wide,execution_simdgroup> prior;
+auto a=op.get_left_input_cooperative_tensor<half,half,float>();
+auto b=op.get_right_input_cooperative_tensor<half,half,float>();
+auto c=op.get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,float>();
+auto old=prior.get_right_input_cooperative_tensor<half,half,float>();
+const uint fm=((lane>>1u)&3u)|((lane>>2u)&4u);
+const uint fn=((lane&1u)|((lane>>2u)&2u))<<2u;
+bool ok=a.get_capacity()==8u && b.get_capacity()==16u && c.get_capacity()==16u && old.get_capacity()==64u;
+if (ok) {
+    #pragma clang loop unroll(full)
+    for (ushort j=0u;j<16u;++j) {
+        const uint col=fn+(j&3u), row=fm+8u*(j>>2u);
+        if (j<8u) {
+            const auto v=a.get_multidimensional_index(j);
+            ok=ok&&a.is_valid_element(j)&&uint(v[0])==col&&uint(v[1])==row;
+        }
+        const auto w=b.get_multidimensional_index(j), d=c.get_multidimensional_index(j);
+        ok=ok&&b.is_valid_element(j)&&uint(w[0])==col&&uint(w[1])==row;
+        ok=ok&&c.is_valid_element(j)&&uint(d[0])==col+16u*(j>>3u)&&uint(d[1])==fm+8u*((j>>2u)&1u);
+        #pragma clang loop unroll(full)
+        for (ushort part=0u;part<4u;++part) {
+            const ushort index=ushort(part*16u+j);
+            const auto original=old.get_multidimensional_index(index);
+            ok=ok&&old.is_valid_element(index)&&uint(original[0])==col+16u*part&&uint(original[1])==row;
+        }
+    }
+}
+flags[lane]=uint(ok)+zero[0];
+""", header: """
+#include <metal_tensor>
+#include <metal_cooperative_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal; using namespace mpp::tensor_ops;
+""")
+
+    // The selected scalar first pass remains the default. Only enable the
+    // cooperative first pass when its layout, bounds and selected tokens
+    // check out and it saves time with two and three live rows.
+    private static func preferThreeRowFragments(
+        pack: MLXArray, signed: Bool, shared: Bool, rowScale: MLXArray, rnorm4: MLXArray,
+        wBar: MLXArray, weight: MLXArray, envelope: Envelope,
+        codes4: MLXArray, scales4: MLXArray, rowMeta4: MLXArray
+    ) -> Bool {
+        #if os(macOS)
+        let n = weight.dim(0), k = weight.dim(1), r = 3
+        let padded = (n + 31) & ~31, stride4 = (n + 3) & ~3
+        guard #available(macOS 26.2, *), naxActive, naxSimtMaxRows == r,
+            Device.defaultDevice().deviceType == .gpu, k == 2304, n >= 8192, n <= 262144,
+            pack.shape == [padded / 32, k / 64, 192], pack.dtype == .uint32,
+            naxRc1Cap == 512, naxS1SimtSG == 2, naxS1CoalEpi,
+            !censusEnabled, ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STARTUP_TRIAL"] != "0",
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_FRAGMENTS"] != "0",
+            GPU.deviceInfo().architecture.hasSuffix("17s")
+        else { return false }
+
+        func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+        let start = now()
+        func inBudget() -> Bool { now() - start < 2_000_000_000 }
+        let flags = naxFragmentLayoutKernel(
+            [emptyU32], grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[32]], outputDTypes: [.uint32])[0]
+        guard flags.asArray(UInt32.self).allSatisfy({ $0 == 1 }), inBudget() else { return false }
+
+        let sk = Inkling2Kernels.splitK(k)
+        func makePass(
+            _ kernel: MLXFast.MLXFastKernel, originalMatrix: Bool = false
+        ) -> MLXFast.MLXFastKernel.Launch {
+            let sg = originalMatrix ? 8 : naxS1SimtSG
+            let blocks = (padded + sg * 32 - 1) / (sg * 32)
+            return kernel.prepare(
+                template: [
+                    ("K", k), ("N", n), ("USE_SIMT", !originalMatrix), ("RC", r),
+                    ("HAS_LIVE_ROWS", true), ("SG", sg), ("COAL_EPI", !originalMatrix),
+                    ("RC1_CAP", naxRc1Cap),
+                ],
+                grid: (blocks * sg * 32, 1, 1), threadGroup: (sg * 32, 1, 1),
+                outputShapes: [[r, stride4], [8, 512]], outputDTypes: [.uint16, .uint32])
+        }
+        // Race the selected scalar path on its own bank. For the matrix
+        // reference, only the decoder is relevant to the selected packing.
+        let scalar = makePass(naxStage1(signed: signed, shared: shared))
+        let matrix = makePass(naxStage1(signed: signed, shared: false), originalMatrix: true)
+        let fragment = makePass(naxStage1(signed: signed, shared: false, fragments: true))
+        func makePrep(_ groups: Int) -> MLXFast.MLXFastKernel.Launch {
+            prepH256SeedNaxKernel.prepare(
+                template: [
+                    ("K", k), ("N", n), ("SK", sk), ("HAS_DRAFT", true),
+                    ("HAS_LIVE_ROWS", true), ("ALLOW_L2R", false),
+                ],
+                grid: (groups * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[8, k], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
+        }
+        let prep = makePrep(r), paddedPrep = makePrep(8)
+        let compact = fusedExactTauCompactNaxKernel.prepare(
+            template: [
+                ("K", k), ("N", n), ("SK", sk), ("TILEGROUPS", 64), ("HAS_LIVE_ROWS", true),
+            ],
+            grid: (64 * 256, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[n], [1]], outputDTypes: [.uint32, .uint32])
+        let select = adaptiveFastSelectNaxKernel.prepare(
+            template: [
+                ("K", k), ("SK", 4), ("RC", r), ("TILEGROUPS", 256), ("HAS_LIVE_ROWS", true),
+            ],
+            grid: (256 * 128, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[r], [r], [2]], outputDTypes: [.int32, .int32, .uint32])
+        typealias Trial = (
+            ns: Double, bounds: MLXArray, ids: MLXArray, xMeta: MLXArray, meta: MLXArray
+        )
+
+        func compare(live: Int, cycles: Int) -> Bool {
+            guard inBudget() else { return false }
+            let lr = MLXArray([Int32(live)])
+            let hidden = MLXRandom.normal([r, k], key: MLXRandom.key(UInt64(29 * r + live))).asType(.bfloat16)
+            func run(
+                _ pass: MLXFast.MLXFastKernel.Launch, _ draft: MLXArray, padded: Bool = false
+            ) -> Trial {
+                let t = now()
+                let p = (padded ? paddedPrep : prep)([
+                    hidden, weight, wBar, envelope.table, envelope.upper, draft, lr, zeroI32,
+                ])
+                let out = pass([pack, rowScale, rnorm4, p[0], p[1], envelope.lower, lr, p[2]])
+                eval(out)
+                return (Double(now() - t), out[0], out[1], p[1], p[2])
+            }
+            func finish(_ x: Trial) -> [Int32] {
+                let list = compact([
+                    hidden, weight, x.xMeta, envelope.table, envelope.upper, x.meta, x.bounds, lr,
+                ])
+                let result = select([
+                    hidden, weight, envelope.table, x.ids, list[0], list[1], x.meta,
+                    codes4, scales4, rowMeta4, x.xMeta, envelope.upper, lr,
+                ])
+                eval(result)
+                return result[0].asArray(Int32.self) + result[1].asArray(Int32.self)
+            }
+
+            // Compare against the original matrix path, including every
+            // live token upper bound. An overflow leaves the list unused.
+            let initial = run(scalar, MLXArray([Int32](repeating: -1, count: r - 1)))
+            let first = initial.meta.asArray(UInt32.self)
+            var guess = [Int32]()
+            for i in 0 ..< r - 1 {
+                let id = first[48 + 2 * i]
+                guard id < UInt32(n) else { return false }
+                guess.append(Int32(id))
+            }
+            let draft = MLXArray(guess)
+            guard inBudget() else { return false }
+            let a = run(matrix, draft, padded: true), b = run(fragment, draft)
+            guard inBudget(),
+                a.bounds[0 ..< live, 0 ..< n].asArray(UInt16.self)
+                    == b.bounds[0 ..< live, 0 ..< n].asArray(UInt16.self)
+            else { return false }
+            let ma = a.meta.asArray(UInt32.self), mb = b.meta.asArray(UInt32.self)
+            guard ma[0 ..< 32] == mb[0 ..< 32], ma[40 ..< 116] == mb[40 ..< 116] else { return false }
+            for i in 0 ..< live where ma[40 + i] == 0 {
+                let count = Int(ma[32 + i])
+                guard count <= 512, mb[32 + i] == ma[32 + i] else { return false }
+                if count > 0 {
+                    let x = a.ids[i, 0 ..< count].asArray(UInt32.self)
+                    let y = b.ids[i, 0 ..< count].asArray(UInt32.self)
+                    guard x.sorted() == y.sorted() else { return false }
+                }
+            }
+
+            // The scalar path groups FP32 sums differently. Require the
+            // same certified tokens and non-finite flags, with no abort.
+            guard finish(run(scalar, draft)) == finish(b), inBudget() else { return false }
+            var savings = [Double]()
+            for turn in 0 ..< cycles {
+                guard inBudget() else { return false }
+                let reverse = turn % 2 == 1
+                let firstPass = reverse ? fragment : scalar
+                let secondPass = reverse ? scalar : fragment
+                let t0 = run(firstPass, draft).ns, t1 = run(secondPass, draft).ns
+                let t2 = run(secondPass, draft).ns, t3 = run(firstPass, draft).ns
+                let base = reverse ? t1 + t2 : t0 + t3
+                let trial = reverse ? t0 + t3 : t1 + t2
+                guard base > 0, trial > 0 else { return false }
+                savings.append(1 - trial / base)
+            }
+            let sorted = savings.sorted()
+            guard inBudget() else { return false }
+            if live >= 2 { return sorted[1] > 0 && sorted[cycles / 2] > 0.02 }
+            return sorted[cycles / 2] >= -0.02
+        }
+        return compare(live: 3, cycles: 5) && compare(live: 2, cycles: 5)
+            && compare(live: 1, cycles: 3)
+        #else
+        return false
+        #endif
+    }
 
     /// Fused Stage 1.5+2 for `H256 + 4D-SignSym`: exact `j*` tau tightening (`UNR=6`, `SPEC_SEARCH`,
     /// `PRE_SEED`) + 64-TG `ushort4`-vectorized `hi4` compaction into `unionList` in 1 dispatch.
@@ -4201,13 +4524,16 @@ for (int c=int(tid);c<lr;c+=NT) {
         let rc1Cap = Self.naxRc1Cap
         let numBlks = (vPad32 + s1SG * 32 - 1) / (s1SG * 32)
         let signedPack = naxPackedSigned
-        let shareInput = naxSharedInput && r == 3 && hasLR && useSimt
+        let threeLiveSlots = r == 3 && hasLR && useSimt
+        let shareInput = naxSharedInput && threeLiveSlots
+        let useFragments = useThreeRowFragments && threeLiveSlots
+        let scalarKind = shareInput ? (signedPack ? 29 : 28) : (signedPack ? 27 : 21)
         let s1 = Self.launchCache.launch(
             LaunchKey(
-                kind: shareInput ? (signedPack ? 29 : 28) : (signedPack ? 27 : 21), a: r, b: columns, c: rows,
+                kind: useFragments ? (signedPack ? 31 : 30) : scalarKind, a: r, b: columns, c: rows,
                 d: (rc1Cap << 8) | (s1SG << 3) | (coalEpi ? 4 : 0) | (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
         ) {
-            Self.naxStage1(signed: signedPack, shared: shareInput).prepare(
+            Self.naxStage1(signed: signedPack, shared: shareInput, fragments: useFragments).prepare(
                 template: [
                     ("K", columns), ("N", rows), ("USE_SIMT", useSimt), ("RC", rc),
                     ("HAS_LIVE_ROWS", hasLR), ("SG", s1SG), ("COAL_EPI", coalEpi), ("RC1_CAP", rc1Cap),

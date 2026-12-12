@@ -4205,8 +4205,16 @@ extension Inkling2Kernels {
         private var prevExpertIdsBySlot: [Int: ExpertIdRecord] = [:]
         private var lastExpertIds: ExpertIdRecord?
 
-        func predictedExpertIds(slot: Int, preferPrevPass: Bool) -> (ids: MLXArray, liveRows: MLXArray)? {
+        func predictedExpertIds(slot: Int, preferPrevPass: Bool, usePassHistory: Bool) -> (ids: MLXArray, liveRows: MLXArray)? {
             slcLock.withLock {
+                // The end of the repeated loop can have very different
+                // routes on consecutive passes. Warm the weights from this
+                // pass of the previous verification when a record exists.
+                if usePassHistory && preferPrevPass && (slot == 35 || slot == 45 || slot == 47),
+                    let same = prevExpertIdsBySlot[slot]
+                {
+                    return (same.ids, same.liveRows)
+                }
                 if preferPrevPass, let prev = lastExpertIds { return (prev.ids, prev.liveRows) }
                 guard let cur = prevExpertIdsBySlot[slot] else { return nil }
                 return (cur.ids, cur.liveRows)
@@ -4599,7 +4607,7 @@ extension Inkling2Kernels {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
             let prediction = moeSlcActive
-                ? prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil) : nil
+                ? prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil, usePassHistory: b == 1 && rows == 3 && canPackPlan && prep.gateUp.format == .nvfp4) : nil
             let moeTouchW = (prediction != nil && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
                 ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
                 : prep.gateUp.weight
