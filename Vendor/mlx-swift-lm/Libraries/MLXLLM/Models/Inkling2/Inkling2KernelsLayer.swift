@@ -4145,7 +4145,22 @@ extension Inkling2Kernels {
                 grid: (32, 1, 1), threadGroup: (32, 1, 1),
                 outputShapes: [[8]], outputDTypes: [.float32])
 
+    /// A forward pass visits the same prepared layer several times in a loop. Its route
+    /// arrays stay local to this invocation, just like the hidden and message arrays.
+    fileprivate final class LoopExpertRoutes {
+        typealias Route = (ids: MLXArray, liveRows: MLXArray)
+        private var previous: [ObjectIdentifier: Route] = [:]
+
+        func replace(_ layer: PreparedLayer, ids: MLXArray, liveRows: MLXArray) -> Route? {
+            previous.updateValue((ids, liveRows), forKey: ObjectIdentifier(layer))
+        }
+    }
+
+    private static let prefetchWithinStep =
+        ProcessInfo.processInfo.environment["INKLING2_PREFETCH_WITHIN_STEP"] != "0"
+
     struct StepContext {
+        fileprivate let loopExpertRoutes: LoopExpertRoutes?
         let launchCache: LocalLaunchCache
         let positionsInt32, tokensParams, dummyT: MLXArray
         let needsRelativeLogits, capture: Bool
@@ -4158,6 +4173,8 @@ extension Inkling2Kernels {
             let dtype = inputs.dtype, (b, l, h) = (inputs.dim(0), inputs.dim(1), inputs.dim(2)), rows = b * l
             guard Inkling2Kernels.supportsActivation(dtype), h % 32 == 0, rows > 0 else { return nil }
             let pos = state.positions, eng = state as? Inkling2EngineStepState
+            self.loopExpertRoutes = Inkling2Kernels.prefetchWithinStep && (2 ... 4).contains(rows)
+                ? LoopExpertRoutes() : nil
             self.launchCache = LocalLaunchCache.current
             self.positionsInt32 = pos.dtype == .int32 ? pos : pos.asType(.int32)
             if b == 1, l == 3, let sib = Inkling2SiblingVerify.current {
@@ -4773,10 +4790,18 @@ extension Inkling2Kernels {
             : nil
         var moeSlcDep: MLXArray? = nil
         if moeSlcActive {
-            let curLiveRows = liveRowsScalar(allowSkip: true)
-            if let dep = moeSlcOrderDep,
-                let pred = prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil)
-            {
+            let pred: (ids: MLXArray, liveRows: MLXArray)?
+            if let history = step.loopExpertRoutes {
+                if prep.attnGateModules != nil {
+                    pred = history.replace(prep, ids: indices, liveRows: liveRowsScalar(allowSkip: true))
+                } else {
+                    pred = nil
+                }
+            } else {
+                pred = moeSlcOrderDep != nil ? prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil) : nil
+                prep.recordExpertIds(indices, liveRows: liveRowsScalar(allowSkip: true), slot: slot)
+            }
+            if let dep = moeSlcOrderDep, let pred {
                 let moeTouchW = (prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
                     ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
                     : prep.gateUp.weight
@@ -4784,7 +4809,6 @@ extension Inkling2Kernels {
                     moeTouchW, experts: prep.gateUp.experts, predIds: pred.ids,
                     predLiveRows: pred.liveRows, orderDep: dep)
             }
-            prep.recordExpertIds(indices, liveRows: curLiveRows, slot: slot)
         }
         guard let expertOutputs = Self.$fusedPostRequest.withValue(fusedPost, operation: {
             expertsUpDown(
