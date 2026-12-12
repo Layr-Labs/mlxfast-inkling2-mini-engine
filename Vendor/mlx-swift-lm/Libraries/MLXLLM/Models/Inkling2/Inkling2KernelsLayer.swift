@@ -2303,7 +2303,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     /// 32 = given-rows mix + norms (queries and norm weights before the state reductions),
     /// 64 = Wave-2 liveRows deferral + router rbias/eps hoist + loop_messages hoist across 2|4|8|32.
     static let skHoist: Int =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SK_HOIST"] ?? "") ?? 110
+        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SK_HOIST"] ?? "") ?? 108
 
     /// `DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST` (default 1): in the `ROWSPLIT` tail of
     /// `inkling2_gate_tail_flat` each lane reads `hg`/`m` (inputs) for all of its rows before its
