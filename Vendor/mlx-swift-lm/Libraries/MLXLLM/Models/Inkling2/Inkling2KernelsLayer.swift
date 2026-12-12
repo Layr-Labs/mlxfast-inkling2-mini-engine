@@ -2311,7 +2311,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     /// row's `vals` store (`hg` and `vals` are both FP32: may alias). Same values, same expression,
     /// same stores; the loads live only in the tail, after the dot product. 0 = record.
     static let gateTailLoadsFirst =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST"] == "1"
 
     private static func gateTailFlatSource(_ src: String) -> String {
         guard gateTailLoadsFirst else { return src }
