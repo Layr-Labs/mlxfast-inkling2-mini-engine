@@ -585,13 +585,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             0xBC002A00u, 0xBC003088u, 0xBC0033B0u, 0xBC003588u, 0xBC003758u, 0xBC0038C0u, 0xBC003A10u, 0xBC003C00u,
             0xBC00AA00u, 0xBC00B088u, 0xBC00B3B0u, 0xBC00B588u, 0xBC00B758u, 0xBC00B8C0u, 0xBC00BA10u, 0xBC00BC00u
         };
-        static inline __attribute__((always_inline)) void ink2_u4_f16(
-            uint4 u, thread half4& lo, thread half4& hi) {
-            lo = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xFFFF0000u),
-                              as_type<float>(u.y << 16), as_type<float>(u.y & 0xFFFF0000u)));
-            hi = half4(float4(as_type<float>(u.z << 16), as_type<float>(u.z & 0xFFFF0000u),
-                              as_type<float>(u.w << 16), as_type<float>(u.w & 0xFFFF0000u)));
-        }
         static inline __attribute__((always_inline)) uint ink2_lm8_idx(float ax) {
             if (ax < 0.4879150390625f) return ax < 0.23260498046875f ? 0u : 1u;
             return ax < 0.812255859375f ? 2u : 3u;
@@ -1936,7 +1929,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             if constexpr (R_CONST <= 2) {
                 half4 x0[R_CONST], x1[R_CONST];
                 #pragma unroll
-                for (int r = 0; r < R_CONST; r++) ink2_u4_f16(x4[size_t(r) * CW + idx], x0[r], x1[r]);
+                for (int r = 0; r < R_CONST; r++) {
+                    const uint4 v = x4[size_t(r) * CW + idx];
+                    x0[r] = as_type<half4>(v.xy);
+                    x1[r] = as_type<half4>(v.zw);
+                }
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
                     const uint c = cs[t];
@@ -1972,7 +1969,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     }
                     #pragma unroll
                     for (int r = 0; r < R_CONST; r++) {
-                        half4 x0, x1; ink2_u4_f16(x4[size_t(r) * CW + idx], x0, x1);
+                        const uint4 v = x4[size_t(r) * CW + idx];
+                        const half4 x0 = as_type<half4>(v.xy), x1 = as_type<half4>(v.zw);
                         half4 p = fma(h0, x0, h1 * x1);
                         acc[t][r] = fma(sc[t], float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
                     }
@@ -4852,6 +4850,9 @@ for (int c=int(tid);c<lr;c+=NT) {
 
     func dsparkShortlistQ3Logits(_ inputRows: MLXArray, weights q3: ShortlistQ3) -> MLXArray {
         let v = inputRows.dim(0), outCols = q3.list.dim(0)
+        // Every four vocabulary entries share the same half operands. Convert once
+        // for the shortlist, keeping the original BF16 rows for exact refinement.
+        let halfRows = inputRows.asType(.float16)
         let blks = (outCols + 3) / 4, p2 = Self.dsparkQ3P2Lut
         let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
         let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
@@ -4865,7 +4866,7 @@ for (int c=int(tid);c<lr;c+=NT) {
                 ],
                 grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
-        }([q3.codes3, q3.scales3, q3.rowScale3, inputRows])[0]
+        }([q3.codes3, q3.scales3, q3.rowScale3, halfRows])[0]
     }
 
     /// Single-pass approximate unembedding `rows @ W_q^T` (`[V, N]` or `[V, M]` bf16) for DSpark.
