@@ -2712,8 +2712,34 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         }
         if let s = sampleNV { warmSample(s, variants: nvVariants) }
         if let s = sampleMX { warmSample(s, variants: mxVariants) }
-        prepareGateUpGrid(model)
+        let (nvUpSel, mxUpSel) = prepareGateUpGrid(model)
         let (nvDnSel, mxDnSel) = prepareDownGrid(model)
+        func warmUpTraversal(_ s: Sample, variants: Set<Int>, traversal: GateUpTraversal?) {
+            guard let traversal, traversal != .columnsFirst else { return }
+            let actTable = constants.activationFactors(s.gCap, s.uCap)
+            let capsRaw = constants.caps(s.gCap, s.uCap)
+            let dummyX = MLXArray.zeros([1, s.up.0.inputs], dtype: .bfloat16)
+            let dummyIdx = MLXArray(Array(0 ..< UInt32(s.topK)), [s.topK])
+            let pl = planKernel(
+                [dummyIdx], template: [("E", s.up.0.experts), ("BM", 64), ("ADAPT", adaptMode)],
+                grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                outputShapes: [[s.topK * 4], [s.topK], [s.topK]],
+                outputDTypes: [.int32, .int32, .int32])
+            let upGatherBK = gatherRegBK(for: s.up.0)
+            let upIn = upGatherBK > 0 ? dummyX : runGatherX(dummyX, order: pl[1], pairs: s.topK, topK: s.topK)
+            eval(upIn, pl[0], pl[1])
+            for v in variants {
+                let af = (v & 1) != 0, rc = (v & 2) != 0, dr = (v & 4) != 0
+                for useTbl in [true, false] {
+                    eval(runRegNaxOne(
+                        upIn, tiles: pl[0], order: pl[1], bank: s.up.0, pack: s.up.1, topK: s.topK,
+                        pairs: s.topK, maxTiles: s.topK, up: true, table: useTbl,
+                        gatherBK: upGatherBK, useACT: upGatherBK > 0,
+                        allFitOverride: af, rankCBOverride: rc, directRankOverride: dr,
+                        traversalOverride: traversal, caps: useTbl ? actTable : capsRaw))
+                }
+            }
+        }
         func warmDownTraversal(_ s: Sample, variants: Set<Int>, traversal: GateUpTraversal?) {
             guard let traversal, traversal != .columnsFirst else { return }
             let capsRaw = constants.caps(s.gCap, s.uCap)
@@ -2737,9 +2763,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             }
         }
         if let s = sampleNV {
+            warmUpTraversal(s, variants: nvVariants, traversal: nvUpSel)
             warmDownTraversal(s, variants: nvVariants, traversal: GateUpTraversal.fromEnv(Inkling2PrefillOpt.preDnColBandNV) ?? nvDnSel)
         }
         if let s = sampleMX {
+            warmUpTraversal(s, variants: mxVariants, traversal: mxUpSel)
             warmDownTraversal(s, variants: mxVariants, traversal: GateUpTraversal.fromEnv(Inkling2PrefillOpt.preDnColBandMX) ?? mxDnSel)
         }
         Memory.clearCache()
@@ -2787,39 +2815,114 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         return GridSample(x: x, tiles: plan[0], order: plan[1], pairs: pairs, maximumTiles: maxTiles)
     }
 
-    private static func prepareGateUpGrid(_ model: Inkling2Model) {
+    private static func prepareGateUpGrid(_ model: Inkling2Model) -> (GateUpTraversal?, GateUpTraversal?) {
         guard tuneGateUpGrid, regNaxUsesAdapt, regNaxAdaptMode > 0, useActivationFactors,
             (Inkling2PrefillOpt.moePrefillOpt & 32) == 0, Device.defaultDevice().deviceType == .gpu
-        else { return }
-        gateUpGridLock.withLock {
-            var samples = [GridSample]()
+        else { return (nil, nil) }
+        return gateUpGridLock.withLock {
+            let baseline: GateUpTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
+            var nvRep: (Bank, RegNaxBank, MLXArray)?
+            var mxRep: (Bank, RegNaxBank, MLXArray)?
             for layer in model.model.layers {
                 let mlp = layer.mlp
-                guard let q = mlp.experts.gateUp as? Inkling2QuantizedExpertBank, q.format == .nvfp4,
+                guard let q = mlp.experts.gateUp as? Inkling2QuantizedExpertBank,
                     let bank = Bank(q), bank.inputs == 2304, bank.outputs == 2304, bank.experts == 128,
                     mlp.router.topK == 8, gatherRegBK(for: bank) == 16,
                     let pack = regNaxLookup(q.weight), pack.isW13, pack.gateUpTraversal == nil,
                     mlp.gateSoftcap > 0, mlp.gateSoftcap.isFinite, mlp.upSoftcap > 0, mlp.upSoftcap.isFinite
                 else { continue }
-                if samples.isEmpty {
-                    samples = [(24, 31), (40, 73)].map { occupancy, seed in
-                        gridSample(rows: occupancy * bank.experts / mlp.router.topK,
-                            k: bank.inputs, experts: bank.experts, topK: mlp.router.topK, seed: seed)
+                let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
+                if q.format == .nvfp4, nvRep == nil {
+                    nvRep = (bank, pack, caps)
+                } else if q.format == .mxfp8, mxRep == nil {
+                    mxRep = (bank, pack, caps)
+                }
+                if nvRep != nil && mxRep != nil { break }
+            }
+            guard nvRep != nil || mxRep != nil else { return (nil, nil) }
+
+            let xUp = MLXRandom.normal([512, 2304], key: MLXRandom.key(31)).asType(.bfloat16)
+            let samples = [
+                downGridSample(rows: 512, experts: 128, topK: 8, skewed: true, seed: 31),
+                downGridSample(rows: 512, experts: 128, topK: 8, skewed: false, seed: 79),
+            ]
+            eval(xUp)
+
+            func tuneOne(
+                _ rep: (Bank, RegNaxBank, MLXArray), candidates: [GateUpTraversal], tag: String
+            ) -> GateUpTraversal {
+                let (bank, pack, caps) = rep
+                func project(_ sample: DownGridSample, _ traversal: GateUpTraversal) -> MLXArray {
+                    runRegNaxOne(xUp, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
+                        topK: 8, pairs: sample.pairs, maxTiles: sample.maximumTiles, up: true, table: true,
+                        gatherBK: 16, useACT: true, traversalOverride: traversal, caps: caps)
+                }
+                var best = baseline
+                var bestScore = 1.0
+                for _ in 0 ..< 3 { eval(project(samples[0], baseline)) }
+                for cand in candidates where cand != baseline {
+                    var sumMed = 0.0
+                    var allGood = true
+                    for sample in samples {
+                        let orig = project(sample, baseline), trial = project(sample, cand)
+                        eval(orig, trial)
+                        guard orig.shape == [sample.pairs, bank.outputs / 2], trial.shape == orig.shape,
+                            all(isFinite(orig)).item(Bool.self),
+                            all(orig.view(dtype: .uint16) .== trial.view(dtype: .uint16)).item(Bool.self)
+                        else { allGood = false; break }
+                        func elapsed(_ tr: GateUpTraversal) -> Double {
+                            let outs = (0 ..< 3).map { _ in project(sample, tr) }
+                            let t0 = DispatchTime.now().uptimeNanoseconds
+                            eval(outs)
+                            return Double(DispatchTime.now().uptimeNanoseconds - t0)
+                        }
+                        var ratios = [Double]()
+                        for i in 0 ..< 8 {
+                            let first = i.isMultiple(of: 2) ? baseline : cand
+                            let a = elapsed(first), b = elapsed(first == baseline ? cand : baseline)
+                            guard a > 0, b > 0 else { allGood = false; break }
+                            ratios.append(first == baseline ? b / a : a / b)
+                        }
+                        guard allGood, ratios.count == 8 else { allGood = false; break }
+                        ratios.sort()
+                        let med = (ratios[3] + ratios[4]) * 0.5
+                        if Inkling2PrefillOpt.preDnTuneLog {
+                            fputs("[moe-up-tune] \(tag) cand=\(cand) med=\(String(format: "%.4f", med)) p75=\(String(format: "%.4f", ratios[5]))\n", stderr)
+                        }
+                        guard ratios[5] < 1.0 && med <= 0.985 else { allGood = false; break }
+                        sumMed += med
+                    }
+                    if allGood {
+                        let avg = sumMed / Double(samples.count)
+                        if avg < bestScore {
+                            bestScore = avg
+                            best = cand
+                        }
                     }
                 }
-                let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
-                let baseline: GateUpTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
-                let opposite: GateUpTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
-                let selected = [opposite, .bands16].first { other in
-                    samples.allSatisfy { sample in
-                        prefersAlternateGrid(sample: sample, bank: bank, pack: pack, caps: caps,
-                            baseline: baseline, other: other)
-                    }
-                } ?? baseline
+                Memory.clearCache()
+                if Inkling2PrefillOpt.preDnTuneLog {
+                    fputs("[moe-up-tune] \(tag) selected=\(best) avgMed=\(String(format: "%.4f", bestScore))\n", stderr)
+                }
+                return best
+            }
+
+            let nvSel = nvRep.map { tuneOne($0, candidates: [.colBand3, .colBand6, .colBand2, .colBand9, .bands16, .tilesFirst], tag: "nvfp4") }
+            let mxSel = mxRep.map { tuneOne($0, candidates: [.colBand3, .colBand2, .colBand6, .colBand9, .tilesFirst], tag: "mxfp8") }
+
+            for layer in model.model.layers {
+                let mlp = layer.mlp
+                guard let q = mlp.experts.gateUp as? Inkling2QuantizedExpertBank,
+                    let bank = Bank(q), bank.inputs == 2304, bank.outputs == 2304, bank.experts == 128,
+                    mlp.router.topK == 8, gatherRegBK(for: bank) == 16,
+                    let pack = regNaxLookup(q.weight), pack.isW13
+                else { continue }
+                let sel = (q.format == .nvfp4) ? nvSel : ((q.format == .mxfp8) ? mxSel : nil)
+                guard let sel else { continue }
                 let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
                     outputs: pack.outputs, inputs: pack.inputs, isW13: true, chunks: pack.chunks,
                     allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
-                    bitrev: pack.bitrev, gateUpTraversal: selected)
+                    bitrev: pack.bitrev, gateUpTraversal: sel, downTraversal: pack.downTraversal)
                 regNaxLock.withLock {
                     let id = ObjectIdentifier(q.weight)
                     if let entry = regNaxBanks[id], entry.0 === q.weight, entry.1 === pack {
@@ -2827,37 +2930,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     }
                 }
             }
+            return (nvSel, mxSel)
         }
-    }
-
-    private static func prefersAlternateGrid(
-        sample: GridSample, bank: Bank, pack: RegNaxBank, caps: MLXArray, baseline: GateUpTraversal, other: GateUpTraversal
-    ) -> Bool {
-        func project(_ traversal: GateUpTraversal) -> MLXArray {
-            runRegNaxOne(sample.x, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
-                topK: 8, pairs: sample.pairs, maxTiles: sample.maximumTiles, up: true, table: true,
-                gatherBK: 16, useACT: true, traversalOverride: traversal, caps: caps)
-        }
-        let original = project(baseline), trial = project(other)
-        eval(original, trial)
-        guard original.shape == [sample.pairs, bank.outputs / 2], trial.shape == original.shape,
-            all(isFinite(original)).item(Bool.self),
-            all(original.view(dtype: .uint16) .== trial.view(dtype: .uint16)).item(Bool.self)
-        else { return false }
-        func elapsed(_ traversal: GateUpTraversal) -> Double {
-            let start = DispatchTime.now().uptimeNanoseconds
-            eval(project(traversal))
-            return Double(DispatchTime.now().uptimeNanoseconds - start)
-        }
-        var ratios = [Double]()
-        for i in 0 ..< 8 {
-            let first = i.isMultiple(of: 2) ? baseline : other
-            let a = elapsed(first), b = elapsed(first == baseline ? other : baseline)
-            guard a > 0, b > 0 else { return false }
-            ratios.append(first == baseline ? b / a : a / b)
-        }
-        ratios.sort()
-        return ratios[5] < 1 && (ratios[3] + ratios[4]) * 0.5 <= 0.96
     }
 
     private struct DownGridSample {
@@ -3270,8 +3344,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let isMx = bank.format == .mxfp8
         let opt = Inkling2PrefillOpt.moePrefillOpt
         let cfg = regNaxConfig(up: up)
-        let tuned = up && !isMx && gatherBK == 16 && useACT && table
-            && pairs >= 24 * bank.experts && pairs <= 40 * bank.experts
+        let tuned = up && gatherBK == 16 && useACT && table && pairs >= 16 * bank.experts
         let dnEnvOverride = GateUpTraversal.fromEnv(
             isMx ? Inkling2PrefillOpt.preDnColBandMX : Inkling2PrefillOpt.preDnColBandNV)
         let dnTuned = !up && pairs >= 16 * bank.experts
