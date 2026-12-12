@@ -2466,6 +2466,12 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             const float sv1 = atomic_load_explicit(&selOut[base + e1], memory_order_relaxed);
             const float sv2 = atomic_load_explicit(&selOut[base + e2], memory_order_relaxed);
             const float sv3 = atomic_load_explicit(&selOut[base + e3], memory_order_relaxed);
+            // Fetch unbiased scores while selecting experts. Each lane owns four experts 32 apart.
+            const float4 scores(
+                atomic_load_explicit(&scOut[base + e0], memory_order_relaxed),
+                atomic_load_explicit(&scOut[base + e1], memory_order_relaxed),
+                atomic_load_explicit(&scOut[base + e2], memory_order_relaxed),
+                atomic_load_explicit(&scOut[base + e3], memory_order_relaxed));
             float s0 = metal::isnan(sv0) ? -INFINITY : sv0, s1 = metal::isnan(sv1) ? -INFINITY : sv1;
             float s2 = metal::isnan(sv2) ? -INFINITY : sv2, s3 = metal::isnan(sv3) ? -INFINITY : sv3;
             ink2_fr_cswap(s0, s2, e0, e2); ink2_fr_cswap(s1, s3, e1, e3);
@@ -2478,7 +2484,8 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                 if (lane == k) myWin = winner;
                 if (e0 == winner) { s0 = s1; e0 = e1; s1 = s2; e1 = e2; s2 = s3; e2 = e3; s3 = -INFINITY; e3 = E; }
             }
-            const float myPk = (lane < TOPK) ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
+            const float4 sourceScores = simd_shuffle(scores, ushort(myWin & 31));
+            const float myPk = lane < TOPK ? sourceScores[myWin >> 5] : 0.0f;
             float total = simd_shuffle(myPk, 0);
             #pragma unroll
             for (int k = 1; k < TOPK; k++) total += simd_shuffle(myPk, ushort(k));
