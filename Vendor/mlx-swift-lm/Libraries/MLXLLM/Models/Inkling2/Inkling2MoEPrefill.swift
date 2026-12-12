@@ -3668,13 +3668,20 @@ inline void store_ct(
             if (gr < r_lo || gr >= r_hi) continue;
             if constexpr (UP) {
                 vec<bfloat, 4> o;
+                // Stage all independent table reads before multiplying and narrowing.
+                float4 gateFactors, upFactors;
                 #pragma clang loop unroll(full)
                 for (int j = 0; j < 4; ++j) {
                     const bfloat g = static_cast<bfloat>(USE_INV ? (cT[off + j] * inv) : cT[off + j]);
                     const bfloat u = static_cast<bfloat>(USE_INV ? (cT[off + 8 + j] * inv) : cT[off + 8 + j]);
-                    if constexpr (TABLE) o[j] = static_cast<bfloat>(caps[as_type<ushort>(g)] * caps[65536u + as_type<ushort>(u)]);
-                    else o[j] = static_cast<bfloat>(inkling_prefill_act::gate(float(g), gc) * inkling_prefill_act::up(float(u), uc));
+                    if constexpr (TABLE) {
+                        gateFactors[j] = caps[as_type<ushort>(g)];
+                        upFactors[j] = caps[65536u + as_type<ushort>(u)];
+                    } else {
+                        o[j] = static_cast<bfloat>(inkling_prefill_act::gate(float(g), gc) * inkling_prefill_act::up(float(u), uc));
+                    }
                 }
+                if constexpr (TABLE) o = vec<bfloat, 4>(gateFactors * upFactors);
                 *(device vec<bfloat, 4>*)(out + size_t(gr) * uint(N >> 1) + nt * 16u + c0) = o;
             } else {
                 device bfloat* dst = out + size_t(gr) * uint(N) + nt * 32u + c0;
