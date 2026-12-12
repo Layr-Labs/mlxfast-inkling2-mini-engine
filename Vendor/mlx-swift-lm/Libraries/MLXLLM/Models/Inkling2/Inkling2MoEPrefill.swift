@@ -108,7 +108,7 @@ enum Inkling2PrefillOpt {
     /// `INK2_PRE_GRID_TILES` (`0` = off, `1...256`, default `176`): compact tile-row ratio `ceil(maxTiles * val / 256)`
     /// (exact tile rows at `T=512, maxTiles=256`, e.g. `160, 176, 184, 192, 208`; shares one PSO).
     static let preGridTilesNum: Int = {
-        let v = envInt("INK2_PRE_GRID_TILES", default: 176)
+        let v = envInt("INK2_PRE_GRID_TILES", default: 192)
         return (1 ... 256).contains(v) ? v : 0
     }()
     /// `INK2_PRE_GRID_TILES_DN` (default `160` when `INK2_PRE_GRID_TILES` is unset, else `preGridTilesNum`):
