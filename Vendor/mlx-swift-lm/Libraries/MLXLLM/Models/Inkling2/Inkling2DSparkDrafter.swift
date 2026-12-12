@@ -1034,7 +1034,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
                 let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
                 s.stagedInputCount = depth
-                s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
+                if spec.blockDepth == 3, depth == 2, !spec.afterLookup, let limit = spec.rowCount {
+                    // A shorter linear prefix keeps the device mask. It never
+                    // inherits a sibling flag from a three-draft chain.
+                    s.rowCount = MLX.minimum(limit, Inkling2RowSkip.three)
+                } else {
+                    s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
+                }
                 s.siblingFlag = (spec.blockDepth == 2 && depth == 2) ? spec.siblingFlag : nil
                 s.roots.append(drafted)
                 return drafted
