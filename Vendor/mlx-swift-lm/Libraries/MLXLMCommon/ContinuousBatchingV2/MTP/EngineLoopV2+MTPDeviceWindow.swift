@@ -1,0 +1,262 @@
+// One optional target lookahead. The scheduler, assistant and live recurrent
+// owner still see one ordinary MTP transaction at a time.
+import Foundation
+import MLX
+import MLXFast
+import os
+
+package struct CBv2MTPDeviceDraft {
+    let ids: MLXArray
+    let limit: MLXArray?
+    let sibling: MLXArray?
+
+    package init(ids: MLXArray, limit: MLXArray?, sibling: MLXArray?) {
+        self.ids = ids
+        self.limit = limit
+        self.sibling = sibling
+    }
+}
+
+package protocol CBv2MTPDeviceDraftProvider {
+    func previewVerifyDraft(
+        state: any CBv2MTPRequestState, needsSibling: Bool
+    ) -> CBv2MTPDeviceDraft?
+}
+
+/// With width 3 the next query starts at S+1, S+2 or S+3. Column two
+/// means either two accepts, or ONE accept on the second sibling branch.
+/// Consume the same masked int32 packet the host walks, never raw draft IDs.
+private let verifyOutcome = MLXFast.metalKernel(
+    name: "cbv2_verify_device_window",
+    inputNames: ["packet", "base"], outputNames: ["positions", "column", "seed", "promote"],
+    source: """
+        const bool sib = HAS_SIB && packet[5] != 0;
+        const bool first = packet[0] == packet[2];
+        const bool second = sib && !first && packet[1] == packet[2];
+        const int acc = sib ? int(first || second)
+                            : int(first) * (1 + int(packet[1] == packet[3]));
+        const int col = second ? 2 : acc;
+        column[0] = col;
+        promote[0] = int(second);
+        seed[0] = max(0, packet[2 + col]);
+        for (int i = 0; i < 3; ++i) positions[i] = base[0] + 1 + acc + i;
+        """)
+
+/// A winning second sibling occupies S+2, the first slot its successor
+/// overwrites. Copy it into S+1 behind the group's last write and before any
+/// successor reads. Both slots are in one page by construction. Each record
+/// belongs to a distinct private page. The group fence chains all segments.
+private let promoteVerifySibling = MLXFast.metalKernel(
+    name: "cbv2_verify_device_promote",
+    inputNames: ["storage", "records", "promote", "previous"], outputNames: ["witness"],
+    source: """
+        const uint d = thread_position_in_grid.x;
+        const uint h = thread_position_in_grid.y;
+        const uint r = thread_position_in_grid.z;
+        if (d == 0 && h == 0 && r == 0) witness[0] = previous[0] + 1;
+        if (!promote[0]) return;
+        const int page = records[r * 3 + 1], slot = records[r * 3 + 2];
+        const size_t dst = (((size_t)page * H + h) * S + slot) * D + d;
+        device T* out = storage;
+        out[dst] = storage[dst + D];
+        out[VBASE + dst] = storage[VBASE + dst + D];
+        """)
+
+/// Scoped to synchronous graph construction, including all early layer submits.
+package final class CBv2MTPDeviceWindow: @unchecked Sendable {
+    @TaskLocal package static var current: CBv2MTPDeviceWindow?
+    package let positions: MLXArray
+    let minimumStart: Int
+    let column: MLXArray
+    let seed: MLXArray
+    let promote: MLXArray
+
+    init(start: Int, verify: CBv2MTPRoundInFlight.Verify) {
+        minimumStart = start + 1
+        let meta = verifyOutcome(
+            [verify.acceptancePacket, MLXArray([Int32(start)])],
+            template: [("HAS_SIB", verify.hasSiblingFlag)],
+            grid: (1, 1, 1), threadGroup: (1, 1, 1),
+            outputShapes: [[1, 3], [1], [1, 1], [1]],
+            outputDTypes: [.int32, .int32, .int32, .int32])
+        positions = meta[0]
+        column = meta[1]
+        seed = meta[2]
+        promote = meta[3]
+    }
+
+    func stagePromotions(_ rows: [PagedSequenceKV]) {
+        let groups = Dictionary(grouping: rows) { ObjectIdentifier($0.pool.group($0.groupKey)) }
+        for batch in groups.values {
+            let group = batch[0].pool.group(batch[0].groupKey)
+            let slots = batch.map { $0.physicalSlot(position: minimumStart) }
+            let h = group.key.kvHeads, d = group.key.headDim
+            for (segment, triples) in PagedSegmentTransfers.buckets(group: group, slots: slots) {
+                group.writeFence = promoteVerifySibling(
+                    [segment.storage, PagedSegmentTransfers.records(triples), promote, group.writeFence],
+                    template: [
+                        ("T", group.dtype), ("H", h), ("D", d), ("S", group.pageSize),
+                        ("VBASE", segment.valueOffset),
+                    ],
+                    grid: (d, h, triples.count / 3), threadGroup: (min(d, 256), 1, 1),
+                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+            }
+        }
+    }
+}
+
+/// Lives for a single engineStep, never across a scheduler yield. Holding
+/// the private owner also keeps the fork evaluation's unowned owner alive.
+final class CBv2MTPStagedVerify {
+    let id: CBv2RequestID
+    let rows: [PagedSequenceKV]
+    let draft: CBv2MTPDeviceDraft
+    let owner: CBv2RecurrentRequestState
+    let fork: CBv2RecurrentRequestState
+    let packet: MLXArray
+    let hidden: MLXArray
+    let roots: [MLXArray]
+    let shapes: CBv2ForwardShapeStep?
+    var confirmedStart: Int?
+    var confirmedSeed: Int?
+
+    init(id: CBv2RequestID, rows: [PagedSequenceKV], draft: CBv2MTPDeviceDraft,
+        owner: CBv2RecurrentRequestState, fork: CBv2RecurrentRequestState,
+        packet: MLXArray, hidden: MLXArray, roots: [MLXArray], shapes: CBv2ForwardShapeStep?)
+    {
+        self.id = id
+        self.rows = rows
+        self.draft = draft
+        self.owner = owner
+        self.fork = fork
+        self.packet = packet
+        self.hidden = hidden
+        self.roots = roots
+        self.shapes = shapes
+    }
+}
+
+extension EngineLoopV2 {
+    private static let chainVerifyEnabled = {
+        let raw = ProcessInfo.processInfo.environment["INKLING2_CHAIN_VERIFY"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    private static let chainTrace = OSSignposter(subsystem: "com.darkbloom.engine", category: "cbv2")
+
+    /// Called immediately before the parent's acceptance readback. No scheduler
+    /// mutation, assistant adoption or live recurrent bind is allowed here.
+    func stageNextVerify(_ step: CBv2InFlightStep, beforeWrites: () -> Void) throws {
+        guard Self.chainVerifyEnabled, cbv2MTPSkipDoubleSubmitEnabled,
+            let mtp, mtp.stagedVerify == nil,
+            step.participants.count == 1, step.discard.isEmpty, nativeShutdownState == nil,
+            completeCheckpointCapture == nil, hybridPrefixCache == nil, residentPrefixBackend == nil,
+            let round = step.mtpRound, round.committedObservationRows.isEmpty,
+            round.seedHidden == nil, round.prefillCarries.isEmpty,
+            let v = round.verify, v.rows.count == 1, v.k == 2, !v.skippedDrafter,
+            v.constraintLogits == nil, v.logprobs == nil, v.diagnostics.isEmpty,
+            !v.hasAcceptMask, v.shortlistIDs == nil, v.policyTopTwoValues == nil,
+            v.acceptancePacket.size == (v.hasSiblingFlag ? 6 : 5),
+            mtp.config.fixedDraftTokens == 2, !mtp.usesFastAdaptiveDepth,
+            mtp.config.acceptance == .exact, !mtp.usesMarginalPolicy,
+            [.rectangularExact, .rectangular].contains(mtp.config.verificationMode),
+            let preview = mtp.drafter as? any CBv2MTPDeviceDraftProvider,
+            let assistant = v.rows[0].assistantState, v.rows[0].freeSpan == nil,
+            let rec = scheduler.record(for: v.rows[0].id), !rec.cancelRequested, !rec.isPaused,
+            rec.request.maxTokens - rec.generatedTokenCount >= 6,
+            rec.request.positionState == nil, rec.request.tokenConstraint == nil,
+            rec.request.reasoningBudget == nil, rec.request.stopStrings.isEmpty,
+            rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            rec.request.sampling.topLogprobs == 0, rec.request.sampling.logitBias.isEmpty,
+            !CBv2MTPVerifyPenalties.appliesAny(rec.request.sampling), logitDiagnostic == nil,
+            let owner = recurrentStates[rec.id], v.recurrentEvaluations[rec.id]?.count == 1,
+            let start = step.computedRanges[rec.id]?.lowerBound,
+            start >= 0, start <= Int(Int32.max) - 6, rec.numComputedTokens == start + 3,
+            let rows = v.rows[0].storageRows as? [PagedSequenceKV], !rows.isEmpty,
+            rows.allSatisfy({ $0.canStageVerify(after: start) }),
+            let draft = preview.previewVerifyDraft(state: assistant, needsSibling: v.hasSiblingFlag)
+        else { return }
+
+        let shapes = beginForwardShapeStep()
+        defer { endForwardShapeStep(shapes) }
+        let trace = Self.chainTrace
+        let parent = step.wallStartedNanos
+        let span = CBv2StepProfiler.enabled ? trace.beginInterval(
+            "MTPDeviceVerify", id: trace.makeSignpostID(),
+            "parent=\(parent, privacy: .public)") : nil
+        defer { if let span { trace.endInterval("MTPDeviceVerify", span) } }
+        try withSpeculativeCommandBuffers {
+            let window = CBv2MTPDeviceWindow(start: start, verify: v)
+            guard let fork = try owner.forkVerify(column: window.column) else { return }
+            let work = CBv2MTPRowWork(
+                rec: rec, start: start + 1, count: 3, samples: true,
+                isDecode: false, isSeed: false, carry: nil, historyCarry: nil)
+            beforeWrites()
+            if v.hasSiblingFlag { window.stagePromotions(rows) }
+            let target = try CBv2MTPDeviceWindow.$current.withValue(window) {
+                try CBv2MTPSiblingVerifyFlag.$current.withValue(draft.sibling.map { .init($0) }) {
+                    try CBv2MTPVerificationRowLimit.$current.withValue(draft.limit.map { .init($0) }) {
+                        try mtpBuildTargetVerification(
+                            columns: [window.seed], draftBlock: draft.ids, rows: [work],
+                            driver: mtp, verifyFork: fork)
+                    }
+                }
+            }
+            let packet = Self.mtpAcceptancePacket(
+                target: target, draftIDs: draft.ids, rowLimit: draft.limit,
+                siblingFlag: draft.sibling, k: 2)
+            let roots = [packet, target.hidden] + target.cacheInnerState
+            let staged = CBv2MTPStagedVerify(
+                id: rec.id, rows: rows, draft: draft, owner: owner, fork: fork,
+                packet: packet, hidden: target.hidden, roots: roots, shapes: shapes)
+            try withError { fault in
+                asyncEval(roots)
+                try fault.check()
+            }
+            shapes?.attach()
+            mtp.stagedVerify = staged
+            CBv2StepProfiler.record("v2.mtp.chain.launched", seconds: 0)
+        }
+    }
+
+    func discardStagedVerify() {
+        guard let mtp, let staged = mtp.stagedVerify else { return }
+        mtp.stagedVerify = nil
+        // No consumer will fence these writes. Complete before reusing pages.
+        eval(staged.roots)
+        CBv2CoreInstrumentation.recordHostSync()
+        CBv2StepProfiler.record("v2.mtp.chain.discarded", seconds: 0)
+    }
+
+    func takeStagedVerify(
+        _ work: CBv2MTPRowWork, metadata: CBv2MTPRoundInFlight.VerifyRow,
+        draftIDs: MLXArray, limit: MLXArray?, sibling: MLXArray?
+    ) throws -> CBv2MTPRoundInFlight.Verify? {
+        guard let mtp, let staged = mtp.stagedVerify, staged.id == metadata.id,
+            let carry = work.carry, staged.confirmedStart == carry.kvOffset,
+            staged.confirmedSeed == carry.token, work.start == carry.kvOffset,
+            staged.draft.ids === draftIDs, staged.draft.limit === limit,
+            staged.draft.sibling === sibling, recurrentStates[metadata.id] === staged.owner,
+            metadata.storageRows.count == staged.rows.count,
+            zip(metadata.storageRows, staged.rows).allSatisfy({
+                ($0 as AnyObject) === $1 && $1.absoluteOffset == work.start
+            }),
+            let generation = try staged.owner.adoptVerify(from: staged.fork)
+        else { return nil }
+
+        for row in staged.rows { row.prepareFusedDecodeWrites(count: 3) }
+        try staged.rows[0].pool.writeValidation.check()
+        for cache in eagerCaches(rowStates: [kvStates[metadata.id]!]) {
+            (cache as? PagedLayerCache)?.adoptChainedVerify()
+        }
+        mtp.stagedVerify = nil
+        mtp.recordVerificationStrategy(rectangular: true)
+        CBv2StepProfiler.record("v2.mtp.chain.adopted", seconds: 0)
+        var verify = CBv2MTPRoundInFlight.Verify(
+            k: 2, rows: [metadata], acceptancePacket: staged.packet, draftIDs: draftIDs,
+            lastHidden: staged.hidden, shortlistIDs: nil,
+            recurrentEvaluations: [metadata.id: [generation]], policyTopTwoValues: nil,
+            hasAcceptMask: false)
+        verify.hasSiblingFlag = sibling != nil
+        return verify
+    }
+}

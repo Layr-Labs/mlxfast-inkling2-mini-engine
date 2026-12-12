@@ -2,7 +2,7 @@
 //
 // Orchestrates one MTP engine step. Eligibility and planning, graph
 // construction, finalize-time acceptance, and controller measurement live in
-// focused sibling extensions. MTP steps never use compiled decode or chain.
+// focused sibling extensions. Device lookahead does not use compiled decode.
 
 import Foundation
 import MLX
@@ -16,7 +16,14 @@ extension EngineLoopV2 {
         try requireNativeWork()
         let nativeMark = nativeShutdownState?.rootMark ?? 0
         guard let mtp else { return try executeMixed(plan) }
-        let shapes = beginForwardShapeStep()
+        // Keep actual dispatch receipts for work issued before finalize.
+        let shapes: CBv2ForwardShapeStep?
+        if let staged = mtp.stagedVerify?.shapes {
+            shapes = staged
+            buildingForwardShapes = staged
+        } else {
+            shapes = beginForwardShapeStep()
+        }
         defer { endForwardShapeStep(shapes) }
         let wallStartedNanos = DispatchTime.now().uptimeNanoseconds
         launchClockNanos = wallStartedNanos
@@ -138,7 +145,14 @@ extension EngineLoopV2 {
             try requireNativeWork()
             let submitStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
             try withError { fault in
-                asyncEval(evaluationTargets)
+                if CBv2StepProfiler.enabled {
+                    if work.count != 1 || graph.verify == nil { mtp.gapProbe = .init() }
+                    mtp.gapProbe.submitVerify(round: wallStartedNanos) {
+                        asyncEval(evaluationTargets)
+                    }
+                } else {
+                    asyncEval(evaluationTargets)
+                }
                 try fault.check()
             }
             evaluationTargets.removeAll(keepingCapacity: false)

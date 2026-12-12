@@ -11,6 +11,7 @@
 // counters are armed explicitly at an idle benchmark boundary.
 
 import Foundation
+import os
 
 public enum CBv2StepProfiler {
 
@@ -103,6 +104,73 @@ public enum CBv2StepProfiler {
         return eventCounts
     }
 
+
+    /// Owned by one engine thread. Match Metal commits inside these CPU intervals
+    /// to their GPU execution spans in Instruments. Only GPU times measure idle.
+    struct MTPGapProbe {
+        private static let trace = OSSignposter(subsystem: "com.darkbloom.engine", category: "cbv2")
+        private var request: UInt64?
+        private var round: UInt64 = 0
+        private var submitted: UInt64 = 0
+        private var ready: UInt64 = 0
+        private var speculated = false
+        private(set) var parent: UInt64 = 0
+        private var span: OSSignpostIntervalState?
+
+        // Include the early layer flushes as well as the final packet submit.
+        mutating func beginVerify() {
+            guard request != nil else { return }
+            let trace = Self.trace
+            let current = round, parentID = parent
+            span = trace.beginInterval(
+                "MTPVerify", id: trace.makeSignpostID(),
+                "round=\(current, privacy: .public) parent=\(parentID, privacy: .public)")
+        }
+
+        // A verify may consume the previous speculation only for the same
+        // request. A lookup replacement or a fresh draft breaks the link.
+        mutating func prepare(round next: UInt64, request id: UInt64?, confirmed: Bool) {
+            parent = confirmed && id != nil && id == request && speculated && ready != 0 ? round : 0
+            request = id
+            round = next
+            speculated = false
+        }
+
+        mutating func submitVerify(round current: UInt64, _ submit: () -> Void) {
+            guard current == round, request != nil else {
+                self = Self()
+                submit()
+                return
+            }
+            if span == nil { beginVerify() }
+            submit()
+            if let span { Self.trace.endInterval("MTPVerify", span) }
+            span = nil
+            let now = DispatchTime.now().uptimeNanoseconds
+            if parent != 0 {
+                record("v2.mtp.gap.host.ready_to_submit", seconds: Double(now - ready) * 1e-9)
+                record("v2.mtp.gap.host.round_interval", seconds: Double(now - submitted) * 1e-9)
+            }
+            submitted = now
+            ready = 0
+        }
+
+        mutating func submitSpeculation(round current: UInt64, _ submit: () -> Void) {
+            guard current == round, request != nil else { return submit() }
+            let trace = Self.trace
+            let span = trace.beginInterval(
+                "MTPSpeculate", id: trace.makeSignpostID(), "round=\(current, privacy: .public)")
+            submit()
+            trace.endInterval("MTPSpeculate", span)
+            speculated = true
+        }
+
+        mutating func acceptanceReady(round current: UInt64, since start: UInt64) {
+            guard current == round, request != nil else { return }
+            ready = DispatchTime.now().uptimeNanoseconds
+            record("v2.mtp.gap.host.readback_wait", seconds: Double(ready - start) * 1e-9)
+        }
+    }
 
     /// Markdown decomposition table: per phase count, total, mean, p50,
     /// p95, max (milliseconds), sorted by total descending.

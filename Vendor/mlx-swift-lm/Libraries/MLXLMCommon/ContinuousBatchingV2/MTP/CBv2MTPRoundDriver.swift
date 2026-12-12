@@ -305,6 +305,8 @@ struct CBv2MTPSeedCostLedger {
 /// Engine-side MTP state: drafter binding, carries, plan marks, metrics.
 final class CBv2MTPRoundDriver {
 
+    var gapProbe = CBv2StepProfiler.MTPGapProbe()
+    var stagedVerify: CBv2MTPStagedVerify?
     let config: CBv2MTPConfig
     let drafter: any CBv2MTPDrafter
     /// The engine's model, downcast once at build (verify forwards go
@@ -1592,6 +1594,8 @@ final class CBv2MTPRoundDriver {
     }
 
     func recordVerificationStrategy(rectangular: Bool) {
+        // Serial verification evaluates each column before the final submit.
+        if CBv2StepProfiler.enabled && !rectangular { gapProbe = .init() }
         metricsLock.lock()
         if rectangular {
             metrics.rectangularVerificationRounds += 1

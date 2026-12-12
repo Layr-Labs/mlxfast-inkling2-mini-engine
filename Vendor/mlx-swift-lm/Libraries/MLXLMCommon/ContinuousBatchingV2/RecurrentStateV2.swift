@@ -492,6 +492,41 @@ public final class CBv2RecurrentRequestState {
     /// Bind the latest visible generation for a target forward. A chained
     /// decode therefore reads the previous still-pending generation without
     /// prematurely committing it.
+    /// Choose one position of the *uncommitted* capture without opening a second
+    /// binding on the live owner. The fork owns its own pending generation.
+    func forkVerify(column: MLXArray) throws -> CBv2RecurrentRequestState? {
+        guard !isReleased, !bindingOpen, pending.count == 1,
+            let capture = pending.first, capture.capturedPositions == 3,
+            capture.prefixReplay == nil, column.shape == [1], column.dtype == .int32
+        else { return nil }
+        let fork = try CBv2RecurrentRequestState(spec: spec)
+        fork.committed = capture.layers.map { layer in
+            CBv2RecurrentLayerState(
+                conv: layer.conv.map { take($0, column, axis: 0) },
+                ssm: layer.ssm.map { take($0, column, axis: 0) })
+        }
+        return fork
+    }
+
+    /// Publish only references to already evaluated stacks, after N committed.
+    /// The original owner's rollback and release rules remain unchanged.
+    func adoptVerify(from fork: CBv2RecurrentRequestState) throws -> CBv2RecurrentStateEvaluation? {
+        guard pending.isEmpty, !bindingOpen, !isReleased, fork.pending.count == 1,
+            let capture = fork.pending.first, capture.capturedPositions == 3,
+            fork.spec == spec, capture.prefixReplay == nil
+        else { return nil }
+        let evaluation = try bind()
+        for layer in spec.layers {
+            guard let slot = layout.slot(for: layer.modelLayerIndex),
+                let conv = capture.layers[slot].conv, let ssm = capture.layers[slot].ssm
+            else { return nil }
+            try evaluation.stageCaptured(
+                modelLayerIndex: layer.modelLayerIndex, conv: conv, ssm: ssm, positions: 3)
+        }
+        try evaluation.evaluate()
+        return evaluation
+    }
+
     public func bind() throws -> CBv2RecurrentStateEvaluation {
         guard !isReleased else {
             throw CBv2RecurrentStateError.lifecycleViolation("bind after release")
