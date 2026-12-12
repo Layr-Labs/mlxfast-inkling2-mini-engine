@@ -20,6 +20,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
     let preTileSizes: [Int]
     let preTileSK: Int
     let preTileCount: Int
+    let preEscInline: Bool
     let escapes: MLXArray
     let rowOffsets: MLXArray
 
@@ -33,6 +34,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         packed: MLXArray, packedTile: MLXArray? = nil,
         packedPreTile: MLXArray? = nil, preEscMask: MLXArray? = nil,
         preTileSizes: [Int] = [], preTileSK: Int = 0, preTileCount: Int = 0,
+        preEscInline: Bool = false,
         escapes: MLXArray, rowOffsets: MLXArray
     ) {
         self.rows = rows
@@ -45,6 +47,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         self.preTileSizes = preTileSizes
         self.preTileSK = preTileSK
         self.preTileCount = preTileCount
+        self.preEscInline = preEscInline
         self.escapes = escapes
         self.rowOffsets = rowOffsets
     }
@@ -68,7 +71,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             packed: built.packed, packedTile: built.packedTile,
             packedPreTile: built.packedPreTile, preEscMask: built.preEscMask,
             preTileSizes: built.preTileSizes, preTileSK: built.preTileSK,
-            preTileCount: built.preTileCount,
+            preTileCount: built.preTileCount, preEscInline: built.preEscInline,
             escapes: built.escapes, rowOffsets: built.rowOffsets)
     }
 
@@ -165,6 +168,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 let preSizes: [Int]
                 let preSK: Int
                 let preTiles: Int
+                let preEscInline: Bool
                 let escapes: MLXArray
                 let rowOffsets: MLXArray
                 let ok: MLXArray
@@ -209,6 +213,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 var preSizes: [Int] = []
                 var preSK = 0
                 var preTiles = 0
+                var preEscInline = false
                 let wantTile = buildTileMask?[p.item.index] ?? true
                 let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
                 if let sizes = preSizesList?[p.item.index],
@@ -218,13 +223,18 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     sizes.allSatisfy({ $0 >= 8 && $0 % 8 == 0 }),
                     k / 32 <= sk * 32
                 {
-                    let built = buildPreTile2GPU(packed: p.packed, k: k, sk: sk, sizes: sizes)
+                    let useInlineEsc =
+                        Inkling2BytesProjection.preEscInlineEnabled && (k / 32 <= sk * 12)
+                    let built = buildPreTile2GPU(
+                        packed: p.packed, w16: useInlineEsc ? p.item.w16 : nil,
+                        k: k, sk: sk, sizes: sizes)
                     packedPreTile = built.tiled
                     preEscMask = built.escMask
                     preTileMM = built.mismatches
                     preSizes = sizes
                     preSK = sk
                     preTiles = built.numTiles
+                    preEscInline = useInlineEsc
                     toEval.append(built.tiled)
                     toEval.append(built.escMask)
                     toEval.append(built.mismatches)
@@ -251,6 +261,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                         packedItem: p, packedTile: packedTile, tileMM: tileMM,
                         packedPreTile: packedPreTile, preEscMask: preEscMask,
                         preTileMM: preTileMM, preSizes: preSizes, preSK: preSK, preTiles: preTiles,
+                        preEscInline: preEscInline,
                         escapes: escapes, rowOffsets: rowOffsets, ok: ok))
                 toEval.append(p.packed)
                 toEval.append(escapes)
@@ -273,6 +284,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                         preTileSizes: preOK ? f.preSizes : [],
                         preTileSK: preOK ? f.preSK : 0,
                         preTileCount: preOK ? f.preTiles : 0,
+                        preEscInline: preOK ? f.preEscInline : false,
                         escapes: f.escapes, rowOffsets: f.rowOffsets)
                 }
             }
@@ -548,9 +560,11 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     | ((u2 & 0x40004000u) << 1) | ((u2 & 0x38003800u) >> 11);
             #endif
             }
+            template <bool INLINE_ESC = false>
             inline void bytes_pre_mma_esc_row(
                 thread simdgroup_float8x8& acc, uint u0, uint u1, uint u2, uint b2,
-                const device uint* esc, const device uint* offs, uint row, uint k0, bfloat4 ub, bfloat4 vb) {
+                const device uint* esc, const device uint* offs, uint row, uint k0, uint escHint,
+                bfloat4 ub, bfloat4 vb) {
                 const uint q0 = u0 & 0x87FF87FFu, q1 = u1 & 0x87FF87FFu, q2 = u2 & 0x87FF87FFu, q3 = bytes_pre_q67(u0, u1, u2);
                 uint p0 = q0 + b2, p1 = q1 + b2, p2 = q2 + b2, p3 = q3 + b2;
                 uint m = ((q0 & 0x0780u) == 0x0780u ? 1u : 0u) | ((q0 & 0x07800000u) == 0x07800000u ? 2u : 0u)
@@ -560,7 +574,14 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 if (__builtin_expect(m != 0u, 0)) {
                     do {
                         const uint t = ctz(m); m &= m - 1u;
-                        const uint e = bytes_escape(esc, offs, row, k0 + t), p = t >> 1, sh = (t & 1u) << 4;
+                        uint e;
+                        if constexpr (INLINE_ESC) {
+                            e = (escHint != 0u) ? (escHint & 0xFFu) : bytes_escape(esc, offs, row, k0 + t);
+                        } else {
+                            (void)escHint;
+                            e = bytes_escape(esc, offs, row, k0 + t);
+                        }
+                        const uint p = t >> 1, sh = (t & 1u) << 4;
                         const uint lm = ~(0x7F80u << sh), lv = (e << 7) << sh;
                         if (p == 0u) p0 = (p0 & lm) | lv; else if (p == 1u) p1 = (p1 & lm) | lv;
                         else if (p == 2u) p2 = (p2 & lm) | lv; else p3 = (p3 & lm) | lv;
@@ -569,9 +590,11 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 bytes_mma_1pair(acc, p0, ub.x, vb.x); bytes_mma_1pair(acc, p1, ub.y, vb.y);
                 bytes_mma_1pair(acc, p2, ub.z, vb.z); bytes_mma_1pair(acc, p3, ub.w, vb.w);
             }
+            template <bool INLINE_ESC = false, int SK_VAL = 8>
             inline void bytes_pre_mma_2x(
                 thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
-                uint4 wA, uint2 wB, bool hasEsc, const device uint* esc, const device uint* offs,
+                uint4 wA, uint2 wB, bool hasEsc, uint4 escRec, int sStep,
+                const device uint* esc, const device uint* offs,
                 uint row0, uint d1, uint k0, uint b2, bfloat4 ub, bfloat4 vb) {
                 if (__builtin_expect(!hasEsc, 1)) {
                     bytes_mma_1pair(a0, (wA.x & 0x87FF87FFu) + b2, ub.x, vb.x);
@@ -583,8 +606,20 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     bytes_mma_1pair(a0, bytes_pre_q67(wA.x, wA.y, wA.z) + b2, ub.w, vb.w);
                     bytes_mma_1pair(a1, bytes_pre_q67(wA.w, wB.x, wB.y) + b2, ub.w, vb.w);
                 } else {
-                    bytes_pre_mma_esc_row(a0, wA.x, wA.y, wA.z, b2, esc, offs, row0, k0, ub, vb);
-                    bytes_pre_mma_esc_row(a1, wA.w, wB.x, wB.y, b2, esc, offs, row0 + d1, k0, ub, vb);
+                    uint hint = 0u;
+                    if constexpr (INLINE_ESC) {
+                        const uint j = uint(sStep) / uint(SK_VAL);
+                        if (((escRec.x >> (16u + j)) & 1u) != 0u) {
+                            const uint wIdx = j >> 2;
+                            const uint w = (wIdx == 0u) ? escRec.y : ((wIdx == 1u) ? escRec.z : escRec.w);
+                            hint = 0x100u | ((w >> ((j & 3u) << 3)) & 0xFFu);
+                        }
+                    } else {
+                        (void)escRec;
+                        (void)sStep;
+                    }
+                    bytes_pre_mma_esc_row<INLINE_ESC>(a0, wA.x, wA.y, wA.z, b2, esc, offs, row0, k0, hint, ub, vb);
+                    bytes_pre_mma_esc_row<INLINE_ESC>(a1, wA.w, wB.x, wB.y, b2, esc, offs, row0 + d1, k0, hint, ub, vb);
                 }
             }
             inline void bytes_mma_4x_bf16(
@@ -914,9 +949,10 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             """)
 
     /// Builds tile-interleaved NR=2 Pre-Add `packedPreTile` `[numTiles, NSB, 192]` + uniform
-    /// `escMask` `[numTiles, SK]` and GPU self-verifies every word and mask bit against `packed`.
+    /// `escMask` (`[numTiles, SK, 4]` when `w16 != nil` for inline uniform-exponent resolution,
+    /// else legacy `[numTiles, SK]`) and GPU self-verifies every word, mask bit, and inline exponent.
     fileprivate static func buildPreTile2GPU(
-        packed: MLXArray, k: Int, sk: Int, sizes: [Int]
+        packed: MLXArray, w16: MLXArray? = nil, k: Int, sk: Int, sizes: [Int]
     ) -> (tiled: MLXArray, escMask: MLXArray, mismatches: MLXArray, numTiles: Int) {
         let nsb = k / 32
         var tileRowsHost: [UInt32] = []
@@ -937,6 +973,19 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         let tileRows = MLXArray(tileRowsHost, [numTiles, 2])
         let prm = MLXArray([UInt32(numTiles), UInt32(nsb), UInt32(sk), 0, 0, 0, 0, 0], [8])
         let tileGrid = ((numTiles * nsb * 32 + 255) / 256) * 256
+        if let w16 {
+            let out = repackPreTile2InlineKernel(
+                [packed, w16, tileRows, prm],
+                grid: (tileGrid, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[numTiles, nsb, 192], [numTiles, sk, 4]],
+                outputDTypes: [.uint32, .uint32],
+                initValue: 0)
+            let mm = verifyPreTile2InlineKernel(
+                [out[0], out[1], packed, w16, tileRows, prm],
+                grid: (tileGrid, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+            return (out[0], out[1], mm, numTiles)
+        }
         let out = repackPreTile2Kernel(
             [packed, tileRows, prm],
             grid: (tileGrid, 1, 1), threadGroup: (256, 1, 1),
@@ -978,18 +1027,52 @@ inline bool bytes_verify_pre8_decode(uint2 s, uint cd, uint u0, uint u1, uint u2
         && ((u2 & 0x87FF87FFu) == Q45) && (bytes_pre_q67(u0, u1, u2) == Q67);
 }
 #endif
-inline bool bytes_pack_pre2_lane(
+inline bool bytes_pack_pre2_lane_ex(
     const device uint* packed, const device uint* tileRows, uint nsb, uint tile, uint s, uint lane,
-    thread uint4& a, thread uint2& b) {
-    const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), sub = (qid & 2u) | (lane & 1u);
-    const device uint* s0 = packed + (size_t(tileRows[tile * 2u] + fm) * nsb + s) * 12u;
-    const device uint* s1 = packed + (size_t(tileRows[tile * 2u + 1u] + fm) * nsb + s) * 12u;
-    const uint c0 = s0[8u + sub], c1 = s1[8u + sub];
+    thread uint4& a, thread uint2& b,
+    thread uint& row0, thread uint& row1, thread uint& sub, thread uint& c0, thread uint& c1) {
+    const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u);
+    sub = (qid & 2u) | (lane & 1u);
+    row0 = tileRows[tile * 2u] + fm;
+    row1 = tileRows[tile * 2u + 1u] + fm;
+    const device uint* s0 = packed + (size_t(row0) * nsb + s) * 12u;
+    const device uint* s1 = packed + (size_t(row1) * nsb + s) * 12u;
+    c0 = s0[8u + sub]; c1 = s1[8u + sub];
     uint u0, u1, u2, u3, u4, u5;
     bytes_pack_pre8(*((const device uint2*)(s0 + sub * 2u)), c0, u0, u1, u2);
     bytes_pack_pre8(*((const device uint2*)(s1 + sub * 2u)), c1, u3, u4, u5);
     a = uint4(u0, u1, u2, u3); b = uint2(u4, u5);
     return simd_any((bytes_escape_mask(c0) | bytes_escape_mask(c1)) != 0u);
+}
+inline bool bytes_pack_pre2_lane(
+    const device uint* packed, const device uint* tileRows, uint nsb, uint tile, uint s, uint lane,
+    thread uint4& a, thread uint2& b) {
+    uint row0, row1, sub, c0, c1;
+    return bytes_pack_pre2_lane_ex(packed, tileRows, nsb, tile, s, lane, a, b, row0, row1, sub, c0, c1);
+}
+inline void bytes_pre2_esc_bounds(
+    const device ushort* w16, uint row0, uint row1, uint nsb, uint s, uint sub,
+    uint c0, uint c1, thread uint& myMin, thread uint& myMax) {
+    myMin = 255u;
+    myMax = 0u;
+    const size_t stride = size_t(nsb) * 32u;
+    const uint k0 = s * 32u + sub * 8u;
+    uint m0 = bytes_escape_mask(c0);
+    while (m0 != 0u) {
+        const uint bit = ctz(m0); m0 &= m0 - 1u;
+        const uint cpos = bit >> 2, t = ((cpos & 3u) << 1) | (cpos >> 2);
+        const uint e = (uint(w16[size_t(row0) * stride + k0 + t]) >> 7) & 0xFFu;
+        myMin = min(myMin, e);
+        myMax = max(myMax, e);
+    }
+    uint m1 = bytes_escape_mask(c1);
+    while (m1 != 0u) {
+        const uint bit = ctz(m1); m1 &= m1 - 1u;
+        const uint cpos = bit >> 2, t = ((cpos & 3u) << 1) | (cpos >> 2);
+        const uint e = (uint(w16[size_t(row1) * stride + k0 + t]) >> 7) & 0xFFu;
+        myMin = min(myMin, e);
+        myMax = max(myMax, e);
+    }
 }
 """
 
@@ -1034,6 +1117,94 @@ bool bad = (any(a != ea) || any(b != eb));
 }
 #endif
 if (lane == 0u && anyE != (((escMask[tile * sk + (s % sk)] >> (s / sk)) & 1u) != 0u)) bad = true;
+if (bad) atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
+""",
+        header: header + preTilePackHelpers)
+
+    private static let repackPreTile2InlineKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_rows_repack_pretile2_inline",
+        inputNames: ["packed", "w16", "tileRows", "prm"],
+        outputNames: ["tiled", "escMask"],
+        source: """
+const uint numTiles = prm[0], nsb = prm[1], sk = prm[2], step = thread_position_in_grid.x >> 5;
+if (step >= numTiles * nsb) return;
+const uint lane = thread_position_in_grid.x & 31u, tile = step / nsb, s = step % nsb;
+uint4 a; uint2 b;
+uint row0, row1, sub, c0, c1;
+const bool anyE = bytes_pack_pre2_lane_ex(packed, tileRows, nsb, tile, s, lane, a, b, row0, row1, sub, c0, c1);
+device uint* dst = tiled + size_t(step) * 192u;
+((device uint4*)dst)[lane] = a; ((device uint2*)(dst + 128u))[lane] = b;
+uint myMin, myMax;
+bytes_pre2_esc_bounds(w16, row0, row1, nsb, s, sub, c0, c1, myMin, myMax);
+const uint gMin = simd_min(myMin), gMax = simd_max(myMax);
+if (anyE && lane == 0u) {
+    const uint j = s / sk;
+    const bool unif = (gMin == gMax);
+    device uint* rec = escMask + size_t(tile * sk + (s % sk)) * 4u;
+    atomic_fetch_or_explicit(
+        (device atomic_uint*)rec, (1u << j) | (unif ? (1u << (16u + j)) : 0u), memory_order_relaxed);
+    if (unif) {
+        atomic_fetch_or_explicit(
+            (device atomic_uint*)(rec + 1u + (j >> 2)), (gMin & 0xFFu) << ((j & 3u) << 3), memory_order_relaxed);
+    }
+}
+""",
+        header: header + preTilePackHelpers)
+
+    private static let verifyPreTile2InlineKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_rows_verify_pretile2_inline",
+        inputNames: ["tiled", "escMask", "packed", "w16", "tileRows", "prm"],
+        outputNames: ["mismatches"],
+        source: """
+const uint numTiles = prm[0], nsb = prm[1], sk = prm[2], step = thread_position_in_grid.x >> 5;
+if (step >= numTiles * nsb) return;
+const uint lane = thread_position_in_grid.x & 31u, tile = step / nsb, s = step % nsb;
+uint4 ea; uint2 eb;
+uint row0, row1, sub, c0, c1;
+const bool anyE = bytes_pack_pre2_lane_ex(packed, tileRows, nsb, tile, s, lane, ea, eb, row0, row1, sub, c0, c1);
+uint myMin, myMax;
+bytes_pre2_esc_bounds(w16, row0, row1, nsb, s, sub, c0, c1, myMin, myMax);
+const uint gMin = simd_min(myMin), gMax = simd_max(myMax);
+const device uint* tp = tiled + size_t(step) * 192u;
+const uint4 a = ((const device uint4*)tp)[lane]; const uint2 b = ((const device uint2*)(tp + 128u))[lane];
+bool bad = (any(a != ea) || any(b != eb));
+#if INK2_QKV_Q67_ROT
+{
+    const device uint* s0 = packed + (size_t(row0) * nsb + s) * 12u;
+    const device uint* s1 = packed + (size_t(row1) * nsb + s) * 12u;
+    if (!bytes_verify_pre8_decode(*((const device uint2*)(s0 + sub * 2u)), c0, a.x, a.y, a.z)
+        || !bytes_verify_pre8_decode(*((const device uint2*)(s1 + sub * 2u)), c1, a.w, b.x, b.y)) {
+        bad = true;
+    }
+}
+#endif
+const device uint* rec = escMask + size_t(tile * sk + (s % sk)) * 4u;
+const uint j = s / sk;
+const uint rec0 = rec[0];
+const bool maskBit = ((rec0 >> j) & 1u) != 0u;
+const bool unifBit = ((rec0 >> (16u + j)) & 1u) != 0u;
+const uint storedExp = (rec[1u + (j >> 2)] >> ((j & 3u) << 3)) & 0xFFu;
+const bool expectUnif = anyE && (gMin == gMax);
+if (lane == 0u) {
+    if (maskBit != anyE || unifBit != expectUnif || (rec0 & 0xF000F000u) != 0u) bad = true;
+    if (expectUnif ? (storedExp != gMin) : (storedExp != 0u)) bad = true;
+}
+if (unifBit) {
+    const size_t stride = size_t(nsb) * 32u;
+    const uint k0 = s * 32u + sub * 8u;
+    uint m0 = bytes_escape_mask(c0);
+    while (m0 != 0u) {
+        const uint bit = ctz(m0); m0 &= m0 - 1u;
+        const uint cpos = bit >> 2, t = ((cpos & 3u) << 1) | (cpos >> 2);
+        if (((uint(w16[size_t(row0) * stride + k0 + t]) >> 7) & 0xFFu) != storedExp) bad = true;
+    }
+    uint m1 = bytes_escape_mask(c1);
+    while (m1 != 0u) {
+        const uint bit = ctz(m1); m1 &= m1 - 1u;
+        const uint cpos = bit >> 2, t = ((cpos & 3u) << 1) | (cpos >> 2);
+        if (((uint(w16[size_t(row1) * stride + k0 + t]) >> 7) & 0xFFu) != storedExp) bad = true;
+    }
+}
 if (bad) atomic_fetch_add_explicit((device atomic_uint*)mismatches, 1u, memory_order_relaxed);
 """,
         header: header + preTilePackHelpers)
@@ -1407,7 +1578,14 @@ const device T* xp0 = xsel + xo0 + xoff + uint(ks) * 32u;
 const uint xDelta = xo1 - xo0;
 const device uint4* pairInput = (const device uint4*)(xsel + (PAIRED_X && fn != 0u ? 2u * K : 0u))
     + uint(ks) * 8u + fm;
-uint em = escMask[gtile * SK + ks];
+uint4 escRec = uint4(0u);
+uint em;
+if constexpr (INLINE_ESC) {
+    escRec = ((const device uint4*)escMask)[gtile * SK + ks];
+    em = escRec.x & 0xFFFFu;
+} else {
+    em = escMask[gtile * SK + ks];
+}
 threadgroup float buf[SK * 128];
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -1438,7 +1616,7 @@ if (ks < NSB) {
             vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta))) >> sh));
             xp0 += SK * 32u;
         }
-        bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
+        bytes_pre_mma_2x<INLINE_ESC, SK>(a0, a1, wA, wB, (em & 1u) != 0u, escRec, s, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
         wA = nA; wB = nB; em >>= 1;
     }
 }
@@ -1529,7 +1707,7 @@ if (thread_index_in_simdgroup == 0u) {
         outputNames: ["out"],
         source: """
 (void)orderDep;
-const device uint4* base = (const device uint4*)weights;
+const device uint4* base = (const device uint4*)weights + FIRST_V4;
 const uint tid = thread_index_in_threadgroup;
 const uint gid = thread_position_in_grid.x;
 const uint stride = threads_per_grid.x;
@@ -1909,7 +2087,14 @@ const int first0 = gtile * 16;
 const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
 const uint sub = fn >> 1;
 const uint wrow0 = uint(first0) + fm;
-uint em = escMask[gtile * SK + ks];
+uint4 escRec = uint4(0u);
+uint em;
+if constexpr (INLINE_ESC) {
+    escRec = ((const device uint4*)escMask)[gtile * SK + ks];
+    em = escRec.x & 0xFFFFu;
+} else {
+    em = escMask[gtile * SK + ks];
+}
 threadgroup float buf[SK * 128];
 // OHOIST: the epilogue's conv weights, residual and conv-state reads, issued before the K loop.
 float4 oh_c4 = float4(0.0f);
@@ -1953,7 +2138,7 @@ if (ks < NSB) {
             const uint4 xy = *pairAtt; pairAtt += SK * 8u;
             const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
             const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
-            bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            bytes_pre_mma_2x<INLINE_ESC, SK>(a0, a1, wA, wB, (em & 1u) != 0u, escRec, s, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
             wA = nA; wB = nB; em >>= 1;
         }
     } else {
@@ -1978,7 +2163,7 @@ if (ks < NSB) {
             }
             bfloat4 ub, vb;
             bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
-            bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            bytes_pre_mma_2x<INLINE_ESC, SK>(a0, a1, wA, wB, (em & 1u) != 0u, escRec, s, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
             wA = nA; wB = nB; em >>= 1;
         }
     }
@@ -2273,6 +2458,14 @@ public enum Inkling2BytesProjection {
     static let segPreEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SEG_PRE"]?
             .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_PRE_ESC_INLINE=0` disables the 16-byte uniform inline-exponent
+    /// `preEscMask` table for `segmentedPreKernel` / `oProjPostAttnConvPreKernel` (`0-ULP`,
+    /// GPU-verified at load time against `w16`, covers `NSB <= SK * 12`, default ON).
+    static let preEscInlineEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PRE_ESC_INLINE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     /// `DARKBLOOM_INKLING2_QKV_Q67_ROT=0` disables Q67 sign+mantissa rotation in pre8 pack/unpack
@@ -2598,11 +2791,19 @@ public enum Inkling2BytesProjection {
         return launch([buffer, orderDep])[0]
     }
 
+    // Three separate Metal barrier intervals are available on the two revisits.
+    // 1 retains the original walk, 2 overlaps the mix and router, 3 adds the flat gate.
+    static let expertTouchWaves: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_WAVES"]
+        guard let n = raw.flatMap(Int.init), (1 ... 3).contains(n) else { return 2 }
+        return n
+    }()
+
     /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2613,19 +2814,22 @@ public enum Inkling2BytesProjection {
         let bytesPerExpert = weights.nbytes / experts
         guard bytesPerExpert >= 16, weights.nbytes % (experts * 16) == 0 else { return nil }
         let expV4 = bytesPerExpert / 16
-        let touchV4 = min(expV4, (1024 * 1024) / 16)
+        let firstV4 = startKB * 64
+        guard firstV4 >= 0, firstV4 < expV4 else { return nil }
+        let touchV4 = min(expV4 - firstV4, spanKB * 64)
         let effStride = 8
         let stepsPerExp = touchV4 / effStride
         guard stepsPerExp > 0 else { return nil }
-        let tgs = 8
+        // One unrolled group of four strided loads per worker.
+        let tgs = max(1, min(8, stepsPerExp / 1024))
         let key = LaunchKey(
             kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
-            flags: effStride | (predLen << 5))
+            flags: effStride | (predLen << 5) | (startKB << 12))
         let launch = launches.launch(key) {
             Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
                 template: [
-                    ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
+                    ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
@@ -2744,6 +2948,7 @@ public enum Inkling2BytesProjection {
             ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
             ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
             ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs),
+            ("INLINE_ESC", bank.preEscInline),
         ]
         for i in 0 ..< 8 {
             template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -2901,7 +3106,8 @@ public enum Inkling2BytesProjection {
             let key = LaunchKey(
                 kind: hasTouch ? 17 : 7, k: k, rows: rows, total: total, base: bank.base, sk: sk,
                 sizesHash: sizesHash, sourcesHash: sourcesHash,
-                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12))
+                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0)
+                    + (bank.preEscInline ? 64 : 0) + (segments.count << 12))
             let launch = launches.launch(key) {
                 preparePreProduct(
                     segments: segments, sizes: sizes, k: k, sk: sk, rows: rows, total: total,
@@ -3094,6 +3300,7 @@ public enum Inkling2BytesProjection {
                 | (parRows ? 1 << 23 : 0)
                 | (prepacked ? 1 << 24 : 0)
                 | (oProjEpilogueHoist ? 1 << 25 : 0)
+                | (bank.preEscInline ? 1 << 26 : 0)
             let key = LaunchKey(
                 kind: hasTouch ? 18 : 11, k: k, rows: rows, total: n, base: bank.base, sk: sk,
                 sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -3109,6 +3316,7 @@ public enum Inkling2BytesProjection {
                         ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
                         ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
                         ("PREPACKED", prepacked), ("OHOIST", oProjEpilogueHoist),
+                        ("INLINE_ESC", bank.preEscInline),
                     ],
                     grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                     outputShapes: [[rows, n], [outStateRows, 3, n]],
