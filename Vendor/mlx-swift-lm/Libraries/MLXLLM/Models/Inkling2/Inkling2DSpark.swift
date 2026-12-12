@@ -5071,30 +5071,31 @@ public final class Inkling2DSparkModel: Module {
             && featureNormAll != nil && kNormCtxAll != nil
     }
 
-    /// Lazy read-only projection for a three-row verification. The final
+    /// Lazy read-only projection for a 3- or 4-row verification. The final
     /// target features are available before the certified head picks a token.
     func earlyContextProjection(_ features: MLXArray, k: Int) -> MLXArray? {
         let c = configuration
-        guard k == 2, canUseFusedSpec3, canUseFusedContiguousSDPA,
+        let n = k + 1
+        guard (k == 2 || k == 3), canUseFusedSpec3, canUseFusedContiguousSDPA,
             c.featureCount == 4, c.hiddenSize == 2304, c.headDim == 128,
             c.numKeyValueHeads == 8, kvCtxAllKind == 7 || kvCtxAllKind == 9,
             features.dtype == .bfloat16,
-            features.shape == [1, 3, c.featureWidth] || features.shape == [3, c.featureWidth]
+            features.shape == [1, n, c.featureWidth] || features.shape == [n, c.featureWidth]
         else { return nil }
-        let rows = features.ndim == 2 ? features : features.reshaped(3, c.featureWidth)
+        let rows = features.ndim == 2 ? features : features.reshaped(n, c.featureWidth)
         let eb = Int(eps.bitPattern)
-        let mixed = Self.runCached(33, 3, c.featureCount, c.hiddenSize, eb,
+        let mixed = Self.runCached(33, n, c.featureCount, c.hiddenSize, eb,
             [rows, fuseAlpha!, featureNormAll!]
         ) {
             Self.mixAll3Kernel.prepare(
                 template: [("F", c.featureCount), ("D", c.hiddenSize), ("EPS_BITS", eb)],
-                grid: (9 * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[3, 3, c.hiddenSize]], outputDTypes: [.bfloat16])
+                grid: (3 * n * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[3, n, c.hiddenSize]], outputDTypes: [.bfloat16])
         }[0]
         // Expose the writer's [layer, row, K/V head, channel] view at the
         // graph boundary. With MLX's reverse breadth-first evaluation, this
         // queues the packed GEMM earlier relative to the final token kernel.
-        return projectContextRows(mixed, n: 3).reshaped(3, 3, 2 * c.numKeyValueHeads, c.headDim)
+        return projectContextRows(mixed, n: n).reshaped(3, n, 2 * c.numKeyValueHeads, c.headDim)
     }
 
     /// Identical packed GEMM for the ordinary and early context paths.
@@ -5147,7 +5148,7 @@ public final class Inkling2DSparkModel: Module {
     ) {
         let c = configuration, n = k + 1, eb = Int(eps.bitPattern), block = c.blockSize
         let projected: MLXArray? = earlyContext.flatMap { kv in
-            guard k == 2, canUseFusedSpec3, features.dtype == .bfloat16,
+            guard (k == 2 || k == 3), canUseFusedSpec3, features.dtype == .bfloat16,
                 kv.dtype == .bfloat16, kv.shape == [3, n, 2 * c.numKeyValueHeads, c.headDim]
             else { return nil }
             return kv

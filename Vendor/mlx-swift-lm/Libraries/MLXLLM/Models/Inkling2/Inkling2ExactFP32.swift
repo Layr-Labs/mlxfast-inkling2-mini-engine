@@ -506,6 +506,13 @@ weights[size_t(row)*TOPK+dst]=wt;
 
     private static let useUpperAnchors = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_UPPER_ANCHORS"] != "0"
 
+    /// `DARKBLOOM_INKLING2_CERT_ROUTER_LAT=0` keeps the record kernel source byte for byte. Default on:
+    /// same approximate logits, survivors and exact fma chains, with a two-phase stage-1 partial fold
+    /// (K quarters 0..2 store unordered, quarter 3 folds them in the record's order) and an
+    /// unpipelined, 36x-unrolled stage-2 chain loop.
+    private static let certRouterLat =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_ROUTER_LAT"] != "0"
+
     private static func makeRouterCertNaxKernel(diag: Bool) -> MLXFast.MLXFastKernel {
         let diagInit = diag ? "threadgroup atomic_uint tg_badRows;\nif (tid == 0u) atomic_store_explicit(&tg_badRows, 0u, memory_order_relaxed);\n" : ""
         let diagBad = diag ? "if (rowBad && lane == 0u) atomic_fetch_add_explicit(&tg_badRows, 1u, memory_order_relaxed);\n" : ""
@@ -517,6 +524,100 @@ if (tid == 0u) {
     if (br != 0u) atomic_fetch_add_explicit((device atomic_uint*)(diagStats + 2), br, memory_order_relaxed);
 }
 """ : ""
+        let epilogue = certRouterLat ? #"""
+    threadgroup float tg_part[2][16][E];
+    if (ks < 3) {
+        _Pragma("clang loop unroll(full)")
+        for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            if (ks == 2) tg_logits[int(idx[1])][c0 + int(idx[0])] = cT[i];
+            else tg_part[ks][int(idx[1])][c0 + int(idx[0])] = cT[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ks == 3) {
+        _Pragma("clang loop unroll(full)")
+        for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            const int rr = int(idx[1]), cc = c0 + int(idx[0]);
+            float z = tg_part[0][rr][cc];
+            z += tg_part[1][rr][cc];
+            z += tg_logits[rr][cc];
+            z += cT[i];
+            tg_logits[rr][cc] = z;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""# : #"""
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < SK; ++s) {
+        if (ks == s) {
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                if (s == 0) tg_logits[int(idx[1])][c0 + int(idx[0])] = cT[i];
+                else        tg_logits[int(idx[1])][c0 + int(idx[0])] += cT[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""#
+        let stage2Chain = certRouterLat ? #"""
+    float acc = 0.0f;
+    constexpr int K8 = K / 8;
+    if constexpr (orderedK32) {
+        _Pragma("clang loop unroll_count(36)")
+        for (int c = 0; c < K8; ++c) {
+            const uint4 xu = xp[c], wu = wp[c];
+            const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+            acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+            acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+            const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+            acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+            acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+        }
+    } else {
+        uint4 xu = xp[0], wu = wp[0];
+        _Pragma("clang loop unroll_count(orderedK32 ? 4 : 1)")
+        for (int c = 0; c < K8 - 1; ++c) {
+            const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
+            const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+            acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+            acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+            const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+            acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+            acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+            xu = xn; wu = wn_;
+        }
+        const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+        acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+        acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+        const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+        acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+        acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+    }
+"""# : #"""
+    float acc = 0.0f;
+    uint4 xu = xp[0], wu = wp[0];
+    constexpr int K8 = K / 8;
+    _Pragma("clang loop unroll_count(orderedK32 ? 4 : 1)")
+    for (int c = 0; c < K8 - 1; ++c) {
+        const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
+        const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+        acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+        acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+        const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+        acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+        acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+        xu = xn; wu = wn_;
+    }
+    const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+    acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+    acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+    const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+    acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+    acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+"""#
         return MLXFast.metalKernel(
             name: diag ? "inkling2_cert_router_nax_diag" : "inkling2_cert_router_nax",
             inputNames: ["x", "w", "bias", "wNorm", "params"],
@@ -588,18 +689,7 @@ if constexpr (orderedK32) {
         auto sB = tB.template slice<32, 32>(k0, 0);
         op32.run(sA, sB, cT);
     }
-    _Pragma("clang loop unroll(full)")
-    for (int s = 0; s < SK; ++s) {
-        if (ks == s) {
-            _Pragma("clang loop unroll(full)")
-            for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
-                auto idx = cT.get_multidimensional_index(i);
-                if (s == 0) tg_logits[int(idx[1])][c0 + int(idx[0])] = cT[i];
-                else        tg_logits[int(idx[1])][c0 + int(idx[0])] += cT[i];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
+\(epilogue)
 } else
 #endif
 {
@@ -829,26 +919,7 @@ for (int taskIdx = int(tid); taskIdx < totalTasks; taskIdx += NT) {
     const int tlr = int(pk >> 8), te = int(pk & 0xFFu);
     const device uint4* xp = (const device uint4*)(x + size_t(r0 + tlr) * K);
     const device uint4* wp = (const device uint4*)(w + size_t(te) * K);
-    float acc = 0.0f;
-    uint4 xu = xp[0], wu = wp[0];
-    constexpr int K8 = K / 8;
-    _Pragma("clang loop unroll_count(orderedK32 ? 4 : 1)")
-    for (int c = 0; c < K8 - 1; ++c) {
-        const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
-        const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
-        acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
-        acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
-        const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
-        acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
-        acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
-        xu = xn; wu = wn_;
-    }
-    const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
-    acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
-    acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
-    const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
-    acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
-    acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+\(stage2Chain)
     tg_logits[tlr][te] = acc;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
