@@ -21,6 +21,17 @@ let cbv2MTPJoinSeedDraftKernel = MLXFast.metalKernel(
         tokens[i] = (i == 0u) ? seed[0] : drafts[i - 1u];
         """)
 
+typealias CBv2MTPTargetOutput = (
+    scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
+    constraintLogits: MLXArray?,
+    shortlist: (ids: MLXArray, massScaled: MLXArray)?,
+    policyTopTwo: (ids: MLXArray, values: MLXArray)?,
+    cacheInnerState: [MLXArray],
+    diagnostics: [CBv2LogitDiagnosticPacket],
+    recurrent: [CBv2RequestID: [CBv2RecurrentStateEvaluation]],
+    logprobs: CBv2Logprobs.Gathered?
+)
+
 extension EngineLoopV2 {
 
     /// Serial mode is the chip-independent authority path: every column
@@ -55,17 +66,8 @@ extension EngineLoopV2 {
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
         columns: [MLXArray], draftBlock: MLXArray? = nil, rows: [CBv2MTPRowWork],
-        driver mtp: CBv2MTPRoundDriver
-    ) throws -> (
-        scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
-        constraintLogits: MLXArray?,
-        shortlist: (ids: MLXArray, massScaled: MLXArray)?,
-        policyTopTwo: (ids: MLXArray, values: MLXArray)?,
-        cacheInnerState: [MLXArray],
-        diagnostics: [CBv2LogitDiagnosticPacket],
-        recurrent: [CBv2RequestID: [CBv2RecurrentStateEvaluation]],
-        logprobs: CBv2Logprobs.Gathered?
-    ) {
+        driver mtp: CBv2MTPRoundDriver, verifyFork: CBv2RecurrentRequestState? = nil
+    ) throws -> CBv2MTPTargetOutput {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
         let verifyWidth = draftBlock.map { 1 + $0.dim(1) } ?? columns.count
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
@@ -289,7 +291,7 @@ extension EngineLoopV2 {
                 useRectangular = false
             }
         }
-        mtp.recordVerificationStrategy(rectangular: useRectangular)
+        if verifyFork == nil { mtp.recordVerificationStrategy(rectangular: useRectangular) }
 
         if !useRectangular {
             let serialColumns: [MLXArray] =
@@ -446,7 +448,7 @@ extension EngineLoopV2 {
                 // (device-side slice) or rolls the transaction back — no
                 // repair forward on either path.
                 let evaluations = rows.map { row -> CBv2RecurrentStateEvaluation in
-                    guard let state = recurrentStates[row.rec.id] else {
+                    guard let state = verifyFork ?? recurrentStates[row.rec.id] else {
                         preconditionFailure(
                             "CBv2 recurrent MTP state missing for \(row.rec.id)")
                     }
@@ -455,10 +457,11 @@ extension EngineLoopV2 {
                             "CBv2 recurrent MTP bind failed for \(row.rec.id): \(error)")
                     }
                 }
-                let positionIds = CBv2PositionState.decodePositionIds(
-                    states: rows.map(\.rec.request.positionState),
-                    cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
-                    length: tokens.dim(1))
+                let positionIds = CBv2MTPDeviceWindow.current?.positions
+                    ?? CBv2PositionState.decodePositionIds(
+                        states: rows.map(\.rec.request.positionState),
+                        cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
+                        length: tokens.dim(1))
                 let verifyDrafts: CBv2MTPVerificationDraftTokens.Value?
                 if certified != nil, tokens.dim(0) == 1 {
                     if let db = draftBlock, db.ndim == 2, db.dim(0) == 1, db.dim(1) > 0,

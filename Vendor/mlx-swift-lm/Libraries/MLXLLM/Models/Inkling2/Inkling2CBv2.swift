@@ -104,7 +104,8 @@ enum Inkling2EarlySubmit {
     }
     private static let d74Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
-    static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? (d74Enabled ? 6 : 4))
+    private static let requestedStride = env("DARKBLOOM_INKLING2_LAYER_SUBMIT")
+    static let verifyStride = max(0, requestedStride ?? (d74Enabled ? 6 : 4))
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
     static let firstFlush: Int? = {
@@ -117,6 +118,12 @@ enum Inkling2EarlySubmit {
         let s: Int
         if let o = strideOverride { s = max(0, o) }
         else if prefill { guard length > 16 else { return nil }; s = prefillStride }
+        // The parent target and speculative draft are already in flight. The
+        // child has its own submission containing the acceptance result, hidden
+        // states, all captured stacks and the final write fences. Keep that DAG
+        // together without changing the command buffer limits or serial path.
+        else if rowExact, length == 3, requestedStride == nil,
+            CBv2MTPDeviceWindow.current != nil { return nil }
         else if rowExact { s = length >= 2 ? verifyStride : serialStride }
         else { return nil }
         return s > 0 ? (prefill ? s : (firstFlush ?? s), s) : nil
@@ -177,7 +184,10 @@ final class Inkling2EngineStepState: Inkling2StepState {
         precondition(
             recurrentState.count == rowOffsets.count,
             "Inkling2 CBv2 recurrent rows \(recurrentState.count) != batch \(rowOffsets.count)")
-        if let positionIds, positionIds.ndim == 2 {
+        if let chain = CBv2MTPDeviceWindow.current {
+            hasCustomPositionIds = false
+            positions = chain.positions
+        } else if let positionIds, positionIds.ndim == 2 {
             hasCustomPositionIds = true
             positions = positionIds.dtype == .int32 ? positionIds : positionIds.asType(.int32)
         } else if rowOffsets.count == 1 {

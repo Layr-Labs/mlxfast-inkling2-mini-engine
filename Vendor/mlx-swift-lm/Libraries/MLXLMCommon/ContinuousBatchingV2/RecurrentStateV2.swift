@@ -408,6 +408,15 @@ public final class CBv2RecurrentRequestState {
         self.layout = CBv2RecurrentLayerLayout(spec: spec)
     }
 
+    // The layout is immutable. Its identity also proves that the fork's
+    // dense capture uses exactly the parent's slot order on transfer.
+    private init(forking parent: CBv2RecurrentRequestState, states: [CBv2RecurrentLayerState]) {
+        spec = parent.spec
+        byteCount = parent.byteCount
+        layout = parent.layout
+        committed = states
+    }
+
     public init(
         spec: CBv2RecurrentStateSpec,
         adoptedCommitted layers: [Int: CBv2RecurrentLayerState]
@@ -487,6 +496,43 @@ public final class CBv2RecurrentRequestState {
             }
         }
         return snapshot
+    }
+
+    /// Choose one position of the *uncommitted* capture without opening a second
+    /// binding on the live owner. The fork owns its own pending generation.
+    func forkVerify(column: MLXArray) -> (state: CBv2RecurrentRequestState, parent: UInt64)? {
+        guard !isReleased, !bindingOpen, pending.count == 1,
+            let capture = pending.first, capture.capturedPositions == 3,
+            capture.prefixReplay == nil, column.shape == [1], column.dtype == .int32,
+            let states = CBv2MTPDeviceWindow.selectedStates(capture.layers, column: column)
+        else { return nil }
+        let fork = CBv2RecurrentRequestState(forking: self, states: states)
+        return (fork, capture.id)
+    }
+
+    /// Publish only references to already evaluated stacks, after N committed.
+    /// The original owner's rollback and release rules remain unchanged.
+    func adoptVerify(
+        from fork: CBv2RecurrentRequestState, parent: UInt64, column: Int
+    ) throws -> CBv2RecurrentStateEvaluation? {
+        // A rollback also leaves pending empty. Require the precise committed
+        // capture and slice, including column 2 for a one-token sibling win.
+        guard pending.isEmpty, !bindingOpen, !isReleased,
+            committedTransitionAliasesCommitted, committedTransitionGeneration == parent,
+            (0 ..< 3).contains(column), committedSliceRange == (column ..< (column + 1)),
+            !fork.isReleased, !fork.bindingOpen, fork.pending.count == 1,
+            let capture = fork.pending.first, capture.capturedPositions == 3,
+            fork.layout === layout, capture.prefixReplay == nil,
+            capture.layers.count == layout.count,
+            capture.layers.allSatisfy({ $0.conv != nil && $0.ssm != nil })
+        else { return nil }
+        // The private forward already staged and validated all three positions
+        // and submitted every root. Transfer its dense array by reference. The
+        // live transaction still receives its own generation and commit handle.
+        let evaluation = try bind()
+        try evaluation.installEvaluatedCapture(capture.layers, positions: 3)
+        fork.pending.removeLast()
+        return evaluation
     }
 
     /// Bind the latest visible generation for a target forward. A chained
@@ -721,6 +767,19 @@ public final class CBv2RecurrentStateEvaluation {
 
     deinit {
         if !evaluated { owner.abandonBinding() }
+    }
+
+    /// Only for a fresh binding on the matching owner of an evaluated fork.
+    /// Normal capture staging has already checked the shape of each stack.
+    fileprivate func installEvaluatedCapture(
+        _ layers: [CBv2RecurrentLayerState], positions: Int
+    ) throws {
+        precondition(!evaluated && stagedCount == 0 && stagedPrefixReplayCount == 0)
+        precondition(layers.count == layout.count && positions == 3)
+        try owner.evaluate(
+            generation: generation, layers: layers, capturedPositions: positions, prefixReplay: nil)
+        stagedCapturedPositions = positions
+        evaluated = true
     }
 
     public func inputState(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
