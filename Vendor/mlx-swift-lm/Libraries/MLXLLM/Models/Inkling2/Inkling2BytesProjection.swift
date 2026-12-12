@@ -1378,8 +1378,7 @@ if constexpr (NR == 2) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
-const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
+const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? PAIRED_R : x0_shape[0];
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
 const int gtile = int(threadgroup_position_in_grid.x);
@@ -1392,60 +1391,87 @@ for (; seg < NSEG - 1; seg++) {
 const int nseg = sizes[seg], first0 = tile * 16, nb0 = min(first0, nseg - 8);
 const uint d1 = uint(((first0 + 8 < nseg) ? min(first0 + 8, nseg - 8) : nb0) - nb0);
 const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
-const uint sh = (fm & 1u) ? 16u : 0u;
-const uint sub = fn >> 1, xoff = (fm >> 1) * 8u;
+const uint sub = fn >> 1;
 const uint wrow0 = uint(col + nb0) + fm;
 const int srcId = sources[seg];
 const device T* xsel = FLAT_PAIRS ? x0 + size_t(srcId) * 4u * uint(K)
     : (srcId == 0 ? x0 : srcId == 1 ? x1 : x2);
-const device T* xP = xsel + min(sub, uint(lr - 1)) * uint(K) + xoff + uint(ks) * 32u;
-const uint baseLane = lane & ~9u;
-const uint src01 = uint(bytes_shuf_lane(baseLane, min(int(fn), lr - 1)))
-    | (uint(bytes_shuf_lane(baseLane, min(int(fn + 1u), lr - 1))) << 16);
-const uint xo0 = uint(min(int(fn), lr - 1) * K), xo1 = uint(min(int(fn + 1u), lr - 1) * K);
-const device T* xp0 = xsel + xo0 + xoff + uint(ks) * 32u;
-const uint xDelta = xo1 - xo0;
-const device uint4* pairInput = (const device uint4*)(xsel + (PAIRED_X && fn != 0u ? 2u * K : 0u))
-    + uint(ks) * 8u + fm;
 uint em = escMask[gtile * SK + ks];
 threadgroup float buf[SK * 128];
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-if (ks < NSB) {
-    const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
-    uint4 wA = ((const device uint4*)tp)[lane];
-    uint2 wB = ((const device uint2*)(tp + 128u))[lane];
-    #pragma clang loop unroll(disable)
-    for (int s = ks; s < NSB; s += SK) {
-        uint4 nA = uint4(0u); uint2 nB = uint2(0u);
-        if (s + SK < NSB) {
-            tp += SK * 192u;
-            nA = ((const device uint4*)tp)[lane];
-            nB = ((const device uint2*)(tp + 128u))[lane];
-        }
-        bfloat4 ub, vb;
-        if constexpr (PAIRED_X) {
+if constexpr (PAIRED_X && PROLOGUE_OPT) {
+    // Skip dead volatile liveRows[0] load before K-loop when PAIRED_X is active.
+    const device uint4* pairInput = (const device uint4*)(xsel + (fn != 0u ? 2u * K : 0u))
+        + uint(ks) * 8u + fm;
+    if (ks < NSB) {
+        const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
+        uint4 wA = ((const device uint4*)tp)[lane];
+        uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+            uint4 nA = uint4(0u); uint2 nB = uint2(0u);
+            if (s + SK < NSB) {
+                tp += SK * 192u;
+                nA = ((const device uint4*)tp)[lane];
+                nB = ((const device uint2*)(tp + 128u))[lane];
+            }
             const uint4 xy = *pairInput; pairInput += SK * 8u;
-            ub = as_type<bfloat4>(ushort4(xy));
-            vb = as_type<bfloat4>(ushort4(xy >> 16u));
-        } else if constexpr (SHUF) {
-            const uint4 xw = *((const device uint4*)xP); xP += SK * 32u;
-            const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
-            ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01)), simd_shuffle(mr.y, ushort(src01))));
-            vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01 >> 16)), simd_shuffle(mr.y, ushort(src01 >> 16))));
-        } else {
-            ub = as_type<bfloat4>(ushort4((*((const device uint4*)xp0)) >> sh));
-            vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta))) >> sh));
-            xp0 += SK * 32u;
+            const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
+            const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
+            bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            wA = nA; wB = nB; em >>= 1;
         }
-        bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
-        wA = nA; wB = nB; em >>= 1;
+    }
+} else {
+    const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
+    const uint sh = (fm & 1u) ? 16u : 0u;
+    const uint xoff = (fm >> 1) * 8u;
+    const device T* xP = xsel + min(sub, uint(lr - 1)) * uint(K) + xoff + uint(ks) * 32u;
+    const uint baseLane = lane & ~9u;
+    const uint src01 = uint(bytes_shuf_lane(baseLane, min(int(fn), lr - 1)))
+        | (uint(bytes_shuf_lane(baseLane, min(int(fn + 1u), lr - 1))) << 16);
+    const uint xo0 = uint(min(int(fn), lr - 1) * K), xo1 = uint(min(int(fn + 1u), lr - 1) * K);
+    const device T* xp0 = xsel + xo0 + xoff + uint(ks) * 32u;
+    const uint xDelta = xo1 - xo0;
+    const device uint4* pairInput = (const device uint4*)(xsel + (PAIRED_X && fn != 0u ? 2u * K : 0u))
+        + uint(ks) * 8u + fm;
+    if (ks < NSB) {
+        const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
+        uint4 wA = ((const device uint4*)tp)[lane];
+        uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+            uint4 nA = uint4(0u); uint2 nB = uint2(0u);
+            if (s + SK < NSB) {
+                tp += SK * 192u;
+                nA = ((const device uint4*)tp)[lane];
+                nB = ((const device uint2*)(tp + 128u))[lane];
+            }
+            bfloat4 ub, vb;
+            if constexpr (PAIRED_X) {
+                const uint4 xy = *pairInput; pairInput += SK * 8u;
+                ub = as_type<bfloat4>(ushort4(xy));
+                vb = as_type<bfloat4>(ushort4(xy >> 16u));
+            } else if constexpr (SHUF) {
+                const uint4 xw = *((const device uint4*)xP); xP += SK * 32u;
+                const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01)), simd_shuffle(mr.y, ushort(src01))));
+                vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01 >> 16)), simd_shuffle(mr.y, ushort(src01 >> 16))));
+            } else {
+                ub = as_type<bfloat4>(ushort4((*((const device uint4*)xp0)) >> sh));
+                vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta))) >> sh));
+                xp0 += SK * 32u;
+            }
+            bytes_pre_mma_2x(a0, a1, wA, wB, (em & 1u) != 0u, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
+            wA = nA; wB = nB; em >>= 1;
+        }
     }
 }
 threadgroup float* mine = buf + ks * 128;
 simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int countE = min(PAIRED_X ? 3 : int(x0_shape[0]), max(1, liveRows[0]));
+const int countE = min(PAIRED_X ? PAIRED_R : int(x0_shape[0]), max(1, liveRows[0]));
 int tileE = int(threadgroup_position_in_grid.x), segE = 0, colE = 0;
 for (; segE < NSEG - 1; segE++) {
     const int tiles = (sizes[segE] + 15) / 16;
@@ -1903,13 +1929,22 @@ constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
 const int ks = int(simdgroup_index_in_threadgroup), count = PREPACKED ? prod_shape[0] : att_shape[0];
-const int lr = min(count, max(1, liveRows[0]));
 const int gtile = int(threadgroup_position_in_grid.x);
 const int first0 = gtile * 16;
 const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
 const uint sub = fn >> 1;
 const uint wrow0 = uint(first0) + fm;
 uint em = escMask[gtile * SK + ks];
+const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
+uint4 wA = uint4(0u); uint2 wB = uint2(0u);
+if constexpr (PREPACKED && PROLOGUE_OPT) {
+    // Issue first weight tile before liveRows[0] / OHOIST loads so all 8 SGs stream weights immediately.
+    if (ks < NSB) {
+        wA = ((const device uint4*)tp)[lane];
+        wB = ((const device uint2*)(tp + 128u))[lane];
+    }
+}
+const int lr = min(count, max(1, liveRows[0]));
 threadgroup float buf[SK * 128];
 // OHOIST: the epilogue's conv weights, residual and conv-state reads, issued before the K loop.
 float4 oh_c4 = float4(0.0f);
@@ -1936,9 +1971,10 @@ if constexpr (PAREPI && OHOIST) {
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 if (ks < NSB) {
-    const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
-    uint4 wA = ((const device uint4*)tp)[lane];
-    uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+    if constexpr (!(PREPACKED && PROLOGUE_OPT)) {
+        wA = ((const device uint4*)tp)[lane];
+        wB = ((const device uint2*)(tp + 128u))[lane];
+    }
     if constexpr (PREPACKED) {
         const device uint4* pairAtt = (const device uint4*)(att + (fn != 0u ? 2u * uint(K) : 0u))
             + uint(ks) * 8u + fm;
@@ -2268,6 +2304,15 @@ public enum Inkling2BytesProjection {
     private static let flatProjectionPairs =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FLAT_PROJECTION_PAIRS"] != "0"
     private static let pairInputs = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROJECTION_PAIRS"] != "0"
+
+    /// `DARKBLOOM_INKLING2_BYTES_PROLOGUE_OPT=0` disables 0-ULP prologue optimization in
+    /// `segmentedPreKernel` (skip dead volatile `liveRows` load when `PAIRED_X`) and
+    /// `oProjPostAttnConvPreKernel` (issue initial `wA/wB` loads before `OHOIST` when `PREPACKED`).
+    static let bytesPrologueOptEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BYTES_PROLOGUE_OPT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     /// `DARKBLOOM_INKLING2_SEG_PRE=0` disables tile-interleaved Pre-Add NR=2/PF=1 `segmentedPreKernel`.
     static let segPreEnabled: Bool = {
@@ -2744,6 +2789,7 @@ public enum Inkling2BytesProjection {
             ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
             ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
             ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs),
+            ("PAIRED_R", rows), ("PROLOGUE_OPT", bytesPrologueOptEnabled),
         ]
         for i in 0 ..< 8 {
             template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -2756,12 +2802,23 @@ public enum Inkling2BytesProjection {
     }
 
     final class PairedProjectionPlan: @unchecked Sendable {
-        private struct Binding {
+        private final class Binding: @unchecked Sendable {
             let ids: [UInt]
             let entry: BankEntry
+            let bank: Inkling2BytesRows
             let tile: MLXArray
             let bankInputs: [MLXArray]
             let launch, launchWithTouch: MLXFast.MLXFastKernel.Launch
+            var launch4, launch4WithTouch: MLXFast.MLXFastKernel.Launch?
+
+            init(
+                ids: [UInt], entry: BankEntry, bank: Inkling2BytesRows, tile: MLXArray,
+                bankInputs: [MLXArray], launch: MLXFast.MLXFastKernel.Launch,
+                launchWithTouch: MLXFast.MLXFastKernel.Launch
+            ) {
+                self.ids = ids; self.entry = entry; self.bank = bank; self.tile = tile
+                self.bankInputs = bankInputs; self.launch = launch; self.launchWithTouch = launchWithTouch
+            }
 
             func matches(_ segments: [Inkling2Kernels.Segment]) -> Bool {
                 for i in 0 ..< ids.count {
@@ -2787,43 +2844,66 @@ public enum Inkling2BytesProjection {
             self.planes = planes
         }
 
-        func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
-            guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
+        private func ensureBindingLocked() -> Binding? {
+            if let binding, binding.matches(spec.segments) { return binding }
+            binding = nil
+            for i in spec.segments.indices {
+                let weight = spec.segments[i].weight
+                guard weight.dtype == spec.weightType, weight.ndim == 2,
+                    weight.dim(0) == spec.sizes[i], weight.dim(1) == spec.k
+                else { return nil }
+            }
+            guard let entry = bankEntry(spec.segments.map(\.weight), preSizes: spec.sizes),
+                let ids = weightIdentities(entry.snapshots), let bank = entry.bank,
+                bank.preTileSK == spec.sk, bank.preTileSizes == spec.sizes,
+                let tile = bank.packedPreTile, let mask = bank.preEscMask
+            else { return nil }
+            func prepare(rows: Int, touch: Bool) -> MLXFast.MLXFastKernel.Launch {
+                preparePreProduct(
+                    segments: spec.segments, sizes: spec.sizes, k: spec.k, sk: spec.sk,
+                    rows: rows, total: spec.total, bank: bank, outType: .bfloat16,
+                    shuf: true, paired: true, flatPairs: true, touch: touch)
+            }
+            let result = Binding(
+                ids: ids, entry: entry, bank: bank, tile: tile,
+                bankInputs: [tile, bank.escapes, bank.rowOffsets, mask],
+                launch: prepare(rows: 3, touch: false), launchWithTouch: prepare(rows: 3, touch: true))
+            binding = result
+            return result
+        }
+
+        func isReady() -> Bool {
+            guard projectionPairsEnabled else { return false }
+            return lock.withLock { ensureBindingLocked() != nil }
+        }
+
+        func product(_ pairs: MLXArray, rows: Int = 3, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
+            guard projectionPairsEnabled, (rows == 3 || rows == 4),
+                pairs.dtype == .bfloat16, pairs.ndim == 3,
                 pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
             else { return nil }
-            let bound: Binding? = lock.withLock {
-                if let binding, binding.matches(spec.segments) { return binding }
-                binding = nil
-                for i in spec.segments.indices {
-                    let weight = spec.segments[i].weight
-                    guard weight.dtype == spec.weightType, weight.ndim == 2,
-                        weight.dim(0) == spec.sizes[i], weight.dim(1) == spec.k
-                    else { return nil }
-                }
-                guard let entry = bankEntry(spec.segments.map(\.weight), preSizes: spec.sizes),
-                    let ids = weightIdentities(entry.snapshots), let bank = entry.bank,
-                    bank.preTileSK == spec.sk, bank.preTileSizes == spec.sizes,
-                    let tile = bank.packedPreTile, let mask = bank.preEscMask
-                else { return nil }
-                func prepare(touch: Bool) -> MLXFast.MLXFastKernel.Launch {
-                    preparePreProduct(
+            let boundAndLaunches: (Binding, MLXFast.MLXFastKernel.Launch, MLXFast.MLXFastKernel.Launch)? = lock.withLock {
+                guard let b = ensureBindingLocked() else { return nil }
+                if rows == 3 { return (b, b.launch, b.launchWithTouch) }
+                if b.launch4 == nil {
+                    b.launch4 = preparePreProduct(
                         segments: spec.segments, sizes: spec.sizes, k: spec.k, sk: spec.sk,
-                        rows: 3, total: spec.total, bank: bank, outType: .bfloat16,
-                        shuf: true, paired: true, flatPairs: true, touch: touch)
+                        rows: 4, total: spec.total, bank: b.bank, outType: .bfloat16,
+                        shuf: true, paired: true, flatPairs: true, touch: false)
+                    b.launch4WithTouch = preparePreProduct(
+                        segments: spec.segments, sizes: spec.sizes, k: spec.k, sk: spec.sk,
+                        rows: 4, total: spec.total, bank: b.bank, outType: .bfloat16,
+                        shuf: true, paired: true, flatPairs: true, touch: true)
                 }
-                let result = Binding(
-                    ids: ids, entry: entry, tile: tile, bankInputs: [tile, bank.escapes, bank.rowOffsets, mask],
-                    launch: prepare(touch: false), launchWithTouch: prepare(touch: true))
-                binding = result
-                return result
+                return (b, b.launch4!, b.launch4WithTouch!)
             }
-            guard let bound else { return nil }
+            guard let (bound, launchPlain, launchTouch) = boundAndLaunches else { return nil }
             var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
             if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
                 args.append(dep)
-                return bound.launchWithTouch(args)[0]
+                return launchTouch(args)[0]
             }
-            return bound.launch(args)[0]
+            return launchPlain(args)[0]
         }
     }
 
@@ -2895,13 +2975,14 @@ public enum Inkling2BytesProjection {
             bank.preTileSK == sk, bank.preTileSizes == sizes,
             let preTile = bank.packedPreTile, let escMask = bank.preEscMask
         {
-            let paired = rows == 3 && projectionPairs?.shape == [inputs.count, 4, k]
+            let paired = (rows == 3 || rows == 4) && projectionPairs?.shape == [inputs.count, 4, k]
                 && projectionPairs?.dtype == .bfloat16
             let hasTouch = slcDep != nil
             let key = LaunchKey(
                 kind: hasTouch ? 17 : 7, k: k, rows: rows, total: total, base: bank.base, sk: sk,
                 sizesHash: sizesHash, sourcesHash: sourcesHash,
-                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12))
+                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0)
+                    + (bytesPrologueOptEnabled ? 64 : 0) + (segments.count << 12))
             let launch = launches.launch(key) {
                 preparePreProduct(
                     segments: segments, sizes: sizes, k: k, sk: sk, rows: rows, total: total,
@@ -3094,6 +3175,7 @@ public enum Inkling2BytesProjection {
                 | (parRows ? 1 << 23 : 0)
                 | (prepacked ? 1 << 24 : 0)
                 | (oProjEpilogueHoist ? 1 << 25 : 0)
+                | (bytesPrologueOptEnabled ? 1 << 26 : 0)
             let key = LaunchKey(
                 kind: hasTouch ? 18 : 11, k: k, rows: rows, total: n, base: bank.base, sk: sk,
                 sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -3109,6 +3191,7 @@ public enum Inkling2BytesProjection {
                         ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
                         ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
                         ("PREPACKED", prepacked), ("OHOIST", oProjEpilogueHoist),
+                        ("PROLOGUE_OPT", bytesPrologueOptEnabled),
                     ],
                     grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                     outputShapes: [[rows, n], [outStateRows, 3, n]],
