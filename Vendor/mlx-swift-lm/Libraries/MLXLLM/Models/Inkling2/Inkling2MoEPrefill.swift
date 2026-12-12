@@ -2597,12 +2597,14 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let bitrev: Bool
         let gateUpTraversal: GateUpTraversal?
         let downTraversal: GateUpTraversal?
+        let twinMode: Int
 
         init(
             format: Inkling2ExpertFormat, experts: Int, outputs: Int, inputs: Int,
             isW13: Bool, chunks: MLXArray, allFit: Bool,
             rankLut: MLXArray? = nil, directRank: Bool = false, bitrev: Bool = false,
-            gateUpTraversal: GateUpTraversal? = nil, downTraversal: GateUpTraversal? = nil
+            gateUpTraversal: GateUpTraversal? = nil, downTraversal: GateUpTraversal? = nil,
+            twinMode: Int = 0
         ) {
             self.format = format
             self.experts = experts
@@ -2616,6 +2618,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             self.bitrev = bitrev
             self.gateUpTraversal = gateUpTraversal
             self.downTraversal = downTraversal
+            self.twinMode = twinMode
         }
     }
 
@@ -2648,6 +2651,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             guard let qUp = mlp.experts.gateUp as? Inkling2QuantizedExpertBank,
                 let qDn = mlp.experts.down as? Inkling2QuantizedExpertBank,
                 let bUp = Bank(qUp), let bDn = Bank(qDn),
+                bUp.stored(dtype: .bfloat16), bDn.stored(dtype: .bfloat16),
                 let pUp = warmRegNaxBank(qUp, isW13: true),
                 let pDn = warmRegNaxBank(qDn, isW13: false)
             else { continue }
@@ -2742,6 +2746,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         if let s = sampleMX {
             warmDownTraversal(s, variants: mxVariants, traversal: GateUpTraversal.fromEnv(Inkling2PrefillOpt.preDnColBandMX) ?? mxDnSel)
         }
+        prepareTwinProjection(model)
         Memory.clearCache()
         ensureWiredResidency()
     }
@@ -2797,6 +2802,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let mlp = layer.mlp
                 guard let q = mlp.experts.gateUp as? Inkling2QuantizedExpertBank, q.format == .nvfp4,
                     let bank = Bank(q), bank.inputs == 2304, bank.outputs == 2304, bank.experts == 128,
+                    bank.stored(dtype: .bfloat16),
                     mlp.router.topK == 8, gatherRegBK(for: bank) == 16,
                     let pack = regNaxLookup(q.weight), pack.isW13, pack.gateUpTraversal == nil,
                     mlp.gateSoftcap > 0, mlp.gateSoftcap.isFinite, mlp.upSoftcap > 0, mlp.upSoftcap.isFinite
@@ -2819,7 +2825,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
                     outputs: pack.outputs, inputs: pack.inputs, isW13: true, chunks: pack.chunks,
                     allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
-                    bitrev: pack.bitrev, gateUpTraversal: selected)
+                    bitrev: pack.bitrev, gateUpTraversal: selected, twinMode: pack.twinMode)
                 regNaxLock.withLock {
                     let id = ObjectIdentifier(q.weight)
                     if let entry = regNaxBanks[id], entry.0 === q.weight, entry.1 === pack {
@@ -2912,6 +2918,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let mlp = layer.mlp
                 guard let q = mlp.experts.down as? Inkling2QuantizedExpertBank,
                     let bank = Bank(q), bank.inputs == 1152, bank.outputs == 2304, bank.experts == 128,
+                    bank.stored(dtype: .bfloat16),
                     mlp.router.topK == 8, let pack = regNaxLookup(q.weight), !pack.isW13
                 else { continue }
                 let caps = constants.caps(mlp.gateSoftcap, mlp.upSoftcap)
@@ -2999,6 +3006,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             for layer in model.model.layers {
                 guard let q = layer.mlp.experts.down as? Inkling2QuantizedExpertBank,
                     let bank = Bank(q), bank.inputs == 1152, bank.outputs == 2304, bank.experts == 128,
+                    bank.stored(dtype: .bfloat16),
                     layer.mlp.router.topK == 8, let pack = regNaxLookup(q.weight), !pack.isW13
                 else { continue }
                 let sel = (q.format == .nvfp4) ? nvSel : ((q.format == .mxfp8) ? mxSel : nil)
@@ -3006,7 +3014,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let tuned = RegNaxBank(format: pack.format, experts: pack.experts,
                     outputs: pack.outputs, inputs: pack.inputs, isW13: false, chunks: pack.chunks,
                     allFit: pack.allFit, rankLut: pack.rankLut, directRank: pack.directRank,
-                    bitrev: pack.bitrev, gateUpTraversal: pack.gateUpTraversal, downTraversal: sel)
+                    bitrev: pack.bitrev, gateUpTraversal: pack.gateUpTraversal, downTraversal: sel,
+                    twinMode: pack.twinMode)
                 regNaxLock.withLock {
                     let id = ObjectIdentifier(q.weight)
                     if let entry = regNaxBanks[id], entry.0 === q.weight, entry.1 === pack {
@@ -3016,6 +3025,335 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             }
             return (nvSel, mxSel)
         }
+    }
+
+    // Build an alternative prefill layout from the same NAX words and native
+    // scale bytes. It replaces the existing prefill allocation only after a
+    // complete checkpoint comparison and per-layer synthetic forward tests.
+    private static func makeTwin(
+        _ bank: Bank, pack: RegNaxBank, mode: Int
+    ) -> RegNaxBank? {
+        guard mode == 1 || mode == 2, pack.twinMode == 0, pack.bitrev,
+            bank.format == .nvfp4, pack.format == .nvfp4, pack.rankLut == nil,
+            bank.inputs == pack.inputs, bank.outputs == pack.outputs,
+            bank.experts == pack.experts, let scales = bank.scales,
+            pack.chunks.dtype == .uint32,
+            pack.chunks.shape == [bank.experts, bank.outputs / 32, bank.inputs / 384, 416 * 4]
+        else { return nil }
+        let width = 16, k = bank.inputs, n = bank.outputs
+        let groups = k / width
+        let grid = (((groups + 3) / 4) * 128, n / 32, bank.experts)
+        let data = packStepsKernel(
+            [pack.chunks, scales],
+            template: [("PACKET_K", width), ("K", k), ("N", n), ("UP", pack.isW13)],
+            grid: grid, threadGroup: (128, 1, 1),
+            outputShapes: [[bank.experts, n / 32, groups, 72 * (width / 16)]],
+            outputDTypes: [.uint32])[0]
+        let errors = verifyStepsKernel(
+            [bank.weight, scales, data],
+            template: [("PACKET_K", width), ("K", k), ("N", n), ("UP", pack.isW13)],
+            grid: grid, threadGroup: (128, 1, 1),
+            outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+        eval(data, errors)
+        guard errors.item(UInt32.self) == 0 else { return nil }
+        return RegNaxBank(
+            format: pack.format, experts: pack.experts, outputs: n, inputs: k,
+            isW13: pack.isW13, chunks: data, allFit: pack.allFit,
+            bitrev: true, gateUpTraversal: pack.gateUpTraversal,
+            downTraversal: pack.downTraversal, twinMode: mode)
+    }
+
+    private struct StepSample {
+        let tiles, order, inverse, indices, weights, x, middle: MLXArray
+        let rows, pairs, maximumTiles: Int
+    }
+
+    // One group of eight distinct experts per count. The last group crosses a
+    // second 64-row boundary. Other samples distribute legal routes randomly.
+    private static func stepSample(
+        counts: [Int] = [], rows: Int = 0, skew: Bool = false, seed: UInt64
+    ) -> StepSample {
+        var ids = [UInt32]()
+        if !counts.isEmpty {
+            for (g, n) in counts.enumerated() {
+                for _ in 0 ..< n {
+                    for j in 0 ..< 8 { ids.append(UInt32(g * 8 + 7 - j)) }
+                }
+            }
+        } else {
+            var state = UInt32(truncatingIfNeeded: seed)
+            for _ in 0 ..< rows {
+                var selected = Set<UInt32>()
+                while selected.count < 8 {
+                    state = state &* 1664525 &+ 1013904223
+                    let hot = skew && (state & 65536) != 0
+                    let expert = state >> (hot ? 27 : 25)
+                    if selected.insert(expert).inserted { ids.append(expert) }
+                }
+            }
+        }
+        let p = ids.count, r = p / 8, maxTiles = p / 32 + min(128, p)
+        let idx = MLXArray(ids)
+        let plan = runPlan(flatIndices: idx, rows: r, pairs: p, experts: 128, topK: 8,
+            bm: 64, adaptMode: regNaxAdaptMode, maximumTiles: maxTiles, routerHist: nil)
+        let x = MLXRandom.normal([r, 2304], key: MLXRandom.key(seed)).asType(.bfloat16)
+        let y = MLXRandom.normal([p, 1152], key: MLXRandom.key(seed + 47)).asType(.bfloat16)
+        var values = [Float]()
+        values.reserveCapacity(p)
+        for i in 0 ..< p {
+            let code = (i * 13 + 7) % 31
+            values.append(Float(code + 1) / 128.0)
+        }
+        let weights = MLXArray(values)
+        eval([idx, x, y, weights] + plan)
+        return StepSample(tiles: plan[0], order: plan[1], inverse: plan[2], indices: idx,
+            weights: weights, x: x, middle: y, rows: r, pairs: p, maximumTiles: maxTiles)
+    }
+
+    private static func stepEqual(_ a: MLXArray, _ b: MLXArray) -> Bool {
+        guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16 else { return false }
+        let finite = all(isFinite(a))
+        let equal = all(a.view(dtype: .uint16) .== b.view(dtype: .uint16))
+        eval(finite, equal)
+        return finite.item(Bool.self) && equal.item(Bool.self)
+    }
+
+    private static func stepProject(
+        _ x: MLXArray, sample: StepSample, bank: Bank, pack: RegNaxBank,
+        table: Bool, caps: MLXArray
+    ) -> MLXArray {
+        runRegNaxOne(
+            x, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack, topK: 8,
+            pairs: sample.pairs, maxTiles: sample.maximumTiles, up: pack.isW13, table: table,
+            gatherBK: 16, useACT: true, caps: caps)
+    }
+
+    // Admit a mode only for a repeatable gain on both distributions. Keep
+    // earlier launch choices intact and exclude packing and compilation times.
+    private static func stepRatio(
+        _ samples: [StepSample], bank: Bank, old: RegNaxBank, new: RegNaxBank, caps: MLXArray
+    ) -> Double? {
+        var worst = 0.0
+        for s in samples {
+            func project(_ pack: RegNaxBank) -> MLXArray {
+                stepProject(pack.isW13 ? s.x : s.middle, sample: s, bank: bank,
+                    pack: pack, table: pack.isW13, caps: caps)
+            }
+            let a = project(old), b = project(new)
+            eval(a, b)
+            guard stepEqual(a, b) else { return nil }
+            func elapsed(_ pack: RegNaxBank) -> Double {
+                let out = project(pack)
+                let start = DispatchTime.now().uptimeNanoseconds
+                eval(out)
+                return Double(DispatchTime.now().uptimeNanoseconds - start)
+            }
+            var ratios = [Double]()
+            var losses = 0
+            for i in 0 ..< 4 {
+                let first = i.isMultiple(of: 2)
+                let t0 = elapsed(first ? old : new)
+                let t1 = elapsed(first ? new : old)
+                guard t0 > 0, t1 > 0 else { return nil }
+                let ratio = first ? t1 / t0 : t0 / t1
+                if ratio >= 1 { losses += 1 }
+                if losses > 1 { return nil }
+                ratios.append(ratio)
+            }
+            ratios.sort()
+            let median = (ratios[1] + ratios[2]) * 0.5
+            guard median <= 0.980 else { return nil }
+            worst = max(worst, median)
+        }
+        return worst
+    }
+
+    private static func verifyStepPair(
+        _ samples: [StepSample], up: Bank, down: Bank, old: (RegNaxBank, RegNaxBank),
+        new: (RegNaxBank, RegNaxBank), caps: MLXArray, factors: MLXArray
+    ) -> Bool {
+        for s in samples {
+            func project(_ pair: (RegNaxBank, RegNaxBank)) -> [MLXArray] {
+                let table = s.pairs >= 1024
+                let h = stepProject(s.x, sample: s, bank: up, pack: pair.0,
+                    table: table, caps: table ? factors : caps)
+                let y = stepProject(h, sample: s, bank: down, pack: pair.1, table: false, caps: caps)
+                let combined = combineKernel(
+                    [y, s.indices, s.inverse, s.weights],
+                    template: [("T", DType.bfloat16), ("N", down.outputs), ("TOPK", 8), ("SORTED_ASC", false)],
+                    grid: (288, s.rows, 1), threadGroup: (288, 1, 1),
+                    outputShapes: [[s.rows, down.outputs]], outputDTypes: [.bfloat16])[0]
+                // Small gate/up outputs have extra storage beyond the live rows.
+                return [s.pairs < 32 ? h[0 ..< s.pairs] : h, y, combined]
+            }
+            let a = project(old), b = project(new)
+            eval(a + b)
+            for i in a.indices where !stepEqual(a[i], b[i]) { return false }
+        }
+        return true
+    }
+
+    // Alternate physically distinct layer banks between observations. Time one
+    // activation -> down dependency at a time, after the numerical comparisons.
+    // All inputs and routing plans are generated during model preparation.
+    private struct TwinTrial {
+        let up, down: Bank
+        let old, trial: (RegNaxBank, RegNaxBank)
+        let caps, factors: MLXArray
+    }
+
+    private static func confirmTwinPairs(
+        _ first: TwinTrial, _ second: TwinTrial, samples: [StepSample]
+    ) {
+        guard samples.count == 2, samples.allSatisfy({ $0.pairs >= 1024 }),
+            first.up.weight !== second.up.weight, first.down.weight !== second.down.weight
+        else { return }
+        let layers = [first, second]
+        var ratios = Array(repeating: [[Double](), [Double]()], count: 2)
+        var losses = [0, 0]
+        func elapsed(_ layer: TwinTrial, _ s: StepSample, candidate: Bool) -> Double {
+            let pair = candidate ? layer.trial : layer.old
+            let h = stepProject(s.x, sample: s, bank: layer.up, pack: pair.0,
+                table: true, caps: layer.factors)
+            let y = stepProject(h, sample: s, bank: layer.down, pack: pair.1,
+                table: false, caps: layer.caps)
+            let start = DispatchTime.now().uptimeNanoseconds
+            eval(y)
+            return Double(DispatchTime.now().uptimeNanoseconds - start)
+        }
+        for round in 0 ..< 4 {
+            for slot in 0 ..< 2 {
+                let i = (round + slot) % 2
+                let s = samples[i]
+                let trialFirst = !round.isMultiple(of: 2)
+                let a0 = elapsed(first, s, candidate: trialFirst)
+                let b0 = elapsed(second, s, candidate: !trialFirst)
+                let a1 = elapsed(first, s, candidate: !trialFirst)
+                let b1 = elapsed(second, s, candidate: trialFirst)
+                guard a0 > 0, b0 > 0, a1 > 0, b1 > 0 else { return }
+                let a = trialFirst ? a0 / a1 : a1 / a0
+                let b = trialFirst ? b1 / b0 : b0 / b1
+                ratios[0][i].append(a)
+                ratios[1][i].append(b)
+                if a >= 1 { losses[0] += 1 }
+                if b >= 1 { losses[1] += 1 }
+                if losses[0] > 1 && losses[1] > 1 { return }
+            }
+        }
+        // Seven wins out of eight, and a 1.5% median time reduction on each
+        // distribution. Publish the two projections of a layer together.
+        for i in layers.indices where losses[i] <= 1 {
+            guard ratios[i].allSatisfy({ times in
+                let r = times.sorted()
+                return r.count == 4 && (r[1] + r[2]) * 0.5 <= 0.985
+            }) else { continue }
+            let layer = layers[i]
+            regNaxLock.withLock {
+                let u = ObjectIdentifier(layer.up.weight), d = ObjectIdentifier(layer.down.weight)
+                guard regNaxBanks[u]?.1 === layer.old.0, regNaxBanks[d]?.1 === layer.old.1 else { return }
+                regNaxBanks[u] = (layer.up.weight, layer.trial.0)
+                regNaxBanks[d] = (layer.down.weight, layer.trial.1)
+            }
+        }
+    }
+
+    private static func prepareTwinProjection(_ model: Inkling2Model) {
+        #if os(macOS)
+        guard #available(macOS 26.2, *), envFlag("DARKBLOOM_INKLING2_PREFILL_TWIN"),
+            regNaxActive, Device.defaultDevice().deviceType == .gpu, useActivationFactors,
+            regNaxAdaptMode == 3, Inkling2PrefillOpt.moePlanPar == 0,
+            (Inkling2PrefillOpt.moePrefillOpt & 40) == 0,
+            Inkling2PrefillOpt.nvNarrowMul,
+            regNaxUsesBitrev(format: .nvfp4, isW13: true),
+            regNaxUsesBitrev(format: .nvfp4, isW13: false)
+        else { return }
+        // Match the Metal architecture generation and family used for the NAX
+        // fragment layout. Use the same packed-numeric version path as the parent.
+        let gpu = GPU.deviceInfo()
+        let limit = Int(clamping: gpu.maxRecommendedWorkingSetSize)
+        let largestPacket = 128 * 72 * 144 * 72 * MemoryLayout<UInt32>.stride
+        guard gpu.architecture.hasSuffix("17s"), gpu.maxBufferSize >= largestPacket,
+            Memory.activeMemory + (3 << 30) < limit
+        else { return }
+        gateUpGridLock.withLock {
+            // Stop starting new layers after five seconds. Never abandon a
+            // dispatch, replace only complete pairs, and keep the original
+            // banks for any unmatched final trial.
+            let start = DispatchTime.now().uptimeNanoseconds
+            let rowsPerSlot = 128 / 8
+            let timed = [
+                stepSample(rows: 30 * rowsPerSlot, skew: true, seed: 251),
+                stepSample(rows: 34 * rowsPerSlot, seed: 503),
+            ]
+            let confirm = [
+                stepSample(rows: 33 * rowsPerSlot, skew: true, seed: 853),
+                stepSample(rows: 31 * rowsPerSlot, seed: 977),
+            ]
+            let checks = [
+                stepSample(counts: [1], seed: 139),
+                stepSample(counts: [1, 15, 16, 17, 33], seed: 149),
+                stepSample(counts: [1, 8, 15, 16, 17, 24, 31, 32, 33, 48, 49, 63, 64, 65, 67, 129],
+                    seed: 199),
+            ] + confirm
+            var pending: TwinTrial?
+            var modes = [Int: Int]()
+            func select(_ bank: Bank, _ pack: RegNaxBank, _ caps: MLXArray) -> RegNaxBank {
+                let traversal = pack.isW13 ? pack.gateUpTraversal : pack.downTraversal
+                let key = (pack.isW13 ? 16 : 0) + (pack.allFit ? 8 : 0) + (traversal?.rawValue ?? 7)
+                if let mode = modes[key] {
+                    guard mode > 0 else { return pack }
+                    return makeTwin(bank, pack: pack, mode: mode) ?? pack
+                }
+                var best = pack
+                var score = 1.0
+                guard let shared = makeTwin(bank, pack: pack, mode: 2) else { return pack }
+                let columns = RegNaxBank(
+                    format: shared.format, experts: shared.experts, outputs: shared.outputs,
+                    inputs: shared.inputs, isW13: shared.isW13, chunks: shared.chunks,
+                    allFit: shared.allFit, bitrev: true, gateUpTraversal: shared.gateUpTraversal,
+                    downTraversal: shared.downTraversal, twinMode: 1)
+                for trial in [shared, columns] {
+                    guard let ratio = stepRatio(timed, bank: bank, old: pack, new: trial, caps: caps),
+                        ratio < score
+                    else { continue }
+                    score = ratio
+                    best = trial
+                }
+                modes[key] = best.twinMode
+                return best
+            }
+            for layer in model.model.layers {
+                guard DispatchTime.now().uptimeNanoseconds - start < 5_000_000_000,
+                    Memory.activeMemory + (2 << 30) < limit
+                else { break }
+                let mlp = layer.mlp
+                guard mlp.router.topK == 8, mlp.gateSoftcap.isFinite, mlp.gateSoftcap > 0,
+                    mlp.upSoftcap.isFinite, mlp.upSoftcap > 0,
+                    let up = Bank(mlp.experts.gateUp), let dn = Bank(mlp.experts.down),
+                    up.stored(dtype: .bfloat16), dn.stored(dtype: .bfloat16),
+                    up.format == .nvfp4, dn.format == .nvfp4, up.inputs == 2304, dn.inputs == 1152,
+                    up.outputs == 2304, dn.outputs == 2304, up.experts == 128, dn.experts == 128,
+                    let gu = regNaxLookup(up.weight), let gd = regNaxLookup(dn.weight),
+                    gu.isW13, !gd.isW13, gu.twinMode == 0, gd.twinMode == 0, gu.bitrev, gd.bitrev
+                else { continue }
+                let caps = constants.caps(mlp.gateSoftcap, mlp.upSoftcap)
+                let factors = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
+                let a = select(up, gu, factors), b = select(dn, gd, caps)
+                guard (a !== gu || b !== gd),
+                    verifyStepPair(checks, up: up, down: dn, old: (gu, gd), new: (a, b),
+                        caps: caps, factors: factors)
+                else { continue }
+                let next = TwinTrial(up: up, down: dn, old: (gu, gd), trial: (a, b),
+                    caps: caps, factors: factors)
+                if let previous = pending {
+                    confirmTwinPairs(previous, next, samples: confirm)
+                    pending = nil
+                } else {
+                    pending = next
+                }
+            }
+        }
+        #endif
     }
 
     /// Wires resident model weights + `RegNaxBank` buffers at load time (mirroring `EngineV2`)
@@ -3325,6 +3663,30 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let gridTiles = (gridNum > 0 && gridNum < 256)
             ? min(maxTiles, max(1, (maxTiles * gridNum + 255) / 256))
             : maxTiles
+        if pack.twinMode > 0 {
+            let mode = pack.twinMode
+            let groups = bank.outputs / 256
+            let key = Key(
+                kind: (mode << 34) | (up ? 1 : 0) | (table ? 2 : 0) | (gridXY ? 4 : 0)
+                    | (banded ? 8 : 0) | (colBand << 4),
+                format: gridTiles, n: bank.outputs, k: bank.inputs,
+                experts: bank.experts, topK: topK, rows: pairs,
+                tile: Tile(rows: 32, columns: 64, depth: 16, rowGroups: 1, columnGroups: 4, padding: 0))
+            let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
+            let launch = launches.launch(key) {
+                twinKernel.prepare(
+                    template: [
+                        ("N", bank.outputs), ("K", bank.inputs), ("TOPK", topK),
+                        ("UP", up), ("TABLE", table), ("GRIDXY", gridXY),
+                        ("TWIN_HOT", mode == 2), ("BAND_16", banded), ("COL_BAND", colBand),
+                    ],
+                    grid: (128 * (gridXY ? groups : gridTiles), gridXY ? gridTiles : groups, 1),
+                    threadGroup: (128, 1, 1),
+                    outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
+                    outputDTypes: [.bfloat16])
+            }
+            return launch([input, tiles, order, pack.chunks, bank.globalScale ?? constants.ones, caps])[0]
+        }
         let compactGrid = gridTiles < maxTiles
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
             + (gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
@@ -3759,6 +4121,75 @@ if (row < pairs) {
 }
 """#)
 
+    // Keep the checkpoint E4M3 bytes verbatim. Each group of 32 output
+    // columns needs 8 scale words and 32 pairs of weight words per K16.
+    // Copy the existing verified words with no new conversion or rounding.
+    private static let packStepsKernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_pack_steps",
+        inputNames: ["old", "src_s"], outputNames: ["dst"],
+        source: #"""
+constexpr uint S = uint(PACKET_K / 16);
+constexpr uint STEPS = uint(K / PACKET_K);
+const uint t = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+if (t >= STEPS) return;
+const uint nt = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
+const uint lane = thread_index_in_simdgroup, tile = e * uint(N / 32) + nt;
+const uint first = t * S;
+const uint base = (tile * STEPS + t) * (72u * S);
+if (lane < 8u * S) {
+    uint rows[4];
+    rnaxp::lane_rows(nt, lane / S, uint(UP), rows);
+    uchar4 s;
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 4u; r++)
+        s[r] = src_s[(e * uint(N) + rows[r]) * uint(K / 16) + first + lane % S];
+    dst[base + lane] = as_type<uint>(s);
+}
+const uint chunk = tile * uint(K / 384) + first / 24u;
+const uint src = chunk * 832u + 64u + ((first / 4u) % 6u) * 128u + lane * 4u + first % 4u;
+const uint dest = base / 2u + 4u * S + lane * S;
+#pragma clang loop unroll(full)
+for (uint j = 0u; j < S; j++)
+    reinterpret_cast<device uint2*>(dst)[dest + j] = reinterpret_cast<const device uint2*>(old)[src + j];
+"""#, header: regNaxPackHeader)
+
+    // Decode the lane permutation independently back to checkpoint coordinates.
+    // Verify every scale byte and every original nibble before publishing a bank.
+    private static let verifyStepsKernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_verify_steps",
+        inputNames: ["src_w", "src_s", "buf"], outputNames: ["errors"],
+        source: #"""
+constexpr uint S = uint(PACKET_K / 16);
+const uint part = threadgroup_position_in_grid.x * 4u + simdgroup_index_in_threadgroup;
+if (part >= uint(K / PACKET_K)) return;
+const uint nt = threadgroup_position_in_grid.y, e = threadgroup_position_in_grid.z;
+const uint lane = thread_index_in_simdgroup;
+const uint group = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+const uint sub = (lane & 1u) | ((lane >> 2u) & 2u);
+const uint tile = e * uint(N / 32) + nt;
+const device uint* p = buf + (tile * uint(K / PACKET_K) + part) * (72u * S);
+const device ushort* native = reinterpret_cast<const device ushort*>(src_w);
+uint bad = 0u;
+#pragma clang loop unroll(full)
+for (uint j = 0u; j < S; ++j) {
+    const uint k = part * S + j;
+    const uchar4 sc = as_type<uchar4>(p[group * S + j]);
+    const uint2 w = reinterpret_cast<const device uint2*>(p + 8u * S)[lane * S + j];
+    const uint2 b = uint2(metal::reverse_bits(w.x), metal::reverse_bits(w.y));
+    const uint2 words = ((w >> 1u) & 0x07070707u) | ((w >> 4u) & 0x08080808u)
+        | ((b << 3u) & 0x70707070u) | (b & 0x80808080u);
+    const ushort4 codes = as_type<ushort4>(words);
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 4u; ++r) {
+        const uint col = UP ? 2u * group + (r & 1u) * 16u + (r >> 1u) : group + r * 8u;
+        const uint row = e * uint(N) + nt * 32u + col;
+        bad |= uint(sc[r] != src_s[row * uint(K / 16) + k]);
+        bad |= uint(codes[r] != native[row * uint(K / 4) + k * 4u + sub]);
+    }
+}
+if (bad) atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(errors), 1u, memory_order_relaxed);
+"""#)
+
     // Load-time GPU packer: NVFP4 -> [E, N/32, K/384, 416] uint4 (32 u4 sc5 + 6*64 u4 weights)
     private static let regNaxPackNVFP4Kernel = MLXFast.metalKernel(
         name: "inkling2_regnax_pack_nvfp4",
@@ -4059,6 +4490,172 @@ if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory
 """#, header: regNaxPackHeader)
 
     // Runtime Register-to-NAX cap64 1-dispatch NVFP4-sc5 kernel (ADAPT 1x4/2x2, BK=64 or zero-tgX GATHER_BK=32/16, zero-IPF)
+    // One dispatch per projection. Each SIMD group owns two adjacent
+    // column tiles or, for a paired descriptor, both halves of its rows.
+    private static let twinKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_twin_nv",
+        inputNames: ["x", "tiles", "order", "chunks", "gs", "caps"],
+        outputNames: ["out"],
+        source: #"""
+int item0 = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
+uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
+if constexpr (BAND_16) {
+    const uint start = threadgroup_position_in_grid.y & ~15u;
+    const uint width = min(16u, threadgroups_per_grid.y - start);
+    const uint index = (threadgroup_position_in_grid.y - start) * threadgroups_per_grid.x + threadgroup_position_in_grid.x;
+    item0 = int(start + index % width);
+    xblk = index / width;
+} else if constexpr (COL_BAND > 1 && !GRIDXY) {
+    const uint b0 = (threadgroup_position_in_grid.y / uint(COL_BAND)) * uint(COL_BAND);
+    const uint width = min(uint(COL_BAND), threadgroups_per_grid.y - b0);
+    const uint index = (threadgroup_position_in_grid.y - b0) * threadgroups_per_grid.x + threadgroup_position_in_grid.x;
+    xblk = b0 + index % width;
+    item0 = int(index / width);
+}
+const uint lane = thread_index_in_simdgroup;
+const uint sgid = simdgroup_index_in_threadgroup;
+const uint group = ((lane >> 1u) & 3u) | ((lane >> 2u) & 4u);
+const int limit = int(tiles_shape[0]) >> 2;
+const int stride = int(GRIDXY ? threadgroups_per_grid.y : threadgroups_per_grid.x);
+const device int4* jobs = reinterpret_cast<const device int4*>(tiles);
+#pragma clang loop unroll(disable)
+for (int item = item0; item < limit; item += stride) {
+    const int4 job = jobs[item];
+    if (job.x < 0) break;
+    uint start = uint(job.y), count = uint(job.z);
+    const uint expert = uint(job.x);
+    uint nt = (xblk * 4u + sgid) * 2u;
+    if constexpr (TWIN_HOT) {
+        // ADAPT=3 emits (32,remainder) for 33..48 rows and two flagged
+        // descriptors for 49..64. Each pair splits eight columns of tiles.
+        uint part = uint(job.w);
+        if (part == 0u && count == 32u && item + 1 < limit) {
+            const int4 nxt = jobs[item + 1];
+            if (nxt.x == job.x && nxt.y == job.y + 32 && nxt.w == 0 && nxt.z > 0 && nxt.z <= 16) {
+                part = 1u;
+                count += uint(nxt.z);
+            }
+        } else if (part == 0u && count > 0u && count <= 16u && item > 0) {
+            const int4 prev = jobs[item - 1];
+            if (prev.x == job.x && prev.y + 32 == job.y && prev.w == 0 && prev.z == 32) {
+                part = 2u;
+                start = uint(prev.y);
+                count += 32u;
+            }
+        }
+        if (part != 0u) nt = xblk * 8u + (part - 1u) * 4u + sgid;
+    } else {
+        uint off, rem, pair;
+        if (!rnax::assign_tile<1, 2, N / 2, true>(count, uint(job.w), sgid, xblk, pair, off, rem)) continue;
+        nt = pair * 2u;
+        start += off;
+        count = rem;
+    }
+    const uint end = start + count;
+    const float inv = (gs[expert] / 2688.0f) * 128.0f;
+    constexpr uint STEPS = uint(K / 16);
+    constexpr uint WORDS = STEPS * 72u;
+    const device uint* tile = chunks + (expert * uint(N / 32) + nt) * WORDS;
+
+    auto run_shape = [&](auto rows_tag) __attribute__((always_inline)) {
+        constexpr int R = decltype(rows_tag)::value;
+        constexpr bool TWO_COLS = R <= 2;
+        constexpr auto desc = rnax::matmul2d_descriptor(
+            16, 32, 16, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+        rnax::matmul2d<desc, metal::execution_simdgroup> op;
+        auto a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto b = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto w = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        using A = rnax::strip_as_t<decltype(a)>;
+        using W = rnax::strip_as_t<decltype(w)>;
+        auto c0 = op.template get_destination_cooperative_tensor<A, W, float>();
+        auto c1 = op.template get_destination_cooperative_tensor<A, W, float>();
+        auto c2 = op.template get_destination_cooperative_tensor<A, W, float>();
+        auto c3 = op.template get_destination_cooperative_tensor<A, W, float>();
+        #pragma clang loop unroll(full)
+        for (ushort j = 0; j < c0.get_capacity(); ++j) {
+            if (c0.is_valid_element(j)) {
+                c0[j] = 0.0f;
+                c1[j] = 0.0f;
+                if constexpr (R != 1) c2[j] = 0.0f;
+                if constexpr (R == 2 || R == 4) c3[j] = 0.0f;
+            }
+        }
+        const uint p0 = rnax::a_group_off<0u, UP>(a, order, start, end, uint(K), uint(TOPK));
+        const uint p1 = rnax::a_group_off<4u, UP>(a, order, start, end, uint(K), uint(TOPK));
+        uint p2 = 0u, p3 = 0u, p4 = 0u, p5 = 0u, p6 = 0u, p7 = 0u;
+        if constexpr (R >= 2) {
+            p2 = rnax::a_group_off<0u, UP>(a, order, start + 16u, end, uint(K), uint(TOPK));
+            p3 = rnax::a_group_off<4u, UP>(a, order, start + 16u, end, uint(K), uint(TOPK));
+        }
+        if constexpr (R >= 3) {
+            p4 = rnax::a_group_off<0u, UP>(a, order, start + 32u, end, uint(K), uint(TOPK));
+            p5 = rnax::a_group_off<4u, UP>(a, order, start + 32u, end, uint(K), uint(TOPK));
+        }
+        if constexpr (R == 4) {
+            p6 = rnax::a_group_off<0u, UP>(a, order, start + 48u, end, uint(K), uint(TOPK));
+            p7 = rnax::a_group_off<4u, UP>(a, order, start + 48u, end, uint(K), uint(TOPK));
+        }
+        #pragma clang loop unroll(disable)
+        for (uint k = 0u; k < STEPS; ++k) {
+            const device uint* v = tile + k * 72u;
+            const uint2 w0 = reinterpret_cast<const device uint2*>(v + 8u)[lane];
+            const uint s0 = v[group];
+            uint2 w1;
+            uint s1;
+            if constexpr (TWO_COLS) {
+                w1 = reinterpret_cast<const device uint2*>(v + WORDS + 8u)[lane];
+                s1 = v[WORDS + group];
+            }
+            const device bfloat* u = x + k * 16u;
+            rnax::load_act_bk16<16>(a, u, p0, p1, 0u, 0u);
+            rnax::dec_w_bitf8_narrow<true, true>(rnax::hw_e4m3x4_h128(as_type<uchar4>(s0)), w0.x, w0.y, 0u, w);
+            op.run(a, w, c0);
+            if constexpr (R >= 2) {
+                rnax::load_act_bk16<16>(b, u, p2, p3, 0u, 0u);
+                op.run(b, w, c1);
+            }
+            if constexpr (TWO_COLS) {
+                rnax::dec_w_bitf8_narrow<true, true>(rnax::hw_e4m3x4_h128(as_type<uchar4>(s1)), w1.x, w1.y, 0u, w);
+                if constexpr (R == 1) {
+                    op.run(a, w, c1);
+                } else {
+                    op.run(a, w, c2);
+                    op.run(b, w, c3);
+                }
+            } else {
+                rnax::load_act_bk16<16>(a, u, p4, p5, 0u, 0u);
+                op.run(a, w, c2);
+                if constexpr (R == 4) {
+                    rnax::load_act_bk16<16>(b, u, p6, p7, 0u, 0u);
+                    op.run(b, w, c3);
+                }
+            }
+        }
+        rnax::store_ct<UP, TABLE, true, N>(c0, start, start, end, 1u, nt, inv, caps, out);
+        if constexpr (R == 1) {
+            rnax::store_ct<UP, TABLE, true, N>(c1, start, start, end, 1u, nt + 1u, inv, caps, out);
+        } else {
+            rnax::store_ct<UP, TABLE, true, N>(c1, start + 16u, start, end, 1u, nt, inv, caps, out);
+            if constexpr (TWO_COLS) {
+                rnax::store_ct<UP, TABLE, true, N>(c2, start, start, end, 1u, nt + 1u, inv, caps, out);
+                rnax::store_ct<UP, TABLE, true, N>(c3, start + 16u, start, end, 1u, nt + 1u, inv, caps, out);
+            } else {
+                rnax::store_ct<UP, TABLE, true, N>(c2, start + 32u, start, end, 1u, nt, inv, caps, out);
+                if constexpr (R == 4)
+                    rnax::store_ct<UP, TABLE, true, N>(c3, start + 48u, start, end, 1u, nt, inv, caps, out);
+            }
+        }
+    };
+    if (count <= 16u) run_shape(metal::integral_constant<int, 1>{});
+    else if (count <= 32u) run_shape(metal::integral_constant<int, 2>{});
+    else if constexpr (TWIN_HOT) {
+        if (count <= 48u) run_shape(metal::integral_constant<int, 3>{});
+        else run_shape(metal::integral_constant<int, 4>{});
+    }
+}
+"""#, header: activationHeader + "\n" + regNaxHeader)
+
     private static let regNaxNVFP4Kernel = MLXFast.metalKernel(
         name: "inkling2_regnax_nvfp4",
         inputNames: ["x", "tiles", "order", "chunks", "raw_s", "gs", "caps", "sc_lut"],
