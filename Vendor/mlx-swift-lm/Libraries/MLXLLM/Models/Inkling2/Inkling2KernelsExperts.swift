@@ -636,6 +636,9 @@ extension Inkling2Kernels {
     /// (`DARKBLOOM_INKLING2_MOE_ACT_TABLE`, default 1; 0 = evaluate).
     nonisolated(unsafe) static var expertActTable: Bool = expertGroupKnob(
         "DARKBLOOM_INKLING2_MOE_ACT_TABLE", default: 1) != 0
+    /// Schedule grouped NVFP4 gate/up table reads before the output stores.
+    private static let gateUpLutHoist =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATEUP_LUT_HOIST"] != "0"
     /// Multi-pair (`np == 2, 3`) compile-time decode + contiguous `uint4` load
     /// optimization for MXFP8 grouped GEMV (`DARKBLOOM_INKLING2_MOE_MXFP8_OPT`):
     /// 0 baseline, 1 unrolled interleaved `uint4` (`PF=0`), 2 (default, `PF=1`).
@@ -3687,6 +3690,37 @@ inline void ink2e_mxp6_dot_r1(
                 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
                     x, ink2_list + first, nb, wBase,
                     sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                if constexpr (ACT_TABLE && LUT_HOIST && MAXP > 1) {
+                    const bool write = valid && sub == 0 && hsel == 0;
+                    ushort gateIndex[MAXP], upIndex[MAXP];
+                    // All lanes participate in the reduction and shuffle.
+                    #pragma unroll
+                    for (int p = 0; p < MAXP; p++) {
+                        if (p >= nb) break;
+                        const float g = ink2e_chain_total<SK>(acc[p]);
+                        const float u = simd_shuffle_down(g, ushort(SK));
+                        if (write) {
+                            gateIndex[p] = as_type<ushort>(static_cast<T>(g * inv));
+                            upIndex[p] = as_type<ushort>(static_cast<T>(u * inv));
+                        }
+                    }
+                    if (write) {
+                        float gateFactor[MAXP], upFactor[MAXP];
+                        #pragma unroll
+                        for (int p = 0; p < MAXP; p++) {
+                            if (p >= nb) break;
+                            gateFactor[p] = caps[gateIndex[p]];
+                            upFactor[p] = caps[65536u + upIndex[p]];
+                        }
+                        #pragma unroll
+                        for (int p = 0; p < MAXP; p++) {
+                            if (p >= nb) break;
+                            out[size_t(ink2_list[first + p]) * (N / 2) + i] =
+                                static_cast<T>(gateFactor[p] * upFactor[p]);
+                        }
+                    }
+                    continue;
+                }
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -4881,7 +4915,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                             ? [("MXOPT", mpOpt), ("MX_U4", moeBit4)]
                             : [("MPOPT", mpOpt), ("SPLIT", expertSc5Split), ("NP4_OPT", moeBit4), ("WTILE", useWTile),
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
-                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
+                               ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3), ("LUT_HOIST", gateUpLutHoist)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
