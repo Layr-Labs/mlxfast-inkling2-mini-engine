@@ -129,21 +129,6 @@ extension EngineLoopV2 {
             let historicalRoots = try prepareHistoricalCheckpoints(step)
             var evaluationTargets =
                 graph.asyncEvalTargets + historicalRoots + (pagedMTPWork?.evaluationTargets ?? [])
-            // Co-submit only immutable work. Scope the handle to this verify,
-            // including on submission failure, cancellation and fallback.
-            var earlyContext: MLXArray?
-            if let verify = graph.verify, verify.k == 2, !verify.skippedDrafter,
-                Self.mtpPostVerifySpeculationEnabled, nativeShutdownState == nil,
-                verify.rows.count == 1, !verify.hasAcceptMask,
-                verify.shortlistIDs == nil, verify.constraintLogits == nil,
-                verify.rows[0].freeSpan == nil, let state = verify.rows[0].assistantState,
-                let projector = mtp.drafter as? any CBv2MTPEarlyProjecting,
-                let projected = projector.projectVerifyFeatures(
-                    verify.lastHidden, depth: verify.k, requestState: state)
-            {
-                earlyContext = projected
-                evaluationTargets.append(projected)
-            }
             retainNativeWork(
                 evaluationTargets,
                 owners: [step]
@@ -164,7 +149,7 @@ extension EngineLoopV2 {
             pagedMTPWork?.publish()
             try nativeWorkSubmitted()
             if let verify = graph.verify {
-                mtpSpeculateAfterVerify(verify, driver: mtp, earlyContext: earlyContext)
+                mtpSpeculateAfterVerify(verify, driver: mtp)
             }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(

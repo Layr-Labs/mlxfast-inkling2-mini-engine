@@ -850,7 +850,7 @@ extension EngineLoopV2 {
     }()
     /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `12`).
     static let mtpLookupExtendMinN: Int = {
-        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
+        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 12
         return max(3, v)
     }()
     /// Agreement-filtered prompt lookup (`DARKBLOOM_INKLING2_PL_AGREE=0/1/2`, default `1`):
@@ -1510,7 +1510,6 @@ extension EngineLoopV2 {
         else { return }
         var requestedDepths: [Int] = []
         if Self.mtpWarmVerifyEnabled || (extK > baseDepth && mtp.drafter is any CBv2MTPExternalDraftBypassing) {
-            if mtp.usesBurstDepth { requestedDepths.append(2) }
             requestedDepths.append(baseDepth)
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {

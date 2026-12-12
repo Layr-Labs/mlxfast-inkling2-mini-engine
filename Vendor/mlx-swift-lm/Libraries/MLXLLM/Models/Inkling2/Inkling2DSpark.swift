@@ -2451,11 +2451,7 @@ public final class Inkling2DSparkModel: Module {
         ((device uint2*)(out + size_t(tok * uint(QH) + qh) * 128u))[lane] = uint2(dspark_pack2(acc.x, acc.y), dspark_pack2(acc.z, acc.w));
         """, header: metalHeader)
 
-    // Early context has already projected every unpermuted row. Run just
-    // the Markov and embedding groups and pass the sibling choice to the
-    // cache writer in one extra, private word of its input metadata.
-    private static func specPreambleMixBody(early: Bool) -> String {
-        """
+    private static let specPreambleMixBody = """
         const bool sib = (K == 2) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
         const bool isM = (tg >= 3u * uint(N));
         uint row;
@@ -2470,7 +2466,6 @@ public final class Inkling2DSparkModel: Module {
             }
             row = uint(col);
             if (tid == 0u) {
-                \(early ? "meta0[2] = (sib && col == 2) ? 2 : 1; ctxAll[0] = bfloat16_t(0);" : "")
                 const int tok = targets[col]; seedToken[0] = tok > 0 ? tok : 0; position[0] = params[0] + 1 + acc;
                 const int e0 = params[1] + 1 + acc, c0 = LOC0 ? min(e0, WIN) : e0; meta0[0] = e0 - c0; meta0[1] = c0;
                 const int e1 = params[2] + 1 + acc, c1 = LOC1 ? min(e1, WIN) : e1; meta1[0] = e1 - c1; meta1[1] = c1;
@@ -2493,34 +2488,26 @@ public final class Inkling2DSparkModel: Module {
         if (tid < D8) dspark_write_norm(tid, w4, o4, a0, a1, inv);
         if (tid + 256u < D8) dspark_write_norm(tid + 256u, w4, o4, b0, b1, inv);
         """
-    }
 
     /// Fused post-verify speculation preamble + 4-way feature mix & RMSNorm (fallback when embed params absent).
-    private static let specPreambleMixAll4Kernel = makeSpecPreambleMixAll4Kernel(early: false)
-    private static let earlySpecPreambleMixAll4Kernel = makeSpecPreambleMixAll4Kernel(early: true)
-    private static func makeSpecPreambleMixAll4Kernel(early: Bool) -> MLXFast.MLXFastKernel {
-        MLXFast.metalKernel(
-        name: early ? "inkling2_dspark_early_preamble" : "inkling2_dspark_spec_preamble_mix_all4",
+    private static let specPreambleMixAll4Kernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_spec_preamble_mix_all4",
         inputNames: ["targets", "drafts", "params", "sibFlag", "features", "fuseAlpha", "weightsAll"],
         outputNames: ["ctxAll", "markovFeat", "seedToken", "position", "meta0", "meta1", "meta2"],
         source: """
-        constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x\(early ? " + 3u * uint(N)" : ""), tid = thread_index_in_threadgroup;
+        constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         threadgroup float smem[8];
-        """ + "\n" + specPreambleMixBody(early: early), header: metalHeader)
-    }
+        """ + "\n" + specPreambleMixBody, header: metalHeader)
 
     /// Fused post-verify speculation preamble + 4-way feature mix & RMSNorm + seed embedding lookup/RMSNorm
     /// + layer-0 block init (eliminates 3 serial dispatches; separate kernel so embed buffers are always device-space).
-    private static let specPreambleMixAll4EmbedKernel = makeSpecPreambleMixAll4EmbedKernel(early: false)
-    private static let earlySpecPreambleMixAll4EmbedKernel = makeSpecPreambleMixAll4EmbedKernel(early: true)
-    private static func makeSpecPreambleMixAll4EmbedKernel(early: Bool) -> MLXFast.MLXFastKernel {
-        MLXFast.metalKernel(
-        name: early ? "inkling2_dspark_early_preamble_embed" : "inkling2_dspark_spec_preamble_mix_all4_embed",
+    private static let specPreambleMixAll4EmbedKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_spec_preamble_mix_all4_embed",
         inputNames: ["targets", "drafts", "params", "sibFlag", "features", "fuseAlpha", "weightsAll", "embedWeight", "embedNormW", "maskEmbed", "inputNormW"],
         outputNames: ["ctxAll", "markovFeat", "seedToken", "position", "meta0", "meta1", "meta2", "blockNormed", "blockResidual"],
         source: """
-        constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x\(early ? " + 3u * uint(N)" : ""), tid = thread_index_in_threadgroup;
+        constexpr uint D8 = uint(D / 8); const uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
         const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
         threadgroup float smem[16];
         if (tg >= 3u * uint(N) + 1u) {
@@ -2563,14 +2550,10 @@ public final class Inkling2DSparkModel: Module {
             if (tid + 256u < D8) dspark_write_norm(tid + 256u, inW4, n4, b0, b1, invI);
             return;
         }
-        """ + "\n" + specPreambleMixBody(early: early), header: metalHeader)
-    }
+        """ + "\n" + specPreambleMixBody, header: metalHeader)
 
-    private static let ctxKVNormRoPEWrite3Kernel = makeCtxKVNormRoPEWrite3Kernel(early: false)
-    private static let earlyCtxKVNormRoPEWrite3Kernel = makeCtxKVNormRoPEWrite3Kernel(early: true)
-    private static func makeCtxKVNormRoPEWrite3Kernel(early: Bool) -> MLXFast.MLXFastKernel {
-        MLXFast.metalKernel(
-        name: early ? "inkling2_dspark_early_ctx_kv_write3" : "inkling2_dspark_ctx_kv_write3",
+    private static let ctxKVNormRoPEWrite3Kernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_ctx_kv_write3",
         inputNames: ["kvAll", "kNormAll", "freqs", "params", "mIn0", "mIn1", "mIn2", "k0", "v0", "k1", "v1", "k2", "v2"],
         outputNames: ["mOut0", "mOut1", "mOut2"],
         source: """
@@ -2581,7 +2564,7 @@ public final class Inkling2DSparkModel: Module {
         const int startPos = params[0], slot = params[1 + layer];
         const uint cap = uint(layer == 0u ? k0_shape[2] : (layer == 1u ? k1_shape[2] : k2_shape[2]));
         device bfloat16_t *kDst = layer == 0u ? k0 : (layer == 1u ? k1 : k2), *vDst = layer == 0u ? v0 : (layer == 1u ? v1 : v2);
-        const size_t inB = ((size_t(layer) * N + \(early ? "(tok == 1u ? uint(mIn0[2]) : tok)" : "tok")) * TOTAL_H + head) * uint(HD);
+        const size_t inB = ((size_t(layer) * N + tok) * TOTAL_H + head) * uint(HD);
         if (head >= uint(KVH)) { const size_t oB = (size_t(head - uint(KVH)) * cap + uint(slot) + tok) * uint(HD); vDst[oB + i] = kvAll[inB + i]; vDst[oB + i + HALF] = kvAll[inB + i + HALF]; return; }
         const float x1 = float(kvAll[inB + i]), x2 = float(kvAll[inB + i + HALF]);
         float ss = simd_sum(fma(x1, x1, x2 * x2)); threadgroup float smem[4];
@@ -2595,7 +2578,6 @@ public final class Inkling2DSparkModel: Module {
         const size_t oB = (size_t(head) * cap + uint(slot) + tok) * uint(HD);
         kDst[oB + i] = static_cast<bfloat16_t>(n1 * c - n2 * s); kDst[oB + i + HALF] = static_cast<bfloat16_t>(n1 * s + n2 * c);
         """, mutableInputs: ["k0", "v0", "k1", "v1", "k2", "v2"])
-    }
 
     /// Fused 3-layer prefill feature mix + RMSNorm (`[N, F*D]` -> `[3, N, D]`, `48 GPR`, 0 B spill).
     private static let mixAll3Kernel = MLXFast.metalKernel(
@@ -5071,91 +5053,18 @@ public final class Inkling2DSparkModel: Module {
             && featureNormAll != nil && kNormCtxAll != nil
     }
 
-    /// Lazy read-only projection for a three-row verification. The final
-    /// target features are available before the certified head picks a token.
-    func earlyContextProjection(_ features: MLXArray, k: Int) -> MLXArray? {
-        let c = configuration
-        guard k == 2, canUseFusedSpec3, canUseFusedContiguousSDPA,
-            c.featureCount == 4, c.hiddenSize == 2304, c.headDim == 128,
-            c.numKeyValueHeads == 8, kvCtxAllKind == 7 || kvCtxAllKind == 9,
-            features.dtype == .bfloat16,
-            features.shape == [1, 3, c.featureWidth] || features.shape == [3, c.featureWidth]
-        else { return nil }
-        let rows = features.ndim == 2 ? features : features.reshaped(3, c.featureWidth)
-        let eb = Int(eps.bitPattern)
-        let mixed = Self.runCached(33, 3, c.featureCount, c.hiddenSize, eb,
-            [rows, fuseAlpha!, featureNormAll!]
-        ) {
-            Self.mixAll3Kernel.prepare(
-                template: [("F", c.featureCount), ("D", c.hiddenSize), ("EPS_BITS", eb)],
-                grid: (9 * 256, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[3, 3, c.hiddenSize]], outputDTypes: [.bfloat16])
-        }[0]
-        // Expose the writer's [layer, row, K/V head, channel] view at the
-        // graph boundary. With MLX's reverse breadth-first evaluation, this
-        // queues the packed GEMM earlier relative to the final token kernel.
-        return projectContextRows(mixed, n: 3).reshaped(3, 3, 2 * c.numKeyValueHeads, c.headDim)
-    }
-
-    /// Identical packed GEMM for the ordinary and early context paths.
-    private func projectContextRows(_ mixed: MLXArray, n: Int) -> MLXArray {
-        let c = configuration
-        let kvOutCols = 2 * c.numKeyValueHeads * c.headDim
-        let kvAll: MLXArray
-        if kvCtxAllKind == 7 {
-            let nsg = 2, sk = 2, threads = 32 * sk * nsg
-            let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
-            kvAll = Self.runCached(27, n, c.hiddenSize, kvOutCols, 2, [
-                mixed, kvCtxAllWeight!, kvCtxAllScales!,
-            ]) {
-                Self.symQ6GemmKernel.prepare(
-                    template: [
-                        ("K", c.hiddenSize), ("N", kvOutCols), ("NSG", nsg), ("SK", sk),
-                        ("SILU_MUL", false), ("BATCHED", true),
-                    ],
-                    grid: (groups * threads, mTiles, 3), threadGroup: (threads, 1, 1),
-                    outputShapes: [[3, n, kvOutCols]], outputDTypes: [.bfloat16])
-            }[0]
-        } else {
-            let nsg = 2, sk = 2, threads = 32 * sk * nsg
-            let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
-            kvAll = Self.runCached(21, n, c.hiddenSize, kvOutCols, 2, [
-                mixed, kvCtxAllWeight!, kvCtxAllScales!,
-            ]) {
-                Self.symQ8GemmKernel.prepare(
-                    template: [
-                        ("K", c.hiddenSize), ("N", kvOutCols), ("NSG", nsg), ("SK", sk),
-                        ("SILU_MUL", false), ("TILED", true), ("BATCHED", true),
-                    ],
-                    grid: (groups * threads, mTiles, 3), threadGroup: (threads, 1, 1),
-                    outputShapes: [[3, n, kvOutCols]], outputDTypes: [.bfloat16])
-            }[0]
-        }
-        return kvAll
-    }
-
     /// Fused preamble + 4-way mix + 3-layer batched tiled contextKV + direct in-place KV write
     /// (3 dispatches total for any speculative depth `k`, vs 4 at `d=3` / 8 at `d=4` / 36 unfused).
     func fusedSpecPreambleAndContextKV(
         targets: MLXArray, drafts: MLXArray, features: MLXArray,
         start: Int, slots: (Int, Int, Int), kBufs: [MLXArray], vBufs: [MLXArray], depth k: Int,
         embedParams: (weight: MLXArray, normWeight: MLXArray, eps: Float)? = nil,
-        siblingFlag: MLXArray? = nil, earlyContext: MLXArray? = nil
+        siblingFlag: MLXArray? = nil
     ) -> (
         seedToken: MLXArray, position: MLXArray, metas: [MLXArray], markovFeat: MLXArray,
         blockInit: (h: MLXArray, residual: MLXArray)?
     ) {
         let c = configuration, n = k + 1, eb = Int(eps.bitPattern), block = c.blockSize
-        let projected: MLXArray? = earlyContext.flatMap { kv in
-            guard k == 2, canUseFusedSpec3, features.dtype == .bfloat16,
-                kv.dtype == .bfloat16, kv.shape == [3, n, 2 * c.numKeyValueHeads, c.headDim]
-            else { return nil }
-            return kv
-        }
-        let early = projected != nil
-        let contextGroups = early ? 0 : 3 * n
-        let contextShape = early ? [1] : [3, n, c.hiddenSize]
-        let metaShape = early ? [3] : [2]
         let directSib = k == 2 && siblingFlag != nil
         let params: MLXArray
         let sibIn: MLXArray
@@ -5184,7 +5093,7 @@ public final class Inkling2DSparkModel: Module {
         if let ep = epValid {
             let embEps = Int(ep.eps.bitPattern), embF32 = (ep.normWeight.dtype == .float32)
             pre = Self.runCached(
-                early ? 335 : 35, (k << 16) | c.slidingWindowSize,
+                35, (k << 16) | c.slidingWindowSize,
                 (c.featureCount << 9) | (block << 5) | (directSib ? 16 : 0) | (embF32 ? 8 : 0) | locMask,
                 c.hiddenSize, eb ^ (embEps &* 31),
                 [
@@ -5192,16 +5101,16 @@ public final class Inkling2DSparkModel: Module {
                     ep.weight, ep.normWeight, maskEmbedding, layers[0].inputNorm.weight,
                 ]
             ) {
-                (early ? Self.earlySpecPreambleMixAll4EmbedKernel : Self.specPreambleMixAll4EmbedKernel).prepare(
+                Self.specPreambleMixAll4EmbedKernel.prepare(
                     template: [
                         ("K", k), ("WIN", c.slidingWindowSize),
                         ("LOC0", c.isLocal(layer: 0)), ("LOC1", c.isLocal(layer: 1)), ("LOC2", c.isLocal(layer: 2)),
                         ("F", c.featureCount), ("D", c.hiddenSize), ("N", n), ("EPS_BITS", eb),
                         ("EMB_EPS_BITS", embEps), ("EMB_W_F32", embF32), ("HAS_SIB", directSib),
                     ],
-                    grid: ((contextGroups + 1 + block) * 256, 1, 1), threadGroup: (256, 1, 1),
+                    grid: ((3 * n + 1 + block) * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [
-                        contextShape, [1, c.hiddenSize], [1, 1], [1], metaShape, [2], [2],
+                        [3, n, c.hiddenSize], [1, c.hiddenSize], [1, 1], [1], [2], [2], [2],
                         [1, block, c.hiddenSize], [1, block, c.hiddenSize],
                     ],
                     outputDTypes: [.bfloat16, .bfloat16, .int32, .int32, .int32, .int32, .int32, .bfloat16, .bfloat16])
@@ -5209,28 +5118,58 @@ public final class Inkling2DSparkModel: Module {
             blockInit = (pre[7], pre[8])
         } else {
             pre = Self.runCached(
-                early ? 320 : 20, (k << 16) | c.slidingWindowSize, (c.featureCount << 5) | (directSib ? 16 : 0) | locMask, c.hiddenSize, eb,
+                20, (k << 16) | c.slidingWindowSize, (c.featureCount << 5) | (directSib ? 16 : 0) | locMask, c.hiddenSize, eb,
                 [targets, drafts, params, sibIn, features, fuseAlpha!, featureNormAll!]
             ) {
-                (early ? Self.earlySpecPreambleMixAll4Kernel : Self.specPreambleMixAll4Kernel).prepare(
+                Self.specPreambleMixAll4Kernel.prepare(
                     template: [
                         ("K", k), ("WIN", c.slidingWindowSize),
                         ("LOC0", c.isLocal(layer: 0)), ("LOC1", c.isLocal(layer: 1)), ("LOC2", c.isLocal(layer: 2)),
                         ("F", c.featureCount), ("D", c.hiddenSize), ("N", n), ("EPS_BITS", eb), ("HAS_SIB", directSib),
                     ],
-                    grid: ((contextGroups + 1) * 256, 1, 1), threadGroup: (256, 1, 1),
-                    outputShapes: [contextShape, [1, c.hiddenSize], [1, 1], [1], metaShape, [2], [2]],
+                    grid: ((3 * n + 1) * 256, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[3, n, c.hiddenSize], [1, c.hiddenSize], [1, 1], [1], [2], [2], [2]],
                     outputDTypes: [.bfloat16, .bfloat16, .int32, .int32, .int32, .int32, .int32])
             }
             blockInit = nil
         }
-        let kvAll = projected ?? projectContextRows(pre[0], n: n)
+        let kvOutCols = 2 * c.numKeyValueHeads * c.headDim
+        let kvAll: MLXArray
+        if kvCtxAllKind == 7 {
+            let nsg = 2, sk = 2, threads = 32 * sk * nsg
+            let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
+            kvAll = Self.runCached(27, n, c.hiddenSize, kvOutCols, 2, [
+                pre[0], kvCtxAllWeight!, kvCtxAllScales!,
+            ]) {
+                Self.symQ6GemmKernel.prepare(
+                    template: [
+                        ("K", c.hiddenSize), ("N", kvOutCols), ("NSG", nsg), ("SK", sk),
+                        ("SILU_MUL", false), ("BATCHED", true),
+                    ],
+                    grid: (groups * threads, mTiles, 3), threadGroup: (threads, 1, 1),
+                    outputShapes: [[3, n, kvOutCols]], outputDTypes: [.bfloat16])
+            }[0]
+        } else {
+            let nsg = 2, sk = 2, threads = 32 * sk * nsg
+            let groups = (kvOutCols + 8 * nsg - 1) / (8 * nsg), mTiles = (n + 7) / 8
+            kvAll = Self.runCached(21, n, c.hiddenSize, kvOutCols, 2, [
+                pre[0], kvCtxAllWeight!, kvCtxAllScales!,
+            ]) {
+                Self.symQ8GemmKernel.prepare(
+                    template: [
+                        ("K", c.hiddenSize), ("N", kvOutCols), ("NSG", nsg), ("SK", sk),
+                        ("SILU_MUL", false), ("TILED", true), ("BATCHED", true),
+                    ],
+                    grid: (groups * threads, mTiles, 3), threadGroup: (threads, 1, 1),
+                    outputShapes: [[3, n, kvOutCols]], outputDTypes: [.bfloat16])
+            }[0]
+        }
         let half = c.headDim / 2, totalH = 2 * c.numKeyValueHeads
-        let mOut = Self.runCached(early ? 322 : 22, n, c.numKeyValueHeads, c.headDim, eb, [
+        let mOut = Self.runCached(22, n, c.numKeyValueHeads, c.headDim, eb, [
             kvAll, kNormCtxAll!, ropeFrequencies!, params, pre[4], pre[5], pre[6],
             kBufs[0], vBufs[0], kBufs[1], vBufs[1], kBufs[2], vBufs[2],
         ]) {
-            (early ? Self.earlyCtxKVNormRoPEWrite3Kernel : Self.ctxKVNormRoPEWrite3Kernel).prepare(
+            Self.ctxKVNormRoPEWrite3Kernel.prepare(
                 template: [("KVH", c.numKeyValueHeads), ("HD", c.headDim), ("EPS_BITS", eb)],
                 grid: (3 * n * totalH * half, 1, 1), threadGroup: (half, 1, 1),
                 outputShapes: [[2], [2], [2]], outputDTypes: [.int32, .int32, .int32])

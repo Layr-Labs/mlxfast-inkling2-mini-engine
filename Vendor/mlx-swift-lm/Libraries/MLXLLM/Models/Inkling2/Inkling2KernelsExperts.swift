@@ -708,6 +708,82 @@ extension Inkling2Kernels {
     private static let expertPlaneStream =
         expertGroupKnob("DARKBLOOM_INKLING2_MOE_PLANE_STREAM", default: 1) != 0
 
+    /// k=3 speculative-decode lift (`DARKBLOOM_INKLING2_K3_LIFT`, default on; `0` = the 3-row limits).
+    /// 4-row verify steps take the packed plan (`slots = 32`, `7-bit expert | 3-bit count | 4 x 5-bit
+    /// pair` at bits `10, 15, 20, 25`), the `Halb-Kachel` fused down post-MLP and the local-plane gate/up
+    /// through `_k3` twins of the planned grouped kernels (`k3LiftSource`); every kernel of 3 rows or
+    /// fewer keeps its source byte for byte. Same `Inkling2Kernels.k3LiftEnabled` switch as the router.
+    private static let expertK3Lift =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_K3_LIFT"] != "0"
+    /// `0-ULP` plane-streamed `np == 4` activations in the 4-row `_k3` NVFP4 SC5 twins
+    /// (`DARKBLOOM_INKLING2_MOE_UP_PLANE4=0|1`, default `1`, with `MOE_PLANE_STREAM`): the `NP4_OPT`
+    /// loop binds its 16 activation `uint4`s as device references, so each `dot4` plane `J` loads the
+    /// same 16 words when it uses them instead of holding 64 registers live (same values, same FMA order).
+    private static let expertUpPlane4 =
+        expertPlaneStream && expertGroupKnob("DARKBLOOM_INKLING2_MOE_UP_PLANE4", default: 1) != 0
+    /// The header of the 4-row NVFP4 SC5 `_k3` twins (`expertsGemvHeader` with `expertUpPlane4`).
+    private static let expertsK3Header: String = {
+        guard expertUpPlane4 else { return expertsGemvHeader }
+        var lines = expertsGemvHeader.components(separatedBy: "\n")
+        let load = { (r: Int) in "const uint4 x\(r)0 = p\(r)[0], x\(r)1 = p\(r)[1], x\(r)2 = p\(r)[2], x\(r)3 = p\(r)[3];" }
+        let trim = { (i: Int) in lines[i].trimmingCharacters(in: .whitespaces) }
+        let hits = lines.indices.filter {
+            $0 >= 4 && trim($0) == load(3) && trim($0 - 4) == "const device uint4* p3 = xb + o3 + s * 4;"
+        }
+        precondition(hits.count == 1, "expertsGemvHeader: NVFP4 SC5 NP4_OPT activation loads moved")
+        for r in 0 ..< 4 {
+            let i = hits[0] - 3 + r
+            precondition(trim(i) == load(r), "expertsGemvHeader: NVFP4 SC5 NP4_OPT activation loads moved")
+            lines[i] = String(lines[i].prefix { $0 == " " })
+                + "const device uint4 &x\(r)0 = p\(r)[0], &x\(r)1 = p\(r)[1], &x\(r)2 = p\(r)[2], &x\(r)3 = p\(r)[3];"
+        }
+        return lines.joined(separator: "\n")
+    }()
+
+    /// The `_k3` (4-row) form of a planned grouped kernel source: the packed item word's 3-bit count and
+    /// pairs at bits `10 + 5 i` (`pw >> 1` hands `ink2e_pair_list` its `9 + 5 i` fields unchanged); the
+    /// fused down post-MLP also replicates its first pair into all four fields for `DT16` pairing and
+    /// reads row `3`'s combines from three fixed `simd_shuffle` lanes in `PARTAIL_SHUF`.
+    private static func k3LiftSource(_ source: String, _ k3: Bool) -> String {
+        k3 ? k3LiftSource(source) : source
+    }
+    private static func k3LiftSource(_ source: String) -> String {
+        func lift(_ s: inout String, _ old: String, _ new: String) {
+            precondition(s.components(separatedBy: old).count == 2, "k3LiftSource: `\(old)` moved")
+            s = s.replacingOccurrences(of: old, with: new)
+        }
+        var s = source
+        lift(&s, "pairs = int((ink2_pw >> 7u) & 3u);", "pairs = int((ink2_pw >> 7u) & 7u);")
+        if s.contains("ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off)") {
+            lift(&s, "ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw, ink2_off)",
+                 "ink2e_make_pair_list<PACK_PLAN>(order, ink2_pw >> 1u, ink2_off)")
+            return s
+        }
+        lift(&s, "const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;",
+             "const uint s0 = (pairs >= 1) ? ((ink2_pw >> 10u) & 31u) : 0u;")
+        lift(&s, "else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);",
+             "else if (pairs == 1) effPw = (ink2_pw & 0x00007FFFu) | (s0 << 15u) | (s0 << 20u) | (s0 << 25u);")
+        lift(&s, "else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);",
+             "else if (pairs == 2) effPw = (ink2_pw & 0x000FFFFFu) | (s0 << 20u) | (s0 << 25u);"
+                + " else if (pairs == 3) effPw = (ink2_pw & 0x01FFFFFFu) | (s0 << 25u);")
+        lift(&s, "ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off)",
+             "ink2e_make_pair_list<PACK_PLAN>(order, effPw >> 1u, ink2_off)")
+        lift(&s, "if constexpr (ROWS <= 3) {", """
+            if constexpr (ROWS == 4) {
+                const T h3_r0 = as_type<T>(simd_shuffle(h3_bits, ushort(j)));
+                const T h3_r1 = as_type<T>(simd_shuffle(h3_bits, ushort(PT + j)));
+                const T h3_r2 = as_type<T>(simd_shuffle(h3_bits, ushort(2 * PT + j)));
+                if (!valid_lane) return;
+                const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                hh[0] = (q0 < 3) ? mp[q0 * mps1 + mpe] : h3_r0;
+                hh[1] = (q0 + 1 < 3) ? mp[(q0 + 1) * mps1 + mpe] : ((q0 + 1 == 3) ? h3_r0 : h3_r1);
+                hh[2] = (q0 + 2 < 3) ? mp[(q0 + 2) * mps1 + mpe]
+                    : ((q0 + 2 == 3) ? h3_r0 : ((q0 + 2 == 4) ? h3_r1 : h3_r2));
+            } else if constexpr (ROWS <= 3) {
+            """)
+        return s
+    }
+
     /// `0-ULP` decode NVFP4 scale-word running right-shift (`INK2_DEC_SW_SHIFT=0|1`, default `1`):
     /// replaces per-iteration `it * 10` variable shifts in `ink2e_sc5_f2` with a running `sw >>= 10` (`8` for mode 2).
     static let expertDecSwShift: Bool = {
@@ -3573,6 +3649,12 @@ inline void ink2e_mxp6_dot_r1(
         outputNames: ["out"],
         source: plannedGroupPreamble + gateUpGroupBody,
         header: expertsGemvHeader)
+    private static let plannedGateUpGroupK3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_group_planned_k3",
+        inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
+        outputNames: ["out"],
+        source: k3LiftSource(plannedGroupPreamble + gateUpGroupBody),
+        header: expertsGemvHeader)
 
     /// The grouped gate/up GEMV with an expert's pairs taken in blocks of up to
     /// MAXP (one to four): every block reads the lane's rows again (cache
@@ -3620,6 +3702,12 @@ inline void ink2e_mxp6_dot_r1(
         outputNames: ["out"],
         source: plannedGroupPreamble + gateUpGroupBlocksBody,
         header: expertsGemvHeader)
+    private static let plannedGateUpGroupBlocksK3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_group_blocks_k3",
+        inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
+        outputNames: ["out"],
+        source: k3LiftSource(plannedGroupPreamble + gateUpGroupBlocksBody),
+        header: expertsGemvHeader)
 
     /// The grouped down GEMV with an expert's pairs in blocks of up to MAXP.
     private static let downGroupBlocksBody = """
@@ -3654,16 +3742,29 @@ inline void ink2e_mxp6_dot_r1(
         outputNames: ["out"],
         source: plannedGroupPreamble + downGroupBlocksBody,
         header: expertsGemvHeader)
+    private static let plannedDownGroupBlocksK3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_down_group_blocks_k3",
+        inputNames: ["x", "items", "order", "w", "sc", "gs"],
+        outputNames: ["out"],
+        source: k3LiftSource(plannedGroupPreamble + downGroupBlocksBody),
+        header: expertsGemvHeader)
 
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
-    private static func makePlannedGateUpSc5Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
-        rowLimitedKernel(
-            name: withTouch ? "inkling2_experts_gate_up_group_blocks_sc5_touch" : "inkling2_experts_gate_up_group_blocks_sc5",
+    private static let plannedGateUpGroupBlocksSc5K3Kernel = makePlannedGateUpSc5Kernel(withTouch: false, k3: true)
+    private static let plannedGateUpGroupBlocksSc5TouchK3Kernel = makePlannedGateUpSc5Kernel(withTouch: true, k3: true)
+    private static func makePlannedGateUpSc5Kernel(withTouch: Bool, k3: Bool = false) -> MLXFast.MLXFastKernel {
+        let source = (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + plannedGateUpSc5Body
+        return rowLimitedKernel(
+            name: (withTouch ? "inkling2_experts_gate_up_group_blocks_sc5_touch" : "inkling2_experts_gate_up_group_blocks_sc5")
+                + (k3 ? "_k3" : ""),
             inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
             outputNames: ["out"],
-            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
+            source: k3 ? k3LiftSource(source) : source,
+            header: k3 ? expertsK3Header : expertsGemvHeader)
+    }
+    private static let plannedGateUpSc5Body = """
 
             const int sub = int(tid) % SK;
             const int local = int(tid) / SK;
@@ -3710,16 +3811,22 @@ inline void ink2e_mxp6_dot_r1(
                     }
                 }
             }
-            """,
-        header: expertsGemvHeader)
-    }
+            """
 
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
-    private static let plannedDownGroupBlocksSc5Kernel = rowLimitedKernel(
-        name: "inkling2_experts_down_group_blocks_sc5",
-        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs"],
-        outputNames: ["out"],
-        source: plannedGroupPreamble + """
+    private static let plannedDownGroupBlocksSc5Kernel = makePlannedDownSc5Kernel(k3: false)
+    private static let plannedDownGroupBlocksSc5K3Kernel = makePlannedDownSc5Kernel(k3: true)
+    private static func makePlannedDownSc5Kernel(k3: Bool) -> MLXFast.MLXFastKernel {
+        let source = plannedGroupPreamble + plannedDownSc5Body
+        return rowLimitedKernel(
+            name: "inkling2_experts_down_group_blocks_sc5" + (k3 ? "_k3" : ""),
+            inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs"],
+            outputNames: ["out"],
+            source: k3 ? k3LiftSource(source) : source,
+            header: k3 ? expertsK3Header : expertsGemvHeader,
+            skipZeroParam: true)
+    }
+    private static let plannedDownSc5Body = """
 
             const int sub = int(tid) % SK;
             const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
@@ -3751,9 +3858,7 @@ inline void ink2e_mxp6_dot_r1(
                     }
                 }
             }
-            """,
-        header: expertsGemvHeader,
-        skipZeroParam: true)
+            """
 
     /// NVFP4 sc5 grouped down fused with the 1D capture post-MLP (`inkling2_post_mlp_cap1d`).
     /// One threadgroup per output tile of `PT` elements holds one `DT`-thread simdgroup per work item:
@@ -3762,12 +3867,19 @@ inline void ink2e_mxp6_dot_r1(
     /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
     /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
     /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
-    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
-        name: "inkling2_experts_down_post_sc5",
-        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
-                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
-        outputNames: ["out", "rt", "sn"],
-        source: """
+    private static let fusedDownPostSc5Kernel = makeFusedDownPostSc5Kernel(k3: false)
+    private static let fusedDownPostSc5K3Kernel = makeFusedDownPostSc5Kernel(k3: true)
+    private static func makeFusedDownPostSc5Kernel(k3: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: "inkling2_experts_down_post_sc5" + (k3 ? "_k3" : ""),
+            inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                         "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+            outputNames: ["out", "rt", "sn"],
+            source: k3 ? k3LiftSource(fusedDownPostSc5Source) : fusedDownPostSc5Source,
+            header: k3 ? expertsK3Header : expertsGemvHeader,
+            ensureRowContiguous: false)
+    }
+    private static let fusedDownPostSc5Source = """
             const uint gtid = thread_index_in_threadgroup;
             const uint tid = gtid % uint(DT);
             const uint nt = uint(DT);
@@ -4002,9 +4114,7 @@ inline void ink2e_mxp6_dot_r1(
                 h0 = h1; h1 = h2; h2 = h3;
                 if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
-            """,
-        header: expertsGemvHeader,
-        ensureRowContiguous: false)
+            """
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
     /// launch of `expertsUpDown` runs `fusedDownPostSc5Kernel` instead and stores its three
@@ -4035,7 +4145,8 @@ inline void ink2e_mxp6_dot_r1(
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS"] != "0"
     /// `DARKBLOOM_INKLING2_FUSED_DOWN_DT16=0` disables `Halb-Kachel` (`DT=16, PT=2, TG=384, PF1=1`)
     /// on `W=3` packed-plan `fusedDownPostSc5` (default ON; `0-ULP`, halves TG size `768 -> 384` for
-    /// `2` concurrent TGs/core and `1,152` TGs with zero-divergence `simd_max(pairs)` pairing).
+    /// `2` concurrent TGs/core and `1,152` TGs with zero-divergence `simd_max(pairs)` pairing), and on
+    /// `W=4` with `DARKBLOOM_INKLING2_K3_LIFT` (`1024 -> 512`).
     static let fusedDownPostDT16Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DT16"] != "0"
     /// `DARKBLOOM_INKLING2_PARTAIL_SHUF=0` disables reusing each live row's rounded `h3` MoE combine
@@ -4043,7 +4154,8 @@ inline void ink2e_mxp6_dot_r1(
     static let fusedDownPostParTailShuf =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PARTAIL_SHUF"] != "0"
     /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs each `W<=3` expert plan item into one 32-bit word
-    /// (`7-bit expert | 2-bit count | 3 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
+    /// (`7-bit expert | 2-bit count | 3 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`;
+    /// `W=4` with `DARKBLOOM_INKLING2_K3_LIFT`: `7-bit expert | 3-bit count | 4 x 5-bit pair`),
     /// scatters exact score-normalized FP32 weights into `pair` order, and removes `order` loads
     /// and rank reconstruction across all 576 `fusedDownPostSc5` / `postMLP*` threadgroups
     /// (default ON when `D7_6` ON, else OFF; `0-ULP`).
@@ -4057,7 +4169,7 @@ inline void ink2e_mxp6_dot_r1(
         gateUp: Inkling2ExpertWeights, down: Inkling2ExpertWeights
     ) -> Bool {
         guard packPlanEnabled, Inkling2Diagnostics.section == nil,
-            (2 ... 3).contains(rows), experts == 128, topK == 8,
+            (2 ... (expertK3Lift ? 4 : 3)).contains(rows), experts == 128, topK == 8,
             expertGroupGemv, expertGroupPlanned, narrowOperands,
             gemvSite("up"), gemvSite("down")
         else { return false }
@@ -4074,12 +4186,15 @@ inline void ink2e_mxp6_dot_r1(
     /// MXFP8 planned grouped gate/up using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksMxSc3Kernel = makePlannedGateUpMxSc3Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksMxSc3TouchKernel = makePlannedGateUpMxSc3Kernel(withTouch: true)
-    private static func makePlannedGateUpMxSc3Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
+    private static let plannedGateUpGroupBlocksMxSc3K3Kernel = makePlannedGateUpMxSc3Kernel(withTouch: false, k3: true)
+    private static let plannedGateUpGroupBlocksMxSc3TouchK3Kernel = makePlannedGateUpMxSc3Kernel(withTouch: true, k3: true)
+    private static func makePlannedGateUpMxSc3Kernel(withTouch: Bool, k3: Bool = false) -> MLXFast.MLXFastKernel {
         rowLimitedKernel(
-            name: withTouch ? "inkling2_experts_gate_up_group_blocks_mxsc3_touch" : "inkling2_experts_gate_up_group_blocks_mxsc3",
+            name: (withTouch ? "inkling2_experts_gate_up_group_blocks_mxsc3_touch" : "inkling2_experts_gate_up_group_blocks_mxsc3")
+                + (k3 ? "_k3" : ""),
             inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc3", "sc", "caps"],
             outputNames: ["out"],
-            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
+            source: k3LiftSource((withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
 
 const int sub = int(tid) % SK, local = int(tid) / SK, hsel = local % 2, perTile = int(nt) / SK / 2;
 const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
@@ -4110,16 +4225,19 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         }
     }
 }
-""",
+""", k3),
         header: expertsGemvHeader)
     }
 
     /// MXFP8 planned grouped down using preloaded 3-bit warp-coalesced scales (0 K-loop scale loads).
-    private static let plannedDownGroupBlocksMxSc3Kernel = rowLimitedKernel(
-        name: "inkling2_experts_down_group_blocks_mxsc3",
+    private static let plannedDownGroupBlocksMxSc3Kernel = makePlannedDownMxSc3Kernel(k3: false)
+    private static let plannedDownGroupBlocksMxSc3K3Kernel = makePlannedDownMxSc3Kernel(k3: true)
+    private static func makePlannedDownMxSc3Kernel(k3: Bool) -> MLXFast.MLXFastKernel {
+        rowLimitedKernel(
+        name: "inkling2_experts_down_group_blocks_mxsc3" + (k3 ? "_k3" : ""),
         inputNames: ["x", "items", "order", "w", "sc3", "sc"],
         outputNames: ["out"],
-        source: plannedGroupPreamble + """
+        source: k3LiftSource(plannedGroupPreamble + """
 
 const int sub = int(tid) % SK, n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
 const bool valid = n < N;
@@ -4140,9 +4258,10 @@ for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
         if (valid && sub == 0) out[size_t(ink2_list[first + p]) * N + n] = static_cast<T>(v);
     }
 }
-""",
+""", k3),
         header: expertsGemvHeader,
         skipZeroParam: true)
+    }
 
     private static func gemv2Pre(up: Bool) -> String {
         up
@@ -4219,11 +4338,14 @@ else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, 1, PF1, ALL_FIT, 0>(x, pl, 1, w +
 
     private static let plannedGateUpGroupBlocksMxP6Kernel = makePlannedGateUpMxP6Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksMxP6TouchKernel = makePlannedGateUpMxP6Kernel(withTouch: true)
-    private static func makePlannedGateUpMxP6Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
+    private static let plannedGateUpGroupBlocksMxP6K3Kernel = makePlannedGateUpMxP6Kernel(withTouch: false, k3: true)
+    private static let plannedGateUpGroupBlocksMxP6TouchK3Kernel = makePlannedGateUpMxP6Kernel(withTouch: true, k3: true)
+    private static func makePlannedGateUpMxP6Kernel(withTouch: Bool, k3: Bool = false) -> MLXFast.MLXFastKernel {
         rowLimitedKernel(
-            name: withTouch ? "inkling2_experts_gate_up_group_blocks_mxp6_touch" : "inkling2_experts_gate_up_group_blocks_mxp6",
+            name: (withTouch ? "inkling2_experts_gate_up_group_blocks_mxp6_touch" : "inkling2_experts_gate_up_group_blocks_mxp6")
+                + (k3 ? "_k3" : ""),
             inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc3", "sc", "p6", "p6Off", "esc", "lut32", "caps"], outputNames: ["out"],
-            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + "\n" + """
+            source: k3LiftSource((withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + "\n" + """
 const int sub = int(tid) % SK, local = int(tid) / SK, hsel = local % 2, perTile = int(nt) / SK / 2;
 const uint lane = thread_index_in_simdgroup;
 const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
@@ -4245,13 +4367,16 @@ const bool valid = i < N / 2; const uint row = uint(2 * (valid ? i : 0) + hsel);
         }
     }
 }
-""", header: expertsGemvHeader)
+""", k3), header: expertsGemvHeader)
     }
 
-    private static let plannedDownGroupBlocksMxP6Kernel = rowLimitedKernel(
-        name: "inkling2_experts_down_group_blocks_mxp6",
+    private static let plannedDownGroupBlocksMxP6Kernel = makePlannedDownMxP6Kernel(k3: false)
+    private static let plannedDownGroupBlocksMxP6K3Kernel = makePlannedDownMxP6Kernel(k3: true)
+    private static func makePlannedDownMxP6Kernel(k3: Bool) -> MLXFast.MLXFastKernel {
+        rowLimitedKernel(
+        name: "inkling2_experts_down_group_blocks_mxp6" + (k3 ? "_k3" : ""),
         inputNames: ["x", "items", "order", "w", "sc3", "sc", "p6", "p6Off", "esc", "lut32"], outputNames: ["out"],
-        source: plannedGroupPreamble + "\n" + """
+        source: k3LiftSource(plannedGroupPreamble + "\n" + """
 const int sub = int(tid) % SK, n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
 const uint lane = thread_index_in_simdgroup;
 const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
@@ -4263,7 +4388,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
         if (valid && sub == 0) out[size_t(ink2_list[first + p]) * N + n] = static_cast<T>(v);
     }
 }
-""", header: expertsGemvHeader)
+""", k3), header: expertsGemvHeader)
+    }
 
     /// Work items of TILEAT pairs or more of the blocked grouped GEMVs run as
     /// MMA tiles instead (eight columns per MMA whatever the pair count): TPT
@@ -4309,12 +4435,24 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
         outputNames: ["out"],
         source: plannedGroupPreamble + groupTileBranch(up: true) + gateUpGroupBlocksBody,
         header: expertsGemvHeader)
+    private static let plannedGateUpGroupMixedK3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_group_mixed_k3",
+        inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
+        outputNames: ["out"],
+        source: k3LiftSource(plannedGroupPreamble + groupTileBranch(up: true) + gateUpGroupBlocksBody),
+        header: expertsGemvHeader)
 
     private static let plannedDownGroupMixedKernel = rowLimitedKernel(
         name: "inkling2_experts_down_group_mixed",
         inputNames: ["x", "items", "order", "w", "sc", "gs"],
         outputNames: ["out"],
         source: plannedGroupPreamble + groupTileBranch(up: false) + downGroupBlocksBody,
+        header: expertsGemvHeader)
+    private static let plannedDownGroupMixedK3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_down_group_mixed_k3",
+        inputNames: ["x", "items", "order", "w", "sc", "gs"],
+        outputNames: ["out"],
+        source: k3LiftSource(plannedGroupPreamble + groupTileBranch(up: false) + downGroupBlocksBody),
         header: expertsGemvHeader)
 
     /// Down projection of 2 to MAXP rows: one output row per lane group.
@@ -4354,6 +4492,12 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
         inputNames: ["x", "items", "order", "w", "sc", "gs"],
         outputNames: ["out"],
         source: plannedGroupPreamble + downGroupBody,
+        header: expertsGemvHeader)
+    private static let plannedDownGroupK3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_down_group_planned_k3",
+        inputNames: ["x", "items", "order", "w", "sc", "gs"],
+        outputNames: ["out"],
+        source: k3LiftSource(plannedGroupPreamble + downGroupBody),
         header: expertsGemvHeader)
 
     /// One-row steps: one thread per (pair, output) with `ink2_row_dot`, the
@@ -4861,7 +5005,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let hasTouch = slcDep != nil
-                let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
+                let k3 = expertK3Lift && rows == 4
+                let usePlane3 = !isMx && (rows == 3 || k3) && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
                 let upKey = LaunchKey(
@@ -4883,7 +5028,13 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                                ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
-                    let kern = p6 != nil
+                    let kern = k3
+                        ? (p6 != nil
+                            ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchK3Kernel : plannedGateUpGroupBlocksMxP6K3Kernel)
+                            : (isMx
+                                ? (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchK3Kernel : plannedGateUpGroupBlocksMxSc3K3Kernel)
+                                : (hasTouch ? plannedGateUpGroupBlocksSc5TouchK3Kernel : plannedGateUpGroupBlocksSc5K3Kernel)))
+                        : p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
                         : (isMx
                             ? (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel)
@@ -4909,12 +5060,14 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + 10_000 * tileAt + (block > 0 ? 1_000_000 * upForm : 0)
                         + 10_000_000 * upThreads + (packedPlan ? 10_000_000_000 : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
+                let k3 = expertK3Lift && rows == 4
                 let upLaunch = launches.launch(upKey) {
                     (tileAt > 0
-                        ? plannedGateUpGroupMixedKernel
+                        ? (k3 ? plannedGateUpGroupMixedK3Kernel : plannedGateUpGroupMixedKernel)
                         : block > 0
-                            ? plannedGateUpGroupBlocksKernel
-                            : groupPlanned ? plannedGateUpGroupKernel : gateUpGroupKernel).prepare(
+                            ? (k3 ? plannedGateUpGroupBlocksK3Kernel : plannedGateUpGroupBlocksKernel)
+                            : groupPlanned
+                                ? (k3 ? plannedGateUpGroupK3Kernel : plannedGateUpGroupKernel) : gateUpGroupKernel).prepare(
                             template: template(
                                 gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: block > 0)
                                 + [("RU", gru), ("MAXP", maxPairs)]
@@ -4943,6 +5096,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let p6 = (isMx && expertMxPair6MaxB >= 1 && expertMxPair6Down) ? Inkling2MX8Pair6.lookup(down.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let skipZ = skipDeadZero && Self.expertSkipDeadZeroEnabled && Inkling2RowSkip.enabled && p6 == nil
+                let k3 = expertK3Lift && rows == 4
                 let downKey = LaunchKey(
                     kernel: (p6 != nil ? 89 : (isMx ? 81 : 79)) + flags, dtype: x.dtype, weightType: down.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
@@ -4963,7 +5117,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                                ("NARROW_MUL", useNarrow)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     else if Inkling2RowSkip.enabled { extra.append(("SKIP_ZERO", skipZ)) }
-                    let kern = p6 != nil ? plannedDownGroupBlocksMxP6Kernel : (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel)
+                    let kern = k3
+                        ? (p6 != nil ? plannedDownGroupBlocksMxP6K3Kernel : (isMx ? plannedDownGroupBlocksMxSc3K3Kernel : plannedDownGroupBlocksSc5K3Kernel))
+                        : (p6 != nil ? plannedDownGroupBlocksMxP6Kernel : (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel))
                     return kern.prepare(template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                         grid: ((hidden + downPerTile - 1) / downPerTile * downThreads, slots, 1),
                         threadGroup: (downThreads, 1, 1), outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
@@ -4975,7 +5131,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
-                    let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
+                    let useDT16 = fusedDownPostDT16Enabled && (rows == 3 || k3) && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
                     let fusedDT = useDT16 ? 16 : downThreads
                     let fusedPT = useDT16 ? 2 : downPerTile
@@ -5001,7 +5157,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
-                        return fusedDownPostSc5Kernel.prepare(
+                        return (k3 ? fusedDownPostSc5K3Kernel : fusedDownPostSc5Kernel).prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
                             threadGroup: (slots * fusedDT, 1, 1),
@@ -5024,12 +5180,14 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     + (block > 0 ? 1_000_000 * downForm : 0) + 10_000_000 * downThreads
                     + (packedPlan ? 10_000_000_000 : 0),
                 b: hidden, c: intermediate, d: experts, e: topK, f: rows)
+            let k3 = expertK3Lift && rows == 4
             let downLaunch = launches.launch(downKey) {
                 (tileAt > 0
-                    ? plannedDownGroupMixedKernel
+                    ? (k3 ? plannedDownGroupMixedK3Kernel : plannedDownGroupMixedKernel)
                     : block > 0
-                        ? plannedDownGroupBlocksKernel
-                        : groupPlanned ? plannedDownGroupKernel : downGroupKernel).prepare(
+                        ? (k3 ? plannedDownGroupBlocksK3Kernel : plannedDownGroupBlocksKernel)
+                        : groupPlanned
+                            ? (k3 ? plannedDownGroupK3Kernel : plannedDownGroupKernel) : downGroupKernel).prepare(
                         template: template(
                             down, n: hidden, k: intermediate, pf: 1, shared: block > 0)
                             + [("MAXP", maxPairs)]
