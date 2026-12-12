@@ -4688,6 +4688,21 @@ public final class Inkling2DSparkModel: Module {
         shortlistTouchWeights = (approx, weights)
     }
 
+    /// The five-mask plan uses the same packed Q3 shortlist and Q8 GRU as serving W3.
+    func canReuseMarkovPlan(head: Inkling2DSparkFoldedHead) -> Bool {
+        guard canUseFusedContiguousSDPA, canUseFusedSpec3, Self.lastLayerTrimEnabled,
+            Self.gruLatentOnlyEnabled, rnnStateQ8?.fastKind == 8, rnnContextQ8?.fastKind == 6,
+            configuration.markovRank == 256, markovHead.tokenEmbedding.weight.dtype == .bfloat16,
+            Self.approxBaseEnabled, Self.topKRefine > 0,
+            head.certified == nil, let shortlist = head.shortlist, head.shortlistFoldBits == 2,
+            head.shortlistFoldCount == shortlist.count,
+            head.shortlistFoldW != nil, head.shortlistFoldScales != nil,
+            let prepared = shortlistTouchWeights, prepared.head === head.approxBaseHead,
+            prepared.weights.list === shortlist.rows
+        else { return false }
+        return true
+    }
+
     private func finalNorm(_ down: MLXArray, residual: MLXArray) -> MLXArray {
         let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
         guard canTouch(down, rows: 2), let prepared = shortlistTouchWeights else { return hidden }

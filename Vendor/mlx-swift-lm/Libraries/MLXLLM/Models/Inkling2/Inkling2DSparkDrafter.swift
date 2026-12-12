@@ -55,6 +55,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// default ON). Replaces `PagedState` snapshot + concatenation with in-place buffer updates and
     /// fused FlashDecoding SDPA.
     static let contiguousKVEnabled = environmentSwitchDefaultOn("INKLING2_DSPARK_CONTIGUOUS_KV")
+    private static let planReuseEnabled = environmentSwitchDefaultOn(
+        "DARKBLOOM_INKLING2_DSPARK_PLAN_REUSE")
+    private static let reusableMaskCount = 5
     /// Flush queued prompt context rows during `observeCommittedTarget` when > 8 rows are queued
     /// (`INKLING2_DSPARK_PREFILL_FLUSH`, default ON), keeping Round 1 decode free of prompt-context work.
     static let prefillFlushEnabled = environmentSwitchDefaultOn("INKLING2_DSPARK_PREFILL_FLUSH")
@@ -206,7 +209,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 // fused kernels at load so no timed round pays Metal JIT compilation.
                 let c = model.configuration
                 let latent = MLXArray.zeros([1, c.markovRank], dtype: model.dtype)
-                for count in [1, 2, 3, 4] {
+                let warmPlanReuse = Self.planReuseEnabled && Self.postVerifySpeculationEnabled
+                    && Self.contiguousKVEnabled && requiredVerificationMode == .rectangularExact
+                    && commitsAcceptedPrefixPerRow && rowSkipParameters != nil
+                    && Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
+                    && model.canUseFusedSpec3 && model.canUseFusedContiguousSDPA
+                    && c.blockSize == 8 && c.hiddenSize == 2304 && c.markovRank == 256
+                    && folded.shortlistFoldBits == 2 && Inkling2DSparkModel.topKRefine > 0
+                let reuseDepths = warmPlanReuse ? [Self.reusableMaskCount] : []
+                for count in [1, 2, 3, 4] + reuseDepths {
                     let hidden = MLXArray.zeros([count, certified.columns], dtype: .bfloat16)
                     let listed = certified.approximateBaseLogits(
                         hidden, bits: Inkling2DSparkModel.dsparkBaseBits, rows: shortlist.rows)
@@ -240,6 +251,21 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                 if let sib = selected.siblingState { warm.append(sib) }
                             }
                         }
+                    }
+                    if count == Self.reusableMaskCount {
+                        let rows = hidden.reshaped(1, count, c.hiddenSize)
+                        let context = model.markovContext(
+                            rows: rows, markovFeatures: hidden[0 ..< 1],
+                            terminal: Inkling2DSparkModel.terminalContextEnabled)
+                        let reusable = ReusablePlan(
+                            rows: rows, listedLogits: listed.reshaped(1, count, -1),
+                            context: context, stateAfterAnchor: latent)
+                        let (plan, state) = reusable.resume(
+                            model: model, targets: MLXArray.zeros([1, 3], dtype: .int32),
+                            advance: MLXArray([Int32(3)]))
+                        warm.append(contentsOf: [plan.context, state])
+                        if let rows = plan.rows { warm.append(rows) }
+                        if let logits = plan.listedLogits { warm.append(logits) }
                     }
                     eval(warm)
                 }
@@ -325,7 +351,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             let ctxs = (0 ..< c.numHiddenLayers).map { _ in
                                 (keys: kDummy, values: kDummy, startSlot: 0, ctxLen: warmCtx)
                             }
-                            for dWarm in [2, 3, 4] where dWarm <= c.draftTokens {
+                            for dWarm in [2, 3, 4] + reuseDepths where dWarm <= c.draftTokens {
                                 eval(model.blockHiddenContiguous(
                                     anchor: wf, position: warmCtx, contexts: ctxs, activeDepth: dWarm))
                             }
@@ -345,7 +371,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                 var toEval = [fs.seedToken, fs.position, fs.markovFeat] + fs.metas
                                 if let bi = fs.blockInit { toEval.append(contentsOf: [bi.h, bi.residual]) }
                                 eval(toEval)
-                                if CBv2PrewarmAll.enabled, kWarm == 2 {
+                                if (CBv2PrewarmAll.enabled || warmPlanReuse), kWarm == 2 {
                                     // Speculated rounds pass the sibling flag directly (HAS_SIB variant).
                                     let fsS = model.fusedSpecPreambleAndContextKV(
                                         targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
@@ -619,6 +645,38 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         deinit { release() }
     }
 
+    struct ReusablePlan {
+        let rows: MLXArray
+        let listedLogits: MLXArray
+        let context: MLXArray
+        let stateAfterAnchor: MLXArray
+
+        var roots: [MLXArray] { [rows, listedLogits, context, stateAfterAnchor] }
+
+        func resume(model: Inkling2DSparkModel, targets: MLXArray, advance: MLXArray)
+            -> (Inkling2DSparkMarkovPlan, MLXArray)
+        {
+            let offsets = MLXArray([Int32(0), 1])
+            let tokens = targets[0, 0 ..< 2]
+            let valid = (offsets .< (advance - Int32(1))) .&& (tokens .>= Int32(0))
+                .&& (tokens .< Int32(model.configuration.vocabularySize))
+            let replay = which(valid, tokens, Int32(0))
+            // On a fork, packet column 0 contains the accepted root even if it was in draft slot 1.
+            let second = model.markovStep(
+                state: stateAfterAnchor, previous: replay[0 ..< 1], context: context[0..., 1, 0...])
+            let third = model.markovStep(
+                state: second.state, previous: replay[1 ..< 2], context: context[0..., 2, 0...])
+            let state = which(
+                advance .== Int32(3), third.state,
+                which(advance .== Int32(2), second.state, stateAfterAnchor))
+            let indices = advance + offsets
+            let plan = Inkling2DSparkMarkovPlan(
+                baseLogits: nil, context: take(context, indices, axis: 1),
+                rows: take(rows, indices, axis: 1), listedLogits: take(listedLogits, indices, axis: 1))
+            return (plan, state)
+        }
+    }
+
     final class State: CBv2MTPRequestState {
         let owner: ObjectIdentifier
         /// Next round's draft built behind the in-flight verify (`speculateNextRound`);
@@ -642,7 +700,16 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             /// Built behind a lookup verify under `CBv2MTPLookupSpeculation`: a drafter
             /// round of the same depth may take it; a lookup round never adopts it.
             var afterLookup = false
+            var reusablePlan: ReusablePlan? = nil
         }
+        var stagedReusablePlan: (written: Int, plan: ReusablePlan)?
+        var verifyingLearnedW3 = false
+
+        func clearStagedPlanReuse() {
+            stagedReusablePlan = nil
+            verifyingLearnedW3 = false
+        }
+
         var paged: PagedState?
         var contiguous: ContiguousState?
         var configuredBound = 0
@@ -765,6 +832,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.speculation = nil
         s.rowCount = nil
         s.siblingFlag = nil
+        s.clearStagedPlanReuse()
         precondition(s.stagedInputCount == 0)
         let n = observation.tokens.dim(1)
         precondition(
@@ -918,6 +986,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.speculation = nil
         s.rowCount = nil
         s.siblingFlag = nil
+        s.clearStagedPlanReuse()
         let c = configuration
         precondition(s.stagedInputCount < draftLimit && tokens.shape == [1, 1])
         if s.stagedInputCount == 0 {
@@ -1026,6 +1095,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.speculation = nil
                 s.rowCount = nil
                 s.siblingFlag = nil
+                s.clearStagedPlanReuse()
                 s.promptOnly = false
                 s.prefixMayInstall = false
                 if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
@@ -1036,11 +1106,22 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 s.stagedInputCount = depth
                 s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
                 s.siblingFlag = (spec.blockDepth == 2 && depth == 2) ? spec.siblingFlag : nil
+                let installedWritten = spec.startWritten + accepted + 1
+                if depth == 2, spec.blockDepth == depth, !spec.afterLookup,
+                    let reusable = spec.reusablePlan, s.contiguous?.written == installedWritten
+                {
+                    s.stagedReusablePlan = (written: installedWritten, plan: reusable)
+                }
                 s.roots.append(drafted)
                 return drafted
             }
         }
-        for s in states { s.speculation = nil; s.rowCount = nil; s.siblingFlag = nil }
+        for s in states {
+            s.speculation = nil
+            s.rowCount = nil
+            s.siblingFlag = nil
+            s.clearStagedPlanReuse()
+        }
         if benchmarkNullDrafts {
             // No context writes, block forward or Markov chain: drafter cost zero.
             let result = MLXArray.zeros([batch, depth], dtype: .int32)
@@ -1290,6 +1371,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         s.speculation = nil
         s.rowCount = nil
         s.siblingFlag = nil
+        s.clearStagedPlanReuse()
         guard s.stagedInputCount > 0 else { return }
         if s.stagedSeedPending {
             _ = s.pending.popLast()
@@ -1300,6 +1382,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     }
 
     private func clearRound(_ s: State) {
+        s.clearStagedPlanReuse()
         s.stagedInputCount = 0
         s.stagedSeedPending = false
         s.plan = nil
@@ -1372,8 +1455,10 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth k: Int,
         draftDepth: Int, requestState: any CBv2MTPRequestState
     ) -> [MLXArray] {
+        guard let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released
+        else { return [] }
+        defer { s.clearStagedPlanReuse() }
         guard Self.postVerifySpeculationEnabled, !benchmarkNullDrafts,
-            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
             s.speculation == nil, s.stagedInputCount >= k, k > 0,
             s.pending.isEmpty, s.restored == nil, !s.seedWritten
         else { return [] }
@@ -1393,10 +1478,12 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 
         var nextRowCount: MLXArray?
         var nextSiblingFlag: MLXArray?
-        func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
-            // Last proposal's state is discarded (latent-only): TERMINAL plan.
-            let plan = model.markovPlan(rows: rows, markovFeatures: markovFeat, head: head, terminal: Inkling2DSparkModel.terminalContextEnabled)
-            var markov: MLXArray? = nil
+        var stateAfterAnchor: MLXArray?
+        func finishPlan(
+            _ plan: Inkling2DSparkMarkovPlan, seed: MLXArray, initialState: MLXArray? = nil,
+            retainAnchorState: Bool = false
+        ) -> MLXArray {
+            var markov = initialState
             var previous = seed.reshaped(1)
             var proposals: [MLXArray] = []
             proposals.reserveCapacity(depth)
@@ -1408,10 +1495,12 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
-                    zeroState: step == 0, gateStep: gStep, previousRowCount: nextRowCount,
+                    zeroState: step == 0 && initialState == nil, gateStep: gStep,
+                    previousRowCount: nextRowCount,
                     previousProbability: probability, rowSkipParameters: rowSkipParameters,
                     needNextState: step < depth - 1)
                 markov = next.state
+                if retainAnchorState && step == 0 { stateAfterAnchor = next.state }
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
                 if useRowSkip, let rowSkipParameters {
                     let selected = model.draftWithRowSkip(
@@ -1438,6 +1527,13 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                 proposals.append(previous)
             }
             return depth == 1 ? proposals[0].reshaped(1, 1) : stacked(proposals, axis: 1)
+        }
+
+        func finishDraft(rows: MLXArray, markovFeat: MLXArray, seed: MLXArray) -> MLXArray {
+            let plan = model.markovPlan(
+                rows: rows, markovFeatures: markovFeat, head: head,
+                terminal: Inkling2DSparkModel.terminalContextEnabled)
+            return finishPlan(plan, seed: seed)
         }
 
         func fallbackPreamble() -> (accepted: MLXArray, seedToken: MLXArray, anchor: MLXArray) {
@@ -1471,19 +1567,50 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                     start: start, slots: (s0, s1, s2), kBufs: kBufs, vBufs: vBufs, depth: k,
                     embedParams: target.dsparkEmbeddingParameters,
                     siblingFlag: curSib)
-                let anchor = fused.blockInit?.residual ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
-                let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
-                let rows = model.blockHiddenContiguous(
-                    anchor: anchor, position: start + 1, contexts: contexts, activeDepth: depth,
-                    devicePositions: fused.position, contextMetas: fused.metas,
-                    preInit: fused.blockInit)
-                let ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
+                let canReuse = s.verifyingLearnedW3 && k == 2 && draftDepth == 2 && depth == 2
+                    && s.stagedInputCount == 2 && curSib != nil
+                    && model.canReuseMarkovPlan(head: head)
+                let ids: MLXArray
+                var reusablePlan: ReusablePlan?
+                if canReuse, let staged = s.stagedReusablePlan, staged.written == start {
+                    let advance = fused.position - Int32(start)
+                    let (plan, markov) = staged.plan.resume(model: model, targets: targets, advance: advance)
+                    // The resumed plan bypasses SDPA, which normally orders the in-place KV writes.
+                    let seed = depends(input: fused.seedToken, dependencies: fused.metas)
+                    ids = finishPlan(plan, seed: seed, initialState: markov)
+                } else {
+                    let anchor = fused.blockInit?.residual
+                        ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
+                    let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
+                    let prepareReusable = canReuse && s.stagedReusablePlan == nil
+                    let rows = model.blockHiddenContiguous(
+                        anchor: anchor, position: start + 1, contexts: contexts,
+                        activeDepth: prepareReusable ? Self.reusableMaskCount : depth,
+                        devicePositions: fused.position, contextMetas: fused.metas,
+                        preInit: fused.blockInit)
+                    if prepareReusable {
+                        // Only mask 4 is terminal. Masks 1...3 may update the replay state.
+                        let plan = model.markovPlan(
+                            rows: rows, markovFeatures: fused.markovFeat, head: head,
+                            terminal: Inkling2DSparkModel.terminalContextEnabled)
+                        ids = finishPlan(plan, seed: fused.seedToken, retainAnchorState: true)
+                        if let logits = plan.listedLogits, let stateAfterAnchor {
+                            reusablePlan = ReusablePlan(
+                                rows: rows, listedLogits: logits, context: plan.context,
+                                stateAfterAnchor: stateAfterAnchor)
+                        }
+                    } else {
+                        ids = finishDraft(rows: rows, markovFeat: fused.markovFeat, seed: fused.seedToken)
+                    }
+                }
                 s.speculation = State.Speculation(
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
-                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                    projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs,
+                    reusablePlan: reusablePlan)
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
+                if let reusablePlan { roots.append(contentsOf: reusablePlan.roots) }
                 if let nextRowCount { roots.append(nextRowCount) }
                 if let nextSiblingFlag { roots.append(nextSiblingFlag) }
                 return roots
@@ -1664,6 +1791,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         s.speculation = nil
         s.rowCount = nil
         s.siblingFlag = nil
+        s.clearStagedPlanReuse()
     }
 
     public func hasConfirmedSpeculation(
@@ -1692,7 +1820,12 @@ extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
 extension Inkling2DSparkDrafter: CBv2MTPSiblingFlagProvider {
     public func verificationSiblingFlag(for requestState: any CBv2MTPRequestState) -> MLXArray? {
         guard Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive else { return nil }
-        return state(requestState).siblingFlag
+        let s = state(requestState)
+        // The engine asks for this flag only for a learned, unconstrained, exact greedy W3 verify.
+        if Self.planReuseEnabled, verificationMode == .rectangularExact, perRowCommit {
+            s.verifyingLearnedW3 = s.stagedInputCount == 2 && s.siblingFlag != nil
+        }
+        return s.siblingFlag
     }
 
     public func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool {
@@ -1710,6 +1843,7 @@ extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
             seedHidden.ndim == 3, seedHidden.dim(0) == 1, seedHidden.dim(1) == 1,
             seedHidden.dim(2) == configuration.featureWidth
         else { return false }
+        s.clearStagedPlanReuse()
         // If post-verify speculation already projected pending + seed rows into contiguous K/V
         // on the GPU, adopt those buffers at zero extra GPU cost; otherwise defer projection
         // by appending `seedHidden` to `pending` (flushed in one batch on the next drafter miss).
