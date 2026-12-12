@@ -421,7 +421,11 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             """)
 
     static let codecHelpers: String =
-        "\n#define INK2_QKV_Q67_ROT \(Inkling2BytesProjection.qkvQ67RotEnabled ? 1 : 0)\n" + """
+        "\n#define INK2_QKV_Q67_ROT \(Inkling2BytesProjection.qkvQ67RotEnabled ? 1 : 0)\n"
+        + "#define INK2_PRE_FAST_LOOP \(Inkling2BytesProjection.preFastLoopEnabled ? 1 : 0)\n"
+        + "#define INK2_PRE_XY_PREFETCH \(Inkling2BytesProjection.preXYPrefetchEnabled ? 1 : 0)\n"
+        + "#define INK2_OPROJ_DIST_OHOIST \(Inkling2BytesProjection.oProjDistOhoistEnabled ? 1 : 0)\n"
+        + """
 
             // Exponent of row `row`, column `col` from its sorted escape list.
             inline uint bytes_escape(
@@ -539,14 +543,125 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     }
                 }
             }
-            inline uint bytes_pre_q67(uint u0, uint u1, uint u2) {
+            inline uint bytes_pre_q67_hi(uint u2) {
             #if INK2_QKV_Q67_ROT
-                return ((u0 & 0x78007800u) >> 4) | ((u1 & 0x78007800u) >> 8)
-                    | rotate(u2 & 0x78007800u, 4u);
+                return rotate(u2 & 0x78007800u, 4u);
             #else
-                return ((u0 & 0x78007800u) >> 4) | ((u1 & 0x78007800u) >> 8)
-                    | ((u2 & 0x40004000u) << 1) | ((u2 & 0x38003800u) >> 11);
+                return ((u2 & 0x40004000u) << 1) | ((u2 & 0x38003800u) >> 11);
             #endif
+            }
+            inline uint bytes_pre_q67(uint u0, uint u1, uint u2) {
+                return ((u0 & 0x78007800u) >> 4) | ((u1 & 0x78007800u) >> 8)
+                    | bytes_pre_q67_hi(u2);
+            }
+            inline void bytes_mma_1pair_u(
+                thread simdgroup_float8x8& acc, uint p, uint bxy) {
+                const bfloat2 q = as_type<bfloat2>(p);
+                const bfloat2 b = as_type<bfloat2>(bxy);
+                simdgroup_matrix<bfloat, 8, 8> A, B;
+                A.thread_elements()[0] = q.x; A.thread_elements()[1] = q.y;
+                B.thread_elements()[0] = b.x; B.thread_elements()[1] = b.y;
+                simdgroup_multiply_accumulate(acc, A, B, acc);
+            }
+            inline uint bytes_pre_fix_pair(
+                uint q, uint b2, const device uint* esc, const device uint* offs, uint row, uint kPair) {
+                uint p = q + b2;
+                const uint emask = ((q & 0x07800780u) + 0x00800080u) & 0x08000800u;
+                if (__builtin_expect(emask != 0u, 0)) {
+                    uint m = ((emask >> 11) & 1u) | (emask >> 26);
+                    #pragma clang loop unroll(disable)
+                    do {
+                        const uint hbit = ctz(m);
+                        m &= m - 1u;
+                        const uint e = bytes_escape(esc, offs, row, kPair + hbit);
+                        const uint sh = hbit << 4;
+                        p = (p & ~(0x7F80u << sh)) | ((e << 7) << sh);
+                    } while (m != 0u);
+                }
+                return p;
+            }
+            inline void bytes_pre_mma_fast_2x_u(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                uint4 wA, uint2 wB, uint b2, uint4 xy) {
+                uint q3_0 = ((wA.x & 0x78007800u) >> 4) + b2;
+                bytes_mma_1pair_u(a0, (wA.x & 0x87FF87FFu) + b2, xy.x);
+                uint q3_1 = ((wA.w & 0x78007800u) >> 4) + b2;
+                bytes_mma_1pair_u(a1, (wA.w & 0x87FF87FFu) + b2, xy.x);
+                q3_0 |= (wA.y & 0x78007800u) >> 8;
+                bytes_mma_1pair_u(a0, (wA.y & 0x87FF87FFu) + b2, xy.y);
+                q3_1 |= (wB.x & 0x78007800u) >> 8;
+                bytes_mma_1pair_u(a1, (wB.x & 0x87FF87FFu) + b2, xy.y);
+                q3_0 |= bytes_pre_q67_hi(wA.z);
+                bytes_mma_1pair_u(a0, (wA.z & 0x87FF87FFu) + b2, xy.z);
+                q3_1 |= bytes_pre_q67_hi(wB.y);
+                bytes_mma_1pair_u(a1, (wB.y & 0x87FF87FFu) + b2, xy.z);
+                bytes_mma_1pair_u(a0, q3_0, xy.w);
+                bytes_mma_1pair_u(a1, q3_1, xy.w);
+            }
+            inline void bytes_pre_mma_esc_2x_u(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                uint4 wA, uint2 wB, const device uint* esc, const device uint* offs,
+                uint row0, uint d1, uint k0, uint b2, uint4 xy) {
+                #pragma clang loop unroll(disable)
+                for (int rr = 0; rr < 2; rr++) {
+                    const uint u0 = rr == 0 ? wA.x : wA.w;
+                    const uint u1 = rr == 0 ? wA.y : wB.x;
+                    const uint u2 = rr == 0 ? wA.z : wB.y;
+                    const uint rw = rr == 0 ? row0 : (row0 + d1);
+                    #pragma clang loop unroll(disable)
+                    for (int pi = 0; pi < 4; pi++) {
+                        const uint q = (pi == 0) ? (u0 & 0x87FF87FFu)
+                            : (pi == 1) ? (u1 & 0x87FF87FFu)
+                            : (pi == 2) ? (u2 & 0x87FF87FFu)
+                            : bytes_pre_q67(u0, u1, u2);
+                        const uint bxy = (pi == 0) ? xy.x : (pi == 1) ? xy.y : (pi == 2) ? xy.z : xy.w;
+                        const uint p = bytes_pre_fix_pair(q, b2, esc, offs, rw, k0 + uint(pi) * 2u);
+                        if (rr == 0) bytes_mma_1pair_u(a0, p, bxy);
+                        else bytes_mma_1pair_u(a1, p, bxy);
+                    }
+                }
+            }
+            inline void bytes_pre_mma_fast_2x_bf(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                uint4 wA, uint2 wB, uint b2, bfloat4 ub, bfloat4 vb) {
+                uint q3_0 = ((wA.x & 0x78007800u) >> 4) + b2;
+                bytes_mma_1pair(a0, (wA.x & 0x87FF87FFu) + b2, ub.x, vb.x);
+                uint q3_1 = ((wA.w & 0x78007800u) >> 4) + b2;
+                bytes_mma_1pair(a1, (wA.w & 0x87FF87FFu) + b2, ub.x, vb.x);
+                q3_0 |= (wA.y & 0x78007800u) >> 8;
+                bytes_mma_1pair(a0, (wA.y & 0x87FF87FFu) + b2, ub.y, vb.y);
+                q3_1 |= (wB.x & 0x78007800u) >> 8;
+                bytes_mma_1pair(a1, (wB.x & 0x87FF87FFu) + b2, ub.y, vb.y);
+                q3_0 |= bytes_pre_q67_hi(wA.z);
+                bytes_mma_1pair(a0, (wA.z & 0x87FF87FFu) + b2, ub.z, vb.z);
+                q3_1 |= bytes_pre_q67_hi(wB.y);
+                bytes_mma_1pair(a1, (wB.y & 0x87FF87FFu) + b2, ub.z, vb.z);
+                bytes_mma_1pair(a0, q3_0, ub.w, vb.w);
+                bytes_mma_1pair(a1, q3_1, ub.w, vb.w);
+            }
+            inline void bytes_pre_mma_esc_2x_bf(
+                thread simdgroup_float8x8& a0, thread simdgroup_float8x8& a1,
+                uint4 wA, uint2 wB, const device uint* esc, const device uint* offs,
+                uint row0, uint d1, uint k0, uint b2, bfloat4 ub, bfloat4 vb) {
+                #pragma clang loop unroll(disable)
+                for (int rr = 0; rr < 2; rr++) {
+                    const uint u0 = rr == 0 ? wA.x : wA.w;
+                    const uint u1 = rr == 0 ? wA.y : wB.x;
+                    const uint u2 = rr == 0 ? wA.z : wB.y;
+                    const uint rw = rr == 0 ? row0 : (row0 + d1);
+                    #pragma clang loop unroll(disable)
+                    for (int pi = 0; pi < 4; pi++) {
+                        const uint q = (pi == 0) ? (u0 & 0x87FF87FFu)
+                            : (pi == 1) ? (u1 & 0x87FF87FFu)
+                            : (pi == 2) ? (u2 & 0x87FF87FFu)
+                            : bytes_pre_q67(u0, u1, u2);
+                        const bfloat bu = (pi == 0) ? ub.x : (pi == 1) ? ub.y : (pi == 2) ? ub.z : ub.w;
+                        const bfloat bv = (pi == 0) ? vb.x : (pi == 1) ? vb.y : (pi == 2) ? vb.z : vb.w;
+                        const uint p = bytes_pre_fix_pair(q, b2, esc, offs, rw, k0 + uint(pi) * 2u);
+                        if (rr == 0) bytes_mma_1pair(a0, p, bu, bv);
+                        else bytes_mma_1pair(a1, p, bu, bv);
+                    }
+                }
             }
             inline void bytes_pre_mma_esc_row(
                 thread simdgroup_float8x8& acc, uint u0, uint u1, uint u2, uint b2,
@@ -1375,6 +1490,181 @@ if constexpr (NR == 2) {
         header: header)
 
     fileprivate static let segmentedPreSource = """
+#if INK2_PRE_FAST_LOOP
+constexpr int NSB = K / 32;
+constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
+constexpr int BUF_ROW = 10;
+constexpr int BUF_HALF = 80;
+constexpr int BUF_SG = 160;
+constexpr bool ALL_X0 = (X0 == 0) && (NSEG <= 1 || X1 == 0) && (NSEG <= 2 || X2 == 0)
+    && (NSEG <= 3 || X3 == 0) && (NSEG <= 4 || X4 == 0) && (NSEG <= 5 || X5 == 0)
+    && (NSEG <= 6 || X6 == 0) && (NSEG <= 7 || X7 == 0);
+const uint lane = thread_index_in_simdgroup;
+const int ks = int(simdgroup_index_in_threadgroup);
+const int gtile = int(threadgroup_position_in_grid.x);
+const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
+uint4 wA = uint4(0u);
+uint2 wB = uint2(0u);
+if (SK <= NSB || ks < NSB) {
+    wA = ((const device uint4*)tp)[lane];
+    wB = ((const device uint2*)(tp + 128u))[lane];
+}
+uint em = escMask[gtile * SK + ks];
+const uint qid = lane >> 2;
+const uint fm = (qid & 4u) + ((lane >> 1) & 3u);
+const uint fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
+int srcId = 0;
+if constexpr (!ALL_X0) {
+    const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
+    const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
+    int tile = gtile, seg = 0;
+    for (; seg < NSEG - 1; seg++) {
+        const int tiles = (sizes[seg] + 15) / 16;
+        if (tile < tiles) break;
+        tile -= tiles;
+    }
+    srcId = sources[seg];
+}
+const device T* xsel = FLAT_PAIRS ? x0 + size_t(srcId) * 4u * uint(K)
+    : (srcId == 0 ? x0 : srcId == 1 ? x1 : x2);
+threadgroup float buf[SK * BUF_SG];
+simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+if (SK <= NSB || ks < NSB) {
+    if constexpr (PAIRED_X) {
+        const device uint4* pairInput = (const device uint4*)(xsel + (fn != 0u ? 2u * uint(K) : 0u))
+            + uint(ks) * 8u + fm;
+#if INK2_PRE_XY_PREFETCH
+        uint4 xy = *pairInput;
+#endif
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+#if !INK2_PRE_XY_PREFETCH
+            const uint4 xy = *pairInput;
+            pairInput += SK * 8u;
+#endif
+            uint4 nA = uint4(0u);
+            uint2 nB = uint2(0u);
+#if INK2_PRE_XY_PREFETCH
+            uint4 nXY = uint4(0u);
+#endif
+            if (s + SK < NSB) {
+                tp += SK * 192u;
+                nA = ((const device uint4*)tp)[lane];
+                nB = ((const device uint2*)(tp + 128u))[lane];
+#if INK2_PRE_XY_PREFETCH
+                pairInput += SK * 8u;
+                nXY = *pairInput;
+#endif
+            }
+            if (__builtin_expect((em & 1u) == 0u, 1)) {
+                bytes_pre_mma_fast_2x_u(a0, a1, wA, wB, B2, xy);
+            } else {
+                const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
+                int tileC = gtile, segC = 0, colC = 0;
+                for (; segC < NSEG - 1; segC++) {
+                    const int tiles = (sizes[segC] + 15) / 16;
+                    if (tileC < tiles) break;
+                    tileC -= tiles; colC += sizes[segC];
+                }
+                const int nsegC = sizes[segC], first0C = tileC * 16, nb0C = min(first0C, nsegC - 8);
+                const uint d1C = uint(((first0C + 8 < nsegC) ? min(first0C + 8, nsegC - 8) : nb0C) - nb0C);
+                const uint qidC = lane >> 2;
+                const uint fmC = (qidC & 4u) + ((lane >> 1) & 3u);
+                const uint fnC = ((qidC & 2u) << 1) + ((lane & 1u) << 1);
+                bytes_pre_mma_esc_2x_u(
+                    a0, a1, wA, wB, esc, offs, uint(colC + nb0C) + fmC, d1C,
+                    uint(s) * 32u + (fnC >> 1) * 8u, B2, xy);
+            }
+            wA = nA; wB = nB;
+#if INK2_PRE_XY_PREFETCH
+            xy = nXY;
+#endif
+            em >>= 1;
+        }
+    } else {
+        const int lr = min(int(x0_shape[0]), max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
+        const uint sh = (fm & 1u) ? 16u : 0u;
+        const uint sub = fn >> 1, xoff = (fm >> 1) * 8u;
+        const device T* xP = xsel + min(sub, uint(lr - 1)) * uint(K) + xoff + uint(ks) * 32u;
+        const uint baseLane = lane & ~9u;
+        const uint src01 = uint(bytes_shuf_lane(baseLane, min(int(fn), lr - 1)))
+            | (uint(bytes_shuf_lane(baseLane, min(int(fn + 1u), lr - 1))) << 16);
+        const uint xo0 = uint(min(int(fn), lr - 1) * K), xo1 = uint(min(int(fn + 1u), lr - 1) * K);
+        const device T* xp0 = xsel + xo0 + xoff + uint(ks) * 32u;
+        const uint xDelta = xo1 - xo0;
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+            uint4 xw = uint4(0u);
+            if constexpr (SHUF) {
+                xw = *((const device uint4*)xP);
+                xP += SK * 32u;
+            }
+            uint4 nA = uint4(0u);
+            uint2 nB = uint2(0u);
+            if (s + SK < NSB) {
+                tp += SK * 192u;
+                nA = ((const device uint4*)tp)[lane];
+                nB = ((const device uint2*)(tp + 128u))[lane];
+            }
+            bfloat4 ub, vb;
+            if constexpr (SHUF) {
+                const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01)), simd_shuffle(mr.y, ushort(src01))));
+                vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01 >> 16)), simd_shuffle(mr.y, ushort(src01 >> 16))));
+            } else {
+                ub = as_type<bfloat4>(ushort4((*((const device uint4*)xp0)) >> sh));
+                vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta))) >> sh));
+                xp0 += SK * 32u;
+            }
+            if (__builtin_expect((em & 1u) == 0u, 1)) {
+                bytes_pre_mma_fast_2x_bf(a0, a1, wA, wB, B2, ub, vb);
+            } else {
+                const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
+                int tileC = gtile, segC = 0, colC = 0;
+                for (; segC < NSEG - 1; segC++) {
+                    const int tiles = (sizes[segC] + 15) / 16;
+                    if (tileC < tiles) break;
+                    tileC -= tiles; colC += sizes[segC];
+                }
+                const int nsegC = sizes[segC], first0C = tileC * 16, nb0C = min(first0C, nsegC - 8);
+                const uint d1C = uint(((first0C + 8 < nsegC) ? min(first0C + 8, nsegC - 8) : nb0C) - nb0C);
+                bytes_pre_mma_esc_2x_bf(
+                    a0, a1, wA, wB, esc, offs, uint(colC + nb0C) + fm, d1C,
+                    uint(s) * 32u + sub * 8u, B2, ub, vb);
+            }
+            wA = nA; wB = nB; em >>= 1;
+        }
+    }
+}
+threadgroup float* mine = buf + ks * BUF_SG;
+simdgroup_store(a0, mine, BUF_ROW);
+simdgroup_store(a1, mine + BUF_HALF, BUF_ROW);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const int tid = int(thread_index_in_threadgroup);
+const int countE = min(PAIRED_X ? 3 : int(x0_shape[0]), max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
+if (tid >= 16 * countE) return;
+const int sizesE[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
+int tileE = gtile, segE = 0, colE = 0;
+for (; segE < NSEG - 1; segE++) {
+    const int tiles = (sizesE[segE] + 15) / 16;
+    if (tileE < tiles) break;
+    tileE -= tiles; colE += sizesE[segE];
+}
+const int nsegE = sizesE[segE], first0E = tileE * 16;
+for (int e = tid; e < 16 * countE; e += int(threads_per_threadgroup.x)) {
+    const int c = e >> 4, cl = e & 15, h = cl >> 3, nl = cl & 7;
+    const int first = first0E + h * 8;
+    if (first >= nsegE) continue;
+    const int nb = min(first, nsegE - 8), n = nb + nl;
+    if (n < first || n >= nsegE) continue;
+    const int at = h * BUF_HALF + nl * BUF_ROW + c;
+    float v = buf[at];
+    #pragma unroll
+    for (int s = 1; s < SK; s++) v += buf[s * BUF_SG + at];
+    out[size_t(c) * NTOT + colE + n] = static_cast<OT>(v);
+}
+#else
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
@@ -1463,6 +1753,7 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
     float v = buf[at]; for (int s = 1; s < SK; s++) v += buf[s * 128 + at];
     out[size_t(c) * NTOT + colE + n] = static_cast<OT>(v);
 }
+#endif
 """
 
     /// Tile-interleaved NR=2 PF=1 Pre-Add `segmentedKernel` (single linear stream with `uint4+uint2`,
@@ -1899,6 +2190,307 @@ if constexpr (PAREPI) {
         ensureRowContiguous: false)
 
     fileprivate static let oProjPostAttnConvPreSource = """
+#if INK2_PRE_FAST_LOOP
+constexpr int NSB = K / 32;
+constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
+constexpr int BUF_ROW = 10;
+constexpr int BUF_HALF = 80;
+constexpr int BUF_SG = 160;
+constexpr bool DIST_OHOIST = PAREPI && OHOIST && (SK >= 8) && (INK2_OPROJ_DIST_OHOIST != 0);
+constexpr bool LEGACY_OHOIST = PAREPI && OHOIST && !DIST_OHOIST;
+const uint lane = thread_index_in_simdgroup;
+const int ks = int(simdgroup_index_in_threadgroup);
+const int tid = int(thread_index_in_threadgroup);
+const int gtile = int(threadgroup_position_in_grid.x);
+const int first0 = gtile * 16;
+const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
+uint4 wA = uint4(0u);
+uint2 wB = uint2(0u);
+if (SK <= NSB || ks < NSB) {
+    wA = ((const device uint4*)tp)[lane];
+    wB = ((const device uint2*)(tp + 128u))[lane];
+}
+uint em = escMask[gtile * SK + ks];
+const uint qid = lane >> 2;
+const uint fm = (qid & 4u) + ((lane >> 1) & 3u);
+const uint fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
+const device uint4* pairAtt = nullptr;
+#if INK2_PRE_XY_PREFETCH
+uint4 xy = uint4(0u);
+#endif
+if constexpr (PREPACKED) {
+    pairAtt = (const device uint4*)(att + (fn != 0u ? 2u * uint(K) : 0u))
+        + uint(ks) * 8u + fm;
+#if INK2_PRE_XY_PREFETCH
+    if (SK <= NSB || ks < NSB) {
+        xy = *pairAtt;
+    }
+#endif
+}
+threadgroup float buf[SK * BUF_SG];
+threadgroup float4 tg_c4[DIST_OHOIST ? 16 : 1];
+threadgroup uint tg_hid[(DIST_OHOIST && !BOUNDARY) ? 64 : 1];
+threadgroup ushort tg_ap[DIST_OHOIST ? 96 : 1];
+// Distributed 1-GPR OHOIST: spreads cw (64), hid (<=64), ap (<=96) across 224 threads -> 1 live GPR across K-loop.
+uint oh_word = 0u;
+if constexpr (DIST_OHOIST) {
+    if (tid < 64) {
+        oh_word = ((const device uint*)cw)[first0 * 4 + tid];
+    } else if (tid < 128) {
+        if constexpr (!BOUNDARY) {
+            const int u = tid - 64;
+            const int r = u >> 3;
+            const int p2 = u & 7;
+            const int count0 = PREPACKED ? prod_shape[0] : att_shape[0];
+            if (r < count0) {
+                oh_word = ((const device uint*)(hid + size_t(r) * N + first0))[p2];
+            }
+        }
+    } else if (tid < 224) {
+        const int u = tid - 128;
+        const int ab = (u >= 48) ? 1 : 0;
+        if (ab < ap_shape[0]) {
+            const int rem = u - ab * 48;
+            const int aq = rem >> 4;
+            const int acl = rem & 15;
+            const bfloat av = ap[int64_t(ab) * ap_strides[0] + int64_t(aq) * ap_strides[1]
+                + int64_t(first0 + acl) * ap_strides[2]];
+            oh_word = uint(as_type<ushort>(av));
+        }
+    }
+}
+float4 oh_c4 = float4(0.0f);
+float oh_hv = 0.0f;
+bfloat oh_hh[3] = {bfloat(0), bfloat(0), bfloat(0)};
+if constexpr (LEGACY_OHOIST) {
+    const int count0 = PREPACKED ? prod_shape[0] : att_shape[0];
+    const int lr0 = min(count0, max(1, liveRows[0]));
+    if (tid < 16 * lr0) {
+        const int r = tid >> 4, n = first0 + (tid & 15);
+        const int L = LC > 0 ? LC : int(lp[0]);
+        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const int b = LC == 1 ? r : (r / L);
+        const int t = LC == 1 ? 0 : (r % L);
+        oh_c4 = ((const device float4*)cw)[n];
+        oh_hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
+        const int64_t eb = b * ap_strides[0] + int64_t(n) * ap_strides[2];
+        const int q0 = (sib && t == 2) ? 1 : t;
+        #pragma unroll
+        for (int j = 0; j < 3; j++) {
+            if (q0 + j < 3) oh_hh[j] = ap[eb + (q0 + j) * ap_strides[1]];
+        }
+    }
+}
+simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+if (SK <= NSB || ks < NSB) {
+    if constexpr (PREPACKED) {
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+#if !INK2_PRE_XY_PREFETCH
+            const uint4 xy = *pairAtt;
+            pairAtt += SK * 8u;
+#endif
+            uint4 nA = uint4(0u);
+            uint2 nB = uint2(0u);
+#if INK2_PRE_XY_PREFETCH
+            uint4 nXY = uint4(0u);
+#endif
+            if (s + SK < NSB) {
+                tp += SK * 192u;
+                nA = ((const device uint4*)tp)[lane];
+                nB = ((const device uint2*)(tp + 128u))[lane];
+#if INK2_PRE_XY_PREFETCH
+                pairAtt += SK * 8u;
+                nXY = *pairAtt;
+#endif
+            }
+            if (__builtin_expect((em & 1u) == 0u, 1)) {
+                bytes_pre_mma_fast_2x_u(a0, a1, wA, wB, B2, xy);
+            } else {
+                const uint qidC = lane >> 2;
+                const uint fmC = (qidC & 4u) + ((lane >> 1) & 3u);
+                const uint fnC = ((qidC & 2u) << 1) + ((lane & 1u) << 1);
+                bytes_pre_mma_esc_2x_u(
+                    a0, a1, wA, wB, esc, offs, uint(gtile * 16) + fmC, 8u,
+                    uint(s) * 32u + (fnC >> 1) * 8u, B2, xy);
+            }
+            wA = nA; wB = nB;
+#if INK2_PRE_XY_PREFETCH
+            xy = nXY;
+#endif
+            em >>= 1;
+        }
+    } else {
+        const int lr = min(int(att_shape[0]), max(1, liveRows[0]));
+        const uint sh = (fm & 1u) ? 16u : 0u;
+        const uint sub = fn >> 1;
+        const uint xoff = (fm >> 1) * 8u;
+        const uint myR = min(sub, uint(lr - 1)), baseLane = lane & ~9u;
+        const uint aBase = myR * uint(K) + xoff;
+        const uint pBase = myR * uint(PNTOT) + uint(GO) + xoff;
+        const uint r0 = min(fn, uint(lr - 1)), r1 = min(fn + 1u, uint(lr - 1));
+        const bool sameR = (r1 == r0);
+        const uint a0Base = r0 * uint(K) + xoff, a1Base = r1 * uint(K) + xoff;
+        const uint p0Base = r0 * uint(PNTOT) + uint(GO) + xoff, p1Base = r1 * uint(PNTOT) + uint(GO) + xoff;
+        const uint src01 = uint(bytes_shuf_lane(baseLane, int(r0)))
+            | (uint(bytes_shuf_lane(baseLane, int(r1))) << 16);
+        #pragma clang loop unroll(disable)
+        for (int s = ks; s < NSB; s += SK) {
+            uint4 nA = uint4(0u);
+            uint2 nB = uint2(0u);
+            if (s + SK < NSB) {
+                tp += SK * 192u;
+                nA = ((const device uint4*)tp)[lane];
+                nB = ((const device uint2*)(tp + 128u))[lane];
+            }
+            bfloat4 ub, vb;
+            bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
+            if (__builtin_expect((em & 1u) == 0u, 1)) {
+                bytes_pre_mma_fast_2x_bf(a0, a1, wA, wB, B2, ub, vb);
+            } else {
+                bytes_pre_mma_esc_2x_bf(
+                    a0, a1, wA, wB, esc, offs, uint(gtile * 16) + fm, 8u,
+                    uint(s) * 32u + sub * 8u, B2, ub, vb);
+            }
+            wA = nA; wB = nB; em >>= 1;
+        }
+    }
+}
+threadgroup float* mine = buf + ks * BUF_SG;
+simdgroup_store(a0, mine, BUF_ROW);
+simdgroup_store(a1, mine + BUF_HALF, BUF_ROW);
+if constexpr (DIST_OHOIST) {
+    if (tid < 64) {
+        ((threadgroup uint*)tg_c4)[tid] = oh_word;
+    } else if (tid < 128) {
+        if constexpr (!BOUNDARY) {
+            tg_hid[tid - 64] = oh_word;
+        }
+    } else if (tid < 224) {
+        tg_ap[tid - 128] = ushort(oh_word);
+    }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const int countE = PREPACKED ? prod_shape[0] : att_shape[0];
+const int lrE = min(countE, max(1, liveRows[0]));
+if constexpr (PAREPI) {
+    constexpr int NC = 16;
+    if (tid < NC * lrE) {
+        const int r = tid >> 4, cl = tid & 15;
+        const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
+        const int L = LC > 0 ? LC : int(lp[0]);
+        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const int b = LC == 1 ? r : (r / L);
+        const int t = LC == 1 ? 0 : (r % L);
+        const int baseAt = h * BUF_HALF + nl * BUF_ROW;
+        float4 c4;
+        if constexpr (DIST_OHOIST) {
+            c4 = tg_c4[cl];
+        } else if constexpr (LEGACY_OHOIST) {
+            c4 = oh_c4;
+        } else {
+            c4 = ((const device float4*)cw)[n];
+        }
+        const float norm = 1.0f / metal::precise::sqrt(5.0f);
+        float hv = 0.0f;
+        if constexpr (!BOUNDARY) {
+            if constexpr (DIST_OHOIST) {
+                hv = float(((const threadgroup bfloat*)tg_hid)[r * 16 + cl]);
+            } else if constexpr (LEGACY_OHOIST) {
+                hv = oh_hv;
+            } else {
+                hv = float(hid[size_t(r) * N + n]);
+            }
+        }
+        const int q0 = (sib && t == 2) ? 1 : t;
+        bfloat hh[3];
+        #pragma unroll
+        for (int j = 0; j < 3; j++) {
+            const int q = q0 + j;
+            if (q < 3) {
+                if constexpr (DIST_OHOIST) {
+                    if (b < 2) {
+                        hh[j] = as_type<bfloat>(tg_ap[(b * 3 + q) * 16 + cl]);
+                    } else {
+                        hh[j] = ap[int64_t(b) * ap_strides[0] + int64_t(q) * ap_strides[1] + int64_t(n) * ap_strides[2]];
+                    }
+                } else if constexpr (LEGACY_OHOIST) {
+                    hh[j] = oh_hh[j];
+                } else {
+                    hh[j] = ap[int64_t(b) * ap_strides[0] + int64_t(q) * ap_strides[1] + int64_t(n) * ap_strides[2]];
+                }
+            } else {
+                const int atq = baseAt + (r - t) + (q - 3);
+                float vq = buf[atq];
+                #pragma unroll
+                for (int s = 1; s < SK; s++) vq += buf[s * BUF_SG + atq];
+                hh[j] = static_cast<bfloat>(vq);
+            }
+        }
+        const int at = baseAt + r;
+        float v = buf[at];
+        #pragma unroll
+        for (int s = 1; s < SK; s++) v += buf[s * BUF_SG + at];
+        const bfloat h3 = static_cast<bfloat>(v);
+        float acc = fma(float(hh[0]), c4.x, 0.0f);
+        acc = fma(float(hh[1]), c4.y, acc);
+        acc = fma(float(hh[2]), c4.z, acc);
+        const float now = float(h3);
+        acc = fma(now, c4.w, acc);
+        float y = (acc + now) * norm;
+        if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+        res[size_t(r) * N + n] = BOUNDARY ? y : hv + y;
+        if (CAP || t == L - 1) {
+            const size_t base = size_t(CAP ? r : b) * 3;
+            an[(base + 0) * N + n] = hh[1];
+            an[(base + 1) * N + n] = hh[2];
+            an[(base + 2) * N + n] = h3;
+        }
+    }
+} else if (tid < 16) {
+    const int h = tid >> 3, nl = tid & 7, n = first0 + tid;
+    const float4 c4 = ((const device float4*)cw)[n];
+    const float norm = 1.0f / metal::precise::sqrt(5.0f);
+    const int L = LC > 0 ? LC : int(lp[0]);
+    const bool sib = (L == 3) && (lp[1] != 0.0f);
+    const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
+    const int baseAt = h * BUF_HALF + nl * BUF_ROW;
+    bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
+    bfloat sh0 = bfloat(0), sh1 = bfloat(0), sh2 = bfloat(0);
+    for (int r = 0; r < lrE; r++) {
+        const int b = LC == 1 ? r : (r / L);
+        const int t = LC == 1 ? 0 : (r % L);
+        if (t == 0) {
+            const int64_t eb = b * aps0 + int64_t(n) * aps2;
+            h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
+        } else if (sib && t == 2) {
+            h0 = sh0; h1 = sh1; h2 = sh2;
+        }
+        const int at = baseAt + r;
+        float v = buf[at];
+        #pragma unroll
+        for (int s = 1; s < SK; s++) v += buf[s * BUF_SG + at];
+        const bfloat h3 = static_cast<bfloat>(v);
+        float acc = fma(float(h0), c4.x, 0.0f);
+        acc = fma(float(h1), c4.y, acc);
+        acc = fma(float(h2), c4.z, acc);
+        const float now = float(h3);
+        acc = fma(now, c4.w, acc);
+        float y = (acc + now) * norm;
+        if constexpr (RR) { y = float(static_cast<bfloat>(y)); }
+        res[size_t(r) * N + n] = BOUNDARY ? y : float(hid[size_t(r) * N + n]) + y;
+        if (CAP || t == L - 1) {
+            const size_t base = size_t(CAP ? r : b) * 3;
+            an[(base + 0) * N + n] = h1;
+            an[(base + 1) * N + n] = h2;
+            an[(base + 2) * N + n] = h3;
+        }
+        h0 = h1; h1 = h2; h2 = h3;
+        if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
+    }
+}
+#else
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
@@ -2076,6 +2668,7 @@ if constexpr (PAREPI) {
         if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
     }
 }
+#endif
 """
 
     /// Tile-interleaved NR=2 PF=1 Pre-Add `oProjPostAttnConv` (`uint4+uint2` coalesced stream,
@@ -2279,6 +2872,36 @@ public enum Inkling2BytesProjection {
     /// (`rotate(u2 & 0x78007800u, 4u)`, 11->8 ops, 0-ULP, default ON).
     static let qkvQ67RotEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_QKV_Q67_ROT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_PRE_FAST_LOOP=0` reverts `segmentedPreKernel` and `oProjPostAttnConvPreKernel`
+    /// to baseline loop/epilogue (`0-ULP`, default ON): direct `uint4 xy` MMA operands, incremental Q67
+    /// extraction with pre-added B2, rolled single-`bytes_escape` cold path, cycle-1 weight/escMask hoist,
+    /// zero-bank-conflict `BUF_ROW=10` reduction, and compact coalesced QKV epilogue.
+    static let preFastLoopEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PRE_FAST_LOOP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_PRE_XY_PREFETCH=0` disables software-pipelined `xy`/`nXY` activation
+    /// double-buffering in `segmentedPreKernel` (`PAIRED_X`) and `oProjPostAttnConvPreKernel` (`PREPACKED`).
+    static let preXYPrefetchEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PRE_XY_PREFETCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_OPROJ_DIST_OHOIST=0` reverts distributed 1-GPR `OHOIST` (224 threads -> TG SRAM,
+    /// -6 live GPRs across K-loop, 3-4x fewer `cw`/`ap` loads, zero `liveRows`/`lp` prologue stall) to per-thread `OHOIST`.
+    static let oProjDistOhoistEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_DIST_OHOIST"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_SLC_TOUCH_CL_STRIDE=0` reverts `slcTouch` default stride from 128 B cache-line
+    /// stride (`STRIDE=8`, matching DSpark/MoE SLC touch) back to `STRIDE=1` (`0-ULP`, default ON).
+    static let slcTouchCacheLineStride: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_CL_STRIDE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
@@ -2581,7 +3204,7 @@ public enum Inkling2BytesProjection {
         tgsOverride: Int? = nil, strideOverride: Int = 1
     ) -> MLXArray? {
         guard byteCount > 0 else { return nil }
-        let effStride = max(1, strideOverride)
+        let effStride = max(1, (strideOverride == 1 && slcTouchCacheLineStride) ? 8 : strideOverride)
         let nVec4 = min(buffer.nbytes / 16, byteCount / 16) / effStride
         guard nVec4 > 0 else { return nil }
         let tgs = max(1, min(tgsOverride ?? slcTouchTGs, 128))
