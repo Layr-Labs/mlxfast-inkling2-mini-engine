@@ -1480,16 +1480,19 @@ simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 if (ks < NSB) {
     const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
-    uint4 wA = ((const device uint4*)tp)[lane];
-    uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+    // Two steps (s, s + SK) per iteration: the weights of both steps are loaded
+    // first, then each step runs in order with its own activations.
     #pragma clang loop unroll(disable)
-    for (int s = ks; s < NSB; s += SK) {
-        uint4 nA = uint4(0u); uint2 nB = uint2(0u);
-        if (s + SK < NSB) {
-            tp += SK * 192u;
-            nA = ((const device uint4*)tp)[lane];
-            nB = ((const device uint2*)(tp + 128u))[lane];
+    for (int s = ks; s < NSB; s += 2 * SK) {
+        const bool two = s + SK < NSB;
+        const uint4 wA = ((const device uint4*)tp)[lane];
+        const uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+        uint4 wC = uint4(0u); uint2 wD = uint2(0u);
+        if (two) {
+            wC = ((const device uint4*)(tp + SK * 192u))[lane];
+            wD = ((const device uint2*)(tp + SK * 192u + 128u))[lane];
         }
+        tp += 2 * SK * 192u;
         bfloat4 ub, vb;
         if constexpr (PAIRED_X) {
             const uint4 xy = *pairInput; pairInput += SK * 8u;
@@ -1506,7 +1509,25 @@ if (ks < NSB) {
             xp0 += SK * 32u;
         }
         bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, d1, uint(s) * 32u + sub * 8u, B2, ub, vb);
-        wA = nA; wB = nB; em >>= STEP_BITS;
+        em >>= STEP_BITS;
+        if (two) {
+            if constexpr (PAIRED_X) {
+                const uint4 xy = *pairInput; pairInput += SK * 8u;
+                ub = as_type<bfloat4>(ushort4(xy));
+                vb = as_type<bfloat4>(ushort4(xy >> 16u));
+            } else if constexpr (SHUF) {
+                const uint4 xw = *((const device uint4*)xP); xP += SK * 32u;
+                const uint2 mr = as_type<uint2>(ushort4(xw >> sh));
+                ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01)), simd_shuffle(mr.y, ushort(src01))));
+                vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01 >> 16)), simd_shuffle(mr.y, ushort(src01 >> 16))));
+            } else {
+                ub = as_type<bfloat4>(ushort4((*((const device uint4*)xp0)) >> sh));
+                vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta))) >> sh));
+                xp0 += SK * 32u;
+            }
+            bytes_pre_mma_2x(a0, a1, wC, wD, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, d1, uint(s + SK) * 32u + sub * 8u, B2, ub, vb);
+            em >>= STEP_BITS;
+        }
     }
 }
 threadgroup float* mine = buf + ks * STRIDE;
@@ -2031,24 +2052,36 @@ simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 if (ks < NSB) {
     const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
-    uint4 wA = ((const device uint4*)tp)[lane];
-    uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+    // Two steps (s, s + SK) per iteration: the weights of both steps are loaded
+    // first, then each step runs in order with its own activations.
     if constexpr (PREPACKED) {
         const device uint4* pairAtt = (const device uint4*)(att + (fn != 0u ? 2u * uint(K) : 0u))
             + uint(ks) * 8u + fm;
         #pragma clang loop unroll(disable)
-        for (int s = ks; s < NSB; s += SK) {
-            uint4 nA = uint4(0u); uint2 nB = uint2(0u);
-            if (s + SK < NSB) {
-                tp += SK * 192u;
-                nA = ((const device uint4*)tp)[lane];
-                nB = ((const device uint2*)(tp + 128u))[lane];
+        for (int s = ks; s < NSB; s += 2 * SK) {
+            const bool two = s + SK < NSB;
+            const uint4 wA = ((const device uint4*)tp)[lane];
+            const uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+            uint4 wC = uint4(0u); uint2 wD = uint2(0u);
+            if (two) {
+                wC = ((const device uint4*)(tp + SK * 192u))[lane];
+                wD = ((const device uint2*)(tp + SK * 192u + 128u))[lane];
             }
-            const uint4 xy = *pairAtt; pairAtt += SK * 8u;
-            const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
-            const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
-            bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
-            wA = nA; wB = nB; em >>= STEP_BITS;
+            tp += 2 * SK * 192u;
+            {
+                const uint4 xy = *pairAtt; pairAtt += SK * 8u;
+                const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
+                const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
+                bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
+                em >>= STEP_BITS;
+            }
+            if (two) {
+                const uint4 xy = *pairAtt; pairAtt += SK * 8u;
+                const bfloat4 ub = as_type<bfloat4>(ushort4(xy));
+                const bfloat4 vb = as_type<bfloat4>(ushort4(xy >> 16u));
+                bytes_pre_mma_2x(a0, a1, wC, wD, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s + SK) * 32u + sub * 8u, B2, ub, vb);
+                em >>= STEP_BITS;
+            }
         }
     } else {
         const uint sh = (fm & 1u) ? 16u : 0u;
@@ -2063,17 +2096,25 @@ if (ks < NSB) {
         const uint src01 = uint(bytes_shuf_lane(baseLane, int(r0)))
             | (uint(bytes_shuf_lane(baseLane, int(r1))) << 16);
         #pragma clang loop unroll(disable)
-        for (int s = ks; s < NSB; s += SK) {
-            uint4 nA = uint4(0u); uint2 nB = uint2(0u);
-            if (s + SK < NSB) {
-                tp += SK * 192u;
-                nA = ((const device uint4*)tp)[lane];
-                nB = ((const device uint2*)(tp + 128u))[lane];
+        for (int s = ks; s < NSB; s += 2 * SK) {
+            const bool two = s + SK < NSB;
+            const uint4 wA = ((const device uint4*)tp)[lane];
+            const uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+            uint4 wC = uint4(0u); uint2 wD = uint2(0u);
+            if (two) {
+                wC = ((const device uint4*)(tp + SK * 192u))[lane];
+                wD = ((const device uint2*)(tp + SK * 192u + 128u))[lane];
             }
+            tp += 2 * SK * 192u;
             bfloat4 ub, vb;
             bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s, ub, vb);
             bytes_pre_mma_2x(a0, a1, wA, wB, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s) * 32u + sub * 8u, B2, ub, vb);
-            wA = nA; wB = nB; em >>= STEP_BITS;
+            em >>= STEP_BITS;
+            if (two) {
+                bytes_load_og_bf16<SHUF, PREGATED>(att, prod, aBase, pBase, a0Base, a1Base, p0Base, p1Base, sameR, sh, src01, s + SK, ub, vb);
+                bytes_pre_mma_2x(a0, a1, wC, wD, em & SEARCH_TAG, SEARCH_TAG, esc, offs, wrow0, 8u, uint(s + SK) * 32u + sub * 8u, B2, ub, vb);
+                em >>= STEP_BITS;
+            }
         }
     }
 }

@@ -708,6 +708,12 @@ extension Inkling2Kernels {
     private static let expertPlaneStream =
         expertGroupKnob("DARKBLOOM_INKLING2_MOE_PLANE_STREAM", default: 1) != 0
 
+    /// Two superblocks per loop iteration in the one-pair NVFP4 Sc5 grouped chains: the weights
+    /// of both steps are loaded first, then the steps run in order with the same scales, inputs
+    /// and FMA order (`DARKBLOOM_INKLING2_EXPERT_F2`, default 1; 0 = one superblock per iteration).
+    private static let expertTwoStep =
+        expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_F2", default: 1) != 0
+
     /// `0-ULP` decode NVFP4 scale-word running right-shift (`INK2_DEC_SW_SHIFT=0|1`, default `1`):
     /// replaces per-iteration `it * 10` variable shifts in `ink2e_sc5_f2` with a running `sw >>= 10` (`8` for mode 2).
     static let expertDecSwShift: Bool = {
@@ -791,7 +797,8 @@ extension Inkling2Kernels {
     /// input value is exact in the operand type, so they are identities.
     static let expertsGemvHeader =
         header + (expertPairDecodeEnabled ? "\n#define INK2E_FAST_PAIR_DECODE 1\n" : "")
-        + (expertPlaneStream ? "\n#define INK2E_PLANE_STREAM 1\n" : "") + """
+        + (expertPlaneStream ? "\n#define INK2E_PLANE_STREAM 1\n" : "")
+        + (expertTwoStep ? "\n#define INK2E_F2 1\n" : "") + """
 
             #ifdef INK2E_FAST_PAIR_DECODE
             // Exact pair bit equations (0 mismatches across all 256 E2M1 / 65,536 E4M3 pairs).
@@ -2490,6 +2497,30 @@ extension Inkling2Kernels {
                 return w[step * STRIDE];
             }
 
+            // One superblock step of the one-pair NVFP4 Sc5 chain (the loop's own dot and scale calls).
+            template <typename T, int MODE, bool ALL_FIT, int DEC_UNPACK, bool DEC_BITREV, bool SW_SHIFT,
+                bool NARROW_MUL, bool PLANE_ALL>
+            __attribute__((always_inline))
+            inline float ink2e_sc5_np1_step(
+                uint4 wv, ink2e_sc5_regs sc, thread uint& sw, const device uchar* srow, int s, uint it,
+                const device uint4* xp0, float a0) {
+                if constexpr (NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
+                    if constexpr (PLANE_ALL) {
+                        return ink2e_dot_nvfp4_plane_h2<T, DEC_BITREV>(
+                            wv, ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
+                    } else {
+                        return ink2e_dot_nvfp4_u4_h2<T, DEC_BITREV>(
+                            wv, ink2e_sc5_h2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
+                    }
+                } else if constexpr (PLANE_ALL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
+                    return ink2e_dot_nvfp4_plane_f2<T, DEC_UNPACK, DEC_BITREV>(
+                        wv, ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
+                } else {
+                    return ink2e_dot_nvfp4_u4_f2<T, DEC_UNPACK, DEC_BITREV>(
+                        wv, ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
+                }
+            }
+
             // Bit-identical NVFP4 R=1 grouped GEMV loop using preloaded 5-bit scales.
             template <
                 typename T, typename WT, int K, int SK, int MAXP, int DIV, int MODE, int PF1,
@@ -2511,6 +2542,30 @@ extension Inkling2Kernels {
                     float a0 = 0.0f;
                     const device uint4* xp0 = xb + o0;
                     uint sw = sc.sw0;
+                    #ifdef INK2E_F2
+                    constexpr bool TWO_STEP = PF1 > 0;
+                    #else
+                    constexpr bool TWO_STEP = false;
+                    #endif
+                    if constexpr (TWO_STEP) {
+                    // Two steps (s, s + SK) per iteration in place of the one-step rotation: both weights
+                    // first (the first one is the kernel's early load), then the steps in order.
+                    uint it = 0u;
+                    for (int s = ks; s < K / 32; s += 2 * SK, it += 2u) {
+                        const bool two = s + SK < K / 32;
+                        const uint4 w0 = (WTILE && it == 0u) ? firstWeight : ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile);
+                        uint4 w1 = uint4(0u);
+                        if (two) {
+                            w1 = ink2e_sc5_weight<K, WTILE>(wq, s + SK, it + 1u, rowInTile);
+                        }
+                        a0 = ink2e_sc5_np1_step<T, MODE, ALL_FIT, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, PLANE_ALL>(
+                            w0, sc, sw, srow, s, it, xp0, a0);
+                        if (two) {
+                            a0 = ink2e_sc5_np1_step<T, MODE, ALL_FIT, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, PLANE_ALL>(
+                                w1, sc, sw, srow, s + SK, it + 1u, xp0, a0);
+                        }
+                    }
+                    } else {
                     if constexpr (PF1 > 0) {
                         uint4 qw[PF1 + 1];
                         #pragma unroll
@@ -2565,6 +2620,7 @@ extension Inkling2Kernels {
                                     ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), ink2e_sc5_f2<MODE, ALL_FIT, SW_SHIFT>(sc, sw, srow, s, it), xp0 + s * 4, a0);
                             }
                         }
+                    }
                     }
                     acc[0] = a0;
                     return;
