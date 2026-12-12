@@ -25,12 +25,21 @@ enum Inkling2ExpertWeightTiles {
         else { return 1 }
         return v
     }()
+    /// `0-ULP` NVFP4 half-paired `BITREV_HALF` byte layout (`DARKBLOOM_INKLING2_DEC_BITREV_HALF=0|1`, default `1`):
+    /// swaps bytes 1 and 2 (`[B0, B1, B2, B3] -> [B0, B2, B1, B3]`) before `BITREV` packing (`0 B` extra RAM),
+    /// pairing planes `(J=0, J=1)` and `(J=2, J=3)` into disjoint `half2` halves so `np >= 2` K-loops drop live
+    /// weight and activation registers below the 64-GPR M5 Max occupancy cliff.
+    static let bitrevHalfEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEC_BITREV_HALF"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     static var upEnabled: Bool { tileUpEnabled || bitrevMode == 1 }
 
     struct WeightEntry {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let isBitrevHalf: Bool
     }
 
     private static func enabled(_ projection: String, default fallback: Bool) -> Bool {
@@ -45,6 +54,7 @@ enum Inkling2ExpertWeightTiles {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let isBitrevHalf: Bool
     }
 
     private static let lock = NSLock()
@@ -66,15 +76,23 @@ enum Inkling2ExpertWeightTiles {
     static func lookupEntry(_ weight: MLXArray) -> WeightEntry? {
         guard let id = identity(weight) else { return nil }
         return lock.withLock {
-            entries[id].map { WeightEntry(packed: $0.packed, isTiled: $0.isTiled, isBitrev: $0.isBitrev) }
+            entries[id].map {
+                WeightEntry(
+                    packed: $0.packed, isTiled: $0.isTiled, isBitrev: $0.isBitrev,
+                    isBitrevHalf: $0.isBitrevHalf)
+            }
         }
     }
 
     @discardableResult
-    static func warm(_ weight: MLXArray, tiled requestedTiling: Bool = true, bitrev: Bool = false) -> MLXArray? {
+    static func warm(
+        _ weight: MLXArray, tiled requestedTiling: Bool = true, bitrev: Bool = false,
+        bitrevHalf requestedBitrevHalf: Bool = bitrevHalfEnabled
+    ) -> MLXArray? {
         guard weight.ndim == 3 else { return nil }
         let tileRows = weight.dim(2) == 2304 / 8 ? 8 : 4
         let tiled = requestedTiling && weight.dim(1).isMultiple(of: tileRows)
+        let bitrevHalf = bitrev && requestedBitrevHalf
         guard tiled || bitrev,
             Device.defaultDevice().deviceType == .gpu, weight.dtype == .uint32,
             weight.dim(0) > 0, weight.dim(1) > 0,
@@ -88,13 +106,16 @@ enum Inkling2ExpertWeightTiles {
             entries = entries.filter { key, entry in
                 entry.owner != nil && (entry.owner !== weight || key == id)
             }
-            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev {
+            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev,
+                hit.isBitrevHalf == bitrevHalf
+            {
                 return hit.packed
             }
 
             let template: [(String, any KernelTemplateArg)] = [
                 ("SB", source.dim(2) / 4), ("COUNT", source.size / 4),
-                ("TILED", tiled), ("BITREV", bitrev), ("TILE_ROWS", tileRows),
+                ("TILED", tiled), ("BITREV", bitrev), ("BITREV_HALF", bitrevHalf),
+                ("TILE_ROWS", tileRows),
             ]
             let grid = (source.size / 4, 1, 1)
             let packed = packKernel(
@@ -105,7 +126,8 @@ enum Inkling2ExpertWeightTiles {
                 outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
             guard errors.item(UInt32.self) == 0 else { return nil }
             entries[id] = Entry(
-                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev)
+                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev,
+                isBitrevHalf: bitrevHalf)
             return packed
         }
     }
@@ -113,6 +135,8 @@ enum Inkling2ExpertWeightTiles {
     // An output-row tile stores groups of eight vectors followed by a compact tail.
     // When BITREV is enabled, each uint32 word (8 E2M1 nibbles) is bijectively bitrev-packed
     // via E(t) | reverse_bits(E(t >> 4)) using reverse_bits(0x8E8E8E8Eu) == ~0x8E8E8E8Eu.
+    // When BITREV_HALF is also enabled, bytes 1 and 2 are swapped first so (J=0,1) and (J=2,3)
+    // unpack as independent half2 halves.
     private static let packKernel = MLXFast.metalKernel(
         name: "inkling2_expert_wtile_pack", inputNames: ["raw"], outputNames: ["packed"],
         source: """
@@ -136,6 +160,9 @@ enum Inkling2ExpertWeightTiles {
                 v = ((const device uint4*)raw)[i];
             }
             if constexpr (BITREV) {
+                if constexpr (BITREV_HALF) {
+                    v = (v & 0xFF0000FFu) | ((v & 0x0000FF00u) << 8u) | ((v & 0x00FF0000u) >> 8u);
+                }
                 const uint4 e_lo = ((v & 0x07070707u) << 1u) | ((v & 0x08080808u) << 4u);
                 const uint4 hi = v >> 4u;
                 const uint4 e_hi = ((hi & 0x07070707u) << 1u) | ((hi & 0x08080808u) << 4u);
@@ -162,6 +189,9 @@ enum Inkling2ExpertWeightTiles {
                 const uint4 lo = ((u >> 1u) & 0x07070707u) | ((u >> 4u) & 0x08080808u);
                 const uint4 hi = ((v >> 1u) & 0x07070707u) | ((v >> 4u) & 0x08080808u);
                 got = lo | (hi << 4u);
+                if constexpr (BITREV_HALF) {
+                    got = (got & 0xFF0000FFu) | ((got & 0x0000FF00u) << 8u) | ((got & 0x00FF0000u) >> 8u);
+                }
             }
             if (any(((const device uint4*)raw)[i] != got)) {
                 atomic_fetch_or_explicit((device atomic_uint*)errors, 1u, memory_order_relaxed);
@@ -177,6 +207,8 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
     let packed: MLXArray   // uint32 (modes 1, 2, 3, 4, 6) or uint16 (mode 5)
     let allFit: Bool       // true when 0 rows overflowed to raw fallback (verified on GPU)
     let poolWords: Int     // mode 6: mode 1 words appended after the stride-80 tiles (0 otherwise)
+    let mxNarrowEligible: Bool  // MXFP8: >=96.9% rows in narrow half2 base [104, 119] and 0 scales > 230
+    let mxAllNarrowFit: Bool    // MXFP8: 100% rows in narrow half2 base [104, 119] (0 fallback needed)
 
     // Each published copy is immutable and keeps the existing packed buffer alive.
     private(set) weak var plane3Weight: MLXArray?
@@ -187,7 +219,8 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
 
     init(
         experts: Int, outputs: Int, inputs: Int, mode: Int, packed: MLXArray, allFit: Bool = false,
-        poolWords: Int = 0, plane3Weight: MLXArray? = nil, plane3Enabled: Bool = false
+        poolWords: Int = 0, plane3Weight: MLXArray? = nil, plane3Enabled: Bool = false,
+        mxNarrowEligible: Bool = false, mxAllNarrowFit: Bool = false
     ) {
         self.experts = experts
         self.outputs = outputs
@@ -198,6 +231,8 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
         self.poolWords = poolWords
         self.plane3Weight = plane3Weight
         self.plane3Enabled = plane3Enabled
+        self.mxNarrowEligible = mxNarrowEligible
+        self.mxAllNarrowFit = mxAllNarrowFit
     }
 }
 
@@ -247,7 +282,8 @@ enum Inkling2NVFP4Scales5 {
             let chosen = Inkling2NVFP4Scales5Bank(
                 experts: bank.experts, outputs: bank.outputs, inputs: bank.inputs, mode: bank.mode,
                 packed: bank.packed, allFit: bank.allFit, poolWords: bank.poolWords,
-                plane3Weight: weight, plane3Enabled: enabled)
+                plane3Weight: weight, plane3Enabled: enabled,
+                mxNarrowEligible: bank.mxNarrowEligible, mxAllNarrowFit: bank.mxAllNarrowFit)
             banks[id] = (owner, chosen)
         }
     }
@@ -720,17 +756,35 @@ if constexpr (MODE == 4) {
     const uint nib = w >> 12;
     base = simd_shuffle(nib, ushort((rInTile << 3) | 4u)) | (simd_shuffle(nib, ushort((rInTile << 3) | 5u)) << 4);
 }
+uint hiScale = 0u;
 if (base == 255u) {
-    if (sub == 0u) atomic_fetch_add_explicit((device atomic_uint*)(stats + 1), 1u, memory_order_relaxed);
+    if (sub == 0u) {
+        atomic_fetch_add_explicit((device atomic_uint*)(stats + 1), 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit((device atomic_uint*)(stats + 2), 1u, memory_order_relaxed);
+    }
+    #pragma unroll
+    for (uint it = 0u; it < IT; it++) {
+        const uint s = sub + it * 8u;
+        if ((MODE == 4 || s < SB) && uint(srow[s]) > 230u) hiScale++;
+    }
+    if (hiScale != 0u) atomic_fetch_add_explicit((device atomic_uint*)(stats + 3), hiScale, memory_order_relaxed);
     return;
+}
+if ((base < 104u || base > 119u) && sub == 0u) {
+    atomic_fetch_add_explicit((device atomic_uint*)(stats + 2), 1u, memory_order_relaxed);
 }
 uint bad = 0u, sw = w;
 #pragma unroll
 for (uint it = 0u; it < IT; it++, sw >>= 3) {
     const uint s = sub + it * 8u;
-    if ((MODE == 4 || s < SB) && (base + (sw & 7u)) != uint(srow[s])) bad++;
+    if (MODE == 4 || s < SB) {
+        const uint sv = uint(srow[s]);
+        if ((base + (sw & 7u)) != sv) bad++;
+        if (sv > 230u) hiScale++;
+    }
 }
 if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory_order_relaxed);
+if (hiScale != 0u) atomic_fetch_add_explicit((device atomic_uint*)(stats + 3), hiScale, memory_order_relaxed);
 """)
 
     static func encodeAndVerify(
@@ -752,12 +806,16 @@ if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, bad, memory
             let stats = verifyMxSc3Kernel(
                 [packed, scales, prm], template: [("MODE", mode)],
                 grid: (grid, 1, 1), threadGroup: (256, 1, 1),
-                outputShapes: [[2]], outputDTypes: [.uint32], initValue: 0)[0]
+                outputShapes: [[4]], outputDTypes: [.uint32], initValue: 0)[0]
             eval(packed, stats)
             let st = stats.asArray(UInt32.self)
             guard st[0] == 0 else { return nil }
+            let totalRows = UInt64(e) * UInt64(n)
+            let narrowEligible = st[3] == 0 && UInt64(st[2]) * 32 <= totalRows
+            let allNarrowFit = st[1] == 0 && st[2] == 0 && st[3] == 0
             return Inkling2NVFP4Scales5Bank(
-                experts: e, outputs: n, inputs: k, mode: mode, packed: packed, allFit: st[1] == 0)
+                experts: e, outputs: n, inputs: k, mode: mode, packed: packed, allFit: st[1] == 0,
+                mxNarrowEligible: narrowEligible, mxAllNarrowFit: allNarrowFit)
         }
         guard sCount == k / 16 else { return nil }
         if k == 2304 {
