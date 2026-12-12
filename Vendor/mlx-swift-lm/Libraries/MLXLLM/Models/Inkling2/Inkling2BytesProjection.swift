@@ -2918,11 +2918,8 @@ public enum Inkling2BytesProjection {
             self.planes = planes
         }
 
-        func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
-            guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
-                pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
-            else { return nil }
-            let bound: Binding? = lock.withLock {
+        private func resolveBinding() -> Binding? {
+            lock.withLock {
                 if let binding, binding.matches(spec.segments) { return binding }
                 binding = nil
                 for i in spec.segments.indices {
@@ -2948,7 +2945,17 @@ public enum Inkling2BytesProjection {
                 binding = result
                 return result
             }
-            guard let bound else { return nil }
+        }
+
+        var isReady: Bool {
+            projectionPairsEnabled && resolveBinding() != nil
+        }
+
+        func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
+            guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
+                pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k,
+                let bound = resolveBinding()
+            else { return nil }
             var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
             if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
                 args.append(dep)

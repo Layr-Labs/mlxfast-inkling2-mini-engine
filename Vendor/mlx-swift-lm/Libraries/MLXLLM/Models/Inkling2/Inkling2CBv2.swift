@@ -594,6 +594,7 @@ extension Inkling2Model: CBv2PositionedRecurrentLanguageModelForwardable,
             isPrefill && invariantPrefillBlockRows == nil && tokens.dim(1) > Self.promptHeadRows
             ? configuration.text.hiddenLayers - 1 : nil
         let reserve = isPrefill && Inkling2PrefillReserve.enabled && tokens.dim(1) > 16
+            && (!Inkling2PrefillReserve.refillFixEnabled || CBv2StepperForward.isActive)
         if reserve { Inkling2PrefillReserve.release() }
         let result = Inkling2RowExact.$active.withValue(isRowExact) {
             Inkling2PrefillStep.$active.withValue(isPrefill) {
@@ -759,6 +760,11 @@ enum Inkling2PrefillReserve {
         let raw = ProcessInfo.processInfo.environment["INKLING2_PREFILL_POOL"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// `DARKBLOOM_INKLING2_PREFILL_POOL_REFILL=0` restores single-shot refill and non-stepper release.
+    static let refillFixEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_POOL_REFILL"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     /// Most bytes held.
     static let capacityBytes = 3 << 30
 
@@ -767,6 +773,7 @@ enum Inkling2PrefillReserve {
     private nonisolated(unsafe) static var held: [MLXArray] = []
     private nonisolated(unsafe) static var heldBytes = 0
     private nonisolated(unsafe) static var builtRows = 0
+    private nonisolated(unsafe) static var refilling = false
 
     /// Byte sizes of every visit's largest intermediates at `rows` prompt rows, visit
     /// by visit up to `budget` bytes: the grouped MoE down and gate/up outputs, the
@@ -806,28 +813,51 @@ enum Inkling2PrefillReserve {
         withExtendedLifetime(dropped) {}
     }
 
-    /// Once per prompt row count: builds the reserve on a background queue, within
-    /// what `capacityBytes` leaves. The queue only appends; only `release()`, on the
-    /// forward's thread, ever hands buffers back to MLX.
+    /// Builds the reserve on a background queue, within what `capacityBytes` leaves.
+    /// With `refillFixEnabled`, refills after each stepper release once the active
+    /// timed prefill completes (`asyncAfter`), avoiding contention during the forward.
     static func refill(_ c: Inkling2TextConfiguration, rows: Int) {
         let budget: Int? = lock.withLock {
+            if refillFixEnabled {
+                guard heldBytes == 0, !refilling else { return nil }
+                refilling = true
+                builtRows = rows
+                return capacityBytes
+            }
             guard builtRows != rows else { return nil }
             builtRows = rows
             return capacityBytes - heldBytes
         }
-        guard let budget, budget > 0 else { return }
+        guard let budget, budget > 0 else {
+            if refillFixEnabled { lock.withLock { refilling = false } }
+            return
+        }
         let sizes = sizes(c, rows: rows, budget: budget)
-        guard let largest = sizes.max() else { return }
+        guard let largest = sizes.max() else {
+            if refillFixEnabled { lock.withLock { refilling = false } }
+            return
+        }
         let total = sizes.reduce(0, +)
-        queue.async {
+        let work: @Sendable () -> Void = {
             let source = [UInt8](repeating: 0, count: largest)
             let made: [MLXArray] = source.withUnsafeBufferPointer { all in
                 sizes.map { MLXArray(UnsafeBufferPointer(rebasing: all[0 ..< $0])) }
             }
             lock.withLock {
-                held.append(contentsOf: made)
-                heldBytes += total
+                if refillFixEnabled {
+                    held = made
+                    heldBytes = total
+                    refilling = false
+                } else {
+                    held.append(contentsOf: made)
+                    heldBytes += total
+                }
             }
+        }
+        if refillFixEnabled {
+            queue.asyncAfter(deadline: .now() + .milliseconds(350), execute: work)
+        } else {
+            queue.async(execute: work)
         }
     }
 }
