@@ -57,6 +57,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_S1_COAL"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// FP16 2-chunk `half4` FMA SIMT Stage-1 K-loop with conservative `γ_3(u_16)` error bound
+    /// (`DARKBLOOM_INKLING2_CERT_S1_F16=0|1`, default `1`; 0-ULP exact greedy argmax).
+    static let naxS1F16: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_S1_F16"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     /// Draft-seeded `rowCand1` overflow threshold (`DARKBLOOM_INKLING2_CERT_RC1_CAP`, default `512`, `0...512`; 0-ULP).
     static let naxRc1Cap: Int = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_RC1_CAP"],
@@ -1854,6 +1860,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         else { return 2 }
         return v
     }()
+    /// Slim-GPR bit-exact loop for `dsparkBaseQ3GemvKernel` (`DARKBLOOM_INKLING2_DSPARK_Q3_SLIM=0|1`, default `1`; 0-ULP).
+    /// Drops `nsw`/`sc[4]`/`cs[4]` (-12 GPRs at `R=2`) while preserving code prefetch and bit-exact FMA order.
+    private static let dsparkQ3Slim: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_Q3_SLIM"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     private static let certifiedLm16P2: Bool = {
         let raw = ProcessInfo.processInfo.environment["INKLING2_CERTIFIED_LM16_P2"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
@@ -1911,74 +1923,142 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         float acc[4][R_CONST];
         #pragma unroll
         for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = 0.0f;
-        uint w0 = LOWREG ? 0u : cBlk[0], w1 = LOWREG ? 0u : cBlk[32], w2 = LOWREG ? 0u : cBlk[64];
-        uint4 sw = LOWREG ? uint4(0u) : sBlk[0];
-        #pragma clang loop unroll(disable)
-        for (int i = 0; i < NI; i++) {
-            if constexpr (LOWREG) {
-                const device uint* cc = cBlk + uint(i) * 96u;
-                w0 = cc[0]; w1 = cc[32]; w2 = cc[64]; sw = sBlk[i];
-            }
-            uint nw0 = 0u, nw1 = 0u, nw2 = 0u; uint4 nsw = uint4(0u);
-            if (!LOWREG && i + 1 < NI) {
-                const device uint* cn = cBlk + uint(i + 1) * 96u;
-                nw0 = cn[0]; nw1 = cn[32]; nw2 = cn[64]; nsw = sBlk[i + 1];
-            }
-            const uint idx = uint(i) * 32u + lane;
-            const float sc[4] = {
-                INK2_S4_LUT[(sw.x >> gShift) & 15u], INK2_S4_LUT[(sw.y >> gShift) & 15u],
-                INK2_S4_LUT[(sw.z >> gShift) & 15u], INK2_S4_LUT[(sw.w >> gShift) & 15u]
-            };
-            const uint cs[4] = {
-                w0 & 0xFFFFFFu, w1 & 0xFFFFFFu, w2 & 0xFFFFFFu,
-                (w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u)
-            };
-            if constexpr (R_CONST <= 2) {
-                half4 x0[R_CONST], x1[R_CONST];
-                #pragma unroll
-                for (int r = 0; r < R_CONST; r++) ink2_u4_f16(x4[size_t(r) * CW + idx], x0[r], x1[r]);
-                #pragma unroll
-                for (int t = 0; t < 4; t++) {
-                    const uint c = cs[t];
-                    half4 h0, h1;
-                    if constexpr (P2_LUT) {
-                        h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
-                        h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
-                    } else {
-                        h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
-                                   INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
-                        h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
-                                   INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
-                    }
+        if constexpr (SLIM_Q3) {
+            uint w0 = LOWREG ? 0u : cBlk[0], w1 = LOWREG ? 0u : cBlk[32], w2 = LOWREG ? 0u : cBlk[64];
+            #pragma clang loop unroll(disable)
+            for (int i = 0; i < NI; i++) {
+                if constexpr (LOWREG) {
+                    w0 = cBlk[0]; w1 = cBlk[32]; w2 = cBlk[64];
+                    cBlk += 96u;
+                }
+                uint nw0 = 0u, nw1 = 0u, nw2 = 0u;
+                if (!LOWREG && i + 1 < NI) {
+                    cBlk += 96u;
+                    nw0 = cBlk[0]; nw1 = cBlk[32]; nw2 = cBlk[64];
+                }
+                const uint4 sw = sBlk[i];
+                const uint idx = uint(i) * 32u + lane;
+                if constexpr (R_CONST <= 2) {
+                    half4 x0[R_CONST], x1[R_CONST];
                     #pragma unroll
-                    for (int r = 0; r < R_CONST; r++) {
-                        half4 p = fma(h0, x0[r], h1 * x1[r]);
-                        acc[t][r] = fma(sc[t], float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
+                    for (int r = 0; r < R_CONST; r++) ink2_u4_f16(x4[size_t(r) * CW + idx], x0[r], x1[r]);
+                    #pragma unroll
+                    for (int t = 0; t < 4; t++) {
+                        const uint c = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 :
+                            ((w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u))));
+                        const float sc = INK2_S4_LUT[(sw[t] >> gShift) & 15u];
+                        half4 h0, h1;
+                        if constexpr (P2_LUT) {
+                            h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
+                            h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
+                        } else {
+                            h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
+                                       INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                            h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
+                                       INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < R_CONST; r++) {
+                            half4 p = fma(h0, x0[r], h1 * x1[r]);
+                            acc[t][r] = fma(sc, float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int t = 0; t < 4; t++) {
+                        const uint c = (t == 0) ? w0 : ((t == 1) ? w1 : ((t == 2) ? w2 :
+                            ((w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u))));
+                        const float sc = INK2_S4_LUT[(sw[t] >> gShift) & 15u];
+                        half4 h0, h1;
+                        if constexpr (P2_LUT) {
+                            h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
+                            h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
+                        } else {
+                            h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
+                                       INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                            h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
+                                       INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < R_CONST; r++) {
+                            half4 x0, x1; ink2_u4_f16(x4[size_t(r) * CW + idx], x0, x1);
+                            half4 p = fma(h0, x0, h1 * x1);
+                            acc[t][r] = fma(sc, float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
+                        }
                     }
                 }
-            } else {
-                #pragma unroll
-                for (int t = 0; t < 4; t++) {
-                    const uint c = cs[t];
-                    half4 h0, h1;
-                    if constexpr (P2_LUT) {
-                        h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
-                        h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
-                    } else {
-                        h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
-                                   INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
-                        h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
-                                   INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
-                    }
+                if constexpr (!LOWREG) { w0 = nw0; w1 = nw1; w2 = nw2; }
+            }
+        } else {
+            uint w0 = LOWREG ? 0u : cBlk[0], w1 = LOWREG ? 0u : cBlk[32], w2 = LOWREG ? 0u : cBlk[64];
+            uint4 sw = LOWREG ? uint4(0u) : sBlk[0];
+            #pragma clang loop unroll(disable)
+            for (int i = 0; i < NI; i++) {
+                if constexpr (LOWREG) {
+                    const device uint* cc = cBlk + uint(i) * 96u;
+                    w0 = cc[0]; w1 = cc[32]; w2 = cc[64]; sw = sBlk[i];
+                }
+                uint nw0 = 0u, nw1 = 0u, nw2 = 0u; uint4 nsw = uint4(0u);
+                if (!LOWREG && i + 1 < NI) {
+                    const device uint* cn = cBlk + uint(i + 1) * 96u;
+                    nw0 = cn[0]; nw1 = cn[32]; nw2 = cn[64]; nsw = sBlk[i + 1];
+                }
+                const uint idx = uint(i) * 32u + lane;
+                const float sc[4] = {
+                    INK2_S4_LUT[(sw.x >> gShift) & 15u], INK2_S4_LUT[(sw.y >> gShift) & 15u],
+                    INK2_S4_LUT[(sw.z >> gShift) & 15u], INK2_S4_LUT[(sw.w >> gShift) & 15u]
+                };
+                const uint cs[4] = {
+                    w0 & 0xFFFFFFu, w1 & 0xFFFFFFu, w2 & 0xFFFFFFu,
+                    (w0 >> 24) | ((w1 >> 16) & 0xFF00u) | ((w2 >> 8) & 0xFF0000u)
+                };
+                if constexpr (R_CONST <= 2) {
+                    half4 x0[R_CONST], x1[R_CONST];
                     #pragma unroll
-                    for (int r = 0; r < R_CONST; r++) {
-                        half4 x0, x1; ink2_u4_f16(x4[size_t(r) * CW + idx], x0, x1);
-                        half4 p = fma(h0, x0, h1 * x1);
-                        acc[t][r] = fma(sc[t], float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
+                    for (int r = 0; r < R_CONST; r++) ink2_u4_f16(x4[size_t(r) * CW + idx], x0[r], x1[r]);
+                    #pragma unroll
+                    for (int t = 0; t < 4; t++) {
+                        const uint c = cs[t];
+                        half4 h0, h1;
+                        if constexpr (P2_LUT) {
+                            h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
+                            h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
+                        } else {
+                            h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
+                                       INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                            h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
+                                       INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < R_CONST; r++) {
+                            half4 p = fma(h0, x0[r], h1 * x1[r]);
+                            acc[t][r] = fma(sc[t], float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int t = 0; t < 4; t++) {
+                        const uint c = cs[t];
+                        half4 h0, h1;
+                        if constexpr (P2_LUT) {
+                            h0 = half4(as_type<half2>(INK2_LM8_P2[c & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 6) & 63u]));
+                            h1 = half4(as_type<half2>(INK2_LM8_P2[(c >> 12) & 63u]), as_type<half2>(INK2_LM8_P2[(c >> 18) & 63u]));
+                        } else {
+                            h0 = half4(INK2_LM8_F16[c & 7u], INK2_LM8_F16[(c >> 3) & 7u],
+                                       INK2_LM8_F16[(c >> 6) & 7u], INK2_LM8_F16[(c >> 9) & 7u]);
+                            h1 = half4(INK2_LM8_F16[(c >> 12) & 7u], INK2_LM8_F16[(c >> 15) & 7u],
+                                       INK2_LM8_F16[(c >> 18) & 7u], INK2_LM8_F16[(c >> 21) & 7u]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < R_CONST; r++) {
+                            half4 x0, x1; ink2_u4_f16(x4[size_t(r) * CW + idx], x0, x1);
+                            half4 p = fma(h0, x0, h1 * x1);
+                            acc[t][r] = fma(sc[t], float(p.x + p.y) + float(p.z + p.w), acc[t][r]);
+                        }
                     }
                 }
+                if constexpr (!LOWREG) { w0 = nw0; w1 = nw1; w2 = nw2; sw = nsw; }
             }
-            if constexpr (!LOWREG) { w0 = nw0; w1 = nw1; w2 = nw2; sw = nsw; }
         }
         #pragma unroll
         for (int t = 0; t < 4; t++) for (int r = 0; r < R_CONST; r++) acc[t][r] = simd_sum(acc[t][r]);
@@ -3018,6 +3098,11 @@ h1=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.y])^uint2(((s>>4u)*0x40008000u)&
 h2=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.z])^uint2(((s>>8u)*0x40008000u)&0x80008000u,((s>>10u)*0x40008000u)&0x80008000u));
 h3=as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib.w])^uint2(((s>>12u)*0x40008000u)&0x80008000u,((s>>14u)*0x40008000u)&0x80008000u));
 }
+IA half4 ink2_u4d_at(uchar ib, uint s16, uint sh) {
+const uint a=(sh==0u)?(s16&3u):(s16>>sh);
+const uint b=s16>>(sh+2u);
+return as_type<half4>(as_type<uint2>(INK2_4D_LUT[ib])^uint2((a*0x40008000u)&0x80008000u,(b*0x40008000u)&0x80008000u));
+}
 IA void ink2_fwht256(thread float (&v)[8], uint lane) {
 #define IBF(a,b) { float t=(a); (a)=t+(b); (b)=t-(b); }
 IBF(v[0],v[1]); IBF(v[2],v[3]); IBF(v[4],v[5]); IBF(v[6],v[7]);
@@ -3136,6 +3221,52 @@ IA void ink2_nax_s1_simt_kloop(
         if (g+1u<nblk) { idx4=ni; sgn2=ns; }
     }
 }
+template <int ACTIVE_R, int RC, int K>
+IA void ink2_nax_s1_f16_pair(
+    uint wA, uint wB, uint sAB, const device half4* x4, uint gb, thread float (&acc)[4][RC]) {
+    constexpr uint K4 = uint(K) >> 2u;
+    half4 xA[ACTIVE_R], xB[ACTIVE_R];
+    #pragma unroll
+    for (int r = 0; r < ACTIVE_R; ++r) {
+        const device half4* xr = x4 + size_t(r) * K4 + gb;
+        xA[r] = xr[0];
+        xB[r] = xr[4];
+    }
+    const uchar4 bA = as_type<uchar4>(wA), bB = as_type<uchar4>(wB);
+    const uint sLo = sAB & 0xFFFFu, sHi = sAB >> 16u;
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const uint sh = uint(t) * 4u;
+        const half4 hA = ink2_u4d_at(bA[t], sLo, sh);
+        const half4 hB = ink2_u4d_at(bB[t], sHi, sh);
+        #pragma unroll
+        for (int r = 0; r < ACTIVE_R; ++r) {
+            const half4 p = fma(hB, xB[r], hA * xA[r]);
+            const half2 s = p.xy + p.zw;
+            acc[t][r] = (acc[t][r] + float(s.x)) + float(s.y);
+        }
+    }
+}
+template <int ACTIVE_R, int RC, int K>
+IA void ink2_nax_s1_f16_kloop(
+    const device uint4* rw, const device half4* x4, uint k0, uint lane, thread float (&acc)[4][RC]) {
+    constexpr uint nblk = uint(K) >> 6u;
+    uint4 idx4 = rw[lane];
+    uint2 sgn2 = ((const device uint2*)(rw + 32u))[lane];
+    #pragma clang loop unroll(disable)
+    for (uint g = 0u; g < nblk; ++g) {
+        uint4 ni; uint2 ns;
+        if (g + 1u < nblk) {
+            rw += 48u;
+            ni = rw[lane];
+            ns = ((const device uint2*)(rw + 32u))[lane];
+        }
+        const uint gb = g * 16u + k0;
+        ink2_nax_s1_f16_pair<ACTIVE_R, RC, K>(idx4.x, idx4.y, sgn2.x, x4, gb, acc);
+        ink2_nax_s1_f16_pair<ACTIVE_R, RC, K>(idx4.z, idx4.w, sgn2.y, x4, gb + 8u, acc);
+        if (g + 1u < nblk) { idx4 = ni; sgn2 = ns; }
+    }
+}
 """
     }()
 
@@ -3216,7 +3347,7 @@ if (tid<32u) {
   rowScale[myR]=bad?0.0h:tgSc[tid]; device half4* rnOut=(device half4*)rnorm4;
   if (!ok) rnOut[myR]=half4(0.0h);
   else if (bad) rnOut[myR]=half4(as_type<half>(ushort(0x7C00u)));
-  else { half4 o; for (uint q=0u;q<4u;++q) o[q]=ink2_f16c((sqrt(tgAcc[tid][q*3u])+4e-4f*(sqrt(tgAcc[tid][q*3u+1u])+sqrt(tgAcc[tid][q*3u+2u])+wbQNorm[q]))*1.005f+1e-5f); rnOut[myR]=o; }
+  else { half4 o; for (uint q=0u;q<4u;++q) o[q]=ink2_f16c((sqrt(tgAcc[tid][q*3u])+(S1_F16?2.0e-3f:4e-4f)*sqrt(tgAcc[tid][q*3u+1u])+4e-4f*(sqrt(tgAcc[tid][q*3u+2u])+wbQNorm[q]))*1.005f+1e-5f); rnOut[myR]=o; }
 }
 """, header: naxH256Header)
 
@@ -3266,7 +3397,7 @@ if (sg==0u && lane<5u) { float t=0; for (int s=0;s<8;++s) t+=smQ[s][lane]; smQ[0
 TGB;
 if (tid==0u) {
   float tss=0; for (int q=0;q<4;++q) { tss+=smQ[0][q]; float nq=sqrt(smQ[0][q])*xSc*1.001f; xMeta[r*8u+uint(q)]=isfinite(nq)?nq:INFINITY; }
-  float nt=sqrt(tss)*xSc*1.002f, fe=sqrt(smQ[0][4])*xSc*(4.0f*sqrt(float(K)*0.25f)*1.005f);
+  float nt=sqrt(tss)*xSc*1.002f, fe=sqrt(smQ[0][4])*xSc*(4.0f*sqrt(float(K)*0.25f)*1.005f)+(S1_F16?(float(K)*5.0e-8f*xSc):0.0f);
   xMeta[r*8u+4u]=isfinite(nt)?nt:INFINITY; xMeta[r*8u+5u]=xSc; xMeta[r*8u+6u]=smW[0]; xMeta[r*8u+7u]=isfinite(fe)?fe:INFINITY;
 }
 TGB;
@@ -3308,9 +3439,15 @@ if constexpr (USE_SIMT) {
   if (n32<totalN32) {
     const device half4* x4=(const device half4*)xHalf;
     const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
-    if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
-    else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
-    else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
+    if constexpr (S1_F16) {
+      if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_f16_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
+      else if (RC >= 3 && lr == 2) { ink2_nax_s1_f16_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
+      else { ink2_nax_s1_f16_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
+    } else {
+      if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
+      else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
+      else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
+    }
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
   }
   threadgroup uint tgLb[SG][RC]; threadgroup ulong tgBp[SG][RC];
@@ -3322,26 +3459,36 @@ if constexpr (USE_SIMT) {
     const half4 rn=validRow?rn4[ri]:half4(0.0h);
     const bool rnOk=!any(isnan(rn))&&!any(isinf(rn));
     const float4 rnf=float4(rn);
+    const device float4* xm4=(const device float4*)xMeta;
     for (int r=0;r<RC;++r) {
-      uint bl=0u; ulong bp=0ull;
+      if (HAS_LIVE_ROWS && r>=lr) break;
+      uint bl=0u; ulong bp=0ull; bool cand=false;
       const float d0=simd_shuffle(acc[0][r],srcLane), d1=simd_shuffle(acc[1][r],srcLane);
       const float d2=simd_shuffle(acc[2][r],srcLane), d3=simd_shuffle(acc[3][r],srcLane);
-      if (validRow && (!HAS_LIVE_ROWS||r<lr)) {
+      const float4 xq=xm4[r*2], x1=xm4[r*2+1];
+      const float xN=x1.x, xS=x1.y, wb=x1.z, xf=x1.w;
+      const bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u);
+      const uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
+      if (validRow) {
         const float dotVal=(myT==0u)?d0:((myT==1u)?d1:((myT==2u)?d2:d3));
-        float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
-        float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
-        bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u);
-        uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
-        float ai=fma(dotVal*xS,rsc,wb);
-        float err=(isfinite(xN)&&rnOk)?fma(xf,rsc,dot(rnf,xq)):INFINITY;
+        const float ai=fma(dotVal*xS,rsc,wb);
+        const float err=(isfinite(xN)&&rnOk)?fma(xf,rsc,dot(rnf,xq)):INFINITY;
         uint lb,hb; ink2_bound_bits(ai,err,isfinite(err)?1.0f:INFINITY,lb,hb);
-        uint lo=ink2_bf16_to_ord(lb), ho=ink2_bf16_to_ord(hb); bl=lo;
-        uint oa=ink2_float_to_ord(ai); if (oa!=0u) bp=(ulong(oa)<<32)|ulong(ri);
-        if (hs&&ri!=st&&ho>=mh&&atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u) {
-          uint sl=atomic_fetch_add_explicit(A32(meta+32u+uint(r)),1u,MOR);
-          if (sl<uint(RC1_CAP)) rowCand1[uint(r)*512u+sl]=ri; else atomic_store_explicit(A32(meta+40u+uint(r)),1u,MOR);
-        }
+        const uint lo=ink2_bf16_to_ord(lb), ho=ink2_bf16_to_ord(hb); bl=lo;
+        const uint oa=ink2_float_to_ord(ai); if (oa!=0u) bp=(ulong(oa)<<32)|ulong(ri);
+        cand=hs&&ri!=st&&ho>=mh;
         hi4[size_t(r)*nStride+ri]=ushort(ho);
+      }
+      const uint vote=cand?1u:0u, tot=simd_sum(vote);
+      if (tot>0u) {
+        const uint off=simd_prefix_exclusive_sum(vote);
+        uint baseSl=uint(RC1_CAP);
+        if (lane==0u && atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u) {
+          baseSl=atomic_fetch_add_explicit(A32(meta+32u+uint(r)),tot,MOR);
+          if (baseSl+tot>uint(RC1_CAP)) atomic_store_explicit(A32(meta+40u+uint(r)),1u,MOR);
+        }
+        baseSl=simd_broadcast_first(baseSl);
+        if (cand && baseSl+off<uint(RC1_CAP)) rowCand1[uint(r)*512u+baseSl+off]=ri;
       }
       bl=simd_max(bl);
       for (ushort d=16u;d>0u;d>>=1u) bp=max(bp,as_type<ulong>(SXX(as_type<uint2>(bp),d)));
@@ -3662,8 +3809,8 @@ if (uTiles>0u) {
         uint idx=uint(i)*32u+lane; half4 w0[2], w1[2]; float sc[2];
         for (int t=0;t<2;++t) {
           uint u=us[t]; sc[t]=INK2_S4_LUT[(sws[t]>>gShift)&15u];
-          w0[t]=half4(INK2_LM16_F16[u&15u],INK2_LM16_F16[(u>>4)&15u],INK2_LM16_F16[(u>>8)&15u],INK2_LM16_F16[(u>>12)&15u]);
-          w1[t]=half4(INK2_LM16_F16[(u>>16)&15u],INK2_LM16_F16[(u>>20)&15u],INK2_LM16_F16[(u>>24)&15u],INK2_LM16_F16[u>>28]);
+          w0[t]=half4(as_type<half2>(INK2_LM16_P2[u&255u]),as_type<half2>(INK2_LM16_P2[(u>>8)&255u]));
+          w1[t]=half4(as_type<half2>(INK2_LM16_P2[(u>>16)&255u]),as_type<half2>(INK2_LM16_P2[u>>24]));
         }
         for (int r=0;r<RC;++r) if (r<lr && (needMask&(1u<<uint(r)))!=0u) {
           float4 xv0,xv1; ink2_u4_bf16(x4[size_t(r)*CW+idx],xv0,xv1);
@@ -3690,6 +3837,16 @@ if (uTiles>0u) {
     }
   }
   if (useS2 && s3Cnt[0]>0u) flushExact(int(s3Cnt[0]), s3Buf);
+}
+if (activeTGs==1u) {
+  if (tid==0u) { countsOut[0]=total; countsOut[1]=ev; }
+  for (int c=int(tid);c<lr;c+=NT) {
+    if ((parMask&(1u<<uint(c)))==0u) continue;
+    const bool bad=tgNaN[c]!=0xFFFFFFFFu;
+    token[c]=int(bad?tgNaN[c]:tgIdx[c]);
+    flag[c]=bad?1:0;
+  }
+  return;
 }
 if (tid==0u && ev>0u) atomic_fetch_add_explicit(A32(meta+81u),ev,MOR);
 if (int(tid)<lr && (parMask&(1u<<tid))!=0u) {
@@ -3720,7 +3877,7 @@ for (int c=int(tid);c<lr;c+=NT) {
         let wBar = w.asType(.float32).mean(axis: 0)
         let wbQNorm = sqrt(sum(wBar.reshaped([4, k / 4]) * wBar.reshaped([4, k / 4]), axis: 1))
         let out = Self.naxBuildH256Kernel(
-            [w, wBar, wbQNorm], template: [("N", n), ("K", k)],
+            [w, wBar, wbQNorm], template: [("N", n), ("K", k), ("S1_F16", Self.naxS1F16)],
             grid: (numN32 * 128, 1, 1), threadGroup: (128, 1, 1),
             outputShapes: [[numN32, nblk, 192], [vPad32], [vPad32, 4]], outputDTypes: [.uint32, .float16, .float16])
         return (out[0], out[1], out[2], wBar)
@@ -3924,17 +4081,18 @@ for (int c=int(tid);c<lr;c+=NT) {
         let sibIn = siblingFlag ?? Self.zeroI32
         let dSmall = (hasDraft && draftsIn.dim(0) < 8) ? 1 : 0
         let useSimt = r <= Self.naxSimtMaxRows, rc = min(r, 3)
+        let s1F16 = Self.naxS1F16
         let prepTGs = useSimt ? r : 8
         let prepSK = sk
         let prep = Self.launchCache.launch(
             LaunchKey(
                 kind: 20, a: r, b: columns, c: rows,
-                d: (prepSK << 4) | (prepTGs << 8) | (allowL2RAbort ? 8 : 0) | (hasLR ? 4 : 0) | (hasDraft ? 2 : 0) | dSmall)
+                d: (s1F16 ? (1 << 16) : 0) | (prepSK << 4) | (prepTGs << 8) | (allowL2RAbort ? 8 : 0) | (hasLR ? 4 : 0) | (hasDraft ? 2 : 0) | dSmall)
         ) {
             Self.prepH256SeedNaxKernel.prepare(
                 template: [
                     ("K", columns), ("N", rows), ("SK", prepSK), ("HAS_DRAFT", hasDraft),
-                    ("HAS_LIVE_ROWS", hasLR), ("ALLOW_L2R", allowL2RAbort),
+                    ("HAS_LIVE_ROWS", hasLR), ("ALLOW_L2R", allowL2RAbort), ("S1_F16", s1F16),
                 ],
                 grid: (prepTGs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[8, columns], [8, 8], [256]], outputDTypes: [.float16, .float32, .uint32])
@@ -3948,12 +4106,13 @@ for (int c=int(tid);c<lr;c+=NT) {
         let s1 = Self.launchCache.launch(
             LaunchKey(
                 kind: 21, a: r, b: columns, c: rows,
-                d: (rc1Cap << 8) | (s1SG << 3) | (coalEpi ? 4 : 0) | (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
+                d: (s1F16 ? (1 << 19) : 0) | (rc1Cap << 8) | (s1SG << 3) | (coalEpi ? 4 : 0) | (useSimt ? 2 : 0) | (hasLR ? 1 : 0))
         ) {
             Self.nax4dStage1Kernel.prepare(
                 template: [
                     ("K", columns), ("N", rows), ("USE_SIMT", useSimt), ("RC", rc),
                     ("HAS_LIVE_ROWS", hasLR), ("SG", s1SG), ("COAL_EPI", coalEpi), ("RC1_CAP", rc1Cap),
+                    ("S1_F16", s1F16),
                 ],
                 grid: (numBlks * s1SG * 32, 1, 1), threadGroup: (s1SG * 32, 1, 1),
                 outputShapes: [[r, hi4Stride], [8, 512]], outputDTypes: [.uint16, .uint32])
@@ -4855,13 +5014,16 @@ for (int c=int(tid);c<lr;c+=NT) {
         let blks = (outCols + 3) / 4, p2 = Self.dsparkQ3P2Lut
         let bm = Self.dsparkQ3BM, groups = (blks + bm - 1) / bm, threads = 32 * bm
         let lowReg = Self.dsparkQ3LowReg && (v == 3 || v == 4)
+        let slimQ3 = Self.dsparkQ3Slim
         return Self.launchCache.launch(
-            LaunchKey(kind: 10, a: v, b: outCols, c: columns, d: (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))
+            LaunchKey(
+                kind: 10, a: v, b: outCols, c: columns,
+                d: (slimQ3 ? (1 << 8) : 0) | (bm << 2) | (p2 ? 2 : 0) | (lowReg ? 1 : 0))
         ) {
             Self.dsparkBaseQ3GemvKernel.prepare(
                 template: [
                     ("K", columns), ("N", outCols), ("BM", bm), ("R_CONST", v),
-                    ("P2_LUT", p2), ("LOWREG", lowReg),
+                    ("P2_LUT", p2), ("LOWREG", lowReg), ("SLIM_Q3", slimQ3),
                 ],
                 grid: (groups * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[v, outCols]], outputDTypes: [.bfloat16])
