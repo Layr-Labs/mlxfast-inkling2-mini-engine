@@ -71,6 +71,9 @@ enum Inkling2PrefillOpt {
     static let nvNarrowMul: Bool = envInt("DARKBLOOM_INKLING2_NV_NARROW_MUL", default: 1) != 0
 
     static let moeGatherReg: Int = envInt("DARKBLOOM_INKLING2_MOE_GATHER_REG", default: d74Enabled ? 2 : 0)
+    /// `DARKBLOOM_INKLING2_PF_FORCE_M32=0|1` (default `1`, a measurement): NVFP4 prefill expert slabs of
+    /// 1..16 rows run the 32-row matrix shape too (0-ULP, same weight stream; `0` restores the 16/32 choice).
+    static let forceM32: Bool = envInt("DARKBLOOM_INKLING2_PF_FORCE_M32", default: 1) != 0
     /// `DARKBLOOM_INKLING2_MOE_DOWN_BK` (default `316` when `D7_4 != 0`, else `0` = baseline `BK=64` `tX0` on `DOWN`):
     /// - `16` / `32`: contiguous `aCT+wCT` `BK=16` / `BK=32` on NVFP4 & MXFP8 `DOWN` (`lambdas=0`, `other_allocas=0`).
     /// - `116` / `132`: `tX0.slice<16|32>+wCT` on NVFP4 & MXFP8 `DOWN` (`0` `aCT`/`ao` regs, `-24/-16` GPRs vs `BK=64`).
@@ -3359,7 +3362,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
                     outputDTypes: [.bfloat16])
             } else {
-                return regNaxNVFP4Kernel.prepare(
+                return (Inkling2PrefillOpt.forceM32 ? regNaxNVFP4Force32Kernel : regNaxNVFP4Kernel).prepare(
                     template: [
                         ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                         ("TOPK", topK), ("LMODE", effLmode), ("SGN", effSgN),
@@ -4059,11 +4062,7 @@ if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory
 """#, header: regNaxPackHeader)
 
     // Runtime Register-to-NAX cap64 1-dispatch NVFP4-sc5 kernel (ADAPT 1x4/2x2, BK=64 or zero-tgX GATHER_BK=32/16, zero-IPF)
-    private static let regNaxNVFP4Kernel = MLXFast.metalKernel(
-        name: "inkling2_regnax_nvfp4",
-        inputNames: ["x", "tiles", "order", "chunks", "raw_s", "gs", "caps", "sc_lut"],
-        outputNames: ["out"],
-        source: #"""
+    private static let regNaxNVFP4Source = #"""
 int item0 = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
 uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 if constexpr (BAND_16) {
@@ -4719,7 +4718,28 @@ if constexpr (!COMPACT_GRID) {
     if (item >= (int(tiles_shape[0]) >> 2)) break;
 }
 }
-"""#,
+"""#
+
+    private static let regNaxNVFP4Kernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_nvfp4",
+        inputNames: ["x", "tiles", "order", "chunks", "raw_s", "gs", "caps", "sc_lut"],
+        outputNames: ["out"],
+        source: regNaxNVFP4Source,
+        header: activationHeader + "\n" + regNaxHeader)
+
+    /// Measurement kernel: every slab runs the 32-row shape (same values: padded lanes clamp to the
+    /// last row and their stores are skipped). Prices the cost of a padded tile row.
+    private static let regNaxNVFP4Force32Kernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_nvfp4_m32",
+        inputNames: ["x", "tiles", "order", "chunks", "raw_s", "gs", "caps", "sc_lut"],
+        outputNames: ["out"],
+        source: regNaxNVFP4Source.replacingOccurrences(
+            of: """
+                if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
+                else              run_shape(metal::integral_constant<int, 32>{});
+
+                """,
+            with: "run_shape(metal::integral_constant<int, 32>{});\n"),
         header: activationHeader + "\n" + regNaxHeader)
 
     // Runtime Register-to-NAX cap64 1-dispatch MXFP8-UE3 + HW FP8 kernel (0 B TG, 0 barriers, zero-IPF)
