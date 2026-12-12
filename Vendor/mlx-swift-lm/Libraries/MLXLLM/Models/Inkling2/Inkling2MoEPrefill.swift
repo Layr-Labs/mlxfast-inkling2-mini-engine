@@ -4169,8 +4169,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 uchar4 b_u4 = uchar4(0u);
                 bool any_raw = false;
                 if constexpr (!DIRECT_RANK) {
-                    const uint bp = ((sc_cur.x >> 30u) << sh_b) | (((sc_cur.y >> 30u) << sh_b) << 8u) |
-                                    (((sc_cur.z >> 30u) << sh_b) << 16u) | (((sc_cur.w >> 30u) << sh_b) << 24u);
+                    const uchar4 bits = uchar4(sc_cur >> 30u);
+                    const uint bp = as_type<uint>(bits) << sh_b;
                     uint bases = bp | simd_shuffle_xor(bp, 1u);
                     bases |= simd_shuffle_xor(bases, 8u);
                     b_u4 = as_type<uchar4>(bases);
@@ -4179,9 +4179,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 #pragma clang loop unroll(disable)
                 for (uint r = 0u; r < 6u; ++r) {
                     const uint kt = ch * 6u + r;
-                    uchar4 s_u4 = DIRECT_RANK
-                        ? uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u))
-                        : (b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u)));
+                    uchar4 s_u4 = b_u4 + uchar4(sc_cur & 31u);
                     sc_cur >>= 5u;
                     uint4 w0 = uint4(0u), w1 = uint4(0u);
                     if constexpr (TIGHT == 0) {
@@ -4368,8 +4366,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 uchar4 b_u4 = uchar4(0u);
                 bool any_raw = false;
                 if constexpr (!DIRECT_RANK) {
-                    const uint bp = ((sc_cur.x >> 30u) << sh_b) | (((sc_cur.y >> 30u) << sh_b) << 8u) |
-                                    (((sc_cur.z >> 30u) << sh_b) << 16u) | (((sc_cur.w >> 30u) << sh_b) << 24u);
+                    const uchar4 bits = uchar4(sc_cur >> 30u);
+                    const uint bp = as_type<uint>(bits) << sh_b;
                     uint bases = bp | simd_shuffle_xor(bp, 1u);
                     bases |= simd_shuffle_xor(bases, 8u);
                     b_u4 = as_type<uchar4>(bases);
@@ -4378,9 +4376,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 #pragma clang loop unroll(disable)
                 for (uint r = 0u; r < 6u; ++r) {
                     const uint kt = ch * 6u + r;
-                    uchar4 s_u4 = DIRECT_RANK
-                        ? uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u))
-                        : (b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u)));
+                    uchar4 s_u4 = b_u4 + uchar4(sc_cur & 31u);
                     sc_cur >>= 5u;
                     uint4 w0 = uint4(0u), w1 = uint4(0u);
                     if constexpr (TIGHT == 0) {
@@ -4509,8 +4505,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             uchar4 b_u4 = uchar4(0u);
             bool any_raw = false;
             if constexpr (!DIRECT_RANK) {
-                const uint bp = ((sc_cur.x >> 30u) << sh_b) | (((sc_cur.y >> 30u) << sh_b) << 8u) |
-                                (((sc_cur.z >> 30u) << sh_b) << 16u) | (((sc_cur.w >> 30u) << sh_b) << 24u);
+                const uchar4 bits = uchar4(sc_cur >> 30u);
+                const uint bp = as_type<uint>(bits) << sh_b;
                 uint bases = bp | simd_shuffle_xor(bp, 1u);
                 bases |= simd_shuffle_xor(bases, 8u);
                 b_u4 = as_type<uchar4>(bases);
@@ -4520,9 +4516,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             for (uint r = 0u; r < 6u; ++r) {
                 const uint kt = ch * 6u + r;
                 const uint4 w0 = w0_cur, w1 = w1_cur;
-                uchar4 s_u4 = DIRECT_RANK
-                    ? uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u))
-                    : (b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u)));
+                uchar4 s_u4 = DIRECT_RANK ? uchar4(sc_cur & 31u) : (b_u4 + uchar4(sc_cur & 31u));
                 sc_cur >>= 5u;
                 if (r + 1u < 6u) {
                     const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
@@ -4592,8 +4586,8 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 op0.run(s0, wCT, cT0);
             }
         } else {
-            const uint bp = ((sc_cur.x >> 30u) << sh_b) | (((sc_cur.y >> 30u) << sh_b) << 8u) |
-                            (((sc_cur.z >> 30u) << sh_b) << 16u) | (((sc_cur.w >> 30u) << sh_b) << 24u);
+            const uchar4 bits = uchar4(sc_cur >> 30u);
+            const uint bp = as_type<uint>(bits) << sh_b;
             uint bases = bp | simd_shuffle_xor(bp, 1u);
             bases |= simd_shuffle_xor(bases, 8u);
             const uchar4 b_u4 = as_type<uchar4>(bases);
@@ -4606,8 +4600,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     for (uint r = 0u; r < 6u; ++r) {
                         const uint kt = ch * 6u + r;
                         const uint4 w0 = w0_cur, w1 = w1_cur;
-                        uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u),
-                                                    uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
+                        uchar4 s_u4 = b_u4 + uchar4(sc_cur & 31u);
                         sc_cur >>= 5u;
                         if (r + 1u < 6u) {
                             const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;
@@ -4661,8 +4654,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 for (uint r = 0u; r < 6u; ++r) {
                     const uint kt = ch * 6u + r;
                     const uint4 w0 = w0_cur, w1 = w1_cur;
-                    uchar4 s_u4 = b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u),
-                                                uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u));
+                    uchar4 s_u4 = b_u4 + uchar4(sc_cur & 31u);
                     sc_cur >>= 5u;
                     if (r + 1u < 6u) {
                         const ulong wbn = ch_off + 32ul + ulong(r + 1u) * 64ul;

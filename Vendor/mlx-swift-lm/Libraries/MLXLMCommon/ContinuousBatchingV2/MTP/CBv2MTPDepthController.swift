@@ -1048,6 +1048,11 @@ enum CBv2MTPFastAdaptiveConfig {
 /// with zero extra host syncs, zero allocations on the hot path, and rapid
 /// 2-4 round adaptation across prose (peaks at d2-d3) and code (peaks at d5-d7).
 struct CBv2MTPFastAdaptiveRequestState: Equatable {
+    // The next draft starts before this round is resolved. Its prefix can
+    // still be shortened when the current outcome is known.
+    var burstRun = 0
+    var burstPlan = 2
+
     static let maximumDepth = CBv2MTPFastAdaptiveConfig.maximumDepth
     /// Exponential decay per observed round (half-life ~3.1 rounds).
     static let decay = 0.80
