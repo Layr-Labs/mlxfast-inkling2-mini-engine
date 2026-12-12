@@ -357,6 +357,7 @@ enum Inkling2NVFP4Scales5 {
         }
         Memory.clearCache()
         if builtCount > 0 {
+            Inkling2PrefillGEMM.prepareDensePanels(model)
             Inkling2MoEPrefill.warm(model)
             Inkling2PrefillGEMM.warmGate3(model)
         }

@@ -4042,7 +4042,7 @@ inline void ink2e_mxp6_dot_r1(
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PARTAIL_SHUF"] != "0"
-    /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs each `W<=3` expert plan item into one 32-bit word
+    /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs a group of up to three pairs into one 32-bit word
     /// (`7-bit expert | 2-bit count | 3 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
     /// scatters exact score-normalized FP32 weights into `pair` order, and removes `order` loads
     /// and rank reconstruction across all 576 `fusedDownPostSc5` / `postMLP*` threadgroups
@@ -4057,7 +4057,7 @@ inline void ink2e_mxp6_dot_r1(
         gateUp: Inkling2ExpertWeights, down: Inkling2ExpertWeights
     ) -> Bool {
         guard packPlanEnabled, Inkling2Diagnostics.section == nil,
-            (2 ... 3).contains(rows), experts == 128, topK == 8,
+            (2 ... 4).contains(rows), experts == 128, topK == 8,
             expertGroupGemv, expertGroupPlanned, narrowOperands,
             gemvSite("up"), gemvSite("down")
         else { return false }
@@ -4066,6 +4066,8 @@ inline void ink2e_mxp6_dot_r1(
             && rows >= expertGroupBlockFrom ? expertGroupBlock : 0
         let groupRows = block > 0 ? max(expertGroupMaxRows, expertGroupBlockRows) : expertGroupMaxRows
         guard rows <= groupRows, block > 0 || rows * topK <= pairsPerChunk else { return false }
+        // The four-row split requires the single-block planned GEMV path.
+        if rows == 4 && (block < 3 || (2 ... 4).contains(expertGroupTileAt)) { return false }
         let upOp = operandType(x: dtype, weight: gateUp.weight.dtype, dense: gateUp.format == .dense)
         let dnOp = operandType(x: dtype, weight: down.weight.dtype, dense: down.format == .dense)
         return upOp != .float32 && dnOp != .float32
@@ -4808,8 +4810,6 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
             let downThreads = (tileAt > 0 || !groupPlanned) ? 256 : expertGroupDownThreads
             let upPerTile = upThreads / expertSK(hidden) / (3 - gru)
             let downPerTile = downThreads / expertSK(intermediate)
-            let maxPairs =
-                block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]
             var packedPlan = false
             if groupPlanned {
@@ -4833,7 +4833,12 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     groupRouting = planLaunch(expertRoutingInputs([idx]))
                 }
             }
-            let singleBlock = block > 0 && tileAt == 0 && rows <= maxPairs
+            // The packed four-row router splits each four-way expert into
+            // two pairs per item. Keep the same inner loops as three rows.
+            let planRows = packedPlan && rows == 4 ? 3 : rows
+            let maxPairs =
+                block > 0 ? min(block, planRows, tileAt > 0 ? tileAt - 1 : planRows) : planRows
+            let singleBlock = block > 0 && tileAt == 0 && planRows <= maxPairs
             func packedScaleBank(_ bank: Inkling2ExpertWeights, n: Int, k: Int, needGru1: Bool)
                 -> Inkling2NVFP4Scales5Bank?
             {
@@ -4861,7 +4866,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let hasTouch = slcDep != nil
-                let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
+                let usePlane3 = !isMx && planRows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
                 let upKey = LaunchKey(
@@ -4975,7 +4980,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
-                    let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
+                    let useDT16 = fusedDownPostDT16Enabled && planRows == 3 && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
                     let fusedDT = useDT16 ? 16 : downThreads
                     let fusedPT = useDT16 ? 2 : downPerTile

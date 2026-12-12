@@ -147,6 +147,18 @@ final class Inkling2DecodeProjections: @unchecked Sendable {
     var valuePadded: MLXArray?
     /// The projection modules the buffers back; a replaced module disables them.
     var sources: [ObjectIdentifier] = []
+    // Prepared only during model initialization. A changed module or weight
+    // must not retain an alternative layout of the old source.
+    private var panels: [ObjectIdentifier: (MLXArray, MLXArray)] = [:]
+
+    func prefillPanel(for source: MLXArray) -> MLXArray? {
+        guard let entry = panels[ObjectIdentifier(source)], entry.0 === source else { return nil }
+        return entry.1
+    }
+
+    func installPrefillPanel(_ panel: MLXArray, for source: MLXArray) {
+        panels[ObjectIdentifier(source)] = (source, panel)
+    }
 
     func clear() {
         shared = nil
@@ -158,6 +170,7 @@ final class Inkling2DecodeProjections: @unchecked Sendable {
         keyPadded = nil
         valuePadded = nil
         sources = []
+        panels.removeAll()
     }
 }
 
@@ -387,6 +400,7 @@ final class Inkling2Attention: Module {
         return buffers
     }
 
+    var preparedPrefillBuffers: Inkling2DecodeProjections? { decodeProjections }
     var hasDecodeProjections: Bool { decodeProjections != nil }
 
     /// Drops the concatenated buffers (parameters or modules replaced).
@@ -452,7 +466,7 @@ final class Inkling2Attention: Module {
         let project: (Linear, MLXArray) -> MLXArray = { layer, inp in
             if !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
                 type(of: layer) == Linear.self, layer.bias == nil,
-                let y = Inkling2PrefillGEMM.fastMatmul(inp, transposedWeight: layer.weight)
+                let y = Inkling2PrefillGEMM.fastMatmul(inp, transposedWeight: layer.weight, panels: self._decodeProjections)
             {
                 return y
             }
@@ -610,7 +624,7 @@ final class Inkling2Attention: Module {
             _ a: MLXArray, transposedWeight w: MLXArray, paddedWeight wp: MLXArray? = nil
         ) -> MLXArray {
             if !Inkling2RowExact.active, !Inkling2RowExact.invariantPrefill,
-                let y = Inkling2PrefillGEMM.fastMatmul(a, transposedWeight: wp ?? w)
+                let y = Inkling2PrefillGEMM.fastMatmul(a, transposedWeight: wp ?? w, panels: buffers)
             {
                 return y
             }

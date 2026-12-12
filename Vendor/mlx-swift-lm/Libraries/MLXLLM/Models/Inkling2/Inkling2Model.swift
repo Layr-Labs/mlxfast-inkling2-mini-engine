@@ -35,11 +35,40 @@ public final class Inkling2FullSequenceState: Inkling2StepState {
 /// under the key `visitCount`.
 public typealias Inkling2CapturedHidden = [Int: MLXArray]
 
+/// Verification schedules chosen independently by width using synthetic data.
+enum Inkling2VerifySchedule: Int, Sendable {
+    case stock = 0
+    case splitSix = 1
+    case splitOne = 2
+    case wideOne = 3
+
+    var splitGate: Bool { self == .splitSix || self == .splitOne }
+}
+
 private final class Inkling2PreparedModelCell: @unchecked Sendable {
     final class Snapshot: @unchecked Sendable {
         let dtype: DType
         let hidden: Int
         let layers: [Inkling2Kernels.PreparedLayer?]
+        private let scheduleLock = NSLock()
+        private var attempted = false
+        private var chosen: Inkling2VerifySchedule = .stock
+        private var reducedWide = false
+        var wideSchedule: Inkling2VerifySchedule {
+            scheduleLock.withLock { reducedWide ? .wideOne : .stock }
+        }
+        func chooseWide() { scheduleLock.withLock { reducedWide = true } }
+        var schedule: Inkling2VerifySchedule { scheduleLock.withLock { chosen } }
+        func claimTrial() -> Bool {
+            scheduleLock.withLock {
+                if attempted { return false }
+                attempted = true
+                return true
+            }
+        }
+        func choose(_ candidate: Inkling2VerifySchedule) {
+            scheduleLock.withLock { chosen = candidate }
+        }
         let messageQuerySrc, messageQueryFP32: MLXArray
         init(_ dtype: DType, _ hidden: Int, _ layers: [Inkling2Kernels.PreparedLayer?], _ src: MLXArray, _ fp32: MLXArray) {
             self.dtype = dtype; self.hidden = hidden; self.layers = layers
@@ -202,6 +231,17 @@ public final class Inkling2TextModel: Module {
         embeddings inputs: MLXArray, state: Inkling2StepState, capture: Set<Int> = [],
         visitOutput: ((Int, MLXArray) -> Void)? = nil, lastRowOnly: Bool = false
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
+        runPrepared(
+            embeddings: inputs, state: state, capture: capture, visitOutput: visitOutput,
+            lastRowOnly: lastRowOnly, owner: _prepared)
+    }
+
+    private func runPrepared(
+        embeddings inputs: MLXArray, state: Inkling2StepState, capture: Set<Int>,
+        visitOutput: ((Int, MLXArray) -> Void)?, lastRowOnly: Bool,
+        owner: Inkling2PreparedModelCell, trialSchedule: Inkling2VerifySchedule? = nil,
+        coverage: Inkling2Kernels.ScheduleCoverage? = nil
+    ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
         let c = configuration
         var captured = Inkling2CapturedHidden()
         var visit = 0
@@ -211,7 +251,15 @@ public final class Inkling2TextModel: Module {
         let rowExact = Inkling2RowExact.active
         let isLongPrefill = !rowExact && inputs.dim(1) > 16 && Inkling2Diagnostics.section == nil
         let stepCtx = (rowExact && Inkling2Kernels.fusedLayerActive) ? Inkling2Kernels.StepContext(inputs: inputs, state: state) : nil
-        let snap = stepCtx.map { _prepared.snapshot(for: self, dtype: $0.dtype, hidden: $0.h) }
+        let snap = stepCtx.map { owner.snapshot(for: self, dtype: $0.dtype, hidden: $0.h) }
+        let schedule: Inkling2VerifySchedule
+        if stepCtx?.l == 3, stepCtx?.capture == true {
+            schedule = trialSchedule ?? snap?.schedule ?? .stock
+        } else if stepCtx?.l == 4, stepCtx?.capture == true {
+            schedule = trialSchedule ?? snap?.wideSchedule ?? .stock
+        } else {
+            schedule = .stock
+        }
         var preparedLayers = snap?.layers
         let engine = stepCtx?.engine ?? (state as? Inkling2EngineStepState)
         let totalVisits = c.visitCount
@@ -249,7 +297,8 @@ public final class Inkling2TextModel: Module {
             if let step = stepCtx, let prep,
                 let y = Inkling2Kernels.decoderLayer(
                     decoder, prepared: prep, hidden, blocks: blocks,
-                    flatMessages: flatMessages, messages: messages, slot: slot, state: state, step: step)
+                    flatMessages: flatMessages, messages: messages, slot: slot, state: state,
+                    step: step, verifySchedule: schedule, coverage: coverage)
             {
                 next = y
             } else {
@@ -512,6 +561,7 @@ public final class Inkling2Model: Module, LLMModel {
         Inkling2BytesProjection.warm(self)
         Inkling2NVFP4Scales5.warm(self)
         Inkling2Kernels.prepareThreeRowGateUp(self)
+        model.chooseStartupSchedule(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections
@@ -688,5 +738,436 @@ public enum Inkling2Checkpoint {
             }
         }
         return out
+    }
+}
+
+// Calibrate only during model preparation. The training-free policy never sees
+// any request, generation history, benchmark metric, output token or target.
+private extension Inkling2TextModel {
+    enum TrialError: Error {
+        case budget, geometry, incomplete, unverified, nonfinite
+        case coverage(split: Bool, visits: Int, packed: Int, touches: Int)
+    }
+
+    struct TrialInput {
+        let embeddings: MLXArray
+        let liveCount: Int
+        let limit: MLXArray
+        let sibling: MLXArray
+    }
+
+    fileprivate func chooseStartupSchedule(_ wrapper: Inkling2Model) {
+        let c = configuration
+        guard Device.defaultDevice().deviceType == .gpu,
+            wrapper.activationDType == .bfloat16,
+            wrapper.pagedAttentionCore is Inkling2KernelAttentionCore,
+            c.hiddenSize == 2304, c.kvHeads == 8, c.headDim == 128, c.attentionHeads == 24,
+            c.convKernelSize == 4, c.experts == 128, c.expertsPerToken == 8,
+            layers.count == 24, c.visitCount == 48, c.slidingWindow >= 128,
+            wrapper.vocabularySize >= 8192, Inkling2Diagnostics.section == nil,
+            Inkling2Diagnostics.routerIndices == nil, Inkling2Diagnostics.routerSelection == nil,
+            Inkling2SiblingVerify.current == nil, CBv2MTPVerificationRowLimit.current == nil,
+            Inkling2Kernels.fusedLayerActive, Inkling2Kernels.fusedMlpRouterEnabled,
+            Inkling2PagedAttention.fusedAttnPrepActive,
+            Inkling2BytesProjection.attnPregateEnabled, Inkling2BytesProjection.oProjPrepackEnabled,
+            Inkling2BytesProjection.slcMoeExp == 6,
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_EXP"] == nil,
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STARTUP_TRIAL"] != "0",
+            Memory.memoryLimit - Memory.activeMemory >= 768 * 1024 * 1024
+        else { return }
+        let target = _prepared.snapshot(for: self, dtype: .bfloat16, hidden: c.hiddenSize)
+        guard target.layers.count == 24, target.claimTrial() else { return }
+        for item in target.layers {
+            guard let p = item, p.dtype == .bfloat16, p.hidden == 2304,
+                p.gateUp.inputs == 2304, p.gateUp.outputs == 2304, p.gateUp.experts == 128,
+                Inkling2Kernels.canUsePackedPlan(
+                    dtype: .bfloat16, rows: 3, experts: 128, topK: 8,
+                    gateUp: p.gateUp, down: p.downBank),
+                let s = p.gateUp.scales,
+                Inkling2NVFP4Scales5.lookup(s, format: p.gateUp.format, k: 2304) != nil
+            else { return }
+        }
+        do {
+            let choice = try compareSchedules(wrapper)
+            target.choose(choice)
+        } catch { return }
+        // The three-row decision is final. A failed or inconclusive four-row
+        // comparison leaves it untouched and uses six predictions at width four.
+        guard Memory.memoryLimit - Memory.activeMemory >= 768 * 1024 * 1024 else { return }
+        do {
+            let wideChoice = try compareSchedules(wrapper, wide: true)
+            if wideChoice == .wideOne { target.chooseWide() }
+        } catch { return }
+    }
+
+    /// Build a small, independent history. No synthetic KV or prediction
+    /// crosses into the model's real prepared layers or a caller-owned cache.
+    func compareSchedules(_ wrapper: Inkling2Model, wide: Bool = false) throws -> Inkling2VerifySchedule {
+        // The fused router's reusable counters are keyed by router and stream.
+        // A private stream keeps even that mutable scratch out of live decoding.
+        try MLX.Stream.withNewDefaultStream {
+            try self.runStartupComparison(wrapper, wide: wide)
+        }
+    }
+
+    func runStartupComparison(_ wrapper: Inkling2Model, wide: Bool) throws -> Inkling2VerifySchedule {
+        func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+        let begun = now()
+        let width = wide ? 4 : 3
+        let softLimit: UInt64 = wide ? 1_100_000_000 : 1_950_000_000
+        func checkBudget() throws {
+            if now() - begun >= softLimit { throw TrialError.budget }
+        }
+        let c = configuration
+        let history = min(502, ((c.slidingWindow - 12) / 16) * 16 + 6)
+        let kinds = c.cbv2LayerKinds
+        guard kinds.count == 48 else { throw TrialError.geometry }
+        let poolConfig = PagedKVPoolConfig(
+            pageSize: 16, capacityBytes: 224 * 1024 * 1024, dtype: .bfloat16,
+            maxPrefillChunk: 512, nominalMaxSequenceLength: 768, segmentSizeBytes: 64 * 1024 * 1024)
+        let backend = try PagedKVBackend(layerKinds: kinds, config: poolConfig)
+        let sequence = try backend.makeSequenceState(
+            layerKinds: kinds, promptLength: history, maxLength: history + width)
+        defer { backend.release(sequence) }
+        let rows = sequence.compactMap { $0 as? PagedSequenceKV }
+        let caches = backend.makeLayerCaches()
+        guard rows.count == 48, caches.count == 48 else { throw TrialError.geometry }
+
+        // Private deterministic samples. Leave MLX's process RNG untouched.
+        var seed: UInt64 = 0x7d12_64ac_8e2c_3195
+        func sample() -> UInt32 {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return UInt32(truncatingIfNeeded: seed >> 32)
+        }
+        func values(_ shape: [Int]) -> MLXArray {
+            let count = shape.reduce(1, *)
+            let v: [Float] = (0 ..< count).map { _ in
+                Float(Int(sample() >> 16) - 32768) / 131072
+            }
+            return MLXArray(v, shape).asType(.bfloat16)
+        }
+        let k = values([8, history, 128]), v = values([8, history, 128])
+        eval(k, v)
+        for (i, row) in rows.enumerated() {
+            if i % 2 == 0 { _ = row.update(keys: k, values: v) }
+            else { _ = row.update(keys: v, values: k) }
+            guard row.absoluteOffset == history else { throw TrialError.incomplete }
+            caches[i].setRows([row])
+        }
+        eval(caches.flatMap { $0.innerState() })
+        let spec = wrapper.cbv2RecurrentStateSpec
+        var committed: [Int: CBv2RecurrentLayerState] = [:]
+        var seeds: [MLXArray] = []
+        for layer in spec.layers {
+            let conv = values(layer.convShape), ssm = values(layer.ssmShape)
+            committed[layer.modelLayerIndex] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+            seeds.append(conv)
+            seeds.append(ssm)
+        }
+        eval(seeds)
+        let recurrent = try CBv2RecurrentRequestState(spec: spec, adoptedCommitted: committed)
+        defer { try? recurrent.release() }
+        let core = Inkling2KernelAttentionCore()
+        let trial = Inkling2PreparedModelCell()
+        trial.prepare(for: self, dtype: .bfloat16)
+        func makeInput(_ live: Int, fork: Bool = false) -> TrialInput {
+            let ceiling = UInt32(min(wrapper.vocabularySize - 1, 60000))
+            let ids = (0 ..< width).map { _ in Int32(1 + sample() % ceiling) }
+            let x = embed(MLXArray(ids, [1, width]))
+            let limit = MLXArray([Int32(live)])
+            let sibling = MLXArray([Int32(fork ? 1 : 0)])
+            eval(x, limit, sibling)
+            return TrialInput(embeddings: x, liveCount: live, limit: limit, sibling: sibling)
+        }
+        let inputs = wide
+            ? [makeInput(3), makeInput(4)]
+            : [makeInput(1), makeInput(2), makeInput(3, fork: true), makeInput(3)]
+        let limits = wrapper.speculativeCommandBufferLimits
+        try checkBudget()
+
+        // Each run starts at the same physical offset and committed recurrence.
+        // Every prefetch predictor sees the preceding synthetic batch.
+        func replay(
+            _ input: TrialInput, schedule: Inkling2VerifySchedule, inspect: Bool, cold: Bool = false
+        ) throws -> (elapsed: Double, words: [UInt16]) {
+            try checkBudget()
+            guard input.embeddings.shape == [1, width, 2304],
+                (1 ... width).contains(input.liveCount),
+                schedule == .stock || ((schedule == .wideOne) == wide)
+            else { throw TrialError.geometry }
+            let ev = try recurrent.bind()
+            var closed = false
+            defer { if !closed { try? ev.rollback() } }
+            let coverage = Inkling2Kernels.ScheduleCoverage()
+            var observed: [MLXArray] = []
+            let observer: ((Int, MLXArray) -> Void)? = inspect ? { _, x in observed.append(x) } : nil
+            func execute() throws -> (MLXArray, [MLXArray]) {
+                let state = Inkling2EngineStepState(
+                    configuration: c, caches: caches, kvCaches: caches, pagedCaches: caches,
+                    recurrentState: [ev], length: width, positionIds: nil, core: core,
+                    dtype: .bfloat16, capturesPositions: true)
+                let output = self.runPrepared(
+                    embeddings: input.embeddings, state: state, capture: [], visitOutput: observer,
+                    lastRowOnly: false, owner: trial, trialSchedule: schedule, coverage: coverage)
+                let roots = try ev.evaluate()
+                eval([output.hidden] + roots + caches.flatMap { $0.innerState() } + observed)
+                return (output.hidden, roots)
+            }
+            let start = now()
+            let (hidden, roots) = try Inkling2RowExact.$active.withValue(true) {
+                try Inkling2SiblingVerify.withFlag(input.sibling) {
+                    try CBv2MTPVerificationRowLimit.$current.withValue(.init(input.limit)) {
+                        if let limits { return try GPU.withCommandBufferLimits(limits, execute) }
+                        return try execute()
+                    }
+                }
+            }
+            let elapsed = Double(now() - start)
+            let split = schedule.splitGate
+            guard coverage.visits == 48, coverage.packed == (split ? 48 : 0),
+                cold || coverage.touches == 48,
+                coverage.earlyReads == (split ? 24 : 0),
+                coverage.widePlans == (wide ? 48 : 0),
+                coverage.singleTouches == (schedule == .splitOne || schedule == .wideOne ? 48 : 0)
+            else {
+                throw TrialError.coverage(split: split, visits: coverage.visits,
+                    packed: coverage.packed, touches: coverage.touches)
+            }
+            guard roots.count == 96, hidden.shape == [1, width, 2304],
+                rows.allSatisfy({ $0.absoluteOffset == history + width }),
+                caches.allSatisfy({ !$0.qwen4HasWriteFault })
+            else { throw TrialError.incomplete }
+            var words: [UInt16] = []
+            if inspect {
+                guard observed.count == 48 else { throw TrialError.incomplete }
+                let live = input.liveCount
+                var check: [MLXArray] = []
+                for x in observed + [hidden] {
+                    guard x.shape == [1, width, 2304] else { throw TrialError.geometry }
+                    check.append(x[0..., 0 ..< live, 0...].reshaped(-1))
+                }
+                for (i, x) in roots.enumerated() {
+                    guard x.shape == [width, 3, i % 2 == 0 ? 2048 : 4608] else { throw TrialError.geometry }
+                    check.append(x[0 ..< live].reshaped(-1))
+                }
+                for row in rows {
+                    let snapshot = row.snapshot()
+                    guard snapshot.offset == history + width else { throw TrialError.incomplete }
+                    for x in [snapshot.keys, snapshot.values] {
+                        guard x.shape == [1, 8, history + width, 128] else { throw TrialError.geometry }
+                        check.append(x[0..., 0..., history ..< history + live, 0...].reshaped(-1))
+                    }
+                }
+                guard check.count == 241, check.allSatisfy({ $0.dtype == .bfloat16 })
+                else { throw TrialError.geometry }
+                let all = concatenated(check, axis: 0).view(dtype: .uint16)
+                words = all.asArray(UInt16.self)
+                guard words.count == live * (49 * 2304 + 48 * (3 * (2048 + 4608) + 2 * 1024)),
+                    words.allSatisfy({ ($0 & 0x7f80) != 0x7f80 })
+                else { throw TrialError.nonfinite }
+            }
+            try ev.rollback()
+            closed = true
+            for (i, row) in rows.enumerated() {
+                row.rollback(width)
+                guard row.absoluteOffset == history else { throw TrialError.incomplete }
+                caches[i].setRows([row])
+            }
+            try checkBudget()
+            return (elapsed, words)
+        }
+
+        if wide {
+            // Validate both the three-live and all-live four-row paths before
+            // timing. Both keep the ordinary gate and QKV dependency.
+            for (index, input) in inputs.enumerated() {
+                let stock = try replay(input, schedule: .stock, inspect: true, cold: index == 0)
+                let light = try replay(input, schedule: .wideOne, inspect: true)
+                guard stock.words == light.words else { throw TrialError.unverified }
+            }
+            var observations: [[Double]] = []
+            for block in 0 ..< 3 {
+                for reverse in [false, true] {
+                    let oneFirst = (block % 2 == 1) != reverse
+                    var ordinary: [Double] = [], one: [Double] = []
+                    for reduced in [oneFirst, !oneFirst] {
+                        for input in inputs {
+                            let ns = try replay(
+                                input, schedule: reduced ? .wideOne : .stock, inspect: false
+                            ).elapsed
+                            guard ns.isFinite, ns > 0 else { throw TrialError.incomplete }
+                            if reduced { one.append(ns) } else { ordinary.append(ns) }
+                        }
+                    }
+                    observations.append(zip(one, ordinary).map { $0.0 / $0.1 })
+                }
+            }
+            try checkBudget()
+            return keepOneForWide(observations) ? .wideOne : .stock
+        }
+
+        // Each timed pass starts on the same predictor history, built by the
+        // third fixture. A complete rotation includes both orders of each pair.
+        // Check all three implementations before collecting any timing evidence.
+        for (index, input) in inputs.enumerated() {
+            let a = try replay(input, schedule: .stock, inspect: true, cold: index == 0)
+            let b = try replay(input, schedule: .splitSix, inspect: true)
+            let c = try replay(input, schedule: .splitOne, inspect: true)
+            guard a.words == b.words, a.words == c.words else { throw TrialError.unverified }
+        }
+        let orders: [[Inkling2VerifySchedule]] = [
+            [.stock, .splitSix, .splitOne],
+            [.splitSix, .splitOne, .stock],
+            [.splitOne, .stock, .splitSix],
+        ]
+        var timings: [[[Double]]] = []
+        for order in orders {
+            for sequence in [order, Array(order.reversed())] {
+                // Every consecutive triplet has one of each arm and input.
+                // Keep the input cycle fixed so the router sees the same
+                // preceding fixture for all measured instances of an input.
+                var elapsed = Array(repeating: Array(repeating: 0.0, count: 3), count: 3)
+                for row in 0 ..< 3 {
+                    for (fixture, input) in inputs.dropFirst().enumerated() {
+                        let schedule = sequence[(row + fixture) % 3]
+                        let ns = try replay(input, schedule: schedule, inspect: false).elapsed
+                        guard ns.isFinite, ns > 0 else { throw TrialError.incomplete }
+                        elapsed[schedule.rawValue][fixture] = ns
+                    }
+                }
+                timings.append(elapsed)
+            }
+        }
+        try checkBudget()
+        return chooseVerifiedSchedule(timings, orders: orders)
+    }
+
+    /// A separate test for the four-row expert read budget. A win at three
+    /// rows is neither necessary nor sufficient for reducing this read.
+    func keepOneForWide(_ ratios: [[Double]]) -> Bool {
+        guard ratios.count == 6, ratios.allSatisfy({ row in
+            row.count == 2 && row.allSatisfy({ $0.isFinite && $0 > 0 && $0 < 1.08 })
+        }) else { return false }
+        func median(_ xs: [Double]) -> Double {
+            let sorted = xs.sorted()
+            return (sorted[(xs.count - 1) / 2] + sorted[xs.count / 2]) * 0.5
+        }
+        var paired: [[Double]] = [], before: [Double] = [], after: [Double] = []
+        for block in 0 ..< 3 {
+            let first = ratios[2 * block], second = ratios[2 * block + 1]
+            before += block % 2 == 0 ? second : first
+            after += block % 2 == 0 ? first : second
+            let values = zip(first, second).map { ($0.0 * $0.1).squareRoot() }
+            guard values.allSatisfy({ $0 < 1 }) else { return false }
+            paired.append(values)
+        }
+        let all = paired.flatMap { $0 }
+        let center = median(all)
+        let spread = median(all.map { abs($0 - center) })
+        guard median(before) < 1, median(after) < 1,
+            1 - center >= max(0.030, 2 * spread)
+        else { return false }
+        for i in 0 ..< 2 {
+            guard median(paired.map { $0[i] }) <= 0.98 else { return false }
+        }
+        return true
+    }
+
+    /// The two candidate schedules share a split projection. One warms all
+    /// six ranked experts and the other warms only the highest-ranked expert.
+    /// Both update the same history on every eligible visit.
+    func chooseVerifiedSchedule(
+        _ timings: [[[Double]]], orders: [[Inkling2VerifySchedule]]
+    ) -> Inkling2VerifySchedule {
+        guard orders.count == 3, timings.count == 6,
+            timings.allSatisfy({ pass in
+                pass.count == 3 && pass.allSatisfy({ row in
+                    row.count == 3 && row.allSatisfy({ $0.isFinite && $0 > 0 })
+                })
+            })
+        else { return .stock }
+        func median(_ xs: [Double]) -> Double {
+            let sorted = xs.sorted()
+            return (sorted[(xs.count - 1) / 2] + sorted[xs.count / 2]) * 0.5
+        }
+        // At fixed width an additive effect on log time from the schedule
+        // or the input cancels in each triplet's geometric mean. Remove half
+        // of the common clock change. Full correction would also spread
+        // isolated delays into both other arms. Retain the raw guard below.
+        var corrected = timings
+        var position = Array(
+            repeating: Array(repeating: Array(repeating: -1, count: 3), count: 3),
+            count: 6)
+        for pass in 0 ..< 6 {
+            let order = orders[pass / 2]
+            guard order.count == 3, order.contains(.stock), order.contains(.splitSix),
+                order.contains(.splitOne)
+            else { return .stock }
+            let sequence = pass % 2 == 0 ? order : Array(order.reversed())
+            for row in 0 ..< 3 {
+                var product = 1.0
+                for fixture in 0 ..< 3 {
+                    let i = sequence[(row + fixture) % 3].rawValue
+                    product *= timings[pass][i][fixture]
+                }
+                let clock: Double = pow(product, 1.0 / 6.0)
+                guard clock.isFinite, clock > 0 else { return .stock }
+                for fixture in 0 ..< 3 {
+                    let i = sequence[(row + fixture) % 3].rawValue
+                    corrected[pass][i][fixture] /= clock
+                    position[pass][i][fixture] = row
+                }
+            }
+        }
+        func wins(
+            _ trial: Inkling2VerifySchedule, against reference: Inkling2VerifySchedule,
+            minimum: Double
+        ) -> Bool {
+            let i = trial.rawValue, j = reference.rawValue
+            var raw: [Double] = [], before: [Double] = [], after: [Double] = []
+            var blocks = Array(repeating: [Double](), count: 3)
+            var fixtures = Array(repeating: [Double](), count: 3)
+            for pass in 0 ..< 6 {
+                for f in 0 ..< 3 {
+                    let r = timings[pass][i][f] / timings[pass][j][f]
+                    let v = corrected[pass][i][f] / corrected[pass][j][f]
+                    guard r >= 0.8, r < 1.08, v >= 0.8, v < 1.08 else { return false }
+                    raw.append(r)
+                    let d = 2 * (1 - v) / (1 + v)
+                    if position[pass][i][f] < position[pass][j][f] {
+                        before.append(d)
+                    } else {
+                        after.append(d)
+                    }
+                    blocks[pass / 2].append(d)
+                    fixtures[f].append(d)
+                }
+            }
+            guard before.count == 9, after.count == 9,
+                raw.filter({ $0 < 1 }).count >= 12, median(raw) < 0.995
+            else { return false }
+            let first = median(before), last = median(after)
+            let center = 0.5 * (first + last)
+            let all = before + after
+            let mad = median(all.map { abs($0 - center) })
+            let direct = reference != .stock
+            guard first > 0, last > 0,
+                all.filter({ $0 > 0 }).count >= (direct ? 12 : 15),
+                center >= max(minimum, (direct ? 0.75 : 1.2) * mad)
+            else { return false }
+            if direct { return true }
+            for block in blocks where median(block) <= 0 { return false }
+            for fixture in fixtures where median(fixture) <= -0.005 { return false }
+            return true
+        }
+        let six = wins(.splitSix, against: .stock, minimum: 0.010)
+        let one = wins(.splitOne, against: .stock, minimum: 0.0175)
+        if six {
+            if one && wins(.splitOne, against: .splitSix, minimum: 0.005) {
+                return .splitOne
+            }
+            return .splitSix
+        }
+        return one ? .splitOne : .stock
     }
 }
