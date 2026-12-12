@@ -1378,11 +1378,19 @@ if constexpr (NR == 2) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
+const int ks = int(simdgroup_index_in_threadgroup);
+const int gtile = int(threadgroup_position_in_grid.x);
+const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
+uint4 wA = uint4(0u); uint2 wB = uint2(0u);
+if (ks < NSB) {
+    wA = ((const device uint4*)tp)[lane];
+    wB = ((const device uint2*)(tp + 128u))[lane];
+}
+uint em = escMask[gtile * SK + ks];
+const int count = PAIRED_X ? 3 : x0_shape[0];
 const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
-const int gtile = int(threadgroup_position_in_grid.x);
 int tile = gtile, seg = 0, col = 0;
 for (; seg < NSEG - 1; seg++) {
     const int tiles = (sizes[seg] + 15) / 16;
@@ -1407,14 +1415,10 @@ const device T* xp0 = xsel + xo0 + xoff + uint(ks) * 32u;
 const uint xDelta = xo1 - xo0;
 const device uint4* pairInput = (const device uint4*)(xsel + (PAIRED_X && fn != 0u ? 2u * K : 0u))
     + uint(ks) * 8u + fm;
-uint em = escMask[gtile * SK + ks];
 threadgroup float buf[SK * 128];
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 if (ks < NSB) {
-    const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
-    uint4 wA = ((const device uint4*)tp)[lane];
-    uint2 wB = ((const device uint2*)(tp + 128u))[lane];
     #pragma clang loop unroll(disable)
     for (int s = ks; s < NSB; s += SK) {
         uint4 nA = uint4(0u); uint2 nB = uint2(0u);
@@ -1902,14 +1906,21 @@ if constexpr (PAREPI) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PREPACKED ? prod_shape[0] : att_shape[0];
-const int lr = min(count, max(1, liveRows[0]));
+const int ks = int(simdgroup_index_in_threadgroup);
 const int gtile = int(threadgroup_position_in_grid.x);
+const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
+uint4 wA = uint4(0u); uint2 wB = uint2(0u);
+if (ks < NSB) {
+    wA = ((const device uint4*)tp)[lane];
+    wB = ((const device uint2*)(tp + 128u))[lane];
+}
+uint em = escMask[gtile * SK + ks];
+const int count = PREPACKED ? prod_shape[0] : att_shape[0];
+const int lr = min(count, max(1, liveRows[0]));
 const int first0 = gtile * 16;
 const uint qid = lane >> 2, fm = (qid & 4u) + ((lane >> 1) & 3u), fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
 const uint sub = fn >> 1;
 const uint wrow0 = uint(first0) + fm;
-uint em = escMask[gtile * SK + ks];
 threadgroup float buf[SK * 128];
 // OHOIST: the epilogue's conv weights, residual and conv-state reads, issued before the K loop.
 float4 oh_c4 = float4(0.0f);
@@ -1936,9 +1947,6 @@ if constexpr (PAREPI && OHOIST) {
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 if (ks < NSB) {
-    const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
-    uint4 wA = ((const device uint4*)tp)[lane];
-    uint2 wB = ((const device uint2*)(tp + 128u))[lane];
     if constexpr (PREPACKED) {
         const device uint4* pairAtt = (const device uint4*)(att + (fn != 0u ? 2u * uint(K) : 0u))
             + uint(ks) * 8u + fm;

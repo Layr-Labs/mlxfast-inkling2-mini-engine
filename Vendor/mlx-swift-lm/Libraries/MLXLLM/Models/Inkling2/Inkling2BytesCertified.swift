@@ -3116,9 +3116,9 @@ if (bp>reinterpret_cast<const device ulong*>(meta+48u)[lane]) atomic_max_explici
 }
 template <int ACTIVE_R, int RC, int K>
 IA void ink2_nax_s1_simt_kloop(
-    const device uint4* rw, const device half4* x4, uint k0, uint lane, thread float (&acc)[4][RC]) {
+    const device uint4* rw, const device half4* x4, uint k0, uint lane,
+    uint4 idx4, uint2 sgn2, thread float (&acc)[4][RC]) {
     constexpr uint nblk=uint(K)>>6u;
-    uint4 idx4=rw[lane]; uint2 sgn2=((const device uint2*)(rw+32u))[lane];
     #pragma clang loop unroll(disable)
     for (uint g=0u;g<nblk;++g) {
         uint4 ni; uint2 ns;
@@ -3296,30 +3296,34 @@ uint mh=ink2_nax_minhb(tgTau[0],upper,tgMin,tid,sg,lane); if (tid==0u) meta[8u+r
         outputNames: ["hi4", "rowCand1"],
         source: """
 const uint blk=threadgroup_position_in_grid.x, sgid=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
-const int R_raw=int(meta[64u]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
 constexpr uint nblk=uint(K)>>6u, vPad32=(uint(N)+31u)&~31u, totalN32=vPad32>>5u, nStride=(uint(N)+3u)&~3u;
 const uint n32=blk*uint(SG)+sgid, row0=n32*32u;
 const device half4* rn4=(const device half4*)rnorm4;
 if constexpr (USE_SIMT) {
+  const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
+  uint4 initIdx4=uint4(0u); uint2 initSgn2=uint2(0u);
+  if (n32<totalN32) { initIdx4=rw[lane]; initSgn2=((const device uint2*)(rw+32u))[lane]; }
+  const int R_raw=int(meta[64u]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
   const uint wNb=((lane>>1u)&3u)|((lane>>2u)&4u), k0=(lane&1u)|((lane>>2u)&2u);
   float acc[4][RC];
   #pragma unroll
   for (int t=0;t<4;++t) for (int r=0;r<RC;++r) acc[t][r]=0.0f;
   if (n32<totalN32) {
     const device half4* x4=(const device half4*)xHalf;
-    const device uint4* rw=(const device uint4*)pack4d+ulong(n32)*(ulong(nblk)*48ul);
-    if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, acc); }
-    else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, acc); }
-    else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, acc); }
+    if (!HAS_LIVE_ROWS || lr >= RC) { ink2_nax_s1_simt_kloop<RC, RC, K>(rw, x4, k0, lane, initIdx4, initSgn2, acc); }
+    else if (RC >= 3 && lr == 2) { ink2_nax_s1_simt_kloop<(RC >= 2 ? 2 : 1), RC, K>(rw, x4, k0, lane, initIdx4, initSgn2, acc); }
+    else { ink2_nax_s1_simt_kloop<1, RC, K>(rw, x4, k0, lane, initIdx4, initSgn2, acc); }
+  }
+  const uint myT=lane>>3u, myW=lane&7u, ri=row0+lane;
+  const bool validRow=(n32<totalN32)&&(ri<uint(N));
+  const float rsc=(COAL_EPI && validRow)?float(rowScale[ri]):0.0f;
+  const half4 rn=(COAL_EPI && validRow)?rn4[ri]:half4(0.0h);
+  if (n32<totalN32) {
     for (int t=0;t<4;++t) for (int r=0;r<RC;++r) if (!HAS_LIVE_ROWS || r<lr) { acc[t][r]+=SXX(acc[t][r],1u); acc[t][r]+=SXX(acc[t][r],8u); }
   }
   threadgroup uint tgLb[SG][RC]; threadgroup ulong tgBp[SG][RC];
   if constexpr (COAL_EPI) {
-    const uint myT=lane>>3u, myW=lane&7u, ri=row0+lane;
     const ushort srcLane=ushort(((myW&3u)<<1u)|((myW&4u)<<2u));
-    const bool validRow=(n32<totalN32)&&(ri<uint(N));
-    const float rsc=validRow?float(rowScale[ri]):0.0f;
-    const half4 rn=validRow?rn4[ri]:half4(0.0h);
     const bool rnOk=!any(isnan(rn))&&!any(isinf(rn));
     const float4 rnf=float4(rn);
     for (int r=0;r<RC;++r) {
@@ -3369,6 +3373,7 @@ if constexpr (USE_SIMT) {
     ink2_nax_s1_commit(ml,bp,lane,lower,meta);
   }
 } else {
+  const int R_raw=int(meta[64u]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
   tensor<device half,dextents<int,2>,tensor_inline> tX(const_cast<device half*>(xHalf),dextents<int,2>(K,8));
   constexpr auto desc=matmul2d_descriptor(8,32,64,false,true,true,matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc,execution_simdgroup> op; auto wCT=op.get_right_input_cooperative_tensor<half,half,float>();
