@@ -3715,11 +3715,7 @@ inline void ink2e_mxp6_dot_r1(
     }
 
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
-    private static let plannedDownGroupBlocksSc5Kernel = rowLimitedKernel(
-        name: "inkling2_experts_down_group_blocks_sc5",
-        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs"],
-        outputNames: ["out"],
-        source: plannedGroupPreamble + """
+    private static let plannedDownGroupBlocksSc5Source: String = plannedGroupPreamble + """
 
             const int sub = int(tid) % SK;
             const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
@@ -3751,8 +3747,20 @@ inline void ink2e_mxp6_dot_r1(
                     }
                 }
             }
-            """,
+            """
+    private static let plannedDownGroupBlocksSc5Kernel = rowLimitedKernel(
+        name: "inkling2_experts_down_group_blocks_sc5",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs"],
+        outputNames: ["out"],
+        source: plannedDownGroupBlocksSc5Source,
         header: expertsGemvHeader,
+        skipZeroParam: true)
+    private static let plannedDownGroupBlocksSc5Dn2Kernel = rowLimitedKernel(
+        name: "inkling2_experts_down_group_blocks_sc5_dn2",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs"],
+        outputNames: ["out"],
+        source: replacingOnceDn2(plannedDownGroupBlocksSc5Source, "row % (K == 2304 ? 8u : 4u)", "row % (K == 2304 ? 8u : 2u)"),
+        header: expertsGemvHeaderDn2,
         skipZeroParam: true)
 
     /// NVFP4 sc5 grouped down fused with the 1D capture post-MLP (`inkling2_post_mlp_cap1d`).
@@ -3762,12 +3770,7 @@ inline void ink2e_mxp6_dot_r1(
     /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
     /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
     /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
-    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
-        name: "inkling2_experts_down_post_sc5",
-        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
-                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
-        outputNames: ["out", "rt", "sn"],
-        source: """
+    private static let fusedDownPostSc5Source: String = """
             const uint gtid = thread_index_in_threadgroup;
             const uint tid = gtid % uint(DT);
             const uint nt = uint(DT);
@@ -4002,8 +4005,38 @@ inline void ink2e_mxp6_dot_r1(
                 h0 = h1; h1 = h2; h2 = h3;
                 if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
-            """,
+            """
+    private static func replacingOnceDn2(_ s: String, _ old: String, _ new: String) -> String {
+        guard let r = s.range(of: old) else { preconditionFailure("Inkling2Experts Dn2 patch miss: \(old)") }
+        var out = s
+        out.replaceSubrange(r, with: new)
+        return out
+    }
+    private static let expertsGemvHeaderDn2: String = {
+        let h1 = replacingOnceDn2(
+            expertsGemvHeader,
+            "constexpr uint ROWS = K == 2304 ? 8 : 4;",
+            "constexpr uint ROWS = K == 2304 ? 8 : 2;")
+        return replacingOnceDn2(
+            h1,
+            "constexpr uint STRIDE = (K == 2304 ? 8 : 4) * 8;",
+            "constexpr uint STRIDE = (K == 2304 ? 8 : 2) * 8;")
+    }()
+    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
+        name: "inkling2_experts_down_post_sc5",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+        outputNames: ["out", "rt", "sn"],
+        source: fusedDownPostSc5Source,
         header: expertsGemvHeader,
+        ensureRowContiguous: false)
+    private static let fusedDownPostSc5Dn2Kernel = MLXFast.metalKernel(
+        name: "inkling2_experts_down_post_sc5_dn2",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+        outputNames: ["out", "rt", "sn"],
+        source: replacingOnceDn2(fusedDownPostSc5Source, "row % (K == 2304 ? 8u : 4u)", "row % (K == 2304 ? 8u : 2u)"),
+        header: expertsGemvHeaderDn2,
         ensureRowContiguous: false)
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
@@ -4934,6 +4967,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     ? Inkling2ExpertWeightTiles.lookupEntry(down.weight) : nil
                 let weight = wtEntry?.packed ?? down.weight
                 let useWTile = wtEntry?.isTiled ?? false
+                let useWTileDn2 = useWTile && (wtEntry?.tileRows == 2)
                 let useBitrev = wtEntry?.isBitrev ?? false
                 let useSwShift = !isMx && expertDecSwShift
                 let useNarrow = !isMx && expertDecNarrowMul && (expertDecUnpack >= 1 || useBitrev)
@@ -4950,7 +4984,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + 1_000_000 * downThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
                         + (skipZ ? 8_000_000_000 : 0) + (useWTile ? 16_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
-                            + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
+                            + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0)
+                            + (useWTileDn2 ? 2_048_000_000_000_000 : 0) : 0),
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
                 let downLaunch = launches.launch(downKey) {
                     var extra: [(String, any KernelTemplateArg)] =
@@ -4963,7 +4998,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                                ("NARROW_MUL", useNarrow)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
                     else if Inkling2RowSkip.enabled { extra.append(("SKIP_ZERO", skipZ)) }
-                    let kern = p6 != nil ? plannedDownGroupBlocksMxP6Kernel : (isMx ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel)
+                    let kern = p6 != nil ? plannedDownGroupBlocksMxP6Kernel : (isMx ? plannedDownGroupBlocksMxSc3Kernel : (useWTileDn2 ? plannedDownGroupBlocksSc5Dn2Kernel : plannedDownGroupBlocksSc5Kernel))
                     return kern.prepare(template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                         grid: ((hidden + downPerTile - 1) / downPerTile * downThreads, slots, 1),
                         threadGroup: (downThreads, 1, 1), outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
@@ -5001,7 +5036,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
-                        return fusedDownPostSc5Kernel.prepare(
+                        return (useWTileDn2 ? fusedDownPostSc5Dn2Kernel : fusedDownPostSc5Kernel).prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
                             threadGroup: (slots * fusedDT, 1, 1),
