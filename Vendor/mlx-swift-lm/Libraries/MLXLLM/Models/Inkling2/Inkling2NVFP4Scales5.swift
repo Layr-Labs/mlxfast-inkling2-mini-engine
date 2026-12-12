@@ -27,10 +27,18 @@ enum Inkling2ExpertWeightTiles {
     }()
     static var upEnabled: Bool { tileUpEnabled || bitrevMode == 1 }
 
+    // 0: original tiles, 1: transpose weight bytes only, 2: also group input pairs by FMA phase.
+    static let phaseMode: Int = {
+        let value = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NVFP4_PHASE"] ?? "2")
+        guard let value, (0 ... 2).contains(value) else { return 0 }
+        return value
+    }()
+
     struct WeightEntry {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let phaseOrdered: Bool
     }
 
     private static func enabled(_ projection: String, default fallback: Bool) -> Bool {
@@ -45,6 +53,7 @@ enum Inkling2ExpertWeightTiles {
         let packed: MLXArray
         let isTiled: Bool
         let isBitrev: Bool
+        let phaseOrdered: Bool
     }
 
     private static let lock = NSLock()
@@ -66,7 +75,7 @@ enum Inkling2ExpertWeightTiles {
     static func lookupEntry(_ weight: MLXArray) -> WeightEntry? {
         guard let id = identity(weight) else { return nil }
         return lock.withLock {
-            entries[id].map { WeightEntry(packed: $0.packed, isTiled: $0.isTiled, isBitrev: $0.isBitrev) }
+            entries[id].map { WeightEntry(packed: $0.packed, isTiled: $0.isTiled, isBitrev: $0.isBitrev, phaseOrdered: $0.phaseOrdered) }
         }
     }
 
@@ -81,6 +90,10 @@ enum Inkling2ExpertWeightTiles {
             weight.dim(2) > 0, weight.dim(2) % 4 == 0, weight.size / 4 <= Int(Int32.max)
         else { return nil }
 
+        let phaseOrdered = phaseMode != 0 && tiled && bitrev && bitrevMode == 1
+            && tileUpEnabled && downEnabled && weight.dim(0) == 128 && weight.dim(1) == 2304
+            && (weight.dim(2) == 288 || weight.dim(2) == 144)
+
         // Module.update can replace the descriptor of the same Swift parameter wrapper.
         let source = weight.sharingArray()
         guard let id = identity(source) else { return nil }
@@ -88,13 +101,15 @@ enum Inkling2ExpertWeightTiles {
             entries = entries.filter { key, entry in
                 entry.owner != nil && (entry.owner !== weight || key == id)
             }
-            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev {
+            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev,
+                hit.phaseOrdered == phaseOrdered
+            {
                 return hit.packed
             }
 
             let template: [(String, any KernelTemplateArg)] = [
                 ("SB", source.dim(2) / 4), ("COUNT", source.size / 4),
-                ("TILED", tiled), ("BITREV", bitrev), ("TILE_ROWS", tileRows),
+                ("TILED", tiled), ("BITREV", bitrev), ("TILE_ROWS", tileRows), ("PHASE_ORDERED", phaseOrdered),
             ]
             let grid = (source.size / 4, 1, 1)
             let packed = packKernel(
@@ -105,10 +120,23 @@ enum Inkling2ExpertWeightTiles {
                 outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
             guard errors.item(UInt32.self) == 0 else { return nil }
             entries[id] = Entry(
-                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev)
+                owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev,
+                phaseOrdered: phaseOrdered)
             return packed
         }
     }
+
+    // Byte j of each original word q holds the two nibbles consumed together.
+    // The transpose is its own inverse. Keep the existing bitrev codec and tile offsets.
+    private static let phaseHeader = """
+        inline uint4 ink2_phase_transpose(uint4 v) {
+            const uint4 shift = uint4(0, 8, 16, 24);
+            return ((uint4(v.x) >> shift) & 255u)
+                 | (((uint4(v.y) >> shift) & 255u) << 8u)
+                 | (((uint4(v.z) >> shift) & 255u) << 16u)
+                 | ((uint4(v.w) >> shift) << 24u);
+        }
+        """
 
     // An output-row tile stores groups of eight vectors followed by a compact tail.
     // When BITREV is enabled, each uint32 word (8 E2M1 nibbles) is bijectively bitrev-packed
@@ -135,6 +163,7 @@ enum Inkling2ExpertWeightTiles {
             } else {
                 v = ((const device uint4*)raw)[i];
             }
+            if constexpr (PHASE_ORDERED) v = ink2_phase_transpose(v);
             if constexpr (BITREV) {
                 const uint4 e_lo = ((v & 0x07070707u) << 1u) | ((v & 0x08080808u) << 4u);
                 const uint4 hi = v >> 4u;
@@ -142,7 +171,7 @@ enum Inkling2ExpertWeightTiles {
                 v = e_lo | metal::reverse_bits(e_hi);
             }
             ((device uint4*)packed)[i] = v;
-            """)
+            """, header: phaseHeader)
 
     private static let verifyKernel = MLXFast.metalKernel(
         name: "inkling2_expert_wtile_verify", inputNames: ["raw", "packed"], outputNames: ["errors"],
@@ -163,10 +192,11 @@ enum Inkling2ExpertWeightTiles {
                 const uint4 hi = ((v >> 1u) & 0x07070707u) | ((v >> 4u) & 0x08080808u);
                 got = lo | (hi << 4u);
             }
+            if constexpr (PHASE_ORDERED) got = ink2_phase_transpose(got);
             if (any(((const device uint4*)raw)[i] != got)) {
                 atomic_fetch_or_explicit((device atomic_uint*)errors, 1u, memory_order_relaxed);
             }
-            """)
+            """, header: phaseHeader)
 }
 
 final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
