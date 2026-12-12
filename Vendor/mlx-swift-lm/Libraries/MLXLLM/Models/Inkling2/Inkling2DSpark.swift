@@ -2452,13 +2452,16 @@ public final class Inkling2DSparkModel: Module {
         """, header: metalHeader)
 
     private static let specPreambleMixBody = """
-        const bool sib = (K == 2) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
+        const int tree = HAS_SIB ? int(sibFlag[0]) : ((params_shape[0] > 4) ? int(params[4]) : 0);
         const bool isM = (tg >= 3u * uint(N));
         uint row;
         if (isM) {
             int acc = 0, col = 0;
-            if (sib) {
-                if (drafts[0] == targets[0]) { acc = 1; col = 1; }
+            if (tree != 0) {
+                if (drafts[0] == targets[0]) {
+                    acc = 1; col = 1;
+                    if (K == 3 && tree == 2 && drafts[2] == targets[1]) { acc = 2; col = 3; }
+                }
                 else if (drafts[1] == targets[0]) { acc = 1; col = 2; }
             } else {
                 for (int i = 0; i < K; i++) { if (drafts[i] == targets[i]) acc++; else break; }
@@ -2473,8 +2476,11 @@ public final class Inkling2DSparkModel: Module {
             }
         } else {
             row = tg % uint(N);
-            if (sib && row == 1u && drafts[0] != targets[0] && drafts[1] == targets[0]) {
+            if (tree != 0 && row == 1u && drafts[0] != targets[0] && drafts[1] == targets[0]) {
                 row = 2u;
+            } else if (K == 3 && tree == 2 && row == 2u &&
+                       drafts[0] == targets[0] && drafts[2] == targets[1]) {
+                row = 3u;
             }
         }
         const uint ai = isM ? 3u : (tg / uint(N));
@@ -2516,10 +2522,12 @@ public final class Inkling2DSparkModel: Module {
             const device uint4* inW4 = (const device uint4*)inputNormW;
             float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f); float ss = 0.0f;
             if (pos == 0u) {
-                const bool sib = (K == 2) && (HAS_SIB ? (sibFlag[0] != 0) : ((params_shape[0] > 4) && (params[4] != 0)));
+                const int tree = HAS_SIB ? int(sibFlag[0]) : ((params_shape[0] > 4) ? int(params[4]) : 0);
                 int col = 0;
-                if (sib) {
-                    if (drafts[0] == targets[0]) col = 1;
+                if (tree != 0) {
+                    if (drafts[0] == targets[0]) {
+                        col = (K == 3 && tree == 2 && drafts[2] == targets[1]) ? 3 : 1;
+                    }
                     else if (drafts[1] == targets[0]) col = 2;
                 } else {
                     for (int i = 0; i < K; i++) { if (drafts[i] == targets[i]) col++; else break; }
@@ -5065,7 +5073,7 @@ public final class Inkling2DSparkModel: Module {
         blockInit: (h: MLXArray, residual: MLXArray)?
     ) {
         let c = configuration, n = k + 1, eb = Int(eps.bitPattern), block = c.blockSize
-        let directSib = k == 2 && siblingFlag != nil
+        let directSib = (k == 2 || k == 3) && siblingFlag != nil
         let params: MLXArray
         let sibIn: MLXArray
         if directSib {

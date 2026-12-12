@@ -1808,7 +1808,7 @@ if constexpr (PAREPI) {
         const int r = tid / NC, cl = tid - r * NC;
         const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
         const int L = LC > 0 ? LC : int(lp[0]);
-        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const bool sib = (L == 3 || L == 4) && (lp[1] != 0.0f);
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
@@ -1820,7 +1820,7 @@ if constexpr (PAREPI) {
         // The batch's sequence is [ap0, ap1, ap2, h3(row b*L), h3(row b*L + 1), ...]; row t
         // convolves entries q0 .. q0 + 2 with its own h3: q0 = t, or 1 for a sibling third row
         // (the state after the batch's first row), as the record's shift and sibling copies do.
-        const int q0 = (sib && t == 2) ? 1 : t;
+        const int q0 = (sib && t >= 2) ? t - 1 : t;
         bfloat hh[3];
         #pragma unroll
         for (int j = 0; j < 3; j++) {
@@ -1858,7 +1858,7 @@ if constexpr (PAREPI) {
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
     const int L = LC > 0 ? LC : int(lp[0]);
-    const bool sib = (L == 3) && (lp[1] != 0.0f);
+    const bool sib = (L == 3 || L == 4) && (lp[1] != 0.0f);
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int stride = 64 * NR, baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
@@ -1869,7 +1869,12 @@ if constexpr (PAREPI) {
         if (t == 0) {
             const int64_t eb = b * aps0 + int64_t(n) * aps2;
             h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
-        } else if (sib && t == 2) {
+        }
+        if (sib && t == 2) {
+            const auto primary = h2;
+            h0 = sh0; h1 = sh1; h2 = sh2;
+            sh0 = sh1; sh1 = sh2; sh2 = primary;
+        } else if (sib && t == 3) {
             h0 = sh0; h1 = sh1; h2 = sh2;
         }
         const int at = baseAt + r;
@@ -1920,13 +1925,13 @@ if constexpr (PAREPI && OHOIST) {
     if (tid0 < 16 * lr) {
         const int r = tid0 / 16, n = first0 + (tid0 - r * 16);
         const int L = LC > 0 ? LC : int(lp[0]);
-        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const bool sib = (L == 3 || L == 4) && (lp[1] != 0.0f);
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         oh_c4 = ((const device float4*)cw)[n];
         oh_hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
         const int64_t eb = b * ap_strides[0] + int64_t(n) * ap_strides[2];
-        const int q0 = (sib && t == 2) ? 1 : t;
+        const int q0 = (sib && t >= 2) ? t - 1 : t;
         #pragma unroll
         for (int j = 0; j < 3; j++) {
             if (q0 + j < 3) oh_hh[j] = ap[eb + (q0 + j) * ap_strides[1]];
@@ -1993,7 +1998,7 @@ if constexpr (PAREPI) {
         const int r = tid / NC, cl = tid - r * NC;
         const int h = cl >> 3, nl = cl & 7, n = first0 + cl;
         const int L = LC > 0 ? LC : int(lp[0]);
-        const bool sib = (L == 3) && (lp[1] != 0.0f);
+        const bool sib = (L == 3 || L == 4) && (lp[1] != 0.0f);
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         const int baseAt = h * 64 + nl * 8;
@@ -2002,7 +2007,7 @@ if constexpr (PAREPI) {
         const float hv = OHOIST ? oh_hv : (BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]));
         const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
         const int64_t eb = b * aps0 + int64_t(n) * aps2;
-        const int q0 = (sib && t == 2) ? 1 : t;
+        const int q0 = (sib && t >= 2) ? t - 1 : t;
         bfloat hh[3];
         #pragma unroll
         for (int j = 0; j < 3; j++) {
@@ -2040,7 +2045,7 @@ if constexpr (PAREPI) {
     const float4 c4 = ((const device float4*)cw)[n];
     const float norm = 1.0f / metal::precise::sqrt(5.0f);
     const int L = LC > 0 ? LC : int(lp[0]);
-    const bool sib = (L == 3) && (lp[1] != 0.0f);
+    const bool sib = (L == 3 || L == 4) && (lp[1] != 0.0f);
     const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
     const int baseAt = h * 64 + nl * 8;
     bfloat h0 = bfloat(0), h1 = bfloat(0), h2 = bfloat(0);
@@ -2051,7 +2056,12 @@ if constexpr (PAREPI) {
         if (t == 0) {
             const int64_t eb = b * aps0 + int64_t(n) * aps2;
             h0 = ap[eb]; h1 = ap[eb + aps1]; h2 = ap[eb + 2 * aps1];
-        } else if (sib && t == 2) {
+        }
+        if (sib && t == 2) {
+            const auto primary = h2;
+            h0 = sh0; h1 = sh1; h2 = sh2;
+            sh0 = sh1; sh1 = sh2; sh2 = primary;
+        } else if (sib && t == 3) {
             h0 = sh0; h1 = sh1; h2 = sh2;
         }
         const int at = baseAt + r;

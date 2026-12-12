@@ -268,7 +268,7 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
+                if queries == 3 || queries == 4, let sib = siblingFlag {
                     self.siblingFlagAnchor = sib
                     let baseInfo = MLXArray(
                         [

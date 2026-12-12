@@ -1386,8 +1386,23 @@ extension EngineLoopV2 {
         } else {
             rowLimit = nil
         }
+        // A serial target advances a linear history one token at a time. It
+        // must consume any reordered proposals as a plain list. Prefix-based
+        // scoring and span constraints also require their own linear history.
+        let treeWindow: Bool
+        switch mtp.config.verificationMode {
+        case .serialTarget: treeWindow = false
+        case .rectangular, .rectangularExact: treeWindow = true
+        case .automatic: treeWindow = k + 1 <= mtp.config.maxAutomaticRectangularTokens
+        }
         let siblingFlag: MLXArray?
-        if batch == 1, k == 2, !lookupHit, mtp.config.acceptance == .exact,
+        if batch == 1, k == 2 || k == 3, !lookupHit, mtp.config.acceptance == .exact,
+            k == 2 || (treeWindow && rowLimit != nil && rowMetadata[0].freeSpan == nil
+                && verifyRows[0].rec.request.stopStrings.isEmpty
+                && !CBv2MTPVerifyPenalties.appliesAny(verifyRows[0].rec.request.sampling)
+                && verifyRows[0].rec.request.sampling.logitBias.isEmpty
+                && (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?.draftShortlistSize == nil
+                && rowMetadata[0].storageRows.allSatisfy { $0 is PagedSequenceKV }),
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
@@ -1562,7 +1577,7 @@ extension EngineLoopV2 {
                         greedy: Array(repeating: true, count: width),
                         temperature: nil, noise: nil)
                 }()
-                let siblingFlag: MLXArray? = (pass == 1 && depth == 2 && supportsSibling) ? sibZero : nil
+                let siblingFlag: MLXArray? = (pass == 1 && (depth == 2 || depth == 3) && supportsSibling) ? sibZero : nil
                 let output = CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
                     CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                         CBv2CertifiedTokenRequest.$current.withValue(certified) {

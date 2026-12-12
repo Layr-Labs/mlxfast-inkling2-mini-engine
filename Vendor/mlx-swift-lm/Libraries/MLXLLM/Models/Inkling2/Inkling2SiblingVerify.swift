@@ -1,12 +1,16 @@
-// Wave 3A: Adaptive W=3 LoopSeer Root-Fork sibling verification carrier.
-// Propagates a device-resident `[1]` int32 flag (`0` = linear [carry, d0, d1],
-// `1` = sibling root-fork [carry, d0_top1, d0_top2]) through target attention
-// and short-convolution kernels with zero host sync and zero extra PSOs.
+// The device flag carries 0 for a chain, 1 for a root fork, or 2 for
+// a root fork with a fourth row extending its primary child. The live
+// row count is carried separately, including for the shorter chains.
 import Foundation
 import MLX
 import MLXLMCommon
 
 public enum Inkling2SiblingVerify {
+    static func supportsTree(_ target: any Inkling2DSparkTarget) -> Bool {
+        enabled && Inkling2Kernels.fusedLayerActive
+            && (target as? Inkling2Model)?.pagedAttentionCore is Inkling2KernelAttentionCore
+    }
+
     public static let enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIBLING_VERIFY"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true

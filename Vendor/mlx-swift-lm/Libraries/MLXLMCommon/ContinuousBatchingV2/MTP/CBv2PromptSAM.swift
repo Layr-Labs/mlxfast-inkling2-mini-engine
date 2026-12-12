@@ -7,7 +7,7 @@
 import Foundation
 import MLX
 
-/// Drafter opt-in provider for adaptive W=3 root-fork sibling verification (`[carry, d0_top1, d0_top2]`).
+/// Drafter opt-in provider for adaptive W=3/4 root-fork sibling verification (`[carry, d0_top1, d0_top2]`).
 public protocol CBv2MTPSiblingFlagProvider {
     func verificationSiblingFlag(for state: any CBv2MTPRequestState) -> MLXArray?
     func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool
@@ -17,7 +17,8 @@ public extension CBv2MTPSiblingFlagProvider {
     func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool { false }
 }
 
-/// Device-resident `[1]` int32 flag (`0` = linear `[carry, d0, d1]`, `1` = sibling `[carry, d0_top1, d0_top2]`).
+/// Int32 tree code. Zero is linear, one forks at the carry, and two
+/// adds row 3 under row 1. RowSkip carries the independently masked width.
 public enum CBv2MTPSiblingVerifyFlag {
     public struct Value: @unchecked Sendable {
         public let array: MLXArray
