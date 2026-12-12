@@ -3658,12 +3658,22 @@ inline void ink2e_mxp6_dot_r1(
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
-    private static func makePlannedGateUpSc5Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
-        rowLimitedKernel(
-            name: withTouch ? "inkling2_experts_gate_up_group_blocks_sc5_touch" : "inkling2_experts_gate_up_group_blocks_sc5",
+    private static let eightWorkerGateUp =
+        ProcessInfo.processInfo.environment["INKLING2_EIGHT_WORKER_GATE_UP"] != "0"
+    private static let plannedGateUpEightWorkerKernel = makePlannedGateUpSc5Kernel(withTouch: false, eightWorkers: true)
+    private static let plannedGateUpEightWorkerTouchKernel = makePlannedGateUpSc5Kernel(withTouch: true, eightWorkers: true)
+
+    private static func makePlannedGateUpSc5Kernel(withTouch: Bool, eightWorkers: Bool = false) -> MLXFast.MLXFastKernel {
+        let name = "inkling2_experts_gate_up_group_blocks_sc5" + (eightWorkers ? "_eight" : "") + (withTouch ? "_touch" : "")
+        let preamble = eightWorkers ? plannedGroupPreamble.replacingOccurrences(
+            of: "const int ink2_iy = int(threadgroup_position_in_grid.y);",
+            with: "for (int ink2_iy = int(threadgroup_position_in_grid.y); ink2_iy < 24; ink2_iy += 8) {"
+        ) : plannedGroupPreamble
+        return rowLimitedKernel(
+            name: name,
             inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
             outputNames: ["out"],
-            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
+            source: (withTouch ? "(void)slcDep;\n" : "") + preamble + """
 
             const int sub = int(tid) % SK;
             const int local = int(tid) / SK;
@@ -3710,7 +3720,7 @@ inline void ink2e_mxp6_dot_r1(
                     }
                 }
             }
-            """,
+            """ + (eightWorkers ? "\n}" : ""),
         header: expertsGemvHeader)
     }
 
@@ -4864,12 +4874,15 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                let eightWorkers = eightWorkerGateUp && !isMx && rows == 3 && topK == 8
+                    && slots == 24 && packedPlan && singleBlock && upThreads == 64
                 let upKey = LaunchKey(
                     kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
                         + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
+                        + (eightWorkers ? 2_048_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
                     b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
@@ -4887,9 +4900,11 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
                         : (isMx
                             ? (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel)
-                            : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel))
+                            : (eightWorkers
+                                ? (hasTouch ? plannedGateUpEightWorkerTouchKernel : plannedGateUpEightWorkerKernel)
+                                : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel)))
                     return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
+                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, eightWorkers ? 8 : slots, 1),
                         threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let pIn = expertRoutingInputs(
