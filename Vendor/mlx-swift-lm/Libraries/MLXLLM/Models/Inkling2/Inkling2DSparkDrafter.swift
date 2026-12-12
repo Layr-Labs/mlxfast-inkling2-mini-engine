@@ -313,9 +313,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         }
                     }
                     if CBv2PrewarmAll.enabled {
-                        // First decode round packs the prompt's features (template R = prompt rows).
-                        for r in CBv2PrewarmAll.promptRows {
-                            Inkling2Model.prewarmFeaturesOneCopy(rows: r, width: c.featureWidth / 4)
+                        if Inkling2Model.featuresRuntimeREnabled {
+                            Inkling2Model.prewarmFeaturesOneCopy(rows: 4, width: c.featureWidth / 4)
+                        } else {
+                            // First decode round packs the prompt's features (template R = prompt rows).
+                            for r in CBv2PrewarmAll.promptRows {
+                                Inkling2Model.prewarmFeaturesOneCopy(rows: r, width: c.featureWidth / 4)
+                            }
                         }
                         model.prewarmShortlistTouch()
                     }

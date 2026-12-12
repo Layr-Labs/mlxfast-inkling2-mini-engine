@@ -48,6 +48,9 @@ extension Inkling2Model {
     /// Set `DARKBLOOM_INKLING2_FEATURES_ONE_COPY=0` to restore the four concatenation copies.
     static let featuresOneCopyEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FEATURES_ONE_COPY"] != "0"
+    /// Set `DARKBLOOM_INKLING2_FEATURES_RUNTIME_R=0` to restore per-row-count `R` PSO specialization.
+    static let featuresRuntimeREnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FEATURES_RUNTIME_R"] != "0"
 
     private static let featuresOneCopyKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_features_one_copy",
@@ -56,7 +59,12 @@ extension Inkling2Model {
         source: """
             const uint gid = thread_position_in_grid.x;
             constexpr uint groupsPerRow = H / VEC;
-            if (gid >= uint(R) * groupsPerRow) return;
+            uint rows = uint(R);
+            if constexpr (R == 0) {
+                rows = 1u;
+                for (int d = 0; d < a0_ndim - 1; d++) rows *= uint(a0_shape[d]);
+            }
+            if (gid >= rows * groupsPerRow) return;
             const uint q = thread_position_in_grid.y, r = gid / groupsPerRow;
             const uint e = (gid % groupsPerRow) * uint(VEC);
             const device T* src = q == 0u ? a0 : q == 1u ? a1 : q == 2u ? a2 : a3;
@@ -82,8 +90,8 @@ extension Inkling2Model {
             """,
         ensureRowContiguous: false)
 
-    /// Pre-builds the one-copy feature-pack PSO for `rows` rows (the template carries `R`): the
-    /// first decode round packs the whole prompt's features, which otherwise compiles in a timed round.
+    /// Pre-builds the one-copy feature-pack PSO (a single runtime-`R` PSO covers every prompt
+    /// and decode row count when `DARKBLOOM_INKLING2_FEATURES_RUNTIME_R` is enabled).
     static func prewarmFeaturesOneCopy(rows: Int, width: Int) {
         guard featuresOneCopyEnabled, rows > 0, width > 0 else { return }
         let z = MLXArray.zeros([rows, width], dtype: .bfloat16)
@@ -99,9 +107,10 @@ extension Inkling2Model {
         let vec = a.itemSize == 2 && h % 8 == 0 ? 8 : 1
         let total = r * (h / vec)
         let outShape = Array(a.shape.dropLast()) + [4 * h]
+        let rArg = Self.featuresRuntimeREnabled ? 0 : r
         return featuresOneCopyKernel(
             rows,
-            template: [("T", a.dtype), ("R", r), ("H", h), ("VEC", vec)],
+            template: [("T", a.dtype), ("R", rArg), ("H", h), ("VEC", vec)],
             grid: ((total + 255) / 256 * 256, 4, 1), threadGroup: (256, 1, 1),
             outputShapes: [outShape], outputDTypes: [a.dtype])[0]
     }
