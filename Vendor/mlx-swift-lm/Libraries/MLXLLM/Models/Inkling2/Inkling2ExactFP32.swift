@@ -506,7 +506,36 @@ weights[size_t(row)*TOPK+dst]=wt;
 
     private static let useUpperAnchors = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_UPPER_ANCHORS"] != "0"
 
-    private static func makeRouterCertNaxKernel(diag: Bool) -> MLXFast.MLXFastKernel {
+    /// The side input preserves signed zeros and every BF16 significand bit. The
+    /// exponent test excludes subnormals, overflow and non-finite values in half.
+    /// A failed vector invalidates the entire row for the expert projection.
+    static let halfInputHeader = #"""
+template <ushort SHIFT>
+inline half4 ink2_half_input(ushort4 bits, thread bool& failed) {
+    constexpr ushort base = (112 - SHIFT) << 7;
+    const ushort4 mag = bits & ushort(0x7fff);
+    const ushort4 adjusted = mag - base;
+    failed |= any((mag != 0) && ((adjusted < 128) || (adjusted >= 31 * 128)));
+    const ushort4 payload = select(adjusted << 3, ushort4(0), mag == 0);
+    return as_type<half4>((bits & ushort(0x8000)) | payload);
+}
+"""#
+
+    struct HalfRows {
+        let values: MLXArray
+        let valid: MLXArray
+    }
+
+    private static func makeRouterCertNaxKernel(diag: Bool, side: Bool = false) -> MLXFast.MLXFastKernel {
+        let writeSide = side ? """
+            const size_t at = size_t(r0 + lr) * K + (i * 32 + lane) * 8;
+            ((device half4*)(x16 + at))[0] = ink2_half_input<11>(as_type<ushort4>(u.xy), failed);
+            ((device half4*)(x16 + at))[1] = ink2_half_input<11>(as_type<ushort4>(u.zw), failed);
+        """ : ""
+        let writeValid = side ? """
+            const bool valid = !simd_any(failed);
+            if (lane == 0u) rowOK[r0 + lr] = uchar(valid);
+        """ : ""
         let diagInit = diag ? "threadgroup atomic_uint tg_badRows;\nif (tid == 0u) atomic_store_explicit(&tg_badRows, 0u, memory_order_relaxed);\n" : ""
         let diagBad = diag ? "if (rowBad && lane == 0u) atomic_fetch_add_explicit(&tg_badRows, 1u, memory_order_relaxed);\n" : ""
         let diagEmit = diag ? """
@@ -518,9 +547,10 @@ if (tid == 0u) {
 }
 """ : ""
         return MLXFast.metalKernel(
-            name: diag ? "inkling2_cert_router_nax_diag" : "inkling2_cert_router_nax",
+            name: diag ? "inkling2_cert_router_nax_diag" : (side ? "inkling2_cert_router_nax_half" : "inkling2_cert_router_nax"),
             inputNames: ["x", "w", "bias", "wNorm", "params"],
-            outputNames: diag ? ["indices", "weights", "diagStats"] : ["indices", "weights"],
+            outputNames: diag ? ["indices", "weights", "diagStats"]
+                : (side ? ["indices", "weights", "x16", "rowOK"] : ["indices", "weights"]),
             source: """
 constexpr int NSG = WN * SK;
 constexpr int NT = NSG * 32;
@@ -549,20 +579,24 @@ threadgroup int tg_rowOff[17];
 \(diagInit)
 constexpr bool orderedK32 = INK2_ROUTER_TENSOR_INLINE && E == 128 && WN == 4 && SK == 4
     && ALIGN_M && K % 256 == 0 && \(orderedK32Enabled ? "true" : "false");
+\(side ? "if constexpr (!orderedK32) { if (tid < 16u && r0 + int(tid) < M) rowOK[r0 + tid] = 0; }" : "")
 #if INK2_ROUTER_TENSOR_INLINE
 if constexpr (orderedK32) {
     const int rm = ALIGN_M ? 16 : min(16, M - r0);
     if (int(sg) < rm) {
         const int lr = int(sg);
         const device uint4* xp = (const device uint4*)(x + size_t(r0 + lr) * K);
+        \(side ? "bool failed = false;" : "")
         float ss = 0.0f;
         _Pragma("clang loop unroll(full)")
         for (int i = 0; i < (K / 8) / 32; ++i) {
             uint4 u = xp[i * 32 + int(lane)];
+            \(writeSide)
             float4 a = float4(as_type<bfloat4>(u.xy)), b = float4(as_type<bfloat4>(u.zw));
             ss = fma(a.x, a.x, ss); ss = fma(a.y, a.y, ss); ss = fma(a.z, a.z, ss); ss = fma(a.w, a.w, ss);
             ss = fma(b.x, b.x, ss); ss = fma(b.y, b.y, ss); ss = fma(b.z, b.z, ss); ss = fma(b.w, b.w, ss);
         }
+        \(writeValid)
         ss = simd_sum(ss);
         if (lane == 0u) tg_xnorm[lr] = ss;
     }
@@ -902,11 +936,12 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
     }
 }
 """,
-            header: certNaxHeader,
+            header: certNaxHeader + (side ? "\n" + halfInputHeader : ""),
             ensureRowContiguous: true)
     }
 
     private static let routerCertNaxKernel = makeRouterCertNaxKernel(diag: false)
+    private static let routerCertHalfKernel = makeRouterCertNaxKernel(diag: false, side: true)
     private static let routerCertNaxDiagKernel = makeRouterCertNaxKernel(diag: true)
 
     private struct LaunchKey: Hashable {
@@ -1083,6 +1118,15 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
     static func routePrefill(
         _ router: Inkling2Router, _ x: MLXArray, sortAscending: Bool
     ) -> (indices: MLXArray, weights: MLXArray)? {
+        var unused: HalfRows?
+        return routePrefill(router, x, sortAscending: sortAscending, prepareHalf: false, halfRows: &unused)
+    }
+
+    static func routePrefill(
+        _ router: Inkling2Router, _ x: MLXArray, sortAscending: Bool,
+        prepareHalf: Bool, halfRows: inout HalfRows?
+    ) -> (indices: MLXArray, weights: MLXArray)? {
+        halfRows = nil
         guard active, tilesActive, !Inkling2RowExact.active,
             Inkling2Router.selectKernelOverride ?? Inkling2Router.selectKernelEnabled,
             Inkling2Diagnostics.routerSelection == nil,
@@ -1108,12 +1152,17 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
                     let cSafe = certRouterCSafe
                     let prm = exactWeights.certParams(routeScale: router.routeScale, k: k, cSafe: cSafe)
                     let diag = (certMode == 2)
+                    let side = prepareHalf && !diag && orderedK32Enabled && experts == 128
+                        && k == 2304 && m % 16 == 0 && wn == 4 && sk == 4
                     let key = LaunchKey(
-                        kind: (diag ? 22 : 20) + (sortAscending ? 1 : 0),
+                        kind: (diag ? 22 : (side ? 24 : 20)) + (sortAscending ? 1 : 0),
                         tile: Tile(rows: topK, columns: wn, depth: k, threadRows: sk, threadColumns: 1),
                         rows: m, outputs: experts, inputType: .bfloat16, weightType: .bfloat16)
                     let launch = launches.launch(key) {
-                        (diag ? routerCertNaxDiagKernel : routerCertNaxKernel).prepare(
+                        let kernel = diag ? routerCertNaxDiagKernel : (side ? routerCertHalfKernel : routerCertNaxKernel)
+                        let extra: [[Int]] = side ? [[m, k], [m]] : []
+                        let types: [DType] = side ? [.float16, .uint8] : []
+                        return kernel.prepare(
                             template: [
                                 ("K", k), ("E", experts), ("TOPK", topK),
                                 ("WN", wn), ("SK", sk),
@@ -1121,11 +1170,12 @@ for (int lr = int(sg); lr < 16; lr += NSG) {
                             ],
                             grid: (((m + 15) / 16) * threads, 1, 1),
                             threadGroup: (threads, 1, 1),
-                            outputShapes: diag ? [[m, topK], [m, topK], [3]] : [[m, topK], [m, topK]],
-                            outputDTypes: diag ? [.uint32, .float32, .uint32] : [.uint32, .float32],
+                            outputShapes: diag ? [[m, topK], [m, topK], [3]] : [[m, topK], [m, topK]] + extra,
+                            outputDTypes: diag ? [.uint32, .float32, .uint32] : [.uint32, .float32] + types,
                             initValue: diag ? 0 : nil)
                     }
                     let out = launch([x, weight, router.bias, wNorm, prm])
+                    if side { halfRows = HalfRows(values: out[2], valid: out[3]) }
                     if diag {
                         let refLogits = matmul(x, transposedWeight: router.weight)
                         let nsg = 4
