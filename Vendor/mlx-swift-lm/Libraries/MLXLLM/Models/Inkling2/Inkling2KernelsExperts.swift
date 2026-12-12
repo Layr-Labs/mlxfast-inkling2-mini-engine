@@ -2074,6 +2074,18 @@ extension Inkling2Kernels {
             inline half ink2e_e4m3_h128(uint b) {
                 return as_type<half>(ushort(((b & 0x7Fu) << 7) | ((b & 0x80u) << 8))) * 32768.0h;
             }
+            // Spread two adjacent scale deltas into half bits 7 and 23. Mask before
+            // multiplying so later pairs cannot leak into the high half. Each biased
+            // code is at most 246 + 31, so the low sum cannot carry across bit 16.
+            template <uint BITS>
+            __attribute__((always_inline))
+            inline half2 ink2e_scale_pair(uint pair, uint baseP184) {
+                constexpr uint lane = (1u << 7) | (1u << 23);
+                constexpr uint spread = (1u << 7) | (1u << (23 - BITS));
+                constexpr uint fields = ((1u << BITS) - 1u) * lane;
+                const uint deltas = (pair & ((1u << (2 * BITS)) - 1u)) * spread;
+                return as_type<half2>(baseP184 * lane + (deltas & fields));
+            }
             template <int MODE, bool ALL_FIT = false, bool SW_SHIFT = false>
             __attribute__((always_inline))
             inline half2 ink2e_sc5_h2(
@@ -2090,9 +2102,7 @@ extension Inkling2Kernels {
                         sw = (it == 4u) ? sc.sw1 : ((it == 8u) ? sc.sw2 : sw);
                         const uint pair = sw;
                         sw >>= 8u;
-                        return half2(
-                            as_type<half>(ushort((baseP184 + (pair & 15u)) << 7)),
-                            as_type<half>(ushort((baseP184 + ((pair >> 4) & 15u)) << 7)));
+                        return ink2e_scale_pair<4>(pair, baseP184);
                     }
                     if constexpr (MODE == 1) {
                         sw = (it == 3u) ? sc.sw1 : ((it == 6u) ? sc.sw2 : sw);
@@ -2101,18 +2111,14 @@ extension Inkling2Kernels {
                     }
                     const uint pair = sw;
                     sw >>= 10u;
-                    return half2(
-                        as_type<half>(ushort((baseP184 + (pair & 31u)) << 7)),
-                        as_type<half>(ushort((baseP184 + ((pair >> 5) & 31u)) << 7)));
+                    return ink2e_scale_pair<5>(pair, baseP184);
                 }
                 (void)sw;
                 if constexpr (MODE == 2) {
                     const uint pair = (it < 4u)
                         ? (sc.sw0 >> (it * 8u))
                         : ((it < 8u) ? (sc.sw1 >> ((it - 4u) * 8u)) : sc.sw2);
-                    return half2(
-                        as_type<half>(ushort((baseP184 + (pair & 15u)) << 7)),
-                        as_type<half>(ushort((baseP184 + ((pair >> 4) & 15u)) << 7)));
+                    return ink2e_scale_pair<4>(pair, baseP184);
                 }
                 uint pair;
                 if constexpr (MODE == 1) {
@@ -2122,9 +2128,7 @@ extension Inkling2Kernels {
                 } else {
                     pair = (it < 3u) ? (sc.sw0 >> (it * 10u)) : (sc.sw1 >> ((it - 3u) * 10u));
                 }
-                return half2(
-                    as_type<half>(ushort((baseP184 + (pair & 31u)) << 7)),
-                    as_type<half>(ushort((baseP184 + ((pair >> 5) & 31u)) << 7)));
+                return ink2e_scale_pair<5>(pair, baseP184);
             }
             template <int J>
             __attribute__((always_inline))
