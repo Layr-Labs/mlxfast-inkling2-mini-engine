@@ -2409,7 +2409,14 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         }
         """
 
+    // Packed W3 order: six IDs, four mask words, U | H << 8, then 24 gate/up items.
+    static let routedOrderSize = 11 + 24
+    // 0 keeps the original path, 1 shares predictions, 2 also compacts gate/up.
+    static let routedPrefixMode = expertGroupKnob("DARKBLOOM_INKLING2_ROUTED_PREFIX", default: 2)
+    nonisolated(unsafe) private static let emptyRoutedOrder = MLXArray([Int32](repeating: 0, count: routedOrderSize))
+
     private static let fusedRouterTail = """
+        threadgroup uint rankInfo[ROUTED ? 24 : 1];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (isMMA) {
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2493,6 +2500,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                 if (lane < TOPK) {
                     indices[row * TOPK + lane] = uint(myWin);
                     const int pair = row * TOPK + ascRank;
+                    if constexpr (ROUTED) rankInfo[pair] = (uint(myWin) << 5u) | uint(row * TOPK + lane);
                     weights[pair] = myPk / total * rparams[0];
                     atomic_fetch_or_explicit(&mlo[myWin], 1u << uint(pair), memory_order_relaxed);
                 }
@@ -2515,11 +2523,55 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         const uint m1 = (!PACK_PLAN && PAIRS > 32 && tid < E) ? atomic_load_explicit(&mhi[tid], memory_order_relaxed) : 0u;
         const int cnt = int(popcount(m0)) + ((!PACK_PLAN && PAIRS > 32) ? int(popcount(m1)) : 0);
         const int p_ex = PACK_PLAN ? 0 : simd_prefix_exclusive_sum(cnt);
-        int p_off = p_ex, i_off = 0, nitems = 0;
+        int p_off = p_ex, i_off = 0, nitems = 0, gateOff = 0;
+        if constexpr (ROUTED) {
+            // SIMD 4 ranks next visit's predictions while groups 0..3 scan the current plan.
+            if (sgi == 4) {
+                uint key = 0u, bits = 0u;
+                if (lane < lr * TOPK) {
+                    const uint info = rankInfo[lane], eid = info >> 5u;
+                    const uint mask = atomic_load_explicit(&mlo[eid], memory_order_relaxed);
+                    if (ctz(mask) == uint(lane)) {
+                        const uint j = info & 31u;
+                        uint best = j & 7u, bonus = 8u - best;
+                        uint rest = mask & (mask - 1u);
+                        while (rest != 0u) {
+                            const uint k = rankInfo[ctz(rest)] & 7u;
+                            best = min(best, k);
+                            bonus += 8u - k;
+                            rest &= rest - 1u;
+                        }
+                        // One pair per live row. The first pair retains its original score rank.
+                        const uint score = (popcount(mask) << 16u) | ((7u - best) << 8u)
+                            | (bonus << 3u) | (3u - (j >> 3u));
+                        key = (score << 12u) | ((31u - j) << 7u) | eid;
+                    }
+                }
+                #pragma unroll
+                for (int sel = 0; sel < 6; ++sel) {
+                    const uint win = simd_max(key);
+                    const uint id = win & 127u;
+                    if (lane == sel) order[sel] = int(id);
+                    if (uint(lane) == (id >> 5u)) bits |= 1u << (id & 31u);
+                    if (key == win) key = 0u;
+                }
+                if (lane < 4) order[6 + lane] = as_type<int>(bits);
+            }
+        }
         if constexpr (DESC_ITEMS) {
             const int bkt = (cnt >= 4) ? 0 : (cnt == 3 ? 1 : (cnt == 2 ? 2 : 3));
             const uint bmask = (tid < E && cnt > 0) ? (1u << uint(bkt * 8)) : 0u;
             const uint bex = simd_prefix_exclusive_sum(bmask);
+            uint gateShift = 0u, gateEx = 0u;
+            if constexpr (ROUTED) {
+                if (sgi < 4) {
+                    const bool hit = (uint(priorPlan[6 + sgi]) & (1u << uint(lane))) != 0u;
+                    gateShift = uint((hit ? 0 : 3) + 3 - cnt) * 5u;
+                    const uint add = cnt ? (1u << gateShift) : 0u;
+                    gateEx = simd_prefix_exclusive_sum(add);
+                    if (lane == 31) sgp[sgi] = int(gateEx + add);
+                }
+            }
             if (sgi < 4 && lane == 31) {
                 if constexpr (!PACK_PLAN) sgp[sgi] = p_ex + cnt;
                 sgi_cnt[sgi] = int(bex + bmask);
@@ -2538,6 +2590,21 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             nitems = int(c0 + c1 + c2 + c3);
             const uint bbase = (bkt == 0) ? 0u : (bkt == 1 ? c0 : (bkt == 2 ? (c0 + c1) : (c0 + c1 + c2)));
             i_off = int(bbase + (((bprev + bex) >> uint(bkt * 8)) & 0xFFu));
+            if constexpr (ROUTED) {
+                if (sgi < 4) {
+                    uint totals = 0u;
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        const uint bins = uint(sgp[s]);
+                        if (s < sgi) gateEx += bins;
+                        totals += bins;
+                    }
+                    // Six base-32 digits. All inclusive sums fit because U <= 24.
+                    const uint incl = totals * 0x02108421u;
+                    gateOff = int((((incl << 5u) + gateEx) >> gateShift) & 31u);
+                    if (tid == 0) order[10] = nitems | (int((incl >> 10u) & 31u) << 8);
+                }
+            }
         } else {
             const int act = cnt > 0 ? 1 : 0;
             const int i_ex = simd_prefix_exclusive_sum(act);
@@ -2561,10 +2628,13 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                 const uint p0 = ctz(mm); mm &= mm - 1u;
                 const uint p1 = (mm != 0u) ? ctz(mm) : 0u; mm &= mm - 1u;
                 const uint p2 = (mm != 0u) ? ctz(mm) : 0u;
-                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u) | (p2 << 19u));
+                const int word = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u) | (p2 << 19u));
+                items[i_off] = word;
+                if constexpr (ROUTED) order[11 + gateOff] = word;
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
+                if constexpr (ROUTED) order[11 + row] = 0;
             }
         } else {
             if (tid < E && cnt > 0) {
@@ -2720,10 +2790,13 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let middleInputs = ["b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "prm"]
             + (convolved ? ["lp", "liveRows"] : ["liveRows"])
-            + ["rw", "rbias", "rparams", "counters"]
+            + ["rw", "rbias", "rparams", "counters"] + (convolved ? [] : ["priorPlan"])
         let outputs = ["mlpOut"] + (convolved ? ["res", "an"] : [])
             + ["indices", "weights", "selection", "logits", "items", "order"]
         var hd = head, bd = body, tl = fusedRouterTail
+        if convolved {
+            tl = "constexpr bool ROUTED = false; const auto priorPlan = liveRows;\n" + tl
+        }
         if hoist {
             // `SK_HOIST & 4`: router weight prefetch, queries and norm weights before the row mix.
             bd = replacingOnce(bd, fusedRouterPrefetchDecl, "")
@@ -2770,7 +2843,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     /// launch and `mlpInput` DRAM round-trip before the router (`36 GPR g17s, 0 B spill`).
     private static let gateTailScaleRouterKernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_scale_router",
-        inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters"],
+        inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters", "priorPlan"],
         outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
         source: gateTailScaleRouterBody + "\n" + fusedRouterPrefetchDecl + "\n" + fusedRouterTail,
         header: fusedMlpRouterHeader,
@@ -2780,7 +2853,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     /// live-row read and the row reduction (same reduction order, same products).
     private static let gateTailScaleRouterHoistKernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_scale_router_h",
-        inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters"],
+        inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters", "priorPlan"],
         outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
         source: gateTailScaleRouterHoistSource,
         header: fusedMlpRouterHeader,
@@ -2790,7 +2863,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     /// before `liveRows[0]` & barrier (`53 GPR / 0 B spill` on `g17s`, 0-ULP identical).
     private static let gateTailScaleRouterHoistV2Kernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_scale_router_h2",
-        inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters"],
+        inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters", "priorPlan"],
         outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
         source: {
             var s = gateTailScaleRouterHoistSource
@@ -3921,8 +3994,8 @@ extension Inkling2Kernels {
         partial: MLXArray, blocks: [MLXArray], queries: MLXArray?, norm: MLXArray,
         router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
         dtype: DType, rows: Int, hidden: Int, epsParams: MLXArray,
-        packPlan: Bool = false, launchCache: LocalLaunchCache
-    ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
+        packPlan: Bool = false, priorPlan: MLXArray? = nil, launchCache: LocalLaunchCache
+    ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray, routedOrder: MLXArray?)?
     {
         guard fusedMlpRouterEnabled, fusedRouter, fusedRouterMultiRow, narrowOperands,
             rows >= 2, rows <= 8, (dtype == .bfloat16 || dtype == .float16), w.dtype == dtype
@@ -3940,8 +4013,9 @@ extension Inkling2Kernels {
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         let packed = packPlan && rows <= 3 && topK == 8
+        let routed = packed && descItems && rows == 3 && priorPlan != nil
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
-        key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
+        key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0) + (routed ? 16 : 0)
         key.e = experts + 1000 * opg
         let routerHoist = (skHoist & 4) != 0
         let routerHoistV2 = routerHoist && (skHoist & 64) != 0
@@ -3951,27 +4025,27 @@ extension Inkling2Kernels {
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("ROUTED", routed),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts],
-                    [packed ? slots : slots * 3], [packed ? 1 : pairs],
+                    [packed ? slots : slots * 3], [routed ? routedOrderSize : (packed ? 1 : pairs)],
                 ],
                 outputDTypes: [dtype, .uint32, .float32, .float32, .float32, .int32, .int32])
         }
         let dT = layerConstants.dummy(dtype), dF = layerConstants.dummy(.float32)
         let bias = router.bias.dtype == .float32 ? router.bias : router.bias.asType(.float32)
         var inp: [MLXArray] = [partial]
-        inp.reserveCapacity(15)
+        inp.reserveCapacity(16)
         for i in 0 ..< 6 { inp.append(i < blocks.count ? blocks[i] : dT) }
         inp += [
             queries ?? dF, norm, epsParams, liveRowsScalar(allowSkip: true),
-            w, bias, routerParamsArray(router.routeScale), counters,
+            w, bias, routerParamsArray(router.routeScale), counters, priorPlan ?? emptyRoutedOrder,
         ]
         let out = launch(inp)
         storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
-        return (out[0], out[1], out[2], out[3])
+        return (out[0], out[1], out[2], out[3], routed ? out[6] : nil)
     }
 
     private static func rowMixConvNormRouter(
@@ -4040,8 +4114,8 @@ extension Inkling2Kernels {
         router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
         dtype: DType, rows: Int, hidden: Int,
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)?,
-        epsParams: MLXArray, packPlan: Bool = false, launchCache: LocalLaunchCache
-    ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
+        epsParams: MLXArray, packPlan: Bool = false, priorPlan: MLXArray? = nil, launchCache: LocalLaunchCache
+    ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray, routedOrder: MLXArray?)?
     {
         guard fusedMlpRouterEnabled, gateTailCoalescedEnabled, gateTailSharedEnabled,
             fusedRouter, fusedRouterMultiRow, narrowOperands,
@@ -4083,8 +4157,9 @@ extension Inkling2Kernels {
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         let packed = packPlan && rows <= 3 && topK == 8
+        let routed = packed && descItems && rows == 3 && priorPlan != nil
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
+        rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0) + (routed ? 16 : 0)
         rkey.e = opg
         let routerHoist = (skHoist & 2) != 0
         let routerHoistV2 = routerHoist && (skHoist & 64) != 0
@@ -4094,19 +4169,19 @@ extension Inkling2Kernels {
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("ROUTED", routed),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts],
-                    [packed ? slots : slots * 3], [packed ? 1 : pairs],
+                    [packed ? slots : slots * 3], [routed ? routedOrderSize : (packed ? 1 : pairs)],
                 ],
                 outputDTypes: [dtype, .uint32, .float32, .float32, .float32, .int32, .int32])
         }
         let bias = router.bias.dtype == .float32 ? router.bias : router.bias.asType(.float32)
-        let out = launch([vals, norm, epsParams, lrScalar, w, bias, routerParamsArray(router.routeScale), counters])
+        let out = launch([vals, norm, epsParams, lrScalar, w, bias, routerParamsArray(router.routeScale), counters, priorPlan ?? emptyRoutedOrder])
         storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
-        return (out[0], out[1], out[2], out[3])
+        return (out[0], out[1], out[2], out[3], routed ? out[6] : nil)
     }
 
     private static func gateTailScale(
@@ -4198,24 +4273,24 @@ extension Inkling2Kernels {
         )
         let pairedShared, pairedDistinct: Inkling2BytesProjection.PairedProjectionPlan?
         private let slcLock = NSLock()
-        private struct ExpertIdRecord {
+        struct ExpertIdRecord {
             let ids: MLXArray
             let liveRows: MLXArray
+            let routedOrder: MLXArray?
         }
         private var prevExpertIdsBySlot: [Int: ExpertIdRecord] = [:]
         private var lastExpertIds: ExpertIdRecord?
 
-        func predictedExpertIds(slot: Int, preferPrevPass: Bool) -> (ids: MLXArray, liveRows: MLXArray)? {
+        func predictedExpertIds(slot: Int, preferPrevPass: Bool) -> ExpertIdRecord? {
             slcLock.withLock {
-                if preferPrevPass, let prev = lastExpertIds { return (prev.ids, prev.liveRows) }
-                guard let cur = prevExpertIdsBySlot[slot] else { return nil }
-                return (cur.ids, cur.liveRows)
+                if preferPrevPass, let prev = lastExpertIds { return prev }
+                return prevExpertIdsBySlot[slot]
             }
         }
 
-        func recordExpertIds(_ indices: MLXArray, liveRows: MLXArray, slot: Int) {
+        func recordExpertIds(_ indices: MLXArray, liveRows: MLXArray, slot: Int, routedOrder: MLXArray?) {
             slcLock.withLock {
-                let rec = ExpertIdRecord(ids: indices, liveRows: liveRows)
+                let rec = ExpertIdRecord(ids: indices, liveRows: liveRows, routedOrder: routedOrder)
                 prevExpertIdsBySlot[slot] = rec
                 lastExpertIds = rec
             }
@@ -4574,6 +4649,8 @@ extension Inkling2Kernels {
             }
             : nil
         var moeSlcDep: MLXArray? = nil
+        var routedOrder: MLXArray?
+        var prefixTiles = 0
         let moeSlcActive = rows >= 2 && rows <= 4 && Inkling2Diagnostics.section == nil
             && Inkling2BytesProjection.slcMoeExp > 0
         if engine != nil, Inkling2Diagnostics.section == nil, convKernel == 4,
@@ -4600,18 +4677,26 @@ extension Inkling2Kernels {
             postAttnState = fusedPost.convState
             let prediction = moeSlcActive
                 ? prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil) : nil
-            let moeTouchW = (prediction != nil && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
-                ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
-                : prep.gateUp.weight
+            let eligible = canPackPlan && rows == 3 && dtype == .bfloat16 && h == 2304
+                && prep.gateUp.format == .nvfp4 && prep.gateUp.outputs == 2304 && prep.gateUp.inputs == 2304
+                && routedPrefixAvailable
+            let tile = (prediction != nil || eligible) && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled
+                ? Inkling2ExpertWeightTiles.lookupEntry(prep.gateUp.weight) : nil
+            let moeTouchW = tile?.packed ?? prep.gateUp.weight
+            let waves = (b == 1 && rows == 3 && canPackPlan && mlpGate != nil && msg != nil
+                && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
+                ? Inkling2BytesProjection.expertTouchWaves : 1
+            let routed = eligible && tile?.isTiled == true && waves <= 2
+            let history = routed ? prediction?.routedOrder : nil
+            let priorPlan = routed ? (history ?? emptyRoutedOrder) : nil
+            if history != nil && routedPrefixMode == 2 { prefixTiles = waves == 2 ? 171 : 114 }
             func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
                 guard let prediction else { return nil }
                 return Inkling2BytesProjection.slcTouchExpertsRanked(
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
-                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
+                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB,
+                    routedOrder: history)
             }
-            let waves = (b == 1 && rows == 3 && canPackPlan && mlpGate != nil && msg != nil
-                && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
-                ? Inkling2BytesProjection.expertTouchWaves : 1
             if waves == 1 { moeSlcDep = touch(residual, 0, 1024) }
             if let mlpGate, let msg {
                 // Depends aliases the original input. The next kernel binds only
@@ -4639,8 +4724,9 @@ extension Inkling2Kernels {
                     hg: gateInput, messages: msg, msg0: 3, norm: prep.mlpNorms[0],
                     router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
-                    epsParams: prep.mlpEpsParams, packPlan: canPackPlan, launchCache: lc)
+                    epsParams: prep.mlpEpsParams, packPlan: canPackPlan, priorPlan: priorPlan, launchCache: lc)
                 {
+                    routedOrder = fr.routedOrder
                     mlpInput = fr.mlpInput
                     fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan)
                 } else if !(rows == 1 && routerTailOnLoad), let flatMlp = messageGatesFlatAndScale(
@@ -4663,8 +4749,9 @@ extension Inkling2Kernels {
                 partial: residual, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norm: prep.mlpNorms[0],
                 router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                 dtype: dtype, rows: rows, hidden: h, epsParams: prep.mlpEpsParams,
-                packPlan: canPackPlan, launchCache: lc)
+                packPlan: canPackPlan, priorPlan: priorPlan, launchCache: lc)
             {
+                routedOrder = fr.routedOrder
                 mlpInput = fr.mlpInput
                 fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan)
             } else {
@@ -4800,14 +4887,14 @@ extension Inkling2Kernels {
             : nil
         if moeSlcActive {
             let curLiveRows = liveRowsScalar(allowSkip: true)
-            prep.recordExpertIds(indices, liveRows: curLiveRows, slot: slot)
+            prep.recordExpertIds(indices, liveRows: curLiveRows, slot: slot, routedOrder: routedOrder)
         }
         guard let expertOutputs = Self.$fusedPostRequest.withValue(fusedPost, operation: {
             expertsUpDown(
                 mlpInput, indices: indices, gateUp: prep.gateUp, down: prep.downBank,
                 gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap,
                 skipDeadZero: postMLPGated && Inkling2Diagnostics.section == nil,
-                slcDep: moeSlcDep)
+                slcDep: moeSlcDep, prefixTiles: routedOrder == nil ? 0 : prefixTiles)
         })
         else { preconditionFailure("Inkling2 fused layer: experts not covered") }
 

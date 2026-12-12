@@ -766,6 +766,7 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF": 0 ... 1,
         "DARKBLOOM_INKLING2_MOE_R2_OPT": 0 ... 7,
         "DARKBLOOM_INKLING2_MOE_R3_OPT": 0 ... 15,
+        "DARKBLOOM_INKLING2_ROUTED_PREFIX": 0 ... 2,
     ]
 
     /// The knob `name` from `environment`, or `fallback` when it is unset,
@@ -3658,18 +3659,52 @@ inline void ink2e_mxp6_dot_r1(
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
-    private static func makePlannedGateUpSc5Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
-        rowLimitedKernel(
-            name: withTouch ? "inkling2_experts_gate_up_group_blocks_sc5_touch" : "inkling2_experts_gate_up_group_blocks_sc5",
+    private static let routedGateUpSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: true, routed: true)
+
+    // The router puts hits first. Cover their touched tiles, then their tails, then misses.
+    private static let routedGateUpPreamble = """
+        (void)items;
+        const uint tid = thread_index_in_threadgroup;
+        const uint nt = threads_per_threadgroup.x;
+        const uint counts = uint(order[10]);
+        const uint hits = counts >> 8u;
+        const uint end = (counts & 255u) * 288u;
+        constexpr uint P = uint(PREFIX_TILES);
+        #pragma clang loop unroll(disable)
+        for (uint t = threadgroup_position_in_grid.x; t < end; t += 3456u) {
+            uint slot, tile;
+            if (t < hits * P) {
+                slot = t / P;
+                tile = t % P;
+            } else if (t < hits * 288u) {
+                const uint rem = t - hits * P;
+                slot = rem / (288u - P);
+                tile = P + rem % (288u - P);
+            } else {
+                slot = t / 288u;
+                tile = t % 288u;
+            }
+            const uint ink2_pw = uint(order[11u + slot]);
+            const int expert = int(ink2_pw & 127u);
+            const int pairs = int((ink2_pw >> 7u) & 3u);
+            const auto ink2_list = ink2e_make_pair_list<true>(order, ink2_pw, 0);
+        """
+
+    private static func makePlannedGateUpSc5Kernel(withTouch: Bool, routed: Bool = false) -> MLXFast.MLXFastKernel {
+        let preamble = routed ? routedGateUpPreamble
+            : plannedGroupPreamble + "\nconst uint tile = threadgroup_position_in_grid.x;"
+        let name = "inkling2_experts_gate_up_group_blocks_sc5" + (withTouch ? "_touch" : "")
+        return rowLimitedKernel(
+            name: name + (routed ? "_routed" : ""),
             inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
             outputNames: ["out"],
-            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
+            source: (withTouch ? "(void)slcDep;\n" : "") + preamble + """
 
             const int sub = int(tid) % SK;
             const int local = int(tid) / SK;
             const int hsel = local % 2;
             const int perTile = int(nt) / SK / 2;
-            const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
+            const int i = int(tile) * perTile + local / 2;
             const bool valid = i < N / 2;
             const uint row = uint(2 * (valid ? i : 0) + hsel);
             const size_t r0 = size_t(expert) * uint(N) + row;
@@ -3710,8 +3745,8 @@ inline void ink2e_mxp6_dot_r1(
                     }
                 }
             }
-            """,
-        header: expertsGemvHeader)
+            """ + (routed ? "\n}" : ""),
+            header: expertsGemvHeader)
     }
 
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
@@ -4591,7 +4626,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
     static func expertsUpDown(
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
         down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
-        skipDeadZero: Bool = false, slcDep: MLXArray? = nil, planeProbe: GateUpPlaneProbe? = nil
+        skipDeadZero: Bool = false, slcDep: MLXArray? = nil, prefixTiles: Int = 0, planeProbe: GateUpPlaneProbe? = nil
     ) -> MLXArray? {
         guard active, x.ndim == 2, indices.ndim == 2, indices.dim(0) == x.dim(0),
             covers(
@@ -4861,11 +4896,18 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let p6 = (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
                 let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let hasTouch = slcDep != nil
+                let routed = hasTouch && (prefixTiles == 114 || prefixTiles == 171)
+                    && !isMx && useWTile && packedPlan && rows == 3 && slots == 24
+                    && experts == 128 && topK == 8 && groupRouting.count == 2
+                    && x.dtype == .bfloat16 && hidden == 2304 && intermediate == 1152
+                    && upThreads == 64 && upPerTile == 4 && groupRouting[1].size == routedOrderSize
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                let kernelID = p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))
                 let upKey = LaunchKey(
-                    kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                    kernel: kernelID + flags + (routed ? prefixTiles * 1_000_000 : 0),
+                    dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
                         + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B + (moeBit4 ? 4_000_000_000 : 0)
@@ -4883,13 +4925,16 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                                ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
+                    if routed { extra.append(("PREFIX_TILES", prefixTiles)) }
                     let kern = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
                         : (isMx
                             ? (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel)
-                            : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel))
+                            : (routed ? routedGateUpSc5Kernel : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel)))
+                    let grid = routed ? (3456 * upThreads, 1, 1)
+                        : ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1)
                     return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
+                        grid: grid,
                         threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
                 }
                 let pIn = expertRoutingInputs(
@@ -6327,7 +6372,59 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
 
     private static let plane3TuneLock = NSLock()
 
+    static var routedPrefixAvailable: Bool {
+        routedPrefixMode > 0 && Inkling2NVFP4Scales5.enabled
+            && Inkling2BytesProjection.slcMoeExp == 6 && (expertMoeR3Opt & 4) != 0
+            && expertInOrderDecode && expertGroupUpThreads == 64 && expertGroupUpRowsPerLane == 1
+            && expertGroupBlockFrom <= 3 && (1 ... 4).contains(expertGroupBlock)
+            && !(2 ... 3).contains(expertGroupTileAt)
+    }
+
+    // Warm both prefix lengths with a valid packed plan, without updating layer history.
+    private static func prewarmRoutedGateUp(_ model: Inkling2Model) {
+        guard CBv2PrewarmAll.enabled, active, routedPrefixMode == 2, routedPrefixAvailable, packPlanEnabled,
+            Device.defaultDevice().deviceType == .gpu else { return }
+        let x = MLXArray.zeros([3, 2304], dtype: .bfloat16)
+        let ids = MLXArray((0 ..< 24).map { UInt32($0 % 8) }, [3, 8])
+        let live = MLXArray([Int32(3)])
+        let depSeed = MLXArray.zeros([8], dtype: .float32)
+        var words = [Int32](repeating: 0, count: 24)
+        for e in 0 ..< 8 {
+            let pairBits = (e << 9) | ((e + 8) << 14) | ((e + 16) << 19)
+            words[e] = Int32(e | (3 << 7) | pairBits)
+        }
+        let meta: [Int32] = [0, 1, 2, 3, 4, 5, 63, 0, 0, 0, 8 | (6 << 8)]
+        let items = MLXArray(words), order = MLXArray(meta + words)
+        var seen = Set<Int>(), pending: [MLXArray] = []
+        let waves = Inkling2BytesProjection.expertTouchWaves
+        for layer in model.model.layers {
+            guard let up = weights(of: layer.mlp.experts.gateUp), let down = weights(of: layer.mlp.experts.down),
+                up.format == .nvfp4, up.inputs == 2304, up.outputs == 2304, up.experts == 128,
+                layer.mlp.router.topK == 8, canUsePackedPlan(dtype: .bfloat16, rows: 3, experts: 128,
+                    topK: 8, gateUp: up, down: down), let scales = up.scales,
+                let bank = Inkling2NVFP4Scales5.lookupNVFP4(scales, k: 2304),
+                let tile = Inkling2ExpertWeightTiles.lookupEntry(up.weight), tile.isTiled else { continue }
+            let plane = bank.plane3Enabled && bank.plane3Weight === up.weight
+            let key = bank.mode * 4 + (bank.allFit ? 2 : 0) + (plane ? 1 : 0)
+            guard seen.insert(key).inserted else { continue }
+            let probe = GateUpPlaneProbe(enabled: plane, items: items, order: order)
+            func touch(_ dep: MLXArray, _ start: Int, _ span: Int) -> MLXArray? {
+                Inkling2BytesProjection.slcTouchExpertsRanked(
+                    tile.packed, experts: 128, predIds: ids, predLiveRows: live, orderDep: dep,
+                    startKB: start, spanKB: span, routedOrder: order)
+            }
+            for prefix in (waves == 2 ? [114, 171] : [114]) {
+                let dep = prefix == 114 ? touch(depSeed, 0, 1024) : touch(depSeed, 0, 768).flatMap { touch($0, 768, 768) }
+                if let dep, let y = expertsUpDown(x, indices: ids, gateUp: up, down: down,
+                    gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap,
+                    slcDep: dep, prefixTiles: prefix, planeProbe: probe) { pending.append(y) }
+            }
+        }
+        if !pending.isEmpty { asyncEval(pending) }
+    }
+
     static func prepareThreeRowGateUp(_ model: Inkling2Model) {
+        defer { prewarmRoutedGateUp(model) }
         guard active, expertUpPlane3, !expertPlaneStream, expertDecUnpack == 1, packPlanEnabled, Device.defaultDevice().deviceType == .gpu else { return }
         plane3TuneLock.withLock {
             for layer in model.model.layers {

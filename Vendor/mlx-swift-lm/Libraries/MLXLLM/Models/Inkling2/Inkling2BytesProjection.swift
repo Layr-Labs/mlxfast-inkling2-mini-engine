@@ -1626,47 +1626,50 @@ const uint stride = threads_per_grid.x;
 const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
 threadgroup uint tg_eid[32];
 threadgroup uint tg_uniq[33];
-if (tid < 32u) {
-    const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
-    const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
-    tg_eid[tid] = my_eid;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    uint my_key = 0u;
-    if (tid < activeLen) {
-        uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
-        for (uint j = 0u; j < activeLen; j++) {
-            if (tg_eid[j] == my_eid) {
-                const uint jr = j >> 3u, jk = j & 7u;
-                rmask |= (1u << jr);
-                if (jk < best_k) best_k = jk;
-                rbonus += (8u - jk);
-                if (first_j == 32u) { first_j = j; first_r = jr; }
+if constexpr (!PREPARED) {
+    if (tid < 32u) {
+        const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
+        const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
+        tg_eid[tid] = my_eid;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        uint my_key = 0u;
+        if (tid < activeLen) {
+            uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
+            for (uint j = 0u; j < activeLen; j++) {
+                if (tg_eid[j] == my_eid) {
+                    const uint jr = j >> 3u, jk = j & 7u;
+                    rmask |= (1u << jr);
+                    if (jk < best_k) best_k = jk;
+                    rbonus += (8u - jk);
+                    if (first_j == 32u) { first_j = j; first_r = jr; }
+                }
+            }
+            if (first_j == tid) {
+                const uint sup = uint(popcount(rmask));
+                const uint score = (sup << 16u) | ((7u - best_k) << 8u)
+                    | (min(rbonus, 31u) << 3u) | (3u - first_r);
+                my_key = (score << 5u) | (31u - tid);
             }
         }
-        if (first_j == tid) {
-            const uint sup = uint(popcount(rmask));
-            const uint score = (sup << 16u) | ((7u - best_k) << 8u)
-                | (min(rbonus, 31u) << 3u) | (3u - first_r);
-            my_key = (score << 5u) | (31u - tid);
+        uint count = 0u;
+        for (uint sel = 0u; sel < uint(N_EXP); sel++) {
+            const uint top_key = simd_max(my_key);
+            if (top_key == 0u) break;
+            const uint win_lane = 31u - (top_key & 31u);
+            const uint win_eid = simd_shuffle(my_eid, ushort(win_lane));
+            if (tid == 0u) tg_uniq[sel] = win_eid;
+            if (tid == win_lane) my_key = 0u;
+            count = sel + 1u;
         }
+        if (tid == 0u) tg_uniq[32] = count;
     }
-    uint count = 0u;
-    for (uint sel = 0u; sel < uint(N_EXP); sel++) {
-        const uint top_key = simd_max(my_key);
-        if (top_key == 0u) break;
-        const uint win_lane = 31u - (top_key & 31u);
-        const uint win_eid = simd_shuffle(my_eid, ushort(win_lane));
-        if (tid == 0u) tg_uniq[sel] = win_eid;
-        if (tid == win_lane) my_key = 0u;
-        count = sel + 1u;
-    }
-    if (tid == 0u) tg_uniq[32] = count;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
-const uint count = tg_uniq[32];
+const uint count = PREPARED ? uint(N_EXP) : tg_uniq[32];
 for (uint e = 0u; e < count; e++) {
-    const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4);
+    const uint id = PREPARED ? uint(predIds[e]) : tg_uniq[e];
+    const device uint4* src = base + size_t(id) * size_t(EXP_V4);
     uint i = gid;
     for (; i + s3 < uint(STEPS_PER_EXP); i += s4) {
         const uint4 v0 = src[i * uint(STRIDE)];
@@ -2720,7 +2723,7 @@ public enum Inkling2BytesProjection {
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024, routedOrder: MLXArray? = nil
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2728,6 +2731,10 @@ public enum Inkling2BytesProjection {
             predLen > 0, predLen <= 32, predLen % 8 == 0
         else { return nil }
         let nExp = min(reqExp, predLen)
+        let ranked = nExp == 6 && predLen == 24 && experts == 128
+            && routedOrder?.size == Inkling2Kernels.routedOrderSize && routedOrder?.dtype == .int32
+            ? routedOrder : nil
+        let prepared = ranked != nil
         let bytesPerExpert = weights.nbytes / experts
         guard bytesPerExpert >= 16, weights.nbytes % (experts * 16) == 0 else { return nil }
         let expV4 = bytesPerExpert / 16
@@ -2742,17 +2749,17 @@ public enum Inkling2BytesProjection {
         let key = LaunchKey(
             kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
-            flags: effStride | (predLen << 5) | (startKB << 12))
+            flags: effStride | (predLen << 5) | (startKB << 12) | (prepared ? 1 : 0))
         let launch = launches.launch(key) {
             Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
                 template: [
                     ("FIRST_V4", firstV4), ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
-                    ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen), ("PREPARED", prepared),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
         }
-        return launch([weights, predIds, predLiveRows, orderDep])[0]
+        return launch([weights, ranked ?? predIds, predLiveRows, orderDep])[0]
     }
 
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`
