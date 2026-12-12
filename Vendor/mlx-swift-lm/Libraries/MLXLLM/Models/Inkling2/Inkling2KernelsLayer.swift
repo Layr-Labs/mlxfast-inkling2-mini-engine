@@ -4609,7 +4609,7 @@ extension Inkling2Kernels {
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
                     predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
             }
-            let waves = (b == 1 && rows == 3 && canPackPlan && mlpGate != nil && msg != nil
+            let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
                 && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
                 ? Inkling2BytesProjection.expertTouchWaves : 1
             if waves == 1 { moeSlcDep = touch(residual, 0, 1024) }
