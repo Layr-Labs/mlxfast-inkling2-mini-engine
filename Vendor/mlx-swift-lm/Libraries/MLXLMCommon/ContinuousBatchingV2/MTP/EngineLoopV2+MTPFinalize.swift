@@ -110,7 +110,7 @@ extension EngineLoopV2 {
         mtp.drafter is any CBv2MTPBatchedBlockDrafter && backend is PagedKVBackend
     }
 
-    private static let mtpPostVerifySpeculationEnabled: Bool = {
+    static let mtpPostVerifySpeculationEnabled: Bool = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_POST_VERIFY_SPEC"]
         else { return true }
         return !["0", "false", "no", "off"].contains(
@@ -1374,7 +1374,8 @@ extension EngineLoopV2 {
     }
 
     func mtpSpeculateAfterVerify(
-        _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver
+        _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver,
+        earlyContext: MLXArray?
     ) {
         guard Self.mtpPostVerifySpeculationEnabled,
             !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled) || Self.mtpLookupSpecEnabled,
@@ -1391,12 +1392,20 @@ extension EngineLoopV2 {
         let k = verify.k
         let draftTokens = verify.acceptancePacket[0 ..< k].reshaped([1, k])
         let targetTokens = verify.acceptancePacket[k ..< (2 * k + 1)].reshaped([1, k + 1])
-        let nextDraftDepth = mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens
+        let nextDraftDepth = mtp.usesBurstDepth
+            ? mtp.nextBurstDepth(for: verify.rows[0].id)
+            : (mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens)
         guard nextDraftDepth > 0 else { return }
         let roots = CBv2MTPLookupSpeculation.$exactAfterLookup.withValue(
             verify.skippedDrafter && Self.mtpLookupSpecMode == 2
         ) {
-            speculator.speculateNextRound(
+            if let earlyContext, let projector = speculator as? any CBv2MTPEarlyProjecting {
+                return projector.speculateNextRound(
+                    targetTokens: targetTokens, targetHidden: verify.lastHidden,
+                    draftTokens: draftTokens, depth: k, draftDepth: nextDraftDepth,
+                    requestState: state, earlyContext: earlyContext)
+            }
+            return speculator.speculateNextRound(
                 targetTokens: targetTokens,
                 targetHidden: verify.lastHidden,
                 draftTokens: draftTokens,
