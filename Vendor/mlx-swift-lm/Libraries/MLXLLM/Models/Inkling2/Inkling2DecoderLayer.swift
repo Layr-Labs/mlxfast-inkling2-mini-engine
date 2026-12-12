@@ -471,15 +471,26 @@ final class Inkling2DecoderLayer: Module {
             let attendedTail = attention(
                 query: queryInput, key: keyInput, value: valueInput,
                 slot: slot, state: state, tailQueries: qTail)
-            let (convolvedTail, attentionState) = postAttentionConvolution(attendedTail, state: nil)
-            state.setConvState(slot: slot, .postAttention, attentionState, input: attendedTail)
-            let residualTail =
-                hidden[0..., qStart..., 0...].asType(.float32) + convolvedTail.asType(.float32)
+            let tailState = Inkling2PromptTailState(positions: state.positions)
+            let hiddenTail = hidden[0..., qStart..., 0...]
+            let residualTail: MLXArray
+            if Inkling2PromptTail.fusedConvEnabled,
+                let fusedTail = Inkling2StageFusion.convolution(
+                    postAttentionConvolution, attendedTail, tail: .added(hiddenTail),
+                    slot: slot, kind: .postAttention, state: tailState)
+            {
+                state.setConvState(slot: slot, .postAttention, fusedTail.next, input: attendedTail)
+                residualTail = fusedTail.output
+            } else {
+                let (convolvedTail, attentionState) = postAttentionConvolution(attendedTail, state: nil)
+                state.setConvState(slot: slot, .postAttention, attentionState, input: attendedTail)
+                residualTail = hiddenTail.asType(.float32) + convolvedTail.asType(.float32)
+            }
             let mlpStart = length - mlpTail
             let residualMlp = residualTail[0..., (qTail - mlpTail)..., 0...]
             let (tailOutput, mlpState) = routedStage(
                 residualMlp, mlpBlocks.map { $0[0..., mlpStart..., 0...] },
-                Inkling2PromptTailState(positions: state.positions))
+                tailState)
             state.setConvState(slot: slot, .postMLP, mlpState, input: tailOutput)
             return tailOutput
         }
@@ -548,6 +559,10 @@ enum Inkling2PromptTail {
     }()
     static let finalVisitAttnTailEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FINAL_VISIT_ATTN_TAIL"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static let fusedConvEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_FUSED_CONV"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
     static let rowsOverride: Int? =

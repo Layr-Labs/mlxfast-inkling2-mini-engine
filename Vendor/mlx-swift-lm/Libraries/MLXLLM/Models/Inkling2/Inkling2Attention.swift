@@ -373,6 +373,8 @@ final class Inkling2Attention: Module {
             }
             if let key = buffers.keyPadded ?? buffers.key {
                 Inkling2PrefillGEMM.warmFast(weight: key)
+            } else {
+                Inkling2PrefillGEMM.warmFast(weight: keyProjection.weight)
             }
             Inkling2PrefillGEMM.warmFast(weight: outputProjection.weight)
         }
