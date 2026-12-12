@@ -2350,7 +2350,7 @@ public enum Inkling2BytesProjection {
     /// directly in W3 pair layout so `oProjPostAttnConvPreKernel` uses one `uint4` load/lane/K32 and drops
     /// 4 SIMD shuffles (`0-ULP`, `0 B` extra wired RAM).
     static let oProjPrepackEnabled: Bool =
-        ProcessInfo.processInfo.environment["INK2_OPROJ_PREPACK"] != "0"
+        ProcessInfo.processInfo.environment["INK2_OPROJ_PREPACK"] == "1"
 
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB`: MB of `oProj` `packedPreTile` to pre-load into SLC
     /// concurrently with `attendFusedPrep` (default `5` when `oProjPreEnabled && slcTouchQkvMB > 0`, else `0`; 0-ULP).
