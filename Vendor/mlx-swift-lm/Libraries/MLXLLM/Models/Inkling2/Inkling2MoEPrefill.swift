@@ -121,7 +121,7 @@ enum Inkling2PrefillOpt {
         if ProcessInfo.processInfo.environment["INK2_PRE_GRID_TILES"] != nil {
             return preGridTilesNum
         }
-        return 160
+        return 176
     }()
     /// `INK2_PRE_MX_GRID_COMPACT` (`0|1`, default `1`): also compact `regNaxMXFP8Kernel` (L20..L23)
     /// using the active NV ratio (or `160/256` if `INK2_PRE_GRID_TILES=0` and `INK2_PRE_MX_GRID_COMPACT=1`).
