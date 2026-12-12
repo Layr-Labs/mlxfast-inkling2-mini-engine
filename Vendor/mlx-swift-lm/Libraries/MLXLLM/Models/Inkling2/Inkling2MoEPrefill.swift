@@ -71,6 +71,8 @@ enum Inkling2PrefillOpt {
     static let nvNarrowMul: Bool = envInt("DARKBLOOM_INKLING2_NV_NARROW_MUL", default: 1) != 0
 
     static let moeGatherReg: Int = envInt("DARKBLOOM_INKLING2_MOE_GATHER_REG", default: d74Enabled ? 2 : 0)
+    /// Bit 0 packs gate/up inputs. Bit 1 packs down inputs.
+    static let moeInputPanels = envInt("DARKBLOOM_INKLING2_MOE_INPUT_PANELS", default: 3)
     /// `DARKBLOOM_INKLING2_MOE_DOWN_BK` (default `316` when `D7_4 != 0`, else `0` = baseline `BK=64` `tX0` on `DOWN`):
     /// - `16` / `32`: contiguous `aCT+wCT` `BK=16` / `BK=32` on NVFP4 & MXFP8 `DOWN` (`lambdas=0`, `other_allocas=0`).
     /// - `116` / `132`: `tX0.slice<16|32>+wCT` on NVFP4 & MXFP8 `DOWN` (`0` `aCT`/`ao` regs, `-24/-16` GPRs vs `BK=64`).
@@ -3260,10 +3262,27 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         return launch([x, order])[0]
     }
 
+    private static func gatherPanelRows(
+        _ input: MLXArray, tiles: MLXArray, order: MLXArray, k: Int,
+        maxTiles: Int, topK: Int, up: Bool, dual16: Bool
+    ) -> MLXArray {
+        let flags = (up ? 1 : 0) | (dual16 ? 2 : 0)
+        let key = Key(kind: 614, format: flags, n: maxTiles, k: k, experts: 0,
+                      topK: topK, rows: input.dim(0), tile: Tile())
+        let launch = launches.launch(key) {
+            inputPanelKernel.prepare(
+                template: [("K", k), ("TOPK", topK), ("UP", up), ("DUAL", dual16)],
+                grid: (((k / 16 + 7) / 8) * 256, maxTiles, 2),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[maxTiles * 32, k]], outputDTypes: [.bfloat16])
+        }
+        return launch([input, tiles, order])[0]
+    }
+
     private static func runRegNaxOne(
         _ input: MLXArray, tiles: MLXArray, order: MLXArray, bank: Bank, pack: RegNaxBank,
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
-        gatherBK: Int = 0, useACT: Bool = false,
+        gatherBK: Int = 0, useACT: Bool = false, allowPanels: Bool = false,
         allFitOverride: Bool? = nil, rankCBOverride: Bool? = nil,
         directRankOverride: Bool? = nil, traversalOverride: GateUpTraversal? = nil, caps: MLXArray
     ) -> MLXArray {
@@ -3299,6 +3318,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let effTight = effGatherBK > 0
             ? ((rawTight == 2 && (effGatherBK != 16 || !effUseACT)) ? 1 : rawTight)
             : 0
+        let usePanels = allowPanels && !isMx && effUseACT && effGatherBK == 16 && effLmode == 1
+            && input.dtype == .bfloat16 && bank.inputs % 16 == 0
+            && maxTiles * bank.inputs <= (1 << 20)
+            && (Inkling2PrefillOpt.moeInputPanels & (up ? 1 : 2)) != 0
         let registerUnpack = !isMx && effGatherBK == 16 && effUseACT
             && (Inkling2PrefillOpt.registerUnpackMask & (up ? 1 : 2)) != 0
         let nvUnpack12Op = !isMx && registerUnpack && Inkling2PrefillOpt.nvUnpack12Op
@@ -3339,7 +3362,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
-            tile: Tile(rows: 64, columns: 32, depth: tileDepth, rowGroups: 2, columnGroups: effSgN, padding: 0))
+            tile: Tile(rows: 64, columns: 32, depth: tileDepth, rowGroups: 2, columnGroups: effSgN, padding: usePanels ? 1 : 0))
         let gx = gridXY ? (nGroups * effThreads) : (gridTiles * effThreads)
         let gy = gridXY ? gridTiles : nGroups
         let outRows = up ? (pairs + (pairs < 32 ? 32 : 0)) : pairs
@@ -3369,6 +3392,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("REGISTER_UNPACK", registerUnpack), ("UNPACK_12OP", nvUnpack12Op),
                         ("UNPACK_BITREV", nvUnpackBitrev), ("NARROW_MUL", nvNarrowMul),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
+                        ("INPUT_PANELS", usePanels),
                         ("COMPACT_GRID", compactGrid), ("BAND_16", banded), ("COL_BAND", colBand),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
@@ -3376,10 +3400,13 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     outputDTypes: [.bfloat16])
             }
         }
+        let operand = usePanels ? gatherPanelRows(
+            input, tiles: tiles, order: order, k: bank.inputs, maxTiles: maxTiles,
+            topK: topK, up: up, dual16: effTight == 2) : input
         return isMx
             ? launch([input, tiles, order, pack.chunks, bank.scales ?? constants.bytes, caps])[0]
             : launch([
-                input, tiles, order, pack.chunks, bank.scales ?? constants.bytes,
+                operand, tiles, order, pack.chunks, bank.scales ?? constants.bytes,
                 bank.globalScale ?? constants.ones, caps, pack.rankLut ?? constants.bf16Zeros64,
             ])[0]
     }
@@ -3413,7 +3440,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let activated = runRegNaxOne(
             upInput, tiles: plan[0], order: plan[1], bank: gateUp, pack: upPack,
             topK: topK, pairs: pairs, maxTiles: maximumTiles, up: true, table: useTable,
-            gatherBK: upGatherBK, useACT: upGatherBK > 0, caps: upCaps)
+            gatherBK: upGatherBK, useACT: upGatherBK > 0, allowPanels: adaptMode > 0, caps: upCaps)
         if Inkling2Diagnostics.section != nil {
             Inkling2Diagnostics.section?("moe-gate-up+act", [pairs < 32 ? activated[0 ..< pairs] : activated])
         }
@@ -3421,7 +3448,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let projected = runRegNaxOne(
             activated, tiles: plan[0], order: plan[1], bank: down, pack: dnPack,
             topK: topK, pairs: pairs, maxTiles: maximumTiles, up: false, table: false,
-            gatherBK: dnSpec.bk, useACT: dnSpec.useACT, caps: constants.caps(gateCap, upCap))
+            gatherBK: dnSpec.bk, useACT: dnSpec.useACT, allowPanels: adaptMode > 0,
+            caps: constants.caps(gateCap, upCap))
         Inkling2Diagnostics.section?("moe-down", [projected])
         return (projected, plan[2])
     }
@@ -3738,9 +3766,80 @@ inline void load_act_bk16(
         load_a4<8u>(aCT, xk, o2); load_a4<12u>(aCT, xk, o3);
     }
 }
+
+template <ushort BASE, typename ACT>
+__attribute__((always_inline))
+inline void panel_word(thread ACT& aCT, uint4 raw) {
+    const vec<bfloat, 4> lo = as_type<vec<bfloat, 4>>(raw.xy);
+    const vec<bfloat, 4> hi = as_type<vec<bfloat, 4>>(raw.zw);
+    #pragma unroll
+    for (ushort j = 0; j < 4; ++j) {
+        aCT[BASE + j] = lo[j];
+        aCT[BASE + 4u + j] = hi[j];
+    }
+}
+
+template <int M, bool PANEL, int COLS, typename ACT>
+__attribute__((always_inline))
+inline void input_bk16(
+    thread ACT& aCT, const device bfloat* x, uint col, uint panel, uint lane,
+    uint o0, uint o1, uint o2, uint o3
+) {
+    if constexpr (PANEL) {
+        const device uint4* src = reinterpret_cast<const device uint4*>(x)
+            + (panel * uint(COLS) + col) * 2u + lane;
+        panel_word<0u>(aCT, src[0]);
+        if constexpr (M == 32) panel_word<8u>(aCT, src[2u * uint(COLS)]);
+    } else {
+        load_act_bk16<M>(aCT, x + col, o0, o1, o2, o3);
+    }
+}
 }  // namespace rnax
 
 """#
+
+    // One record per sixteen rows. Paired records use the first tile for
+    // rows 0...31 and the second tile for rows 32...63 of the same expert.
+    private static let inputPanelKernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_input_panels",
+        inputNames: ["x", "tiles", "order"], outputNames: ["panels"],
+        source: #"""
+const uint tile = threadgroup_position_in_grid.y;
+const uint section = threadgroup_position_in_grid.z;
+const int4 t = reinterpret_cast<const device int4*>(tiles)[tile];
+if (t.x < 0 || t.z <= 0) return;
+const uint rowShift = t.w == 2 ? 32u : 0u;
+if (rowShift + section * 16u >= uint(t.z)) return;
+const uint kStep = threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup;
+if (kStep >= uint(K / 16)) return;
+const uint first = uint(t.y) + rowShift;
+const uint bound = min(first + 32u, uint(t.y + t.z));
+const uint lane = thread_index_in_simdgroup;
+auto gather = [&](auto sizeTag) __attribute__((always_inline)) {
+    constexpr int AM = decltype(sizeTag)::value;
+    constexpr auto desc = rnax::matmul2d_descriptor(
+        AM, 32, 16, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
+    rnax::matmul2d<desc, metal::execution_simdgroup> op;
+    auto aCT = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    const uint start = AM == 16 ? first + 16u * section : first;
+    uint a = rnax::a_group_off<0u, UP>(aCT, order, start, bound, uint(K), uint(TOPK));
+    uint b = rnax::a_group_off<4u, UP>(aCT, order, start, bound, uint(K), uint(TOPK));
+    if constexpr (AM == 32) {
+        if (section != 0u) {
+            a = rnax::a_group_off<8u, UP>(aCT, order, start, bound, uint(K), uint(TOPK));
+            b = rnax::a_group_off<12u, UP>(aCT, order, start, bound, uint(K), uint(TOPK));
+        }
+    }
+    const device bfloat* xx = x + kStep * 16u;
+    const uint2 va = *reinterpret_cast<const device uint2*>(xx + a);
+    const uint2 vb = *reinterpret_cast<const device uint2*>(xx + b);
+    const uint at = ((tile * 2u + section) * uint(K / 16) + kStep) * 32u + lane;
+    reinterpret_cast<device uint4*>(panels)[at] = uint4(va.x, va.y, vb.x, vb.y);
+};
+if constexpr (DUAL) gather(metal::integral_constant<int, 16>{});
+else if (bound - first <= 16u) gather(metal::integral_constant<int, 16>{});
+else gather(metal::integral_constant<int, 32>{});
+"""#, header: activationHeader + "\n" + regNaxHeader)
 
     // Fast coalesced gather of x[order[row] / TOPK] -> [pairs + 64, K] BF16 (0.022 ms/visit)
     private static let gatherXKernel = MLXFast.metalKernel(
@@ -4135,8 +4234,9 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             #pragma clang loop unroll(full)
             for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
 
-            const uint ao0 = rnax::a_group_off<0u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
-            const uint ao1 = rnax::a_group_off<4u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+            const uint panel = 2u * (uint(item) - (flag == 2u ? 1u : 0u)) + (m_off >> 4u);
+            const uint ao0 = INPUT_PANELS ? 0u : rnax::a_group_off<0u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+            const uint ao1 = INPUT_PANELS ? 0u : rnax::a_group_off<4u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
             uint ao2 = 0u, ao3 = 0u, ao4 = 0u, ao5 = 0u, ao6 = 0u, ao7 = 0u;
             if constexpr (GATHER_BK == 32) {
                 ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
@@ -4149,13 +4249,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 }
             } else if constexpr (DUAL16) {
                 if constexpr (M0 == 32) {
-                    ao2 = rnax::a_group_off<0u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
-                    ao3 = rnax::a_group_off<4u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
+                    ao2 = INPUT_PANELS ? 0u : rnax::a_group_off<0u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
+                    ao3 = INPUT_PANELS ? 0u : rnax::a_group_off<4u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
                 }
             } else {
                 if constexpr (M0 == 32) {
-                    ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
-                    ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao2 = INPUT_PANELS ? 0u : rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao3 = INPUT_PANELS ? 0u : rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
                 }
             }
 
@@ -4259,25 +4359,25 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     } else if constexpr (DUAL16) {
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao0, ao1, 0u, 0u);
+                        rnax::input_bk16<16, INPUT_PANELS, K>(aCT, x, kt * 64u + 0u, panel, lane, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao2, ao3, 0u, 0u);
+                            rnax::input_bk16<16, INPUT_PANELS, K>(aCT, x, kt * 64u + 0u, panel + 1u, lane, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao0, ao1, 0u, 0u);
+                        rnax::input_bk16<16, INPUT_PANELS, K>(aCT, x, kt * 64u + 16u, panel, lane, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao2, ao3, 0u, 0u);
+                            rnax::input_bk16<16, INPUT_PANELS, K>(aCT, x, kt * 64u + 16u, panel + 1u, lane, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
                     } else {
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 0u,  ao0, ao1, ao2, ao3);
+                        rnax::input_bk16<M0, INPUT_PANELS, K>(aCT, x, kt * 64u + 0u, panel, lane, ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 16u, ao0, ao1, ao2, ao3);
+                        rnax::input_bk16<M0, INPUT_PANELS, K>(aCT, x, kt * 64u + 16u, panel, lane, ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     }
@@ -4301,25 +4401,25 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     } else if constexpr (DUAL16) {
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao0, ao1, 0u, 0u);
+                        rnax::input_bk16<16, INPUT_PANELS, K>(aCT, x, kt * 64u + 32u, panel, lane, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao2, ao3, 0u, 0u);
+                            rnax::input_bk16<16, INPUT_PANELS, K>(aCT, x, kt * 64u + 32u, panel + 1u, lane, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao0, ao1, 0u, 0u);
+                        rnax::input_bk16<16, INPUT_PANELS, K>(aCT, x, kt * 64u + 48u, panel, lane, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao2, ao3, 0u, 0u);
+                            rnax::input_bk16<16, INPUT_PANELS, K>(aCT, x, kt * 64u + 48u, panel + 1u, lane, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
                     } else {
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3);
+                        rnax::input_bk16<M0, INPUT_PANELS, K>(aCT, x, kt * 64u + 32u, panel, lane, ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 48u, ao0, ao1, ao2, ao3);
+                        rnax::input_bk16<M0, INPUT_PANELS, K>(aCT, x, kt * 64u + 48u, panel, lane, ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     }
