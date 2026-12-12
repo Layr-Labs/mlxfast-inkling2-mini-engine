@@ -2392,7 +2392,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             """
 
     private static let fusedRouterPrefetchDecl = """
-        if (tid < E) {
+        if (!PACK_PLAN && tid < E) {
             atomic_store_explicit(&mlo[tid], 0u, memory_order_relaxed);
             if constexpr (PAIRS > 32) atomic_store_explicit(&mhi[tid], 0u, memory_order_relaxed);
         }
@@ -2457,6 +2457,13 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (dev_arr[0] != totalTGs - 1u) return;
+        // Packed top-8 has distinct winners within each row. Only the final
+        // threadgroup needs a plan; each (row, expert) byte has one writer.
+        threadgroup uchar rowHits[PACK_PLAN ? ROWS * E : 1];
+        static_assert(!PACK_PLAN || (TOPK == 8 && ROWS <= 3 && ROWS * E <= NT), "packed router shape");
+        if constexpr (PACK_PLAN) {
+            if (tid < ROWS * E) rowHits[tid] = 0;
+        }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         if (sgi < lr) {
             const int row = sgi;
@@ -2479,22 +2486,23 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                 if (e0 == winner) { s0 = s1; e0 = e1; s1 = s2; e1 = e2; s2 = s3; e2 = e3; s3 = -INFINITY; e3 = E; }
             }
             const float myPk = (lane < TOPK) ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
+            // Count smaller expert IDs alongside the ordered score sum. The
+            // selection loop removes each winner, even for equal scores.
+            int ascRank = 0;
             float total = simd_shuffle(myPk, 0);
+            if constexpr (PACK_PLAN) ascRank += int(simd_shuffle(myWin, 0) < myWin);
             #pragma unroll
-            for (int k = 1; k < TOPK; k++) total += simd_shuffle(myPk, ushort(k));
+            for (int k = 1; k < TOPK; k++) {
+                total += simd_shuffle(myPk, ushort(k));
+                if constexpr (PACK_PLAN) ascRank += int(simd_shuffle(myWin, ushort(k)) < myWin);
+            }
             total += rparams[1];
             if constexpr (PACK_PLAN) {
-                int ascRank = 0;
-                #pragma unroll
-                for (int u = 0; u < TOPK; u++) {
-                    const int ew = simd_shuffle(myWin, ushort(u));
-                    ascRank += (ew < myWin || (ew == myWin && u < lane)) ? 1 : 0;
-                }
                 if (lane < TOPK) {
                     indices[row * TOPK + lane] = uint(myWin);
                     const int pair = row * TOPK + ascRank;
                     weights[pair] = myPk / total * rparams[0];
-                    atomic_fetch_or_explicit(&mlo[myWin], 1u << uint(pair), memory_order_relaxed);
+                    rowHits[row * E + myWin] = uchar(1u << uint(ascRank));
                 }
             } else if (lane < TOPK) {
                 indices[row * TOPK + lane] = uint(myWin);
@@ -2511,7 +2519,18 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             indices[sgi * TOPK + lane] = 0u; weights[sgi * TOPK + lane] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint m0 = tid < E ? atomic_load_explicit(&mlo[tid], memory_order_relaxed) : 0u;
+        uint m0 = 0u;
+        if (tid < E) {
+            if constexpr (PACK_PLAN) {
+                // Each byte is the original pair mask for one row. Unused
+                // rows remain zero; ctz below still visits pairs in order.
+                #pragma unroll
+                for (int row = 0; row < ROWS; ++row)
+                    m0 |= uint(rowHits[row * E + tid]) << uint(row * TOPK);
+            } else {
+                m0 = atomic_load_explicit(&mlo[tid], memory_order_relaxed);
+            }
+        }
         const uint m1 = (!PACK_PLAN && PAIRS > 32 && tid < E) ? atomic_load_explicit(&mhi[tid], memory_order_relaxed) : 0u;
         const int cnt = int(popcount(m0)) + ((!PACK_PLAN && PAIRS > 32) ? int(popcount(m1)) : 0);
         const int p_ex = PACK_PLAN ? 0 : simd_prefix_exclusive_sum(cnt);
@@ -2605,7 +2624,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             threadgroup float red[S * RSTR + S + 4];
             threadgroup float mma_buf[NG * SK * 64];
             threadgroup uint dev_arr[1];
-            threadgroup atomic_uint mlo[E];
+            threadgroup atomic_uint mlo[PACK_PLAN ? 1 : E];
             threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
             threadgroup int sgp[4], sgi_cnt[4];
             threadgroup T* xs = (threadgroup T*)xs4;
@@ -2849,7 +2868,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             threadgroup float red[NSGP + 1];
             threadgroup float mma_buf[NG * SK * 64];
             threadgroup uint dev_arr[1];
-            threadgroup atomic_uint mlo[E];
+            threadgroup atomic_uint mlo[PACK_PLAN ? 1 : E];
             threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
             threadgroup int sgp[4], sgi_cnt[4];
             threadgroup T* xs = (threadgroup T*)xs4;
