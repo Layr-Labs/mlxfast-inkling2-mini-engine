@@ -150,6 +150,7 @@ extension EngineLoopV2 {
             try nativeWorkSubmitted()
             if let verify = graph.verify {
                 mtpSpeculateAfterVerify(verify, driver: mtp)
+                mtpLaunchDependentTargetIfEligible(after: verify, step: step, driver: mtp)
             }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(

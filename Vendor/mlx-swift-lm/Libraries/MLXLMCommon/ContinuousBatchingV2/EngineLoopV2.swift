@@ -586,7 +586,7 @@ final class CBv2InFlightStep {
     /// routes the retired state through the donation queue. Normal terminal
     /// delivery follows retirement so observing it also means the request ID
     /// is reusable; watchdog terminals remain the explicit exception.
-    fileprivate var deferredReleases:
+    var deferredReleases:
         [(
             id: CBv2RequestID, state: [CBv2SequenceKV?], rollbackOne: Bool,
             donation: CBv2DonationIntent?, recurrent: CBv2RecurrentRequestState?,
@@ -1178,6 +1178,18 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// avoid re-scanning all 48 KV layers four times per round.
     var mtpPlanSingleStorageEligible: (id: CBv2RequestID, eligible: Bool)?
     var mtpPlanStorageEligibleByID: [CBv2RequestID: Bool] = [:]
+    /// Handoff slot populated by `finalizeMTPRound` when a queued 1-step
+    /// device-dependent target window is ready to adopt in the same `engineStep`.
+    var adoptedDependentMTP: CBv2MTPAdoptedDependentTarget?
+    /// True while `adoptDependentMTPRound` runs `beginMTPPlan`/`scheduler.plan`
+    /// so `mtpPlanAction` keeps depth 2 for the already-running dependent window.
+    var mtpAdoptingDependentTarget = false
+
+    func takeAdoptedDependentMTP() -> CBv2MTPAdoptedDependentTarget? {
+        guard let adopted = adoptedDependentMTP else { return nil }
+        adoptedDependentMTP = nil
+        return adopted
+    }
 
     func flushPendingMTPPostFinalize() {
         guard let work = pendingMTPPostFinalize else { return }
@@ -3355,6 +3367,25 @@ public final class EngineLoopV2: @unchecked Sendable {
                 }
             }
             leasePreemptionsPendingFinalize.removeAll(keepingCapacity: true)
+        }
+
+        if let adopted = takeAdoptedDependentMTP() {
+            if let adoptedStep = adoptDependentMTPRound(adopted, stepNow: stepNow) {
+                inFlight = adoptedStep.step
+                flushPendingMTPPostFinalize()
+                attachMTPMeasurement(adoptedStep.measurement, to: inFlight, chained: false)
+                stepCount += 1
+                if let verify = adoptedStep.step.mtpRound?.verify, let mtp {
+                    mtpSpeculateAfterVerify(verify, driver: mtp)
+                    withSpeculativeCommandBuffers {
+                        mtpLaunchDependentTargetIfEligible(
+                            after: verify, step: adoptedStep.step, driver: mtp,
+                            suppressAfterLookupHit: adopted.suppressNextDependentAfterLookupHit)
+                    }
+                }
+                scheduleNextStep()
+                return
+            }
         }
 
         guard scheduler.hasWork else {
@@ -6770,7 +6801,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// must NOT refresh here or genuine decode stalls would be masked
     /// (plan.assignments lists every scheduled row each step, not just
     /// admissions). Idempotent; a preempted requeue never re-arms admission.
-    private func markAdmitted(
+    func markAdmitted(
         _ plan: CBv2StepPlan, now: ContinuousClock.Instant,
         readmittedFrom waitingBefore: Set<CBv2RequestID>
     ) {
@@ -6840,7 +6871,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
     }
 
-    private func handlePreemptions(_ ids: [CBv2RequestID], now: ContinuousClock.Instant) {
+    func handlePreemptions(_ ids: [CBv2RequestID], now: ContinuousClock.Instant) {
         if let tracking = nativeShutdownState { guard tracking.beginCommit() else { return } }
         defer { nativeShutdownState?.endCommit() }
         // Preemption only happens on the non-chained path, where the

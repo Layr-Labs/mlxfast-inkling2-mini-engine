@@ -180,6 +180,9 @@ final class Inkling2EngineStepState: Inkling2StepState {
         if let positionIds, positionIds.ndim == 2 {
             hasCustomPositionIds = true
             positions = positionIds.dtype == .int32 ? positionIds : positionIds.asType(.int32)
+        } else if let depCtx = CBv2MTPDependentTargetContext.current, rowOffsets.count == 1, length == 3 {
+            hasCustomPositionIds = false
+            positions = depCtx.devicePositions
         } else if rowOffsets.count == 1 {
             hasCustomPositionIds = false
             let b0 = Int32(rowOffsets[0])

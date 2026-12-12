@@ -287,6 +287,11 @@ extension EngineLoopV2 {
         }
 
         guard let verify = round.verify else { return false }
+        defer {
+            if let leftover = round.dependentSuccessor {
+                discardDependentSuccessor(leftover, round: round)
+            }
+        }
         let k = verify.k
         // Host readbacks of the MTP round, each counted: an MTP-round
         // finalize adds up to three syncs to the step's one (seed policy
@@ -454,6 +459,38 @@ extension EngineLoopV2 {
                             speculator.dropSpeculation(requestState: state)
                         }
                     }
+                    let canAdoptDep: Bool = {
+                        guard let dep = round.dependentSuccessor,
+                            dep.requestID == id,
+                            speculationConfirmed,
+                            nextRemaining >= 3,
+                            !isDrainingForTesting, !rec.isPaused, !rec.cancelRequested,
+                            scheduler.runningCount == 1, scheduler.waitingCount == 0,
+                            mtp.config.fixedDraftTokens == 2,
+                            !mtp.usesMarginalPolicy, !mtp.usesFastAdaptiveDepth,
+                            mtp.speculativeRoundsSuppression == nil,
+                            mtp.planDepthLimitForTesting == nil,
+                            rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+                            !(mtp.config.maxDraftPromptTokens.map {
+                                $0 > 0 && rec.request.promptTokens.count > $0
+                            } ?? false),
+                            metadata.assistantState != nil
+                        else { return false }
+                        let confirmedEnd = dep.prevStart + confirmed
+                        return capacity?.hasHeadroom(
+                            additionalTokens: rec.capacityTokensForChunk(start: confirmedEnd, count: 3)
+                        ) ?? true
+                    }()
+                    let adoptedDep: CBv2MTPDependentTargetSuccessor?
+                    if canAdoptDep, let dep = round.dependentSuccessor {
+                        adoptedDep = dep
+                        round.dependentSuccessor = nil
+                    } else {
+                        adoptedDep = nil
+                        if let dep = round.dependentSuccessor {
+                            discardDependentSuccessor(dep, round: round)
+                        }
+                    }
                     let prelaunchedAssistantFinalized =
                         !speculationConfirmed
                         && !siblingBranch2
@@ -513,12 +550,26 @@ extension EngineLoopV2 {
                             }
                         }
                     }
-                    if siblingBranch2 && confirmed == 2 {
-                        PagedSequenceKV.promoteSiblingBranch2(rows: metadata.storageRows)
-                    } else if rejected > 0 {
-                        for sequence in metadata.storageRows { sequence.rollback(rejected) }
+                    if let adoptedDep {
+                        let confirmedEnd = adoptedDep.prevStart + confirmed
+                        for sequence in metadata.storageRows {
+                            if let paged = sequence as? PagedSequenceKV {
+                                paged.adoptDependentSpeculativeWindow(
+                                    confirmedBase: confirmedEnd, windowWidth: 3)
+                            }
+                        }
+                    } else {
+                        if siblingBranch2 && confirmed == 2 {
+                            if round.devicePromotedSiblingBranch2 {
+                                for sequence in metadata.storageRows { sequence.rollback(1) }
+                            } else {
+                                PagedSequenceKV.promoteSiblingBranch2(rows: metadata.storageRows)
+                            }
+                        } else if rejected > 0 {
+                            for sequence in metadata.storageRows { sequence.rollback(rejected) }
+                        }
+                        for sequence in metadata.storageRows { sequence.commitSpeculativeWrite() }
                     }
-                    for sequence in metadata.storageRows { sequence.commitSpeculativeWrite() }
                     if !prelaunchedAssistantFinalized,
                         let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                         let state = metadata.assistantState
@@ -565,6 +616,20 @@ extension EngineLoopV2 {
                         needsHistoryTransition: mtp.tracksPersistentHistory,
                         tokensCount: rec.tokens.count,
                         kvOffset: rec.numComputedTokens)
+                    if let adoptedDep {
+                        let lookupWantsNext =
+                            Self.mtpPromptLookupEnabled && Self.mtpLookupSkipDSparkEnabled
+                            && Self.mtpLookupExtendK > 2
+                            && Self.mtpPromptLookup(
+                                rec.tokens, carry: kept[confirmed - 1],
+                                minK: 2, maxK: Self.mtpLookupExtendK,
+                                requestID: id.raw) != nil
+                        adoptedDependentMTP = CBv2MTPAdoptedDependentTarget(
+                            successor: adoptedDep,
+                            requestID: id,
+                            startOffset: adoptedDep.prevStart + confirmed,
+                            suppressNextDependentAfterLookupHit: lookupWantsNext)
+                    }
                     sampler.mtpRoundDidCommit(requestIDs: [id])
                     if rejected > 0
                         && !Self.mtpCanSkipEagerCompositionStale(mtp: mtp, backend: backend)
@@ -669,6 +734,13 @@ extension EngineLoopV2 {
                     return true
                 }
             }
+        }
+
+        // Any dependent successor that did not take the fast-commit adoption
+        // path MUST be fenced and rolled back before general finalize mutates
+        // KV pages, recurrent state, or assistant state.
+        if let dep = round.dependentSuccessor {
+            discardDependentSuccessor(dep, round: round)
         }
 
         // Typical acceptance appends its [B, k] mask after every other part.
@@ -1132,7 +1204,11 @@ extension EngineLoopV2 {
                 }
             }
             if outcome.siblingBranch2 && confirmed == 2 {
-                PagedSequenceKV.promoteSiblingBranch2(rows: metadata.storageRows)
+                if round.devicePromotedSiblingBranch2 {
+                    for sequence in metadata.storageRows { sequence.rollback(1) }
+                } else {
+                    PagedSequenceKV.promoteSiblingBranch2(rows: metadata.storageRows)
+                }
                 anyRejected = true
             } else if rejected > 0 {
                 for sequence in metadata.storageRows { sequence.rollback(rejected) }

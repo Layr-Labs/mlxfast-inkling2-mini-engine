@@ -230,6 +230,27 @@ public enum Inkling2PagedAttention {
         }
     }
 
+    private static let depRowInfoKernel = MLXFast.metalKernel(
+        name: "inkling2_dep_row_info",
+        inputNames: ["qstartIn", "baseInfo", "sibIn"],
+        outputNames: ["out"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            if (i == 0u) out[0] = qstartIn[0];
+            else if (i < 7u) out[i] = baseInfo[i];
+            else if (i == 7u) out[7] = sibIn[0];
+            """)
+
+    /// Pre-warm `inkling2_dep_row_info` so the first dependent window pays zero cold Metal JIT.
+    public static func prewarmDependentRowInfo() {
+        let z1 = MLXArray([Int32(0)], [1])
+        let z8 = MLXArray([Int32](repeating: 0, count: 8), [8])
+        let out = depRowInfoKernel(
+            [z1, z8, z1], grid: (8, 1, 1), threadGroup: (8, 1, 1),
+            outputShapes: [[1, 8]], outputDTypes: [.int32])[0]
+        eval(out)
+    }
+
     /// Row metadata for every layer of one kind in one step. Build it once per
     /// step and reuse it across layers: the device copy is made here.
     public struct Plan {
@@ -241,6 +262,7 @@ public enum Inkling2PagedAttention {
         /// the plan's partitions per row and its row count.
         let rowInfo: MLXArray
         private let siblingFlagAnchor: MLXArray?
+        private let deviceQueryStartAnchor: MLXArray?
         let maxPartitions: Int
         /// Arrival counters and partition states of the fused kernel, shared by
         /// the plan's calls (which run one after another on one stream).
@@ -248,7 +270,8 @@ public enum Inkling2PagedAttention {
 
         init(
             rows: [Row], queries: Int, window: Int?, scale: Float,
-            workspace: FusedWorkspace?, siblingFlag: MLXArray? = nil
+            workspace: FusedWorkspace?, siblingFlag: MLXArray? = nil,
+            deviceQueryStart: MLXArray? = nil
         ) {
             precondition(!rows.isEmpty && queries > 0, "a plan needs rows and queries")
             precondition((window ?? 1) > 0, "window must be positive")
@@ -268,8 +291,22 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
+                if queries == 3, let dqs = deviceQueryStart {
+                    self.siblingFlagAnchor = siblingFlag
+                    self.deviceQueryStartAnchor = dqs
+                    let baseInfo = MLXArray(
+                        [
+                            Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
+                            Int32(windowTokens), scaleBits, Int32(mp), 1, 0,
+                        ], [8])
+                    let sibArr = siblingFlag.map { $0.asType(.int32).reshaped([1]) } ?? Inkling2SiblingVerify.zero
+                    rowInfo = Inkling2PagedAttention.depRowInfoKernel(
+                        [dqs.asType(.int32).reshaped([1]), baseInfo, sibArr],
+                        grid: (8, 1, 1), threadGroup: (8, 1, 1),
+                        outputShapes: [[1, 8]], outputDTypes: [.int32])[0]
+                } else if queries == 3, let sib = siblingFlag {
                     self.siblingFlagAnchor = sib
+                    self.deviceQueryStartAnchor = nil
                     let baseInfo = MLXArray(
                         [
                             Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
@@ -278,6 +315,7 @@ public enum Inkling2PagedAttention {
                     rowInfo = concatenated([baseInfo, sib.asType(.int32).reshaped(1, 1)], axis: 1)
                 } else {
                     self.siblingFlagAnchor = nil
+                    self.deviceQueryStartAnchor = nil
                     rowInfo = MLXArray(
                         [
                             Int32(r0.queryStart), Int32(r0.base), Int32(r0.tableLength),
@@ -286,6 +324,7 @@ public enum Inkling2PagedAttention {
                 }
             } else {
                 self.siblingFlagAnchor = nil
+                self.deviceQueryStartAnchor = nil
                 var mp = 0
                 for row in rows {
                     let p = Inkling2PagedAttention.partitionCount(
@@ -313,7 +352,7 @@ public enum Inkling2PagedAttention {
         public init(rows: [Row], queries: Int, window: Int?, scale: Float, siblingFlag: MLXArray? = nil) {
             self.init(
                 rows: rows, queries: queries, window: window, scale: scale,
-                workspace: nil, siblingFlag: siblingFlag)
+                workspace: nil, siblingFlag: siblingFlag, deviceQueryStart: nil)
         }
     }
 

@@ -336,6 +336,54 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         pagedRows.count == 1 ? pagedRows[0].absoluteOffset : nil
     }
 
+    /// Update host position offset after adopting a dependent successor window
+    /// without rebuilding device caches.
+    package func setDependentAdoptedOffset(_ offset: Int) {
+        if pagedRows.count == 1 && hostPositionOffsets.count == 1 {
+            hostPositionOffsets[0] = Int32(offset)
+            cachedPositionOffsets = nil
+        }
+    }
+
+    /// Verify that this layer cache can run a direct (non-bucketed, non-gathered)
+    /// fused-write model attention dispatch for a 1-step dependent window whose
+    /// starting position varies across `[minStart, minStart + 2]` (`maxEnd = minStart + 5`).
+    package func canRunDependentModelAttention(minStart: Int, maxEnd: Int, queries: Int) -> Bool {
+        guard kind.headDim == kind.valueHeadDim, let group = ownedGroup,
+            pagedRows.count == 1, ownedGroupKey.quantization == nil, !ownedGroupKey.isAsymmetric,
+            boundSpanContext == nil, !pool.writeValidation.isFaulted, queries == 3
+        else { return false }
+        let row = pagedRows[0]
+        let pageSize = pool.config.pageSize
+        guard !row.isReleased, minStart >= row.frozenHighWater, maxEnd <= row.maxLength else {
+            return false
+        }
+        if let window = row.windowSize {
+            let ringTokens = (row.ringPages ?? 0) * pageSize
+            guard queries + window - 1 <= ringTokens || maxEnd <= ringTokens else { return false }
+        }
+        let tlen = max(1, row.decodeTableLength)
+        let firstLP = minStart / pageSize
+        let lastLP = (maxEnd - 1) / pageSize
+        for lp in firstLP ... lastLP {
+            guard (lp % tlen) < row.table.count else { return false }
+        }
+        if let layout = group.segmentLayout {
+            var segIDs = Set<Int>()
+            for page in row.table {
+                guard layout.localPage(page) < Self.modelAttentionMaximumLocalPages else {
+                    return false
+                }
+                let seg = layout.segmentIndex(page: page)
+                guard group.segments[seg] != nil else { return false }
+                segIDs.insert(seg)
+                if segIDs.count > 8 { return false }
+            }
+            guard !segIDs.isEmpty else { return false }
+        }
+        return true
+    }
+
     /// Set the current batch rows (row order == batch row order). O(B);
     /// join = append a row object, leave = drop it — no storage moves.
     /// (Contract `CBv2AttendingLayerCache.setRows` — the canonical binding.)
@@ -2338,19 +2386,48 @@ extension PagedLayerCache {
         let pageSize = pool.config.pageSize
         let window = rows[0].windowSize
         let singleRow = rows.count == 1
-        let starts = singleRow ? [rows[0].absoluteOffset] : rows.map(\.absoluteOffset)
-        let fused =
-            l <= fusedWriteTokens
-            && rows.allSatisfy { row in
-                row.absoluteOffset >= row.frozenHighWater
-                    && (row.windowSize.map {
-                        let ringTokens = (row.ringPages ?? 0) * pageSize
-                        return l + $0 - 1 <= ringTokens || row.absoluteOffset + l <= ringTokens
-                    } ?? true)
-            }
+        let depCtx = CBv2MTPDependentTargetContext.current
+        let starts: [Int]
+        if let depCtx, singleRow {
+            starts = [depCtx.minQueryStart]
+        } else {
+            starts = singleRow ? [rows[0].absoluteOffset] : rows.map(\.absoluteOffset)
+        }
+        let fused: Bool
+        if let depCtx {
+            fused = singleRow && l == 3 && l <= fusedWriteTokens
+                && depCtx.minQueryStart >= rows[0].frozenHighWater
+                && (rows[0].windowSize.map {
+                    let ringTokens = (rows[0].ringPages ?? 0) * pageSize
+                    return l + $0 - 1 <= ringTokens || depCtx.maxQueryEnd <= ringTokens
+                } ?? true)
+        } else {
+            fused =
+                l <= fusedWriteTokens
+                && rows.allSatisfy { row in
+                    row.absoluteOffset >= row.frozenHighWater
+                        && (row.windowSize.map {
+                            let ringTokens = (row.ringPages ?? 0) * pageSize
+                            return l + $0 - 1 <= ringTokens || row.absoluteOffset + l <= ringTokens
+                        } ?? true)
+                }
+        }
         var targets: [(page: Int32, slot: Int)] = []
         if fused {
-            if singleRow {
+            if let depCtx, singleRow {
+                let row = rows[0]
+                let length = max(1, row.decodeTableLength)
+                let firstLP = depCtx.minQueryStart / pageSize
+                let lastLP = (depCtx.maxQueryEnd - 1) / pageSize
+                for lp in firstLP ... lastLP {
+                    guard (lp % length) < row.table.count else {
+                        pool.writeValidation.refuse(
+                            "dependent window slot missing from page table",
+                            expected: dtype, layerIndex: layerIndex)
+                        return nil
+                    }
+                }
+            } else if singleRow {
                 let row = rows[0]
                 let start = starts[0]
                 guard row.prepareFusedDecodeWrites(count: l), !pool.writeValidation.isFaulted else {
@@ -2531,6 +2608,12 @@ extension PagedLayerCache {
                 writeFence: group.writeFence, writesTokens: fused)
         }
 
+        if depCtx != nil && (gatheredWrite || !fused) {
+            pool.writeValidation.refuse(
+                "dependent target window requires direct fused-write paged storage",
+                expected: dtype, layerIndex: layerIndex)
+            return nil
+        }
         let result = kernel(pages, gatheredWrite)
         group.writeFence = result.writeFence
         if gatheredWrite || !fused {
@@ -2567,7 +2650,9 @@ extension PagedLayerCache {
             }
         }
         retainedPrefillKV = []
-        advancePositionOffsets(by: l)
+        if depCtx == nil {
+            advancePositionOffsets(by: l)
+        }
         recordGroupWriteFence()
         return result.output
     }

@@ -235,7 +235,8 @@ extension EngineLoopV2 {
                 return .none
             }
             let extK = Self.mtpLookupExtendK
-            if extK > depth,
+            if !mtpAdoptingDependentTarget,
+                extK > depth,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
                 mtpPlanSingleStorageEligible?.id == rec.id,

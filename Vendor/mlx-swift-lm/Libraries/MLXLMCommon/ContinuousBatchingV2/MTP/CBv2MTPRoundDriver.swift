@@ -75,6 +75,89 @@ struct CBv2MTPCarry {
     let kvOffset: Int
 }
 
+/// Device-resident carrier for a 1-step dependent successor target window whose
+/// starting position (`qstart = S + 1 + accepted`) is resolved on GPU from the
+/// predecessor's acceptance packet before host readback.
+public enum CBv2MTPDependentTargetContext {
+    public struct Value: @unchecked Sendable {
+        /// `[1]` int32 device scalar: exact starting KV position `S + 1 + accepted`.
+        public let deviceQueryStart: MLXArray
+        /// `[1, 3]` int32 device vector: `[qstart, qstart + 1, qstart + 2]`.
+        public let devicePositions: MLXArray
+        /// Minimum possible start position (`S + 1`, when `accepted == 0`).
+        public let minQueryStart: Int
+        /// Maximum exclusive end position (`S + 6`, when `accepted == 2`, width 3).
+        public let maxQueryEnd: Int
+
+        public init(
+            deviceQueryStart: MLXArray, devicePositions: MLXArray,
+            minQueryStart: Int, maxQueryEnd: Int
+        ) {
+            self.deviceQueryStart = deviceQueryStart
+            self.devicePositions = devicePositions
+            self.minQueryStart = minQueryStart
+            self.maxQueryEnd = maxQueryEnd
+        }
+    }
+
+    @TaskLocal public static var current: Value? = nil
+}
+
+/// Read-only preview of a post-verify speculated draft already queued on GPU,
+/// without consuming the speculation or advancing assistant KV cursors.
+public struct CBv2MTPDependentDraftPreview {
+    public let draftIDs: MLXArray
+    public let rowLimit: MLXArray?
+    public let siblingFlag: MLXArray?
+    public let sibAware: Bool
+    public let evalTargets: [MLXArray]
+
+    public init(
+        draftIDs: MLXArray, rowLimit: MLXArray?, siblingFlag: MLXArray?,
+        sibAware: Bool, evalTargets: [MLXArray]
+    ) {
+        self.draftIDs = draftIDs
+        self.rowLimit = rowLimit
+        self.siblingFlag = siblingFlag
+        self.sibAware = sibAware
+        self.evalTargets = evalTargets
+    }
+}
+
+/// Drafter opt-in read-only preview of an already-queued post-verify speculated draft.
+public protocol CBv2MTPDependentTargetSpecPreviewing {
+    func previewSpeculatedDraft(
+        requestState: any CBv2MTPRequestState, verifyDepth: Int, blockDepth: Int,
+        requiresSiblingAware: Bool
+    ) -> CBv2MTPDependentDraftPreview?
+}
+
+/// One device-dependent successor target verify window queued behind an
+/// in-flight single-stream depth-2 verify round before host acceptance readback.
+struct CBv2MTPDependentTargetSuccessor {
+    let requestID: CBv2RequestID
+    let prevStart: Int
+    let maxWrittenEnd: Int
+    let k: Int
+    let draftIDs: MLXArray
+    let acceptancePacket: MLXArray
+    let lastHidden: MLXArray
+    let recurrentEvaluation: CBv2RecurrentStateEvaluation
+    let hasSiblingFlag: Bool
+    let performedDeviceSiblingPromotion: Bool
+    let storageRows: [CBv2SequenceKV]
+    let fenceTargets: [MLXArray]
+}
+
+/// Hand-off payload from `finalizeMTPRound` to `engineStep` in the same engine
+/// tick when a queued dependent target window is adopted for the next step.
+struct CBv2MTPAdoptedDependentTarget {
+    let successor: CBv2MTPDependentTargetSuccessor
+    let requestID: CBv2RequestID
+    let startOffset: Int
+    let suppressNextDependentAfterLookupHit: Bool
+}
+
 /// Next round's `draftBlock` launched at the top of `finalizeMTPRound`.
 struct CBv2MTPPrelaunchedDraft {
     static let enabled: Bool = {
@@ -221,6 +304,12 @@ final class CBv2MTPRoundInFlight {
     /// Cancellation-owned assistant states released only after the target KV
     /// and recurrent deferred-release fence has retired.
     var deferredAssistantReleases: [any CBv2MTPRequestState] = []
+    /// Optional 1-step device-dependent successor target window submitted behind
+    /// this round's verify before host acceptance readback (`DARKBLOOM_INKLING2_DEP_WINDOW`).
+    var dependentSuccessor: CBv2MTPDependentTargetSuccessor? = nil
+    /// True when the dependent successor's device preamble already promoted
+    /// sibling branch 2 (`S + 2 -> S + 1`) in KV storage before writing round `t+1`.
+    var devicePromotedSiblingBranch2 = false
 
     init(
         verify: Verify?,

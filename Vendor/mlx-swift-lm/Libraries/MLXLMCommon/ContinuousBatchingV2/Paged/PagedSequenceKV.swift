@@ -33,6 +33,7 @@
 
 import Foundation
 import MLX
+import MLXFast
 
 public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv2Qwen4IndexerRow {
     let pool: PagedKVPool
@@ -558,6 +559,326 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         let logical = position / s
         let page = ringPages.map { table[logical % $0] } ?? table[logical]
         return page * Int32(s) + Int32(position % s)
+    }
+
+    // MARK: - Device-Dependent Successor Target Window
+
+    private static let condSibPromoteSegSameKernel = MLXFast.metalKernel(
+        name: "cbv2_cond_sib_promote_seg_same",
+        inputNames: ["sibBranch2", "storage", "pairs", "previous"],
+        outputNames: ["fence"],
+        source: """
+            const uint d4 = thread_position_in_grid.x;
+            const uint h = thread_position_in_grid.y;
+            const uint r = thread_position_in_grid.z;
+            if (d4 == 0u && h == 0u && r == 0u) {
+                fence[0] = previous[0] + 1;
+            }
+            if (sibBranch2[0] == 0) return;
+            const uint numRows = uint(pairs_shape[0]);
+            const uint H = uint(storage_shape[2]);
+            const uint S = uint(storage_shape[3]);
+            const uint D = uint(storage_shape[4]);
+            const uint d0 = d4 * 4u;
+            if (r >= numRows || h >= H || d0 + 4u > D) return;
+            const size_t vbase = size_t(storage_shape[1]) * size_t(H) * size_t(S) * size_t(D);
+            const int sp = pairs[r * 4u + 0u];
+            const int ss = pairs[r * 4u + 1u];
+            const int dp = pairs[r * 4u + 2u];
+            const int ds = pairs[r * 4u + 3u];
+            if (sp <= 0 || dp <= 0) return;
+            const size_t src = (((size_t(sp) * size_t(H) + size_t(h)) * size_t(S) + size_t(ss)) * size_t(D)) + size_t(d0);
+            const size_t dst = (((size_t(dp) * size_t(H) + size_t(h)) * size_t(S) + size_t(ds)) * size_t(D)) + size_t(d0);
+            device T* buf = storage;
+            *reinterpret_cast<device vec<T, 4>*>(buf + dst) = *reinterpret_cast<const device vec<T, 4>*>(buf + src);
+            *reinterpret_cast<device vec<T, 4>*>(buf + vbase + dst) = *reinterpret_cast<const device vec<T, 4>*>(buf + vbase + src);
+            """,
+        ensureRowContiguous: true,
+        mutableInputs: ["storage"])
+
+    private static let condSibPromoteSegCrossKernel = MLXFast.metalKernel(
+        name: "cbv2_cond_sib_promote_seg_cross",
+        inputNames: ["sibBranch2", "srcStorage", "dstStorage", "pairs", "previous"],
+        outputNames: ["fence"],
+        source: """
+            const uint d4 = thread_position_in_grid.x;
+            const uint h = thread_position_in_grid.y;
+            const uint r = thread_position_in_grid.z;
+            if (d4 == 0u && h == 0u && r == 0u) {
+                fence[0] = previous[0] + 1;
+            }
+            if (sibBranch2[0] == 0) return;
+            const uint numRows = uint(pairs_shape[0]);
+            const uint H = uint(dstStorage_shape[2]);
+            const uint S = uint(dstStorage_shape[3]);
+            const uint D = uint(dstStorage_shape[4]);
+            const uint d0 = d4 * 4u;
+            if (r >= numRows || h >= H || d0 + 4u > D) return;
+            const size_t srcVbase = size_t(srcStorage_shape[1]) * size_t(H) * size_t(S) * size_t(D);
+            const size_t dstVbase = size_t(dstStorage_shape[1]) * size_t(H) * size_t(S) * size_t(D);
+            const int sp = pairs[r * 4u + 0u];
+            const int ss = pairs[r * 4u + 1u];
+            const int dp = pairs[r * 4u + 2u];
+            const int ds = pairs[r * 4u + 3u];
+            if (sp <= 0 || dp <= 0) return;
+            const size_t src = (((size_t(sp) * size_t(H) + size_t(h)) * size_t(S) + size_t(ss)) * size_t(D)) + size_t(d0);
+            const size_t dst = (((size_t(dp) * size_t(H) + size_t(h)) * size_t(S) + size_t(ds)) * size_t(D)) + size_t(d0);
+            const device T* sbuf = srcStorage;
+            device T* dbuf = dstStorage;
+            *reinterpret_cast<device vec<T, 4>*>(dbuf + dst) = *reinterpret_cast<const device vec<T, 4>*>(sbuf + src);
+            *reinterpret_cast<device vec<T, 4>*>(dbuf + dstVbase + dst) = *reinterpret_cast<const device vec<T, 4>*>(sbuf + srcVbase + src);
+            """,
+        ensureRowContiguous: true,
+        mutableInputs: ["dstStorage"])
+
+    private static let condSibPromoteSlabKernel = MLXFast.metalKernel(
+        name: "cbv2_cond_sib_promote_slab",
+        inputNames: ["sibBranch2", "kSlab", "vSlab", "pairs", "previous"],
+        outputNames: ["fence"],
+        source: """
+            const uint d4 = thread_position_in_grid.x;
+            const uint h = thread_position_in_grid.y;
+            const uint r = thread_position_in_grid.z;
+            if (d4 == 0u && h == 0u && r == 0u) {
+                fence[0] = previous[0] + 1;
+            }
+            if (sibBranch2[0] == 0) return;
+            const uint numRows = uint(pairs_shape[0]);
+            const uint H = uint(kSlab_shape[1]);
+            const uint S = uint(kSlab_shape[2]);
+            const uint D = uint(kSlab_shape[3]);
+            const uint d0 = d4 * 4u;
+            if (r >= numRows || h >= H || d0 + 4u > D) return;
+            const int sp = pairs[r * 4u + 0u];
+            const int ss = pairs[r * 4u + 1u];
+            const int dp = pairs[r * 4u + 2u];
+            const int ds = pairs[r * 4u + 3u];
+            if (sp <= 0 || dp <= 0) return;
+            const size_t src = (((size_t(sp) * size_t(H) + size_t(h)) * size_t(S) + size_t(ss)) * size_t(D)) + size_t(d0);
+            const size_t dst = (((size_t(dp) * size_t(H) + size_t(h)) * size_t(S) + size_t(ds)) * size_t(D)) + size_t(d0);
+            device T* kb = kSlab;
+            device T* vb = vSlab;
+            *reinterpret_cast<device vec<T, 4>*>(kb + dst) = *reinterpret_cast<const device vec<T, 4>*>(kb + src);
+            *reinterpret_cast<device vec<T, 4>*>(vb + dst) = *reinterpret_cast<const device vec<T, 4>*>(vb + src);
+            """,
+        ensureRowContiguous: true,
+        mutableInputs: ["kSlab", "vSlab"])
+
+    /// Read-only safety check: whether this row can host a 1-step dependent
+    /// successor target window writing within `[prevStart + 1, maxEnd)` while
+    /// round `t` (`[prevStart, prevStart + 3)`) is still in flight.
+    package func canSupportDependentWindow(prevStart: Int, maxEnd: Int) -> Bool {
+        let s = pool.config.pageSize
+        guard !released, !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            groupKey.quantization == nil, !groupKey.isAsymmetric,
+            groupKey.headDim == groupKey.valueHeadDim, groupKey.headDim % 4 == 0,
+            immutableCopyScratch == nil,
+            speculativeBase == prevStart, absoluteOffset == prevStart + 3,
+            prevStart >= frozenHighWater, prevStart >= baseOffset,
+            maxEnd > prevStart + 3, maxEnd <= maxLength,
+            maxEnd - prevStart <= speculativeHeadroom
+        else { return false }
+        let lastLP = (maxEnd - 1) / s
+        if let ring = ringPages, let window = windowSize {
+            let ringTokens = ring * s
+            guard 3 + window - 1 <= ringTokens || maxEnd <= ringTokens else { return false }
+            let neededPages = min(lastLP + 1, ring)
+            guard neededPages <= reservedPages else { return false }
+            // Ensure writing up to `maxEnd - 1` cannot evict any position still
+            // attendable by round `t` (at `prevStart`) or round `t+1`.
+            let oldestAtPrev = max(baseOffset, prevStart - window + 1)
+            guard maxEnd - ringTokens <= oldestAtPrev else { return false }
+        } else {
+            guard lastLP < reservedPages else { return false }
+        }
+        return true
+    }
+
+    /// Pre-allocate any missing logical pages for `[prevStart + 1, maxEnd)`
+    /// without advancing `absoluteOffset` or altering `speculativeBase`.
+    @discardableResult
+    package func ensureDependentWindowPages(prevStart: Int, maxEnd: Int) -> Bool {
+        guard canSupportDependentWindow(prevStart: prevStart, maxEnd: maxEnd) else { return false }
+        let s = pool.config.pageSize
+        let firstLP = (prevStart + 1) / s
+        let lastLP = (maxEnd - 1) / s
+        for lp in firstLP ... lastLP {
+            _ = ensurePage(logicalPage: lp)
+        }
+        return true
+    }
+
+    /// Atomically commit round `t` at `confirmedBase` (`S + confirmed`) and
+    /// hand the speculative transaction to the already-running round `t+1`
+    /// covering `[confirmedBase, confirmedBase + windowWidth)`.
+    package func adoptDependentSpeculativeWindow(confirmedBase: Int, windowWidth: Int) {
+        precondition(
+            !released && speculativeBase != nil && confirmedBase >= speculativeBase!
+                && confirmedBase <= absoluteOffset,
+            "[PagedSequenceKV] invalid dependent adoption base \(confirmedBase) vs [\(String(describing: speculativeBase)), \(absoluteOffset)]")
+        let newEnd = confirmedBase + windowWidth
+        precondition(newEnd <= maxLength, "[PagedSequenceKV] dependent adoption past maxLength")
+        // Drain frees deferred before round `t` (never pages newly freed below).
+        pool.drainDeferredFrees()
+        speculativeBase = confirmedBase
+        absoluteOffset = newEnd
+        writtenHighWater = max(writtenHighWater, newEnd)
+        if ringPages == nil {
+            let keepPages = (absoluteOffset + pool.config.pageSize - 1) / pool.config.pageSize
+            if keepPages < table.count {
+                pool.deferFreePages(group: groupKey, pages: table[keepPages...].reversed())
+                table.removeSubrange(keepPages...)
+                tableVersion += 1
+            }
+        }
+    }
+
+    /// Clean up any extra pages pre-allocated for a discarded dependent window
+    /// AFTER GPU work for the dependent window has been fenced.
+    package func finalizeDiscardedDependentPages(maxWrittenEnd: Int) {
+        guard !released else { return }
+        writtenHighWater = max(writtenHighWater, maxWrittenEnd)
+        if ringPages == nil {
+            let keepPages = (absoluteOffset + pool.config.pageSize - 1) / pool.config.pageSize
+            if keepPages < table.count {
+                if speculativeBase == nil {
+                    pool.freePages(group: groupKey, pages: table[keepPages...].reversed())
+                } else {
+                    pool.deferFreePages(group: groupKey, pages: table[keepPages...].reversed())
+                }
+                table.removeSubrange(keepPages...)
+                tableVersion += 1
+            }
+        }
+    }
+
+    /// Device-conditional sibling branch-2 promotion (`S + 2 -> S + 1`) chained
+    /// onto each group's `writeFence` BEFORE a dependent successor reads or
+    /// overwrites slot `S + 2`. Returns updated fence array(s), or `nil` if any
+    /// row is ineligible.
+    package static func promoteSiblingBranch2DeviceConditional(
+        rows: [any CBv2SequenceKV], sibBranch2: MLXArray
+    ) -> [MLXArray]? {
+        guard sibBranch2.ndim == 1, sibBranch2.size == 1, sibBranch2.dtype == .int32 else {
+            return nil
+        }
+        var groups: [ObjectIdentifier: (pool: PagedKVPool, key: PagedKVGroupKey, rows: [PagedSequenceKV])] = [:]
+        var order: [ObjectIdentifier] = []
+        for row in rows {
+            guard let paged = row as? PagedSequenceKV,
+                !paged.released, !paged.pool.usesStepOwnedAttention,
+                paged.groupKey.quantization == nil, !paged.groupKey.isAsymmetric,
+                paged.groupKey.headDim == paged.groupKey.valueHeadDim,
+                paged.groupKey.headDim % 4 == 0,
+                paged.absoluteOffset >= 2
+            else { return nil }
+            let g = paged.pool.group(paged.groupKey)
+            let gid = ObjectIdentifier(g)
+            if groups[gid] == nil {
+                groups[gid] = (paged.pool, paged.groupKey, [])
+                order.append(gid)
+            }
+            groups[gid]!.rows.append(paged)
+        }
+        var fences: [MLXArray] = []
+        fences.reserveCapacity(order.count)
+        for gid in order {
+            let batch = groups[gid]!
+            let g = batch.pool.group(batch.key)
+            let s = batch.pool.config.pageSize
+            let h = batch.key.kvHeads
+            let d = batch.key.headDim
+            let d4 = d / 4
+            let tx = min(d4, 32)
+            let ty = min(h, max(1, 256 / tx))
+            if let layout = g.segmentLayout {
+                var sameBySeg: [Int: [Int32]] = [:]
+                var sameOrder: [Int] = []
+                struct SegPairKey: Hashable { let srcSeg: Int; let dstSeg: Int }
+                var crossByPair: [SegPairKey: [Int32]] = [:]
+                var crossOrder: [SegPairKey] = []
+                for row in batch.rows {
+                    let srcPos = row.absoluteOffset - 1
+                    let dstPos = row.absoluteOffset - 2
+                    let srcLP = srcPos / s
+                    let dstLP = dstPos / s
+                    let srcPage = row.ringPages.map { row.table[srcLP % $0] } ?? row.table[srcLP]
+                    let dstPage = row.ringPages.map { row.table[dstLP % $0] } ?? row.table[dstLP]
+                    let sSeg = layout.segmentIndex(page: srcPage)
+                    let dSeg = layout.segmentIndex(page: dstPage)
+                    let sLocal = Int32(layout.localPage(srcPage))
+                    let dLocal = Int32(layout.localPage(dstPage))
+                    let sSlot = Int32(srcPos % s)
+                    let dSlot = Int32(dstPos % s)
+                    guard g.segments[sSeg] != nil, g.segments[dSeg] != nil else { return nil }
+                    if sSeg == dSeg {
+                        if sameBySeg[sSeg] == nil { sameOrder.append(sSeg) }
+                        sameBySeg[sSeg, default: []].append(contentsOf: [sLocal, sSlot, dLocal, dSlot])
+                    } else {
+                        let pk = SegPairKey(srcSeg: sSeg, dstSeg: dSeg)
+                        if crossByPair[pk] == nil { crossOrder.append(pk) }
+                        crossByPair[pk, default: []].append(contentsOf: [sLocal, sSlot, dLocal, dSlot])
+                    }
+                }
+                for segId in sameOrder {
+                    guard let seg = g.segments[segId], let flat = sameBySeg[segId] else { return nil }
+                    let nRows = flat.count / 4
+                    let pairsArr = MLXArray(flat, [nRows, 4])
+                    let nextFence = Self.condSibPromoteSegSameKernel(
+                        [sibBranch2, seg.storage, pairsArr, g.writeFence],
+                        template: [("T", g.dtype)],
+                        grid: (d4, h, nRows), threadGroup: (tx, ty, 1),
+                        outputShapes: [[1]], outputDTypes: [.int32])[0]
+                    g.writeFence = nextFence
+                }
+                for pk in crossOrder {
+                    guard let sSeg = g.segments[pk.srcSeg], let dSeg = g.segments[pk.dstSeg],
+                        let flat = crossByPair[pk]
+                    else { return nil }
+                    let nRows = flat.count / 4
+                    let pairsArr = MLXArray(flat, [nRows, 4])
+                    let nextFence = Self.condSibPromoteSegCrossKernel(
+                        [sibBranch2, sSeg.storage, dSeg.storage, pairsArr, g.writeFence],
+                        template: [("T", g.dtype)],
+                        grid: (d4, h, nRows), threadGroup: (tx, ty, 1),
+                        outputShapes: [[1]], outputDTypes: [.int32])[0]
+                    g.writeFence = nextFence
+                }
+            } else {
+                var flat: [Int32] = []
+                flat.reserveCapacity(batch.rows.count * 4)
+                for row in batch.rows {
+                    let srcPos = row.absoluteOffset - 1
+                    let dstPos = row.absoluteOffset - 2
+                    let srcLP = srcPos / s
+                    let dstLP = dstPos / s
+                    let srcPage = row.ringPages.map { row.table[srcLP % $0] } ?? row.table[srcLP]
+                    let dstPage = row.ringPages.map { row.table[dstLP % $0] } ?? row.table[dstLP]
+                    flat.append(contentsOf: [srcPage, Int32(srcPos % s), dstPage, Int32(dstPos % s)])
+                }
+                let nRows = batch.rows.count
+                let pairsArr = MLXArray(flat, [nRows, 4])
+                let nextFence = Self.condSibPromoteSlabKernel(
+                    [sibBranch2, g.kSlab, g.vSlab, pairsArr, g.writeFence],
+                    template: [("T", g.dtype)],
+                    grid: (d4, h, nRows), threadGroup: (tx, ty, 1),
+                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+                g.writeFence = nextFence
+            }
+            fences.append(g.writeFence)
+        }
+        return fences
+    }
+
+    /// Pre-warm the conditional sibling-promotion Metal pipeline with a no-op
+    /// (`sibBranch2 == [0]`) launch so timed decode pays zero cold JIT.
+    package static func prewarmConditionalSiblingPromotion(rows: [any CBv2SequenceKV]) {
+        let zero = MLXArray([Int32(0)])
+        if let fences = promoteSiblingBranch2DeviceConditional(rows: rows, sibBranch2: zero),
+            !fences.isEmpty
+        {
+            eval(fences)
+        }
     }
 
     // MARK: - Writes

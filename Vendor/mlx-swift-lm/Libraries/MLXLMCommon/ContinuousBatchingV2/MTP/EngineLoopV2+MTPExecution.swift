@@ -71,6 +71,62 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
         out[i] = int(i) + 1 >= limit ? -2 : drafts[i];
         """)
 
+/// Resolves round `t`'s acceptance packet on device (zero host readback) into
+/// round `t+1`'s target verify tokens `[seed, d0, d1]`, starting KV position
+/// `qstart = S + 1 + accepted`, positions `[qstart, qstart+1, qstart+2]`,
+/// captured recurrent row index `keepIdx` (`0..2`), and `sibBranch2` flag (`0/1`).
+private let cbv2MTPDepResolveKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_dep_resolve",
+    inputNames: ["packet", "draftsNext", "params"],
+    outputNames: ["tokensNext", "qstartNext", "positionsNext", "keepIdx", "sibBranch2"],
+    source: """
+        const uint tid = thread_position_in_grid.x;
+        if (tid == 0u) {
+            const int base_pos = params[0];
+            const bool has_sib = (params[1] != 0) && (packet_shape[0] > 5);
+            const int d0 = packet[0];
+            const int d1 = packet[1];
+            const int t0 = packet[2];
+            const int t1 = packet[3];
+            const int t2 = packet[4];
+            const bool is_sib = has_sib && (packet[5] != 0);
+            int acc = 0;
+            int col = 0;
+            int sb2 = 0;
+            if (is_sib) {
+                if (t0 == d0) {
+                    acc = 1;
+                    col = 1;
+                } else if (t0 == d1) {
+                    acc = 1;
+                    col = 2;
+                    sb2 = 1;
+                }
+            } else {
+                if (t0 == d0) {
+                    acc = 1;
+                    col = 1;
+                    if (t1 == d1) {
+                        acc = 2;
+                        col = 2;
+                    }
+                }
+            }
+            const int raw_seed = (col == 0) ? t0 : ((col == 1) ? t1 : t2);
+            const int safe_seed = raw_seed > 0 ? raw_seed : 0;
+            const int qs = base_pos + 1 + acc;
+            tokensNext[0] = safe_seed;
+            tokensNext[1] = draftsNext[0];
+            tokensNext[2] = draftsNext[1];
+            qstartNext[0] = qs;
+            positionsNext[0] = qs;
+            positionsNext[1] = qs + 1;
+            positionsNext[2] = qs + 2;
+            keepIdx[0] = col;
+            sibBranch2[0] = sb2;
+        }
+        """)
+
 private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
     guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_SKIP_DOUBLE_SUBMIT"]
     else { return true }
@@ -771,6 +827,14 @@ extension EngineLoopV2 {
                     is any CBv2HistoricalMTPPrefixCheckpointCoding
                 ? rec.request.promptTokens : nil)
     }
+
+    /// `DARKBLOOM_INKLING2_DEP_WINDOW=0` disables 1-step device-dependent successor target
+    /// windows behind in-flight single-stream depth-2 verify rounds (default ON).
+    static let mtpDependentWindowEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEP_WINDOW"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
 
     /// `DARKBLOOM_INKLING2_PROMPT_LOOKUP=0` disables n-gram prompt-lookup drafting (default on).
     static let mtpPromptLookupEnabled: Bool = {
@@ -1595,6 +1659,15 @@ extension EngineLoopV2 {
                         grid: (sibTot, 1, 1), threadGroup: (min(sibTot, 256), 1, 1),
                         outputShapes: [[sibTot]], outputDTypes: [.int32])[0]
                     targets.append(contentsOf: [pkt, rlPkt, sibPkt, sibZero.asType(.float32)])
+                    if Self.mtpDependentWindowEnabled, depth == 2 {
+                        let depPrm = MLXArray([Int32(0), Int32(1)], [2])
+                        let depOut = cbv2MTPDepResolveKernel(
+                            [sibPkt, d0, depPrm],
+                            grid: (32, 1, 1), threadGroup: (32, 1, 1),
+                            outputShapes: [[1, 3], [1], [1, 3], [1], [1]],
+                            outputDTypes: [.int32, .int32, .int32, .int32, .int32])
+                        targets.append(contentsOf: depOut)
+                    }
                     warmedPacketKernel = true
                 }
                 if let limits = (model as? any CBv2DecodeCommandBufferLimitsProviding)?
@@ -1603,6 +1676,9 @@ extension EngineLoopV2 {
                     GPU.withCommandBufferLimits(limits) { eval(targets) }
                 } else {
                     eval(targets)
+                }
+                if Self.mtpDependentWindowEnabled, depth == 2, pass == 0 {
+                    PagedSequenceKV.prewarmConditionalSiblingPromotion(rows: storageRows)
                 }
                 try? ev.rollback()
                 if pass == 0 {
@@ -1647,6 +1723,480 @@ extension EngineLoopV2 {
             backend.release(seqState)
         }
         Memory.clearCache()
+    }
+
+    // MARK: - 1-Step Device-Dependent Successor Target Window
+
+    /// Launch one device-dependent depth-2 target verify window directly behind
+    /// an in-flight single-stream verify round + its already-queued DSpark draft,
+    /// eliminating host acceptance readback & 48-layer graph-build idle bubbles.
+    func mtpLaunchDependentTargetIfEligible(
+        after verify: CBv2MTPRoundInFlight.Verify,
+        step: CBv2InFlightStep,
+        driver mtp: CBv2MTPRoundDriver,
+        suppressAfterLookupHit: Bool = false
+    ) {
+        guard Self.mtpDependentWindowEnabled,
+            !suppressAfterLookupHit,
+            nativeShutdownState == nil,
+            !isDrainingForTesting,
+            quantizedStoragePool == nil,
+            logitDiagnostic == nil,
+            attentionMetadata == nil,
+            attentionPacket == nil,
+            hybridPrefixCache == nil,
+            completeCheckpointCapture == nil,
+            scheduler.runningCount == 1,
+            scheduler.waitingCount == 0,
+            step.sampledRows.isEmpty,
+            step.deferredReleases.isEmpty,
+            step.logitDiagnostics.isEmpty,
+            step.historicalCheckpoints.isEmpty,
+            step.nativePagedMTPWork == nil,
+            step.pagedAttentionWork == nil,
+            let round = step.mtpRound,
+            round.dependentSuccessor == nil,
+            round.committedObservationRows.isEmpty,
+            round.seedHidden == nil,
+            round.prefillCarries.isEmpty,
+            verify.k == 2,
+            verify.rows.count == 1,
+            !verify.skippedDrafter,
+            !verify.hasAcceptMask,
+            verify.shortlistIDs == nil,
+            verify.constraintLogits == nil,
+            verify.logprobs == nil,
+            verify.diagnostics.isEmpty,
+            verify.policyTopTwoValues == nil,
+            mtp.config.fixedDraftTokens == 2,
+            mtp.config.acceptance == .exact,
+            !mtp.usesMarginalPolicy,
+            !mtp.usesFastAdaptiveDepth,
+            mtp.speculativeRoundsSuppression == nil,
+            mtp.planDepthLimitForTesting == nil,
+            (mtp.config.verificationMode == .rectangular
+                || mtp.config.verificationMode == .rectangularExact
+                || (mtp.config.verificationMode == .automatic
+                    && 3 <= mtp.config.maxAutomaticRectangularTokens)),
+            3 <= scheduler.config.maxBatchedTokensPerStep
+        else { return }
+
+        let metadata = verify.rows[0]
+        let id = metadata.id
+        guard !step.discard.contains(id),
+            let rec = scheduler.record(for: id),
+            !rec.isPaused, !rec.cancelRequested,
+            metadata.freeSpan == nil,
+            rec.request.tokenConstraint == nil,
+            rec.request.stopStrings.isEmpty,
+            rec.request.sampling.topLogprobs == 0,
+            rec.request.positionState == nil,
+            rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            !CBv2MTPVerifyPenalties.appliesAny(rec.request.sampling),
+            rec.request.sampling.logitBias.isEmpty,
+            !(mtp.config.maxDraftPromptTokens.map {
+                $0 > 0 && rec.request.promptTokens.count > $0
+            } ?? false)
+        else { return }
+
+        // Require enough remaining token budget for BOTH round `t` (up to 3)
+        // and round `t+1` (depth 2 needs >= 3 remaining after round `t`).
+        let remainingBeforePrev = rec.request.maxTokens - rec.generatedTokenCount
+        guard remainingBeforePrev >= 6 else { return }
+
+        guard CBv2CertifiedTokenRequest.enabled,
+            let certifying = model as? any CBv2CertifiedTokenModel,
+            certifying.cbv2SupportsCertifiedTokens,
+            let recurrentModel = mtp.model as? any CBv2RecurrentMTPSteppableModel,
+            recurrentModel.recurrentStateSpec != nil,
+            recurrentModel.supportsCapturedVerifyWindow,
+            let recurrentState = recurrentStates[id],
+            let assistantState = metadata.assistantState,
+            let previewer = mtp.drafter as? any CBv2MTPDependentTargetSpecPreviewing,
+            let preview = previewer.previewSpeculatedDraft(
+                requestState: assistantState, verifyDepth: 2, blockDepth: 2,
+                requiresSiblingAware: verify.hasSiblingFlag),
+            preview.draftIDs.ndim == 2, preview.draftIDs.dim(0) == 1,
+            preview.draftIDs.dim(1) == 2, preview.draftIDs.dtype == .int32,
+            let prevRange = step.computedRanges[id], prevRange.count == 3,
+            let kvState = kvStates[id]
+        else { return }
+
+        let prevStart = prevRange.lowerBound
+        let minStart = prevStart + 1
+        let maxEnd = prevStart + 6
+        let pagedRows = metadata.storageRows.compactMap { $0 as? PagedSequenceKV }
+        guard pagedRows.count == metadata.storageRows.count, !pagedRows.isEmpty else { return }
+        guard
+            capacity?.hasHeadroom(
+                additionalTokens: rec.capacityTokensForChunk(start: prevStart + 3, count: 3)
+            ) ?? true
+        else { return }
+
+        // Verify page capacity AND invariant partition geometry across all 3
+        // possible starts `S + 1`, `S + 2`, `S + 3` before touching any row.
+        for row in pagedRows {
+            guard row.canSupportDependentWindow(prevStart: prevStart, maxEnd: maxEnd) else {
+                return
+            }
+            let win = row.windowSize ?? 0
+            @inline(__always)
+            func partCount(_ qs: Int) -> Int {
+                let lo = win > 0 ? max(row.baseOffset, qs - win + 1) : row.baseOffset
+                return (qs + 2) / 128 - lo / 128 + 1
+            }
+            let p0 = partCount(prevStart + 1)
+            guard p0 > 0, partCount(prevStart + 2) == p0, partCount(prevStart + 3) == p0 else {
+                return
+            }
+        }
+
+        // Pre-allocate any page needed for `[S + 1, S + 6)` (atomically trimmed
+        // on abort before any GPU kernel is submitted).
+        func trimAllocatedPagesOnAbort() {
+            for row in pagedRows {
+                row.finalizeDiscardedDependentPages(maxWrittenEnd: row.writtenHighWater)
+            }
+        }
+        for row in pagedRows {
+            guard row.ensureDependentWindowPages(prevStart: prevStart, maxEnd: maxEnd) else {
+                trimAllocatedPagesOnAbort()
+                return
+            }
+        }
+
+        let caches = eagerCaches(rowStates: [kvState])
+        var pagedCaches: [PagedLayerCache] = []
+        pagedCaches.reserveCapacity(caches.count)
+        for cache in caches {
+            guard let pc = cache as? PagedLayerCache,
+                pc.canRunDependentModelAttention(minStart: minStart, maxEnd: maxEnd, queries: 3)
+            else {
+                trimAllocatedPagesOnAbort()
+                return
+            }
+            pagedCaches.append(pc)
+        }
+        guard pagedCaches.count == caches.count else {
+            trimAllocatedPagesOnAbort()
+            return
+        }
+
+        // Step 1: Resolve round `t`'s acceptance packet on device (0 host syncs).
+        let resolveParams = MLXArray([Int32(prevStart), Int32(verify.hasSiblingFlag ? 1 : 0)], [2])
+        let resolved = cbv2MTPDepResolveKernel(
+            [verify.acceptancePacket, preview.draftIDs, resolveParams],
+            grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[1, 3], [1], [1, 3], [1], [1]],
+            outputDTypes: [.int32, .int32, .int32, .int32, .int32])
+        let tokensNext = resolved[0]
+        let qstartNext = resolved[1]
+        let positionsNext = resolved[2]
+        let keepIdx = resolved[3]
+        let sibBranch2 = resolved[4]
+
+        // Step 2: If round `t` may have been a sibling root fork, promote KV slot
+        // `S + 2 -> S + 1` conditionally on device BEFORE round `t+1` reads/writes.
+        var promoFences: [MLXArray] = []
+        let performedDeviceSiblingPromotion: Bool
+        if verify.hasSiblingFlag {
+            guard
+                let fences = PagedSequenceKV.promoteSiblingBranch2DeviceConditional(
+                    rows: metadata.storageRows, sibBranch2: sibBranch2)
+            else {
+                trimAllocatedPagesOnAbort()
+                return
+            }
+            promoFences = fences
+            performedDeviceSiblingPromotion = true
+        } else {
+            performedDeviceSiblingPromotion = false
+        }
+
+        // Step 3: Bind device-selected recurrent state over round `t`'s captured stack.
+        let depEval: CBv2RecurrentStateEvaluation
+        do {
+            depEval = try recurrentState.bindDeviceSelected(index: keepIdx)
+        } catch {
+            trimAllocatedPagesOnAbort()
+            return
+        }
+
+        for cache in pagedCaches {
+            cache.mtpSerializesRectangularAttention = true
+            cache.mtpBatchesRectangularAttention = mtp.drafter.prefersBatchedRectangularAttention
+        }
+        defer {
+            for cache in pagedCaches {
+                cache.mtpSerializesRectangularAttention = false
+                cache.mtpBatchesRectangularAttention = false
+            }
+        }
+
+        let certified = CBv2CertifiedTokenRequest(
+            vocabularySize: certifying.cbv2CertifiedVocabularySize,
+            greedy: [true, true, true], temperature: nil, noise: nil)
+        let depCtx = CBv2MTPDependentTargetContext.Value(
+            deviceQueryStart: qstartNext, devicePositions: positionsNext,
+            minQueryStart: minStart, maxQueryEnd: maxEnd)
+        let verifyDrafts = CBv2MTPVerificationDraftTokens.Value(preview.draftIDs.reshaped([2]))
+        let output: (logits: MLXArray, lastHidden: MLXArray)
+        do {
+            output = try CBv2MTPDependentTargetContext.$current.withValue(depCtx) {
+                try CBv2MTPSiblingVerifyFlag.$current.withValue(preview.siblingFlag.map { .init($0) }) {
+                    try CBv2MTPVerificationRowLimit.$current.withValue(preview.rowLimit.map { .init($0) }) {
+                        try CBv2MTPVerificationDraftTokens.$current.withValue(verifyDrafts) {
+                            try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                                try checkedModelForward(phase: .mtpVerification) {
+                                    recurrentModel.forwardWithHiddenCaptured(
+                                        tokens: tokensNext, caches: caches,
+                                        recurrentState: [depEval], positionIds: nil)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {
+            trimAllocatedPagesOnAbort()
+            return
+        }
+
+        guard depEval.isCaptured,
+            let targets = certified.tokens, let flags = certified.nonFinite,
+            targets.ndim == 1, targets.dtype == .int32,
+            flags.ndim == 1, flags.dtype == .int32,
+            !((backend as? PagedKVBackend)?.pool.writeValidation.isFaulted ?? false)
+        else {
+            trimAllocatedPagesOnAbort()
+            return
+        }
+
+        let depRecurrentArrays: [MLXArray]
+        do {
+            depRecurrentArrays = try depEval.evaluate()
+        } catch {
+            trimAllocatedPagesOnAbort()
+            return
+        }
+
+        // Step 4: Build round `t+1`'s acceptance packet (identical layout to `mtpBuildVerifyGraph`).
+        let nextHasSib = preview.siblingFlag != nil
+        let total = 2 + targets.dim(0) + (nextHasSib ? 1 : 0)
+        let nextPacket: MLXArray
+        if nextHasSib, let sibFlag = preview.siblingFlag {
+            let lim = preview.rowLimit ?? Self.mtpLookupRowLimit
+            nextPacket = cbv2MTPRowLimitedSiblingPacketKernel(
+                [preview.draftIDs, targets, flags, lim, sibFlag],
+                grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
+                outputShapes: [[total]], outputDTypes: [.int32])[0]
+        } else if let rowLimit = preview.rowLimit {
+            nextPacket = cbv2MTPRowLimitedPacketKernel(
+                [preview.draftIDs, targets, flags, rowLimit],
+                grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
+                outputShapes: [[total]], outputDTypes: [.int32])[0]
+        } else {
+            nextPacket = cbv2MTPAcceptancePacketKernel(
+                [preview.draftIDs, targets, flags],
+                grid: (total, 1, 1), threadGroup: (min(total, 256), 1, 1),
+                outputShapes: [[total]], outputDTypes: [.int32])[0]
+        }
+
+        let cacheState = eagerCacheInnerState(caches)
+        var evalTargets: [MLXArray] = [nextPacket, output.lastHidden]
+        evalTargets.reserveCapacity(2 + depRecurrentArrays.count + cacheState.count + promoFences.count + preview.evalTargets.count)
+        evalTargets.append(contentsOf: depRecurrentArrays)
+        evalTargets.append(contentsOf: cacheState)
+        evalTargets.append(contentsOf: promoFences)
+        evalTargets.append(contentsOf: preview.evalTargets)
+
+        do {
+            try withError { fault in
+                asyncEval(evalTargets)
+                try fault.check()
+            }
+        } catch {
+            try? depEval.rollback()
+            trimAllocatedPagesOnAbort()
+            return
+        }
+
+        let fenceTargets: [MLXArray] = [nextPacket, output.lastHidden] + cacheState + depRecurrentArrays
+        round.dependentSuccessor = CBv2MTPDependentTargetSuccessor(
+            requestID: id,
+            prevStart: prevStart,
+            maxWrittenEnd: maxEnd,
+            k: 2,
+            draftIDs: preview.draftIDs,
+            acceptancePacket: nextPacket,
+            lastHidden: output.lastHidden,
+            recurrentEvaluation: depEval,
+            hasSiblingFlag: nextHasSib,
+            performedDeviceSiblingPromotion: performedDeviceSiblingPromotion,
+            storageRows: metadata.storageRows,
+            fenceTargets: fenceTargets)
+    }
+
+    /// Fence and discard a queued dependent successor BEFORE round `t` rolls
+    /// back or releases KV / recurrent state.
+    func discardDependentSuccessor(
+        _ dep: CBv2MTPDependentTargetSuccessor, round: CBv2MTPRoundInFlight
+    ) {
+        round.dependentSuccessor = nil
+        round.devicePromotedSiblingBranch2 = dep.performedDeviceSiblingPromotion
+        if !dep.fenceTargets.isEmpty {
+            eval(dep.fenceTargets)
+            CBv2CoreInstrumentation.recordHostSync()
+        }
+        try? dep.recurrentEvaluation.rollback()
+        for sequence in dep.storageRows {
+            (sequence as? PagedSequenceKV)?.finalizeDiscardedDependentPages(
+                maxWrittenEnd: dep.maxWrittenEnd)
+        }
+    }
+
+    /// Fence and unwind an already-handed-off dependent successor when the
+    /// scheduler plan could not adopt it.
+    func discardAdoptedDependentTarget(_ adopted: CBv2MTPAdoptedDependentTarget) {
+        let dep = adopted.successor
+        if !dep.fenceTargets.isEmpty {
+            eval(dep.fenceTargets)
+            CBv2CoreInstrumentation.recordHostSync()
+        }
+        try? dep.recurrentEvaluation.rollback()
+        for sequence in dep.storageRows {
+            sequence.rollback(3)
+            sequence.commitSpeculativeWrite()
+            (sequence as? PagedSequenceKV)?.finalizeDiscardedDependentPages(
+                maxWrittenEnd: dep.maxWrittenEnd)
+        }
+        if let kvState = kvStates[adopted.requestID] {
+            for cache in eagerCaches(rowStates: [kvState]) {
+                (cache as? PagedLayerCache)?.setDependentAdoptedOffset(adopted.startOffset)
+            }
+        }
+    }
+
+    /// Adopt a previously launched 1-step dependent target window as the new
+    /// `inFlight` step with zero target graph construction after readback.
+    func adoptDependentMTPRound(
+        _ adopted: CBv2MTPAdoptedDependentTarget, stepNow: ContinuousClock.Instant
+    ) -> (step: CBv2InFlightStep, measurement: CBv2MTPStepMeasurement?)? {
+        let dep = adopted.successor
+        let id = adopted.requestID
+        guard scheduler.hasWork,
+            scheduler.runningCount == 1,
+            scheduler.waitingCount == 0,
+            !isDrainingForTesting,
+            let mtp,
+            let rec = scheduler.record(for: id),
+            !rec.isPaused, !rec.cancelRequested,
+            rec.numComputedTokens == adopted.startOffset,
+            mtp.hasValidCarry(for: rec),
+            let kvState = kvStates[id],
+            let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter,
+            let speculator = mtp.drafter as? any CBv2MTPPostVerifySpeculating
+        else {
+            discardAdoptedDependentTarget(adopted)
+            return nil
+        }
+
+        mtpAdoptingDependentTarget = true
+        beginMTPPlan()
+        let plan = scheduler.plan()
+        mtpAdoptingDependentTarget = false
+
+        guard plan.preemptions.isEmpty,
+            plan.assignments.count == 1,
+            plan.assignments[0].id == id,
+            plan.assignments[0].numTokens == 3,
+            rec.numComputedTokens == adopted.startOffset + 3,
+            mtp.roundMark(for: id) == 2
+        else {
+            scheduler.rollback(plan)
+            if !plan.preemptions.isEmpty {
+                handlePreemptions(plan.preemptions, now: stepNow)
+            }
+            discardAdoptedDependentTarget(adopted)
+            return nil
+        }
+
+        guard let carry = mtp.consumeCarry(for: id), carry.kvOffset == adopted.startOffset else {
+            scheduler.rollback(plan)
+            discardAdoptedDependentTarget(adopted)
+            return nil
+        }
+        guard let assistantState = mtp.takeAssistantState(for: id) else {
+            mtp.restoreConsumedCarry(carry, for: id)
+            scheduler.rollback(plan)
+            discardAdoptedDependentTarget(adopted)
+            return nil
+        }
+        guard speculator.hasConfirmedSpeculation(requestState: assistantState, depth: 2) else {
+            mtp.restoreAssistantState(assistantState, for: id)
+            mtp.restoreConsumedCarry(carry, for: id)
+            scheduler.rollback(plan)
+            discardAdoptedDependentTarget(adopted)
+            return nil
+        }
+
+        let wallStartedNanos = DispatchTime.now().uptimeNanoseconds
+        let shapes = beginForwardShapeStep()
+        defer { endForwardShapeStep(shapes) }
+        markAdmitted(plan, now: stepNow, readmittedFrom: [])
+        let measurement = mtpMeasurement(for: plan)
+
+        // Commit the already-evaluated DSpark speculation into assistant state
+        // (zero GPU kernels; installs contiguous K/V and advances `written`).
+        let seedCol = MLXArray([Int32(carry.token)], [1, 1])
+        _ = blockDrafter.draftBlock(
+            tokens: [seedCol], hidden: [carry.hidden],
+            requestStates: [assistantState], depth: 2)
+        mtp.recordEarlyDraftSubmission()
+        mtp.recordVerificationStrategy(rectangular: true)
+
+        for cache in eagerCaches(rowStates: [kvState]) {
+            (cache as? PagedLayerCache)?.setDependentAdoptedOffset(adopted.startOffset + 3)
+        }
+
+        scheduler.markPendingSamples(counts: [(id: id, count: 3)])
+        var verify = CBv2MTPRoundInFlight.Verify(
+            k: 2,
+            rows: [
+                CBv2MTPRoundInFlight.VerifyRow(
+                    id: id, storageRows: dep.storageRows,
+                    assistantState: assistantState, freeSpan: nil)
+            ],
+            acceptancePacket: dep.acceptancePacket,
+            draftIDs: dep.draftIDs,
+            lastHidden: dep.lastHidden,
+            shortlistIDs: nil,
+            recurrentEvaluations: [id: [dep.recurrentEvaluation]],
+            policyTopTwoValues: nil,
+            hasAcceptMask: false)
+        verify.hasSiblingFlag = dep.hasSiblingFlag
+
+        let step = CBv2InFlightStep(
+            assignments: [(id: id, numTokens: 3)],
+            participants: [id],
+            sampledRows: [],
+            sampledTokens: nil,
+            sampledReadback: nil,
+            evalTargets: [],
+            computedRanges: [id: adopted.startOffset ..< (adopted.startOffset + 3)],
+            wallStartedNanos: wallStartedNanos)
+        step.mtpRound = CBv2MTPRoundInFlight(
+            verify: verify,
+            seedRows: [],
+            seedHidden: nil,
+            seedPolicyTopTwoValues: nil,
+            committedObservationRows: [],
+            committedObservationArrays: [],
+            prefillCarries: [],
+            prefillCarryTopTwoValues: nil)
+        step.forwardShapes = shapes
+        shapes?.attach()
+        return (step, measurement)
     }
 
     /// Freeze the round's pre-write KV captures against the in-place writes

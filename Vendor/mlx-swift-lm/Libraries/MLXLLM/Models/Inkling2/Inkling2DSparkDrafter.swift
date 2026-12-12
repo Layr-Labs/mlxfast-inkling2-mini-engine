@@ -1682,6 +1682,35 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
 }
 
 
+extension Inkling2DSparkDrafter: CBv2MTPDependentTargetSpecPreviewing {
+    public func previewSpeculatedDraft(
+        requestState: any CBv2MTPRequestState, verifyDepth: Int, blockDepth: Int,
+        requiresSiblingAware: Bool
+    ) -> CBv2MTPDependentDraftPreview? {
+        guard !benchmarkNullDrafts,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            let spec = s.speculation, spec.confirmedAccepted == nil,
+            spec.verifyDepth == verifyDepth, spec.blockDepth == blockDepth,
+            !requiresSiblingAware || spec.sibAware,
+            s.pending.isEmpty, !s.seedWritten, s.restored == nil,
+            let contiguous = s.contiguous, contiguous.written == spec.startWritten,
+            let nextKeys = spec.nextContiguousKeys, let nextValues = spec.nextContiguousValues
+        else { return nil }
+        var targets: [MLXArray] = [spec.ids]
+        targets.append(contentsOf: nextKeys)
+        targets.append(contentsOf: nextValues)
+        if let rc = spec.rowCount { targets.append(rc) }
+        if let sf = spec.siblingFlag { targets.append(sf) }
+        return CBv2MTPDependentDraftPreview(
+            draftIDs: spec.ids,
+            rowLimit: Inkling2RowSkip.enabled ? spec.rowCount : nil,
+            siblingFlag: (Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive && blockDepth == 2)
+                ? spec.siblingFlag : nil,
+            sibAware: spec.sibAware,
+            evalTargets: targets)
+    }
+}
+
 extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
     public func verificationRowLimit(for requestState: any CBv2MTPRequestState) -> MLXArray? {
         guard Inkling2RowSkip.enabled else { return nil }

@@ -517,6 +517,34 @@ public final class CBv2RecurrentRequestState {
         return evaluation
     }
 
+    /// Bind a 1-step device-dependent successor over a single pending captured
+    /// verify window, selecting each slot's input row on device via `index`
+    /// (`[1]` int32 in `0 ..< capturedPositions`) with zero host readback.
+    public func bindDeviceSelected(index: MLXArray) throws -> CBv2RecurrentStateEvaluation {
+        guard !isReleased else {
+            throw CBv2RecurrentStateError.lifecycleViolation("bindDeviceSelected after release")
+        }
+        guard !bindingOpen else {
+            throw CBv2RecurrentStateError.lifecycleViolation("overlapping recurrent bindings")
+        }
+        guard pending.count == 1, let captured = pending[0].capturedPositions, captured >= 2,
+            pending[0].prefixReplay == nil
+        else {
+            throw CBv2RecurrentStateError.lifecycleViolation(
+                "bindDeviceSelected requires exactly one pending captured verify window")
+        }
+        guard index.ndim == 1, index.size == 1, index.dtype == .int32 else {
+            throw CBv2RecurrentStateError.lifecycleViolation(
+                "bindDeviceSelected requires a [1] int32 device index")
+        }
+        bindingOpen = true
+        let evaluation = CBv2RecurrentStateEvaluation(
+            owner: self, generation: nextGeneration, layout: layout, input: pending[0].layers,
+            inputSliceRange: nil, inputDeviceIndex: index)
+        nextGeneration &+= 1
+        return evaluation
+    }
+
     fileprivate func evaluate(
         generation: UInt64, layers: [CBv2RecurrentLayerState],
         capturedPositions: Int?,
@@ -688,6 +716,7 @@ public final class CBv2RecurrentStateEvaluation {
     /// Dense slot-indexed input states (empty before first committed generation).
     private var input: [CBv2RecurrentLayerState]
     private let inputSliceRange: Range<Int>?
+    private let inputDeviceIndex: MLXArray?
     /// Dense slot-indexed staged states (`count == layout.count`).
     private var staged: [CBv2RecurrentLayerState?]
     private var stagedCount = 0
@@ -709,13 +738,15 @@ public final class CBv2RecurrentStateEvaluation {
     fileprivate init(
         owner: CBv2RecurrentRequestState, generation: UInt64,
         layout: CBv2RecurrentLayerLayout, input: [CBv2RecurrentLayerState],
-        inputSliceRange: Range<Int>? = nil
+        inputSliceRange: Range<Int>? = nil,
+        inputDeviceIndex: MLXArray? = nil
     ) {
         self.owner = owner
         self.generation = generation
         self.layout = layout
         self.input = input
         self.inputSliceRange = inputSliceRange
+        self.inputDeviceIndex = inputDeviceIndex
         self.staged = [CBv2RecurrentLayerState?](repeating: nil, count: layout.count)
     }
 
@@ -726,6 +757,11 @@ public final class CBv2RecurrentStateEvaluation {
     public func inputState(modelLayerIndex: Int) -> CBv2RecurrentLayerState? {
         guard !input.isEmpty, let slot = layout.slot(for: modelLayerIndex) else { return nil }
         let raw = input[slot]
+        if let deviceIndex = inputDeviceIndex {
+            return CBv2RecurrentLayerState(
+                conv: raw.conv.map { take($0, deviceIndex, axis: 0) },
+                ssm: raw.ssm.map { take($0, deviceIndex, axis: 0) })
+        }
         guard let range = inputSliceRange else { return raw }
         return CBv2RecurrentLayerState(
             conv: raw.conv.map { $0[range] },
