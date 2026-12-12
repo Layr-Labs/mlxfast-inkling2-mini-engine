@@ -3655,14 +3655,47 @@ inline void ink2e_mxp6_dot_r1(
         source: plannedGroupPreamble + downGroupBlocksBody,
         header: expertsGemvHeader)
 
+    // Only BF16 W=3 packed SC5 captures can supply the auxiliary planes.
+    // The original input is retained for the entire lifetime of each projection.
+    static let expertScaledHalf =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SCALED_HALF"] != "0"
+
+    // 32 int flags, then 16-bit payloads in the same row order as the raw input.
+    // Shift the BF16 exponent by +8 and rebias from 127 to 15. Nonzero
+    // magnitudes outside [2^-22, 2^8) must take the original BF16 dot.
+    static let scaledHalfHeader = """
+
+        inline bool ink2e_write_scaled(device int* buffer, size_t i, ushort raw) {
+            const uint mag = uint(raw) & 0x7fffu;
+            const bool bad = mag != 0u && (mag < 0x3480u || mag >= 0x4380u);
+            const uint scaled = (mag == 0u || bad) ? 0u : (mag - 0x3400u) << 3;
+            ((device ushort*)(buffer + 32))[i] = ushort((uint(raw) & 0x8000u) | scaled);
+            return bad;
+        }
+
+        // For a safe row the FP32 products lie on a 2^-53 grid or coarser.
+        // Undo the exact exponent shift after the ordered sum, before inv.
+        // Bit adjustment keeps this separate from the following multiplication.
+        inline float ink2e_unscale(float x) {
+            const uint u = as_type<uint>(x);
+            return as_type<float>((u & 0x7fffffffu) == 0u ? u : u - (8u << 23));
+        }
+
+        """
+
+    private static let scaledExpertHeader =
+        expertsGemvHeader + "\n#define INK2E_SCALED_HALF 1\n" + scaledHalfHeader
+
     /// NVFP4 planned grouped gate/up using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
     private static let plannedGateUpGroupBlocksSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false)
     private static let plannedGateUpGroupBlocksSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true)
-    private static func makePlannedGateUpSc5Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
+    private static let scaledGateUpSc5Kernel = makePlannedGateUpSc5Kernel(withTouch: false, scaled: true)
+    private static let scaledGateUpSc5TouchKernel = makePlannedGateUpSc5Kernel(withTouch: true, scaled: true)
+    private static func makePlannedGateUpSc5Kernel(withTouch: Bool, scaled: Bool = false) -> MLXFast.MLXFastKernel {
         rowLimitedKernel(
-            name: withTouch ? "inkling2_experts_gate_up_group_blocks_sc5_touch" : "inkling2_experts_gate_up_group_blocks_sc5",
+            name: "inkling2_experts_gate_up_group_blocks_sc5" + (withTouch ? "_touch" : "") + (scaled ? "_scaled" : ""),
             inputNames: (withTouch ? ["slcDep"] : []) + ["x", "items", "order", "w", "sc5", "sc", "gs", "caps"],
-            outputNames: ["out"],
+            outputNames: scaled ? ["out", "downOrder"] : ["out"],
             source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + """
 
             const int sub = int(tid) % SK;
@@ -3684,20 +3717,40 @@ inline void ink2e_mxp6_dot_r1(
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
                 float acc[MAXP];
-                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
-                    x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                #ifdef INK2E_SCALED_HALF
+                bool useHalf = true;
+                #pragma unroll
+                for (int p = 0; p < MAXP; ++p) {
+                    if (p < nb && order[ink2_list[first + p] / TOPK] != 0) useHalf = false;
+                }
+                if (useHalf) {
+                    ink2e_group_nvfp4_sc5_r1<half, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                        (const device half*)(order + 32), ink2_list + first, nb, wBase,
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                } else
+                #endif
+                {
+                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
+                        x, ink2_list + first, nb, wBase,
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                }
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
                         break;
                     }
                     float g = ink2e_chain_total<SK>(acc[p]);
+                    #ifdef INK2E_SCALED_HALF
+                    if (useHalf) g = ink2e_unscale(g);
+                    #endif
                     float u = simd_shuffle_down(g, ushort(SK));
                     if (valid && sub == 0 && hsel == 0) {
                         const T gT = static_cast<T>(g * inv), uT = static_cast<T>(u * inv);
+                        const int pair = ink2_list[first + p];
+                        const size_t dst = size_t(pair) * (N / 2) + i;
+                        T rounded;
                         if constexpr (ACT_TABLE) {
-                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
+                            rounded = static_cast<T>(
                                 caps[as_type<ushort>(gT)] * caps[65536u + as_type<ushort>(uT)]);
                         } else {
                             g = float(gT);
@@ -3705,13 +3758,21 @@ inline void ink2e_mxp6_dot_r1(
                             const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
                                 * (1.0f / (1.0f + metal::precise::exp(-g)));
                             const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
-                            out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(a);
+                            rounded = static_cast<T>(a);
                         }
+                        out[dst] = rounded;
+                        #ifdef INK2E_SCALED_HALF
+                        // A slot spans several threadgroups. Only exceptions
+                        // publish to its zero-initialized flag, never clear it.
+                        if (ink2e_write_scaled(downOrder, dst, as_type<ushort>(rounded))) {
+                            atomic_fetch_or_explicit((device atomic_uint*)downOrder + pair, 1u, memory_order_relaxed);
+                        }
+                        #endif
                     }
                 }
             }
             """,
-        header: expertsGemvHeader)
+        header: scaled ? scaledExpertHeader : expertsGemvHeader)
     }
 
     /// NVFP4 planned grouped down using preloaded 5-bit warp-coalesced scales (0 K-loop scale loads).
@@ -3762,12 +3823,20 @@ inline void ink2e_mxp6_dot_r1(
     /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
     /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
     /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
-    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
-        name: "inkling2_experts_down_post_sc5",
-        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
-                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
-        outputNames: ["out", "rt", "sn"],
-        source: """
+    private static let fusedDownPostSc5Kernel = makeFusedDownPostSc5(scaled: false)
+    private static let scaledFusedDownPostSc5Kernel = makeFusedDownPostSc5(scaled: true)
+    private static func makeFusedDownPostSc5(scaled: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: scaled ? "inkling2_experts_down_post_sc5_scaled" : "inkling2_experts_down_post_sc5",
+            inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                         "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+            outputNames: ["out", "rt", "sn"],
+            source: fusedDownPostSc5Source,
+            header: scaled ? scaledExpertHeader : expertsGemvHeader,
+            ensureRowContiguous: false)
+    }
+
+    private static let fusedDownPostSc5Source = """
             const uint gtid = thread_index_in_threadgroup;
             const uint tid = gtid % uint(DT);
             const uint nt = uint(DT);
@@ -3840,15 +3909,35 @@ inline void ink2e_mxp6_dot_r1(
                     const int nb = SINGLE ? sgPairs : min(MAXP, pairs - first);
                     const int storePairs = SINGLE ? pairs : min(MAXP, pairs - first);
                     float acc[MAXP];
-                    ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
-                        x, ink2_list + first, nb, wBase,
-                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    #ifdef INK2E_SCALED_HALF
+                    // A DT16 SIMD group may cover two different experts. Only
+                    // test real slots, then choose one path for both halves.
+                    bool badSlot = false;
+                    #pragma unroll
+                    for (int p = 0; p < MAXP; ++p) {
+                        if (p < storePairs && order[ink2_list[first + p]] != 0) badSlot = true;
+                    }
+                    const bool useHalf = !simd_any(badSlot);
+                    if (useHalf) {
+                        ink2e_group_nvfp4_sc5_r1<half, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
+                            (const device half*)(order + 32), ink2_list + first, nb, wBase,
+                            sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    } else
+                    #endif
+                    {
+                        ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
+                            x, ink2_list + first, nb, wBase,
+                            sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    }
                     #pragma unroll
                     for (int p = 0; p < MAXP; p++) {
                         if (p >= storePairs) {
                             break;
                         }
-                        const float v = ink2e_chain_total<SK>(acc[p]);
+                        float v = ink2e_chain_total<SK>(acc[p]);
+                        #ifdef INK2E_SCALED_HALF
+                        if (useHalf) v = ink2e_unscale(v);
+                        #endif
                         if (valid && sub == 0) {
                             ysh[ink2_list[first + p]][nl] = static_cast<T>(v * inv);
                         }
@@ -4002,9 +4091,7 @@ inline void ink2e_mxp6_dot_r1(
                 h0 = h1; h1 = h2; h2 = h3;
                 if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
-            """,
-        header: expertsGemvHeader,
-        ensureRowContiguous: false)
+            """
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
     /// launch of `expertsUpDown` runs `fusedDownPostSc5Kernel` instead and stores its three
@@ -4812,6 +4899,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]
             var packedPlan = false
+            var scaledPlan = false
             if groupPlanned {
                 if let planeProbe {
                     groupRouting = [planeProbe.items, planeProbe.order]
@@ -4821,6 +4909,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 {
                     groupRouting = cached.routing
                     packedPlan = cached.packed
+                    scaledPlan = cached.scaledFor === x
                 } else {
                     let planThreads = min(1024, (experts * max(1, 1024 / experts) + 31) / 32 * 32)
                     let planKey = LaunchKey(kernel: 3, dtype: .uint32, a: experts, b: topK, c: rows)
@@ -4844,6 +4933,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 return Inkling2NVFP4Scales5.lookup(sc, format: bank.format, k: k)
             }
             let activated: MLXArray
+            var downOrder: MLXArray?
             if let ps = packedScaleBank(gateUp, n: gateUp.outputs, k: hidden, needGru1: true) {
                 let isMx = ps.isMX
                 let wtEntry = !isMx && Inkling2ExpertWeightTiles.upEnabled
@@ -4864,6 +4954,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 let usePlane3 = !isMx && rows == 3 && topK == 8 && hidden == 2304
                     && x.dtype == .bfloat16 && packedPlan
                     && (planeProbe?.enabled ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
+                let scaled = scaledPlan && packedPlan && singleBlock && useNarrow
+                    && fusedPostRequest != nil && !isMx && rows == 3 && topK == 8
+                    && x.dtype == .bfloat16 && hidden == 2304 && intermediate == 1152
                 let upKey = LaunchKey(
                     kernel: (p6 != nil ? (hasTouch ? 588 : 88) : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000 * mpOpt
@@ -4872,7 +4965,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0) + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx ? 4_000_000_000_000 * expertDecUnpack + (useBitrev ? 128_000_000_000_000 : 0)
                             + (useSwShift ? 512_000_000_000_000 : 0) + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
-                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
+                    b: gateUp.outputs, c: hidden, d: experts, e: topK, f: scaled ? -rows : rows)
                 let upLaunch = launches.launch(upKey) {
                     var extra: [(String, any KernelTemplateArg)] =
                         [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
@@ -4883,23 +4976,29 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                                ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev), ("SW_SHIFT", useSwShift),
                                ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3)])
                     if p6 != nil { extra.append(("P6_MAXB", p6B)) }
-                    let kern = p6 != nil
+                    let regular = p6 != nil
                         ? (hasTouch ? plannedGateUpGroupBlocksMxP6TouchKernel : plannedGateUpGroupBlocksMxP6Kernel)
                         : (isMx
                             ? (hasTouch ? plannedGateUpGroupBlocksMxSc3TouchKernel : plannedGateUpGroupBlocksMxSc3Kernel)
                             : (hasTouch ? plannedGateUpGroupBlocksSc5TouchKernel : plannedGateUpGroupBlocksSc5Kernel))
+                    let kern = scaled ? (hasTouch ? scaledGateUpSc5TouchKernel : scaledGateUpSc5Kernel) : regular
+                    var shapes = [[pairs, intermediate]]
+                    if scaled { shapes.append([32 + pairs * intermediate / 2]) }
                     return kern.prepare(template: template(gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
                         grid: ((intermediate + upPerTile - 1) / upPerTile * upThreads, slots, 1),
-                        threadGroup: (upThreads, 1, 1), outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
+                        threadGroup: (upThreads, 1, 1), outputShapes: shapes,
+                        outputDTypes: scaled ? [x.dtype, .int32] : [x.dtype], initValue: scaled ? 0 : nil)
                 }
                 let pIn = expertRoutingInputs(
                     p6.map { [weight, ps.packed, gateUp.scales!, $0.packed, $0.warpOff, $0.escapes, $0.lut32] }
                         ?? (isMx ? [weight, ps.packed, gateUp.scales!] : [weight, ps.packed, gateUp.scales!, gateUp.globalScale ?? constants.one]))
                 let lead: [MLXArray] = slcDep.map { [$0, x] } ?? [x]
-                activated = upLaunch(
+                let upResults = upLaunch(
                     lead + groupRouting + pIn
                         + [actTable ? Inkling2MoEPrefill.constants.activationFactors(gateCap, upCap)
-                            : constants.caps(gateCap, upCap)])[0]
+                            : constants.caps(gateCap, upCap)])
+                activated = upResults[0]
+                if scaled { downOrder = upResults[1] }
                 if planeProbe != nil { return activated }
             } else {
                 let upForm = sharedForm(for: gateUp)
@@ -4983,6 +5082,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     let fOpt = fusedDownSc5Opt
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
                         && fusedPT * rows <= 32
+                    let scaledOrder = useNarrow && packedPlan && singleBlock ? downOrder : nil
+                    let scaled = scaledOrder != nil
                     let fusedKey = LaunchKey(
                         kernel: 179 + flags, dtype: x.dtype, weightType: down.weight.dtype,
                         a: downKey.a + 16_000_000_000 * fPf + 64_000_000_000 * fOpt,
@@ -4990,7 +5091,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
                             + 80_000 * (parTailShuf ? 1 : 0)
-                            + 160_000 * (useDT16 ? 1 : 0))
+                            + 160_000 * (useDT16 ? 1 : 0) + 320_000 * (scaled ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
@@ -5001,15 +5102,19 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
-                        return fusedDownPostSc5Kernel.prepare(
+                        let kern = scaled ? scaledFusedDownPostSc5Kernel : fusedDownPostSc5Kernel
+                        return kern.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
                             threadGroup: (slots * fusedDT, 1, 1),
                             outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
                             outputDTypes: [x.dtype, x.dtype, x.dtype])
                     }
+                    // Packed items contain the pair list. Pass the slot flags and
+                    // scaled activations in place of the router's row payload.
+                    let routing = scaledOrder.map { [groupRouting[0], $0] } ?? groupRouting
                     let outs = fusedLaunch(
-                        [activated] + groupRouting + pIn
+                        [activated] + routing + pIn
                             + [req.indices, req.routeWeights, req.postMLPPrev, req.convFlat, req.residual,
                                req.postAttnState, req.sibling])
                     req.result = outs
@@ -6003,6 +6108,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
     private final class FusedPlans: @unchecked Sendable {
         private struct Entry {
             weak var indices: MLXArray?
+            // Routing indices alone do not identify the input to a dot product.
+            weak var scaledFor: MLXArray?
             let items: MLXArray
             let order: MLXArray
             let experts: Int
@@ -6016,7 +6123,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
 
         func store(
             indices: MLXArray, items: MLXArray, order: MLXArray,
-            experts: Int, topK: Int, rows: Int, slots: Int, packed: Bool = false
+            experts: Int, topK: Int, rows: Int, slots: Int, packed: Bool = false, scaledFor: MLXArray? = nil
         ) {
             let id = ObjectIdentifier(indices)
             lock.withLock {
@@ -6025,20 +6132,20 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     if entries.count >= 256 { entries.removeAll(keepingCapacity: true) }
                 }
                 entries[id] = Entry(
-                    indices: indices, items: items, order: order,
+                    indices: indices, scaledFor: scaledFor, items: items, order: order,
                     experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
             }
         }
 
         func lookup(indices: MLXArray, experts: Int, topK: Int, rows: Int, slots: Int)
-            -> (routing: [MLXArray], packed: Bool)?
+            -> (routing: [MLXArray], packed: Bool, scaledFor: MLXArray?)?
         {
             let id = ObjectIdentifier(indices)
             return lock.withLock {
                 guard let e = entries[id], e.indices === indices,
                     e.experts == experts, e.topK == topK, e.rows == rows, e.slots == slots
                 else { return nil }
-                return ([e.items, e.order], e.packed)
+                return ([e.items, e.order], e.packed, e.scaledFor)
             }
         }
     }
@@ -6051,11 +6158,11 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
 
     static func storeFusedPlan(
         indices: MLXArray, items: MLXArray, order: MLXArray,
-        experts: Int, topK: Int, rows: Int, slots: Int, packed: Bool = false
+        experts: Int, topK: Int, rows: Int, slots: Int, packed: Bool = false, scaledFor: MLXArray? = nil
     ) {
         fusedPlans.store(
             indices: indices, items: items, order: order,
-            experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+            experts: experts, topK: topK, rows: rows, slots: slots, packed: packed, scaledFor: scaledFor)
     }
 
     static func routerParamsArray(_ scale: Float) -> MLXArray {

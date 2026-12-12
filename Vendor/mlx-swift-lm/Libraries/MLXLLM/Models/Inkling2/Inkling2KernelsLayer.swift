@@ -2357,7 +2357,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     }()
 
     private static let fusedMlpRouterHeader =
-        rowHeader + """
+        rowHeader + scaledHalfHeader + """
 
             template <typename T>
             inline void ink2_fr_mma_1pair(thread simdgroup_float8x8& acc, uint p, T u) {
@@ -2410,7 +2410,22 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
         """
 
     private static let fusedRouterTail = """
+        // The packed plan never reads order for pair indices. Its first 32 words
+        // can therefore carry one exception flag per row, followed by half data.
+        threadgroup uint badGroups[SCALED_X ? NSGP : 1];
+        if constexpr (SCALED_X) {
+            if (writer) {
+                const bool anyBad = simd_any(badInput);
+                if (lane == 0) badGroups[sgi] = uint(anyBad);
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (SCALED_X) {
+            if (writer && sgi == 0) {
+                const bool anyBad = simd_any(badGroups[lane] != 0u);
+                if (lane == 0) order[r] = int(anyBad);
+            }
+        }
         if (isMMA) {
             simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             for (int i0 = 0; i0 < NITER; i0 += PF) {
@@ -2707,13 +2722,19 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                 nscale = metal::precise::rsqrt(t * rinv + eps);
             }
             nscale = simd_broadcast_first(nscale);
+            bool badInput = false;
             #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
                 if (e < H) {
                     const T xv = static_cast<T>(float(nw0[e]) * (mv[i] * nscale));
                     xs[e] = xv;
-                    if (writer) mlpOut[rH + e] = xv;
+                    if (writer) {
+                        mlpOut[rH + e] = xv;
+                        if constexpr (SCALED_X) {
+                            badInput = ink2e_write_scaled(order, rH + e, as_type<ushort>(xv)) || badInput;
+                        }
+                    }
                 }
             }
             """
@@ -2879,13 +2900,19 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const float scale = red[NSGP];
+            bool badInput = false;
             #pragma unroll
             for (int i = 0; i < EPT; i++) {
                 const int e = tid + NT * i;
                 if (e < H) {
                     const T xv = static_cast<T>(float(nw[e]) * (vs[i] * scale));
                     xs[e] = xv;
-                    if (writer) mlpOut[rH + e] = xv;
+                    if (writer) {
+                        mlpOut[rH + e] = xv;
+                        if constexpr (SCALED_X) {
+                            badInput = ink2e_write_scaled(order, rH + e, as_type<ushort>(xv)) || badInput;
+                        }
+                    }
                 }
             }
             """
@@ -3921,7 +3948,7 @@ extension Inkling2Kernels {
         partial: MLXArray, blocks: [MLXArray], queries: MLXArray?, norm: MLXArray,
         router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
         dtype: DType, rows: Int, hidden: Int, epsParams: MLXArray,
-        packPlan: Bool = false, launchCache: LocalLaunchCache
+        packPlan: Bool = false, scaledInput: Bool = false, launchCache: LocalLaunchCache
     ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
     {
         guard fusedMlpRouterEnabled, fusedRouter, fusedRouterMultiRow, narrowOperands,
@@ -3940,8 +3967,9 @@ extension Inkling2Kernels {
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         let packed = packPlan && rows <= 3 && topK == 8
+        let scaled = packed && scaledInput
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
-        key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
+        key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0) + (scaled ? 16 : 0)
         key.e = experts + 1000 * opg
         let routerHoist = (skHoist & 4) != 0
         let routerHoistV2 = routerHoist && (skHoist & 64) != 0
@@ -3951,12 +3979,12 @@ extension Inkling2Kernels {
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden), ("S", s), ("NQ", nq),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("SCALED_X", scaled),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts],
-                    [packed ? slots : slots * 3], [packed ? 1 : pairs],
+                    [packed ? slots : slots * 3], [scaled ? 32 + rows * hidden / 2 : (packed ? 1 : pairs)],
                 ],
                 outputDTypes: [dtype, .uint32, .float32, .float32, .float32, .int32, .int32])
         }
@@ -3970,7 +3998,8 @@ extension Inkling2Kernels {
             w, bias, routerParamsArray(router.routeScale), counters,
         ]
         let out = launch(inp)
-        storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+        storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed,
+            scaledFor: scaled ? out[0] : nil)
         return (out[0], out[1], out[2], out[3])
     }
 
@@ -3979,7 +4008,7 @@ extension Inkling2Kernels {
         blocks: [MLXArray], queries: MLXArray?, norm: MLXArray, router: Inkling2Router, routerWeight w: MLXArray,
         eps: Float, dtype: DType, rows: Int, hidden: Int, capture: Bool,
         flatWeight: MLXArray, convKernel ks: Int, epsParams: MLXArray, tokensParams: MLXArray,
-        packPlan: Bool = false, launchCache: LocalLaunchCache
+        packPlan: Bool = false, scaledInput: Bool = false, launchCache: LocalLaunchCache
     ) -> (mlpInput: MLXArray, residual: MLXArray, postAttnState: MLXArray,
           indices: MLXArray, weights: MLXArray, selection: MLXArray)?
     {
@@ -3999,9 +4028,10 @@ extension Inkling2Kernels {
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         let packed = packPlan && rows <= 3 && topK == 8
+        let scaled = packed && scaledInput
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
-            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (packed ? 128 : 0)
+            + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (packed ? 128 : 0) + (scaled ? 256 : 0)
         key.e = ks + 100 * experts + 100_000 * opg
         let launch = launchCache.launch(key) {
             mixConvNormRouterKernel.prepare(
@@ -4010,13 +4040,13 @@ extension Inkling2Kernels {
                     ("KS", ks), ("LC", convolved.tokens == 1 ? 1 : 0), ("RR", referenceRounding),
                     ("BOUNDARY", convolved.boundary), ("CAP", capture),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("SCALED_X", scaled),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, hidden], [capture ? rows : rows / convolved.tokens, convolved.state.dim(1), hidden],
                     [rows, topK], [rows, topK], [rows, experts], [rows, experts],
-                    [packed ? slots : slots * 3], [packed ? 1 : pairs],
+                    [packed ? slots : slots * 3], [scaled ? 32 + rows * hidden / 2 : (packed ? 1 : pairs)],
                 ],
                 outputDTypes: [dtype, .float32, dtype, .uint32, .float32, .float32, .float32, .int32, .int32])
         }
@@ -4030,7 +4060,8 @@ extension Inkling2Kernels {
             w, bias, routerParamsArray(router.routeScale), counters,
         ]
         let out = launch(inp)
-        storeFusedPlan(indices: out[3], items: out[7], order: out[8], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+        storeFusedPlan(indices: out[3], items: out[7], order: out[8], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed,
+            scaledFor: scaled ? out[0] : nil)
         return (out[0], out[1], out[2], out[3], out[4], out[5])
     }
 
@@ -4040,7 +4071,7 @@ extension Inkling2Kernels {
         router: Inkling2Router, routerWeight w: MLXArray, eps: Float,
         dtype: DType, rows: Int, hidden: Int,
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)?,
-        epsParams: MLXArray, packPlan: Bool = false, launchCache: LocalLaunchCache
+        epsParams: MLXArray, packPlan: Bool = false, scaledInput: Bool = false, launchCache: LocalLaunchCache
     ) -> (mlpInput: MLXArray, indices: MLXArray, weights: MLXArray, selection: MLXArray)?
     {
         guard fusedMlpRouterEnabled, gateTailCoalescedEnabled, gateTailSharedEnabled,
@@ -4083,8 +4114,9 @@ extension Inkling2Kernels {
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
         let packed = packPlan && rows <= 3 && topK == 8
+        let scaled = packed && scaledInput
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
-        rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
+        rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0) + (scaled ? 16 : 0)
         rkey.e = opg
         let routerHoist = (skHoist & 2) != 0
         let routerHoistV2 = routerHoist && (skHoist & 64) != 0
@@ -4094,18 +4126,19 @@ extension Inkling2Kernels {
                 template: [
                     ("T", dtype), ("NWT", norm.dtype), ("H", hidden),
                     ("E", experts), ("TOPK", topK), ("SK", sk), ("OPG", opg), ("ROWS", rows), ("ITEMS", slots), ("SLOT", slot),
-                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed),
+                    ("DESC_ITEMS", descItems), ("PACK_PLAN", packed), ("SCALED_X", scaled),
                 ],
                 grid: (rowThreads * (experts / opg), rows, 1), threadGroup: (rowThreads, 1, 1),
                 outputShapes: [
                     [rows, hidden], [rows, topK], [rows, topK], [rows, experts], [rows, experts],
-                    [packed ? slots : slots * 3], [packed ? 1 : pairs],
+                    [packed ? slots : slots * 3], [scaled ? 32 + rows * hidden / 2 : (packed ? 1 : pairs)],
                 ],
                 outputDTypes: [dtype, .uint32, .float32, .float32, .float32, .int32, .int32])
         }
         let bias = router.bias.dtype == .float32 ? router.bias : router.bias.asType(.float32)
         let out = launch([vals, norm, epsParams, lrScalar, w, bias, routerParamsArray(router.routeScale), counters])
-        storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed)
+        storeFusedPlan(indices: out[1], items: out[5], order: out[6], experts: experts, topK: topK, rows: rows, slots: slots, packed: packed,
+            scaledFor: scaled ? out[0] : nil)
         return (out[0], out[1], out[2], out[3])
     }
 
@@ -4565,6 +4598,12 @@ extension Inkling2Kernels {
         let canPackPlan = b == 1 && convKernel == 4
             && canUsePackedPlan(dtype: dtype, rows: rows, experts: prep.gateUp.experts, topK: router.topK,
                                 gateUp: prep.gateUp, down: prep.downBank)
+        let scaledInput = canPackPlan && capture && rows == 3 && dtype == .bfloat16
+            && h == 2304 && prep.gateUp.outputs == 2304 && prep.downBank.inputs == 1152
+            && prep.gateUp.format == .nvfp4 && prep.downBank.format == .nvfp4
+            && expertScaledHalf && Inkling2NVFP4Scales5.enabled && expertDecNarrowMul && expertDecUnpack == 1
+            && expertInOrderDecode && expertGroupUpRowsPerLane == 1
+            && fusedDownPostEnabled && postMLPCapture1DActive && Inkling2RowSkip.enabled
         let oProjSlcBytes = (rows >= 1 && rows <= 4 && engine != nil && Inkling2Diagnostics.section == nil
             && Inkling2BytesProjection.slcTouchOProjMB > 0)
             ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
@@ -4639,7 +4678,7 @@ extension Inkling2Kernels {
                     hg: gateInput, messages: msg, msg0: 3, norm: prep.mlpNorms[0],
                     router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
-                    epsParams: prep.mlpEpsParams, packPlan: canPackPlan, launchCache: lc)
+                    epsParams: prep.mlpEpsParams, packPlan: canPackPlan, scaledInput: scaledInput, launchCache: lc)
                 {
                     mlpInput = fr.mlpInput
                     fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan)
@@ -4663,7 +4702,7 @@ extension Inkling2Kernels {
                 partial: residual, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norm: prep.mlpNorms[0],
                 router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                 dtype: dtype, rows: rows, hidden: h, epsParams: prep.mlpEpsParams,
-                packPlan: canPackPlan, launchCache: lc)
+                packPlan: canPackPlan, scaledInput: scaledInput, launchCache: lc)
             {
                 mlpInput = fr.mlpInput
                 fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan)
@@ -4722,7 +4761,7 @@ extension Inkling2Kernels {
                     hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norm: prep.mlpNorms[0],
                     router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
-                    epsParams: prep.mlpEpsParams, packPlan: canPackPlan, launchCache: lc)
+                    epsParams: prep.mlpEpsParams, packPlan: canPackPlan, scaledInput: scaledInput, launchCache: lc)
                 {
                     mlpInput = fr.mlpInput
                     fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan)
@@ -4748,7 +4787,7 @@ extension Inkling2Kernels {
                 dtype: dtype, rows: rows, hidden: h, capture: capture,
                 flatWeight: prep.postAttnConvFlat, convKernel: convKernel,
                 epsParams: prep.mlpEpsParams, tokensParams: step.tokensParams,
-                packPlan: canPackPlan, launchCache: lc)
+                packPlan: canPackPlan, scaledInput: scaledInput, launchCache: lc)
             {
                 mlpInput = fr.mlpInput; residual = fr.residual; postAttnState = fr.postAttnState
                 fusedRoute = (fr.indices, fr.weights, fr.selection, canPackPlan)
