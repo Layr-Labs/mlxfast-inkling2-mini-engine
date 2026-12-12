@@ -194,7 +194,9 @@ enum Inkling2PrefillGEMM {
         _ = fastResolver.resolve(m: 512, weight: w, dtype: w.dtype)
     }
 
-    static func fastMatmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray? {
+    static func fastMatmul(
+        _ x: MLXArray, transposedWeight w: MLXArray, panels: Inkling2DecodeProjections? = nil
+    ) -> MLXArray? {
         guard fastActive, x.ndim >= 2, w.ndim == 2, x.dtype == w.dtype,
             x.dtype == .bfloat16 || x.dtype == .float16
         else { return nil }
@@ -203,6 +205,13 @@ enum Inkling2PrefillGEMM {
         if matchesRegularNAX(rows: rows, n: n, k: k),
             let config = fastResolver.resolve(m: rows, weight: w, dtype: x.dtype)
         {
+            if rows >= 256, rows % 64 == 0, config == pp64x64, n % 64 == 0,
+                x.dtype == .bfloat16, let panel = panels?.prefillPanel(for: w),
+                panel.shape == w.shape, panel.dtype == w.dtype
+            {
+                return runPanel(x.reshaped(rows, k), panel)
+                    .reshaped(Array(shape.dropLast()) + [n])
+            }
             return runFast(x.reshaped(rows, k), weight: w, config: config)
                 .reshaped(Array(shape.dropLast()) + [n])
         }
@@ -214,6 +223,171 @@ enum Inkling2PrefillGEMM {
                 .reshaped(Array(shape.dropLast()) + [n])
         }
         return nil
+    }
+
+    // A row-permuted BF16 view of each prepared matrix allows one 16-byte
+    // weight load per lane and half-fragment. Keep the parent kernels, tiles,
+    // dispatch order, accumulation order and output shapes for comparison.
+    private static let panelLaunches = FastLaunchCache()
+
+    private static func runPanel(_ x: MLXArray, _ panel: MLXArray) -> MLXArray {
+        let m = x.dim(0), k = x.dim(1), n = panel.dim(0)
+        let swiz = m >= 512 ? 3 : 2
+        let key = FastLaunchKey(config: pp64x64, m: m, n: n, k: k, swiz: swiz, dtype: x.dtype)
+        let launch = panelLaunches.launch(key) {
+            let span = 1 << swiz
+            let gx = (n / 64) * span * 128
+            let gy = (m / 64 + span - 1) / span
+            return ppPanelKernel.prepare(
+                template: [("T", x.dtype), ("N", n), ("K", k), ("SWIZ", swiz)],
+                grid: (gx, gy, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[m, n]], outputDTypes: [x.dtype])
+        }
+        return launch([x, panel])[0]
+    }
+
+    private struct PanelTarget {
+        let owner: Inkling2DecodeProjections
+        let weight: MLXArray
+        let prefixOf: MLXArray?
+    }
+
+    // This is a pure permutation of BF16 values. Each group of 32 original
+    // rows is independent, so a query prefix can share the joint projection.
+    private static func makePanel(_ target: PanelTarget) -> MLXArray? {
+        let w = target.weight
+        let n = w.dim(0), k = w.dim(1)
+        let candidate: MLXArray
+        if let source = target.prefixOf, let parent = target.owner.prefillPanel(for: source),
+            parent.dim(0) >= n, parent.dim(1) == k
+        {
+            candidate = parent[0 ..< n]
+        } else {
+            candidate = w.reshaped(n / 32, 2, 2, 2, 4, k / 16, 2, 2, 4)
+                .transposed(0, 5, 1, 3, 6, 4, 7, 2, 8)
+                .contiguous().reshaped(n, k)
+        }
+        // Reverse the layout and compare every BF16 payload before use.
+        let inverse = candidate.reshaped(n / 32, k / 16, 2, 2, 2, 4, 2, 2, 4)
+            .transposed(0, 2, 7, 3, 5, 1, 4, 6, 8).reshaped(n, k)
+        let same = (inverse.view(dtype: .uint16) .== w.view(dtype: .uint16)).all()
+        eval(candidate, same)
+        return same.item(Bool.self) ? candidate : nil
+    }
+
+    private static func panelMatches(_ x: MLXArray, _ w: MLXArray, _ panel: MLXArray) -> Bool {
+        let ref = runFast(x, weight: w, config: pp64x64)
+        let trial = runPanel(x, panel)
+        eval(ref, trial)
+        let finite = all(isFinite(ref))
+        let same = (ref.view(dtype: .uint16) .== trial.view(dtype: .uint16)).all()
+        eval(finite, same)
+        return finite.item(Bool.self) && same.item(Bool.self)
+    }
+
+    // Four different layer matrices and independent generated inputs per
+    // timed interval. No model request data or request timing enters the test.
+    private static func preferPanels(
+        _ candidates: [PanelTarget], _ panels: [MLXArray]
+    ) -> Bool {
+        guard candidates.count == 4, panels.count == 4 else { return false }
+        let k = candidates[0].weight.dim(1)
+        for rows in [384, 640] {
+            let xs = (0 ..< 4).map { i in
+                MLXRandom.normal([rows, k], key: MLXRandom.key(UInt64(937 + rows + 59 * i)))
+                    .asType(.bfloat16)
+            }
+            eval(xs)
+            for i in xs.indices {
+                guard panelMatches(xs[i], candidates[i].weight, panels[i]) else { return false }
+            }
+            func elapsed(_ trial: Bool) -> Double {
+                let ys = xs.indices.map { i in
+                    trial ? runPanel(xs[i], panels[i])
+                        : runFast(xs[i], weight: candidates[i].weight, config: pp64x64)
+                }
+                let start = DispatchTime.now().uptimeNanoseconds
+                eval(ys)
+                return Double(DispatchTime.now().uptimeNanoseconds - start)
+            }
+            var ratios = [Double]()
+            var losses = 0
+            for i in 0 ..< 6 {
+                let first = i.isMultiple(of: 2)
+                let a = elapsed(first), b = elapsed(!first)
+                guard a > 0, b > 0 else { return false }
+                let r = first ? a / b : b / a
+                if r >= 1 { losses += 1 }
+                if losses > 1 { return false }
+                ratios.append(r)
+            }
+            ratios.sort()
+            guard (ratios[2] + ratios[3]) * 0.5 <= 0.975 else { return false }
+        }
+        return true
+    }
+
+    private static func preparePanelFamily(_ family: [PanelTarget], limit: Int) {
+        guard family.count >= 4 else { return }
+        let w = family[0].weight
+        guard w.ndim == 2, w.dtype == .bfloat16, w.dim(0) >= 2048,
+            w.dim(0) % 64 == 0, w.dim(1) % 32 == 0,
+            matchesRegularNAX(rows: 384, n: w.dim(0), k: w.dim(1)),
+            family.allSatisfy({ $0.weight.shape == w.shape && $0.weight.dtype == .bfloat16 }),
+            w.nbytes <= GPU.deviceInfo().maxBufferSize,
+            Memory.activeMemory + 4 * w.nbytes + (2 << 30) < limit,
+            fastResolver.resolve(m: 384, weight: w, dtype: .bfloat16) == pp64x64
+        else { return }
+        let last = family.count - 1
+        let indices = [0, last / 3, (last * 2) / 3, last]
+        let selected = indices.map { family[$0] }
+        var panels = [MLXArray]()
+        for item in selected {
+            guard let p = makePanel(item) else { return }
+            panels.append(p)
+        }
+        guard preferPanels(selected, panels) else { return }
+        let x = MLXRandom.normal([320, w.dim(1)], key: MLXRandom.key(3449)).asType(.bfloat16)
+        eval(x)
+        for (i, target) in family.enumerated() {
+            guard Memory.activeMemory + w.nbytes + (2 << 30) < limit else { break }
+            let panel: MLXArray
+            if let tested = indices.firstIndex(of: i) {
+                panel = panels[tested]
+            } else {
+                guard let p = makePanel(target), panelMatches(x, target.weight, p) else { continue }
+                panel = p
+            }
+            target.owner.installPrefillPanel(panel, for: target.weight)
+        }
+    }
+
+    static func prepareDensePanels(_ model: Inkling2Model) {
+        #if os(macOS)
+        guard #available(macOS 26.2, *), fastActive, all64Enabled, !envFastConfig.forced,
+            envFlag("DARKBLOOM_INKLING2_PREFILL_BF16_PANELS"),
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let gpu = GPU.deviceInfo()
+        let limit = Int(clamping: gpu.maxRecommendedWorkingSetSize)
+        guard gpu.architecture.hasSuffix("17s"), Memory.activeMemory + (3 << 30) < limit else { return }
+        var shared = [PanelTarget](), query = [PanelTarget](), output = [PanelTarget]()
+        for layer in model.model.layers {
+            let attention = layer.attention
+            guard let b = attention.preparedPrefillBuffers else { continue }
+            if let s = b.sharedPadded ?? b.shared {
+                shared.append(PanelTarget(owner: b, weight: s, prefixOf: nil))
+            }
+            if let q = b.queryPadded ?? b.query {
+                query.append(PanelTarget(owner: b, weight: q, prefixOf: b.sharedPadded))
+            }
+            output.append(PanelTarget(owner: b, weight: attention.outputProjection.weight, prefixOf: nil))
+        }
+        for group in [shared, query, output] {
+            preparePanelFamily(group, limit: limit)
+            Memory.clearCache()
+        }
+        #endif
     }
 
     // MARK: - Exact split-K (mirrors MLX steel_gemm_splitk_nax: bm64 bn64 bk256, 2x2 SGs)
@@ -942,6 +1116,60 @@ dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, p0_10, p0_11)
         header: header, ensureRowContiguous: true)
 
     // MARK: - Kernel
+
+    // Same 32x32 per SIMD group, 64x64 per threadgroup and ascending K16
+    // sequence as ppFast. A contiguous 16-byte vector for each lane contains
+    // the two rows of one half-fragment of the right-hand matrix.
+    private static let ppPanelKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_panel",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: #"""
+const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+const int M = int(x_shape[0]);
+const int ty = (int(threadgroup_position_in_grid.y) << SWIZ)
+    + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1));
+const int tx = int(threadgroup_position_in_grid.x) >> SWIZ;
+const int r0 = ty * 64 + (int(sg) / 2) * 32;
+const int c0 = tx * 64 + (int(sg) % 2) * 32;
+if (r0 >= M || c0 >= N) return;
+const short2 fc = dg::coord(lane);
+const device T* ap = x + size_t(r0 + int(fc.y)) * K + int(fc.x);
+const device uint4* bp = reinterpret_cast<const device uint4*>(w)
+    + size_t(c0 / 32) * (K / 16) * 64 + lane;
+vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+dg::load_pair(a0, a1, ap, 0, 8*K, 16*K, 24*K);
+b0_0 = as_type<vec<T, 8>>(bp[0]);
+b0_1 = as_type<vec<T, 8>>(bp[32]);
+_Pragma("clang loop unroll(disable)")
+for (int k0 = 0; k0 < K - 32; k0 += 32) {
+    b1_0 = as_type<vec<T, 8>>(bp[64]);
+    b1_1 = as_type<vec<T, 8>>(bp[96]);
+    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+    dg::load_frag(a0, ap + 16, 0, 8*K);
+    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+    dg::load_frag(a1, ap + 16, 16*K, 24*K);
+    ap += 32;
+    bp += 128;
+    b0_0 = as_type<vec<T, 8>>(bp[0]);
+    b0_1 = as_type<vec<T, 8>>(bp[32]);
+    dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+    dg::load_frag(a0, ap, 0, 8*K);
+    dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+    dg::load_frag(a1, ap, 16*K, 24*K);
+}
+b1_0 = as_type<vec<T, 8>>(bp[64]);
+b1_1 = as_type<vec<T, 8>>(bp[96]);
+dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+dg::load_frag(a0, ap + 16, 0, 8*K);
+dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+dg::load_frag(a1, ap + 16, 16*K, 24*K);
+dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+dg::store_frag16x32<T, N, true, true>(y, M, r0, c0, fc, c00, c01);
+dg::store_frag16x32<T, N, true, true>(y, M, r0 + 16, c0, fc, c10, c11);
+"""#,
+        header: header, ensureRowContiguous: true)
 
     private static let ppFastKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_pp64x128",
