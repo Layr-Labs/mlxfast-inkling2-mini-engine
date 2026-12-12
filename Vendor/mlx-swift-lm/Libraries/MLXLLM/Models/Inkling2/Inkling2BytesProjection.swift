@@ -20,12 +20,17 @@ public final class Inkling2BytesRows: @unchecked Sendable {
     let preTileSizes: [Int]
     let preTileSK: Int
     let preTileCount: Int
+    /// K3 (`buildPreK3GPU`): QKV Pre-Add tiles at 11 bits per weight with inline escape bytes; nil = the k = 4 tiles.
+    let packedPreK3: MLXArray?
+    /// K3 template ints: BASE3 (0 = K3 off for this bank) and the K3 tile stride in uints.
+    let preK3Base: Int
+    let preK3TileUints: Int
     let escapes: MLXArray
     let rowOffsets: MLXArray
 
     public var byteCount: Int {
         packed.nbytes + (packedTile?.nbytes ?? 0) + (packedPreTile?.nbytes ?? 0)
-            + (preEscMask?.nbytes ?? 0) + escapes.nbytes + rowOffsets.nbytes
+            + (preEscMask?.nbytes ?? 0) + (packedPreK3?.nbytes ?? 0) + escapes.nbytes + rowOffsets.nbytes
     }
 
     private init(
@@ -33,6 +38,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         packed: MLXArray, packedTile: MLXArray? = nil,
         packedPreTile: MLXArray? = nil, preEscMask: MLXArray? = nil,
         preTileSizes: [Int] = [], preTileSK: Int = 0, preTileCount: Int = 0,
+        packedPreK3: MLXArray? = nil, preK3Base: Int = 0, preK3TileUints: Int = 0,
         escapes: MLXArray, rowOffsets: MLXArray
     ) {
         self.rows = rows
@@ -45,6 +51,9 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         self.preTileSizes = preTileSizes
         self.preTileSK = preTileSK
         self.preTileCount = preTileCount
+        self.packedPreK3 = packedPreK3
+        self.preK3Base = preK3Base
+        self.preK3TileUints = preK3TileUints
         self.escapes = escapes
         self.rowOffsets = rowOffsets
     }
@@ -69,6 +78,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             packedPreTile: built.packedPreTile, preEscMask: built.preEscMask,
             preTileSizes: built.preTileSizes, preTileSK: built.preTileSK,
             preTileCount: built.preTileCount,
+            packedPreK3: built.packedPreK3, preK3Base: built.preK3Base, preK3TileUints: built.preK3TileUints,
             escapes: built.escapes, rowOffsets: built.rowOffsets)
     }
 
@@ -86,6 +96,19 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             }
         }
         return bestBase
+    }
+
+    /// K3: the 7-wide exponent window [b, b + 6] holding the most weights (ties -> lowest b). b >= 1 keeps exact zeros and
+    /// subnormals as escapes; b <= 248 keeps b + 7 < 256 (the escape code 7 plus BASE3 never carries into the sign bit).
+    fileprivate static func bestExponentBase3(_ histHost: [UInt32]) -> Int {
+        var best = 0
+        var bestCount: UInt64 = 0
+        for b in 1 ... 248 {
+            var c: UInt64 = 0
+            for e in b ... b + 6 { c += UInt64(histHost[e]) }
+            if c > bestCount { bestCount = c; best = b }
+        }
+        return best
     }
 
     private static func makeParams(n: Int, k: Int, base: Int) -> MLXArray {
@@ -134,6 +157,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             struct PackedItem {
                 let item: Item
                 let base: Int
+                let base3: Int
                 let prm: MLXArray
                 let packed: MLXArray
                 let counts: MLXArray
@@ -141,7 +165,9 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             var packedItems: [PackedItem] = []
             packedItems.reserveCapacity(items.count)
             for item in items {
-                let base = bestExponentBase(item.hist.asArray(UInt32.self))
+                let histHost = item.hist.asArray(UInt32.self)
+                let base = bestExponentBase(histHost)
+                let base3 = bestExponentBase3(histHost)
                 let prm = makeParams(n: item.n, k: item.k, base: base)
                 let rowGroups = (item.n + 7) / 8
                 let out = encodePackCountKernel(
@@ -150,7 +176,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     outputShapes: [[item.n, (item.k / 32) * 12], [item.n]],
                     outputDTypes: [.uint32, .uint32])
                 packedItems.append(
-                    PackedItem(item: item, base: base, prm: prm, packed: out[0], counts: out[1]))
+                    PackedItem(item: item, base: base, base3: base3, prm: prm, packed: out[0], counts: out[1]))
             }
 
             // Pass 2: evaluate per-row escape counts + packed data, then build prefix sums.
@@ -165,6 +191,8 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 let preSizes: [Int]
                 let preSK: Int
                 let preTiles: Int
+                let preK3Counts: MLXArray?
+                let preK3TileRows: MLXArray?
                 let escapes: MLXArray
                 let rowOffsets: MLXArray
                 let ok: MLXArray
@@ -209,6 +237,8 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 var preSizes: [Int] = []
                 var preSK = 0
                 var preTiles = 0
+                var preK3Counts: MLXArray? = nil
+                var preK3TileRows: MLXArray? = nil
                 let wantTile = buildTileMask?[p.item.index] ?? true
                 let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
                 if let sizes = preSizesList?[p.item.index],
@@ -225,6 +255,16 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     preSizes = sizes
                     preSK = sk
                     preTiles = built.numTiles
+                    if Inkling2BytesProjection.preK3Enabled, sizes.count >= 2, sk == 8, k == 2304,
+                        p.base3 >= 1, p.base3 <= 248
+                    {
+                        let c = countPreK3GPU(
+                            tiled: built.tiled, escapes: escapes, rowOffsets: rowOffsets, k: k, sizes: sizes,
+                            base: p.base, base3: p.base3, numTiles: built.numTiles)
+                        preK3Counts = c.counts
+                        preK3TileRows = c.tileRows
+                        toEval.append(c.counts)
+                    }
                     toEval.append(built.tiled)
                     toEval.append(built.escMask)
                     toEval.append(built.mismatches)
@@ -251,6 +291,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                         packedItem: p, packedTile: packedTile, tileMM: tileMM,
                         packedPreTile: packedPreTile, preEscMask: preEscMask,
                         preTileMM: preTileMM, preSizes: preSizes, preSK: preSK, preTiles: preTiles,
+                        preK3Counts: preK3Counts, preK3TileRows: preK3TileRows,
                         escapes: escapes, rowOffsets: rowOffsets, ok: ok))
                 toEval.append(p.packed)
                 toEval.append(escapes)
@@ -260,10 +301,50 @@ public final class Inkling2BytesRows: @unchecked Sendable {
 
             // Pass 3: evaluate escapes, bit-exact verification booleans, and materialize storage.
             eval(toEval)
-            for f in finalItems {
+            // K3: per-tile table sizes -> bank tile stride (max over tiles), then pack + GPU verify (one more sync per chunk).
+            var k3Built: [Int: (k3: MLXArray, mm: MLXArray, stats: MLXArray, tileUints: Int, escapes: Int)] = [:]
+            var k3Eval: [MLXArray] = []
+            for (fi, f) in finalItems.enumerated() {
+                guard let counts = f.preK3Counts, let tr = f.preK3TileRows, let tiled = f.packedPreTile,
+                    f.ok.item(Bool.self), f.preTileMM?.item(UInt32.self) == 0
+                else { continue }
+                let ch = counts.asArray(UInt32.self)
+                var maxTable = 0
+                var total = 0
+                for t in 0 ..< f.preTiles {
+                    var sum = 0
+                    for b in 0 ..< 32 { sum += Int(ch[t * 32 + b]) }
+                    maxTable = max(maxTable, sum)
+                    total += sum
+                }
+                let tileBytes = (51264 + maxTable + 127) / 128 * 128
+                let kb = packPreK3GPU(
+                    tiled: tiled, escapes: f.escapes, rowOffsets: f.rowOffsets, counts: counts, tileRows: tr,
+                    k: f.packedItem.item.k, base: f.packedItem.base, base3: f.packedItem.base3,
+                    numTiles: f.preTiles, tileUints: tileBytes / 4)
+                k3Built[fi] = (kb.k3, kb.mismatches, kb.stats, tileBytes / 4, total)
+                k3Eval.append(kb.k3)
+                k3Eval.append(kb.mismatches)
+                k3Eval.append(kb.stats)
+            }
+            if !k3Eval.isEmpty { eval(k3Eval) }
+            for (fi, f) in finalItems.enumerated() {
                 if f.ok.item(Bool.self) {
                     let verifiedTile = (f.tileMM?.item(UInt32.self) == 0) ? f.packedTile : nil
                     let preOK = (f.preTileMM?.item(UInt32.self) == 0)
+                    var k3OK = false
+                    if preOK, let kb = k3Built[fi] {
+                        let mm = kb.mm.item(UInt32.self)
+                        let st = kb.stats.asArray(UInt32.self)
+                        k3OK = mm == 0
+                        if Inkling2BytesProjection.bytesLogEnabled {
+                            let line = "[K3] item=\(f.packedItem.item.index) n=\(f.packedItem.item.n) k=\(f.packedItem.item.k)"
+                                + " pre=1 k3=\(k3OK ? 1 : 0) verify_mismatch=\(mm) escapes=\(kb.escapes)"
+                                + " overflow_steps=0 bytes=\(kb.k3.nbytes) crown_bytes=\(f.packedPreTile?.nbytes ?? 0)"
+                                + " base3=\(f.packedItem.base3) tile_uints=\(kb.tileUints) max_block_escapes=\(st.count > 0 ? st[0] : 0)\n"
+                            FileHandle.standardError.write(line.data(using: .utf8)!)
+                        }
+                    }
                     results[f.packedItem.item.index] = Inkling2BytesRows(
                         rows: f.packedItem.item.n, columns: f.packedItem.item.k,
                         base: f.packedItem.base, packed: f.packedItem.packed,
@@ -273,6 +354,9 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                         preTileSizes: preOK ? f.preSizes : [],
                         preTileSK: preOK ? f.preSK : 0,
                         preTileCount: preOK ? f.preTiles : 0,
+                        packedPreK3: k3OK ? k3Built[fi]?.k3 : nil,
+                        preK3Base: k3OK ? f.packedItem.base3 : 0,
+                        preK3TileUints: k3OK ? (k3Built[fi]?.tileUints ?? 0) : 0,
                         escapes: f.escapes, rowOffsets: f.rowOffsets)
                 }
             }
@@ -950,6 +1034,239 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         return (out[0], out[1], mm, numTiles)
     }
 
+    /// K3 tile rows (as `buildPreTile2GPU`) + per (tile, block) escape counts at k = 3 (BASE3 window), from the bank's
+    /// verified 12-bit Pre-Add tiles: the pair words are their decode (fast path + `bytes_escape`), so the order is the kernel's.
+    fileprivate static func countPreK3GPU(
+        tiled: MLXArray, escapes: MLXArray, rowOffsets: MLXArray, k: Int, sizes: [Int],
+        base: Int, base3: Int, numTiles: Int
+    ) -> (counts: MLXArray, tileRows: MLXArray) {
+        var tileRowsHost: [UInt32] = []
+        var col = 0
+        for nseg in sizes {
+            let tiles = (nseg + 15) / 16
+            for t in 0 ..< tiles {
+                let first0 = t * 16
+                let nb0 = min(first0, nseg - 8)
+                let nb1 = first0 + 8 < nseg ? min(first0 + 8, nseg - 8) : nb0
+                tileRowsHost.append(UInt32(col + nb0))
+                tileRowsHost.append(UInt32(col + nb1))
+            }
+            col += nseg
+        }
+        let tileRows = MLXArray(tileRowsHost, [numTiles, 2])
+        let prm = MLXArray([UInt32(numTiles), UInt32(k / 32), UInt32(base), UInt32(base3), 0, 0, 0, 0], [8])
+        let counts = countK3Kernel(
+            [tiled, escapes, rowOffsets, tileRows, prm],
+            grid: (numTiles * 1024, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[numTiles * 32]], outputDTypes: [.uint32], initValue: 0)[0]
+        return (counts, tileRows)
+    }
+
+    /// 11-bit tile: 32 blocks of 11 words x 32 lanes (block b = 8 m + ks feeds steps ks + 16 m and
+    /// ks + 16 m + 8; words 0..10 = P0..P10 in place, P11..P15 from spare bits 14:10 / 30:26) | the 8 steps 64 + ks
+    /// (12-bit words) | `ushort start[32]` at byte 51,200 | escape exponent bytes from 51,264 (lane order, then escape-mask bit
+    /// order: lo halves of P0..P15, then hi halves). Stride = round128(51,264 + the bank's max table bytes). Verified on the GPU
+    /// against the 12-bit decode by an independent decode of the format; any mismatch keeps the bank on k = 4.
+    fileprivate static func packPreK3GPU(
+        tiled: MLXArray, escapes: MLXArray, rowOffsets: MLXArray, counts: MLXArray, tileRows: MLXArray,
+        k: Int, base: Int, base3: Int, numTiles: Int, tileUints: Int
+    ) -> (k3: MLXArray, mismatches: MLXArray, stats: MLXArray) {
+        let prm = MLXArray(
+            [UInt32(numTiles), UInt32(k / 32), UInt32(base), UInt32(base3), UInt32(tileUints), 0, 0, 0], [8])
+        let out = packK3Kernel(
+            [tiled, escapes, rowOffsets, counts, tileRows, prm],
+            grid: (numTiles * 1024, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[numTiles, tileUints], [4]], outputDTypes: [.uint32, .uint32], initValue: 0)
+        let mm = verifyK3Kernel(
+            [out[0], tiled, escapes, rowOffsets, counts, tileRows, prm],
+            grid: (numTiles * 1024, 1, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+        return (out[0], mm, out[1])
+    }
+
+    private static let k3Helpers = """
+// 12-bit Pre-Add pair words of one row (fast decode + bytes_escape for code-15 elements), exactly as the kernel feeds its MMAs.
+inline void k3_crown_row(thread uint* pw, uint u0, uint u1, uint u2, uint b2,
+    const device uint* esc, const device uint* offs, uint row, uint k0) {
+    const uint q0 = u0 & 0x87FF87FFu, q1 = u1 & 0x87FF87FFu, q2 = u2 & 0x87FF87FFu, q3 = bytes_pre_q67(u0, u1, u2);
+    uint p0 = q0 + b2, p1 = q1 + b2, p2 = q2 + b2, p3 = q3 + b2;
+    uint m = ((q0 & 0x0780u) == 0x0780u ? 1u : 0u) | ((q0 & 0x07800000u) == 0x07800000u ? 2u : 0u)
+        | ((q1 & 0x0780u) == 0x0780u ? 4u : 0u) | ((q1 & 0x07800000u) == 0x07800000u ? 8u : 0u)
+        | ((q2 & 0x0780u) == 0x0780u ? 16u : 0u) | ((q2 & 0x07800000u) == 0x07800000u ? 32u : 0u)
+        | ((q3 & 0x0780u) == 0x0780u ? 64u : 0u) | ((q3 & 0x07800000u) == 0x07800000u ? 128u : 0u);
+    while (m != 0u) {
+        const uint t = ctz(m); m &= m - 1u;
+        const uint e = bytes_escape(esc, offs, row, k0 + t), p = t >> 1, sh = (t & 1u) << 4;
+        const uint lm = ~(0x7F80u << sh), lv = (e << 7) << sh;
+        if (p == 0u) p0 = (p0 & lm) | lv; else if (p == 1u) p1 = (p1 & lm) | lv;
+        else if (p == 2u) p2 = (p2 & lm) | lv; else p3 = (p3 & lm) | lv;
+    }
+    pw[0] = p0; pw[1] = p1; pw[2] = p2; pw[3] = p3;
+}
+// The 16 pair words of K3 block b (steps ks + 16 m, ks + 16 m + 8) for one lane: P0..P7 = first step, P8..P15 = second.
+inline void k3_block_pairs(thread uint* P, const device uint* tiled, const device uint* esc, const device uint* offs,
+    const device uint* tileRows, uint nsb, uint tile, uint b, uint lane, uint b2) {
+    const uint qid = lane >> 2u, fm = (qid & 4u) + ((lane >> 1u) & 3u), sub = (qid & 2u) | (lane & 1u);
+    const uint row0 = tileRows[tile * 2u] + fm, row1 = tileRows[tile * 2u + 1u] + fm;
+    const uint ks = b & 7u, m = b >> 3u;
+    for (uint h = 0u; h < 2u; h++) {
+        const uint s = ks + 16u * m + 8u * h;
+        const device uint* tp = tiled + (size_t(tile) * nsb + s) * 192u;
+        const uint4 wA = ((const device uint4*)tp)[lane];
+        const uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+        const uint k0 = s * 32u + sub * 8u;
+        k3_crown_row(P + 8u * h, wA.x, wA.y, wA.z, b2, esc, offs, row0, k0);
+        k3_crown_row(P + 8u * h + 4u, wA.w, wB.x, wB.y, b2, esc, offs, row1, k0);
+    }
+}
+// k = 3 code of one BF16 half: exponent - BASE3 in 0..6, else 7 (escape).
+inline uint k3_code(uint v, uint base3) {
+    const uint e = (v >> 7) & 0xFFu;
+    return (e >= base3 && e <= base3 + 6u) ? (e - base3) : 7u;
+}
+"""
+
+    /// Per (tile, block): the number of k = 3 escapes over the block's 32 lanes x 32 halves.
+    private static let countK3Kernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_k3_count",
+        inputNames: ["tiled", "esc", "offs", "tileRows", "prm"],
+        outputNames: ["counts"],
+        source: """
+            const uint g = thread_position_in_grid.x, lane = g & 31u, b = (g >> 5) & 31u, tile = g >> 10;
+            const uint numTiles = prm[0], nsb = prm[1], base = prm[2], base3 = prm[3];
+            if (tile >= numTiles) return;
+            const uint b2 = (base * 0x10001u) << 7;
+            uint P[16];
+            k3_block_pairs(P, tiled, esc, offs, tileRows, nsb, tile, b, lane, b2);
+            uint c = 0u;
+            for (uint i = 0u; i < 16u; i++) {
+                c += (k3_code(P[i] & 0xFFFFu, base3) == 7u) ? 1u : 0u;
+                c += (k3_code(P[i] >> 16, base3) == 7u) ? 1u : 0u;
+            }
+            const uint total = simd_sum(c);
+            if (lane == 0u) counts[tile * 32u + b] = total;
+            """,
+        header: header + preTilePackHelpers + k3Helpers)
+
+    /// Writes the K3 tile words, the 8 12-bit steps, the block starts and the escape bytes.
+    private static let packK3Kernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_k3_pack",
+        inputNames: ["tiled", "esc", "offs", "counts", "tileRows", "prm"],
+        outputNames: ["k3", "stats"],
+        source: """
+            const uint g = thread_position_in_grid.x, lane = g & 31u, b = (g >> 5) & 31u, tile = g >> 10;
+            const uint numTiles = prm[0], nsb = prm[1], base = prm[2], base3 = prm[3], TU = prm[4];
+            if (tile >= numTiles) return;
+            const uint b2 = (base * 0x10001u) << 7;
+            uint P[16];
+            k3_block_pairs(P, tiled, esc, offs, tileRows, nsb, tile, b, lane, b2);
+            uint q[16];
+            uint M = 0u;
+            for (uint i = 0u; i < 16u; i++) {
+                const uint lo = P[i] & 0xFFFFu, hi = P[i] >> 16;
+                const uint cl = k3_code(lo, base3), chh = k3_code(hi, base3);
+                q[i] = (lo & 0x807Fu) | (cl << 7) | (((hi & 0x807Fu) | (chh << 7)) << 16);
+                M |= (cl == 7u ? 1u : 0u) << i;
+                M |= (chh == 7u ? 1u : 0u) << (16u + i);
+            }
+            uint W[11];
+            for (uint i = 0u; i < 11u; i++) W[i] = q[i];
+            for (uint kk = 0u; kk < 5u; kk++) {
+                const uint x = q[11u + kk];
+                for (uint h = 0u; h < 2u; h++) {
+                    const uint f = (x >> (16u * h)) & 0xFFFFu;
+                    const uint mt = f & 0x7Fu, c3 = (f >> 7) & 7u, sg = f >> 15;
+                    W[2u * kk] |= (mt & 0x1Fu) << (10u + 16u * h);
+                    W[2u * kk + 1u] |= ((mt >> 5) & 3u) << (10u + 16u * h);
+                    W[2u * kk + 1u] |= c3 << (12u + 16u * h);
+                    W[10] |= sg << (10u + kk + 16u * h);
+                }
+            }
+            device uint* T = k3 + size_t(tile) * TU;
+            for (uint w = 0u; w < 11u; w++) T[b * 352u + w * 32u + lane] = W[w];
+            // block start = escapes of the tile's earlier blocks; lane start = prefix over lanes (escape-mask bit order inside a lane)
+            uint bstart = 0u;
+            for (uint bb = 0u; bb < b; bb++) bstart += counts[tile * 32u + bb];
+            const uint cnt = popcount(M);
+            const uint lstart = simd_prefix_exclusive_sum(cnt);
+            device atomic_uint* TA = (device atomic_uint*)T;
+            uint j = 0u;
+            uint mm = M;
+            while (mm != 0u) {
+                const uint t = ctz(mm); mm &= mm - 1u;
+                const uint i = t & 15u, sh = (t >> 4) * 16u;
+                const uint e = (P[i] >> (sh + 7u)) & 0xFFu;
+                const uint off = 51264u + bstart + lstart + j; j++;
+                atomic_fetch_or_explicit(TA + (off >> 2), e << ((off & 3u) * 8u), memory_order_relaxed);
+            }
+            const uint total = simd_sum(cnt);
+            if (lane == 0u) {
+                const uint off = 51200u + 2u * b;
+                atomic_fetch_or_explicit(TA + (off >> 2), (bstart & 0xFFFFu) << ((off & 2u) * 8u), memory_order_relaxed);
+                atomic_fetch_max_explicit((device atomic_uint*)stats, total, memory_order_relaxed);
+            }
+            if (b < 8u) {
+                const device uint* src = tiled + (size_t(tile) * nsb + 64u + b) * 192u;
+                device uint* dst = T + 11264u + 192u * b;
+                for (uint w = 0u; w < 4u; w++) dst[lane * 4u + w] = src[lane * 4u + w];
+                for (uint w = 0u; w < 2u; w++) dst[128u + lane * 2u + w] = src[128u + lane * 2u + w];
+            }
+            """,
+        header: header + preTilePackHelpers + k3Helpers)
+
+    /// Independent decode of every K3 block (in-place / assembled words, + B3, escape mask, table bytes) and the copied
+    /// 12-bit steps, against the 12-bit decode. Output: mismatch count (0 = the bank may use K3).
+    private static let verifyK3Kernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_k3_verify",
+        inputNames: ["k3", "tiled", "esc", "offs", "counts", "tileRows", "prm"],
+        outputNames: ["mm"],
+        source: """
+            const uint g = thread_position_in_grid.x, lane = g & 31u, b = (g >> 5) & 31u, tile = g >> 10;
+            const uint numTiles = prm[0], nsb = prm[1], base = prm[2], base3 = prm[3], TU = prm[4];
+            if (tile >= numTiles) return;
+            const uint b2 = (base * 0x10001u) << 7, B3 = (base3 * 0x10001u) << 7;
+            uint P[16];
+            k3_block_pairs(P, tiled, esc, offs, tileRows, nsb, tile, b, lane, b2);
+            const device uint* T = k3 + size_t(tile) * TU;
+            const device uint* bp = T + b * 352u;
+            uint W[11];
+            for (uint w = 0u; w < 11u; w++) W[w] = bp[w * 32u + lane];
+            uint q[16];
+            for (uint i = 0u; i < 11u; i++) q[i] = W[i] & 0x83FF83FFu;
+            for (uint kk = 0u; kk < 5u; kk++)
+                q[11u + kk] = ((W[2u * kk] >> 10) & 0x001F001Fu) | ((W[2u * kk + 1u] >> 5) & 0x03E003E0u)
+                    | ((W[10] << (5u - kk)) & 0x80008000u);
+            uint M = 0u;
+            for (uint i = 0u; i < 16u; i++) M |= (((q[i] + 0x00800080u) & 0x04000400u) >> 10) << i;
+            const uint cnt = popcount(M);
+            const uint ebase = simd_prefix_exclusive_sum(cnt);
+            const device ushort* toffs = (const device ushort*)((const device uchar*)T + 51200u);
+            const device uchar* tab = (const device uchar*)T + 51264u + uint(toffs[b]) + ebase;
+            uint p[16];
+            for (uint i = 0u; i < 16u; i++) p[i] = q[i] + B3;
+            uint kk2 = 0u;
+            uint mm2 = M;
+            while (mm2 != 0u) {
+                const uint t = ctz(mm2); mm2 &= mm2 - 1u;
+                const uint e = uint(tab[kk2]); kk2++;
+                const uint i = t & 15u, sh = (t >> 4) * 16u;
+                p[i] = (p[i] & ~(0x7F80u << sh)) | ((e << 7) << sh);
+            }
+            uint bad = 0u;
+            for (uint i = 0u; i < 16u; i++) bad += (p[i] != P[i]) ? 1u : 0u;
+            uint bstart = 0u;
+            for (uint bb = 0u; bb < b; bb++) bstart += counts[tile * 32u + bb];
+            if (lane == 0u && uint(toffs[b]) != bstart) bad += 1u;
+            if (b < 8u) {
+                const device uint* src = tiled + (size_t(tile) * nsb + 64u + b) * 192u;
+                const device uint* dst = T + 11264u + 192u * b;
+                for (uint w = 0u; w < 4u; w++) bad += (dst[lane * 4u + w] != src[lane * 4u + w]) ? 1u : 0u;
+                for (uint w = 0u; w < 2u; w++) bad += (dst[128u + lane * 2u + w] != src[128u + lane * 2u + w]) ? 1u : 0u;
+            }
+            if (bad != 0u) atomic_fetch_add_explicit((device atomic_uint*)mm, bad, memory_order_relaxed);
+            """,
+        header: header + preTilePackHelpers + k3Helpers)
+
     private static let preTilePackHelpers = """
 inline void bytes_pack_pre8(uint2 s, uint cd, thread uint& u0, thread uint& u1, thread uint& u2) {
     uint q[8];
@@ -1411,6 +1728,84 @@ uint em = escMask[gtile * SK + ks];
 threadgroup float buf[SK * 128];
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#define K3_X(ub, vb) \\
+    if constexpr (PAIRED_X) { const uint4 xy = *pairInput; pairInput += SK * 8u; \\
+        ub = as_type<bfloat4>(ushort4(xy)); vb = as_type<bfloat4>(ushort4(xy >> 16u)); } \\
+    else if constexpr (SHUF) { const uint4 xw = *((const device uint4*)xP); xP += SK * 32u; \\
+        const uint2 mr = as_type<uint2>(ushort4(xw >> sh)); \\
+        ub = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01)), simd_shuffle(mr.y, ushort(src01)))); \\
+        vb = as_type<bfloat4>(uint2(simd_shuffle(mr.x, ushort(src01 >> 16)), simd_shuffle(mr.y, ushort(src01 >> 16)))); } \\
+    else { ub = as_type<bfloat4>(ushort4((*((const device uint4*)xp0)) >> sh)); \\
+        vb = xDelta == 0u ? ub : as_type<bfloat4>(ushort4((*((const device uint4*)(xp0 + xDelta))) >> sh)); xp0 += SK * 32u; }
+if constexpr (K3) {
+    // 11-bit decode: steps ks + 16 m and ks + 16 m + 8 from one 11-word block, then the 12-bit step 64 + ks.
+    // Same steps, same order and same MMAs as the 12-bit path, so the output is bit-identical.
+    if (ks < NSB) {
+        constexpr uint B3 = (uint(BASE3) * 0x10001u) << 7;
+        const device uint* tb = packed + size_t(gtile) * uint(K3TU);
+        const device ushort* toffs = (const device ushort*)((const device uchar*)tb + 51200u);
+        const device uchar* tbytes = (const device uchar*)tb + 51264u;
+        #pragma clang loop unroll(disable)
+        for (int mm = 0; mm < 4; mm++) {
+            const uint b = uint(mm) * 8u + uint(ks);
+            const device uint* bp = tb + b * 352u;
+            const uint W0 = bp[lane], W1 = bp[32u + lane], W2 = bp[64u + lane], W3 = bp[96u + lane], W4 = bp[128u + lane], W5 = bp[160u + lane];
+            const uint W6 = bp[192u + lane], W7 = bp[224u + lane], W8 = bp[256u + lane], W9 = bp[288u + lane], W10 = bp[320u + lane];
+            uint q[16];
+            q[0] = W0 & 0x83FF83FFu; q[1] = W1 & 0x83FF83FFu; q[2] = W2 & 0x83FF83FFu; q[3] = W3 & 0x83FF83FFu;
+            q[4] = W4 & 0x83FF83FFu; q[5] = W5 & 0x83FF83FFu; q[6] = W6 & 0x83FF83FFu; q[7] = W7 & 0x83FF83FFu;
+            q[8] = W8 & 0x83FF83FFu; q[9] = W9 & 0x83FF83FFu; q[10] = W10 & 0x83FF83FFu;
+            q[11] = ((W0 >> 10) & 0x001F001Fu) | ((W1 >> 5) & 0x03E003E0u) | ((W10 << 5) & 0x80008000u);
+            q[12] = ((W2 >> 10) & 0x001F001Fu) | ((W3 >> 5) & 0x03E003E0u) | ((W10 << 4) & 0x80008000u);
+            q[13] = ((W4 >> 10) & 0x001F001Fu) | ((W5 >> 5) & 0x03E003E0u) | ((W10 << 3) & 0x80008000u);
+            q[14] = ((W6 >> 10) & 0x001F001Fu) | ((W7 >> 5) & 0x03E003E0u) | ((W10 << 2) & 0x80008000u);
+            q[15] = ((W8 >> 10) & 0x001F001Fu) | ((W9 >> 5) & 0x03E003E0u) | ((W10 << 1) & 0x80008000u);
+            uint M = 0u;
+            #pragma unroll
+            for (int i = 0; i < 16; i++) M |= (((q[i] + 0x00800080u) & 0x04000400u) >> 10) << i;
+            const uint cnt = popcount(M);
+            const uint ebase = simd_prefix_exclusive_sum(cnt);
+            uint p[16];
+            #pragma unroll
+            for (int i = 0; i < 16; i++) p[i] = q[i] + B3;
+            if (simd_any(M != 0u)) {
+                const device uchar* tab = tbytes + uint(toffs[b]) + ebase;
+                uint kq = 0u;
+                while (M != 0u) {
+                    const uint t = ctz(M); M &= M - 1u;
+                    const uint e = uint(tab[kq]); kq++;
+                    const uint i = t & 15u, shh = (t >> 4) * 16u;
+                    p[i] = (p[i] & ~(0x7F80u << shh)) | ((e << 7) << shh);
+                }
+            }
+            {
+                bfloat4 ub, vb;
+                K3_X(ub, vb)
+                bytes_mma_1pair(a0, p[0], ub.x, vb.x); bytes_mma_1pair(a1, p[4], ub.x, vb.x);
+                bytes_mma_1pair(a0, p[1], ub.y, vb.y); bytes_mma_1pair(a1, p[5], ub.y, vb.y);
+                bytes_mma_1pair(a0, p[2], ub.z, vb.z); bytes_mma_1pair(a1, p[6], ub.z, vb.z);
+                bytes_mma_1pair(a0, p[3], ub.w, vb.w); bytes_mma_1pair(a1, p[7], ub.w, vb.w);
+            }
+            {
+                bfloat4 ub, vb;
+                K3_X(ub, vb)
+                bytes_mma_1pair(a0, p[8], ub.x, vb.x); bytes_mma_1pair(a1, p[12], ub.x, vb.x);
+                bytes_mma_1pair(a0, p[9], ub.y, vb.y); bytes_mma_1pair(a1, p[13], ub.y, vb.y);
+                bytes_mma_1pair(a0, p[10], ub.z, vb.z); bytes_mma_1pair(a1, p[14], ub.z, vb.z);
+                bytes_mma_1pair(a0, p[11], ub.w, vb.w); bytes_mma_1pair(a1, p[15], ub.w, vb.w);
+            }
+        }
+        {
+            const device uint* tp = tb + 11264u + uint(ks) * 192u;
+            const uint4 wA = ((const device uint4*)tp)[lane];
+            const uint2 wB = ((const device uint2*)(tp + 128u))[lane];
+            const uint s9 = 64u + uint(ks);
+            bfloat4 ub, vb;
+            K3_X(ub, vb)
+            bytes_pre_mma_2x(a0, a1, wA, wB, ((em >> 8) & 1u) != 0u, esc, offs, wrow0, d1, s9 * 32u + sub * 8u, B2, ub, vb);
+        }
+    }
+} else
 if (ks < NSB) {
     const device uint* tp = packed + (size_t(gtile) * NSB + ks) * 192u;
     uint4 wA = ((const device uint4*)tp)[lane];
@@ -2269,6 +2664,16 @@ public enum Inkling2BytesProjection {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FLAT_PROJECTION_PAIRS"] != "0"
     private static let pairInputs = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROJECTION_PAIRS"] != "0"
 
+    /// `DARKBLOOM_INKLING2_PRE_K3=0` disables K3 (11-bit QKV Pre-Add weights with inline escape bytes); the QKV banks
+    /// then stay on the k = 4 Pre-Add tiles. Default ON; a bank whose K3 GPU verify fails stays on k = 4 either way.
+    static let preK3Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PRE_K3"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    /// `DARKBLOOM_INKLING2_BYTES_LOG=1` prints one `[K3]` line per QKV bank at load (stderr): K3 on/off, verify, escapes, bytes.
+    static let bytesLogEnabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BYTES_LOG"] == "1"
     /// `DARKBLOOM_INKLING2_SEG_PRE=0` disables tile-interleaved Pre-Add NR=2/PF=1 `segmentedPreKernel`.
     static let segPreEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SEG_PRE"]?
@@ -2558,7 +2963,7 @@ public enum Inkling2BytesProjection {
     /// Returns the cached `packedPreTile` for `weights` without encoding on miss.
     static func cachedPreTile(_ weights: [MLXArray]) -> MLXArray? {
         guard let key = weightIdentities(weights) else { return nil }
-        return lock.withLock { banks[key]?.bank?.packedPreTile }
+        return lock.withLock { banks[key]?.bank.flatMap { $0.packedPreK3 ?? $0.packedPreTile } }
     }
 
     private static func dtypeCode(_ dtype: DType) -> Int {
@@ -2744,6 +3149,7 @@ public enum Inkling2BytesProjection {
             ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
             ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
             ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs),
+            ("K3", bank.preK3Base > 0), ("BASE3", max(1, bank.preK3Base)), ("K3TU", max(1, bank.preK3TileUints)),
         ]
         for i in 0 ..< 8 {
             template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
@@ -2803,7 +3209,7 @@ public enum Inkling2BytesProjection {
                 guard let entry = bankEntry(spec.segments.map(\.weight), preSizes: spec.sizes),
                     let ids = weightIdentities(entry.snapshots), let bank = entry.bank,
                     bank.preTileSK == spec.sk, bank.preTileSizes == spec.sizes,
-                    let tile = bank.packedPreTile, let mask = bank.preEscMask
+                    let tile = bank.packedPreK3 ?? bank.packedPreTile, let mask = bank.preEscMask
                 else { return nil }
                 func prepare(touch: Bool) -> MLXFast.MLXFastKernel.Launch {
                     preparePreProduct(
@@ -2901,7 +3307,8 @@ public enum Inkling2BytesProjection {
             let key = LaunchKey(
                 kind: hasTouch ? 17 : 7, k: k, rows: rows, total: total, base: bank.base, sk: sk,
                 sizesHash: sizesHash, sourcesHash: sourcesHash,
-                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12))
+                flags: (outType == .float32 ? 1 : 0) + (shuf ? 16 : 0) + (paired ? 32 : 0) + (segments.count << 12)
+                    + (bank.preK3Base << 16) + (bank.preK3TileUints << 24))
             let launch = launches.launch(key) {
                 preparePreProduct(
                     segments: segments, sizes: sizes, k: k, sk: sk, rows: rows, total: total,
@@ -2914,7 +3321,7 @@ public enum Inkling2BytesProjection {
             } else {
                 operands = xs
             }
-            var args = operands + [preTile, bank.escapes, bank.rowOffsets, escMask, Inkling2Kernels.liveRowsScalar()]
+            var args = operands + [bank.packedPreK3 ?? preTile, bank.escapes, bank.rowOffsets, escMask, Inkling2Kernels.liveRowsScalar()]
             if let slcDep { args.append(slcDep) }
             return launch(args)[0]
         }
