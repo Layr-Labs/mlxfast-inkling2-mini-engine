@@ -2597,6 +2597,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let bitrev: Bool
         let gateUpTraversal: GateUpTraversal?
         let downTraversal: GateUpTraversal?
+        fileprivate var tail8Verified = false  // protected by regNaxLock
 
         init(
             format: Inkling2ExpertFormat, experts: Int, outputs: Int, inputs: Int,
@@ -2742,6 +2743,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         if let s = sampleMX {
             warmDownTraversal(s, variants: mxVariants, traversal: GateUpTraversal.fromEnv(Inkling2PrefillOpt.preDnColBandMX) ?? mxDnSel)
         }
+        prepareTail8(model)
         Memory.clearCache()
         ensureWiredResidency()
     }
@@ -3260,12 +3262,187 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         return launch([x, order])[0]
     }
 
+    /// Probe the device-slice operand layout once during preparation. The result contains one
+    /// (row, group of four gate columns) per lane, or a sentinel on any layout mismatch.
+    private static let tailLayoutKernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_tail_layout", inputNames: ["x"], outputNames: ["result"],
+        source: #"""
+constexpr auto d16 = rnax::matmul2d_descriptor(16, 32, 16, false, true, true,
+    rnax::matmul2d_descriptor::mode::multiply_accumulate);
+rnax::matmul2d<d16, metal::execution_simdgroup> op16;
+rnax::TailOp op8;
+auto w16 = op16.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+auto w8 = op8.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+auto view = rnax::tail_view(x, 16);
+auto a = view.slice<16, 8>(0, 0);
+auto c = op8.get_destination_cooperative_tensor<
+    rnax::strip_as_t<decltype(a)>, rnax::strip_as_t<decltype(w8)>, float>();
+bool ok = w8.get_capacity() == 16 && w16.get_capacity() == 16;
+if (ok) {
+    for (ushort j = 0; j < 16; ++j) {
+        if (!w16.is_valid_element(j) || !w8.is_valid_element(j)) { ok = false; break; }
+        auto u = w8.get_multidimensional_index(j), v = w16.get_multidimensional_index(j);
+        ok = ok && u[0] == v[0] && u[1] == v[1];
+    }
+}
+uint code = 32u;
+if (ok && c.get_capacity() >= 8 && c.is_valid_element(ushort(0))) {
+    const auto start = c.get_multidimensional_index(ushort(0));
+    const uint col = uint(start[0]), row = uint(start[1]);
+    const ushort hi = rnax::tail_high(c);
+    ok = col < 16 && col % 4 == 0 && row < 8 && hi + 4 <= c.get_capacity();
+    uint valid = 0;
+    for (ushort j = 0; j < c.get_capacity(); ++j) {
+        if (!c.is_valid_element(j)) continue;
+        ++valid;
+        const auto p = c.get_multidimensional_index(j);
+        const bool upper = j >= hi;
+        const uint n = upper ? uint(j - hi) : uint(j);
+        ok = ok && n < 4 && uint(p[0]) == col + n + (upper ? 16u : 0u) && uint(p[1]) == row;
+    }
+    if (ok && valid == 8) code = row * 4u + col / 4u;
+}
+result[thread_position_in_grid.x] = code;
+"""#, header: activationHeader + "\n" + regNaxHeader)
+
+    // The last incomplete 16-row fragment is unique per expert. Flag 2 covers the
+    // other column half of flag 1, so only flag 1 may fill their shared slot.
+    private static let gatherTailKernel = MLXFast.metalKernel(
+        name: "inkling2_regnax_gather_tail", inputNames: ["x", "tiles", "order"],
+        outputNames: ["tail"], source: #"""
+const uint item = threadgroup_position_in_grid.y;
+const int4 t = reinterpret_cast<const device int4*>(tiles)[item];
+if (t.x < 0 || t.w == 2 || t.z <= 0) return;
+const uint len = uint(t.z) & 15u;
+if (len == 0u || len > 8u) return;
+const uint r = threadgroup_position_in_grid.x;
+const uint slot = uint(t.y + t.z) - len + min(r, len - 1u);
+const uint src = uint(order[slot]) / uint(TOPK);
+const uint dst = uint(t.x) * 8u + r;
+constexpr uint stride = uint(K / 8);
+for (uint j = thread_index_in_threadgroup; j < stride; j += threads_per_threadgroup.x) {
+    reinterpret_cast<device uint4*>(tail)[dst * stride + j] =
+        reinterpret_cast<const device uint4*>(x)[src * stride + j];
+}
+"""#)
+
+    private static func gatherTail(
+        _ x: MLXArray, tiles: MLXArray, order: MLXArray, bank: Bank, topK: Int, maxTiles: Int
+    ) -> MLXArray {
+        let key = Key(kind: 608, format: 0, n: maxTiles, k: bank.inputs, experts: bank.experts,
+            topK: topK, rows: x.dim(0), tile: Tile())
+        let launch = launches.launch(key) {
+            gatherTailKernel.prepare(
+                template: [("K", bank.inputs), ("TOPK", topK)],
+                grid: (8 * 144, maxTiles, 1), threadGroup: (144, 1, 1),
+                outputShapes: [[bank.experts * 8, bank.inputs]], outputDTypes: [.bfloat16])
+        }
+        return launch([x, tiles, order])[0]
+    }
+
+    // Only publish the specialization for this model's prepared banks after a bitwise
+    // comparison on two synthetic routing distributions. No host reads during prefill.
+    private static func prepareTail8(_ model: Inkling2Model) {
+        guard envFlag("INK2_REGNAX_TAIL8"), regNaxAdaptMode == 3,
+            gatherRegBK(forFormat: .nvfp4) == 16, downBKSpec(forFormat: .nvfp4) == (16, true),
+            Device.defaultDevice().deviceType == .gpu else { return }
+        let log = ProcessInfo.processInfo.environment["INK2_REGNAX_TAIL8_LOG"] == "1"
+        let layout = tailLayoutKernel(
+            [MLXArray.zeros([8, 16], dtype: .bfloat16)], grid: (32, 1, 1),
+            threadGroup: (32, 1, 1), outputShapes: [[32]], outputDTypes: [.uint32])[0]
+        guard Set(layout.asArray(UInt32.self)) == Set(UInt32(0) ..< 32) else {
+            if log { fputs("[regnax-tail] unsupported fragment layout\n", stderr) }
+            return
+        }
+        var checked = Set<Int>()
+        var verified = [RegNaxBank]()
+        for layer in model.model.layers {
+            let mlp = layer.mlp
+            guard mlp.router.topK == 8,
+                let gu = mlp.experts.gateUp as? Inkling2QuantizedExpertBank,
+                let dw = mlp.experts.down as? Inkling2QuantizedExpertBank,
+                gu.format == .nvfp4, dw.format == .nvfp4,
+                let up = Bank(gu), let dn = Bank(dw), up.inputs == 2304, dn.inputs == 1152,
+                up.outputs == 2304, dn.outputs == 2304, up.experts == 128, dn.experts == 128,
+                let pu = regNaxLookup(gu.weight), let pd = regNaxLookup(dw.weight),
+                pu.rankLut == nil, pd.rankLut == nil
+            else { continue }
+            let variant = (pu.allFit ? 1 : 0) | (pd.allFit ? 2 : 0)
+                | (pu.bitrev ? 4 : 0) | (pd.bitrev ? 8 : 0)
+            if checked.insert(variant).inserted {
+                let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
+                for seed in [31, 79] {
+                    let plan = downGridSample(rows: 512, experts: 128, topK: 8, skewed: seed == 31, seed: seed)
+                    let input = MLXRandom.normal([512, up.inputs], key: MLXRandom.key(UInt64(seed))).asType(.bfloat16)
+                    func project(_ tail: Bool, trace: ((MLXArray) -> Void)? = nil) -> (MLXArray, MLXArray) {
+                        let activated = runRegNaxOne(
+                            input, tiles: plan.tiles, order: plan.order, bank: up, pack: pu,
+                            topK: 8, pairs: plan.pairs, maxTiles: plan.maximumTiles, up: true,
+                            table: true, gatherBK: 16, useACT: true, tail8: tail, trace: trace, caps: caps)
+                        let output = runRegNaxOne(
+                            activated, tiles: plan.tiles, order: plan.order, bank: dn, pack: pd,
+                            topK: 8, pairs: plan.pairs, maxTiles: plan.maximumTiles, up: false,
+                            table: false, gatherBK: 16, useACT: true, tail8: tail, trace: trace,
+                            caps: constants.caps(mlp.gateSoftcap, mlp.upSoftcap))
+                        return (activated, output)
+                    }
+                    let ref = project(false), trial = project(true)
+                    for (a, b) in [(ref.0, trial.0), (ref.1, trial.1)] {
+                        guard all(isFinite(a)).item(Bool.self),
+                            all(a.view(dtype: .uint16) .== b.view(dtype: .uint16)).item(Bool.self)
+                        else {
+                            if log { fputs("[regnax-tail] bit mismatch\n", stderr) }
+                            return
+                        }
+                    }
+                    if log {
+                        let meta = plan.tiles.asArray(Int32.self)
+                        // Sample one actual shape choice per slab. Do not time the trace PSO.
+                        var traces = [MLXArray]()
+                        let traced = project(true) { traces.append($0) }
+                        eval(traced.1)
+                        guard traces.count == 2 else { return }
+                        let emits = traces.map { $0.asArray(UInt32.self) }
+                        var counts = [0, 0]
+                        for i in stride(from: 0, to: meta.count, by: 4) where meta[i] >= 0 && meta[i + 3] != 2 {
+                            let rem = (Int(meta[i + 2]) - 1) % 32 + 1
+                            let shape = UInt32((rem + 7) / 8 * 8)
+                            guard emits.allSatisfy({ $0[i / 4] == shape }) else {
+                                fputs("[regnax-tail] dispatch mismatch\n", stderr)
+                                return
+                            }
+                            if shape == 8 { counts[0] += 1 }
+                            if shape == 24 { counts[1] += 1 }
+                        }
+                        guard counts[0] > 0, counts[1] > 0 else { return }
+                        func elapsed(_ tail: Bool) -> Double {
+                            let start = DispatchTime.now().uptimeNanoseconds
+                            eval(project(tail).1)
+                            return Double(DispatchTime.now().uptimeNanoseconds - start)
+                        }
+                        var deltas = [Double]()
+                        for _ in 0 ..< 5 {
+                            let a = elapsed(false), b = elapsed(true), c = elapsed(true), d = elapsed(false)
+                            deltas.append(((a - b) + (d - c)) * 0.5)
+                        }
+                        let ms = deltas.sorted()[2] * 44e-6
+                        fputs("[regnax-tail] seed=\(seed) executed8=\(counts[0]) executed24=\(counts[1]) bit-exact delta44ms=\(ms)\n", stderr)
+                    }
+                }
+            }
+            verified.append(pu)
+            verified.append(pd)
+        }
+        regNaxLock.withLock { for pack in verified { pack.tail8Verified = true } }
+    }
+
     private static func runRegNaxOne(
         _ input: MLXArray, tiles: MLXArray, order: MLXArray, bank: Bank, pack: RegNaxBank,
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
         gatherBK: Int = 0, useACT: Bool = false,
         allFitOverride: Bool? = nil, rankCBOverride: Bool? = nil,
-        directRankOverride: Bool? = nil, traversalOverride: GateUpTraversal? = nil, caps: MLXArray
+        directRankOverride: Bool? = nil, traversalOverride: GateUpTraversal? = nil,
+        tail8: Bool = false, trace: ((MLXArray) -> Void)? = nil, caps: MLXArray
     ) -> MLXArray {
         let isMx = bank.format == .mxfp8
         let opt = Inkling2PrefillOpt.moePrefillOpt
@@ -3336,8 +3513,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (compactGrid ? 1 << 23 : 0) + (nvUnpackBitrev ? 1 << 24 : 0) + (banded ? 1 << 25 : 0)
             + (colBand << 26)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
+        let instrument = trace != nil
+        let layout = effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0)
         let key = Key(
-            kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
+            kind: kind, format: layout + (tail8 ? 1 : 0) + (instrument ? 2 : 0),
             n: bank.outputs, k: bank.inputs, experts: bank.experts, topK: topK, rows: pairs,
             tile: Tile(rows: 64, columns: 32, depth: tileDepth, rowGroups: 2, columnGroups: effSgN, padding: 0))
         let gx = gridXY ? (nGroups * effThreads) : (gridTiles * effThreads)
@@ -3359,8 +3538,11 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
                     outputDTypes: [.bfloat16])
             } else {
-                return regNaxNVFP4Kernel.prepare(
+                let kernel = instrument ? regNaxTraceKernel : regNaxNVFP4Kernel
+                let shape = [outRows, up ? bank.outputs / 2 : bank.outputs]
+                return kernel.prepare(
                     template: [
+                        ("TAIL8", tail8),
                         ("N", bank.outputs), ("K", bank.inputs), ("E", bank.experts),
                         ("TOPK", topK), ("LMODE", effLmode), ("SGN", effSgN),
                         ("UP", up), ("TABLE", table), ("ALL_FIT", allFit), ("GRIDXY", gridXY),
@@ -3372,16 +3554,20 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("COMPACT_GRID", compactGrid), ("BAND_16", banded), ("COL_BAND", colBand),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
-                    outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
-                    outputDTypes: [.bfloat16])
+                    outputShapes: instrument ? [shape, [maxTiles]] : [shape],
+                    outputDTypes: instrument ? [DType.bfloat16, .uint32] : [.bfloat16])
             }
         }
-        return isMx
-            ? launch([input, tiles, order, pack.chunks, bank.scales ?? constants.bytes, caps])[0]
-            : launch([
-                input, tiles, order, pack.chunks, bank.scales ?? constants.bytes,
-                bank.globalScale ?? constants.ones, caps, pack.rankLut ?? constants.bf16Zeros64,
-            ])[0]
+        if isMx { return launch([input, tiles, order, pack.chunks, bank.scales ?? constants.bytes, caps])[0] }
+        let tailInput = tail8 && up
+            ? gatherTail(input, tiles: tiles, order: order, bank: bank, topK: topK, maxTiles: maxTiles)
+            : constants.bf16Zeros64
+        let values = launch([
+            input, tiles, order, pack.chunks, bank.scales ?? constants.bytes,
+            bank.globalScale ?? constants.ones, caps, pack.rankLut ?? constants.bf16Zeros64, tailInput,
+        ])
+        if let trace { trace(values[1]) }
+        return values[0]
     }
 
     private static func expertsProjectedRegNax(
@@ -3410,10 +3596,12 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             Inkling2Diagnostics.section?("moe-gather", [xSorted])
             upInput = xSorted
         }
+        let tail8 = adaptMode == 3 && useTable && upGatherBK == 16 && gateUp.format == .nvfp4
+            && regNaxLock.withLock { upPack.tail8Verified && dnPack.tail8Verified }
         let activated = runRegNaxOne(
             upInput, tiles: plan[0], order: plan[1], bank: gateUp, pack: upPack,
             topK: topK, pairs: pairs, maxTiles: maximumTiles, up: true, table: useTable,
-            gatherBK: upGatherBK, useACT: upGatherBK > 0, caps: upCaps)
+            gatherBK: upGatherBK, useACT: upGatherBK > 0, tail8: tail8, caps: upCaps)
         if Inkling2Diagnostics.section != nil {
             Inkling2Diagnostics.section?("moe-gate-up+act", [pairs < 32 ? activated[0 ..< pairs] : activated])
         }
@@ -3421,7 +3609,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let projected = runRegNaxOne(
             activated, tiles: plan[0], order: plan[1], bank: down, pack: dnPack,
             topK: topK, pairs: pairs, maxTiles: maximumTiles, up: false, table: false,
-            gatherBK: dnSpec.bk, useACT: dnSpec.useACT, caps: constants.caps(gateCap, upCap))
+            gatherBK: dnSpec.bk, useACT: dnSpec.useACT, tail8: tail8, caps: constants.caps(gateCap, upCap))
         Inkling2Diagnostics.section?("moe-down", [projected])
         return (projected, plan[2])
     }
@@ -3738,6 +3926,57 @@ inline void load_act_bk16(
         load_a4<8u>(aCT, xk, o2); load_a4<12u>(aCT, xk, o3);
     }
 }
+// M8 needs a tensor view for the left operand. The other operand has the M16
+// lane mapping checked at warm-up. Copy its registers, never reload the bank.
+using TailOp = matmul2d<matmul2d_descriptor(8, 32, 16, false, true, true,
+    matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup>;
+inline auto tail_view(const device bfloat* ptr, int k) {
+    return metal::tensor<device bfloat, metal::dextents<int, 2>, metal::tensor_inline>(
+        const_cast<device bfloat*>(ptr), metal::dextents<int, 2>(k, 8));
+}
+
+template <typename CT>
+inline ushort tail_high(thread CT& c) {
+    return c.is_valid_element(4) ? 4 : 8;
+}
+
+template <int K, typename W, typename C>
+__attribute__((always_inline))
+inline void tail_step(const device bfloat* rows, uint offset, thread W& w, thread C& acc) {
+    TailOp op;
+    auto b = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    #pragma clang loop unroll(full)
+    for (ushort j = 0; j < 16; ++j) b[j] = w[j];
+    auto view = tail_view(rows, K);
+    auto a = view.template slice<16, 8>(int(offset), 0);
+    op.run(a, b, acc);
+}
+
+template <bool UP, bool TABLE, int N, typename CT, typename CapsPtr>
+__attribute__((always_inline))
+inline void store_tail(thread CT& c, uint base, uint first, uint end, uint nt,
+                       float inv, CapsPtr caps, device bfloat* out) {
+    const auto p = c.get_multidimensional_index(ushort(0));
+    const uint row = base + uint(p[1]);
+    if (row < first || row >= end) return;
+    const ushort hi = tail_high(c);
+    vec<bfloat, 4> lo4, hi4;
+    #pragma clang loop unroll(full)
+    for (ushort j = 0; j < 4; ++j) {
+        const bfloat g = bfloat(c[j] * inv), u = bfloat(c[hi + j] * inv);
+        if constexpr (UP) {
+            if constexpr (TABLE) lo4[j] = bfloat(caps[as_type<ushort>(g)] * caps[65536u + as_type<ushort>(u)]);
+            else lo4[j] = bfloat(inkling_prefill_act::gate(float(g), caps[0]) * inkling_prefill_act::up(float(u), caps[1]));
+        } else {
+            lo4[j] = g;
+            hi4[j] = u;
+        }
+    }
+    device bfloat* dst = out + size_t(row) * uint(UP ? N / 2 : N) + nt * (UP ? 16u : 32u) + uint(p[0]);
+    *reinterpret_cast<device vec<bfloat, 4>*>(dst) = lo4;
+    if constexpr (!UP) *reinterpret_cast<device vec<bfloat, 4>*>(dst + 16) = hi4;
+}
+
 }  // namespace rnax
 
 """#
@@ -4059,11 +4298,15 @@ if (err != 0u) atomic_fetch_add_explicit((device atomic_uint*)stats, err, memory
 """#, header: regNaxPackHeader)
 
     // Runtime Register-to-NAX cap64 1-dispatch NVFP4-sc5 kernel (ADAPT 1x4/2x2, BK=64 or zero-tgX GATHER_BK=32/16, zero-IPF)
-    private static let regNaxNVFP4Kernel = MLXFast.metalKernel(
-        name: "inkling2_regnax_nvfp4",
-        inputNames: ["x", "tiles", "order", "chunks", "raw_s", "gs", "caps", "sc_lut"],
-        outputNames: ["out"],
-        source: #"""
+    private static let regNaxNVFP4Kernel = makeNVFP4Kernel(trace: false)
+    private static let regNaxTraceKernel = makeNVFP4Kernel(trace: true)
+
+    private static func makeNVFP4Kernel(trace: Bool) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: trace ? "inkling2_regnax_nvfp4_trace" : "inkling2_regnax_nvfp4",
+            inputNames: ["x", "tiles", "order", "chunks", "raw_s", "gs", "caps", "sc_lut", "tail_x"],
+            outputNames: trace ? ["out", "emitted"] : ["out"],
+            source: #"""
 int item0 = int(GRIDXY ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x);
 uint xblk = GRIDXY ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
 if constexpr (BAND_16) {
@@ -4119,10 +4362,15 @@ const float inv = (gs[expert] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 12
 
 auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     constexpr int M0 = decltype(tag_m0)::value;
+#ifdef INK2_TRACE_TAIL
+    if (xblk == 0 && lane == 0 && ((flag == 0 && simdgroup_index_in_threadgroup == 0)
+        || (flag == 1 && simdgroup_index_in_threadgroup == 2))) emitted[item] = uint(M0);
+#endif
     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
     if constexpr (GATHER_BK > 0) {
         constexpr bool DUAL16 = (TIGHT == 2 && GATHER_BK == 16 && USE_ACT);
-        constexpr int OP_M = DUAL16 ? 16 : M0;
+        constexpr bool HAS_TAIL = M0 == 8 || M0 == 24;
+        constexpr int OP_M = (DUAL16 || HAS_TAIL) ? 16 : M0;
         constexpr auto desc0 = rnax::matmul2d_descriptor(
             OP_M, 32, GATHER_BK, false, true, true, rnax::matmul2d_descriptor::mode::multiply_accumulate);
         rnax::matmul2d<desc0, metal::execution_simdgroup> op0;
@@ -4159,7 +4407,23 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 }
             }
 
+            // Keep the final DOWN slice within the activated buffer. Extra leading
+            // rows in that slice are ignored by store_tail, even at the last expert.
+            const uint first8 = r_lo + (M0 == 24 ? 16u : 0u);
+            const uint base8 = UP ? first8 : min(first8, uint(x_shape[0]) - 8u);
+            const device bfloat* rows8 = HAS_TAIL
+                ? (UP ? tail_x + size_t(expert) * 8u * K : x + size_t(base8) * K) : x;
             auto run_nv_act = [&](thread auto& cT1_ref) __attribute__((always_inline)) {
+            auto tail_product = [&](uint off, uint2 scales, uint p0, uint p1) __attribute__((always_inline)) {
+                if constexpr (HAS_TAIL) {
+                    if constexpr (M0 == 24)
+                        rnax::load_act_bk16<16>(aCT, x + off, ao0, ao1, 0u, 0u);
+                    rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(
+                        scales, p0, p1, 0u, tg_lut, wCT);
+                    if constexpr (M0 == 24) op0.run(aCT, wCT, cT0);
+                    rnax::tail_step<K>(rows8, off, wCT, cT1_ref);
+                }
+            };
             ulong ch_off = nt_ch_base * 416ul;
             uint4 sc_cur = chunk_buf[ch_off + lane];
             uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
@@ -4260,6 +4524,9 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
+                    } else if constexpr (HAS_TAIL) {
+                        tail_product(kt * 64u + 0u, hi_1 ? s01b : s01a, w0_use.x, w0_use.y);
+                        tail_product(kt * 64u + 16u, hi_1 ? s01a : s01b, w0_use.z, w0_use.w);
                     } else if constexpr (DUAL16) {
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
@@ -4302,6 +4569,9 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u,  tg_lut, wCT);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
+                    } else if constexpr (HAS_TAIL) {
+                        tail_product(kt * 64u + 32u, hi_1 ? s23b : s23a, w1.x, w1.y);
+                        tail_product(kt * 64u + 48u, hi_1 ? s23a : s23b, w1.z, w1.w);
                     } else if constexpr (DUAL16) {
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
@@ -4328,7 +4598,11 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 }
                 ch_off += 416ul;
             }
-            if constexpr (DUAL16) {
+            if constexpr (HAS_TAIL) {
+                if constexpr (M0 == 24)
+                    rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, first8, 1u, nt, inv, caps, out);
+                rnax::store_tail<UP, TABLE, N>(cT1_ref, base8, first8, r_hi, nt, inv, caps, out);
+            } else if constexpr (DUAL16) {
                 rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, 1u, nt, inv, caps, out);
                 if constexpr (M0 == 32) {
                     rnax::store_ct<UP, TABLE, true, N>(cT1_ref, r_lo + 16u, r_lo, r_hi, 1u, nt, inv, caps, out);
@@ -4337,7 +4611,17 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
             }
             };
-            if constexpr (DUAL16 && M0 == 32) {
+            if constexpr (HAS_TAIL) {
+                rnax::TailOp op8;
+                auto w8 = op8.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+                auto view = rnax::tail_view(rows8, K);
+                auto a8 = view.template slice<16, 8>(0, 0);
+                auto c8 = op8.get_destination_cooperative_tensor<
+                    rnax::strip_as_t<decltype(a8)>, rnax::strip_as_t<decltype(w8)>, float>();
+                #pragma clang loop unroll(full)
+                for (ushort i = 0; i < c8.get_capacity(); ++i) if (c8.is_valid_element(i)) c8[i] = 0.0f;
+                run_nv_act(c8);
+            } else if constexpr (DUAL16 && M0 == 32) {
                 auto cT1 = op0.template get_destination_cooperative_tensor<
                     rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
                 #pragma clang loop unroll(full)
@@ -4709,8 +4993,15 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
     }
 };
-if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
-else              run_shape(metal::integral_constant<int, 32>{});
+if constexpr (TAIL8 && GATHER_BK == 16 && USE_ACT) {
+    if (m_rem <= 8u)       run_shape(metal::integral_constant<int, 8>{});
+    else if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
+    else if (m_rem <= 24u) run_shape(metal::integral_constant<int, 24>{});
+    else                   run_shape(metal::integral_constant<int, 32>{});
+} else {
+    if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
+    else              run_shape(metal::integral_constant<int, 32>{});
+}
 }
 if constexpr (!COMPACT_GRID) {
     break;
@@ -4720,7 +5011,8 @@ if constexpr (!COMPACT_GRID) {
 }
 }
 """#,
-        header: activationHeader + "\n" + regNaxHeader)
+            header: (trace ? "#define INK2_TRACE_TAIL 1\n" : "") + activationHeader + "\n" + regNaxHeader)
+    }
 
     // Runtime Register-to-NAX cap64 1-dispatch MXFP8-UE3 + HW FP8 kernel (0 B TG, 0 barriers, zero-IPF)
     private static let regNaxMXFP8Kernel = MLXFast.metalKernel(
