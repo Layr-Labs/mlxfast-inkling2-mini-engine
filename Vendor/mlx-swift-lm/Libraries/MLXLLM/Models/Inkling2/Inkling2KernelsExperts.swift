@@ -655,11 +655,24 @@ extension Inkling2Kernels {
         let val = expertGroupKnob("DARKBLOOM_INKLING2_MOE_DN_TG", default: raw)
         return [32, 64, 128].contains(val) ? val : 32
     }()
-    /// Superblock prefetch depth for 1-pair MXFP8 Sc3 chains (gateUp default 1; down default 0).
+    /// `0-ULP` expert decode cold-DRAM weight prefetch & prologue load-hoist bitmask
+    /// (`DARKBLOOM_INKLING2_EXPERT_VORGRIFF`, default `1`):
+    /// - `0`: off (byte-identical baseline).
+    /// - `bit 1` (`1`, default ON): `fusedDownPostSc5` (`DT=16`) `MPOPT = 2` (`1`-ahead `nwv` + prologue `firstWeight` on `sgPairs == 2, 3`, `#34` `8306be40` class).
+    /// - `bit 2` (`2`, opt-in): `!WTILE` grouped NVFP4 `firstWeight` (`it = 0`) prologue hoist above `sc5_preload`.
+    /// - `bit 4` (`4`, opt-in): MXFP8 `downMxSc3` `PF1 = 1` (`#41` `a7303677`) + `gateUpMxSc3`/`downMxSc3` prologue `fw0, fw1` hoist above `mxsc3_preload`.
+    /// - `bit 8` (`8`, opt-in): `fusedDownPostSc5` Warp-0 `items[item]` prologue hoist above `liveRows[0]` branch.
+    static let expertVorgriffMask: Int = {
+        guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_VORGRIFF"] ?? ""),
+            (0 ... 15).contains(v)
+        else { return 1 }
+        return v
+    }()
+    /// Superblock prefetch depth for 1-pair MXFP8 Sc3 chains (gateUp default 1; down default 0, or 1 when `EXPERT_VORGRIFF` bit 4 is set).
     nonisolated(unsafe) static var expertMxSc3UpPrefetch = expertGroupKnob(
         "DARKBLOOM_INKLING2_MXFP8_SC3_UP_PF", default: 1)
     nonisolated(unsafe) static var expertMxSc3DownPrefetch = expertGroupKnob(
-        "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: 0)
+        "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: (expertVorgriffMask & 4) != 0 ? 1 : 0)
     /// `rows == 1` serial NVFP4-sc4/sc5 + MXFP8-sc3/Pair6 decode (default on).
     static let expertGemv2Sc5Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV2_SC5"]?.lowercased()
@@ -688,13 +701,14 @@ extension Inkling2Kernels {
         return v
     }()
     static var fusedDownSc5PF: Int { fusedDownSc5PFOverride ?? 0 }
-    /// Low-GPR `fusedDownPostSc5` (`TG=768`) multi-pair opt (`1` default: drops `nwv` prefetch regs).
-    static let fusedDownSc5Opt: Int = {
+    /// Low-GPR `fusedDownPostSc5` (`TG=768`) multi-pair opt (`1` default on `TG=768`; `2` on `DT=16` when `EXPERT_VORGRIFF` bit 1 is set).
+    static let fusedDownSc5OptOverride: Int? = {
         guard let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_SC5_OPT"] ?? ""),
             (0 ... 2).contains(v)
-        else { return 1 }
+        else { return nil }
         return v
     }()
+    static var fusedDownSc5Opt: Int { fusedDownSc5OptOverride ?? 1 }
     /// `0-ULP` NVFP4 8-weight decode unpack (`DARKBLOOM_INKLING2_DEC_UNPACK=0|1`, default `1`):
     /// - `0`: baseline byte-at-a-time E2M1 pair decode (`b * 0x00200200u`).
     /// - `1`: 12-op shared-bias 8-weight unpack (`h8`) across `np = 1..4`.
@@ -766,6 +780,7 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF": 0 ... 1,
         "DARKBLOOM_INKLING2_MOE_R2_OPT": 0 ... 7,
         "DARKBLOOM_INKLING2_MOE_R3_OPT": 0 ... 15,
+        "DARKBLOOM_INKLING2_EXPERT_VORGRIFF": 0 ... 15,
     ]
 
     /// The knob `name` from `environment`, or `fallback` when it is unset,
@@ -791,7 +806,10 @@ extension Inkling2Kernels {
     /// input value is exact in the operand type, so they are identities.
     static let expertsGemvHeader =
         header + (expertPairDecodeEnabled ? "\n#define INK2E_FAST_PAIR_DECODE 1\n" : "")
-        + (expertPlaneStream ? "\n#define INK2E_PLANE_STREAM 1\n" : "") + """
+        + (expertPlaneStream ? "\n#define INK2E_PLANE_STREAM 1\n" : "")
+        + ((expertVorgriffMask & 2) != 0 ? "\n#define INK2E_SC5_HOIST_FW 1\n" : "")
+        + ((expertVorgriffMask & 4) != 0 ? "\n#define INK2E_MX_HOIST_FW 1\n" : "")
+        + ((expertVorgriffMask & 8) != 0 ? "\n#define INK2E_DOWN_PROHOIST 1\n" : "") + """
 
             #ifdef INK2E_FAST_PAIR_DECODE
             // Exact pair bit equations (0 mismatches across all 256 E2M1 / 65,536 E4M3 pairs).
@@ -2506,6 +2524,11 @@ extension Inkling2Kernels {
                 #else
                 constexpr bool PLANE_ALL = false;
                 #endif
+                #ifdef INK2E_SC5_HOIST_FW
+                constexpr bool FW_READY = WTILE || (MAXP >= 2);
+                #else
+                constexpr bool FW_READY = WTILE;
+                #endif
                 const uint o0 = (uint(list[0]) / uint(DIV)) * uint(K / 8);
                 if (np == 1) {
                     float a0 = 0.0f;
@@ -2517,7 +2540,7 @@ extension Inkling2Kernels {
                         for (int p = 0; p < PF1; p++) {
                             const int ps = ks + p * SK;
                             if (ps < K / 32) {
-                                qw[p] = WTILE && p == 0 ? firstWeight : ink2e_sc5_weight<K, WTILE>(wq, ps, p, rowInTile);
+                                qw[p] = FW_READY && p == 0 ? firstWeight : ink2e_sc5_weight<K, WTILE>(wq, ps, p, rowInTile);
                             }
                         }
                         uint it = 0u;
@@ -2574,7 +2597,7 @@ extension Inkling2Kernels {
                     float a0 = 0.0f, a1 = 0.0f;
                     uint sw = sc.sw0;
                     if constexpr (MPOPT >= 1) {
-                        uint4 wv = (MPOPT == 2 && ks < K / 32) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
+                        uint4 wv = (MPOPT == 2 && ks < K / 32) ? (FW_READY ? firstWeight : wq[ks]) : uint4(0);
                         uint it = 0u;
                         for (int s = ks; s < K / 32; s += SK, it++) {
                             if constexpr (MPOPT == 1) { wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile); }
@@ -2690,7 +2713,7 @@ extension Inkling2Kernels {
                         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
                         uint sw = sc.sw0;
                         if constexpr (MPOPT >= 1) {
-                            uint4 wv = (MPOPT == 2 && ks < K / 32) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
+                            uint4 wv = (MPOPT == 2 && ks < K / 32) ? (FW_READY ? firstWeight : wq[ks]) : uint4(0);
                             uint it = 0u;
                             for (int s = ks; s < K / 32; s += SK, it++) {
                                 if constexpr (MPOPT == 1) { wv = ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile); }
@@ -2804,7 +2827,7 @@ extension Inkling2Kernels {
                     uint sw = sc.sw0;
                     if constexpr (NP4_OPT) {
                         constexpr int NSB = K / 32;
-                        uint4 wv = (ks < NSB) ? (WTILE ? firstWeight : wq[ks]) : uint4(0);
+                        uint4 wv = (ks < NSB) ? (FW_READY ? firstWeight : wq[ks]) : uint4(0);
                         uint it = 0u;
                         #pragma clang loop unroll(disable)
                         for (int s = ks; s < NSB; s += SK, it++) {
@@ -3128,11 +3151,12 @@ inline void ink2e_dot4_mx_half(
     w = float2(float(e3.y), float(o3.y)) * sf; a0 = ink2e_fma_f2<T>(w, x03.y, a0); a1 = ink2e_fma_f2<T>(w, x13.y, a1); a2 = ink2e_fma_f2<T>(w, x23.y, a2); a3 = ink2e_fma_f2<T>(w, x33.y, a3);
 }
 
-template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF1, bool ALL_FIT, int MXOPT, bool MX_U4 = false, typename PL>
+template <typename T, typename WT, int K, int SK, int MAXP, int DIV, int PF1, bool ALL_FIT, int MXOPT, bool MX_U4 = false, bool FW_READY = false, typename PL>
 __attribute__((always_inline))
 inline void ink2e_group_mxfp8_sc3_r1(
     const device T* x, PL list, int np, const device WT* row, const device uchar* srow,
-    ink2e_mxsc3_regs sc, int ks, thread float* acc, int accStride) {
+    ink2e_mxsc3_regs sc, int ks, thread float* acc, int accStride,
+    uint4 fw0 = uint4(0), uint4 fw1 = uint4(0)) {
     const device uint* x1 = (const device uint*)x;
     const device uint4* wq = (const device uint4*)row;
     if constexpr (MX_U4) {
@@ -3143,7 +3167,7 @@ inline void ink2e_group_mxfp8_sc3_r1(
             float a0 = 0.0f; uint sw = sc.sw;
             if constexpr (PF1 > 0) {
                 if (ks < K / 32) {
-                    uint4 c0 = wq[ks * 2], c1 = wq[ks * 2 + 1];
+                    uint4 c0 = FW_READY ? fw0 : wq[ks * 2], c1 = FW_READY ? fw1 : wq[ks * 2 + 1];
                     float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, ks, sw); sw >>= 3;
                     for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
                         uint4 n0 = uint4(0), n1 = uint4(0); float nsf = 0.0f;
@@ -3156,7 +3180,9 @@ inline void ink2e_group_mxfp8_sc3_r1(
             } else {
                 for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
                     a0 = ink2e_dot1_mx_u4<T>(
-                        wq[s * 2], wq[s * 2 + 1], ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw), xp0 + s * 4, a0);
+                        (FW_READY && s == ks) ? fw0 : wq[s * 2],
+                        (FW_READY && s == ks) ? fw1 : wq[s * 2 + 1],
+                        ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw), xp0 + s * 4, a0);
                 }
             }
             acc[0] = a0;
@@ -3168,10 +3194,10 @@ inline void ink2e_group_mxfp8_sc3_r1(
             if (MAXP == 2 || np == 2) {
                 float a0 = 0.0f, a1 = 0.0f;
                 uint4 c0 = uint4(0), c1 = uint4(0);
-                if constexpr (MXOPT >= 2) { if (ks < K / 32) { c0 = wq[ks * 2]; c1 = wq[ks * 2 + 1]; } }
+                if constexpr (MXOPT >= 2) { if (ks < K / 32) { c0 = FW_READY ? fw0 : wq[ks * 2]; c1 = FW_READY ? fw1 : wq[ks * 2 + 1]; } }
                 uint sw = sc.sw;
                 for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
-                    if constexpr (MXOPT < 2) { c0 = wq[s * 2]; c1 = wq[s * 2 + 1]; }
+                    if constexpr (MXOPT < 2) { c0 = (FW_READY && s == ks) ? fw0 : wq[s * 2]; c1 = (FW_READY && s == ks) ? fw1 : wq[s * 2 + 1]; }
                     uint4 n0 = uint4(0), n1 = uint4(0);
                     if constexpr (MXOPT >= 2) { if (s + SK < K / 32) { n0 = wq[(s + SK) * 2]; n1 = wq[(s + SK) * 2 + 1]; } }
                     const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw);
@@ -3191,10 +3217,10 @@ inline void ink2e_group_mxfp8_sc3_r1(
                 if (MAXP == 3 || np == 3) {
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
                     uint4 c0 = uint4(0), c1 = uint4(0);
-                    if constexpr (MXOPT >= 2) { if (ks < K / 32) { c0 = wq[ks * 2]; c1 = wq[ks * 2 + 1]; } }
+                    if constexpr (MXOPT >= 2) { if (ks < K / 32) { c0 = FW_READY ? fw0 : wq[ks * 2]; c1 = FW_READY ? fw1 : wq[ks * 2 + 1]; } }
                     uint sw = sc.sw;
                     for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
-                        if constexpr (MXOPT < 2) { c0 = wq[s * 2]; c1 = wq[s * 2 + 1]; }
+                        if constexpr (MXOPT < 2) { c0 = (FW_READY && s == ks) ? fw0 : wq[s * 2]; c1 = (FW_READY && s == ks) ? fw1 : wq[s * 2 + 1]; }
                         uint4 n0 = uint4(0), n1 = uint4(0);
                         if constexpr (MXOPT >= 2) { if (s + SK < K / 32) { n0 = wq[(s + SK) * 2]; n1 = wq[(s + SK) * 2 + 1]; } }
                         const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, s, sw);
@@ -3214,8 +3240,8 @@ inline void ink2e_group_mxfp8_sc3_r1(
                 if constexpr (MAXP >= 4) {
                     const uint u3 = (uint(list[3]) / uint(DIV)) * uint(K / 8);
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    uint4 c0 = (ks < K / 32) ? wq[ks * 2] : uint4(0);
-                    uint4 c1 = (ks < K / 32) ? wq[ks * 2 + 1] : uint4(0);
+                    uint4 c0 = (ks < K / 32) ? (FW_READY ? fw0 : wq[ks * 2]) : uint4(0);
+                    uint4 c1 = (ks < K / 32) ? (FW_READY ? fw1 : wq[ks * 2 + 1]) : uint4(0);
                     uint sw = sc.sw;
                     #pragma clang loop unroll(disable)
                     for (int s = ks; s < K / 32; s += SK, sw >>= 3) {
@@ -3678,8 +3704,13 @@ inline void ink2e_mxp6_dot_r1(
             const device uint* tileBase = sc5
                 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
             const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
+            #ifdef INK2E_SC5_HOIST_FW
+            const uint4 firstWeight = sub < K / 32
+                ? *((const device uint4*)wBase + (WTILE ? 0 : sub)) : uint4(0);
+            #else
             const uint4 firstWeight = WTILE && sub < K / 32
                 ? *((const device uint4*)wBase) : uint4(0);
+            #endif
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
@@ -3731,8 +3762,13 @@ inline void ink2e_mxp6_dot_r1(
             const device uint* tileBase = sc5
                 + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
             const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
+            #ifdef INK2E_SC5_HOIST_FW
+            const uint4 firstWeight = sub < K / 32
+                ? *((const device uint4*)wBase + (WTILE ? 0 : sub)) : uint4(0);
+            #else
             const uint4 firstWeight = WTILE && sub < K / 32
                 ? *((const device uint4*)wBase) : uint4(0);
+            #endif
             const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
             for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                 const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
@@ -3772,8 +3808,19 @@ inline void ink2e_mxp6_dot_r1(
             const uint tid = gtid % uint(DT);
             const uint nt = uint(DT);
             const int item = int(gtid / uint(DT));
+            #ifdef INK2E_DOWN_PROHOIST
+            uint ink2_pw = PACK_PLAN ? uint(items[item]) : 0u;
+            constexpr uint INK2_META_LIM = uint((ROWS * TOPK > PT * ROWS) ? (ROWS * TOPK) : (PT * ROWS));
+            int live = 0;
+            bool sib = false;
+            if (gtid < INK2_META_LIM) {
+                live = min(ROWS, max(1, liveRows[0]));
+                sib = (ROWS == 3) && (sibFlag[0] != 0);
+            }
+            #else
             const int live = min(ROWS, max(1, liveRows[0]));
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            #endif
             threadgroup T ysh[ROWS * TOPK][PT];
             threadgroup int rk_order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
             threadgroup float wl_ord[ROWS][TOPK];
@@ -3798,10 +3845,14 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             // The down work item of this simdgroup (the sc5 down kernel's body, y index -> item).
+            #ifndef INK2E_DOWN_PROHOIST
             uint ink2_pw = 0u;
+            #endif
             int expert = -1, pairs = 0, ink2_off = 0;
             if constexpr (PACK_PLAN) {
+                #ifndef INK2E_DOWN_PROHOIST
                 ink2_pw = uint(items[item]);
+                #endif
                 pairs = int((ink2_pw >> 7u) & 3u);
                 expert = (pairs > 0) ? int(ink2_pw & 127u) : -1;
             } else {
@@ -3833,8 +3884,13 @@ inline void ink2e_mxp6_dot_r1(
                 const device uint* tileBase = sc5
                     + (size_t(effExpert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
                 const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, uint(sub));
+                #ifdef INK2E_SC5_HOIST_FW
+                const uint4 firstWeight = sub < K / 32
+                    ? *((const device uint4*)wBase + (WTILE ? 0 : sub)) : uint4(0);
+                #else
                 const uint4 firstWeight = WTILE && sub < K / 32
                     ? *((const device uint4*)wBase) : uint4(0);
+                #endif
                 const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, uint(sub));
                 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
                     const int nb = SINGLE ? sgPairs : min(MAXP, pairs - first);
@@ -4086,14 +4142,25 @@ const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
 const bool valid = i < N / 2;
 const uint row = uint(2 * (valid ? i : 0) + hsel);
 const size_t r0 = size_t(expert) * uint(N) + row;
+#ifdef INK2E_MX_HOIST_FW
+const auto wRow = w + r0 * ink2_row_stride<2, K>();
+const uint4 fw0 = (MX_U4 && sub < K / 32) ? ((const device uint4*)wRow)[sub * 2] : uint4(0);
+const uint4 fw1 = (MX_U4 && sub < K / 32) ? ((const device uint4*)wRow)[sub * 2 + 1] : uint4(0);
+#endif
 const auto tileBase = sc3 + (size_t(expert) * uint(N / 4) + (row >> 2)) * 32u;
 const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, uint(sub));
 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
     float acc[MAXP];
+    #ifdef INK2E_MX_HOIST_FW
+    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, TOPK, PF1, ALL_FIT, MXOPT, MX_U4, MX_U4>(
+        x, ink2_list + first, nb, wRow,
+        sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1, fw0, fw1);
+    #else
     ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, TOPK, PF1, ALL_FIT, MXOPT, MX_U4>(
         x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
         sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+    #endif
     #pragma unroll
     for (int p = 0; p < MAXP; p++) {
         if (p >= nb) break;
@@ -4125,14 +4192,25 @@ const int sub = int(tid) % SK, n = int(threadgroup_position_in_grid.x) * (int(nt
 const bool valid = n < N;
 const uint row = valid ? uint(n) : 0u;
 const size_t r0 = size_t(expert) * uint(N) + row;
+#ifdef INK2E_MX_HOIST_FW
+const auto wRow = w + r0 * ink2_row_stride<2, K>();
+const uint4 fw0 = (MX_U4 && sub < K / 32) ? ((const device uint4*)wRow)[sub * 2] : uint4(0);
+const uint4 fw1 = (MX_U4 && sub < K / 32) ? ((const device uint4*)wRow)[sub * 2 + 1] : uint4(0);
+#endif
 const auto tileBase = sc3 + (size_t(expert) * uint(N / 4) + (row >> 2)) * 32u;
 const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(tileBase, row & 3u, uint(sub));
 for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
     const int nb = SINGLE ? pairs : min(MAXP, pairs - first);
     float acc[MAXP];
+    #ifdef INK2E_MX_HOIST_FW
+    ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT, MX_U4, MX_U4>(
+        x, ink2_list + first, nb, wRow,
+        sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1, fw0, fw1);
+    #else
     ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, 1, PF1, ALL_FIT, MXOPT, MX_U4>(
         x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(),
         sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
+    #endif
     #pragma unroll
     for (int p = 0; p < MAXP; p++) {
         if (p >= nb) break;
@@ -4980,7 +5058,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     let fusedDT = useDT16 ? 16 : downThreads
                     let fusedPT = useDT16 ? 2 : downPerTile
                     let fPf = fusedDownSc5PFOverride ?? (useDT16 ? 1 : 0)
-                    let fOpt = fusedDownSc5Opt
+                    let fOpt = fusedDownSc5OptOverride ?? ((useDT16 && (expertVorgriffMask & 1) != 0) ? 2 : 1)
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
                         && fusedPT * rows <= 32
                     let fusedKey = LaunchKey(
