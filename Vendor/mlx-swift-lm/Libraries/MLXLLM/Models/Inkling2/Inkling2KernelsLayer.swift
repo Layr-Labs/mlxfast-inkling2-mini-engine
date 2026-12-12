@@ -3869,8 +3869,7 @@ extension Inkling2Kernels {
         dtype: DType, rows: Int, hidden: Int,
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)? = nil,
         epsParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
-        onProjectionPairs: ((MLXArray) -> Void)? = nil,
-        onVals: ((MLXArray) -> Void)? = nil
+        onProjectionPairs: ((MLXArray) -> Void)? = nil
     ) -> MLXArray? {
         guard gateTailCoalescedEnabled, rows >= 1, rows <= 8, (rows == 1 || gateTailSharedEnabled) else { return nil }
         let nn = gates.count, rank: Int, fg: [MLXArray], gateType: DType
@@ -3899,7 +3898,6 @@ extension Inkling2Kernels {
                 grid: (((2 * hidden + ta - 1) / ta) * ta, nn, 1), threadGroup: (ta, 1, 1),
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
-        onVals?(vals)
         let ln = nn - 1
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
         let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
@@ -4402,9 +4400,10 @@ extension Inkling2Kernels {
                 gateModules, pre: fusedDown == nil ? prepOut[0] : nil, down: fusedDown?[1],
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
-                epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
-                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil)
+                epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs)
             {
+                // The tile is independent of both the gate tail and its scale reduction.
+                if qkvSlcBytes > 0 { qkvSlcOrderDep = prepOut[0] }
                 normed = flatNormed
             } else {
                 guard let partial = messageGatesPartial(
@@ -4444,7 +4443,7 @@ extension Inkling2Kernels {
             guard let projSpec else { preconditionFailure("Inkling2 fused layer: projection shapes changed after the check") }
             let qkvSlcDep = qkvTouch.flatMap { touch in
                 Inkling2BytesProjection.cachedPreTile(projSpec.segments.map(\.weight)).flatMap {
-                    Inkling2BytesProjection.slcTouch($0, byteCount: touch.bytes, orderDep: touch.orderDep)
+                    Inkling2BytesProjection.touchProjectionTile($0, byteCount: touch.bytes, orderDep: touch.orderDep)
                 }
             }
             products = segmentedProduct(inputs, prepared: projSpec, dtype: dtype, rows: rows, outType: dtype, launchCache: lc, projectionPairs: projectionPairs, slcDep: qkvSlcDep)
@@ -4569,7 +4568,7 @@ extension Inkling2Kernels {
             ? (Inkling2BytesProjection.slcTouchOProjMB * 1024 * 1024) : 0
         let oProjSlcDep: MLXArray? = (oProjSlcBytes > 0)
             ? cachedOProjBank?.packedPreTile.flatMap {
-                Inkling2BytesProjection.slcTouch($0, byteCount: oProjSlcBytes, orderDep: products)
+                Inkling2BytesProjection.touchProjectionTile($0, byteCount: oProjSlcBytes, orderDep: products)
             }
             : nil
         var moeSlcOrderDep: MLXArray? = nil

@@ -2574,6 +2574,11 @@ public enum Inkling2BytesProjection {
         }
     }
 
+    // Sample one uint4 per 128 bytes only for target projection tiles.
+    static func touchProjectionTile(_ tile: MLXArray, byteCount: Int, orderDep: MLXArray) -> MLXArray? {
+        slcTouch(tile, byteCount: byteCount, orderDep: orderDep, strideOverride: 8)
+    }
+
     /// Issues `slcTouchKernel` to stream the first `byteCount` bytes of static `buffer` into SLC
     /// concurrently with the partner kernel after `orderDep`.
     static func slcTouch(
@@ -2819,7 +2824,7 @@ public enum Inkling2BytesProjection {
             }
             guard let bound else { return nil }
             var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
-            if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
+            if let touch, let dep = touchProjectionTile(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
                 args.append(dep)
                 return bound.launchWithTouch(args)[0]
             }
