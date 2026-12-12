@@ -224,6 +224,8 @@ public final class Inkling2TextModel: Module {
         var nextFlush = early?.first ?? 0
         let flushStride = early?.stride ?? 0
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
+        let brakes = Inkling2Bremskloetzli.perVisit > 0 && rowExact && engine != nil
+            && Inkling2Diagnostics.section == nil
 
         func run(
             _ layer: Int, pass: Int, messages: MLXArray?, flatMessages: MLXArray? = nil,
@@ -245,7 +247,7 @@ public final class Inkling2TextModel: Module {
             } else {
                 prep = nil
             }
-            let next: MLXArray
+            var next: MLXArray
             if let step = stepCtx, let prep,
                 let y = Inkling2Kernels.decoderLayer(
                     decoder, prepared: prep, hidden, blocks: blocks,
@@ -266,6 +268,7 @@ public final class Inkling2TextModel: Module {
                         factoredMessages: factoredMessages, slot: slot, state: state)
                 }
             }
+            if brakes { next = Inkling2Bremskloetzli.chain(next) }
             if decoder.isBlockBoundary { blocks.append(hidden) }
             hidden = next
             visitOutput?(visit, next)
@@ -688,5 +691,53 @@ public enum Inkling2Checkpoint {
             }
         }
         return out
+    }
+}
+
+/// Bremsklötzli (launch-slope calibration row; slower by design, not a candidate).
+/// Adds `perVisit` launches of a one-threadgroup kernel at the end of every
+/// target layer visit of decode steps and verify windows. Each launch binds the
+/// visit output as a mutable input it never writes, so MLX's buffer tracker puts
+/// a barrier before it and before the next reader of that buffer; it reads 16
+/// elements and writes 64 B of its own output. `depends` hands the same buffer
+/// on, so the next real kernel and every value stay the record's.
+/// `DARKBLOOM_INKLING2_BREMSKLOETZLI`: launches per visit (default 4; 0 = record).
+enum Inkling2Bremskloetzli {
+    private static func envInt(_ key: String) -> Int? {
+        ProcessInfo.processInfo.environment[key].flatMap {
+            Int($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    static let perVisit: Int = max(0, min(envInt("DARKBLOOM_INKLING2_BREMSKLOETZLI") ?? 4, 64))
+    /// Threadgroups of 32 threads per launch (default 1); only threadgroup 0 stores.
+    static let threadgroups: Int = max(1, min(envInt("DARKBLOOM_INKLING2_BREMSKLOETZLI_TGS") ?? 1, 128))
+
+    static let kernel = MLXFast.metalKernel(
+        name: "inkling2_bremskloetzli",
+        inputNames: ["x"],
+        outputNames: ["out"],
+        source: """
+const uint t = thread_position_in_grid.x;
+if (t < 16u) {
+    out[t] = float(x[t]);
+}
+""",
+        ensureRowContiguous: false,
+        mutableInputs: ["x"])
+
+    static let launch = kernel.prepare(
+        grid: (32 * threadgroups, 1, 1), threadGroup: (32, 1, 1),
+        outputShapes: [[16]], outputDTypes: [.float32])
+
+    /// `x` after `perVisit` launches in series; same buffer, same values.
+    static func chain(_ x: MLXArray) -> MLXArray {
+        guard perVisit > 0, x.size >= 16 else { return x }
+        var link = x
+        for _ in 0 ..< perVisit {
+            let scratch = launch([link])[0]
+            link = depends(input: x, dependencies: [scratch])
+        }
+        return link
     }
 }
