@@ -3692,6 +3692,12 @@ for (int t = 0; t < ROWS; t++) {
 // MARK: Layer application
 
 extension Inkling2Kernels {
+    // Mirror the gated R3 two-wave prefetch on the NVFP4 down bank.
+    private static let prefetchDownWaves: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_DOWN"]?.lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? true
+    }()
+
     /// `DARKBLOOM_INKLING2_FUSED_LAYER=0` keeps the module graph for the layer
     /// application (the projection and expert kernels still apply).
     public static let fusedLayerEnabled: Bool = {
@@ -4603,15 +4609,28 @@ extension Inkling2Kernels {
             let moeTouchW = (prediction != nil && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
                 ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
                 : prep.gateUp.weight
+            let waves = (b == 1 && rows == 3 && canPackPlan && mlpGate != nil && msg != nil
+                && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
+                ? Inkling2BytesProjection.expertTouchWaves : 1
+            let downTouchW: MLXArray?
+            if waves == 2, prediction != nil, prefetchDownWaves, prep.gateUp.experts == 128,
+                prep.downBank.format == .nvfp4, prep.downBank.weight.dtype == .uint32,
+                prep.downBank.weight.shape == [128, 2304, 144]
+            {
+                // Bind the same verified tile or raw fallback as fused down.
+                let raw = prep.downBank.weight
+                downTouchW = (Inkling2ExpertWeightTiles.downEnabled || Inkling2ExpertWeightTiles.bitrevMode >= 1)
+                    ? (Inkling2ExpertWeightTiles.lookup(raw) ?? raw) : raw
+            } else {
+                downTouchW = nil
+            }
             func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
                 guard let prediction else { return nil }
                 return Inkling2BytesProjection.slcTouchExpertsRanked(
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
-                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
+                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB,
+                    downWeights: downTouchW)
             }
-            let waves = (b == 1 && rows == 3 && canPackPlan && mlpGate != nil && msg != nil
-                && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
-                ? Inkling2BytesProjection.expertTouchWaves : 1
             if waves == 1 { moeSlcDep = touch(residual, 0, 1024) }
             if let mlpGate, let msg {
                 // Depends aliases the original input. The next kernel binds only
