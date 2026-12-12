@@ -161,6 +161,8 @@ enum Inkling2MoEPrefill {
 
     /// `DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE=0` keeps separate combine + post-MLP conv.
     static let postMLPFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_POSTMLP_FUSE")
+    /// Set to 0 to keep the original adaptive plan for both NVFP4 projections.
+    private static let triple16Enabled = envFlag("DARKBLOOM_INKLING2_MOE_TRIPLE16")
     static let packedSSMEnabled = (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_SSM"] ?? "1") == "1"
 
     /// `DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX=0` (or `DARKBLOOM_INKLING2_MOE_PREFILL_REG_NAX=0`)
@@ -533,9 +535,6 @@ enum Inkling2MoEPrefill {
         Inkling2Diagnostics.section?("router", [indices, weights])
         let pairs = b * l * topK
         let flatIndices = (indices.dtype == .uint32 ? indices : indices.asType(.uint32)).reshaped(pairs)
-        let (projected, invOrder) = expertsProjected(
-            flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, routerHist: routerHist)
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
@@ -550,9 +549,28 @@ enum Inkling2MoEPrefill {
         let packedSSM = attentionNext != nil
         let useCombineU4 = (Inkling2PrefillOpt.regNaxOpt & 2) != 0
             && x.dtype == .bfloat16 && dtype == .bfloat16 && hidden % 8 == 0 && topK <= 16
+        // Only the two U4 readers below understand complemented wide-row slots.
+        let projected: MLXArray, invOrder: MLXArray, wide: MLXArray?
+        if useCombineU4, !combinePrefetchCheck, triple16Enabled, regNaxActive,
+            triple16Eligible(gateUp: gateUp, down: down, topK: topK, rows: b * l),
+            let upPack = regNaxLookup(gateUp.weight), upPack.isW13,
+            let dnPack = regNaxLookup(down.weight), !dnPack.isW13,
+            regNaxLock.withLock({ upPack.triple16Down === dnPack })
+        {
+            let split = triple16Projected(
+                flat, flatIndices: flatIndices, gateUp: gateUp, down: down,
+                upPack: upPack, dnPack: dnPack, gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, split: true)
+            (projected, wide, invOrder) = (split.narrow, split.wide, split.inv)
+        } else {
+            (projected, invOrder) = expertsProjected(
+                flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
+                gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, routerHist: routerHist)
+            wide = nil
+        }
+        let splitRows = wide != nil
         func combineLaunch(prefetch: Bool, u4: Bool) -> MLXFast.MLXFastKernel.Launch {
             let key = Key(
-                kind: (packedSSM ? 6 : 4) + (u4 ? 200 : (prefetch ? 100 : 0)),
+                kind: (packedSSM ? 6 : 4) + (splitRows ? 300 : (u4 ? 200 : (prefetch ? 100 : 0))),
                 format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
                 n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
             return launches.launch(key) {
@@ -560,7 +578,9 @@ enum Inkling2MoEPrefill {
                     ? (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil ? tg : 32)
                     : tg
                 let kernel: MLXFast.MLXFastKernel
-                if u4 {
+                if splitRows {
+                    kernel = packedSSM ? triple16CombinePacked : triple16Combine
+                } else if u4 {
                     kernel = packedSSM ? combinePackedPostMLPU4Kernel : combinePostMLPU4Kernel
                 } else {
                     kernel = packedSSM
@@ -583,6 +603,7 @@ enum Inkling2MoEPrefill {
         let launch = combineLaunch(prefetch: prefetch, u4: useCombineU4)
         var inputs = [projected, flatIndices, invOrder, w, prev, conv.weight, residual.reshaped(b, l, hidden)]
         if let attentionNext { inputs.append(attentionNext) }
+        if let wide { inputs.append(wide) }
         let out = launch(inputs)
         if (prefetch || useCombineU4) && combinePrefetchCheck {
             checkCombinePrefetch(
@@ -817,6 +838,69 @@ const float z = as_type<float>((i & 65535u) << 16);
 out[i] = i < 65536u ? inkling_prefill_act::gate(z, caps[0]) : inkling_prefill_act::up(z, caps[1]);
 """#,
         header: activationHeader)
+
+    // The two lists share the original sorted slot space. Only the inverse mapping
+    // is tagged. W13 gathers order[slot] and W2 reads slot in its own W13 buffer.
+    private static let triple16PlanKernel = MLXFast.metalKernel(
+        name: "inkling2_moe_prefill_plan_triple16", inputNames: ["idx"],
+        outputNames: ["tiles", "wideTiles", "order", "inv"],
+        source: #"""
+threadgroup atomic_int offsets[128];
+threadgroup int wideEnd[128];
+threadgroup int used[2];
+const int tid = int(thread_index_in_threadgroup);
+const int nt = int(threads_per_threadgroup.x);
+const int pairs = idx_shape[0];
+if (tid < 128) atomic_store_explicit(&offsets[tid], 0, memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (int i = tid; i < pairs; i += nt)
+    atomic_fetch_add_explicit(&offsets[idx[i]], 1, memory_order_relaxed);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (simdgroup_index_in_threadgroup == 0) {
+    const int lane = int(thread_index_in_simdgroup);
+    int4 count, nWide, nShort;
+    // A single SIMD prefix over four experts per lane gives disjoint ranges in
+    // each list, even when one expert consumes many consecutive tiles.
+    for (int j = 0; j < 4; ++j) {
+        const int c = atomic_load_explicit(&offsets[4 * lane + j], memory_order_relaxed);
+        const int u = (c + 15) / 16;
+        const int q = (u + 2) / 3;
+        count[j] = c;
+        nWide[j] = max(0, u - 2 * q);
+        nShort[j] = q - nWide[j];
+    }
+    int row = simd_prefix_exclusive_sum(count.x + count.y + count.z + count.w);
+    int w = simd_prefix_exclusive_sum(nWide.x + nWide.y + nWide.z + nWide.w);
+    int s = simd_prefix_exclusive_sum(nShort.x + nShort.y + nShort.z + nShort.w);
+    for (int j = 0; j < 4; ++j) {
+        const int e = 4 * lane + j, end = row + count[j];
+        atomic_store_explicit(&offsets[e], row, memory_order_relaxed);
+        for (int i = 0; i < nWide[j]; ++i) {
+            const int len = min(48, end - row);
+            reinterpret_cast<device int4*>(wideTiles)[w++] = int4(e, row, len, 0);
+            row += len;
+        }
+        wideEnd[e] = row;
+        for (int i = 0; i < nShort[j]; ++i) {
+            const int len = min(32, end - row);
+            reinterpret_cast<device int4*>(tiles)[s++] = int4(e, row, len, 0);
+            row += len;
+        }
+    }
+    if (lane == 31) { used[0] = s; used[1] = w; }
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (int i = tid; i < pairs; i += nt) {
+    const uint e = idx[i];
+    const int slot = atomic_fetch_add_explicit(&offsets[e], 1, memory_order_relaxed);
+    order[slot] = i;
+    inv[i] = slot < wideEnd[e] ? ~slot : slot;
+}
+for (int i = used[0] + tid; i < pairs / 32 + 128; i += nt)
+    reinterpret_cast<device int4*>(tiles)[i] = int4(-1, 0, 0, 0);
+for (int i = used[1] + tid; i < pairs / 33; i += nt)
+    reinterpret_cast<device int4*>(wideTiles)[i] = int4(-1, 0, 0, 0);
+"""#)
 
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
     /// lists the pairs by ascending expert and `tiles` has one
@@ -1845,6 +1929,8 @@ for (int n = tid * 8; n < N; n += nt * 8) {
     /// 16-byte `uint4` (8 BF16 cols/thread, zero lambdas, 4-wide pipelined loads) 0-ULP variant (`REGNAX_OPT & 2`).
     static let combinePostMLPU4Kernel = makeCombinePostMLPU4Kernel(packedSSM: false)
     static let combinePackedPostMLPU4Kernel = makeCombinePostMLPU4Kernel(packedSSM: true)
+    private static let triple16Combine = makeCombinePostMLPU4Kernel(packedSSM: false, split: true)
+    private static let triple16CombinePacked = makeCombinePostMLPU4Kernel(packedSSM: true, split: true)
 
     /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_PREFETCH=0` restores the combine + post-MLP kernel
     /// without cross-token load pipelining (default on; used when `topK <= 16`).
@@ -2061,7 +2147,22 @@ if (tEnd == L) {
 """#)
     }
 
-    private static func makeCombinePostMLPU4Kernel(packedSSM: Bool) -> MLXFast.MLXFastKernel {
+    private static func makeCombinePostMLPU4Kernel(
+        packedSSM: Bool, split: Bool = false, checkSum: Bool = false
+    ) -> MLXFast.MLXFastKernel {
+        // Only the load-time comparison exports the FP32 result before BF16 rounding.
+        let saveSum = checkSum ? """
+    *(device float4*)(sumFP32 + size_t(gt) * N + n) = s0;
+    *(device float4*)(sumFP32 + size_t(gt) * N + n + 4) = s1;
+""" : ""
+        let loadRow = split ? """
+const int slot = s_row[base + k];
+const device T* bank = slot < 0 ? yWide : y;
+rv[j] = *(const device uint4*)(bank + size_t(slot < 0 ? ~slot : slot) * N + n);
+""" : "rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);"
+        let kernelName = packedSSM
+            ? "inkling2_moe_prefill_combine_packed_post_mlp_u4"
+            : "inkling2_moe_prefill_combine_post_mlp_u4"
         let store = packedSSM ? """
     for (int r = 0; r < HM; ++r) {
         const size_t offset = size_t(b * HM + r) * N + n;
@@ -2075,11 +2176,10 @@ if (tEnd == L) {
     }
 """
         return MLXFast.metalKernel(
-            name: packedSSM
-                ? "inkling2_moe_prefill_combine_packed_post_mlp_u4"
-                : "inkling2_moe_prefill_combine_post_mlp_u4",
-            inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"] + (packedSSM ? ["attNext"] : []),
-            outputNames: ["out", "next"],
+            name: kernelName + (split ? "_triple16" : "") + (checkSum ? "_check_sum" : ""),
+            inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"]
+                + (packedSSM ? ["attNext"] : []) + (split ? ["yWide"] : []),
+            outputNames: ["out", "next"] + (checkSum ? ["sumFP32"] : []),
             source: #"""
 #pragma clang fp contract(off)
 const int B = res_shape[0], L = res_shape[1], n = int(thread_position_in_grid.x) * 8;
@@ -2167,7 +2267,7 @@ for (int h = 0; h < HM; ++h) {
             for (int j = 0; j < 4; ++j) {
                 const int k = kb + j;
                 if (k < TOPK) {
-                    rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);
+                    \#(loadRow)
                     wv[j] = s_wt[base + k];
                 }
             }
@@ -2197,7 +2297,7 @@ for (int t = t0; t < tEnd; ++t) {
         for (int j = 0; j < 4; ++j) {
             const int k = kb + j;
             if (k < TOPK) {
-                rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);
+                \#(loadRow)
                 wv[j] = s_wt[base + k];
             }
         }
@@ -2211,6 +2311,7 @@ for (int t = t0; t < tEnd; ++t) {
             }
         }
     }
+    \#(saveSum)
     const vec<T, 4> cur0T = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
     const vec<T, 4> cur1T = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
     const float4 cur0 = float4(float(cur0T[0]), float(cur0T[1]), float(cur0T[2]), float(cur0T[3]));
@@ -2597,6 +2698,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let bitrev: Bool
         let gateUpTraversal: GateUpTraversal?
         let downTraversal: GateUpTraversal?
+        // Accessed only under regNaxLock. A replacement pack must qualify again.
+        fileprivate weak var triple16Down: RegNaxBank?
 
         init(
             format: Inkling2ExpertFormat, experts: Int, outputs: Int, inputs: Int,
@@ -2742,6 +2845,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         if let s = sampleMX {
             warmDownTraversal(s, variants: mxVariants, traversal: GateUpTraversal.fromEnv(Inkling2PrefillOpt.preDnColBandMX) ?? mxDnSel)
         }
+        prepareTriple16(model)
         Memory.clearCache()
         ensureWiredResidency()
     }
@@ -2865,9 +2969,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let pairs, maximumTiles: Int
     }
 
-    private static func downGridSample(rows: Int, experts: Int, topK: Int, skewed: Bool, seed: Int) -> DownGridSample {
+    private static func sampleRoutes(rows: Int, experts: Int, topK: Int, skewed: Bool, seed: Int) -> [UInt32] {
         let pairs = rows * topK
-        let maxTiles = pairs / 32 + min(experts, pairs)
         var state = UInt32(seed)
         func draw(_ bound: Int) -> Int {
             state = state &* 1664525 &+ 1013904223
@@ -2888,6 +2991,13 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 if selected.insert(e).inserted { ids.append(UInt32(e)) }
             }
         }
+        return ids
+    }
+
+    private static func downGridSample(rows: Int, experts: Int, topK: Int, skewed: Bool, seed: Int) -> DownGridSample {
+        let pairs = rows * topK
+        let maxTiles = pairs / 32 + min(experts, pairs)
+        let ids = sampleRoutes(rows: rows, experts: experts, topK: topK, skewed: skewed, seed: seed)
         let plan = runPlan(flatIndices: MLXArray(ids), rows: rows, pairs: pairs,
             experts: experts, topK: topK, bm: 64, adaptMode: regNaxAdaptMode,
             maximumTiles: maxTiles, routerHist: nil)
@@ -3265,7 +3375,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
         gatherBK: Int = 0, useACT: Bool = false,
         allFitOverride: Bool? = nil, rankCBOverride: Bool? = nil,
-        directRankOverride: Bool? = nil, traversalOverride: GateUpTraversal? = nil, caps: MLXArray
+        directRankOverride: Bool? = nil, traversalOverride: GateUpTraversal? = nil,
+        triple16: Bool = false, caps: MLXArray
     ) -> MLXArray {
         let isMx = bank.format == .mxfp8
         let opt = Inkling2PrefillOpt.moePrefillOpt
@@ -3283,10 +3394,12 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let gridXY = traversal.map { $0 != .tilesFirst && $0.colBand == 0 } ?? cfg.gridXY
         let banded = traversal == .bands16
         let nTiles = bank.outputs / 32
-        let effLmode = (cfg.lmode == 1 && nTiles % 4 != 0) ? 0 : cfg.lmode
-        let effSgN = (effLmode == 1) ? 2 : ((nTiles % cfg.sgN == 0) ? cfg.sgN : 2)
+        // LMODE=2 is a separate specialization. Two SIMD groups cover two
+        // independent columns, leaving the short-row PSO at four groups.
+        let effLmode = triple16 ? 2 : ((cfg.lmode == 1 && nTiles % 4 != 0) ? 0 : cfg.lmode)
+        let effSgN = triple16 ? 1 : ((effLmode == 1) ? 2 : ((nTiles % cfg.sgN == 0) ? cfg.sgN : 2))
         let effThreads = 2 * effSgN * 32
-        let nGroups = (effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN)
+        let nGroups = triple16 ? nTiles / 2 : ((effLmode == 1) ? (nTiles / 4) : (nTiles / effSgN))
         let allFit = allFitOverride ?? pack.allFit
         let fastDeq = (Inkling2PrefillOpt.regNaxOpt & 1) != 0
         let interleave = (effLmode == 1) && ((opt & 6) != 0)
@@ -3295,7 +3408,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let directRank = rankCB && (directRankOverride ?? pack.directRank)
         let effGatherBK = (gatherBK == 16 || gatherBK == 32) ? gatherBK : 0
         let effUseACT = effGatherBK > 0 && (up || useACT)
-        let rawTight = max(0, min(2, up ? Inkling2PrefillOpt.moeBK16TightUp : Inkling2PrefillOpt.moeBK16Tight))
+        let rawTight = triple16 ? 2 : max(0, min(2, up ? Inkling2PrefillOpt.moeBK16TightUp : Inkling2PrefillOpt.moeBK16Tight))
         let effTight = effGatherBK > 0
             ? ((rawTight == 2 && (effGatherBK != 16 || !effUseACT)) ? 1 : rawTight)
             : 0
@@ -3322,9 +3435,10 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let gridNum = isMx
             ? (Inkling2PrefillOpt.preMxGridCompact ? (mxBaseGridNum > 0 ? mxBaseGridNum : 160) : 0)
             : nvGridNum
-        let gridTiles = (gridNum > 0 && gridNum < 256)
-            ? min(maxTiles, max(1, (maxTiles * gridNum + 255) / 256))
-            : maxTiles
+        let gridTiles = triple16 ? min(64, maxTiles) :
+            ((gridNum > 0 && gridNum < 256)
+                ? min(maxTiles, max(1, (maxTiles * gridNum + 255) / 256))
+                : maxTiles)
         let compactGrid = gridTiles < maxTiles
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
             + (gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
@@ -3382,6 +3496,202 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 input, tiles, order, pack.chunks, bank.scales ?? constants.bytes,
                 bank.globalScale ?? constants.ones, caps, pack.rankLut ?? constants.bf16Zeros64,
             ])[0]
+    }
+
+    private static func triple16Eligible(gateUp: Bank, down: Bank, topK: Int, rows: Int) -> Bool {
+        let dn = downBKSpec(for: down)
+        return gateUp.format == .nvfp4 && down.format == .nvfp4
+            && gateUp.experts == 128 && down.experts == 128 && topK == 8
+            && gateUp.inputs == 2304 && gateUp.outputs == 2304
+            && down.inputs == 1152 && down.outputs == 2304
+            && (24 * 128 ... 40 * 128).contains(rows * topK)
+            && regNaxAdaptMode == 3 && Inkling2PrefillOpt.moePlanPar == 0
+            && gatherRegBK(for: gateUp) == 16 && dn.bk == 16 && dn.useACT
+            && (Inkling2PrefillOpt.registerUnpackMask & 3) == 3
+            && useActivationFactors && (Inkling2PrefillOpt.moePrefillOpt & 32) == 0
+    }
+
+    private struct RowProjections {
+        let narrow, mid, inv: MLXArray
+        let wide, wideMid: MLXArray?
+    }
+
+    // split=false supplies the original 32-row reference for the load-time check.
+    private static func triple16Projected(
+        _ x: MLXArray, flatIndices: MLXArray, gateUp: Bank, down: Bank,
+        upPack: RegNaxBank, dnPack: RegNaxBank, gateCap: Float, upCap: Float, split: Bool
+    ) -> RowProjections {
+        let rows = x.dim(0), pairs = rows * 8
+        let maxTiles = pairs / 32 + 128, maxWide = pairs / 33
+        let tiles: MLXArray, order: MLXArray, inv: MLXArray, wideTiles: MLXArray?
+        if split {
+            let key = Key(kind: 601, format: 0, n: maxTiles, k: 0, experts: 128, topK: 8, rows: rows, tile: Tile())
+            let plan = launches.launch(key) {
+                triple16PlanKernel.prepare(
+                    grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
+                    outputShapes: [[maxTiles * 4], [maxWide * 4], [pairs], [pairs]],
+                    outputDTypes: [.int32, .int32, .int32, .int32])
+            }([flatIndices])
+            (tiles, wideTiles, order, inv) = (plan[0], plan[1], plan[2], plan[3])
+        } else {
+            let plan = runPlan(flatIndices: flatIndices, rows: rows, pairs: pairs, experts: 128, topK: 8,
+                bm: 64, adaptMode: regNaxAdaptMode, maximumTiles: maxTiles, routerHist: nil)
+            (tiles, wideTiles, order, inv) = (plan[0], nil, plan[1], plan[2])
+        }
+        let table = constants.activationFactors(gateCap, upCap)
+        let caps = constants.caps(gateCap, upCap)
+        func project(_ list: MLXArray, wide: Bool) -> (mid: MLXArray, out: MLXArray) {
+            let capacity = wide ? maxWide : maxTiles
+            let mid = runRegNaxOne(x, tiles: list, order: order, bank: gateUp, pack: upPack,
+                topK: 8, pairs: pairs, maxTiles: capacity, up: true, table: true,
+                gatherBK: 16, useACT: true, triple16: wide, caps: table)
+            let out = runRegNaxOne(mid, tiles: list, order: order, bank: down, pack: dnPack,
+                topK: 8, pairs: pairs, maxTiles: capacity, up: false, table: false,
+                gatherBK: 16, useACT: true, triple16: wide, caps: caps)
+            return (mid, out)
+        }
+        let small = project(tiles, wide: false)
+        let large = wideTiles.map { project($0, wide: true) }
+        return RowProjections(narrow: small.out, mid: small.mid, inv: inv, wide: large?.out, wideMid: large?.mid)
+    }
+
+    // Load-time only. Scatter order inside an expert is deliberately unspecified,
+    // so compare both projections in original pair order, including negative zero.
+    private static let triple16Check = MLXFast.metalKernel(
+        name: "inkling2_moe_triple16_check", inputNames: ["ref", "refInv", "y", "yWide", "inv"],
+        outputNames: ["bad"], source: #"""
+const uint p = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
+const int slot = inv[p], row = slot < 0 ? ~slot : slot;
+const device bfloat* bank = slot < 0 ? yWide : y;
+bool mismatch = uint(row) >= threadgroups_per_grid.x || uint(refInv[p]) >= threadgroups_per_grid.x;
+if (!mismatch) {
+    for (uint n = tid * 8; n < N; n += 128 * 8) {
+        const uint4 a = *(const device uint4*)(ref + size_t(refInv[p]) * N + n);
+        const uint4 b = *(const device uint4*)(bank + size_t(row) * N + n);
+        mismatch |= any(a != b);
+    }
+}
+bad[p * 128 + tid] = uint(mismatch);
+"""#)
+
+    private static func prepareTriple16(_ model: Inkling2Model) {
+        guard triple16Enabled, regNaxActive, postMLPFuseEnabled, !combinePrefetchCheck,
+            (Inkling2PrefillOpt.regNaxOpt & 2) != 0, Device.defaultDevice().deviceType == .gpu
+        else { return }
+        // Validate each scale fallback specialization before exposing any split
+        // plans. Never transfer a decision to a subsequently replaced weight pack.
+        var checked = Set<Int>()
+        var eligible = [(Bank, Bank, RegNaxBank, RegNaxBank, Float, Float)]()
+        for layer in model.model.layers {
+            let mlp = layer.mlp
+            guard let up = Bank(mlp.experts.gateUp), let dn = Bank(mlp.experts.down),
+                triple16Eligible(gateUp: up, down: dn, topK: mlp.router.topK, rows: 512),
+                mlp.gateSoftcap.isFinite, mlp.gateSoftcap > 0, mlp.upSoftcap.isFinite, mlp.upSoftcap > 0,
+                let a = regNaxLookup(up.weight), let b = regNaxLookup(dn.weight),
+                a.isW13, !b.isW13, a.bitrev, b.bitrev, a.rankLut == nil, b.rankLut == nil
+            else { continue }
+            regNaxLock.withLock { a.triple16Down = nil }
+            eligible.append((up, dn, a, b, mlp.gateSoftcap, mlp.upSoftcap))
+        }
+        for (up, dn, a, b, gateCap, upCap) in eligible {
+            let variant = (a.allFit ? 1 : 0) | (b.allFit ? 2 : 0)
+            if checked.insert(variant).inserted {
+                guard qualifyTriple16(up, dn, a, b, gateCap, upCap) else { return }
+            }
+        }
+        regNaxLock.withLock {
+            for (_, _, up, dn, _, _) in eligible { up.triple16Down = dn }
+        }
+    }
+
+    private static func qualifyTriple16(
+        _ up: Bank, _ dn: Bank, _ a: RegNaxBank, _ b: RegNaxBank, _ gc: Float, _ uc: Float
+    ) -> Bool {
+        let rows = 512, pairs = rows * 8, bt = combineTile
+        let x = MLXRandom.normal([rows, 2304], key: MLXRandom.key(83)).asType(.bfloat16)
+        let w = MLXRandom.normal([pairs], key: MLXRandom.key(87))
+        let taps = MLXRandom.normal([2304, 4], key: MLXRandom.key(89)).asType(.bfloat16)
+        let prev = x[0 ..< 3].reshaped(1, 3, 2304)
+        let residual = x.asType(.float32).reshaped(1, rows, 2304)
+        eval(x, w, taps, prev, residual)
+        func sameRows(_ ref: MLXArray, _ refInv: MLXArray, _ y: MLXArray, _ wide: MLXArray, _ inv: MLXArray) -> Bool {
+            let bad = triple16Check([ref, refInv, y, wide, inv], template: [("N", ref.dim(1))],
+                grid: (pairs * 128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[pairs * 128]], outputDTypes: [.uint32])[0]
+            return bad.max().item(UInt32.self) == 0
+        }
+        for skewed in [true, false] {
+            var ids = sampleRoutes(rows: rows, experts: 128, topK: 8, skewed: skewed, seed: skewed ? 31 : 79)
+            if skewed {
+                for i in stride(from: 0, to: pairs, by: 8) { ids[i ..< i + 8].sort() }
+            }
+            let idx = MLXArray(ids)
+            let packed = skewed
+            func makeLaunch(_ split: Bool, checkSum: Bool = false) -> MLXFast.MLXFastKernel.Launch {
+                let kernel: MLXFast.MLXFastKernel
+                if checkSum {
+                    kernel = makeCombinePostMLPU4Kernel(packedSSM: packed, split: split, checkSum: true)
+                } else if split {
+                    kernel = packed ? triple16CombinePacked : triple16Combine
+                } else {
+                    kernel = packed ? combinePackedPostMLPU4Kernel : combinePostMLPU4Kernel
+                }
+                return kernel.prepare(
+                    template: [("T", x.dtype), ("TW", taps.dtype), ("N", 2304), ("TOPK", 8),
+                        ("KCONV", 4), ("BT", bt), ("HAS_PREV", !skewed), ("SORTED_ASC", skewed),
+                        ("DIV", Inkling2StageFusion.bits(sqrt(Float(5))))],
+                    grid: (288, (rows + bt - 1) / bt, 1), threadGroup: (32, 1, 1),
+                    outputShapes: [[1, rows, 2304], [1, 3, packed ? 4608 : 2304]]
+                        + (checkSum ? [[1, rows, 2304]] : []),
+                    outputDTypes: [x.dtype, x.dtype] + (checkSum ? [.float32] : []))
+            }
+            let regular = makeLaunch(false), candidate = makeLaunch(true)
+            func project(_ split: Bool) -> RowProjections {
+                triple16Projected(x, flatIndices: idx, gateUp: up, down: dn, upPack: a, dnPack: b,
+                    gateCap: gc, upCap: uc, split: split)
+            }
+            func combine(_ r: RowProjections, checkSum: Bool = false) -> [MLXArray] {
+                var inputs = [r.narrow, idx, r.inv, w, prev, taps, residual]
+                if packed { inputs.append(prev) }
+                if let wide = r.wide { inputs.append(wide) }
+                if checkSum { return makeLaunch(r.wide != nil, checkSum: true)(inputs) }
+                return (r.wide == nil ? regular : candidate)(inputs)
+            }
+            let ref = project(false), trial = project(true)
+            guard let wide = trial.wide, let wideMid = trial.wideMid,
+                sameRows(ref.mid, ref.inv, trial.mid, wideMid, trial.inv),
+                sameRows(ref.narrow, ref.inv, trial.narrow, wide, trial.inv)
+            else { return false }
+            let sum0 = combine(ref, checkSum: true)[2], sum1 = combine(trial, checkSum: true)[2]
+            guard all(sum0.view(dtype: .uint32) .== sum1.view(dtype: .uint32)).item(Bool.self)
+            else { return false }
+            let expected = combine(ref), actual = combine(trial)
+            for (before, after) in zip(expected, actual) {
+                guard all(isFinite(before)).item(Bool.self),
+                    all(before.view(dtype: .uint16) .== after.view(dtype: .uint16)).item(Bool.self)
+                else { return false }
+            }
+            // Time the entire path including both extra launches and the tagged
+            // combine. No readback or selection is performed inside inference.
+            func elapsed(_ split: Bool) -> Double {
+                let t = DispatchTime.now().uptimeNanoseconds
+                eval(combine(project(split)))
+                return Double(DispatchTime.now().uptimeNanoseconds - t)
+            }
+            var savings = [Double]()
+            for i in 0 ..< 6 {
+                let first = i.isMultiple(of: 2)
+                let t0 = elapsed(first), t1 = elapsed(!first)
+                savings.append(first ? t1 - t0 : t0 - t1)
+            }
+            savings.sort()
+            let median = (savings[2] + savings[3]) * 0.5
+            if Inkling2PrefillOpt.preDnTuneLog {
+                fputs("[moe-triple16] skewed=\(skewed) median_saved_ns=\(median)\n", stderr)
+            }
+            guard median > 48_058 else { return false }
+        }
+        return true
     }
 
     private static func expertsProjectedRegNax(
@@ -3518,6 +3828,9 @@ inline bool assign_tile(uint cnt, uint flag, uint sgid, uint xblk,
         if (m_off >= cnt) return false;
         m_rem = min(32u, cnt - m_off);
         nt = xblk * uint(SGN) + (sgid % uint(SGN));
+    } else if constexpr (LMODE == 2) {
+        m_off = 0u; m_rem = cnt;
+        nt = xblk * 2u + sgid;
     } else if (flag == 0u) {
         m_off = 0u; m_rem = cnt;
         nt = xblk * 4u + sgid;
@@ -4148,9 +4461,13 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     ao7 = rnax::a_group_off<28u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
                 }
             } else if constexpr (DUAL16) {
-                if constexpr (M0 == 32) {
+                if constexpr (M0 >= 32) {
                     ao2 = rnax::a_group_off<0u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
                     ao3 = rnax::a_group_off<4u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
+                }
+                if constexpr (M0 == 48) {
+                    ao4 = rnax::a_group_off<0u, UP>(aCT, order, r_lo + 32u, r_hi, uint(K), uint(TOPK));
+                    ao5 = rnax::a_group_off<4u, UP>(aCT, order, r_lo + 32u, r_hi, uint(K), uint(TOPK));
                 }
             } else {
                 if constexpr (M0 == 32) {
@@ -4159,7 +4476,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 }
             }
 
-            auto run_nv_act = [&](thread auto& cT1_ref) __attribute__((always_inline)) {
+            auto run_nv_act = [&](thread auto& cT1_ref, thread auto& cT2_ref) __attribute__((always_inline)) {
             ulong ch_off = nt_ch_base * 416ul;
             uint4 sc_cur = chunk_buf[ch_off + lane];
             uint4 w0_cur = chunk_buf[ch_off + 32ul + lane * 2u + 0u];
@@ -4264,16 +4581,24 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
-                        if constexpr (M0 == 32) {
+                        if constexpr (M0 >= 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
+                        }
+                        if constexpr (M0 == 48) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao4, ao5, 0u, 0u);
+                            op0.run(aCT, wCT, cT2_ref);
                         }
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
-                        if constexpr (M0 == 32) {
+                        if constexpr (M0 >= 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
+                        }
+                        if constexpr (M0 == 48) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao4, ao5, 0u, 0u);
+                            op0.run(aCT, wCT, cT2_ref);
                         }
                     } else {
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 0u,  ao0, ao1, ao2, ao3);
@@ -4306,16 +4631,24 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
-                        if constexpr (M0 == 32) {
+                        if constexpr (M0 >= 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
+                        }
+                        if constexpr (M0 == 48) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao4, ao5, 0u, 0u);
+                            op0.run(aCT, wCT, cT2_ref);
                         }
                         rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
-                        if constexpr (M0 == 32) {
+                        if constexpr (M0 >= 32) {
                             rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
+                        }
+                        if constexpr (M0 == 48) {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao4, ao5, 0u, 0u);
+                            op0.run(aCT, wCT, cT2_ref);
                         }
                     } else {
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3);
@@ -4330,22 +4663,34 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             }
             if constexpr (DUAL16) {
                 rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, 1u, nt, inv, caps, out);
-                if constexpr (M0 == 32) {
+                if constexpr (M0 >= 32) {
                     rnax::store_ct<UP, TABLE, true, N>(cT1_ref, r_lo + 16u, r_lo, r_hi, 1u, nt, inv, caps, out);
+                }
+                if constexpr (M0 == 48) {
+                    rnax::store_ct<UP, TABLE, true, N>(cT2_ref, r_lo + 32u, r_lo, r_hi, 1u, nt, inv, caps, out);
                 }
             } else {
                 rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
             }
             };
-            if constexpr (DUAL16 && M0 == 32) {
+            if constexpr (DUAL16 && M0 >= 32) {
                 auto cT1 = op0.template get_destination_cooperative_tensor<
                     rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
                 #pragma clang loop unroll(full)
                 for (ushort i = 0; i < cT1.get_capacity(); ++i) if (cT1.is_valid_element(i)) cT1[i] = 0.0f;
-                run_nv_act(cT1);
+                if constexpr (M0 == 48) {
+                    auto cT2 = op0.template get_destination_cooperative_tensor<
+                        rnax::strip_as_t<decltype(aCT)>, rnax::strip_as_t<decltype(wCT)>, float>();
+                    #pragma clang loop unroll(full)
+                    for (ushort i = 0; i < cT2.get_capacity(); ++i) if (cT2.is_valid_element(i)) cT2[i] = 0.0f;
+                    run_nv_act(cT1, cT2);
+                } else {
+                    int unused = 0;
+                    run_nv_act(cT1, unused);
+                }
             } else {
-                int dummy_ct1 = 0;
-                run_nv_act(dummy_ct1);
+                int dummy_ct1 = 0, dummy_ct2 = 0;
+                run_nv_act(dummy_ct1, dummy_ct2);
             }
         } else {
             const uint total_rows = uint(x_shape[0]);
@@ -4709,8 +5054,10 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
     rnax::store_ct<UP, TABLE, true, N>(cT0, base_row, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
     }
 };
-if (m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
-else              run_shape(metal::integral_constant<int, 32>{});
+// Keep 48 out of the template argument set for every non-triple specialization.
+static_assert(LMODE != 2 || (GATHER_BK == 16 && USE_ACT && TIGHT == 2 && SGN == 1), "triple16 layout");
+if (LMODE != 2 && m_rem <= 16u) run_shape(metal::integral_constant<int, 16>{});
+else run_shape(metal::integral_constant<int, (LMODE == 2 ? 48 : 32)>{});
 }
 if constexpr (!COMPACT_GRID) {
     break;
