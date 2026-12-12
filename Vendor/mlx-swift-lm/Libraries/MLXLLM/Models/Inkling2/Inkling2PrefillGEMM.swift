@@ -22,6 +22,8 @@ enum Inkling2PrefillGEMM {
     /// `DARKBLOOM_INKLING2_PF_GEMM_ALL64=0|1`: use `pp_64x64_2x2` across all dense prefill GEMMs
     /// (`oProj` + QKV, 0-ULP verified on warmup, default `1`).
     static let all64Enabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_GEMM_ALL64", default: true)
+    /// `DARKBLOOM_INKLING2_PF_DENSE_TILE=0|1`: `pp_32x64_1x2` for the O-proj (`N 2304, K 3072`); same kernel, same K order.
+    static let denseTileEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_DENSE_TILE", default: true)
     /// `DARKBLOOM_INKLING2_PF_MLP_GATE1=0|1`: use 4-SG interleaved thin-NAX `ppGate1DownKernel`
     /// for single-gate MLP controller down (`[M, 4608] @ [4608, 64]`, boot-checked 0-ULP, default `1`).
     static let gate1DownEnabled: Bool = envFlag("DARKBLOOM_INKLING2_PF_MLP_GATE1", default: true)
@@ -70,6 +72,8 @@ enum Inkling2PrefillGEMM {
         name: "pp_64x64_2x2", bm: 64, bn: 64, bk: 32, wm: 2, wn: 2, swizMax: 3)
     private static let pp32x128 = FastConfig(
         name: "pp_32x128_1x4", bm: 32, bn: 128, bk: 32, wm: 1, wn: 4, swizMax: 3)
+    private static let pp32x64 = FastConfig(
+        name: "pp_32x64_1x2", bm: 32, bn: 64, bk: 32, wm: 1, wn: 2, swizMax: 3)
 
     /// Proven zero-spill barrier-free ping-pong NAX configs (`pp_32x128_1x4` 4-SG default).
     static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
@@ -151,9 +155,11 @@ enum Inkling2PrefillGEMM {
             let benchM = (k < 3 * max512) ? 512 : m
             let candidate: FastConfig? = Inkling2PrefillGEMM.envFastConfig.forced
                 ? Inkling2PrefillGEMM.envFastConfig.config
-                : (Inkling2PrefillGEMM.all64Enabled
-                    ? Inkling2PrefillGEMM.pp64x64
-                    : Inkling2PrefillGEMM.pp32x128)
+                : (Inkling2PrefillGEMM.denseTileEnabled && Inkling2PrefillGEMM.all64Enabled && n == 2304 && k == 3072
+                    ? Inkling2PrefillGEMM.pp32x64
+                    : (Inkling2PrefillGEMM.all64Enabled
+                        ? Inkling2PrefillGEMM.pp64x64
+                        : Inkling2PrefillGEMM.pp32x128))
             guard let cfg = candidate, k % cfg.bk == 0 else { return nil }
             let xSynth = sin((MLXArray(0 ..< (benchM * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
                 .asType(dtype).reshaped(benchM, k)

@@ -407,6 +407,14 @@ public final class Inkling2Model: Module, LLMModel {
             }
             if let placeholder { return placeholder }
         }
+        if CBv2StepperForward.active == true, Inkling2StepperTopK.enabled,
+            !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
+            hidden.dtype == .bfloat16, hidden.size == lmHead.weight.dim(1),
+            let head = certifiedHeadIfSupported(),
+            let row = Inkling2StepperTopK.logits(head: head, hidden: hidden)
+        {
+            return row
+        }
         if !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
             let coded = Inkling2BytesProjection.prefillGemv(hidden, lmHead.weight)
         {

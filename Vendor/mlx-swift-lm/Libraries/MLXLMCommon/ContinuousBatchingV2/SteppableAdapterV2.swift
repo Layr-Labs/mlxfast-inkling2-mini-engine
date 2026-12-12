@@ -138,8 +138,11 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentSteppableModel {
             preconditionFailure(
                 "CBv2 recurrent forward reached a model without recurrent-state support")
         }
-        return recurrent.cbv2Forward(
-            tokens, caches: asKVCaches(caches), recurrentState: recurrentState)
+        // Outside an engine forward, this is a teacher-forced stepper forward.
+        return CBv2StepperForward.$active.withValue(CBv2StepperForward.active ?? true) {
+            recurrent.cbv2Forward(
+                tokens, caches: asKVCaches(caches), recurrentState: recurrentState)
+        }
     }
 }
 
@@ -512,4 +515,10 @@ extension CBv2SteppableLanguageModelAdapter: CBv2HistoricalAttentionCheckpointPr
         (model as? any CBv2HistoricalAttentionCheckpointProviding)?
             .cbv2SupportsHistoricalAttentionCheckpoint == true
     }
+}
+
+/// `true` inside a teacher-forced stepper forward, `false` inside an engine forward, nil
+/// elsewhere. A model may then return only what the stepper reads of the last-position row.
+public enum CBv2StepperForward {
+    @TaskLocal public static var active: Bool? = nil
 }
