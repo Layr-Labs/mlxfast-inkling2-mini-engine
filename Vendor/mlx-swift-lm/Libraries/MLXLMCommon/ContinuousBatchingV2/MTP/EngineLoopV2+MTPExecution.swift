@@ -872,6 +872,13 @@ extension EngineLoopV2 {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_LOOKUP"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// `DARKBLOOM_INKLING2_CACHE_LOOKUP_MISS=0` disables plan-time lookup-miss caching and
+    /// single-row paged storage-eligibility caching (default on).
+    static let mtpCacheLookupMissEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CACHE_LOOKUP_MISS"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
     /// O(1) recency-indexed suffix lookup (`CBv2PromptSuffixStore`, up to 16-gram longest match)
@@ -1164,13 +1171,19 @@ extension EngineLoopV2 {
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             let carry = verifyRows[0].carry
         {
-            lookupProposal =
-                mtp.takePlannedLookup(
-                    id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
-                    carryToken: carry.token, k: k)
-                ?? Self.mtpPromptLookup(
+            switch mtp.takePlannedLookupResult(
+                id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
+                carryToken: carry.token, k: k)
+            {
+            case .hit(let proposal):
+                lookupProposal = proposal
+            case .miss:
+                lookupProposal = nil
+            case .uncached:
+                lookupProposal = Self.mtpPromptLookup(
                     verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
                     requestID: verifyRows[0].rec.id.raw)
+            }
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
@@ -1398,10 +1411,21 @@ extension EngineLoopV2 {
         } else {
             siblingFlag = nil
         }
+        let hostWindowTokens: [Int32]?
+        if lookupHit, batch == 1, let proposal = lookupProposal, proposal.count == k {
+            var toks: [Int32] = []
+            toks.reserveCapacity(1 + k)
+            toks.append(seedTokens[0])
+            for t in proposal { toks.append(Int32(t)) }
+            hostWindowTokens = toks
+        } else {
+            hostWindowTokens = nil
+        }
         let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
             try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                 try mtpBuildTargetVerification(
-                    columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows, driver: mtp)
+                    columns: targetColumns, draftBlock: blockDraftIDs,
+                    hostWindowTokens: hostWindowTokens, rows: verifyRows, driver: mtp)
             }
         }
         cacheInnerState.append(contentsOf: target.cacheInnerState)

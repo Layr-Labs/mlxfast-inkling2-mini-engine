@@ -99,9 +99,25 @@ public final class CBv2LayerCacheBank: CBv2LayerCacheProvider, CBv2CompositionIn
     CBv2MultimodalAttentionCapabilityProviding
 {
 
+    /// `DARKBLOOM_CBV2_FAST_CACHE_BANK=0` disables O(1) active-bank reuse in
+    /// `asKVCaches` / `resolveCaches` (default on).
+    package static let fastActiveBankEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_FAST_CACHE_BANK"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Scoped, non-escaping reference to the active bank during a forward call.
+    package struct ActiveRef: @unchecked Sendable {
+        package let bank: CBv2LayerCacheBank
+        package init(_ bank: CBv2LayerCacheBank) { self.bank = bank }
+    }
+    @TaskLocal package static var active: ActiveRef? = nil
+
     private let caches: [any CBv2AttendingLayerCache]
+    package var attendingCaches: [any CBv2AttendingLayerCache] { caches }
     package let serializingCaches: [any CBv2MTPRectangularSerializing]?
     package let kvCaches: [any KVCache]?
+    package let pagedCaches: [PagedLayerCache]?
     /// Issued only by a native producer whose model substitutes causal media
     /// embeddings at ordinary cache offsets (GLM). Never a span-mask claim.
     private let permitsCausalMedia: Bool
@@ -114,6 +130,8 @@ public final class CBv2LayerCacheBank: CBv2LayerCacheProvider, CBv2CompositionIn
         self.serializingCaches = ser.count == caches.count ? ser : nil
         let kvs = caches.compactMap { $0 as? any KVCache }
         self.kvCaches = kvs.count == caches.count ? kvs : nil
+        let paged = caches.compactMap { $0 as? PagedLayerCache }
+        self.pagedCaches = (!caches.isEmpty && paged.count == caches.count) ? paged : nil
         self.permitsCausalMedia = permitsCausalMedia
         var borrowedSources = Set<Int>()
         for cache in caches {
@@ -145,6 +163,28 @@ public final class CBv2LayerCacheBank: CBv2LayerCacheProvider, CBv2CompositionIn
     public func invalidateBoundComposition() {
         hasBound = false
         boundRowIdentity = []
+    }
+
+    package func matchesAttending(_ other: [any CBv2AttendingLayerCache]) -> Bool {
+        guard other.count == caches.count else { return false }
+        if !caches.isEmpty,
+            other.withUnsafeBufferPointer({ a in
+                caches.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
+            })
+        {
+            return true
+        }
+        for i in 0 ..< caches.count {
+            if (other[i] as AnyObject) !== (caches[i] as AnyObject) { return false }
+        }
+        return true
+    }
+
+    package func matchesKVCachesBuffer(_ other: [any KVCache]) -> Bool {
+        guard let kvs = kvCaches, other.count == kvs.count, !kvs.isEmpty else { return false }
+        return other.withUnsafeBufferPointer { a in
+            kvs.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
+        }
     }
 
     /// Unbind every storage-owning cache (`setRows([])`) and reset the

@@ -10,6 +10,13 @@ extension EngineLoopV2 {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEFER_RECURRENT_DROP"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
     }()
+    /// Defer non-consumer controller metrics (`claimPendingSeedCost`, `recordStepAcceptance`,
+    /// `recordStepCost`) into `pendingMTPPostFinalize` when `EARLY_EMIT` is on, keeping round audit
+    /// and token emission synchronous (`DARKBLOOM_INKLING2_DEFER_MTP_METRICS`, default on).
+    static let deferMTPMetricsEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEFER_MTP_METRICS"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     /// Runs before ordinary token finalization and any deferred request frees.
     /// Sample-token readback alone need not fence independent assistant roots
     /// submitted later. Only explicitly opted-in drafters pay this extra fence.
@@ -589,7 +596,7 @@ extension EngineLoopV2 {
                     let naturalAccepted = accepted
                     let emittedTokens = kept
 
-                    let commitRound = { [self] in
+                    let emitRound = { [self] in
                         // Record the round audit strictly BEFORE delta emission so
                         // `roundJournal()` always covers every token a consumer drains.
                         mtp.recordRound(
@@ -605,6 +612,8 @@ extension EngineLoopV2 {
                                 .delta(text: text, tokens: emittedTokens, logprobs: nil),
                                 consumingReservation: true)
                         }
+                    }
+                    let recordMetrics = { [self] in
                         let claimedSeedCost = mtp.claimPendingSeedCost(
                             decodeRowBucket: decodeRowBucket,
                             finalizedVerifyIDs: [id],
@@ -629,13 +638,16 @@ extension EngineLoopV2 {
                         }
                     }
                     if Self.mtpEarlyEmitEnabled {
-                        // Hand the committed tokens to the stream now; only bookkeeping
-                        // that no consumer reads waits for the next round's build.
-                        commitRound()
+                        // Hand the committed tokens to the stream now; controller telemetry and
+                        // non-consumer bookkeeping wait until the next round has submitted to GPU.
+                        emitRound()
+                        if !Self.deferMTPMetricsEnabled { recordMetrics() }
                         let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
+                        let runMetricsDeferred = Self.deferMTPMetricsEnabled
                         pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
                         _ = deferredRecurrentDrops
                         _ = deferredStep
+                        if runMetricsDeferred { recordMetrics() }
                         forwardShapes?.complete(
                             wallNanos: readbackDone >= wallStarted
                                 ? readbackDone - wallStarted : nil)
@@ -652,7 +664,8 @@ extension EngineLoopV2 {
                         pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
                             _ = deferredRecurrentDrops
                             _ = deferredStep
-                            commitRound()
+                            emitRound()
+                            recordMetrics()
                         forwardShapes?.complete(
                             wallNanos: readbackDone >= wallStarted
                                 ? readbackDone - wallStarted : nil)
