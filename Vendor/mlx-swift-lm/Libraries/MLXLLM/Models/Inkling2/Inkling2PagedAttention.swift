@@ -1367,12 +1367,16 @@ public enum Inkling2PagedAttention {
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
                         outputNames: ["out", "fence", "cn"],
-                        source: Inkling2PagedAttentionMetal.fusedPrepBodyCS(bits: variant.u4Opt >> 8)
-                            .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
-                            .replacingOccurrences(
-                                of: "LIVE_CAP_EXPR",
-                                with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)"),
-                        header: Inkling2PagedAttentionMetal.header + Inkling2PagedAttentionMetal.fusedPrepHeader,
+                        source: Inkling2AttnGPR.body(
+                            Inkling2PagedAttentionMetal.fusedPrepBodyCS(bits: variant.u4Opt >> 8)
+                                .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
+                                .replacingOccurrences(
+                                    of: "LIVE_CAP_EXPR",
+                                    with: variant.rowLimited ? "max(1, int(liveRows[0]))" : "(1 << 20)"),
+                            full: variant.prep!.isFull),
+                        header: Inkling2PagedAttentionMetal.header
+                            + Inkling2AttnGPR.header(
+                                Inkling2PagedAttentionMetal.fusedPrepHeader, full: variant.prep!.isFull),
                         mutableInputs: (variant.write ? pageInputs : []) + ["counters", "work"])
                 case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                     let items = pass == .splitItemsFirst || pass == .splitItems
