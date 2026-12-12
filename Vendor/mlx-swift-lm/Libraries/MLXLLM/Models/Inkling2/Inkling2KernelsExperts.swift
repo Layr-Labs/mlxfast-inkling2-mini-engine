@@ -4006,6 +4006,123 @@ inline void ink2e_mxp6_dot_r1(
         header: expertsGemvHeader,
         ensureRowContiguous: false)
 
+    /// Mirrored 12-warp `DT=32, PT=4` fused NVFP4 sc5 down + capture post-MLP kernel for eligible
+    /// `W=3` packed-plan visits (`ROWS=3, slots=24, SK=8, K=1152, MODE=3, hidden % 4 == 0`).
+    /// Launches 12 full 32-lane warps (`TG=384`, preserving 2 concurrent TGs/core residency) over
+    /// `hidden / 4 = 576` threadgroups (halving TGs, barriers, epilogues, and per-TG activation
+    /// traffic vs `useDT16` while matching 4-row `WTILE`/`sc5` tiles 1:1). Each warp `g in 0..11`
+    /// executes a rolled 2-item mirrored loop (`item = g`, then `item = 23 - g`) with warp-uniform
+    /// `pairs` and zero half-warp padding (`nb = pairs`). After one threadgroup barrier, warp 0
+    /// executes the exact `PARTAIL_SHUF` epilogue (`PT=4, PT*ROWS=12 <= 32`) bit-identically.
+    private static let fusedDownPostSc5MirrorKernel = MLXFast.metalKernel(
+        name: "inkling2_experts_down_post_sc5_mirror",
+        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+        outputNames: ["out", "rt", "sn"],
+        source: """
+            const uint gtid = thread_index_in_threadgroup;
+            const uint g = gtid >> 5;
+            const uint tid = gtid & 31u;
+            const uint sub = tid & 7u;
+            const uint nl = tid >> 3;
+            threadgroup T ysh[ROWS * TOPK][PT];
+            threadgroup float wl_ord[ROWS][TOPK];
+            (void)idx;
+            (void)order;
+            if (gtid < uint(ROWS * TOPK)) {
+                if (int(gtid) < min(ROWS, max(1, liveRows[0])) * TOPK) {
+                    wl_ord[int(gtid) / TOPK][int(gtid) % TOPK] = wts[gtid];
+                }
+            }
+            const int n = int(threadgroup_position_in_grid.x) * PT + int(nl);
+            const bool valid = n < N;
+            const uint row = valid ? uint(n) : 0u;
+            constexpr uint TILE_STRIDE = (MODE == 2) ? 80u : ((MODE == 1) ? 96u : 48u);
+            #pragma clang loop unroll(disable)
+            for (int slotIter = 0; slotIter < 2; slotIter++) {
+                const int item = slotIter == 0 ? int(g) : (23 - int(g));
+                const uint pw = uint(items[item]);
+                const int pairs = int((pw >> 7u) & 3u);
+                if (pairs == 0) {
+                    continue;
+                }
+                const int expert = int(pw & 127u);
+                const auto ink2_list = ink2e_make_pair_list<true>(order, pw, 0);
+                const size_t r0 = size_t(expert) * uint(N) + row;
+                const float inv = (gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f);
+                const device uint* tileBase = sc5
+                    + (size_t(expert) * uint(N / 4) + (row >> 2)) * TILE_STRIDE;
+                const auto wBase = ink2e_sc5_weight_base<K, WTILE>(w, r0, sub);
+                const uint4 firstWeight = WTILE && sub < uint(K / 32)
+                    ? *((const device uint4*)wBase) : uint4(0);
+                const ink2e_sc5_regs scRegs = ink2e_sc5_preload<MODE>(tileBase, row & 3u, sub);
+                float acc[MAXP];
+                ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
+                    x, ink2_list, pairs, wBase,
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, int(sub), acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                #pragma unroll
+                for (int p = 0; p < MAXP; p++) {
+                    if (p >= pairs) {
+                        break;
+                    }
+                    const float v = ink2e_chain_total<8>(acc[p]);
+                    if (valid && sub == 0u) {
+                        ysh[ink2_list[p]][nl] = static_cast<T>(v * inv);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (gtid >= 32u) return;
+            const int live = min(ROWS, max(1, liveRows[0]));
+            const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
+            const bool active = int(gtid) < PT * live;
+            const int t = active ? (int(gtid) / PT) : 0;
+            const int j = active ? (int(gtid) - t * PT) : 0;
+            const int e = int(threadgroup_position_in_grid.x) * PT + j;
+            const bool valid_lane = active && (e < H);
+            T h3 = T(0);
+            if (valid_lane) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < TOPK; k++) {
+                    const int slot = t * TOPK + k;
+                    sum += float(ysh[slot][j]) * wl_ord[t][k];
+                }
+                h3 = static_cast<T>(sum);
+            }
+            const ushort h3_bits = as_type<ushort>(h3);
+            const int q0 = (sib && t == 2) ? 1 : t;
+            const T h3_r0 = as_type<T>(simd_shuffle(h3_bits, ushort(j)));
+            const T h3_r1 = as_type<T>(simd_shuffle(h3_bits, ushort(PT + j)));
+            if (!valid_lane) return;
+            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+            T hh[3];
+            hh[0] = mp[q0 * mps1 + mpe];
+            hh[1] = (q0 + 1 < 3) ? mp[(q0 + 1) * mps1 + mpe] : h3_r0;
+            hh[2] = (q0 + 2 < 3) ? mp[(q0 + 2) * mps1 + mpe] : ((q0 + 2 == 3) ? h3_r0 : h3_r1);
+            const float4 c4 = ((const device float4*)cw)[e];
+            const float norm = 1.0f / metal::precise::sqrt(float(5));
+            float acc = fma(float(hh[0]), c4.x, 0.0f);
+            acc = fma(float(hh[1]), c4.y, acc);
+            acc = fma(float(hh[2]), c4.z, acc);
+            const float now = float(h3);
+            acc = fma(now, c4.w, acc);
+            float yv = (acc + now) * norm;
+            if (RR) yv = float(static_cast<T>(yv));
+            out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+            if constexpr (WRITE_RT) {
+                rt[size_t(t) * H + e] = h3;
+            } else {
+                (void)rt;
+            }
+            const size_t base = size_t(t) * 3;
+            sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
+            sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
+            sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+            """,
+        header: expertsGemvHeader,
+        ensureRowContiguous: false)
+
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
     /// launch of `expertsUpDown` runs `fusedDownPostSc5Kernel` instead and stores its three
     /// outputs in `result`; the caller then skips its own post-MLP launch.
@@ -4038,6 +4155,12 @@ inline void ink2e_mxp6_dot_r1(
     /// `2` concurrent TGs/core and `1,152` TGs with zero-divergence `simd_max(pairs)` pairing).
     static let fusedDownPostDT16Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DT16"] != "0"
+    /// `DARKBLOOM_INKLING2_FUSED_DOWN_MIRROR=0` disables the mirrored 12-warp `DT=32, PT=4`
+    /// `fusedDownPostSc5MirrorKernel` on eligible `W=3` packed-plan visits (default ON; `0-ULP`,
+    /// halves TGs `1,152 -> 576` while preserving `TG=384` residency, 4-row `WTILE`/`sc5` alignment,
+    /// and zero half-warp padding).
+    static let fusedDownPostMirrorEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_MIRROR"] != "0"
     /// `DARKBLOOM_INKLING2_PARTAIL_SHUF=0` disables reusing each live row's rounded `h3` MoE combine
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
@@ -4977,8 +5100,13 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 {
                     let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
-                    let fusedDT = useDT16 ? 16 : downThreads
-                    let fusedPT = useDT16 ? 2 : downPerTile
+                    let sk = expertSK(intermediate)
+                    let useMirror = fusedDownPostMirrorEnabled && useDT16 && rows == 3 && slots == 24
+                        && sk == 8 && intermediate == 1152 && hidden % 4 == 0 && ps.mode == 3
+                        && fusedDownPostParallelRows && fusedDownPostParTailShuf
+                        && (x.dtype == .bfloat16 || x.dtype == .float16)
+                    let fusedDT = useMirror ? 32 : (useDT16 ? 16 : downThreads)
+                    let fusedPT = useMirror ? 4 : (useDT16 ? 2 : downPerTile)
                     let fPf = fusedDownSc5PFOverride ?? (useDT16 ? 1 : 0)
                     let fOpt = fusedDownSc5Opt
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
@@ -4990,7 +5118,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
                             + 80_000 * (parTailShuf ? 1 : 0)
-                            + 160_000 * (useDT16 ? 1 : 0))
+                            + 160_000 * (useDT16 ? 1 : 0)
+                            + 320_000 * (useMirror ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
@@ -5001,10 +5130,12 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
-                        return fusedDownPostSc5Kernel.prepare(
+                        let tgThreads = useMirror ? 384 : (slots * fusedDT)
+                        let kern = useMirror ? fusedDownPostSc5MirrorKernel : fusedDownPostSc5Kernel
+                        return kern.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
-                            grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
-                            threadGroup: (slots * fusedDT, 1, 1),
+                            grid: (hidden / fusedPT * tgThreads, 1, 1),
+                            threadGroup: (tgThreads, 1, 1),
                             outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
                             outputDTypes: [x.dtype, x.dtype, x.dtype])
                     }
