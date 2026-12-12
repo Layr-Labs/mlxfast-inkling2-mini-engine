@@ -570,7 +570,9 @@ public final class Inkling2DSparkModel: Module {
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
     private static let slcTouchQKV = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV")
     /// Fuse `addNorm` + `prepareAffQ4InputKernel` on `M=8` layers (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP`, default ON).
-    static let fuseAddNormPrepEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP")
+    static let fuseAddNormPrepEnabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP"]
+            .map { !["0", "false", "off", "no"].contains($0.lowercased()) } ?? false
 
     // MARK: Custom Metal kernels
 
