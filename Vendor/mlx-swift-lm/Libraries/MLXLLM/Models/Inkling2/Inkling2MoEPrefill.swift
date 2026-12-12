@@ -3260,6 +3260,12 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         return launch([x, order])[0]
     }
 
+    // Both launches must agree on the private intermediate. Diagnostics expose it as a row-major matrix.
+    private static let tileNVActivations: Bool = {
+        let down = downBKSpec(forFormat: .nvfp4)
+        return gatherRegBK(forFormat: .nvfp4) == 16 && down.bk == 16 && down.useACT
+    }()
+
     private static func runRegNaxOne(
         _ input: MLXArray, tiles: MLXArray, order: MLXArray, bank: Bank, pack: RegNaxBank,
         topK: Int, pairs: Int, maxTiles: Int, up: Bool, table: Bool,
@@ -3295,6 +3301,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let directRank = rankCB && (directRankOverride ?? pack.directRank)
         let effGatherBK = (gatherBK == 16 || gatherBK == 32) ? gatherBK : 0
         let effUseACT = effGatherBK > 0 && (up || useACT)
+        let tileAct = !isMx && tileNVActivations && Inkling2Diagnostics.section == nil
         let rawTight = max(0, min(2, up ? Inkling2PrefillOpt.moeBK16TightUp : Inkling2PrefillOpt.moeBK16Tight))
         let effTight = effGatherBK > 0
             ? ((rawTight == 2 && (effGatherBK != 16 || !effUseACT)) ? 1 : rawTight)
@@ -3331,7 +3338,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (interleave ? 256 : 0) + (inlineRaw ? 512 : 0)
             + (rankCB ? 1024 : 0) + (directRank ? 2048 : 0) + (mxBK64 ? 4096 : 0)
             + (effGatherBK == 32 ? 8192 : (effGatherBK == 16 ? 16384 : 0))
-            + (effUseACT ? 32768 : 0) + (effTight << 16) + (registerUnpack ? 1 << 20 : 0)
+            + (effUseACT ? 32768 : 0) + (effTight << 16)
+            + (tileAct ? 1 << 19 : 0) + (registerUnpack ? 1 << 20 : 0)
             + (nvUnpack12Op ? 1 << 21 : 0) + (nvNarrowMul ? 1 << 22 : 0)
             + (compactGrid ? 1 << 23 : 0) + (nvUnpackBitrev ? 1 << 24 : 0) + (banded ? 1 << 25 : 0)
             + (colBand << 26)
@@ -3370,6 +3378,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("UNPACK_BITREV", nvUnpackBitrev), ("NARROW_MUL", nvNarrowMul),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
                         ("COMPACT_GRID", compactGrid), ("BAND_16", banded), ("COL_BAND", colBand),
+                        ("TILE_ACT", tileAct),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -3653,7 +3662,7 @@ template <bool UP, bool TABLE, bool USE_INV, int N, typename CT, typename CapsPt
 __attribute__((always_inline))
 inline void store_ct(
     thread CT& cT, uint base_row, uint r_lo, uint r_hi, uint m_blk, uint nt, float inv,
-    CapsPtr caps, device bfloat* out
+    CapsPtr caps, device bfloat* out, uint tileStart = 0u, uint tileRows = 0u
 ) {
     const uint c0 = uint(cT.get_multidimensional_index(ushort(0))[0]);
     const float gc = (UP && !TABLE) ? caps[0] : 1.0f;
@@ -3675,7 +3684,11 @@ inline void store_ct(
                     if constexpr (TABLE) o[j] = static_cast<bfloat>(caps[as_type<ushort>(g)] * caps[65536u + as_type<ushort>(u)]);
                     else o[j] = static_cast<bfloat>(inkling_prefill_act::gate(float(g), gc) * inkling_prefill_act::up(float(u), uc));
                 }
-                *(device vec<bfloat, 4>*)(out + size_t(gr) * uint(N >> 1) + nt * 16u + c0) = o;
+                // Per plan item store [N/32, tileRows, 16] in its original row span.
+                const size_t offset = tileRows
+                    ? size_t(tileStart) * uint(N >> 1) + (nt * tileRows + gr - tileStart) * 16u
+                    : size_t(gr) * uint(N >> 1) + nt * 16u;
+                *(device vec<bfloat, 4>*)(out + offset + c0) = o;
             } else {
                 device bfloat* dst = out + size_t(gr) * uint(N) + nt * 32u + c0;
                 vec<bfloat, 4> o0, o1;
@@ -4135,27 +4148,32 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
             #pragma clang loop unroll(full)
             for (ushort i = 0; i < cT0.get_capacity(); ++i) if (cT0.is_valid_element(i)) cT0[i] = 0.0f;
 
-            const uint ao0 = rnax::a_group_off<0u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
-            const uint ao1 = rnax::a_group_off<4u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+            // With tiled activations the row offset is still global. Move the
+            // pointer by start * (K - 16) so start maps to its original base.
+            constexpr uint rowStride = TILE_ACT && !UP ? 16u : uint(K);
+            const uint kStride = TILE_ACT && !UP ? cnt : 1u;
+            const device bfloat* tileX = x + size_t(start) * (uint(K) - rowStride);
+            const uint ao0 = rnax::a_group_off<0u, UP>(aCT, order, r_lo, r_hi, rowStride, uint(TOPK));
+            const uint ao1 = rnax::a_group_off<4u, UP>(aCT, order, r_lo, r_hi, rowStride, uint(TOPK));
             uint ao2 = 0u, ao3 = 0u, ao4 = 0u, ao5 = 0u, ao6 = 0u, ao7 = 0u;
             if constexpr (GATHER_BK == 32) {
-                ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
-                ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, rowStride, uint(TOPK));
+                ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, rowStride, uint(TOPK));
                 if constexpr (M0 == 32) {
-                    ao4 = rnax::a_group_off<16u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
-                    ao5 = rnax::a_group_off<20u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
-                    ao6 = rnax::a_group_off<24u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
-                    ao7 = rnax::a_group_off<28u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao4 = rnax::a_group_off<16u, UP>(aCT, order, r_lo, r_hi, rowStride, uint(TOPK));
+                    ao5 = rnax::a_group_off<20u, UP>(aCT, order, r_lo, r_hi, rowStride, uint(TOPK));
+                    ao6 = rnax::a_group_off<24u, UP>(aCT, order, r_lo, r_hi, rowStride, uint(TOPK));
+                    ao7 = rnax::a_group_off<28u, UP>(aCT, order, r_lo, r_hi, rowStride, uint(TOPK));
                 }
             } else if constexpr (DUAL16) {
                 if constexpr (M0 == 32) {
-                    ao2 = rnax::a_group_off<0u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
-                    ao3 = rnax::a_group_off<4u, UP>(aCT, order, r_lo + 16u, r_hi, uint(K), uint(TOPK));
+                    ao2 = rnax::a_group_off<0u, UP>(aCT, order, r_lo + 16u, r_hi, rowStride, uint(TOPK));
+                    ao3 = rnax::a_group_off<4u, UP>(aCT, order, r_lo + 16u, r_hi, rowStride, uint(TOPK));
                 }
             } else {
                 if constexpr (M0 == 32) {
-                    ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
-                    ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, uint(K), uint(TOPK));
+                    ao2 = rnax::a_group_off<8u, UP>(aCT, order, r_lo, r_hi, rowStride, uint(TOPK));
+                    ao3 = rnax::a_group_off<12u, UP>(aCT, order, r_lo, r_hi, rowStride, uint(TOPK));
                 }
             }
 
@@ -4179,6 +4197,7 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 #pragma clang loop unroll(disable)
                 for (uint r = 0u; r < 6u; ++r) {
                     const uint kt = ch * 6u + r;
+                    const device bfloat* xk = tileX + kt * 64u * kStride;
                     uchar4 s_u4 = DIRECT_RANK
                         ? uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u))
                         : (b_u4 + uchar4(uchar(sc_cur.x & 31u), uchar(sc_cur.y & 31u), uchar(sc_cur.z & 31u), uchar(sc_cur.w & 31u)));
@@ -4256,30 +4275,30 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     const uint2 s01b = simd_shuffle_xor(s01a, 1u);
                     const uint4 w0_use = (TIGHT == 0) ? w0 : w0_cur;
                     if constexpr (GATHER_BK == 32) {
-                        rnax::load_act_bk32<M0>(aCT, x + kt * 64u, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
+                        rnax::load_act_bk32<M0>(aCT, xk, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u,  tg_lut, wCT);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     } else if constexpr (DUAL16) {
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao0, ao1, 0u, 0u);
+                        rnax::load_act_bk16<16>(aCT, xk, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao2, ao3, 0u, 0u);
+                            rnax::load_act_bk16<16>(aCT, xk, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao0, ao1, 0u, 0u);
+                        rnax::load_act_bk16<16>(aCT, xk + 16u * kStride, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao2, ao3, 0u, 0u);
+                            rnax::load_act_bk16<16>(aCT, xk + 16u * kStride, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
                     } else {
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 0u,  ao0, ao1, ao2, ao3);
+                        rnax::load_act_bk16<M0>(aCT, xk,  ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 16u, ao0, ao1, ao2, ao3);
+                        rnax::load_act_bk16<M0>(aCT, xk + 16u * kStride, ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     }
@@ -4298,30 +4317,30 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     }
                     const uint2 s23b = simd_shuffle_xor(s23a, 1u);
                     if constexpr (GATHER_BK == 32) {
-                        rnax::load_act_bk32<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
+                        rnax::load_act_bk32<M0>(aCT, xk + 32u * kStride, ao0, ao1, ao2, ao3, ao4, ao5, ao6, ao7);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u,  tg_lut, wCT);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     } else if constexpr (DUAL16) {
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao0, ao1, 0u, 0u);
+                        rnax::load_act_bk16<16>(aCT, xk + 32u * kStride, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao2, ao3, 0u, 0u);
+                            rnax::load_act_bk16<16>(aCT, xk + 32u * kStride, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao0, ao1, 0u, 0u);
+                        rnax::load_act_bk16<16>(aCT, xk + 48u * kStride, ao0, ao1, 0u, 0u);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                         if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao2, ao3, 0u, 0u);
+                            rnax::load_act_bk16<16>(aCT, xk + 48u * kStride, ao2, ao3, 0u, 0u);
                             op0.run(aCT, wCT, cT1_ref);
                         }
                     } else {
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3);
+                        rnax::load_act_bk16<M0>(aCT, xk + 32u * kStride, ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
-                        rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 48u, ao0, ao1, ao2, ao3);
+                        rnax::load_act_bk16<M0>(aCT, xk + 48u * kStride, ao0, ao1, ao2, ao3);
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     }
@@ -4329,12 +4348,12 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                 ch_off += 416ul;
             }
             if constexpr (DUAL16) {
-                rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, 1u, nt, inv, caps, out);
+                rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, 1u, nt, inv, caps, out, start, TILE_ACT ? cnt : 0u);
                 if constexpr (M0 == 32) {
-                    rnax::store_ct<UP, TABLE, true, N>(cT1_ref, r_lo + 16u, r_lo, r_hi, 1u, nt, inv, caps, out);
+                    rnax::store_ct<UP, TABLE, true, N>(cT1_ref, r_lo + 16u, r_lo, r_hi, 1u, nt, inv, caps, out, start, TILE_ACT ? cnt : 0u);
                 }
             } else {
-                rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out);
+                rnax::store_ct<UP, TABLE, true, N>(cT0, r_lo, r_lo, r_hi, uint(M0 / 16), nt, inv, caps, out, start, TILE_ACT ? cnt : 0u);
             }
             };
             if constexpr (DUAL16 && M0 == 32) {
