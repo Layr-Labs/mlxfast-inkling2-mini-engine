@@ -276,7 +276,7 @@ enum Inkling2MoEPrefill {
     static let envDownTile: Tile? = parseEnvTile("DARKBLOOM_INKLING2_MOE_PREFILL_DOWN_TILE")
 
     /// The tuned tile for large batches (> 48 avg pairs/expert), or `envTile`.
-    static let defaultTile: Tile = envTile ?? Tile()
+    static let defaultTile: Tile = envTile ?? c1k64P8Tile
 
     /// Bank-conflict-free XOR-swizzled `BM = 128, BN = 64, BK = 64` tile (`4x2`
     /// simdgroups, `NT = 256`, `TM = 2`, `TN = 2`, `PAD = 0`, `16.0 KiB` TG mem exact,
