@@ -3762,8 +3762,18 @@ inline void ink2e_mxp6_dot_r1(
     /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
     /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
     /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
-    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
-        name: "inkling2_experts_down_post_sc5",
+    private static let fusedDownPostSc5Kernel = makeFusedDownPostSc5Kernel(eightWorkers: false)
+    private static let fusedDownEightWorkerKernel = makeFusedDownPostSc5Kernel(eightWorkers: true)
+    private static let eightWorkerDown = ProcessInfo.processInfo.environment["INKLING2_EIGHT_WORKER_DOWN"] != "0"
+
+    private static func makeFusedDownPostSc5Kernel(eightWorkers: Bool) -> MLXFast.MLXFastKernel {
+        let beginItem = eightWorkers
+            ? "for (int item = int(gtid / uint(DT)); item < 24; item += 8) {"
+            : "const int item = int(gtid / uint(DT));"
+        let stopAtEnd = eightWorkers ? "if (pairs == 0) break;" : ""
+        let endItem = eightWorkers ? "}" : ""
+        return MLXFast.metalKernel(
+        name: eightWorkers ? "inkling2_experts_down_post_sc5_eight" : "inkling2_experts_down_post_sc5",
         inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
                      "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
         outputNames: ["out", "rt", "sn"],
@@ -3771,7 +3781,6 @@ inline void ink2e_mxp6_dot_r1(
             const uint gtid = thread_index_in_threadgroup;
             const uint tid = gtid % uint(DT);
             const uint nt = uint(DT);
-            const int item = int(gtid / uint(DT));
             const int live = min(ROWS, max(1, liveRows[0]));
             const bool sib = (ROWS == 3) && (sibFlag[0] != 0);
             threadgroup T ysh[ROWS * TOPK][PT];
@@ -3797,7 +3806,7 @@ inline void ink2e_mxp6_dot_r1(
                     wl_ord[rr][rank] = wts[gtid];
                 }
             }
-            // The down work item of this simdgroup (the sc5 down kernel's body, y index -> item).
+            \(beginItem)
             uint ink2_pw = 0u;
             int expert = -1, pairs = 0, ink2_off = 0;
             if constexpr (PACK_PLAN) {
@@ -3811,6 +3820,7 @@ inline void ink2e_mxp6_dot_r1(
                     pairs = items[item * 3 + 2];
                 }
             }
+            \(stopAtEnd)
             const int sgPairs = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(pairs) : pairs;
             const int effExpert = (DT < 32 && PACK_PLAN && SINGLE && expert < 0) ? simd_max(expert) : expert;
             if (effExpert >= 0) {
@@ -3855,6 +3865,7 @@ inline void ink2e_mxp6_dot_r1(
                     }
                 }
             }
+            \(endItem)
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if constexpr (PARTAIL) {
                 // One thread per (live row, element) instead of one thread per element walking the
@@ -4005,6 +4016,7 @@ inline void ink2e_mxp6_dot_r1(
             """,
         header: expertsGemvHeader,
         ensureRowContiguous: false)
+    }
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
     /// launch of `expertsUpDown` runs `fusedDownPostSc5Kernel` instead and stores its three
@@ -4977,8 +4989,11 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                 {
                     let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
-                    let fusedDT = useDT16 ? 16 : downThreads
-                    let fusedPT = useDT16 ? 2 : downPerTile
+                    let eightWorkers = eightWorkerDown && useDT16 && topK == 8 && slots == 24
+                    let useHalfTile = useDT16 && !eightWorkers
+                    let fusedDT = useHalfTile ? 16 : downThreads
+                    let fusedPT = useHalfTile ? 2 : downPerTile
+                    let workers = eightWorkers ? 8 : slots
                     let fPf = fusedDownSc5PFOverride ?? (useDT16 ? 1 : 0)
                     let fOpt = fusedDownSc5Opt
                     let parTailShuf = fusedDownPostParallelRows && fusedDownPostParTailShuf
@@ -4990,7 +5005,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
                             + 80_000 * (parTailShuf ? 1 : 0)
-                            + 160_000 * (useDT16 ? 1 : 0))
+                            + 160_000 * (useDT16 ? 1 : 0)
+                            + 320_000 * (eightWorkers ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
@@ -5001,10 +5017,11 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
-                        return fusedDownPostSc5Kernel.prepare(
+                        let kernel = eightWorkers ? fusedDownEightWorkerKernel : fusedDownPostSc5Kernel
+                        return kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
-                            grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
-                            threadGroup: (slots * fusedDT, 1, 1),
+                            grid: (hidden / fusedPT * workers * fusedDT, 1, 1),
+                            threadGroup: (workers * fusedDT, 1, 1),
                             outputShapes: [[rows, hidden], req.writeRT ? [rows, hidden] : [1], [rows, 3, 2 * hidden]],
                             outputDTypes: [x.dtype, x.dtype, x.dtype])
                     }
