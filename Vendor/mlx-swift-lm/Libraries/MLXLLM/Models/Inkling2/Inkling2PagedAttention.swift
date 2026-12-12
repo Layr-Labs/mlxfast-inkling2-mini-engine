@@ -77,6 +77,32 @@ public enum Inkling2PagedAttention {
     public static let csRoll: Int =
         (Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CS_ROLL"] ?? "") ?? 64) & 64
 
+    private static func envFlagEnabled(_ name: String, defaultValue: Bool = true) -> Bool {
+        guard let raw = ProcessInfo.processInfo.environment[name]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return defaultValue }
+        return !["0", "false", "off", "no"].contains(raw)
+    }
+
+    /// `DARKBLOOM_INKLING2_FUSED8_U4_V` (default 1; 0 = off): coalesced 128-bit `uint4` + `transpose_q4`
+    /// V loads, `d_blk == 0`-only `half_m`/`half_l`, aligned `vec<PT,2>` `proj` loads, and non-last
+    /// acquire-fence trim in `split8Core`/`fused8Body`/`fused8PrepBody` (0-ULP exact).
+    public static let fused8U4V: Bool = envFlagEnabled("DARKBLOOM_INKLING2_FUSED8_U4_V")
+
+    /// `DARKBLOOM_INKLING2_FUSED_PREP_TAIL_WRITE` (default 1; 0 = off): move fused KV page write & `cn`
+    /// capture from critical-path `z == 0` to `z == maxparts - 1` + early empty-partition skip (0-ULP).
+    public static let fusedPrepTailWrite: Bool = envFlagEnabled("DARKBLOOM_INKLING2_FUSED_PREP_TAIL_WRITE")
+
+    /// `DARKBLOOM_INKLING2_FUSED_PREP_FAST_PATH` (default 1; 0 = off): pre-scaled bank-conflict-free
+    /// `float` `tg_q`/`tg_rel` (eliminates `transpose_q4` & redundant scaling), aliased TG SRAM,
+    /// aligned `vec<PT,2>` `proj` loads, interior mask pruning, vectorized `OGATE`/`PPACK` (0-ULP).
+    public static let fusedPrepFastPath: Bool = envFlagEnabled("DARKBLOOM_INKLING2_FUSED_PREP_FAST_PATH")
+
+    /// `DARKBLOOM_INKLING2_FUSED_PREP_DUAL_BLK` (default 1; 0 = off): unified single-group dual-block
+    /// (`QPT = L`, `groups = 1`) for `L = 3, 4` (`GQA <= 4`, 16-bit KV, `D <= 128`), sharing K/V/proj
+    /// loads across all queries with single-wave `TPP = 16` merge and zero dead `g = 1` TGs (0-ULP).
+    public static let fusedPrepDualBlock: Bool = envFlagEnabled("DARKBLOOM_INKLING2_FUSED_PREP_DUAL_BLK")
+
     /// Inputs for fused `attentionPrep` + `fused8Body` decode/verify attention (`KS == 4`, `L <= 4`).
     public struct FusedPrepInputs {
         public let products: MLXArray
@@ -688,7 +714,8 @@ public enum Inkling2PagedAttention {
             prefillReg8: prefillReg8,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
                 && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
-            u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0)
+            u4Opt: (pass == .fused || pass == .split) && passPSUB == 8
+                ? ((Self.fused8U4Opt & 1) | (Self.fused8U4V ? 4 : 0)) : 0)
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -942,11 +969,13 @@ public enum Inkling2PagedAttention {
         else { return nil }
         let gqa = queryHeads / kvHeads
         guard gqa <= 8 else { return nil }
-        let qpt = (l >= 2 && 2 * gqa <= 8) ? 2 : 1
+        let useDualBlock = Self.fusedPrepDualBlock && Self.fusedPrepFastPath
+            && l >= 3 && l <= 4 && 2 * gqa <= 8 && dtype.size == 2 && headDim <= 128
+        let qpt = useDualBlock ? l : ((l >= 2 && 2 * gqa <= 8) ? 2 : 1)
         let groups = (l + qpt - 1) / qpt
         let fusedStates = b * kvHeads * groups * qpt * gqa * plan.maxPartitions * (headDim + 2)
         guard fusedStates * 4 <= fusedWorkspaceLimit else { return nil }
-        if (qpt * gqa + 7) / 8 > 1, let cap = fusedMultiBlockCap, plan.maxPartitions > cap {
+        if !useDualBlock, (qpt * gqa + 7) / 8 > 1, let cap = fusedMultiBlockCap, plan.maxPartitions > cap {
             return nil
         }
 
@@ -972,11 +1001,16 @@ public enum Inkling2PagedAttention {
             isFull: prep.isFull, referenceRounding: prep.referenceRounding, capture: prep.capture,
             qScaleDType: prep.queryScale.dtype, rScaleDType: prep.relativeScale.dtype,
             gateOffset: prep.gateOffset ?? -1, prepackOProj: doPrepack)
+        let prepOpts = (Self.fused8U4Opt & 3)
+            | (Self.fused8U4V ? 4 : 0)
+            | (Self.fusedPrepTailWrite ? 8 : 0)
+            | (Self.fusedPrepFastPath ? 16 : 0)
+            | ((Self.csRoll & 0xFF) << 8)
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: true, extent: proj.dim(1), relativeWidth: proj.dim(0),
             write: write, psub: 8, rowLimited: rowLimited,
-            u4Opt: (Self.fused8U4Opt & 3) | ((Self.csRoll & 0xFF) << 8), prep: prepVar)
+            u4Opt: prepOpts, prep: prepVar)
         let (counters, states) = plan.workspace.buffers(
             counters: b * kvHeads * groups, states: fusedStates)
         let threads = 256
@@ -1362,12 +1396,16 @@ public enum Inkling2PagedAttention {
                     let binding = storageBinding(variant.storageBindings, mapped: false)
                     let pageInputs = binding.names.filter { $0 != "segoff" }
                     let extra = ["counters", "work"] + (variant.rowLimited ? ["liveRows"] : [])
+                    let useV2 = (variant.u4Opt & (4 | 8 | 16)) != 0 || variant.qpt > 2
+                    let prepSource = useV2
+                        ? Inkling2PagedAttentionMetal.fusedPrepBodyV2(csBits: variant.u4Opt >> 8)
+                        : Inkling2PagedAttentionMetal.fusedPrepBodyCS(bits: variant.u4Opt >> 8)
                     made = MLXFast.metalKernel(
                         name: name,
                         inputNames: ["proj", "prod", "qs", "rsc", "kw", "vw", "convPrev", "prm"]
                             + binding.names + ["tables", "rowinfo", "wfence"] + extra,
                         outputNames: ["out", "fence", "cn"],
-                        source: Inkling2PagedAttentionMetal.fusedPrepBodyCS(bits: variant.u4Opt >> 8)
+                        source: prepSource
                             .replacingOccurrences(of: "PAGES_DECL", with: binding.declaration)
                             .replacingOccurrences(
                                 of: "LIVE_CAP_EXPR",
