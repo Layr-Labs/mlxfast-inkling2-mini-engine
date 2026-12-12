@@ -49,14 +49,14 @@ enum Inkling2PrefillOpt {
         "DARKBLOOM_INKLING2_PREFILL_REGNAX_OPT", default: d71Enabled ? 3 : 0)
     static let ctrlOpt: Int = envInt(
         "DARKBLOOM_INKLING2_PREFILL_CTRL_OPT", default: d71Enabled ? 1 : 0)
-    /// `DARKBLOOM_INKLING2_MOE_PREFILL_OPT` bitmask (default `20` = `PLAN_HYBRID32 | MX_BK64`):
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_OPT` bitmask (default `18` = `PLAN_CONTIG | MX_BK64` when `D7_4 != 0`, else `0`):
     /// - `1`: `INLINE_RAW` (single-loop inline raw fallback, fixes outlined-lambda `alloca 57->22` spill).
     /// - `2`: `PLAN_CONTIG` (4-tier expert-contiguous LPT `ADAPT=2` + interleaved `flag=1/2` `nt=4*xblk+{0,1}/{2,3}`).
     /// - `4`: `PLAN_HYBRID32` (expert-contiguous LPT `ADAPT=3`: `>48 -> 2x2`, `33..48 -> lockstep 1x4 32+(1..16)`).
     /// - `8`: `CB5_RANK` (5-bit E4M3 rank-codebook NVFP4 scale packing, `D<=64`, `tg_sc[64]` BF16 LUT, `DIRECT_RANK` for `D<=32`).
     /// - `16`: `MX_BK64` (`BK=64` NAX loop for `regNaxMXFP8` over unchanged `584 u4` chunks).
     /// - `32`: `ACT_ALU` (bypass 512 KiB `activationFactors` L2-thrashing LUT, exact `0-ULP` ALU SwiGLU).
-    static let moePrefillOpt: Int = envInt("DARKBLOOM_INKLING2_MOE_PREFILL_OPT", default: 20)
+    static let moePrefillOpt: Int = envInt("DARKBLOOM_INKLING2_MOE_PREFILL_OPT", default: 18)
     /// `DARKBLOOM_INKLING2_MOE_GATHER_REG` (default `2` when `D7_4 != 0`, else `0` = baseline `runGatherX`):
     /// - `1`: zero-`tgX` register-direct indexed gather (`BK=32` NAX `aCT+wCT`) on NVFP4 & MXFP8 `UP` (skips `runGatherX`).
     /// - `2`: zero-`tgX` register-direct indexed gather (`BK=16` NAX `aCT+wCT`, lower GPR pressure) on NVFP4 & MXFP8 `UP`.
@@ -551,14 +551,14 @@ enum Inkling2MoEPrefill {
         let useCombineU4 = (Inkling2PrefillOpt.regNaxOpt & 2) != 0
             && x.dtype == .bfloat16 && dtype == .bfloat16 && hidden % 8 == 0 && topK <= 16
         func combineLaunch(prefetch: Bool, u4: Bool) -> MLXFast.MLXFastKernel.Launch {
+            let tgEff = u4
+                ? (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil ? tg : 32)
+                : tg
             let key = Key(
                 kind: (packedSSM ? 6 : 4) + (u4 ? 200 : (prefetch ? 100 : 0)),
                 format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
                 n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
             return launches.launch(key) {
-                let tgEff = u4
-                    ? (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil ? tg : 32)
-                    : tg
                 let kernel: MLXFast.MLXFastKernel
                 if u4 {
                     kernel = packedSSM ? combinePackedPostMLPU4Kernel : combinePostMLPU4Kernel

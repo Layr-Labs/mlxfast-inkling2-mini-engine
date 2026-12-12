@@ -560,7 +560,9 @@ public final class Inkling2DSparkModel: Module {
     /// Use `NSG=1` (32 threads/TG) on `SK=1` `affQ4/symQ5/symQ6` DSpark GEMMs (`DARKBLOOM_INKLING2_DSPARK_GEMM_NSG1`,
     /// default on; 0-ULP, `2.17x` faster on `affQ4GemmPrepared` by eliminating `NSG=8` occupancy collapse).
     /// The symQ5 / symQ6 single-split GEMMs use it for decode rows only (`m < 32`); the drafter's prompt pass keeps `NSG=8`.
-    static let dsparkGemmNSG1: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_GEMM_NSG1")
+    static let dsparkGemmNSG1: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_GEMM_NSG1"]
+            .map { !["0", "false", "off", "no"].contains($0.lowercased()) } ?? false
     /// Fuse DSpark L0/L1 post-attention add-norm with affine Q4 activation packing
     /// (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4=0` restores separate add-norm + Q4 prep).
     private static let fuseAddNormQ4 =
@@ -568,7 +570,8 @@ public final class Inkling2DSparkModel: Module {
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
-    private static let slcTouchQKV = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV")
+    private static let slcTouchQKV =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV"] == "1"
     /// Fuse `addNorm` + `prepareAffQ4InputKernel` on `M=8` layers (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP`, default ON).
     static let fuseAddNormPrepEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP")
 
@@ -4671,13 +4674,6 @@ public final class Inkling2DSparkModel: Module {
         }
         let mid = quantizedLinear(h, gateUp, siluMul: true, slcDep: slcDep)
         return (quantizedLinear(mid, down), sum)
-    }
-
-    /// Pre-builds the Q3 shortlist SLC-touch PSO (first used by the first speculated round).
-    func prewarmShortlistTouch() {
-        guard let prepared = shortlistTouchWeights else { return }
-        let dep = MLXArray.zeros([1, 2, 2304], dtype: .bfloat16)
-        eval(Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: dep))
     }
 
     func prepareShortlistTouch(head: Inkling2DSparkFoldedHead) {

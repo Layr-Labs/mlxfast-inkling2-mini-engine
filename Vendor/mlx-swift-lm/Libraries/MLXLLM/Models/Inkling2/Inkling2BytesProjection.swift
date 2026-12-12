@@ -1911,28 +1911,6 @@ const uint sub = fn >> 1;
 const uint wrow0 = uint(first0) + fm;
 uint em = escMask[gtile * SK + ks];
 threadgroup float buf[SK * 128];
-// OHOIST: the epilogue's conv weights, residual and conv-state reads, issued before the K loop.
-float4 oh_c4 = float4(0.0f);
-float oh_hv = 0.0f;
-bfloat oh_hh[3] = {bfloat(0), bfloat(0), bfloat(0)};
-if constexpr (PAREPI && OHOIST) {
-    const int tid0 = int(thread_index_in_threadgroup);
-    if (tid0 < 16 * lr) {
-        const int r = tid0 / 16, n = first0 + (tid0 - r * 16);
-        const int L = LC > 0 ? LC : int(lp[0]);
-        const bool sib = (L == 3) && (lp[1] != 0.0f);
-        const int b = LC == 1 ? r : (r / L);
-        const int t = LC == 1 ? 0 : (r % L);
-        oh_c4 = ((const device float4*)cw)[n];
-        oh_hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
-        const int64_t eb = b * ap_strides[0] + int64_t(n) * ap_strides[2];
-        const int q0 = (sib && t == 2) ? 1 : t;
-        #pragma unroll
-        for (int j = 0; j < 3; j++) {
-            if (q0 + j < 3) oh_hh[j] = ap[eb + (q0 + j) * ap_strides[1]];
-        }
-    }
-}
 simdgroup_float8x8 a0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 simdgroup_float8x8 a1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 if (ks < NSB) {
@@ -1997,9 +1975,9 @@ if constexpr (PAREPI) {
         const int b = LC == 1 ? r : (r / L);
         const int t = LC == 1 ? 0 : (r % L);
         const int baseAt = h * 64 + nl * 8;
-        const float4 c4 = OHOIST ? oh_c4 : ((const device float4*)cw)[n];
+        const float4 c4 = ((const device float4*)cw)[n];
         const float norm = 1.0f / metal::precise::sqrt(5.0f);
-        const float hv = OHOIST ? oh_hv : (BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]));
+        const float hv = BOUNDARY ? 0.0f : float(hid[size_t(r) * N + n]);
         const int64_t aps0 = ap_strides[0], aps1 = ap_strides[1], aps2 = ap_strides[2];
         const int64_t eb = b * aps0 + int64_t(n) * aps2;
         const int q0 = (sib && t == 2) ? 1 : t;
@@ -2008,7 +1986,7 @@ if constexpr (PAREPI) {
         for (int j = 0; j < 3; j++) {
             const int q = q0 + j;
             if (q < 3) {
-                hh[j] = OHOIST ? oh_hh[j] : ap[eb + q * aps1];
+                hh[j] = ap[eb + q * aps1];
             } else {
                 const int atq = baseAt + (r - t) + (q - 3);
                 float vq = buf[atq];
@@ -2314,10 +2292,6 @@ public enum Inkling2BytesProjection {
     /// 0 = record). Each thread re-sums the earlier rows' partials its conv needs. Same bits.
     static let oProjParallelRows =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PAR_ROWS"] != "0"
-    /// `DARKBLOOM_INKLING2_OPROJ_EPI_HOIST` (default 1): the parallel epilogue's conv weights,
-    /// residual and conv-state reads are issued before the K loop. Same values: same bits. 0 = record.
-    static let oProjEpilogueHoist =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_EPI_HOIST"] != "0"
     /// Tile output-group multiplier for `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR`:
     /// `1`, `2`, or `3` (default)).
     static let oProjPostAttnNR: Int = {
@@ -3093,7 +3067,6 @@ public enum Inkling2BytesProjection {
                 | (pregated ? 1 << 20 : 0)
                 | (parRows ? 1 << 23 : 0)
                 | (prepacked ? 1 << 24 : 0)
-                | (oProjEpilogueHoist ? 1 << 25 : 0)
             let key = LaunchKey(
                 kind: hasTouch ? 18 : 11, k: k, rows: rows, total: n, base: bank.base, sk: sk,
                 sizesHash: pntot, sourcesHash: offset, flags: flags)
@@ -3108,7 +3081,7 @@ public enum Inkling2BytesProjection {
                         ("PNTOT", pntot), ("GO", offset), ("SHUF", shuf),
                         ("LC", lc), ("RR", referenceRounding), ("PAREPI", parRows),
                         ("BOUNDARY", boundary), ("CAP", capture), ("PREGATED", pregated),
-                        ("PREPACKED", prepacked), ("OHOIST", oProjEpilogueHoist),
+                        ("PREPACKED", prepacked),
                     ],
                     grid: (tiles * 32 * sk, 1, 1), threadGroup: (32 * sk, 1, 1),
                     outputShapes: [[rows, n], [outStateRows, 3, n]],

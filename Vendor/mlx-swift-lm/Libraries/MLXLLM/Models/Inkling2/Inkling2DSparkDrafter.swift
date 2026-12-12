@@ -298,26 +298,6 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             ctxWarm.append(contentsOf: [kv.keys, kv.values])
                         }
                         eval(ctxWarm)
-                        if CBv2PrewarmAll.enabled {
-                            // >= 32 queued context rows take the NSG 8 / SK 1 projection (a re-used
-                            // prompt's catch-up flush); 8 rows the mid GEMM shape. Outputs discarded.
-                            for m in [8, 32] {
-                                var w: [MLXArray] = []
-                                for li in 0 ..< c.numHiddenLayers {
-                                    let kv = model.contextKV(
-                                        layer: li, features: MLXArray.zeros([m, c.featureWidth], dtype: .bfloat16), start: 0)
-                                    w.append(contentsOf: [kv.keys, kv.values])
-                                }
-                                eval(w)
-                            }
-                        }
-                    }
-                    if CBv2PrewarmAll.enabled {
-                        // First decode round packs the prompt's features (template R = prompt rows).
-                        for r in CBv2PrewarmAll.promptRows {
-                            Inkling2Model.prewarmFeaturesOneCopy(rows: r, width: c.featureWidth / 4)
-                        }
-                        model.prewarmShortlistTouch()
                     }
                     if model.canUseFusedContiguousSDPA {
                         let kDummy = MLXArray.zeros([1, c.numKeyValueHeads, 512, c.headDim], dtype: .bfloat16)
@@ -345,18 +325,6 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                 var toEval = [fs.seedToken, fs.position, fs.markovFeat] + fs.metas
                                 if let bi = fs.blockInit { toEval.append(contentsOf: [bi.h, bi.residual]) }
                                 eval(toEval)
-                                if CBv2PrewarmAll.enabled, kWarm == 2 {
-                                    // Speculated rounds pass the sibling flag directly (HAS_SIB variant).
-                                    let fsS = model.fusedSpecPreambleAndContextKV(
-                                        targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
-                                        drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
-                                        features: MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16),
-                                        start: 0, slots: (0, 0, 0), kBufs: wk, vBufs: wv, depth: kWarm,
-                                        embedParams: ep, siblingFlag: MLXArray([Int32(0)]))
-                                    var e2 = [fsS.seedToken, fsS.position, fsS.markovFeat] + fsS.metas
-                                    if let bi = fsS.blockInit { e2.append(contentsOf: [bi.h, bi.residual]) }
-                                    eval(e2)
-                                }
                             }
                         }
                     }

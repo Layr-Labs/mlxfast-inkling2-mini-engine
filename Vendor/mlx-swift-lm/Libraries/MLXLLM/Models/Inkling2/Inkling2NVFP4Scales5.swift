@@ -13,10 +13,10 @@ import MLX
 
 enum Inkling2ExpertWeightTiles {
     static let downEnabled = enabled("DOWN", default: true)
-    static let tileUpEnabled = enabled("UP", default: true)
+    static let tileUpEnabled = enabled("UP", default: false)
     /// `0-ULP` NVFP4 `BITREV_PACK` (`DARKBLOOM_INKLING2_DEC_BITREV=0|1|2`, default `1`):
     /// - `0`: off (raw NVFP4 words).
-    /// - `1`: bitrev-pack both `gateUp` (tiled unless `EXPERT_WTILE_UP=0`, auto `slcTouch` via `upEnabled`)
+    /// - `1`: bitrev-pack both `gateUp` (row-major unless `EXPERT_WTILE_UP=1`, auto `slcTouch` via `upEnabled`)
     ///        and `down` (folded into `WTILE_DOWN` for `0 B` extra RAM).
     /// - `2`: bitrev-pack `down` only (`0 B` extra wired RAM).
     static let bitrevMode: Int = {
@@ -71,13 +71,10 @@ enum Inkling2ExpertWeightTiles {
     }
 
     @discardableResult
-    static func warm(_ weight: MLXArray, tiled requestedTiling: Bool = true, bitrev: Bool = false) -> MLXArray? {
-        guard weight.ndim == 3 else { return nil }
-        let tileRows = weight.dim(2) == 2304 / 8 ? 8 : 4
-        let tiled = requestedTiling && weight.dim(1).isMultiple(of: tileRows)
+    static func warm(_ weight: MLXArray, tiled: Bool = true, bitrev: Bool = false) -> MLXArray? {
         guard tiled || bitrev,
             Device.defaultDevice().deviceType == .gpu, weight.dtype == .uint32,
-            weight.dim(0) > 0, weight.dim(1) > 0,
+            weight.ndim == 3, weight.dim(0) > 0, weight.dim(1) > 0, (!tiled || weight.dim(1) % 4 == 0),
             weight.dim(2) > 0, weight.dim(2) % 4 == 0, weight.size / 4 <= Int(Int32.max)
         else { return nil }
 
@@ -94,7 +91,7 @@ enum Inkling2ExpertWeightTiles {
 
             let template: [(String, any KernelTemplateArg)] = [
                 ("SB", source.dim(2) / 4), ("COUNT", source.size / 4),
-                ("TILED", tiled), ("BITREV", bitrev), ("TILE_ROWS", tileRows),
+                ("TILED", tiled), ("BITREV", bitrev),
             ]
             let grid = (source.size / 4, 1, 1)
             let packed = packKernel(
@@ -110,7 +107,7 @@ enum Inkling2ExpertWeightTiles {
         }
     }
 
-    // An output-row tile stores groups of eight vectors followed by a compact tail.
+    // A tile stores four rows, in 8-vector groups followed by a compact tail.
     // When BITREV is enabled, each uint32 word (8 E2M1 nibbles) is bijectively bitrev-packed
     // via E(t) | reverse_bits(E(t >> 4)) using reverse_bits(0x8E8E8E8Eu) == ~0x8E8E8E8Eu.
     private static let packKernel = MLXFast.metalKernel(
@@ -120,18 +117,17 @@ enum Inkling2ExpertWeightTiles {
             if (i >= COUNT) return;
             uint4 v;
             if constexpr (TILED) {
-                constexpr uint STEP = TILE_ROWS * 8;
-                constexpr uint FULL = SB / 8 * STEP;
-                const uint tile = i / (TILE_ROWS * SB), offset = i % (TILE_ROWS * SB);
-                uint row = (offset % STEP) / 8;
-                uint s = (offset / STEP) * 8 + offset % 8;
+                constexpr uint FULL = SB / 8 * 32;
+                const uint tile = i / (4 * SB), offset = i % (4 * SB);
+                uint row = (offset % 32) / 8;
+                uint s = (offset / 32) * 8 + offset % 8;
                 if constexpr (SB % 8 != 0) {
                     if (offset >= FULL) {
                         row = (offset - FULL) / (SB % 8);
                         s = SB / 8 * 8 + (offset - FULL) % (SB % 8);
                     }
                 }
-                v = ((const device uint4*)raw)[(tile * TILE_ROWS + row) * SB + s];
+                v = ((const device uint4*)raw)[(tile * 4 + row) * SB + s];
             } else {
                 v = ((const device uint4*)raw)[i];
             }
@@ -153,7 +149,7 @@ enum Inkling2ExpertWeightTiles {
             if constexpr (TILED) {
                 const uint row = i / SB, s = i % SB;
                 const uint step = s / 8, width = min(8u, uint(SB) - step * 8);
-                offset = (row / TILE_ROWS) * (TILE_ROWS * SB) + step * (8 * TILE_ROWS) + (row % TILE_ROWS) * width + s % 8;
+                offset = (row / 4) * (4 * SB) + step * 32 + (row % 4) * width + s % 8;
             }
             uint4 got = ((const device uint4*)packed)[offset];
             if constexpr (BITREV) {

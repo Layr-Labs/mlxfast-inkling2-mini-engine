@@ -12,7 +12,7 @@ private let cbv2MTPJoinTokensEnabled: Bool = {
 }()
 
 /// Fuses `[seed (1,1), drafts (1,k)]` int32 concat into a single tiny kernel (saves 1 `gg1_copyint32int32`/round).
-let cbv2MTPJoinSeedDraftKernel = MLXFast.metalKernel(
+private let cbv2MTPJoinSeedDraftKernel = MLXFast.metalKernel(
     name: "cbv2_mtp_join_seed_draft",
     inputNames: ["seed", "drafts"],
     outputNames: ["tokens"],

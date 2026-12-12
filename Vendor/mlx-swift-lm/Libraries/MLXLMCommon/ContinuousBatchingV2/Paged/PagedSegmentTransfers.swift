@@ -105,35 +105,6 @@ enum PagedSegmentTransfers {
         }
     }
 
-    /// Pre-builds the segment-read PSO for every segment size class the group can commit: the
-    /// read kernel specializes on `VBASE` (the segment's value offset), and segments are committed
-    /// lazily as context grows, so each new size class otherwise compiles inside a timed step.
-    /// Reads one slot of a private scratch buffer per class; no pool state is touched.
-    static func prewarmReads(group: PagedKVGroup) {
-        guard let layout = group.segmentLayout, group.key.quantization == nil,
-            !group.key.isAsymmetric, group.key.headDim == group.key.valueHeadDim
-        else { return }
-        let h = group.key.kvHeads, d = group.key.headDim, s = group.pageSize
-        let rVec = (v2Enabled && d % 4 == 0) ? 4 : 1
-        let rdx = d / rVec, rtx = min(256, rdx), rty = min(h, max(1, 256 / rtx))
-        var usable = 1
-        while usable <= layout.maximumUsablePages {
-            let vbase = (usable + 1) * h * s * d
-            let storage = MLXArray.zeros([2 * vbase], dtype: group.dtype)
-            let output = MLXArray.zeros([2, 1, h, 1, d], dtype: group.dtype)
-            let fence = kernel(reading: true, dtype: group.dtype)(
-                [storage, records([0, 0, 0]), output, MLXArray([Int32(0)])],
-                template: [("T", group.dtype), ("H", h), ("D", d), ("S", s), ("VBASE", vbase), ("V", rVec)],
-                grid: (rdx, h, 1), threadGroup: (rtx, rty, 1),
-                outputShapes: [[1]], outputDTypes: [.int32])[0]
-            let done = completionKernel(
-                [fence], grid: (1, 1, 1), threadGroup: (1, 1, 1),
-                outputShapes: [[1]], outputDTypes: [.int32])[0]
-            eval(done)
-            usable <<= 1
-        }
-    }
-
     static func records(_ triples: [Int32]) -> MLXArray {
         precondition(triples.count % 3 == 0)
         if triples.count >= 24 { return MLXArray(triples) }

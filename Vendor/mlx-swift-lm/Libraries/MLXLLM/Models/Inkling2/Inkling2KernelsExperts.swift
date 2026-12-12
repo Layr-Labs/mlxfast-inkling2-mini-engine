@@ -2468,10 +2468,9 @@ extension Inkling2Kernels {
             __attribute__((always_inline))
             inline const device WT* ink2e_sc5_weight_base(const device WT* w, size_t row, uint sub) {
                 if constexpr (WTILE) {
-                    constexpr uint ROWS = K == 2304 ? 8 : 4;
                     constexpr uint WIDTH = K / 32 < 8 ? K / 32 : 8;
                     if constexpr (WIDTH < 8) sub = min(sub, WIDTH - 1);
-                    return w + (row / ROWS) * ROWS * (K / 8) + ((row % ROWS) * WIDTH + sub) * 4;
+                    return w + (row & ~size_t(3)) * (K / 8) + ((row & 3u) * WIDTH + sub) * 4;
                 }
                 return w + row * ink2_row_stride<1, K>();
             }
@@ -2480,14 +2479,13 @@ extension Inkling2Kernels {
             __attribute__((always_inline))
             inline uint4 ink2e_sc5_weight(const device uint4* w, uint s, uint step, uint rowInTile) {
                 if constexpr (!WTILE) return w[s];
-                constexpr uint STRIDE = (K == 2304 ? 8 : 4) * 8;
                 constexpr uint FULL = (K / 32) / 8;
                 constexpr uint REM = (K / 32) % 8;
                 if constexpr (FULL != 0 && REM != 0) {
                     // The lane base assumes eight vectors per row. Remove the unused slots in the tail.
-                    if (step == FULL) return w[FULL * STRIDE - rowInTile * (8 - REM)];
+                    if (step == FULL) return w[FULL * 32 - rowInTile * (8 - REM)];
                 }
-                return w[step * STRIDE];
+                return w[step * 32];
             }
 
             // Bit-identical NVFP4 R=1 grouped GEMV loop using preloaded 5-bit scales.
@@ -3686,7 +3684,7 @@ inline void ink2e_mxp6_dot_r1(
                 float acc[MAXP];
                 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, TOPK, (MODE == 6 ? 1 : MODE), PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL, UP_PLANE3>(
                     x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row & 3u, firstWeight);
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -3739,7 +3737,7 @@ inline void ink2e_mxp6_dot_r1(
                 float acc[MAXP];
                 ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
                     x, ink2_list + first, nb, wBase,
-                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                    sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row & 3u, firstWeight);
                 #pragma unroll
                 for (int p = 0; p < MAXP; p++) {
                     if (p >= nb) {
@@ -3842,7 +3840,7 @@ inline void ink2e_mxp6_dot_r1(
                     float acc[MAXP];
                     ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, MAXP, 1, MODE, PF1, MPOPT, ALL_FIT, SPLIT, NP4_OPT, WTILE, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(
                         x, ink2_list + first, nb, wBase,
-                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row % (K == 2304 ? 8u : 4u), firstWeight);
+                        sc + r0 * ink2_scale_stride<1, K>(), scRegs, sub, acc, 1, row & 3u, firstWeight);
                     #pragma unroll
                     for (int p = 0; p < MAXP; p++) {
                         if (p >= storePairs) {
