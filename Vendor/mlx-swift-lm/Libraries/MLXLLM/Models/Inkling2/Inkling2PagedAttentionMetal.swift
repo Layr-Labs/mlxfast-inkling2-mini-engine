@@ -3390,3 +3390,402 @@ extension Inkling2PagedAttentionMetal {
         return b
     }
 }
+
+// MARK: - SK2 load hoists for the fused-prep attention (`DARKBLOOM_INKLING2_SK2_HOIST`)
+
+extension Inkling2PagedAttentionMetal {
+    /// Replaces the one occurrence of `old` in `s`: an exact substring, or else a run of whole lines
+    /// compared without their leading/trailing whitespace (the anchors are written at file indent).
+    static func sk2Once(_ s: String, _ old: String, _ new: String) -> String {
+        if s.components(separatedBy: old).count == 2 { return s.replacingOccurrences(of: old, with: new) }
+        let trim = { (x: Substring) in x.trimmingCharacters(in: .whitespaces) }
+        var lines = s.split(separator: "\n", omittingEmptySubsequences: false)
+        var o = old.split(separator: "\n", omittingEmptySubsequences: false)
+        var n = new.split(separator: "\n", omittingEmptySubsequences: false)
+        if o.last == "" { o.removeLast(); if n.last == "" { n.removeLast() } }
+        let ot = o.map(trim)
+        var hits: [Int] = []
+        if !o.isEmpty, lines.count >= o.count {
+            for i in 0 ... (lines.count - o.count) where trim(lines[i]) == ot[0] {
+                if (1 ..< o.count).allSatisfy({ trim(lines[i + $0]) == ot[$0] }) { hits.append(i) }
+            }
+        }
+        precondition(hits.count == 1, "Inkling2 SK2 kernel source changed: \(old.prefix(60))")
+        lines.replaceSubrange(hits[0] ..< hits[0] + o.count, with: n)
+        return lines.joined(separator: "\n")
+    }
+
+    /// `page_qk_bias_tmax_tg` with the key loads taken from registers loaded before the prep
+    /// (`SK2_HOIST & 1` / `& 2`): fast pages from `kpre0/kpre1`; the page holding `qstart` reads its
+    /// rows before `qstart` from `kpre0/kpre1` and its new rows from `kn_tg`, zero outside
+    /// `[base, qstart + L)`, exactly as the `U4_SLOW` path. Then the same transposes, the same MMA
+    /// chunk order per accumulator, and the same bias/mask tail.
+    static let fusedPrepHeaderSK2: String = {
+        let h = fusedPrepHeader
+        var f = String(h[h.range(of: "template <int NF, int REL")!.lowerBound ..< h.range(of: "}  // namespace ink2")!.lowerBound])
+        f = sk2Once(f, "inline float page_qk_bias_tmax_tg(", "inline float page_qk_bias_tmax_tg_kpre(")
+        f = sk2Once(f, "int sib_skip_k = -1, int sib_self_k = -1)",
+            "int sib_skip_k, int sib_self_k, thread const uint4* kpre0, thread const uint4* kpre1)")
+        let a = f.range(of: "if (is_fast) {\n")!.lowerBound
+        let b = f.range(of: "const int dbase = q0 - kp0 - 15;")!.lowerBound
+        f.replaceSubrange(a ..< b, with: #"""
+                        {
+                            const threadgroup T* q_row = qptr - fc.x;
+                            const int sub = fc.x >> 1;
+                            uint4 k0r[NF / 4], k1r[NF / 4];
+                            if (is_fast) {
+                                _Pragma("clang loop unroll(full)")
+                                for (int c = 0; c < NF / 4; c++) { k0r[c] = kpre0[c]; k1r[c] = kpre1[c]; }
+                            } else {
+                                const int ra = fc.x + (fc.y & 1);
+                                const int pa = kp0 + ra, pb = pa + 8;
+                                const bool oka = pa >= base && pa < qstart + L, okb = pb >= base && pb < qstart + L;
+                                const int coff = (fc.y >> 1) * 8;
+                                _Pragma("clang loop unroll(full)")
+                                for (int c = 0; c < NF / 4; c++) {
+                                    const int col = c * 32 + coff;
+                                    k0r[c] = oka ? (pa >= qstart ? *reinterpret_cast<const threadgroup uint4*>(kn_tg + (pa - qstart) * D + col) : kpre0[c]) : uint4(0u);
+                                    k1r[c] = okb ? (pb >= qstart ? *reinterpret_cast<const threadgroup uint4*>(kn_tg + (pb - qstart) * D + col) : kpre1[c]) : uint4(0u);
+                                }
+                            }
+                            _Pragma("clang loop unroll(full)")
+                            for (int c = 0; c < NF / 4; c++) {
+                                const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (4 * c + sub) * 8), lane);
+                                const uint4 k0t = transpose_k4(k0r[c], lane);
+                                _Pragma("clang loop unroll(full)")
+                                for (int ci = 0; ci < 4; ci++) {
+                                    const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                                    const vec<T, 2> kv0 = as_type<vec<T, 2>>(k0t[ci]);
+                                    frag qc, kt0;
+                                    set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                                    set_frag(kt0, float(kv0[0]), float(kv0[1]));
+                                    simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                                }
+                                const uint4 k1t = transpose_k4(k1r[c], lane);
+                                _Pragma("clang loop unroll(full)")
+                                for (int ci = 0; ci < 4; ci++) {
+                                    const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                                    const vec<T, 2> kv1 = as_type<vec<T, 2>>(k1t[ci]);
+                                    frag qc, kt1;
+                                    set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                                    set_frag(kt1, float(kv1[0]), float(kv1[1]));
+                                    simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                                }
+                            }
+                        }
+
+            """#)
+        var g = String(h[h.range(of: "template <int NF, int REL")!.lowerBound ..< h.range(of: "}  // namespace ink2")!.lowerBound])
+        g = sk2Once(g, "inline float page_qk_bias_tmax_tg(", "inline float page_qk_bias_tmax_tg_kroll(")
+        g = sk2Once(g, "int sib_skip_k = -1, int sib_self_k = -1)",
+            "int sib_skip_k, int sib_self_k, thread const uint4* kpre0, thread const uint4* kpre1)")
+        let ga = g.range(of: "if (is_fast) {\n")!.lowerBound
+        let gb = g.range(of: "const int dbase = q0 - kp0 - 15;")!.lowerBound
+        g.replaceSubrange(ga ..< gb, with: #"""
+                        {
+                            static_assert(NF == 16, "rolled key registers assume D == 128");
+                            const threadgroup T* q_row = qptr - fc.x;
+                            const int sub = fc.x >> 1;
+                            uint4 a0, a1, a2, a3, b0, b1, b2, b3;
+                            if (is_fast) {
+                                a0 = kpre0[0]; a1 = kpre0[1]; a2 = kpre0[2]; a3 = kpre0[3];
+                                b0 = kpre1[0]; b1 = kpre1[1]; b2 = kpre1[2]; b3 = kpre1[3];
+                            } else {
+                                const int ra = fc.x + (fc.y & 1);
+                                const int pa = kp0 + ra, pb = pa + 8;
+                                const bool oka = pa >= base && pa < qstart + L, okb = pb >= base && pb < qstart + L;
+                                const bool tga = pa >= qstart, tgb = pb >= qstart;
+                                const threadgroup uint4* ta = reinterpret_cast<const threadgroup uint4*>(kn_tg + (pa - qstart) * D + (fc.y >> 1) * 8);
+                                const threadgroup uint4* tb = reinterpret_cast<const threadgroup uint4*>(kn_tg + (pb - qstart) * D + (fc.y >> 1) * 8);
+                                a0 = oka ? (tga ? ta[0] : kpre0[0]) : uint4(0u); a1 = oka ? (tga ? ta[4] : kpre0[1]) : uint4(0u);
+                                a2 = oka ? (tga ? ta[8] : kpre0[2]) : uint4(0u); a3 = oka ? (tga ? ta[12] : kpre0[3]) : uint4(0u);
+                                b0 = okb ? (tgb ? tb[0] : kpre1[0]) : uint4(0u); b1 = okb ? (tgb ? tb[4] : kpre1[1]) : uint4(0u);
+                                b2 = okb ? (tgb ? tb[8] : kpre1[2]) : uint4(0u); b3 = okb ? (tgb ? tb[12] : kpre1[3]) : uint4(0u);
+                            }
+                            #pragma clang loop unroll(disable)
+                            for (int c0 = 0; c0 < NF; c0 += 4) {
+                                const uint4 qt = transpose_q4(*reinterpret_cast<const threadgroup uint4*>(q_row + (c0 + sub) * 8), lane);
+                                const uint4 k0t = transpose_k4(a0, lane);
+                                _Pragma("clang loop unroll(full)")
+                                for (int ci = 0; ci < 4; ci++) {
+                                    const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                                    const vec<T, 2> kv0 = as_type<vec<T, 2>>(k0t[ci]);
+                                    frag qc, kt0;
+                                    set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                                    set_frag(kt0, float(kv0[0]), float(kv0[1]));
+                                    simdgroup_multiply_accumulate(s0, qc, kt0, s0);
+                                }
+                                const uint4 k1t = transpose_k4(b0, lane);
+                                _Pragma("clang loop unroll(full)")
+                                for (int ci = 0; ci < 4; ci++) {
+                                    const vec<T, 2> qv = as_type<vec<T, 2>>(qt[ci]);
+                                    const vec<T, 2> kv1 = as_type<vec<T, 2>>(k1t[ci]);
+                                    frag qc, kt1;
+                                    set_frag(qc, float(qv[0]) * sc_l2e, float(qv[1]) * sc_l2e);
+                                    set_frag(kt1, float(kv1[0]), float(kv1[1]));
+                                    simdgroup_multiply_accumulate(s1, qc, kt1, s1);
+                                }
+                                a0 = a1; a1 = a2; a2 = a3; b0 = b1; b1 = b2; b2 = b3;
+                            }
+                        }
+
+            """#)
+        // `_krollb`: `_kroll` with the relative-bias table values also taken from registers read at
+        // the end of the prep (`SK2_HOIST & 2048`); each register holds exactly the value the edge
+        // path selects (the in-range path reads the same addresses, all in range).
+        var gb2 = sk2Once(g, "inline float page_qk_bias_tmax_tg_kroll(", "inline float page_qk_bias_tmax_tg_krollb(")
+        gb2 = sk2Once(gb2, "thread const uint4* kpre0, thread const uint4* kpre1)", "thread const uint4* kpre0, thread const uint4* kpre1, thread const float* bpre)")
+        gb2 = sk2Once(gb2, "set_frag(pfr0, float(pr[d0a]), float(pr[d0a - 1]));", "set_frag(pfr0, bpre[kc * 5 + 0], bpre[kc * 5 + 1]);")
+        gb2 = sk2Once(gb2, "set_frag(pfr1, float(pr[d0b]), float(pr[d0b - 1]));", "set_frag(pfr1, bpre[kc * 5 + 2], bpre[kc * 5 + 3]);")
+        gb2 = sk2Once(gb2, "set_frag(pfr2, fc.x == 0 ? float(pr[d_extra]) : 0.0f, 0.0f);", "set_frag(pfr2, fc.x == 0 ? bpre[kc * 5 + 4] : 0.0f, 0.0f);")
+        gb2 = sk2Once(gb2, """
+            set_frag(pfr0, (live && d0a >= 0 && d0a < REL) ? float(pr[d0a]) : 0.0f,
+                           (live && d0b >= 0 && d0b < REL) ? float(pr[d0b]) : 0.0f);
+            """, "set_frag(pfr0, bpre[kc * 5 + 0], bpre[kc * 5 + 1]);\n")
+        gb2 = sk2Once(gb2, """
+            set_frag(pfr1, (live && d1a >= 0 && d1a < REL) ? float(pr[d1a]) : 0.0f,
+                           (live && d1b >= 0 && d1b < REL) ? float(pr[d1b]) : 0.0f);
+            """, "set_frag(pfr1, bpre[kc * 5 + 2], bpre[kc * 5 + 3]);\n")
+        gb2 = sk2Once(gb2, "set_frag(pfr2, (live && fc.x == 0 && d_extra >= 0 && d_extra < REL) ? float(pr[d_extra]) : 0.0f, 0.0f);",
+            "set_frag(pfr2, bpre[kc * 5 + 4], 0.0f);")
+        return "namespace ink2 {\n" + f + g + gb2 + "}  // namespace ink2\n"
+    }()
+
+    /// `SK2_HOIST & 2048` (with 128): the relative-bias table values of the active key page, read
+    /// with the key registers at the end of the prep, under the helper's own conditions.
+    private static let sk2BiasLoad = #"""
+                float sk2_bp[10];
+                if (sk2_act) {
+                    const int bq0 = qstart + ((sib && i0 == 2) ? 1 : i0);
+                    const int bself = (sib && i0 == 2) ? (qstart + 2) : -1;
+                    const int bdbase = bq0 - sk2_kp0 - 15;
+                    const bool bhas_self = (bself >= sk2_kp0 && bself < sk2_kp0 + 16);
+                    if (BIAS == 1 && (bdbase < REL || bhas_self)) {
+                        const int d_extra = bq0 - sk2_kp0 + 1;
+                        constexpr int NKC = (DREL + 7) / 8;
+                        _Pragma("clang loop unroll(full)")
+                        for (int kc = 0; kc < NKC; kc++) {
+                            const int kr = kc * 8 + sk2_fc.y;
+                            const bool live = (DREL == 16) || (kr < DREL);
+                            const auto pr = proj + ((DREL == 16) ? kr : min(kr, DREL - 1)) * REL;
+                            int d0a = bq0 - (sk2_kp0 + sk2_fc.x), d0b = d0a - 1;
+                            int d1a = d0a - 8, d1b = d1a - 1;
+                            if (bhas_self) {
+                                const int kx = sk2_kp0 + sk2_fc.x;
+                                if (kx == bself) d0a = 0;
+                                if (kx + 1 == bself) d0b = 0;
+                                if (kx + 8 == bself) d1a = 0;
+                                if (kx + 9 == bself) d1b = 0;
+                            }
+                            sk2_bp[kc * 5 + 0] = (live && d0a >= 0 && d0a < REL) ? float(pr[d0a]) : 0.0f;
+                            sk2_bp[kc * 5 + 1] = (live && d0b >= 0 && d0b < REL) ? float(pr[d0b]) : 0.0f;
+                            sk2_bp[kc * 5 + 2] = (live && d1a >= 0 && d1a < REL) ? float(pr[d1a]) : 0.0f;
+                            sk2_bp[kc * 5 + 3] = (live && d1b >= 0 && d1b < REL) ? float(pr[d1b]) : 0.0f;
+                            sk2_bp[kc * 5 + 4] = (live && sk2_fc.x == 0 && d_extra >= 0 && d_extra < REL) ? float(pr[d_extra]) : 0.0f;
+                        }
+                    }
+                }
+
+        """#
+
+    /// Key registers of the hoisted page read: the fast page's two key rows per lane, or the
+    /// `qstart` page's rows before `qstart` (zero elsewhere), as `page_qk_bias_tmax_tg` reads them.
+    private static let sk2KeyLoad = #"""
+                if (sk2_act) {
+                    if (sk2_fast) {
+                        const device T* sk2_r0 = sk2_kpage + (size_t)(sk2_fc.x + (sk2_fc.y & 1)) * D + (sk2_fc.y >> 1) * 8;
+                        const device T* sk2_r1 = sk2_r0 + (size_t)8 * D;
+                        _Pragma("clang loop unroll(full)")
+                        for (int c = 0; c < NF / 4; c++) {
+                            sk2_k0[c] = *reinterpret_cast<const device uint4*>(sk2_r0 + c * 32);
+                            sk2_k1[c] = *reinterpret_cast<const device uint4*>(sk2_r1 + c * 32);
+                        }
+                    } else {
+                        const int ra = sk2_fc.x + (sk2_fc.y & 1);
+                        const int pa = sk2_kp0 + ra, pb = pa + 8;
+                        const bool la = pa >= base && pa < qstart, lb = pb >= base && pb < qstart;
+                        const int coff = (sk2_fc.y >> 1) * 8;
+                        _Pragma("clang loop unroll(full)")
+                        for (int c = 0; c < NF / 4; c++) {
+                            const int col = c * 32 + coff;
+                            sk2_k0[c] = la ? *reinterpret_cast<const device uint4*>(sk2_kpage + (size_t)ra * D + col) : uint4(0u);
+                            sk2_k1[c] = lb ? *reinterpret_cast<const device uint4*>(sk2_kpage + (size_t)(ra + 8) * D + col) : uint4(0u);
+                        }
+                    }
+                }
+
+        """#
+
+    /// `fused8PrepBody` with the `SK2_HOIST` bits of `U4_OPT >> 16` applied (same loads, same
+    /// arithmetic in the same order: same bits). `U4_OPT & 3` must be 3 for the key hoists.
+    /// 1 = key page read issued at the end of the prep (page table read before the prep);
+    /// 2 = page table and key page read issued before the prep;
+    /// 4 = value pages of the half issued right after the QK barrier (before the softmax);
+    /// 8 = output-gate values read before the prep, and the final merge's partials read together.
+    static func fusedPrepSourceSK2(_ body: String, bits: Int) -> String {
+        var s = body
+        let keys = (bits & (1 | 2 | 128)) != 0
+        let tableOnly = !keys && (bits & 256) != 0
+        if keys || tableOnly {
+            s = sk2Once(s, "            alignas(16) threadgroup T tg_q[PAIRS_CAP * D];\n", #"""
+                const short2 sk2_fc = ink2::frag_coord(lane);
+                uint4 sk2_k0[NF / 4], sk2_k1[NF / 4];
+                const device T* sk2_kpage = nullptr;
+                bool sk2_fast = false, sk2_act = false;
+                int sk2_kp0 = 0, sk2_pg = 0;
+                {
+                    const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;
+                    const int p = pfirst + z;
+                    const int q0 = qstart + ((sib && i0 == 2) ? 1 : i0), q_max = qstart + i1;
+                    const int lo_min = ink2::lowest_key(q0, base, window);
+                    const int klo = max(p * PTOK, lo_min), khi = min((p + 1) * PTOK - 1, q_max);
+                    if (klo <= khi) {
+                        const int h_idx = (int)(sg >> 2);
+                        const int my_kp0 = p * PTOK + (int)sg * S;
+                        const int hlo = max(klo, p * PTOK + h_idx * HALF);
+                        const int hhi = min(khi, p * PTOK + (h_idx + 1) * HALF - 1);
+                        const int kp_beg = (hlo / S) * S, kp_end = (hhi / S) * S;
+                        sk2_act = (hlo <= hhi) && (my_kp0 >= kp_beg) && (my_kp0 <= kp_end);
+                        const int fast_beg = max(kp_beg, ((base + S - 1) / S) * S);
+                        const int fast_end = min(kp_end, (qstart / S - 1) * S);
+                        sk2_fast = sk2_act && (my_kp0 >= fast_beg) && (my_kp0 <= fast_end);
+                        sk2_pg = sk2_act
+                            ? (sk2_fast ? table[(my_kp0 / S) % tlen] : ink2::page_of(table, my_kp0, S, tlen, qstart, base))
+                            : 0;
+                        sk2_kp0 = my_kp0;
+                    }
+                }
+
+            """# + ((bits & 2) != 0 && keys
+                ? "            sk2_kpage = pages.key_page(sk2_pg) + (size_t)kvh * S * D;\n" + sk2KeyLoad
+                    + ((bits & 2048) != 0 && (bits & 128) != 0 ? sk2BiasLoad : "") : "")
+                + "            alignas(16) threadgroup T tg_q[PAIRS_CAP * D];\n")
+            if (bits & 2) == 0 && keys {
+                s = sk2Once(s, "threadgroup_barrier(mem_flags::mem_threadgroup);\n\nconst int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;\n",
+                    "            sk2_kpage = pages.key_page(sk2_pg) + (size_t)kvh * S * D;\n" + sk2KeyLoad
+                        + ((bits & 2048) != 0 && (bits & 128) != 0 ? sk2BiasLoad : "")
+                        + "            threadgroup_barrier(mem_flags::mem_threadgroup);\n\n            const int pfirst = ink2::lowest_key(qstart, base, window) / PTOK;\n")
+            }
+            s = sk2Once(s, """
+                                int pg_entry = my_page_active
+                                    ? (is_fast ? table[(my_kp0 / S) % tlen] : ink2::page_of(table, my_kp0, S, tlen, qstart, base))
+                                    : 0;
+                """, "                int pg_entry = sk2_pg;")
+            if keys {
+                s = sk2Once(s, "ink2::page_qk_bias_tmax_tg<NF, REL, DREL, BIAS, D, GQA, 8, ((U4_OPT & 1) != 0), ((U4_OPT & 2) != 0)>(",
+                    (bits & 2176) == 2176 ? "ink2::page_qk_bias_tmax_tg_krollb<NF, REL, DREL, BIAS, D, GQA, 8>("
+                    : (bits & 128) != 0 ? "ink2::page_qk_bias_tmax_tg_kroll<NF, REL, DREL, BIAS, D, GQA, 8>("
+                        : "ink2::page_qk_bias_tmax_tg_kpre<NF, REL, DREL, BIAS, D, GQA, 8>(")
+                s = sk2Once(s, "                        sib_skip_k, sib_self_k);", (bits & 2176) == 2176
+                    ? "                        sib_skip_k, sib_self_k, sk2_k0, sk2_k1, sk2_bp);"
+                    : "                        sib_skip_k, sib_self_k, sk2_k0, sk2_k1);")
+            }
+        }
+        if (bits & (4 | 1024)) != 0 {
+            s = sk2Once(s, "            threadgroup_barrier(mem_flags::mem_threadgroup);\n\n            if (part_active && my_page_active) {\n", #"""
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                vec<T, 2> sk2_va[4][C_PER_SG], sk2_vb[4][C_PER_SG];
+                if (part_active) {
+                    const int sk2_cb = (int)(sg & 3u) * C_PER_SG;
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 4; j++) {
+                        const int slot = h_idx * 4 + j;
+                        if (tg_page_act[slot] == 1) {
+                            const device T* vp0 = pages.value_page(tg_page_id[slot]) + head + (size_t)fc.y * D + sk2_cb * 8 + fc.x;
+                            const device T* vp1 = vp0 + 8 * D;
+                            _Pragma("clang loop unroll(full)")
+                            for (int ci = 0; ci < C_PER_SG; ci++) {
+                                sk2_va[j][ci] = *reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8);
+                                sk2_vb[j][ci] = *reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8);
+                            }
+                        }
+                    }
+                }
+
+                if (part_active && my_page_active) {
+
+            """#)
+            if (bits & 4) != 0 {
+                s = sk2Once(s, "                for (int j = 0; j < 4; j++) {\n                    const int pg_slot = h_idx * 4 + j;\n",
+                    "                _Pragma(\"clang loop unroll(full)\")\n                for (int j = 0; j < 4; j++) {\n                    const int pg_slot = h_idx * 4 + j;\n")
+                s = sk2Once(s, "                            va[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));\n                            vb[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));\n",
+                    "                            va[ci] = float2(sk2_va[j][ci]);\n                            vb[ci] = float2(sk2_vb[j][ci]);\n")
+            } else {
+                // 1024: the slot loop stays rolled; each pass takes slot j's registers from the
+                // front of the preloaded set and shifts the rest down (constant indices only).
+                s = sk2Once(s, "                for (int j = 0; j < 4; j++) {\n                    const int pg_slot = h_idx * 4 + j;\n", #"""
+                                for (int j = 0; j < 4; j++) {
+                                    const int pg_slot = h_idx * 4 + j;
+                                    vec<T, 2> sk2_ca[C_PER_SG], sk2_cb2[C_PER_SG];
+                                    _Pragma("clang loop unroll(full)")
+                                    for (int ci = 0; ci < C_PER_SG; ci++) {
+                                        sk2_ca[ci] = sk2_va[0][ci]; sk2_cb2[ci] = sk2_vb[0][ci];
+                                        sk2_va[0][ci] = sk2_va[1][ci]; sk2_va[1][ci] = sk2_va[2][ci]; sk2_va[2][ci] = sk2_va[3][ci];
+                                        sk2_vb[0][ci] = sk2_vb[1][ci]; sk2_vb[1][ci] = sk2_vb[2][ci]; sk2_vb[2][ci] = sk2_vb[3][ci];
+                                    }
+
+                    """#)
+                s = sk2Once(s, "                            va[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp0 + ci * 8));\n                            vb[ci] = float2(*reinterpret_cast<const device vec<T, 2>*>(vp1 + ci * 8));\n",
+                    "                            va[ci] = float2(sk2_ca[ci]);\n                            vb[ci] = float2(sk2_cb2[ci]);\n")
+            }
+        }
+        if (bits & (8 | 32)) != 0 {
+            s = sk2Once(s, "            alignas(16) threadgroup T tg_q[PAIRS_CAP * D];\n", #"""
+                vec<T, E> sk2_og = vec<T, E>(T(0));
+                if constexpr (OGATE) {
+                    const int og_qi = i0 + (QPT > 1 ? ((int)sg / GQA) : 0);
+                    const int og_h = kvh * GQA + (QPT > 1 ? ((int)sg % GQA) : (int)sg);
+                    if ((int)sg < PAIRS_CAP && og_qi < L) {
+                        const device T* gp = prod + (size_t)(b * L + og_qi) * NTOT + OGO + og_h * D + lane * E;
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < E; e++) sk2_og[e] = gp[e];
+                    }
+                }
+                alignas(16) threadgroup T tg_q[PAIRS_CAP * D];
+
+            """#)
+            // The gated store appears in both the one-partition and the final-merge paths.
+            s = s.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line -> String? in
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t == "const device T* gp = prod + (size_t)(b * L + sg_qi) * NTOT + OGO + sg_h * D + lane * E;" { return nil }
+                if t == "const float gv = float(gp[e]);" { return "                const float gv = float(sk2_og[e]);" }
+                return String(line)
+            }.joined(separator: "\n")
+        }
+        if (bits & (8 | 64)) != 0 {
+            s = sk2Once(s, """
+                                for (int k0 = 0; k0 < limit; k0 += 2) {
+                                    const VecF pv0 = (k0 == own_k)
+                                        ? my_merged
+                                        : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 0)) * D)[lane];
+                                    const VecF pv1 = (k0 + 1 < limit)
+                                        ? ((k0 + 1 == own_k)
+                                            ? my_merged
+                                            : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 1)) * D)[lane])
+                                        : VecF(0.0f);
+                """, """
+                                constexpr int SK2_NPRE = 8;
+                                VecF sk2_pre[SK2_NPRE];
+                                _Pragma("clang loop unroll(full)")
+                                for (int k = 0; k < SK2_NPRE; k++) {
+                                    sk2_pre[k] = (k < limit && k != own_k)
+                                        ? reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)k) * D)[lane]
+                                        : my_merged;
+                                }
+                                _Pragma("clang loop unroll(full)")
+                                for (int k0 = 0; k0 < FUSED_PARTS; k0 += 2) {
+                                    if (k0 >= limit) break;
+                                    const VecF pv0 = (k0 < SK2_NPRE) ? sk2_pre[k0] : ((k0 == own_k)
+                                        ? my_merged
+                                        : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 0)) * D)[lane]);
+                                    const VecF pv1 = (k0 + 1 < limit)
+                                        ? ((k0 + 1 < SK2_NPRE) ? sk2_pre[k0 + 1] : ((k0 + 1 == own_k)
+                                            ? my_merged
+                                            : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 1)) * D)[lane]))
+                                        : VecF(0.0f);
+                """)
+        }
+        return s
+    }
+}

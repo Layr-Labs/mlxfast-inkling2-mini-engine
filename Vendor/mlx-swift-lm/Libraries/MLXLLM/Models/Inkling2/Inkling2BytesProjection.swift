@@ -2716,29 +2716,43 @@ public enum Inkling2BytesProjection {
         return n
     }()
 
+    // Bit 0 redistributes only the second gated wave. Bit 1 is a separate
+    // experiment on single-wave NV visits. Zero restores the stock schedule.
+    static let focusExpertReads: Int = {
+        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_FOCUS"].flatMap(Int.init) ?? 1
+        return (0...3).contains(v) ? v : 0
+    }()
+
     /// Issues `slcTouchExpertsRankedKernel` (`1024 KB`/expert, `STRIDE=8`, `TGS=8`, live-row
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024
+        orderDep: MLXArray, startKB: Int = 0, spanKB: Int = 1024,
+        focus: Bool = false
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
         guard reqExp > 0, experts > 0, predIds.dtype == .uint32, predLiveRows.dtype == .int32,
             predLen > 0, predLen <= 32, predLen % 8 == 0
         else { return nil }
-        let nExp = min(reqExp, predLen)
         let bytesPerExpert = weights.nbytes / experts
         guard bytesPerExpert >= 16, weights.nbytes % (experts * 16) == 0 else { return nil }
         let expV4 = bytesPerExpert / 16
         let firstV4 = startKB * 64
         guard firstV4 >= 0, firstV4 < expV4 else { return nil }
-        let touchV4 = min(expV4 - firstV4, spanKB * 64)
+        // Preserve the address budget. Each worker still walks four positions
+        // per expert. The focused case uses twice as many TGs for half as
+        // many experts. All changed launch dimensions already enter the key.
+        let narrow = focus && reqExp == 6 && experts == 128 && bytesPerExpert == 2304 * 1152
+            && ((startKB == 768 && spanKB == 768) || (startKB == 0 && spanKB == 1024))
+            && firstV4 + 2 * spanKB * 64 <= expV4
+        let nExp = narrow ? 3 : min(reqExp, predLen)
+        let touchV4 = min(expV4 - firstV4, spanKB * (narrow ? 128 : 64))
         let effStride = 8
         let stepsPerExp = touchV4 / effStride
         guard stepsPerExp > 0 else { return nil }
         // One unrolled group of four strided loads per worker.
-        let tgs = max(1, min(8, stepsPerExp / 1024))
+        let tgs = narrow ? stepsPerExp / 1024 : max(1, min(8, stepsPerExp / 1024))
         let key = LaunchKey(
             kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
             sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),

@@ -3571,7 +3571,8 @@ dst[lane]=iw;
         guard inBudget(), signed.shape == original.shape, signed.dtype == original.dtype else { return fallback }
 
         func compare(
-            _ r: Int, live: Int, cycles: Int, share: Bool = false, signedReference: Bool = false
+            _ r: Int, live: Int, cycles: Int, share: Bool = false, signedReference: Bool = false,
+            sharedReference: Bool = false, signedTrial: Bool? = nil
         ) -> Bool {
             guard inBudget() else { return false }
             let simt = r <= 3, sg = simt ? naxS1SimtSG : 8
@@ -3589,9 +3590,10 @@ dst[lane]=iw;
                     outputShapes: [[r, stride4], [8, 512]], outputDTypes: [.uint16, .uint32])
             }
             let referenceBank = signedReference ? signed : original
-            let candidateBank = share ? referenceBank : signed
-            let stock = makePass(naxStage1(signed: signedReference, shared: false))
-            let candidate = makePass(naxStage1(signed: share ? signedReference : true, shared: share))
+            let trialPack = signedTrial ?? (share ? signedReference : true)
+            let candidateBank = trialPack ? signed : original
+            let stock = makePass(naxStage1(signed: signedReference, shared: sharedReference))
+            let candidate = makePass(naxStage1(signed: trialPack, shared: share))
             let prep = prepH256SeedNaxKernel.prepare(
                 template: [
                     ("K", k), ("N", n), ("SK", sk), ("HAS_DRAFT", true),
@@ -3638,6 +3640,8 @@ dst[lane]=iw;
                 }
             }
 
+            // Zero cycles requests the same full correctness check without ranking.
+            if cycles == 0 { return inBudget() }
             var savings = [Double]()
             for turn in 0 ..< cycles {
                 guard inBudget() else { return false }
@@ -3664,6 +3668,25 @@ dst[lane]=iw;
         let share = compare(3, live: 3, cycles: 5, share: true, signedReference: useSigned)
             && compare(3, live: 2, cycles: 5, share: true, signedReference: useSigned)
             && compare(3, live: 1, cycles: 3, share: true, signedReference: useSigned)
+        // The two original trials compared ordinary loads on both banks, then
+        // shared loads only on the chosen bank. Try the other shared arm last.
+        // Check the ordinary three-slot decoder too. Only time it for one
+        // live row. Four-slot matrix performance is always guarded.
+        if inBudget(), ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NAX_CROSS"] != "0" {
+            func crosses(_ live: Int, cycles: Int) -> Bool {
+                compare(3, live: live, cycles: cycles, share: true,
+                        signedReference: useSigned, sharedReference: share, signedTrial: !useSigned)
+            }
+            func plainGuard(_ live: Int) -> Bool {
+                compare(3, live: live, cycles: live == 1 ? 3 : 0, signedReference: useSigned,
+                        signedTrial: !useSigned)
+            }
+            if crosses(3, cycles: 5), crosses(2, cycles: 5), crosses(1, cycles: 3),
+               compare(4, live: 4, cycles: 3, signedReference: useSigned, signedTrial: !useSigned),
+               plainGuard(3), plainGuard(2), plainGuard(1), inBudget() {
+                return (useSigned ? original : signed, !useSigned, true)
+            }
+        }
         return (useSigned ? signed : original, useSigned, share)
         #else
         return fallback
