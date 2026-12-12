@@ -4599,12 +4599,49 @@ extension Inkling2Kernels {
             postAttnState = fusedPost.convState
             if moeSlcActive { moeSlcOrderDep = residual }
             if let mlpGate, let msg {
+                var mixResidual = residual
+                var mixTouches: [MLXArray] = []
+                if moeSlcActive, Inkling2BytesProjection.slcMoeEarlyKB > 0,
+                    let pred = prep.predictedExpertIds(slot: slot, preferPrevPass: true)
+                {
+                    let w = (prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
+                        ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
+                        : prep.gateUp.weight
+                    if let early = Inkling2BytesProjection.slcTouchExpertsRanked(
+                        w, experts: prep.gateUp.experts, predIds: pred.ids, predLiveRows: pred.liveRows,
+                        orderDep: residual, offsetKB: 1024, touchKB: Inkling2BytesProjection.slcMoeEarlyKB)
+                    {
+                        mixTouches.append(early)
+                    }
+                }
+                // Scale tiles of the same experts (`MODE` 2/6: 80 words per 4 rows), read first by gate/up.
+                if moeSlcActive, Inkling2BytesProjection.slcMoeScales, prep.gateUp.format == .nvfp4,
+                    let sc = prep.gateUp.scales,
+                    let ps = Inkling2NVFP4Scales5.lookup(sc, format: prep.gateUp.format, k: h),
+                    ps.mode == 2 || ps.mode == 6,
+                    let pred = prep.predictedExpertIds(slot: slot, preferPrevPass: true),
+                    let t = Inkling2BytesProjection.slcTouchExpertsRanked(
+                        ps.packed, experts: prep.gateUp.experts, predIds: pred.ids, predLiveRows: pred.liveRows,
+                        orderDep: residual, offsetKB: 0, touchKB: 4096, expertBytes: (prep.gateUp.outputs / 4) * 80 * 4)
+                {
+                    mixTouches.append(t)
+                }
+                if moeSlcActive, Inkling2BytesProjection.slcMlpSmall {
+                    let small = (prep.mlpGateFG.map { [$0.arrays[0], $0.arrays[1]] } ?? []) + [prep.routerHalfWeight]
+                    for b in small {
+                        if let t = Inkling2BytesProjection.slcTouch(b, byteCount: b.nbytes, orderDep: residual, tgsOverride: 4, strideOverride: 8) {
+                            mixTouches.append(t)
+                        }
+                    }
+                }
+                // The row mix reads `residual` through `depends`, not the touch outputs: no barrier between them.
+                if !mixTouches.isEmpty { mixResidual = depends(input: residual, dependencies: mixTouches) }
                 let postDown = rowMixDown(
-                    partial: residual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
+                    partial: mixResidual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: [mlpGate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
                     preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, launchCache: lc)
                 let post = postDown ?? rowMix(
-                    partial: residual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
+                    partial: mixResidual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: true, messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
                     epsParams: prep.mlpEpsParams, launchCache: lc)
                 if rows >= 2, let fr = messageGatesFlatScaleAndRouter(

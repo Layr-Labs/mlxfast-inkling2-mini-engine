@@ -1576,7 +1576,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
 const uint count = tg_uniq[32];
 for (uint e = 0u; e < count; e++) {
-    const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4);
+    const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4) + size_t(EXP_OFF_V4);
     uint i = gid;
     for (; i + s3 < uint(STEPS_PER_EXP); i += s4) {
         const uint4 v0 = src[i * uint(STRIDE)];
@@ -2395,6 +2395,28 @@ public enum Inkling2BytesProjection {
         return raw.flatMap(Int.init).map { max(0, min($0, 32)) } ?? (d76Enabled ? 6 : 0)
     }()
 
+    /// `DARKBLOOM_INKLING2_SLC_MOE_EARLY_KB`: KB per ranked predicted expert, after the first `1024 KB`,
+    /// pre-loaded into SLC alongside the gated MLP row mix (default `512` when `D7_6` ON, else `0`; 0-ULP).
+    static let slcMoeEarlyKB: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_EARLY_KB"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.flatMap(Int.init).map { max(0, min($0, 4096)) } ?? (d76Enabled ? 512 : 0)
+    }()
+
+    /// `DARKBLOOM_INKLING2_SLC_MOE_SCALES`: pre-loads the packed 5-bit gate/up scale tiles of the ranked
+    /// predicted experts into SLC alongside the gated MLP row mix (default ON with `D7_6`; 0-ULP).
+    static let slcMoeScales: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_SCALES"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? d76Enabled
+    }()
+
+    /// `DARKBLOOM_INKLING2_SLC_MLP_SMALL`: pre-loads the MLP gate forget/gain and router weights into SLC
+    /// alongside the gated MLP row mix, ahead of the gate tail and router that read them (default ON with `D7_6`; 0-ULP).
+    static let slcMlpSmall: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MLP_SMALL"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? d76Enabled
+    }()
+
     private struct BankEntry {
         let snapshots: [MLXArray]
         let bank: Inkling2BytesRows?
@@ -2602,7 +2624,7 @@ public enum Inkling2BytesProjection {
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray
+        orderDep: MLXArray, offsetKB: Int = 0, touchKB: Int = 1024, expertBytes: Int? = nil
     ) -> MLXArray? {
         let reqExp = slcMoeExp
         let predLen = predIds.size
@@ -2610,23 +2632,27 @@ public enum Inkling2BytesProjection {
             predLen > 0, predLen <= 32, predLen % 8 == 0
         else { return nil }
         let nExp = min(reqExp, predLen)
-        let bytesPerExpert = weights.nbytes / experts
-        guard bytesPerExpert >= 16, weights.nbytes % (experts * 16) == 0 else { return nil }
+        let bytesPerExpert = expertBytes ?? (weights.nbytes / experts)
+        guard bytesPerExpert >= 16, bytesPerExpert % 16 == 0, bytesPerExpert * experts <= weights.nbytes,
+            expertBytes != nil || weights.nbytes % (experts * 16) == 0
+        else { return nil }
         let expV4 = bytesPerExpert / 16
-        let touchV4 = min(expV4, (1024 * 1024) / 16)
+        let offV4 = min(expV4, (offsetKB * 1024) / 16)
+        let touchV4 = min(expV4 - offV4, (touchKB * 1024) / 16)
         let effStride = 8
         let stepsPerExp = touchV4 / effStride
         guard stepsPerExp > 0 else { return nil }
         let tgs = 8
         let key = LaunchKey(
             kind: 22, k: stepsPerExp, rows: tgs, total: expV4, base: nExp, sk: experts,
-            sizesHash: dtypeCode(weights.dtype), sourcesHash: dtypeCode(orderDep.dtype),
+            sizesHash: dtypeCode(weights.dtype) | (offV4 << 8), sourcesHash: dtypeCode(orderDep.dtype),
             flags: effStride | (predLen << 5))
         let launch = launches.launch(key) {
             Inkling2BytesRows.slcTouchExpertsRankedKernel.prepare(
                 template: [
                     ("N_EXP", nExp), ("NUM_EXPERTS", experts), ("EXP_V4", expV4),
                     ("STEPS_PER_EXP", stepsPerExp), ("STRIDE", effStride), ("PRED_LEN", predLen),
+                    ("EXP_OFF_V4", offV4),
                 ],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
