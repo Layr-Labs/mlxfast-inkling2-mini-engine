@@ -356,6 +356,20 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                     var e2 = [fsS.seedToken, fsS.position, fsS.markovFeat] + fsS.metas
                                     if let bi = fsS.blockInit { e2.append(contentsOf: [bi.h, bi.residual]) }
                                     eval(e2)
+                                    if Self.earlyContextEnabled {
+                                        let x = MLXArray.zeros([3, c.featureWidth], dtype: .bfloat16)
+                                        if let kv = model.earlyContextProjection(x, k: 2) {
+                                            for sibling in [nil, MLXArray([Int32(0)])] {
+                                                let early = model.fusedSpecPreambleAndContextKV(
+                                                    targets: MLXArray.zeros([1, 3], dtype: .int32),
+                                                    drafts: MLXArray.zeros([1, 2], dtype: .int32),
+                                                    features: x, start: 0, slots: (0, 0, 0),
+                                                    kBufs: wk, vBufs: wv, depth: 2, embedParams: ep,
+                                                    siblingFlag: sibling, earlyContext: kv)
+                                                eval([early.seedToken, early.markovFeat] + early.metas)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1034,7 +1048,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
                 let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
                 s.stagedInputCount = depth
-                s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
+                if spec.blockDepth == 3, depth == 2, !spec.afterLookup, let limit = spec.rowCount {
+                    // A shorter linear prefix keeps the device mask. It never
+                    // inherits a sibling flag from a three-draft chain.
+                    s.rowCount = MLX.minimum(limit, Inkling2RowSkip.three)
+                } else {
+                    s.rowCount = (spec.blockDepth == depth && (depth == 2 || depth == 3 || depth == 4)) ? spec.rowCount : nil
+                }
                 s.siblingFlag = (spec.blockDepth == 2 && depth == 2) ? spec.siblingFlag : nil
                 s.roots.append(drafted)
                 return drafted
@@ -1360,7 +1380,7 @@ extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
 /// Prefers zero-copy `ContiguousState` + fused FlashDecoding SDPA (`devicePositions` + dynamic
 /// per-layer `[startSlot, ctxLen]` `meta` with zero mask / zero concat), falling back to
 /// `PagedState` when `contiguous` is inactive.
-extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
+extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
     /// `DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC`: unset = on; "0"/"off"/"false"/"no" = off.
     static let postVerifySpeculationEnabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC"]?
@@ -1368,9 +1388,30 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    static let earlyContextEnabled = environmentSwitchDefaultOn("DARKBLOOM_INKLING2_EARLY_CTX")
+
+    public func projectVerifyFeatures(
+        _ hidden: MLXArray, depth k: Int, requestState: any CBv2MTPRequestState
+    ) -> MLXArray? {
+        guard Self.earlyContextEnabled, Self.postVerifySpeculationEnabled, !benchmarkNullDrafts,
+            k == 2, hidden.shape == [1, k + 1, configuration.featureWidth],
+            hidden.dtype == .bfloat16, configuration.numHiddenLayers == 3,
+            let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
+            s.speculation == nil, s.stagedInputCount >= k,
+            s.pending.isEmpty, s.restored == nil, !s.seedWritten,
+            let contiguous = s.contiguous, contiguous.keys.count == 3,
+            model.canUseFusedContiguousSDPA, model.canUseFusedSpec3
+        else { return nil }
+        for layer in 0 ..< 3 {
+            let slot = contiguous.written - contiguous.basePositions[layer]
+            guard slot >= 0, slot + k + 1 <= contiguous.keys[layer].dim(2) else { return nil }
+        }
+        return model.earlyContextProjection(hidden, k: k)
+    }
+
     public func speculateNextRound(
         targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth k: Int,
-        draftDepth: Int, requestState: any CBv2MTPRequestState
+        draftDepth: Int, requestState: any CBv2MTPRequestState, earlyContext: MLXArray?
     ) -> [MLXArray] {
         guard Self.postVerifySpeculationEnabled, !benchmarkNullDrafts,
             let s = requestState as? State, s.owner == ObjectIdentifier(self), !s.released,
@@ -1470,7 +1511,7 @@ extension Inkling2DSparkDrafter: CBv2MTPPostVerifySpeculating {
                     targets: targets, drafts: drafts, features: features,
                     start: start, slots: (s0, s1, s2), kBufs: kBufs, vBufs: vBufs, depth: k,
                     embedParams: target.dsparkEmbeddingParameters,
-                    siblingFlag: curSib)
+                    siblingFlag: curSib, earlyContext: earlyContext)
                 let anchor = fused.blockInit?.residual ?? target.dsparkNormedEmbedding(fused.seedToken).reshaped(1, c.hiddenSize)
                 let contexts = [(kBufs[0], vBufs[0], 0, s0 + 1), (kBufs[1], vBufs[1], 0, s1 + 1), (kBufs[2], vBufs[2], 0, s2 + 1)]
                 let rows = model.blockHiddenContiguous(

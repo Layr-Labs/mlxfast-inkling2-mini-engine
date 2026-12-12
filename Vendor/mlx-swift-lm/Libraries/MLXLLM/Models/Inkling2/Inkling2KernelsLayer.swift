@@ -4572,7 +4572,7 @@ extension Inkling2Kernels {
                 Inkling2BytesProjection.slcTouch($0, byteCount: oProjSlcBytes, orderDep: products)
             }
             : nil
-        var moeSlcOrderDep: MLXArray? = nil
+        var moeSlcDep: MLXArray? = nil
         let moeSlcActive = rows >= 2 && rows <= 4 && Inkling2Diagnostics.section == nil
             && Inkling2BytesProjection.slcMoeExp > 0
         if engine != nil, Inkling2Diagnostics.section == nil, convKernel == 4,
@@ -4597,19 +4597,45 @@ extension Inkling2Kernels {
         {
             residual = fusedPost.residual
             postAttnState = fusedPost.convState
-            if moeSlcActive { moeSlcOrderDep = residual }
+            let prediction = moeSlcActive
+                ? prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil) : nil
+            let moeTouchW = (prediction != nil && prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
+                ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
+                : prep.gateUp.weight
+            func touch(_ dep: MLXArray, _ startKB: Int, _ spanKB: Int) -> MLXArray? {
+                guard let prediction else { return nil }
+                return Inkling2BytesProjection.slcTouchExpertsRanked(
+                    moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
+                    predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
+            }
+            let waves = (b == 1 && rows == 3 && canPackPlan && mlpGate != nil && msg != nil
+                && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
+                ? Inkling2BytesProjection.expertTouchWaves : 1
+            if waves == 1 { moeSlcDep = touch(residual, 0, 1024) }
             if let mlpGate, let msg {
+                // Depends aliases the original input. The next kernel binds only
+                // that buffer. The touch and the mix both read the residual.
+                let early = waves > 1 ? touch(residual, 0, 768) : nil
+                let mixInput = early.map { depends(input: residual, dependencies: [$0]) } ?? residual
                 let postDown = rowMixDown(
-                    partial: residual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
+                    partial: mixInput, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: [mlpGate], messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
                     preValidatedDown: prep.mlpGateDown, epsParams: prep.mlpEpsParams, launchCache: lc)
                 let post = postDown ?? rowMix(
-                    partial: residual, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
+                    partial: mixInput, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
                     gates: true, messages: msg, msg0: 3, eps: mlpEps, dtype: dtype, rows: rows, hidden: h,
                     epsParams: prep.mlpEpsParams, launchCache: lc)
+                let hg = postDown?[0] ?? post[1]
+                let middle = waves == 3 ? touch(hg, 768, 384) : nil
+                let gateInput = middle.map { depends(input: hg, dependencies: [$0]) } ?? hg
+                // The last span retains the existing direct dependency into gate/up.
+                // Its predecessor has already crossed a mix or gate buffer barrier.
+                if let early {
+                    moeSlcDep = touch(middle ?? early, middle == nil ? 768 : 1152, 768)
+                }
                 if rows >= 2, let fr = messageGatesFlatScaleAndRouter(
                     mlpGate, pre: postDown == nil ? post[0] : nil, down: postDown?[1],
-                    hg: postDown?[0] ?? post[1], messages: msg, msg0: 3, norm: prep.mlpNorms[0],
+                    hg: gateInput, messages: msg, msg0: 3, norm: prep.mlpNorms[0],
                     router: router, routerWeight: prep.routerHalfWeight, eps: mlpEps,
                     dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.mlpGateFG,
                     epsParams: prep.mlpEpsParams, packPlan: canPackPlan, launchCache: lc)
@@ -4771,19 +4797,8 @@ extension Inkling2Kernels {
                 sibling: (l == 3 ? Inkling2SiblingVerify.current : nil) ?? Inkling2SiblingVerify.zero,
                 rows: l, writeRT: writeRT, referenceRounding: referenceRounding)
             : nil
-        var moeSlcDep: MLXArray? = nil
         if moeSlcActive {
             let curLiveRows = liveRowsScalar(allowSkip: true)
-            if let dep = moeSlcOrderDep,
-                let pred = prep.predictedExpertIds(slot: slot, preferPrevPass: msg != nil)
-            {
-                let moeTouchW = (prep.gateUp.format == .nvfp4 && Inkling2ExpertWeightTiles.upEnabled)
-                    ? (Inkling2ExpertWeightTiles.lookup(prep.gateUp.weight) ?? prep.gateUp.weight)
-                    : prep.gateUp.weight
-                moeSlcDep = Inkling2BytesProjection.slcTouchExpertsRanked(
-                    moeTouchW, experts: prep.gateUp.experts, predIds: pred.ids,
-                    predLiveRows: pred.liveRows, orderDep: dep)
-            }
             prep.recordExpertIds(indices, liveRows: curLiveRows, slot: slot)
         }
         guard let expertOutputs = Self.$fusedPostRequest.withValue(fusedPost, operation: {
