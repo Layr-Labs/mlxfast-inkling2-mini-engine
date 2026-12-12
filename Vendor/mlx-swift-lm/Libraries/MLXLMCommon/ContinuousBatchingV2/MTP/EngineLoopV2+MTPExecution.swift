@@ -1164,13 +1164,19 @@ extension EngineLoopV2 {
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             let carry = verifyRows[0].carry
         {
-            lookupProposal =
-                mtp.takePlannedLookup(
-                    id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
-                    carryToken: carry.token, k: k)
-                ?? Self.mtpPromptLookup(
+            switch mtp.takePlannedLookup(
+                id: verifyRows[0].rec.id, tokensCount: verifyRows[0].rec.tokens.count,
+                carryToken: carry.token, k: k)
+            {
+            case .hit(let proposal):
+                lookupProposal = proposal
+            case .miss:
+                lookupProposal = nil
+            case .uncached:
+                lookupProposal = Self.mtpPromptLookup(
                     verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
                     requestID: verifyRows[0].rec.id.raw)
+            }
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =

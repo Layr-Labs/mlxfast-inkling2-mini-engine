@@ -35,6 +35,15 @@ extension Inkling2Kernels {
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_COALESCED"] != "0"
     /// Threadgroup size of the fused `gate_tail_flat` kernel (`NN = 3`: 256 -> 54 TGs vs 108 TGs at 128).
     static let gateTailFlatThreads = 256
+    /// `DARKBLOOM_INKLING2_GATE_TAIL_FUSED_SCALE=1` enables the experimental single-TG fused `gate_tail_flat` + `scale_reduce` path.
+    static let gateTailFusedScaleEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_FUSED_SCALE"] == "1"
+    /// `DARKBLOOM_INKLING2_GATE_TAIL_PRELOAD=1` enables hoisting `wp[0]` above the barrier in `gate_tail_flat`.
+    static let gateTailPreloadEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_PRELOAD"] == "1"
+    /// `DARKBLOOM_INKLING2_MIX_SKIP_OUT=0` keeps writing the unused `out` tensor in `mixKernel(projectionPairs: true)`.
+    static let mixSkipOutEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIX_SKIP_OUT"] != "0"
 
     fileprivate final class LayerConstants: @unchecked Sendable {
         private let lock = NSLock()
@@ -1289,9 +1298,10 @@ extension Inkling2Kernels {
         }
         """
 
-    private static func mixKernel(convolved: Bool, gates: Bool, projectionPairs: Bool = false, hoist: Bool = false, deferLiveRows: Bool = false) -> MLXFast.MLXFastKernel {
+    private static func mixKernel(convolved: Bool, gates: Bool, projectionPairs: Bool = false, hoist: Bool = false, deferLiveRows: Bool = false, skipOut: Bool = false) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
-        let outputs = (gates ? ["pre", "hg"] : ["out"]) + (convolved ? ["res", "an"] : []) + (projectionPairs ? ["packedX"] : [])
+        let omitOut = projectionPairs && skipOut && !gates
+        let outputs = (gates ? ["pre", "hg"] : (omitOut ? [] : ["out"])) + (convolved ? ["res", "an"] : []) + (projectionPairs ? ["packedX"] : [])
         var head = mixPartial
         var body = mixOnceEnabled ? mixBodyOnce : mixBody
         var tail = gates ? mixGatePrep : (mixOnceEnabled ? mixNormsOnce : mixNorms)
@@ -1310,7 +1320,7 @@ extension Inkling2Kernels {
             tail = replacingOnce(tail, "out[(size_t(ng) * rowsTotal + r) * H + e] =", "const T value =")
             tail = replacingOnce(tail, "static_cast<T>(float(nw[e]) * (mix[q][i] * scale));", """
                 static_cast<T>(float(nw[e]) * (mix[q][i] * scale));
-                out[(size_t(ng) * rowsTotal + r) * H + e] = value;
+                \(omitOut ? "" : "out[(size_t(ng) * rowsTotal + r) * H + e] = value;")
                 ink2_store_projection_pair(packedX, size_t(ng), H, r, \(deferLiveRows ? "lr" : "min(rowsTotal, max(1, liveRows[0]))"), e, value);
                 """)
         }
@@ -1354,7 +1364,7 @@ extension Inkling2Kernels {
                 """
         }
         return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_\(convolved ? "conv" : "given")_\(gates ? "gates" : "norms")" + (projectionPairs ? "_pairs" : "") + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
+            name: "inkling2_layer_mix_\(convolved ? "conv" : "given")_\(gates ? "gates" : "norms")" + (projectionPairs ? (omitOut ? "_pairs_only" : "_pairs") : "") + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
             inputNames: partialInputs + [
                 "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
             ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
@@ -1370,6 +1380,9 @@ extension Inkling2Kernels {
     private static let pairedProjectionMixKernel = mixKernel(convolved: false, gates: false, projectionPairs: true)
     private static let pairedProjectionMixHoistKernel = mixKernel(convolved: false, gates: false, projectionPairs: true, hoist: true)
     private static let pairedProjectionMixHoistV2Kernel = mixKernel(convolved: false, gates: false, projectionPairs: true, hoist: true, deferLiveRows: true)
+    private static let pairedProjectionMixOnlyKernel = mixKernel(convolved: false, gates: false, projectionPairs: true, skipOut: true)
+    private static let pairedProjectionMixOnlyHoistKernel = mixKernel(convolved: false, gates: false, projectionPairs: true, hoist: true, skipOut: true)
+    private static let pairedProjectionMixOnlyHoistV2Kernel = mixKernel(convolved: false, gates: false, projectionPairs: true, hoist: true, deferLiveRows: true, skipOut: true)
     private static let givenNormsMixHoistKernel = mixKernel(convolved: false, gates: false, hoist: true)
     private static let givenNormsMixHoistV2Kernel = mixKernel(convolved: false, gates: false, hoist: true, deferLiveRows: true)
 
@@ -1988,6 +2001,10 @@ constexpr ushort xorMask = hwLayout ? ushort(16) : ushort(1);
 const int g = int(threadgroup_position_in_grid.y);
 const int lr = min(ROWS, max(1, liveRows[0]));
 const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
+uint4 w0_pre = uint4(0u);
+if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2 && \(gateTailPreloadEnabled ? "true" : "false")) {
+    if (e < H) w0_pre = ((const device uint4*)(w + size_t(e) * RANK))[0];
+}
 for (int idx = local; idx < lr * RANK; idx += TA)
     dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1998,11 +2015,12 @@ for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
 if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
     const threadgroup float4* dv4 = (const threadgroup float4*)dv;
     const device uint4* wp = (const device uint4*)(w + size_t(e) * RANK);
+    const uint4 wInit = (\(gateTailPreloadEnabled ? "true" : "false")) ? w0_pre : wp[0];
     if (lr == ROWS) {
         if constexpr (ROWS >= 5) {
             #pragma clang loop unroll(disable)
             for (int c = 0; c < RANK / 8; c++) {
-                const uint4 wu = wp[c];
+                const uint4 wu = (c == 0) ? wInit : wp[c];
                 const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
                 const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
                 #pragma unroll
@@ -2017,7 +2035,7 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
                 }
             }
         } else {
-            uint4 wcur = wp[0];
+            uint4 wcur = wInit;
             #pragma unroll
             for (int c = 0; c < RANK / 8; c++) {
                 const uint4 wu = wcur;
@@ -2038,9 +2056,11 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
         }
     } else if (lr == 1) {
         float a0 = 0.0f;
+        uint4 wcur = wInit;
         #pragma unroll
         for (int c = 0; c < RANK / 8; c++) {
-            const uint4 wu = wp[c];
+            const uint4 wu = wcur;
+            if (c + 1 < RANK / 8) wcur = wp[c + 1];
             const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
             const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
             const float4 d0 = dv4[c * 2 + 0], d1 = dv4[c * 2 + 1];
@@ -2052,9 +2072,11 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
         acc[0] = a0;
     } else if (lr == 2 && ROWS > 2) {
         float a0 = 0.0f, a1 = 0.0f;
+        uint4 wcur = wInit;
         #pragma unroll
         for (int c = 0; c < RANK / 8; c++) {
-            const uint4 wu = wp[c];
+            const uint4 wu = wcur;
+            if (c + 1 < RANK / 8) wcur = wp[c + 1];
             const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
             const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
             const float4 d00 = dv4[c * 2 + 0], d01 = dv4[c * 2 + 1];
@@ -2070,9 +2092,11 @@ if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
         }
         acc[0] = a0; acc[1] = a1;
     } else {
+        uint4 wcur = wInit;
         #pragma unroll
         for (int c = 0; c < RANK / 8; c++) {
-            const uint4 wu = wp[c];
+            const uint4 wu = wcur;
+            if (c + 1 < RANK / 8) wcur = wp[c + 1];
             const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
             const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
             #pragma unroll
@@ -2560,8 +2584,13 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                 uint mm = m0;
                 const uint p0 = ctz(mm); mm &= mm - 1u;
                 const uint p1 = (mm != 0u) ? ctz(mm) : 0u; mm &= mm - 1u;
-                const uint p2 = (mm != 0u) ? ctz(mm) : 0u;
-                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u) | (p2 << 19u));
+                const uint p2 = (mm != 0u) ? ctz(mm) : 0u; mm &= mm - 1u;
+                uint word = uint(tid) | (uint(cnt) << 7u) | (p0 << 10u) | (p1 << 15u) | (p2 << 20u);
+                if constexpr (ROWS >= 4) {
+                    const uint p3 = (mm != 0u) ? ctz(mm) : 0u;
+                    word |= (p3 << 25u);
+                }
+                items[i_off] = int(word);
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
@@ -2892,8 +2921,241 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
 
     private static let gateTailScaleReduceKernel = gateTailScaleReduce(projectionPairs: false)
     private static let pairedProjectionScaleKernel = gateTailScaleReduce(projectionPairs: true)
+    private static let pairedProjectionScaleOnlyKernel = gateTailScaleReduce(projectionPairs: true, skipOut: true)
     private static let gateTailScaleReduceHoistKernel = gateTailScaleReduce(projectionPairs: false, hoist: true)
     private static let pairedProjectionScaleHoistKernel = gateTailScaleReduce(projectionPairs: true, hoist: true)
+    private static let pairedProjectionScaleOnlyHoistKernel = gateTailScaleReduce(projectionPairs: true, hoist: true, skipOut: true)
+
+    private static let gateTailFlatAndScaleKernel = gateTailFlatAndScale(projectionPairs: false, skipOut: false)
+    private static let gateTailFlatAndScalePairsKernel = gateTailFlatAndScale(projectionPairs: true, skipOut: false)
+    private static let gateTailFlatAndScalePairsOnlyKernel = gateTailFlatAndScale(projectionPairs: true, skipOut: true)
+
+    /// Fused `gate_tail_flat` + `gate_tail_scale_reduce(_pairs)` for multi-row attention message gates.
+    /// First `N_TGS - 1` threadgroups per gate `g` exit immediately after writing `vals` via coherent
+    /// device memory; the last arriving threadgroup resets its counter slot, reproduces the exact
+    /// `NT = 1024` sum-of-squares order (4 x 8 simdgroups -> 32 logical SGs, 1 barrier across all live
+    /// rows), loads `nw[e]` once across rows, and writes coalesced 32-bit `packedX` pairs (skipping
+    /// dead `out` stores when `SKIP_OUT == true`). 0-ULP bit-identical to the two-kernel chain.
+    private static func gateTailFlatAndScale(projectionPairs: Bool, skipOut: Bool) -> MLXFast.MLXFastKernel {
+        let preload = gateTailPreloadEnabled ? "true" : "false"
+        let src = """
+            alignas(16) threadgroup float dv[ROWS * RANK];
+            const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
+            const int e = (((gid >> 5) << 4) | (gid & 15));
+            const int isG = ((gid >> 4) & 1);
+            constexpr ushort xorMask = 16;
+            const int g = int(threadgroup_position_in_grid.y);
+            const int lr = min(ROWS, max(1, liveRows[0]));
+            const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
+            uint4 w0_pre = uint4(0u);
+            if constexpr (ROWS <= 3 && \(preload)) {
+                if (e < H) w0_pre = ((const device uint4*)(w + size_t(e) * RANK))[0];
+            }
+            for (int idx = local; idx < lr * RANK; idx += TA)
+                dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            device coherent(device) float* valsC = reinterpret_cast<device coherent(device) float*>(vals);
+            if (e < H) {
+                float acc[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
+                const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+                const device uint4* wp = (const device uint4*)(w + size_t(e) * RANK);
+                uint4 wcur = (ROWS <= 3 && \(preload)) ? w0_pre : wp[0];
+                if (lr == ROWS) {
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wcur;
+                        if (c + 1 < RANK / 8) wcur = wp[c + 1];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                        #pragma unroll
+                        for (int r = 0; r < ROWS; r++) {
+                            const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                            float a = acc[r];
+                            a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                            a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                            a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                            a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                            acc[r] = a;
+                        }
+                    }
+                } else if (lr == 1) {
+                    float a0 = 0.0f;
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wcur;
+                        if (c + 1 < RANK / 8) wcur = wp[c + 1];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                        const float4 d0 = dv4[c * 2 + 0], d1 = dv4[c * 2 + 1];
+                        a0 = fma(d0.x, p0.x, a0); a0 = fma(d0.y, p0.y, a0);
+                        a0 = fma(d0.z, p1.x, a0); a0 = fma(d0.w, p1.y, a0);
+                        a0 = fma(d1.x, p2.x, a0); a0 = fma(d1.y, p2.y, a0);
+                        a0 = fma(d1.z, p3.x, a0); a0 = fma(d1.w, p3.y, a0);
+                    }
+                    acc[0] = a0;
+                } else if (lr == 2 && ROWS > 2) {
+                    float a0 = 0.0f, a1 = 0.0f;
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wcur;
+                        if (c + 1 < RANK / 8) wcur = wp[c + 1];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                        const float4 d00 = dv4[c * 2 + 0], d01 = dv4[c * 2 + 1];
+                        a0 = fma(d00.x, p0.x, a0); a0 = fma(d00.y, p0.y, a0);
+                        a0 = fma(d00.z, p1.x, a0); a0 = fma(d00.w, p1.y, a0);
+                        a0 = fma(d01.x, p2.x, a0); a0 = fma(d01.y, p2.y, a0);
+                        a0 = fma(d01.z, p3.x, a0); a0 = fma(d01.w, p3.y, a0);
+                        const float4 d10 = dv4[(RANK / 4) + c * 2 + 0], d11 = dv4[(RANK / 4) + c * 2 + 1];
+                        a1 = fma(d10.x, p0.x, a1); a1 = fma(d10.y, p0.y, a1);
+                        a1 = fma(d10.z, p1.x, a1); a1 = fma(d10.w, p1.y, a1);
+                        a1 = fma(d11.x, p2.x, a1); a1 = fma(d11.y, p2.y, a1);
+                        a1 = fma(d11.z, p3.x, a1); a1 = fma(d11.w, p3.y, a1);
+                    }
+                    acc[0] = a0; acc[1] = a1;
+                } else {
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wcur;
+                        if (c + 1 < RANK / 8) wcur = wp[c + 1];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                        #pragma unroll
+                        for (int r = 0; r < ROWS; r++) {
+                            if (r < lr) {
+                                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                                float a = acc[r];
+                                a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                                a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                                a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                                a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                                acc[r] = a;
+                            }
+                        }
+                    }
+                }
+                constexpr int NJ = (ROWS + 1) / 2;
+                float hgv[NJ], mvv[NJ];
+                #pragma unroll
+                for (int j = 0; j < NJ; j++) {
+                    const int r = 2 * j + isG;
+                    hgv[j] = 0.0f; mvv[j] = 0.0f;
+                    if (r < lr) {
+                        const size_t base = (size_t(g) * ROWS + r) * H;
+                        hgv[j] = hg[base + e];
+                        mvv[j] = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                    }
+                }
+                float tf[ROWS], tgn[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) { tf[r] = 0.0f; tgn[r] = 0.0f; }
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    if (r >= lr) break;
+                    const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, xorMask);
+                    tf[r] = isG ? other : tv;
+                    tgn[r] = isG ? tv : other;
+                }
+                #pragma unroll
+                for (int j = 0; j < NJ; j++) {
+                    const int r = 2 * j + isG;
+                    if (r < lr) {
+                        const float fv = isG ? tf[min(2 * j + 1, ROWS - 1)] : tf[2 * j];
+                        const float gv = isG ? tgn[min(2 * j + 1, ROWS - 1)] : tgn[2 * j];
+                        const size_t base = (size_t(g) * ROWS + r) * H;
+                        valsC[base + e] = (1.0f - fv) * hgv[j] + gv * mvv[j];
+                    }
+                }
+            }
+            threadgroup uint tgArr[1];
+            device atomic_uint* ctr = reinterpret_cast<device atomic_uint*>(counters);
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (local == 0) {
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                tgArr[0] = atomic_fetch_add_explicit(&ctr[SLOT * 4 + g], 1u, memory_order_relaxed);
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tgArr[0] != uint(N_TGS - 1)) return;
+            threadgroup_barrier(mem_flags::mem_device);
+            if (local == 0) atomic_store_explicit(&ctr[SLOT * 4 + g], 0u, memory_order_relaxed);
+
+            constexpr int EPT = (H + 1023) / 1024;
+            const int lane = local & 31, sgi = local >> 5;
+            threadgroup float red[ROWS][32];
+            for (int r = 0; r < ROWS; r++) {
+                if (r >= lr) break;
+                const size_t rowBase = (size_t(g) * ROWS + r) * H;
+                #pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    const int lt = q * 256 + local;
+                    float ss = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < EPT; i++) {
+                        const int ee = lt + 1024 * i;
+                        if (ee < H) {
+                            const float v = valsC[rowBase + ee];
+                            ss = fma(v, v, ss);
+                        }
+                    }
+                    ss = ink2_simd_total(ss);
+                    if (lane == 0) red[r][q * 8 + sgi] = ss;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float scales[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                float sc = 0.0f;
+                if (r < lr) {
+                    if (lane == 0) {
+                        float t = 0.0f;
+                        #pragma unroll
+                        for (int s = 0; s < 32; s++) t += red[r][s];
+                        sc = metal::precise::rsqrt(t / float(H) + prm[0]);
+                    }
+                    sc = simd_broadcast_first(sc);
+                }
+                scales[r] = sc;
+            }
+            const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
+            for (int ee = local; ee < H; ee += TA) {
+                const float nwv = float(nw[ee]);
+                T rv[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) {
+                    if (r < lr) {
+                        const float v = valsC[(size_t(g) * ROWS + r) * H + ee];
+                        const T val = static_cast<T>(nwv * (v * scales[r]));
+                        rv[r] = val;
+                        \(skipOut ? "" : "out[(size_t(g) * ROWS + r) * H + ee] = val;")
+                    } else {
+                        rv[r] = T(0);
+                    }
+                }
+                \(projectionPairs ? """
+                const uint position = (uint(ee) & ~7u) + ((uint(ee) & 1u) << 2) + ((uint(ee) >> 1) & 3u);
+                device T* base = packedX + size_t(g) * 4u * uint(H) + 2u * position;
+                const T v0 = rv[0];
+                const T v1 = (lr >= 2) ? rv[1] : v0;
+                const T v2 = (lr >= 3) ? rv[2] : v1;
+                *reinterpret_cast<device vec<T, 2>*>(base) = vec<T, 2>(v0, v1);
+                *reinterpret_cast<device vec<T, 2>*>(base + 2u * uint(H)) = vec<T, 2>(v2, v2);
+                """ : "(void)rv;")
+            }
+            """
+        return MLXFast.metalKernel(
+            name: projectionPairs
+                ? (skipOut ? "inkling2_gate_tail_flat_scale_pairs_only" : "inkling2_gate_tail_flat_scale_pairs")
+                : "inkling2_gate_tail_flat_scale",
+            inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "nw0", "nw1", "nw2", "prm", "liveRows", "counters"],
+            outputNames: projectionPairs ? (skipOut ? ["vals", "packedX"] : ["out", "vals", "packedX"]) : ["out", "vals"],
+            source: src,
+            header: rowHeader,
+            mutableInputs: ["counters"])
+    }
 
     /// `DARKBLOOM_INKLING2_SCALE_NW_FIRST` (default 1): `inkling2_gate_tail_scale_reduce(_pairs)`
     /// reads each thread's norm weights (an input) with its `vals` before the row sum instead of
@@ -2903,7 +3165,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     static let scaleReduceNwFirst =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SCALE_NW_FIRST"] != "0"
 
-    private static func gateTailScaleReduce(projectionPairs: Bool, hoist: Bool = false) -> MLXFast.MLXFastKernel {
+    private static func gateTailScaleReduce(projectionPairs: Bool, hoist: Bool = false, skipOut: Bool = false) -> MLXFast.MLXFastKernel {
         let baseSrc = """
 constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
 threadgroup float red[NSGP + 1];
@@ -2998,10 +3260,13 @@ for (int i = 0; i < EPT; i++) {
             bodySrc = replacingOnce(bodySrc, "const T value = static_cast<T>(float(nw[e]) * (vs[i] * scale));",
                 "const T value = static_cast<T>(float(nv[i]) * (vs[i] * scale));")
         }
+        if skipOut {
+            bodySrc = replacingOnce(bodySrc, "        out[row * H + e] = value;\n", "")
+        }
         return MLXFast.metalKernel(
-            name: "inkling2_gate_tail_scale_reduce" + (projectionPairs ? "_pairs" : "") + (hoist ? "_h" : ""),
+            name: "inkling2_gate_tail_scale_reduce" + (projectionPairs ? (skipOut ? "_pairs_only" : "_pairs") : "") + (hoist ? "_h" : ""),
             inputNames: ["vals", "nw0", "nw1", "nw2", "prm", "liveRows"],
-            outputNames: projectionPairs ? ["out", "packedX"] : ["out"],
+            outputNames: projectionPairs ? (skipOut ? ["packedX"] : ["out", "packedX"]) : ["out"],
             source: (projectionPairs ? "#define INK2_PROJECTION_PAIRS 1\n" : "") + bodySrc,
             header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : ""))
     }
@@ -3779,7 +4044,8 @@ extension Inkling2Kernels {
         messages: MLXArray?, msg0: Int, eps: Float, dtype: DType, rows: Int, hidden: Int,
         capture: Bool = false, flatWeight: MLXArray? = nil, convKernel: Int? = nil,
         epsParams: MLXArray? = nil, tokensParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
-        onProjectionPairs: ((MLXArray) -> Void)? = nil
+        onProjectionPairs: ((MLXArray) -> Void)? = nil,
+        skipOutForPairs: Bool = false
     ) -> [MLXArray] {
         let s = blocks.count + 1, nq = queries.map { $0.ndim == 1 ? 1 : $0.dim(0) } ?? 0, nn = norms.count
         let splitQ = convolved == nil && !gates && nq == 3 && nn == 3
@@ -3787,22 +4053,23 @@ extension Inkling2Kernels {
         let gateInputType: DType = referenceRounding ? dtype : .float32
         let ks = convKernel ?? convolved?.weight.dim(-1) ?? 0
         let pairs = onProjectionPairs != nil && convolved == nil && !gates && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        let skipOut = pairs && skipOutForPairs && mixSkipOutEnabled
         let mixHoist = (skHoist & 32) != 0 && convolved == nil && !gates
         let mixHoistV2 = mixHoist && (skHoist & 64) != 0
-        let kernel = mixHoistV2 ? (pairs ? pairedProjectionMixHoistV2Kernel : givenNormsMixHoistV2Kernel)
-            : mixHoist ? (pairs ? pairedProjectionMixHoistKernel : givenNormsMixHoistKernel)
-            : pairs ? pairedProjectionMixKernel : mixKernels[convolved == nil ? 0 : 1][gates ? 1 : 0]
+        let kernel = mixHoistV2 ? (pairs ? (skipOut ? pairedProjectionMixOnlyHoistV2Kernel : pairedProjectionMixHoistV2Kernel) : givenNormsMixHoistV2Kernel)
+            : mixHoist ? (pairs ? (skipOut ? pairedProjectionMixOnlyHoistKernel : pairedProjectionMixHoistKernel) : givenNormsMixHoistKernel)
+            : pairs ? (skipOut ? pairedProjectionMixOnlyKernel : pairedProjectionMixKernel) : mixKernels[convolved == nil ? 0 : 1][gates ? 1 : 0]
         var key = LaunchKey(kernel: 30, dtype: dtype, weightType: normType, a: hidden, b: rows)
         key.c = s * 1000 + nq * 100 + nn * 10 + msg0
         key.d = (convolved == nil ? 0 : 1) + (gates ? 2 : 0) + (convolved?.boundary == true ? 4 : 0)
-            + (partialType == .float32 ? 8 : 0) + (capture ? 16 : 0) + (splitQ ? 32 : 0) + (pairs ? 64 : 0)
+            + (partialType == .float32 ? 8 : 0) + (capture ? 16 : 0) + (splitQ ? 32 : 0) + (pairs ? 64 : 0) + (skipOut ? 128 : 0)
         key.e = (convolved?.tokens ?? 0) + 1000 * ks
         key.f = (messageType == .float32 ? 0 : messageType == .bfloat16 ? 1 : 2) + (mixHoistV2 ? (2 << 20) : (mixHoist ? (1 << 20) : 0))
         let launch = (launchCache ?? LocalLaunchCache.current).launch(key) {
-            let outs = (gates ? [[nn, rows, 2 * hidden], [nn, rows, hidden]] : [[nn, rows, hidden]])
+            let outs = (gates ? [[nn, rows, 2 * hidden], [nn, rows, hidden]] : (skipOut ? [] : [[nn, rows, hidden]]))
                 + (convolved.map { [[rows, hidden], [capture ? rows : rows / $0.tokens, $0.state.dim(1), hidden]] } ?? [])
                 + (pairs ? [[nn, 4, hidden]] : [])
-            let oTypes: [DType] = (gates ? [gateInputType, .float32] : [dtype]) + (convolved == nil ? [] : [.float32, dtype]) + (pairs ? [dtype] : [])
+            let oTypes: [DType] = (gates ? [gateInputType, .float32] : (skipOut ? [] : [dtype])) + (convolved == nil ? [] : [.float32, dtype]) + (pairs ? [dtype] : [])
             var t: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("NWT", normType), ("H", hidden), ("S", s),
                 ("NQ", splitQ ? 1 : nq), ("NN", splitQ ? 1 : nn),
@@ -3821,7 +4088,7 @@ extension Inkling2Kernels {
         if let c = convolved { inp.append(tokensParams ?? layerConstants.tokenCount(c.tokens)) }
         inp.append(liveRowsScalar(allowSkip: rows > 1))
         let values = launch(inp)
-        if pairs { onProjectionPairs?(values[1]) }
+        if pairs { onProjectionPairs?(skipOut ? values[0] : values[1]) }
         return values
     }
 
@@ -3870,7 +4137,9 @@ extension Inkling2Kernels {
         precomputedFG: (arrays: [MLXArray], dtype: DType, rank: Int)? = nil,
         epsParams: MLXArray? = nil, launchCache: LocalLaunchCache? = nil,
         onProjectionPairs: ((MLXArray) -> Void)? = nil,
-        onVals: ((MLXArray) -> Void)? = nil
+        onVals: ((MLXArray) -> Void)? = nil,
+        nextGateScaleWorkspace: (() -> (counters: MLXArray, slot: Int))? = nil,
+        skipOutForPairs: Bool = false
     ) -> MLXArray? {
         guard gateTailCoalescedEnabled, rows >= 1, rows <= 8, (rows == 1 || gateTailSharedEnabled) else { return nil }
         let nn = gates.count, rank: Int, fg: [MLXArray], gateType: DType
@@ -3888,11 +4157,42 @@ extension Inkling2Kernels {
         let lc = launchCache ?? LocalLaunchCache.current
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
         let ta = nn == 1 ? 128 : gateTailFlatThreads
-        let gtfHoist = (skHoist & 1) != 0 && (rows == 2 || rows == 3) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
+        let gtfHoist = (skHoist & 1) != 0 && (rows >= 2 && rows <= 4) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
+        let lrScalar = liveRowsScalar(allowSkip: rows > 1)
+        let ln = nn - 1
+        let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
+        if gateTailFusedScaleEnabled, let nextWS = nextGateScaleWorkspace, !gtfHoist,
+            rows >= 2, rows <= 4, rank % 8 == 0, gateType != .float32,
+            hidden % 16 == 0, ta == 256, gateTailRowSplit, (hidden + 1023) / 1024 <= 4
+        {
+            let ws = nextWS()
+            let nTGs = (2 * hidden + ta - 1) / ta
+            let skipOut = pairs && skipOutForPairs
+            onVals?(down)
+            var fkey = LaunchKey(kernel: 70, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows)
+            fkey.c = nn * 100 + msg0; fkey.d = rank
+            let dtCode = down.dtype == .float32 ? 0 : (down.dtype == .bfloat16 ? 1 : 2)
+            let gtCode = gateType == .float16 ? 1 : 0
+            fkey.e = gtCode + 2 * dtCode + 8 * ws.slot + (pairs ? 32 : 0) + (skipOut ? 64 : 0)
+            fkey.f = mf + 4 * ta
+            let fused = lc.launch(fkey) {
+                (pairs ? (skipOut ? gateTailFlatAndScalePairsOnlyKernel : gateTailFlatAndScalePairsKernel)
+                       : gateTailFlatAndScaleKernel).prepare(
+                    template: [
+                        ("T", dtype), ("GWT", gateType), ("NWT", norms[0].dtype),
+                        ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0),
+                        ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("N_TGS", nTGs), ("SLOT", ws.slot),
+                    ],
+                    grid: (nTGs * ta, nn, 1), threadGroup: (ta, 1, 1),
+                    outputShapes: (skipOut ? [] : [[nn, rows, hidden]]) + [[nn, rows, hidden]] + (pairs ? [[nn, 4, hidden]] : []),
+                    outputDTypes: pairs ? (skipOut ? [.float32, dtype] : [dtype, .float32, dtype]) : [dtype, .float32])
+            }([down, hg, messages] + fg + [norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), lrScalar, ws.counters])
+            if pairs { onProjectionPairs?(skipOut ? fused[1] : fused[2]) }
+            return skipOut ? fused[1] : fused[0]
+        }
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = nn * 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
-        let lrScalar = liveRowsScalar(allowSkip: rows > 1)
         let vals = lc.launch(key) {
             (gtfHoist ? gateTailFlatHoistKernel : gateTailFlatKernel).prepare(
                 template: [("T", dtype), ("GWT", gateType), ("H", hidden), ("RANK", rank), ("NDT", nn * rank), ("MSG0", msg0), ("MT", messages.dtype), ("TA", ta), ("ROWS", rows), ("ROWSPLIT", gateTailRowSplit)],
@@ -3900,20 +4200,20 @@ extension Inkling2Kernels {
                 outputShapes: [[nn, rows, hidden]], outputDTypes: [.float32])
         }([down, hg, messages] + fg + [lrScalar])[0]
         onVals?(vals)
-        let ln = nn - 1
+        let scaleSkipOut = pairs && skipOutForPairs && mixSkipOutEnabled
         var skey = LaunchKey(kernel: 62, dtype: dtype, weightType: norms[0].dtype, a: hidden, b: rows); skey.c = nn
-        let pairs = onProjectionPairs != nil && rows == 3 && dtype == .bfloat16 && hidden % 32 == 0
         let scaleHoist = (skHoist & 16) != 0
-        skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0)
+        skey.d = (pairs ? 1 : 0) + (scaleHoist ? 2 : 0) + (scaleSkipOut ? 4 : 0)
         let scaled = lc.launch(skey) {
-            (scaleHoist ? (pairs ? pairedProjectionScaleHoistKernel : gateTailScaleReduceHoistKernel)
-                        : (pairs ? pairedProjectionScaleKernel : gateTailScaleReduceKernel)).prepare(
+            (scaleHoist
+                ? (pairs ? (scaleSkipOut ? pairedProjectionScaleOnlyHoistKernel : pairedProjectionScaleHoistKernel) : gateTailScaleReduceHoistKernel)
+                : (pairs ? (scaleSkipOut ? pairedProjectionScaleOnlyKernel : pairedProjectionScaleKernel) : gateTailScaleReduceKernel)).prepare(
                 template: [("T", dtype), ("NWT", norms[0].dtype), ("H", hidden)],
                 grid: (rowThreads * rows, nn, 1), threadGroup: (rowThreads, 1, 1),
-                outputShapes: [[nn, rows, hidden]] + (pairs ? [[nn, 4, hidden]] : []),
-                outputDTypes: pairs ? [dtype, dtype] : [dtype])
+                outputShapes: (scaleSkipOut ? [] : [[nn, rows, hidden]]) + (pairs ? [[nn, 4, hidden]] : []),
+                outputDTypes: pairs ? (scaleSkipOut ? [dtype] : [dtype, dtype]) : [dtype])
         }([vals, norms[0], norms[min(1, ln)], norms[min(2, ln)], epsParams ?? layerConstants.param(eps), lrScalar])
-        if pairs { onProjectionPairs?(scaled[1]) }
+        if pairs { onProjectionPairs?(scaleSkipOut ? scaled[0] : scaled[1]) }
         return scaled[0]
     }
 
@@ -3939,7 +4239,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && rows <= packPlanMaxRows && topK == 8
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         key.e = experts + 1000 * opg
@@ -3998,7 +4298,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && rows <= packPlanMaxRows && topK == 8
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
             + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (packed ? 128 : 0)
@@ -4067,7 +4367,7 @@ extension Inkling2Kernels {
         }) else { return nil }
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
         let ta = 128
-        let gtfHoist = (skHoist & 1) != 0 && (rows == 2 || rows == 3) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
+        let gtfHoist = (skHoist & 1) != 0 && (rows >= 2 && rows <= 4) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
@@ -4082,7 +4382,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && rows <= packPlanMaxRows && topK == 8
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
         rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         rkey.e = opg
@@ -4204,6 +4504,16 @@ extension Inkling2Kernels {
         }
         private var prevExpertIdsBySlot: [Int: ExpertIdRecord] = [:]
         private var lastExpertIds: ExpertIdRecord?
+        private let gateScaleCounters: MLXArray
+        private var gateScaleSlot = 0
+
+        func nextGateScaleCounters() -> (counters: MLXArray, slot: Int) {
+            slcLock.withLock {
+                let s = gateScaleSlot
+                gateScaleSlot ^= 1
+                return (gateScaleCounters, s)
+            }
+        }
 
         func predictedExpertIds(slot: Int, preferPrevPass: Bool) -> (ids: MLXArray, liveRows: MLXArray)? {
             slcLock.withLock {
@@ -4309,6 +4619,9 @@ extension Inkling2Kernels {
             self.prepKeyDBase = (isFull ? 1 : 0) + 2 * ro + 1_000_000 * a.heads
             self.prepKeyE = ko * 10_000 + vo
             self.prepKeyF = (wr.dim(0) / a.heads) * 1000 + a.headDim + 1_000_000 * a.kvHeads + 1_000_000_000 * ks
+            let gsc = MLXArray.zeros([8], dtype: .uint32)
+            self.gateScaleCounters = gsc
+            views.append(gsc)
             self.preparedViewsToEval = views
             self.anchors = (wq, wr, wsink, wgate, wk, wv, wo, layer.postAttentionConvolution.weight, layer.postMLPConvolution.weight,
                 layer.mlp.router.weight, aqSrc, mqSrc, kcSrc, vcSrc, layer.controllers?.query.forget, layer.controllers?.mlp.forget)
@@ -4403,7 +4716,10 @@ extension Inkling2Kernels {
                 hg: fusedDown?[0] ?? prepOut[1], messages: msg, msg0: 0, norms: prep.tailNorms, eps: eps,
                 dtype: dtype, rows: rows, hidden: h, precomputedFG: prep.attnGateFG,
                 epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
-                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil)
+                onVals: qkvSlcBytes > 0 ? { qkvSlcOrderDep = $0 } : nil,
+                nextGateScaleWorkspace: { prep.nextGateScaleCounters() },
+                skipOutForPairs: keepPairs != nil && Inkling2Diagnostics.section == nil
+                    && (prep.pairedDistinct?.isReady == true))
             {
                 normed = flatNormed
             } else {
@@ -4416,10 +4732,13 @@ extension Inkling2Kernels {
                 else { normed = gateTailScale(partial, norms: prep.tailNorms, eps: eps, dtype: dtype, rows: rows, hidden: h, epsParams: prep.epsParams, launchCache: lc) }
             }
         } else {
+            let mixSkipOut = keepPairs != nil && Inkling2Diagnostics.section == nil
+                && ((prep.inputNorms.count > 1 ? prep.pairedDistinct?.isReady : prep.pairedShared?.isReady) == true)
             normed = rowMix(
                 partial: flat, convolved: nil, blocks: blocks, queries: prep.attnQueryFP32, norms: prep.inputNorms,
                 gates: false, messages: nil, msg0: 0, eps: eps, dtype: dtype, rows: rows, hidden: h,
-                epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs)[0]
+                epsParams: prep.epsParams, launchCache: lc, onProjectionPairs: keepPairs,
+                skipOutForPairs: mixSkipOut)[0]
             if qkvSlcBytes > 0 { qkvSlcOrderDep = flat }
         }
         let distinct = normed.dim(0) > 1
@@ -4609,7 +4928,7 @@ extension Inkling2Kernels {
                     moeTouchW, experts: prep.gateUp.experts, predIds: prediction.ids,
                     predLiveRows: prediction.liveRows, orderDep: dep, startKB: startKB, spanKB: spanKB)
             }
-            let waves = (b == 1 && rows == 3 && canPackPlan && mlpGate != nil && msg != nil
+            let waves = (b == 1 && ((rows == 3 && canPackPlan) || rows == 4) && mlpGate != nil && msg != nil
                 && prep.gateUp.format == .nvfp4 && moeTouchW.nbytes == 128 * 2304 * 1152)
                 ? Inkling2BytesProjection.expertTouchWaves : 1
             if waves == 1 { moeSlcDep = touch(residual, 0, 1024) }

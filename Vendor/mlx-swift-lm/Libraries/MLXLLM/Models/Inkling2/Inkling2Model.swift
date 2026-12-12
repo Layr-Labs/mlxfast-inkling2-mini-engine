@@ -408,6 +408,13 @@ public final class Inkling2Model: Module, LLMModel {
             if let placeholder { return placeholder }
         }
         if !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
+            CBv2StepperForward.isActive, Inkling2StepperTopK.enabled,
+            let head = certifiedHeadIfSupported(),
+            let topK = Inkling2StepperTopK.logits(hidden, head: head)
+        {
+            return topK
+        }
+        if !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
             let coded = Inkling2BytesProjection.prefillGemv(hidden, lmHead.weight)
         {
             return Inkling2Math.softcap(

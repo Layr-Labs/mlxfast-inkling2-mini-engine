@@ -3528,11 +3528,13 @@ public final class EngineLoopV2: @unchecked Sendable {
                 && nativeShutdownState?.mayExecute == true
                 && rectangularDenseBudget?.engineID == nativeShutdownState?.engineID
             ? rectangularDenseBudget : nil
-        let value = MiMoV26RectangularDenseAdmission.withBudget(denseBudget) {
-            MiMoV26BlockBatchAttention.withBudget(phase == .prefill ? blockBatchBudget : nil) {
-                MiMoV26NAXKeyRangeNative.withContext(rangeContext) {
-                    CBv2ForwardShapeObservation.dispatch(
-                        step: buildingForwardShapes, phase: phase, body)
+        let value = CBv2StepperForward.$active.withValue(false) {
+            MiMoV26RectangularDenseAdmission.withBudget(denseBudget) {
+                MiMoV26BlockBatchAttention.withBudget(phase == .prefill ? blockBatchBudget : nil) {
+                    MiMoV26NAXKeyRangeNative.withContext(rangeContext) {
+                        CBv2ForwardShapeObservation.dispatch(
+                            step: buildingForwardShapes, phase: phase, body)
+                    }
                 }
             }
         }

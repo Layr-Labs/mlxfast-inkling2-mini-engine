@@ -380,6 +380,7 @@ final class Inkling2DecoderLayer: Module {
         Inkling2Diagnostics.section?("inputs", [queryInput, keyInput, valueInput])
         func routedStage(
             _ residual: MLXArray, _ mlpBlocks: [MLXArray], _ state: Inkling2StepState,
+            residualParts: (conv: MLXArray, hidden: MLXArray?)? = nil,
             preNormed: MLXArray? = nil, preGate: (mlpIn: MLXArray, gi: MLXArray)? = nil
         ) -> (output: MLXArray, mlpState: MLXArray) {
             let mlpNormed: MLXArray
@@ -416,7 +417,8 @@ final class Inkling2DecoderLayer: Module {
             let mlpState: MLXArray
             if !Inkling2RowExact.active,
                 let fused = Inkling2MoEPrefill.sparseMoEWithPostMLP(
-                    mlp, mlpNormed, postMLPConvolution, residual: residual, dtype: dtype,
+                    mlp, mlpNormed, postMLPConvolution, residual: residual,
+                    residualParts: residualParts, dtype: dtype,
                     slot: slot, state: state)
             {
                 (output, mlpState) = (fused.output, fused.next)
@@ -487,6 +489,7 @@ final class Inkling2DecoderLayer: Module {
             query: queryInput, key: keyInput, value: valueInput, slot: slot, state: state)
         Inkling2Diagnostics.section?("attention", [attended])
         var residual: MLXArray
+        var residualParts: (conv: MLXArray, hidden: MLXArray?)? = nil
         var precomputedMlpNormed: MLXArray? = nil
         var precomputedMlpGate: (mlpIn: MLXArray, gi: MLXArray)? = nil
         if isBlockBoundary { mlpBlocks.append(hidden) }
@@ -498,6 +501,7 @@ final class Inkling2DecoderLayer: Module {
                 norm: mlpNorm, dtype: dtype, slot: slot, state: state)
         {
             residual = fused.residual
+            residualParts = fused.residualParts
             precomputedMlpNormed = fused.mlpNormed
         } else if Inkling2PrefillOpt.fusePostAttnMlp, !Inkling2RowExact.active, promptTailRows == nil,
             let controllers, let factoredMessages,
@@ -508,6 +512,7 @@ final class Inkling2DecoderLayer: Module {
                 messages: factoredMessages, dtype: controllers.mlp.down.dtype, slot: slot, state: state)
         {
             residual = fused.residual
+            residualParts = fused.residualParts
             precomputedMlpGate = (fused.mlpIn, fused.gi)
         } else if let fused = Inkling2StageFusion.convolution(
             postAttentionConvolution, attended, tail: isBlockBoundary ? .widened : .added(hidden),
@@ -536,6 +541,7 @@ final class Inkling2DecoderLayer: Module {
         }
         return routedStage(
             residual, mlpBlocks, state,
+            residualParts: residualParts,
             preNormed: precomputedMlpNormed, preGate: precomputedMlpGate).output
     }
 }

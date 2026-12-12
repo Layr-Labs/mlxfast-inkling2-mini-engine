@@ -253,15 +253,17 @@ extension EngineLoopV2 {
                 1 + extK <= scheduler.config.maxBatchedTokensPerStep,
                 capacity?.hasHeadroom(
                     additionalTokens: rec.capacityTokensForChunk(
-                        start: rec.numComputedTokens, count: 1 + extK)) ?? true,
+                        start: rec.numComputedTokens, count: 1 + extK)) ?? true
+            {
                 let proposal = Self.mtpPromptLookup(
                     rec.tokens, carry: carry.token, minK: depth, maxK: extK,
                     requestID: rec.id.raw)
-            {
                 mtp.storePlannedLookup(
                     id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
-                    proposal: proposal)
-                return .round(k: proposal.count)
+                    minK: depth, proposal: proposal)
+                if let proposal {
+                    return .round(k: proposal.count)
+                }
             }
             return .round(k: depth)
         case .stale:
