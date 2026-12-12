@@ -2748,7 +2748,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
 
     private static let gateUpGridLock = NSLock()
     /// Boot-time prefill gate/up grid traversal tune (ported from submission `e426eca7`):
-    /// `columnsFirst` / `tilesFirst` / `bands16` visit the same (tile, column-block) items in a
+    /// `columnsFirst` / `tilesFirst` / `bands16` / `colBand2` visit the same (tile, column-block) items in a
     /// different dispatch order. An alternative is kept only if it is bit-identical (`uint16`) to the
     /// baseline on two synthetic 24x/40x-occupancy plans and >= 4% faster (median of 8 ABBA pairs).
     /// `DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE=0` (or legacy `INK2_PREFILL_TUNE_GRID=0`) disables.
@@ -2810,7 +2810,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
                 let baseline: GateUpTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
                 let opposite: GateUpTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
-                let selected = [opposite, .bands16].first { other in
+                // Keep a two-column weight band hot across adjacent expert tiles.
+                // Only try this ordering if neither existing alternative qualified.
+                let selected = [opposite, .bands16, .colBand2].first { other in
                     samples.allSatisfy { sample in
                         prefersAlternateGrid(sample: sample, bank: bank, pack: pack, caps: caps,
                             baseline: baseline, other: other)
