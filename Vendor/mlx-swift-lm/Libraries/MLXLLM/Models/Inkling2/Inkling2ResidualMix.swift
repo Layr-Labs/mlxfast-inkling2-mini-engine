@@ -460,6 +460,25 @@ if (row==L-1) { convNext[h]=w1; convNext[size_t(H)+h]=w2; convNext[size_t(2)*H+h
 return val;
 }
 """#
+    /// `PF_RES16`: `resOut` keeps the BF16 conv value `cvT`; the uint4 MoE combine rebuilds the FP32
+    /// residual `float(hid) + float(cvT)` from it. `val` is unchanged.
+    private static let postAttnConvHeader16 = #"""
+template <typename T, typename TW, bool HAS_PREV, bool ADD_HID>
+static inline float rm_pac(const device T* att, const device T* prev, const device TW* taps, const device T* hid, device T* resOut, device T* convNext, int row, int L, int H, int h, float div) {
+#pragma clang fp contract(off)
+const size_t off=size_t(row)*H+h; const T xv=att[off];
+const T w0=row>=3?att[size_t(row-3)*H+h]:(HAS_PREV?prev[size_t(row)*H+h]:T(0));
+const T w1=row>=2?att[size_t(row-2)*H+h]:(HAS_PREV?prev[size_t(row+1)*H+h]:T(0));
+const T w2=row>=1?att[size_t(row-1)*H+h]:(HAS_PREV?prev[size_t(row+2)*H+h]:T(0));
+const device TW* tp=taps+size_t(h)*4; const float cur=float(xv);
+float acc=float(w0)*float(tp[0]); acc=acc+(float(w1)*float(tp[1])); acc=acc+(float(w2)*float(tp[2])); acc=acc+(cur*float(tp[3]));
+const T cvT=static_cast<T>((acc+cur)/div); float val=float(cvT);
+if constexpr (ADD_HID) val=float(hid[off])+val;
+resOut[off]=cvT;
+if (row==L-1) { convNext[h]=w1; convNext[size_t(H)+h]=w2; convNext[size_t(2)*H+h]=xv; }
+return val;
+}
+"""#
     private static let convLastExpr = "rm_pac<AT,TW,HAS_PREV,ADD_HID>(att,prev,taps,hid,resOut,convNext,int(row),L,H,h,as_type<float>(DIV))"
 
     private static func fmaSnippet(_ states: Int, _ qPref: String = "") -> (String, String) {
@@ -549,10 +568,10 @@ p0[i]=rh; p0[H+i]=bfloat(m0*im0); p1[i]=rh; p1[H+i]=bfloat(m1*im1); p2[i]=rh; p2
 """
     }
 
-    private static func makePostAttnMlpNorm(states: Int) -> MLXFast.MLXFastKernel {
+    private static func makePostAttnMlpNorm(states: Int, res16: Bool) -> MLXFast.MLXFastKernel {
         let (wLoads, fmas) = fmaSnippet(states)
         return MLXFast.metalKernel(
-            name: "inkling2_pf_pac_mlpnorm_s\(states)",
+            name: "inkling2_pf_pac_mlpnorm_s\(states)\(res16 ? "_r16" : "")",
             inputNames: (0 ..< (states - 1)).map { "s\($0)" } + ["att", "prev", "taps", "hid", "queries", "nw"],
             outputNames: ["resOut", "convNext", "mlpOut"],
             source: """
@@ -564,22 +583,22 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 device Y* op=mlpOut+base;
 \(rmsNormTail)
 """,
-            header: postAttnConvHeader, ensureRowContiguous: true)
+            header: res16 ? postAttnConvHeader16 : postAttnConvHeader, ensureRowContiguous: true)
     }
 
-    private static func makePostAttnMlpGate(states: Int) -> MLXFast.MLXFastKernel {
+    private static func makePostAttnMlpGate(states: Int, res16: Bool) -> MLXFast.MLXFastKernel {
         let inBase = (0 ..< (states - 1)).map { "s\($0)" } + ["att", "prev", "taps", "hid"]
         let (wLoads, fmas) = fmaSnippet(states)
         let hDecl = "float hv=0.0f; if (i<H) { float acc=0.0f; \(fmas) hv=acc; mlpInOut[base+i]=hv; }"
         let tail = "threadgroup float gstat[2*SIMDS]; const float i0=inv0[row], i1=inv1[row]; const size_t ob=size_t(row)*2*H;\nconst float \(wLoads);\n"
             + gate1Metal(hDecl: hDecl, qIdx: "3", ms0: "ms0", ms1: "ms1", mPreloaded: false, giDst: "giOut", sb: "0", stat: "gstat")
         return MLXFast.metalKernel(
-            name: "inkling2_pf_pac_mlpgate_s\(states)",
+            name: "inkling2_pf_pac_mlpgate_s\(states)\(res16 ? "_r16" : "")",
             inputNames: inBase + ["queries", "ms0", "ms1", "inv0", "inv1", "mw"],
             outputNames: ["resOut", "convNext", "mlpInOut", "giOut"],
             source: "constexpr int NQ=1; const int L=int(threadgroups_per_grid.y);\n"
                 + singlePassAndSoftmax(states: states, lastStateExpr: convLastExpr) + "\n" + tail,
-            header: postAttnConvHeader, ensureRowContiguous: true)
+            header: res16 ? postAttnConvHeader16 : postAttnConvHeader, ensureRowContiguous: true)
     }
 
     private static func pacSetup(
@@ -606,11 +625,21 @@ device Y* op=mlpOut+base;
         return (l, h, states, prev, stored != nil, baseInputs)
     }
 
+    /// With `res16`, `resOut` is the BF16 conv value; other consumers get the FP32 residual lazily
+    /// with `rm_pac`'s add, and the uint4 MoE combine rebuilds it from `parts`.
+    private static func pacResidual(_ resOut: MLXArray, hidden: MLXArray, addHid: Bool, res16: Bool)
+        -> (residual: MLXArray, parts: (conv: MLXArray, hidden: MLXArray?)?)
+    {
+        guard res16 else { return (resOut, nil) }
+        let conv = resOut.asType(.float32)
+        return (addHid ? hidden.asType(.float32) + conv : conv, (resOut, addHid ? hidden : nil))
+    }
+
     static func postAttnConvMixNorm1(
         _ conv: Inkling2ShortConvolution, attended: MLXArray, hidden: MLXArray,
         isBlockBoundary: Bool, mlpBlocks: [MLXArray], queries: MLXArray,
         norm: Inkling2RMSNorm, dtype: DType, slot: Int, state: Inkling2StepState
-    ) -> (residual: MLXArray, mlpNormed: MLXArray)? {
+    ) -> (residual: MLXArray, mlpNormed: MLXArray, parts: (conv: MLXArray, hidden: MLXArray?)?)? {
         guard mixNormFuseEnabled, Inkling2StageFusion.rmsNormCastFuseEnabled,
             Inkling2StageFusion.floatTypes.contains(norm.weight.dtype),
             Inkling2StageFusion.floatTypes.contains(dtype),
@@ -620,39 +649,43 @@ device Y* op=mlpOut+base;
         let addHid = !isBlockBoundary, divB = Inkling2StageFusion.bits(sqrt(Float(5)))
         let (epsB, invB) = (Inkling2StageFusion.bits(norm.eps), Inkling2StageFusion.bits(Float(1.0 / Double(s.h))))
         let twCode = conv.weight.dtype == .float32 ? 8 : (conv.weight.dtype == .float16 ? 4 : 0)
-        let key = LaunchKey(kind: 40 + (s.hasPrev ? 2 : 0) + (addHid ? 1 : 0) + twCode, states: s.states, rows: s.l, hidden: s.h, count: 1, outType: dtype, weightType: norm.weight.dtype, epsBits: epsB)
+        let res16 = Inkling2PrefillOpt.pfRes16 && attended.dtype == .bfloat16
+        let key = LaunchKey(kind: 40 + (s.hasPrev ? 2 : 0) + (addHid ? 1 : 0) + twCode + (res16 ? 100 : 0), states: s.states, rows: s.l, hidden: s.h, count: 1, outType: dtype, weightType: norm.weight.dtype, epsBits: epsB)
         let launch = kernels.launch(key) {
-            kernels.kernel(2100 + s.states) { makePostAttnMlpNorm(states: s.states) }.prepare(
+            kernels.kernel((res16 ? 2500 : 2100) + s.states) { makePostAttnMlpNorm(states: s.states, res16: res16) }.prepare(
                 template: [("H", s.h), ("AT", attended.dtype), ("TW", conv.weight.dtype), ("W", norm.weight.dtype), ("Y", dtype), ("HAS_PREV", s.hasPrev), ("ADD_HID", addHid), ("DIV", divB), ("INV_C", invB), ("NORM_EPS", epsB)],
                 grid: (threads, s.l, 1), threadGroup: (threads, 1, 1),
-                outputShapes: [[s.l, s.h], [3, s.h], [s.l, s.h]], outputDTypes: [.float32, attended.dtype, dtype])
+                outputShapes: [[s.l, s.h], [3, s.h], [s.l, s.h]], outputDTypes: [res16 ? attended.dtype : .float32, attended.dtype, dtype])
         }
         let out = launch(s.baseInputs + [norm.weight])
         state.setConvState(slot: slot, .postAttention, out[1].reshaped(1, 3, s.h), input: attended)
-        return (out[0].reshaped(1, s.l, s.h), out[2].reshaped(1, s.l, s.h))
+        let r = pacResidual(out[0].reshaped(1, s.l, s.h), hidden: hidden, addHid: addHid, res16: res16)
+        return (r.residual, out[2].reshaped(1, s.l, s.h), r.parts)
     }
 
     static func postAttnConvMixGate1Factored(
         _ conv: Inkling2ShortConvolution, attended: MLXArray, hidden: MLXArray,
         isBlockBoundary: Bool, mlpBlocks: [MLXArray], queries: MLXArray,
         messages f: Inkling2FactoredMessages, dtype: DType, slot: Int, state: Inkling2StepState
-    ) -> (residual: MLXArray, mlpIn: MLXArray, gi: MLXArray)? {
+    ) -> (residual: MLXArray, mlpIn: MLXArray, gi: MLXArray, parts: (conv: MLXArray, hidden: MLXArray?)?)? {
         guard Inkling2GateInput.enabled, dtype == .bfloat16, attended.dtype == .bfloat16,
             let s = pacSetup(conv, attended, hidden, mlpBlocks, queries, slot, state),
             s.h == 2304, s.l == f.s0.dim(0)
         else { return nil }
         let addHid = !isBlockBoundary, divB = Inkling2StageFusion.bits(sqrt(Float(5)))
-        let key = LaunchKey(kind: 80 + (s.hasPrev ? 2 : 0) + (addHid ? 1 : 0), states: s.states, rows: s.l, hidden: s.h, count: 1, outType: .bfloat16, weightType: conv.weight.dtype, epsBits: 0)
+        let res16 = Inkling2PrefillOpt.pfRes16
+        let key = LaunchKey(kind: 80 + (s.hasPrev ? 2 : 0) + (addHid ? 1 : 0) + (res16 ? 100 : 0), states: s.states, rows: s.l, hidden: s.h, count: 1, outType: .bfloat16, weightType: conv.weight.dtype, epsBits: 0)
         let launch = kernels.launch(key) {
-            kernels.kernel(2200 + s.states) { makePostAttnMlpGate(states: s.states) }.prepare(
+            kernels.kernel((res16 ? 2600 : 2200) + s.states) { makePostAttnMlpGate(states: s.states, res16: res16) }.prepare(
                 template: [("H", s.h), ("AT", DType.bfloat16), ("TW", conv.weight.dtype), ("HAS_PREV", s.hasPrev), ("ADD_HID", addHid), ("DIV", divB)],
                 grid: (threads, s.l, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[s.l, s.h], [3, s.h], [s.l, s.h], [s.l, 2 * s.h]],
-                outputDTypes: [.float32, .bfloat16, .float32, .bfloat16])
+                outputDTypes: [res16 ? .bfloat16 : .float32, .bfloat16, .float32, .bfloat16])
         }
         let out = launch(s.baseInputs + [f.s0, f.s1, f.inv0, f.inv1, f.weights])
         state.setConvState(slot: slot, .postAttention, out[1].reshaped(1, 3, s.h), input: attended)
-        return (out[0].reshaped(1, s.l, s.h), out[2].reshaped(1, s.l, s.h), out[3].reshaped(1, s.l, 2 * s.h))
+        let r = pacResidual(out[0].reshaped(1, s.l, s.h), hidden: hidden, addHid: addHid, res16: res16)
+        return (r.residual, out[2].reshaped(1, s.l, s.h), out[3].reshaped(1, s.l, 2 * s.h), r.parts)
     }
 
     private static func makeAttnMixGate3(states: Int) -> MLXFast.MLXFastKernel {

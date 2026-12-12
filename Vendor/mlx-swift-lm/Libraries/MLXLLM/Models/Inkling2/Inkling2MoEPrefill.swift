@@ -49,6 +49,10 @@ enum Inkling2PrefillOpt {
         "DARKBLOOM_INKLING2_PREFILL_REGNAX_OPT", default: d71Enabled ? 3 : 0)
     static let ctrlOpt: Int = envInt(
         "DARKBLOOM_INKLING2_PREFILL_CTRL_OPT", default: d71Enabled ? 1 : 0)
+    /// `DARKBLOOM_INKLING2_PF_RES16=0` keeps the FP32 residual plane from the fused post-attention
+    /// kernels to the uint4 combine. Default on: a BF16 conv plane; the combine rebuilds the residual (0-ULP).
+    static let pfRes16: Bool = envInt("DARKBLOOM_INKLING2_PF_RES16", default: 1) != 0
+        && (regNaxOpt & 2) != 0 && Inkling2MoEPrefill.postMLPFuseEnabled
     /// `DARKBLOOM_INKLING2_MOE_PREFILL_OPT` bitmask (default `20` = `PLAN_HYBRID32 | MX_BK64`):
     /// - `1`: `INLINE_RAW` (single-loop inline raw fallback, fixes outlined-lambda `alloca 57->22` spill).
     /// - `2`: `PLAN_CONTIG` (4-tier expert-contiguous LPT `ADAPT=2` + interleaved `flag=1/2` `nt=4*xblk+{0,1}/{2,3}`).
@@ -492,9 +496,12 @@ enum Inkling2MoEPrefill {
     }
 
     /// Fused prefill `Inkling2SparseMoE` + `postMLPConvolution` + FP32 residual + next conv state.
+    /// `residualParts`: BF16 `conv` and `hidden` with `residual == float(hidden) + float(conv)` (`float(conv)`
+    /// without `hidden`), read by the uint4 combine instead of `residual`.
     static func sparseMoEWithPostMLP(
         _ moe: Inkling2SparseMoE, _ x: MLXArray, _ conv: Inkling2ShortConvolution,
-        residual: MLXArray, dtype: DType, slot: Int, state: Inkling2StepState
+        residual: MLXArray, residualParts: (conv: MLXArray, hidden: MLXArray?)? = nil,
+        dtype: DType, slot: Int, state: Inkling2StepState
     ) -> (output: MLXArray, next: MLXArray)? {
         guard active, postMLPFuseEnabled, Inkling2StageFusion.active, Inkling2Diagnostics.section == nil,
             x.ndim == 3, x.dtype == .bfloat16, residual.shape == x.shape, residual.dtype == .float32,
@@ -550,17 +557,28 @@ enum Inkling2MoEPrefill {
         let packedSSM = attentionNext != nil
         let useCombineU4 = (Inkling2PrefillOpt.regNaxOpt & 2) != 0
             && x.dtype == .bfloat16 && dtype == .bfloat16 && hidden % 8 == 0 && topK <= 16
-        func combineLaunch(prefetch: Bool, u4: Bool) -> MLXFast.MLXFastKernel.Launch {
+        let parts = residualParts.flatMap { p -> (conv: MLXArray, hidden: MLXArray?)? in
+            guard useCombineU4, p.conv.shape == x.shape, p.conv.dtype == x.dtype,
+                p.hidden.map({ $0.shape == x.shape && $0.dtype == x.dtype }) ?? true
+            else { return nil }
+            return p
+        }
+        func combineLaunch(prefetch: Bool, u4: Bool, res16: Bool = false, addHid: Bool = false)
+            -> MLXFast.MLXFastKernel.Launch
+        {
             let key = Key(
                 kind: (packedSSM ? 6 : 4) + (u4 ? 200 : (prefetch ? 100 : 0)),
-                format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
+                format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0)
+                    | (res16 ? 1 << 10 : 0) | (addHid ? 1 << 11 : 0),
                 n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
             return launches.launch(key) {
                 let tgEff = u4
                     ? (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil ? tg : 32)
                     : tg
                 let kernel: MLXFast.MLXFastKernel
-                if u4 {
+                if u4 && res16 {
+                    kernel = packedSSM ? combinePackedPostMLPU4Res16Kernel : combinePostMLPU4Res16Kernel
+                } else if u4 {
                     kernel = packedSSM ? combinePackedPostMLPU4Kernel : combinePostMLPU4Kernel
                 } else {
                     kernel = packedSSM
@@ -568,26 +586,33 @@ enum Inkling2MoEPrefill {
                         : (prefetch ? combinePostMLPPrefetchKernel : combinePostMLPKernel)
                 }
                 let cols = u4 ? (hidden / 8) : (hidden / 4)
+                var template: [(String, any KernelTemplateArg)] = [
+                    ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
+                    ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
+                    ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
+                ]
+                if res16 { template.append(("ADD_HID", addHid)) }
                 return kernel.prepare(
-                    template: [
-                        ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
-                        ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
-                        ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
-                    ],
+                    template: template,
                     grid: ((cols + tgEff - 1) / tgEff * tgEff, chunks * b, 1), threadGroup: (tgEff, 1, 1),
                     outputShapes: [[b, l, hidden], [b, kConv - 1, packedSSM ? 2 * hidden : hidden]],
                     outputDTypes: [dtype, x.dtype])
             }
         }
         let prefetch = combinePrefetchEnabled && topK <= 16
-        let launch = combineLaunch(prefetch: prefetch, u4: useCombineU4)
-        var inputs = [projected, flatIndices, invOrder, w, prev, conv.weight, residual.reshaped(b, l, hidden)]
-        if let attentionNext { inputs.append(attentionNext) }
+        let launch = combineLaunch(
+            prefetch: prefetch, u4: useCombineU4, res16: parts != nil, addHid: parts?.hidden != nil)
+        let common = [projected, flatIndices, invOrder, w, prev, conv.weight]
+        func withNext(_ inputs: [MLXArray]) -> [MLXArray] { attentionNext.map { inputs + [$0] } ?? inputs }
+        let inputs = withNext(
+            parts.map { common + [$0.conv.reshaped(b, l, hidden), $0.hidden?.reshaped(b, l, hidden) ?? constants.dummy(x.dtype)] }
+                ?? common + [residual.reshaped(b, l, hidden)])
         let out = launch(inputs)
         if (prefetch || useCombineU4) && combinePrefetchCheck {
             checkCombinePrefetch(
-                variant: (packedSSM ? 2 : 0) | (hasPrev ? 1 : 0) | (useCombineU4 ? 4 : 0),
-                out, combineLaunch(prefetch: false, u4: false)(inputs))
+                variant: (packedSSM ? 2 : 0) | (hasPrev ? 1 : 0) | (useCombineU4 ? 4 : 0)
+                    | (parts != nil ? 8 : 0) | (parts?.hidden != nil ? 16 : 0),
+                out, combineLaunch(prefetch: false, u4: false)(withNext(common + [residual.reshaped(b, l, hidden)])))
         }
         if attentionNext != nil, let engine {
             engine.stagePrefillPackedSSM(slot: slot, ssm: out[1], length: l)
@@ -1845,6 +1870,9 @@ for (int n = tid * 8; n < N; n += nt * 8) {
     /// 16-byte `uint4` (8 BF16 cols/thread, zero lambdas, 4-wide pipelined loads) 0-ULP variant (`REGNAX_OPT & 2`).
     static let combinePostMLPU4Kernel = makeCombinePostMLPU4Kernel(packedSSM: false)
     static let combinePackedPostMLPU4Kernel = makeCombinePostMLPU4Kernel(packedSSM: true)
+    /// `PF_RES16`: the residual is `float(hid) + float(conv)` (`float(conv)` when `!ADD_HID`), from BF16 inputs.
+    static let combinePostMLPU4Res16Kernel = makeCombinePostMLPU4Kernel(packedSSM: false, res16: true)
+    static let combinePackedPostMLPU4Res16Kernel = makeCombinePostMLPU4Kernel(packedSSM: true, res16: true)
 
     /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_PREFETCH=0` restores the combine + post-MLP kernel
     /// without cross-token load pipelining (default on; used when `topK <= 16`).
@@ -2061,7 +2089,7 @@ if (tEnd == L) {
 """#)
     }
 
-    private static func makeCombinePostMLPU4Kernel(packedSSM: Bool) -> MLXFast.MLXFastKernel {
+    private static func makeCombinePostMLPU4Kernel(packedSSM: Bool, res16: Bool = false) -> MLXFast.MLXFastKernel {
         let store = packedSSM ? """
     for (int r = 0; r < HM; ++r) {
         const size_t offset = size_t(b * HM + r) * N + n;
@@ -2074,15 +2102,35 @@ if (tEnd == L) {
         *(device uint4*)(next + size_t(b * HM + r) * N + n) = uint4(as_type<uint2>(win0[r]), as_type<uint2>(win1[r]));
     }
 """
+        // Same FP32 add as `rm_pac`'s `val=float(hid[off])+val`.
+        let resLoad = res16 ? """
+    const uint4 cu = *(const device uint4*)(conv + size_t(gt) * N + n);
+    const vec<T, 4> cx0 = as_type<vec<T, 4>>(cu.xy), cx1 = as_type<vec<T, 4>>(cu.zw);
+    float4 res0 = float4(float(cx0[0]), float(cx0[1]), float(cx0[2]), float(cx0[3]));
+    float4 res1 = float4(float(cx1[0]), float(cx1[1]), float(cx1[2]), float(cx1[3]));
+    if constexpr (ADD_HID) {
+        const uint4 hu = *(const device uint4*)(hid + size_t(gt) * N + n);
+        const vec<T, 4> hx0 = as_type<vec<T, 4>>(hu.xy), hx1 = as_type<vec<T, 4>>(hu.zw);
+        res0 = float4(float(hx0[0]), float(hx0[1]), float(hx0[2]), float(hx0[3])) + res0;
+        res1 = float4(float(hx1[0]), float(hx1[1]), float(hx1[2]), float(hx1[3])) + res1;
+    }
+
+""" : """
+    const float4 res0 = *(const device float4*)(res + size_t(gt) * N + n);
+    const float4 res1 = *(const device float4*)(res + size_t(gt) * N + n + 4);
+
+"""
+        let resName = res16 ? "conv" : "res"
         return MLXFast.metalKernel(
-            name: packedSSM
+            name: (packedSSM
                 ? "inkling2_moe_prefill_combine_packed_post_mlp_u4"
-                : "inkling2_moe_prefill_combine_post_mlp_u4",
-            inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"] + (packedSSM ? ["attNext"] : []),
+                : "inkling2_moe_prefill_combine_post_mlp_u4") + (res16 ? "_r16" : ""),
+            inputNames: ["y", "idx", "inv", "wts", "prev", "taps"] + (res16 ? ["conv", "hid"] : ["res"])
+                + (packedSSM ? ["attNext"] : []),
             outputNames: ["out", "next"],
             source: #"""
 #pragma clang fp contract(off)
-const int B = res_shape[0], L = res_shape[1], n = int(thread_position_in_grid.x) * 8;
+const int B = \#(resName)_shape[0], L = \#(resName)_shape[1], n = int(thread_position_in_grid.x) * 8;
 const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
 const int chunks = (L + BT - 1) / BT, cy = int(threadgroup_position_in_grid.y);
 const int b = cy / chunks, chunk = cy - b * chunks;
@@ -2188,9 +2236,7 @@ for (int h = 0; h < HM; ++h) {
 for (int t = t0; t < tEnd; ++t) {
     const int gt = b * L + t;
     const int base = (t - tok0) * TOPK;
-    const float4 res0 = *(const device float4*)(res + size_t(gt) * N + n);
-    const float4 res1 = *(const device float4*)(res + size_t(gt) * N + n + 4);
-    float4 s0 = 0.0f, s1 = 0.0f;
+\#(resLoad)    float4 s0 = 0.0f, s1 = 0.0f;
     for (int kb = 0; kb < TOPK; kb += 4) {
         uint4 rv[4]; float wv[4];
         _Pragma("clang loop unroll(full)")
