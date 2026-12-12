@@ -3762,12 +3762,62 @@ inline void ink2e_mxp6_dot_r1(
     /// outputs to threadgroup memory instead of `y`. After one barrier, `PT` threads run the capture
     /// post-MLP for their element exactly as `inkling2_post_mlp_cap1d` (same sorted combine order,
     /// same conv, residual and captures). Removes one dependent launch and the `y` round-trip per visit.
-    private static let fusedDownPostSc5Kernel = MLXFast.metalKernel(
-        name: "inkling2_experts_down_post_sc5",
-        inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
-                     "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
-        outputNames: ["out", "rt", "sn"],
-        source: """
+    private static let fusedDownPostSc5Kernel = makeFusedDownPostSc5Kernel(byPair: false)
+    private static let fusedDownPostSc5PairKernel = makeFusedDownPostSc5Kernel(byPair: true)
+
+    private static func makeFusedDownPostSc5Kernel(byPair: Bool) -> MLXFast.MLXFastKernel {
+        // Packed R3 assigns one pair to each half SIMD. All other shapes keep the grouped plan.
+        let plan = byPair ? """
+            static_assert(DT==16 && ROWS==3 && TOPK==8 && SINGLE && PACK_PLAN, "packed coordinates");
+            const uint lane = gtid & 31u;
+            const uint word = lane < 24u ? uint(items[lane]) : 0u;
+            const uint num = (word >> 7u) & 3u;
+            const uint begin = simd_prefix_exclusive_sum(num);
+            const uint left = uint(item) & ~1u;
+            const uint ends = begin + num;
+            const uint lmask = uint(simd_vote::vote_t(simd_ballot(ends <= left)));
+            const uint rmask = uint(simd_vote::vote_t(simd_ballot(ends <= left + 1u)));
+            if (item < live * TOPK) {
+                const ushort source = ushort(popcount((item & 1) ? rmask : lmask));
+                const uint code = simd_shuffle((word & 0xffffffu) | (begin << 24u), source);
+                const uint off = uint(item) - (code >> 24u);
+                const uint slot = (code >> (9u + off * 5u)) & 31u;
+                const uint effPw = (code & 127u) | 128u | (slot << 9u);
+                const int effExpert = int(effPw & 127u);
+                const int pairs = 1, sgPairs = 1;
+                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, 0);
+            """ : """
+            uint ink2_pw = 0u;
+            int expert = -1, pairs = 0, ink2_off = 0;
+            if constexpr (PACK_PLAN) {
+                ink2_pw = uint(items[item]);
+                pairs = int((ink2_pw >> 7u) & 3u);
+                expert = (pairs > 0) ? int(ink2_pw & 127u) : -1;
+            } else {
+                expert = items[item * 3];
+                if (expert >= 0) {
+                    ink2_off = items[item * 3 + 1];
+                    pairs = items[item * 3 + 2];
+                }
+            }
+            const int sgPairs = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(pairs) : pairs;
+            const int effExpert = (DT < 32 && PACK_PLAN && SINGLE && expert < 0) ? simd_max(expert) : expert;
+            if (effExpert >= 0) {
+                uint effPw = ink2_pw;
+                if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
+                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
+                    if (pairs == 0) effPw = 0u;
+                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
+                    else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
+                }
+                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
+            """
+        return MLXFast.metalKernel(
+            name: "inkling2_experts_down_post_sc5",
+            inputNames: ["x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                         "idx", "wts", "mp", "cw", "res", "an", "sibFlag"],
+            outputNames: ["out", "rt", "sn"],
+            source: """
             const uint gtid = thread_index_in_threadgroup;
             const uint tid = gtid % uint(DT);
             const uint nt = uint(DT);
@@ -3798,30 +3848,7 @@ inline void ink2e_mxp6_dot_r1(
                 }
             }
             // The down work item of this simdgroup (the sc5 down kernel's body, y index -> item).
-            uint ink2_pw = 0u;
-            int expert = -1, pairs = 0, ink2_off = 0;
-            if constexpr (PACK_PLAN) {
-                ink2_pw = uint(items[item]);
-                pairs = int((ink2_pw >> 7u) & 3u);
-                expert = (pairs > 0) ? int(ink2_pw & 127u) : -1;
-            } else {
-                expert = items[item * 3];
-                if (expert >= 0) {
-                    ink2_off = items[item * 3 + 1];
-                    pairs = items[item * 3 + 2];
-                }
-            }
-            const int sgPairs = (DT < 32 && PACK_PLAN && SINGLE) ? simd_max(pairs) : pairs;
-            const int effExpert = (DT < 32 && PACK_PLAN && SINGLE && expert < 0) ? simd_max(expert) : expert;
-            if (effExpert >= 0) {
-                uint effPw = ink2_pw;
-                if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
-                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
-                    if (pairs == 0) effPw = 0u;
-                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
-                    else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
-                }
-                const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
+            \(plan)
                 const int sub = int(tid) % SK;
                 const int nl = int(tid) / SK;
                 const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + nl;
@@ -4003,8 +4030,9 @@ inline void ink2e_mxp6_dot_r1(
                 if (sib && t == 0) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
             """,
-        header: expertsGemvHeader,
-        ensureRowContiguous: false)
+            header: expertsGemvHeader,
+            ensureRowContiguous: false)
+    }
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
     /// launch of `expertsUpDown` runs `fusedDownPostSc5Kernel` instead and stores its three
@@ -5001,7 +5029,9 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
                              ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
-                        return fusedDownPostSc5Kernel.prepare(
+                        let byPair = useDT16 && topK == 8 && slots == 24 && downSIMDLayout.allowsPairs
+                        let kernel = byPair ? fusedDownPostSc5PairKernel : fusedDownPostSc5Kernel
+                        return kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
                             threadGroup: (slots * fusedDT, 1, 1),
@@ -6325,9 +6355,64 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
         )?.reshaped(shape)
     }
 
+    // The packed R3 plan reads slot descriptors by SIMD lane. Check the device once at load.
+    private final class DownSIMDLayout: @unchecked Sendable {
+        private let lock = NSLock()
+        private var supported: Bool?
+
+        func prepare() {
+            lock.withLock {
+                guard supported == nil else { return }
+                guard Device.defaultDevice().deviceType == .gpu else {
+                    supported = false
+                    return
+                }
+                let probe = MLXFast.metalKernel(
+                    name: "inkling2_down_simd_layout", inputNames: ["marker"], outputNames: ["observed"],
+                    source: """
+                        (void)marker;
+                        const uint g = thread_index_in_threadgroup;
+                        observed[3u * g] = threads_per_simdgroup;
+                        observed[3u * g + 1u] = simdgroup_index_in_threadgroup;
+                        observed[3u * g + 2u] = thread_index_in_simdgroup;
+                        """)
+                let out = probe(
+                    [MLXArray([UInt32(0)])], grid: (384, 1, 1), threadGroup: (384, 1, 1),
+                    outputShapes: [[384 * 3]], outputDTypes: [.uint32])
+                var values = out[0].asArray(UInt32.self)
+                // Exercise rejection with one impossible observation. This cannot enable the fast path.
+                let force = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DOWN_SIMD_MISMATCH"] == "1"
+                if force && values.count == 384 * 3 { values[384 * 3 - 1] = UInt32.max }
+                var ok = values.count == 384 * 3
+                if ok {
+                    for g in 0 ..< 384 {
+                        let i: Int = g * 3
+                        let group: UInt32 = UInt32(g >> 5)
+                        let lane: UInt32 = UInt32(g & 31)
+                        if values[i] != 32 || values[i + 1] != group || values[i + 2] != lane {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                supported = ok
+                let mode = ok ? "pair" : "stock"
+                let log = "[DownSIMD] threads=384 forced=\(force) plan=\(mode)\n"
+                FileHandle.standardError.write(Data(log.utf8))
+            }
+        }
+
+        // A caller that skipped model preparation can only obtain the stock plan.
+        var allowsPairs: Bool { lock.withLock { supported == true } }
+    }
+
+    private static let downSIMDLayout = DownSIMDLayout()
     private static let plane3TuneLock = NSLock()
 
     static func prepareThreeRowGateUp(_ model: Inkling2Model) {
+        if active && fusedDownPostEnabled && fusedDownPostDT16Enabled && packPlanEnabled {
+            downSIMDLayout.prepare()
+        }
         guard active, expertUpPlane3, !expertPlaneStream, expertDecUnpack == 1, packPlanEnabled, Device.defaultDevice().deviceType == .gpu else { return }
         plane3TuneLock.withLock {
             for layer in model.model.layers {
