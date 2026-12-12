@@ -298,7 +298,7 @@ extension Inkling2Kernels {
         if constexpr (PACK_PLAN) {
             (void)order;
             ink2_pw = uint(items[ink2_iy]);
-            pairs = int((ink2_pw >> 7u) & 3u);
+            pairs = int((ink2_pw >> 7u) & 7u);
             if (pairs == 0) {
                 return;
             }
@@ -1780,7 +1780,7 @@ extension Inkling2Kernels {
                 int off;
                 __attribute__((always_inline)) inline int operator[](int i) const {
                     if constexpr (PACK_PLAN) {
-                        return int((word >> uint(9 + (off + i) * 5)) & 31u);
+                        return int((word >> uint(10 + (off + i) * 5)) & 31u);
                     } else {
                         return int(ord[off + i]);
                     }
@@ -1796,7 +1796,7 @@ extension Inkling2Kernels {
                 int off;
                 __attribute__((always_inline)) inline int operator[](int i) const {
                     if constexpr (PACK_PLAN) {
-                        return int((word >> uint(9 + (off + i) * 5)) & 31u);
+                        return int((word >> uint(10 + (off + i) * 5)) & 31u);
                     } else {
                         return int(ord[off + i]);
                     }
@@ -3802,7 +3802,7 @@ inline void ink2e_mxp6_dot_r1(
             int expert = -1, pairs = 0, ink2_off = 0;
             if constexpr (PACK_PLAN) {
                 ink2_pw = uint(items[item]);
-                pairs = int((ink2_pw >> 7u) & 3u);
+                pairs = int((ink2_pw >> 7u) & 7u);
                 expert = (pairs > 0) ? int(ink2_pw & 127u) : -1;
             } else {
                 expert = items[item * 3];
@@ -3816,10 +3816,11 @@ inline void ink2e_mxp6_dot_r1(
             if (effExpert >= 0) {
                 uint effPw = ink2_pw;
                 if constexpr (DT < 32 && PACK_PLAN && SINGLE) {
-                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 9u) & 31u) : 0u;
+                    const uint s0 = (pairs >= 1) ? ((ink2_pw >> 10u) & 31u) : 0u;
                     if (pairs == 0) effPw = 0u;
-                    else if (pairs == 1) effPw = (ink2_pw & 0x00003FFFu) | (s0 << 14u) | (s0 << 19u);
-                    else if (pairs == 2) effPw = (ink2_pw & 0x0007FFFFu) | (s0 << 19u);
+                    else if (pairs == 1) effPw = (ink2_pw & 0x00007FFFu) | (s0 << 15u) | (s0 << 20u) | (s0 << 25u);
+                    else if (pairs == 2) effPw = (ink2_pw & 0x000FFFFFu) | (s0 << 20u) | (s0 << 25u);
+                    else if (pairs == 3) effPw = (ink2_pw & 0x01FFFFFFu) | (s0 << 25u);
                 }
                 const auto ink2_list = ink2e_make_pair_list<PACK_PLAN>(order, effPw, ink2_off);
                 const int sub = int(tid) % SK;
@@ -4975,7 +4976,7 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
                 {
-                    let useDT16 = fusedDownPostDT16Enabled && rows == 3 && packedPlan && singleBlock
+                    let useDT16 = fusedDownPostDT16Enabled && (rows == 3 || rows == 4) && packedPlan && singleBlock
                         && downThreads == 32 && downPerTile == 4 && hidden % 2 == 0
                     let fusedDT = useDT16 ? 16 : downThreads
                     let fusedPT = useDT16 ? 2 : downPerTile

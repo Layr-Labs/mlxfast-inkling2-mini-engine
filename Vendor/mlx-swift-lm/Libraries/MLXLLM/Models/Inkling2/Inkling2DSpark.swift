@@ -4665,7 +4665,7 @@ public final class Inkling2DSparkModel: Module {
                 tgsOverride: 16, strideOverride: 8)
         } else {
             slcDep =
-                index == 2 && gateUp.fastKind == 4 && canTouch(attended, rows: 2)
+                index == 2 && gateUp.fastKind == 4 && (canTouch(attended, rows: 2) || canTouch(attended, rows: 3))
                 ? Inkling2BytesProjection.slcTouch(gateUp.weight, byteCount: 415 * 1024, orderDep: attended)
                 : nil
         }
@@ -4690,7 +4690,7 @@ public final class Inkling2DSparkModel: Module {
 
     private func finalNorm(_ down: MLXArray, residual: MLXArray) -> MLXArray {
         let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
-        guard canTouch(down, rows: 2), let prepared = shortlistTouchWeights else { return hidden }
+        guard (canTouch(down, rows: 2) || canTouch(down, rows: 3)), let prepared = shortlistTouchWeights else { return hidden }
         let touch = Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: down)
         // The hidden input carries the touch into Q3 without a dispatch. The normal
         // norm-to-consumer buffer barrier covers both producers on the concurrent encoder.

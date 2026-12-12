@@ -2313,9 +2313,20 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     static let gateTailLoadsFirst =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST"] != "0"
 
+    /// `DARKBLOOM_INKLING2_GATE_TAIL_PRELOAD` (default 1, Tüürli-Vorlauf): in
+    /// `inkling2_gate_tail_flat`, issues the already-required first weight vector `wp[0]`
+    /// (`16 B`, guarded by `e < H`) before `liveRows[0]`, the `dv` threadgroup copy, and
+    /// `threadgroup_barrier`, and extends the existing `lr == ROWS` 1-ahead `wcur = wp[c + 1]`
+    /// pipeline to the `lr == 1`, `lr == 2`, and `else` unrolled K-loops. Adds zero extra
+    /// loads (`1.000x`), zero masked-row loads, keeps `metal::precise::tanh` and `#pragma unroll`
+    /// verbatim, and composes independently with `GATE_TAIL_LOADS_FIRST`. 0 = exact 9192b647.
+    static let gateTailPreload =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_PRELOAD"] != "0"
+
     private static func gateTailFlatSource(_ src: String) -> String {
-        guard gateTailLoadsFirst else { return src }
-        var s = replacingOnce(src, """
+        var s = src
+        if gateTailLoadsFirst {
+            s = replacingOnce(s, """
     float tf[ROWS], tgn[ROWS];
 """, """
     constexpr int NJ = (ROWS + 1) / 2;
@@ -2332,9 +2343,102 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     }
     float tf[ROWS], tgn[ROWS];
 """)
-        s = replacingOnce(
-            s, "vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);",
-            "vals[base + e] = (1.0f - fv) * hgv[j] + gv * mvv[j];")
+            s = replacingOnce(
+                s, "vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);",
+                "vals[base + e] = (1.0f - fv) * hgv[j] + gv * mvv[j];")
+        }
+        if gateTailPreload {
+            s = replacingOnce(s, """
+const int lr = min(ROWS, max(1, liveRows[0]));
+const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
+""", """
+const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
+const device uint4* wp = (const device uint4*)(w + size_t(e < H ? e : 0) * RANK);
+uint4 w0_pre = uint4(0u);
+if constexpr (ROWS < 5 && RANK % 8 == 0 && sizeof(GWT) == 2) {
+    if (e < H) w0_pre = wp[0];
+}
+const int lr = min(ROWS, max(1, liveRows[0]));
+""")
+            s = replacingOnce(s, """
+    const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+    const device uint4* wp = (const device uint4*)(w + size_t(e) * RANK);
+""", """
+    const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+""")
+            s = replacingOnce(s, "uint4 wcur = wp[0];", "uint4 wcur = w0_pre;")
+            s = replacingOnce(s, """
+    } else if (lr == 1) {
+        float a0 = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wp[c];
+""", """
+    } else if (lr == 1) {
+        float a0 = 0.0f;
+        uint4 wcur = (ROWS < 5) ? w0_pre : wp[0];
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wcur;
+            if (c + 1 < RANK / 8) wcur = wp[c + 1];
+""")
+            s = replacingOnce(s, """
+    } else if (lr == 2 && ROWS > 2) {
+        float a0 = 0.0f, a1 = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wp[c];
+""", """
+    } else if (lr == 2 && ROWS > 2) {
+        float a0 = 0.0f, a1 = 0.0f;
+        uint4 wcur = (ROWS < 5) ? w0_pre : wp[0];
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wcur;
+            if (c + 1 < RANK / 8) wcur = wp[c + 1];
+""")
+            s = replacingOnce(s, """
+    } else {
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wp[c];
+""", """
+    } else if constexpr (ROWS < 5) {
+        uint4 wcur = w0_pre;
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wcur;
+            if (c + 1 < RANK / 8) wcur = wp[c + 1];
+""")
+            s = replacingOnce(s, """
+        }
+    }
+} else if constexpr (RANK % 8 == 0) {
+""", """
+        }
+    } else {
+        #pragma unroll
+        for (int c = 0; c < RANK / 8; c++) {
+            const uint4 wu = wp[c];
+            const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+            const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                if (r < lr) {
+                    const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                    float a = acc[r];
+                    a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                    a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                    a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                    a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                    acc[r] = a;
+                }
+            }
+        }
+    }
+} else if constexpr (RANK % 8 == 0) {
+""")
+        }
         return s
     }
 
@@ -2561,7 +2665,13 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
                 const uint p0 = ctz(mm); mm &= mm - 1u;
                 const uint p1 = (mm != 0u) ? ctz(mm) : 0u; mm &= mm - 1u;
                 const uint p2 = (mm != 0u) ? ctz(mm) : 0u;
-                items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 9u) | (p1 << 14u) | (p2 << 19u));
+                if constexpr (ROWS >= 4) {
+                    mm &= mm - 1u;
+                    const uint p3 = (mm != 0u) ? ctz(mm) : 0u;
+                    items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 10u) | (p1 << 15u) | (p2 << 20u) | (p3 << 25u));
+                } else {
+                    items[i_off] = int(uint(tid) | (uint(cnt) << 7u) | (p0 << 10u) | (p1 << 15u) | (p2 << 20u));
+                }
             }
             for (int row = nitems + tid; row < ITEMS; row += NT) {
                 items[row] = 0;
@@ -3888,7 +3998,7 @@ extension Inkling2Kernels {
         let lc = launchCache ?? LocalLaunchCache.current
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
         let ta = nn == 1 ? 128 : gateTailFlatThreads
-        let gtfHoist = (skHoist & 1) != 0 && (rows == 2 || rows == 3) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
+        let gtfHoist = (skHoist & 1) != 0 && (rows >= 2 && rows <= 4) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = nn * 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
@@ -3939,7 +4049,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && rows <= 4 && topK == 8
         var key = LaunchKey(kernel: 68, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         key.e = experts + 1000 * opg
@@ -3998,7 +4108,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && rows <= 4 && topK == 8
         var key = LaunchKey(kernel: 65, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: s * 1000 + nq * 100 + topK)
         key.d = (convolved.boundary ? 1 : 0) + (capture ? 2 : 0) + (referenceRounding ? 4 : 0)
             + (convolved.tokens == 1 ? 8 : 0) + 16 * slot + (descItems ? 64 : 0) + (packed ? 128 : 0)
@@ -4067,7 +4177,7 @@ extension Inkling2Kernels {
         }) else { return nil }
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2
         let ta = 128
-        let gtfHoist = (skHoist & 1) != 0 && (rows == 2 || rows == 3) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
+        let gtfHoist = (skHoist & 1) != 0 && (rows >= 2 && rows <= 4) && gateTailRowSplit && rank % 8 == 0 && gateType != .float32 && hidden % 16 == 0 && ta % 32 == 0
         var key = LaunchKey(kernel: 61, dtype: dtype, weightType: down.dtype, a: hidden, b: rows)
         key.c = 100 + msg0; key.d = rank
         key.e = gateType == .float32 ? 1 : gateType == .float16 ? 2 : 0; key.f = mf + 4 * ta + (gateTailRowSplit ? 1024 : 0) + (gtfHoist ? (1 << 20) : 0)
@@ -4082,7 +4192,7 @@ extension Inkling2Kernels {
         let slots = expertSlots(experts: experts, pairs: pairs)
         let descItems = (expertMoeR3Opt & 4) != 0
         let opg = fusedMlpRouterOPG
-        let packed = packPlan && rows <= 3 && topK == 8
+        let packed = packPlan && rows <= 4 && topK == 8
         var rkey = LaunchKey(kernel: 66, dtype: dtype, weightType: norm.dtype, a: hidden, b: rows, c: experts * 100 + topK)
         rkey.d = slot + (descItems ? 4 : 0) + (packed ? 8 : 0)
         rkey.e = opg
