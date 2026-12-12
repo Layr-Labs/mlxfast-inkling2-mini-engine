@@ -494,10 +494,10 @@ public final class Inkling2DSparkModel: Module {
     }()
     /// Quantization bit-width for DSpark layer-0 MLP weights (`INKLING2_DSPARK_BITS`: 4, 5, 6, 8, or 16; default 6).
     static let dsparkBits: Int = parseBitsEnv("INKLING2_DSPARK_BITS", allowed: [4, 5, 6, 8, 16], default: 5)
-    /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`INKLING2_DSPARK_DEEP_MLP_BITS`: 4, 5, 6, 8, or 16; default `dsparkBits` = 6).
+    /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`INKLING2_DSPARK_DEEP_MLP_BITS`: 4, 5, 6, 8, or 16; default `4`).
     static let dsparkDeepMlpBits: Int = parseBitsEnv(
         "INKLING2_DSPARK_DEEP_MLP_BITS", allowed: [4, 5, 6, 8, 16],
-        default: dsparkBits)
+        default: explicitDsparkBits ?? 4)
     /// Mixed-precision `gateUp` (`DARKBLOOM_INKLING2_DSPARK_GU4`, default ON -> 4-bit 2-step LS aff-Q4; 0 -> layer `mlpBits`).
     static let dsparkGateUpBits: Int? = {
         if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_GU4"] {
@@ -519,12 +519,12 @@ public final class Inkling2DSparkModel: Module {
     /// Use shared `Inkling2CertifiedHead.approximateBaseLogits` (int4, int6, or int8) when available.
     static var approxBaseEnabled: Bool { dsparkBaseBits == 4 || dsparkBaseBits == 6 || dsparkBaseBits == 8 }
     /// Exact BF16 top-K refinement count for approximate DSpark draft argmax
-    /// (`INKLING2_DSPARK_TOPK_REFINE`: 0 = off, default 16, max 64).
+    /// (`INKLING2_DSPARK_TOPK_REFINE`: 0 = off, default 8, max 64).
     static let topKRefine: Int = {
         guard let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_TOPK_REFINE"]
-        else { return 16 }
+        else { return 8 }
         if ["false", "off", "no"].contains(raw.lowercased()) { return 0 }
-        guard let v = Int(raw) else { return 16 }
+        guard let v = Int(raw) else { return 8 }
         return max(0, min(v, 64))
     }()
     /// Enable custom fused Metal kernels for DSpark (`INKLING2_DSPARK_FUSED_KERNELS`, default ON).

@@ -850,7 +850,7 @@ extension EngineLoopV2 {
     }()
     /// Minimum exact suffix match length to trigger extended lookup depth `PL_EXTEND_K` (default `12`).
     static let mtpLookupExtendMinN: Int = {
-        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 12
+        let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(Int.init) ?? 8
         return max(3, v)
     }()
     /// Agreement-filtered prompt lookup (`DARKBLOOM_INKLING2_PL_AGREE=0/1/2`, default `1`):
