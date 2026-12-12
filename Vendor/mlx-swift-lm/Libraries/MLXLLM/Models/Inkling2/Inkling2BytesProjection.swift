@@ -1610,6 +1610,38 @@ if (thread_index_in_simdgroup == 0u) {
 """,
         ensureRowContiguous: false)
 
+    /// Full dense walks have a fixed worker count. Issue each group of
+    /// reads before folding its checksum, including any trailing words.
+    fileprivate static let slcTouchGroupedKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_grouped",
+        inputNames: ["buf", "orderDep"],
+        outputNames: ["out"],
+        source: """
+(void)orderDep;
+const device uint4* src = (const device uint4*)buf;
+const uint gid = thread_position_in_grid.x;
+constexpr uint WIDTH = 4096u;
+constexpr uint STEPS = uint(NVEC4) / WIDTH;
+constexpr uint BLOCK = 12u;
+constexpr uint END = (STEPS / BLOCK) * BLOCK;
+uint4 a = uint4(0);
+#pragma clang loop unroll(disable)
+for(uint k = 0u; k < END; k += BLOCK) {
+    uint4 w[BLOCK];
+    #pragma unroll
+    for (uint z = 0u; z < BLOCK; ++z) w[z] = src[(k+z)*WIDTH+gid];
+    #pragma unroll
+    for (uint z = 0u; z < BLOCK; ++z) a ^= w[z];
+}
+#pragma unroll
+for(uint k = END; k < STEPS; ++k) a ^= src[k*WIDTH+gid];
+const uint acc = simd_xor((a.x ^ a.y) ^ (a.z ^ a.w));
+if (thread_index_in_simdgroup == 0u) {
+    out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
+}
+""",
+        ensureRowContiguous: false)
+
     /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: SIMD group 0 masks dead rows
     /// via `predLiveRows`, ranks unique experts by distinct live-row support (router-rank + row-0
     /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
@@ -2684,6 +2716,8 @@ public enum Inkling2BytesProjection {
         }
     }
 
+    private static let groupedDenseWalk = ProcessInfo.processInfo.environment["INKLING2_DENSE_SLC_GROUPS"] != "0"
+
     /// Issues `slcTouchKernel` to stream the first `byteCount` bytes of static `buffer` into SLC
     /// concurrently with the partner kernel after `orderDep`.
     static func slcTouch(
@@ -2695,12 +2729,15 @@ public enum Inkling2BytesProjection {
         let nVec4 = min(buffer.nbytes / 16, byteCount / 16) / effStride
         guard nVec4 > 0 else { return nil }
         let tgs = max(1, min(tgsOverride ?? slcTouchTGs, 128))
+        let grouped = groupedDenseWalk && effStride == 1 && tgs == 16
+            && (nVec4 == 3 * 65536 || nVec4 == 5 * 65536)
         let key = LaunchKey(
-            kind: 19, k: nVec4, rows: tgs, total: 0, base: 0, sk: 8,
+            kind: grouped ? 25 : 19, k: nVec4, rows: tgs, total: 0, base: 0, sk: 8,
             sizesHash: dtypeCode(buffer.dtype), sourcesHash: dtypeCode(orderDep.dtype),
             flags: effStride)
         let launch = launches.launch(key) {
-            Inkling2BytesRows.slcTouchKernel.prepare(
+            let kernel = grouped ? Inkling2BytesRows.slcTouchGroupedKernel : Inkling2BytesRows.slcTouchKernel
+            return kernel.prepare(
                 template: [("NVEC4", nVec4), ("STRIDE", effStride)],
                 grid: (tgs * 256, 1, 1), threadGroup: (256, 1, 1),
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
