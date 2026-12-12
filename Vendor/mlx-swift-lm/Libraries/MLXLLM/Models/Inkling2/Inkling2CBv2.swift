@@ -124,7 +124,10 @@ enum Inkling2EarlySubmit {
 }
 
 final class Inkling2EngineStepState: Inkling2StepState {
-    struct PackedConvSlot { let conv, key, value, postAttention, postMLP: MLXArray }
+    struct PackedConvSlot {
+        let conv, postAttention, postMLP: MLXArray
+        fileprivate var keyValue: (key: MLXArray, value: MLXArray)?
+    }
     let positions: MLXArray
     let hasCustomPositionIds: Bool
     let caches: [any CBv2AttendingLayerCache]
@@ -212,7 +215,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
                 let zc = MLXArray.zeros([1, k, 2 * kv], dtype: dtype)
                 let (zk, zv) = split(zc, axis: -1)
                 let zh = MLXArray.zeros([1, k, h], dtype: dtype)
-                let z = PackedConvSlot(conv: zc, key: zk, value: zv, postAttention: zh, postMLP: zh)
+                let z = PackedConvSlot(conv: zc, postAttention: zh, postMLP: zh, keyValue: (zk, zv))
                 zeroSingleRowSlot = z
                 gatheredSlots[slot] = z
                 return z
@@ -230,19 +233,28 @@ final class Inkling2EngineStepState: Inkling2StepState {
             let p = Inkling2Kernels.gatherRowStates(conv: cr, ssm: sr)
             conv = p?[0] ?? concatenated(cr, axis: 0); ssm = p?[1] ?? concatenated(sr, axis: 0)
         }
-        let (ks, vs) = split(conv, axis: -1), (pas, pms) = split(ssm, axis: -1)
-        let res = PackedConvSlot(conv: conv, key: ks, value: vs, postAttention: pas, postMLP: pms)
+        let (pas, pms) = split(ssm, axis: -1)
+        let res = PackedConvSlot(conv: conv, postAttention: pas, postMLP: pms)
         gatheredSlots[slot] = res
         return res
     }
 
+    // Fused attention reads conv directly. Only callers that consume separate K/V need these views.
+    func keyValueStates(slot: Int) -> (key: MLXArray, value: MLXArray) {
+        var packed = packedConvStates(slot: slot)
+        if let views = packed.keyValue { return views }
+        let views = split(packed.conv, axis: -1)
+        packed.keyValue = views
+        gatheredSlots[slot] = packed
+        return views
+    }
+
     func convState(slot: Int, _ kind: Inkling2ConvKind) -> MLXArray? {
-        let s = packedConvStates(slot: slot)
         switch kind {
-        case .key: return s.key
-        case .value: return s.value
-        case .postAttention: return s.postAttention
-        case .postMLP: return s.postMLP
+        case .key: return keyValueStates(slot: slot).key
+        case .value: return keyValueStates(slot: slot).value
+        case .postAttention: return packedConvStates(slot: slot).postAttention
+        case .postMLP: return packedConvStates(slot: slot).postMLP
         }
     }
 
@@ -323,7 +335,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private func stageCaptured(slot: Int, _ all: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]) throws {
         let p = packedConvStates(slot: slot), keep = configuration.convKernelSize - 1
         func ctx(_ k: Inkling2ConvKind, _ prev: MLXArray) -> MLXArray { concatenated([prev, all[k]!.input.asType(dtype)], axis: 1) }
-        let conv = concatenated([ctx(.key, p.key), ctx(.value, p.value)], axis: -1)
+        let kv = keyValueStates(slot: slot)
+        let conv = concatenated([ctx(.key, kv.key), ctx(.value, kv.value)], axis: -1)
         let ssm = concatenated([ctx(.postAttention, p.postAttention), ctx(.postMLP, p.postMLP)], axis: -1)
         let pos = conv.dim(1) - keep
         let convStrideT = conv.dim(2), ssmStrideT = ssm.dim(2)

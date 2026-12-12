@@ -3528,6 +3528,18 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
                     wl_ord[ltid][rank] = wts[row * TOPK + s];
                 }
             }
+            // Issue independent epilogue loads (cw, res, an) before the barrier & TOPK combine (0-ULP).
+            float4 eh_c4 = float4(0.0f);
+            float eh_rv = 0.0f;
+            T eh_an0 = T(0), eh_an1 = T(0), eh_an2 = T(0);
+            if (e < H) {
+                const size_t eh_base = size_t(t) * 3;
+                eh_c4 = ((const device float4*)cw)[e];
+                eh_rv = float(res[size_t(t) * H + e]);
+                eh_an0 = an[(eh_base + 0) * H + e];
+                eh_an1 = an[(eh_base + 1) * H + e];
+                eh_an2 = an[(eh_base + 2) * H + e];
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (e >= H) return;
             const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
@@ -3547,7 +3559,7 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             else if (sib && t == 2) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(2); }
             else if (ROWS == 3 || t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
             else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }
-            const float4 c4 = ((const device float4*)cw)[e];
+            const float4 c4 = eh_c4;
             const float norm = 1.0f / metal::precise::sqrt(float(5));
             float acc = fma(float(h0), c4.x, 0.0f);
             acc = fma(float(h1), c4.y, acc);
@@ -3556,12 +3568,12 @@ if (e < H) out[row * H + e] = static_cast<T>(float(nw[e]) * (vals[row * H + e] *
             acc = fma(now, c4.w, acc);
             float yv = (acc + now) * norm;
             if (RR) yv = float(static_cast<T>(yv));
-            out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+            out[size_t(t) * H + e] = static_cast<T>(eh_rv + yv);
             if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
             const size_t base = size_t(t) * 3;
-            sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
-            sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
-            sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+            sn[(base + 0) * (2 * H) + e] = eh_an0; sn[(base + 0) * (2 * H) + H + e] = h1;
+            sn[(base + 1) * (2 * H) + e] = eh_an1; sn[(base + 1) * (2 * H) + H + e] = h2;
+            sn[(base + 2) * (2 * H) + e] = eh_an2; sn[(base + 2) * (2 * H) + H + e] = h3;
             """,
         header: rowHeader,
         ensureRowContiguous: false)
@@ -4454,8 +4466,9 @@ extension Inkling2Kernels {
         let kvWidth = kvHeads * headDim
         let relProj = attention.relativeProjection.proj
         func runUnfusedPrep() -> [MLXArray] {
-            let keyPrev = convSlot?.key ?? state.convState(slot: slot, .key) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
-            let valPrev = convSlot?.value ?? state.convState(slot: slot, .value) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
+            let kv = engine?.keyValueStates(slot: slot)
+            let keyPrev = kv?.key ?? state.convState(slot: slot, .key) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
+            let valPrev = kv?.value ?? state.convState(slot: slot, .value) ?? MLXArray.zeros([b, convKernel - 1, kvWidth], dtype: dtype)
             var prepKey = LaunchKey(kernel: 32, dtype: dtype, weightType: prep.queryClipScaleDType, a: ntot, b: rows, c: l)
             prepKey.d = prep.prepKeyDBase + (capture ? 1 << 40 : 0); prepKey.e = prep.prepKeyE; prepKey.f = prep.prepKeyF
             return lc.launch(prepKey) {

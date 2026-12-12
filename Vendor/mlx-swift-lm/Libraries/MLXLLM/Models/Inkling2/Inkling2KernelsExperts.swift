@@ -3855,6 +3855,30 @@ inline void ink2e_mxp6_dot_r1(
                     }
                 }
             }
+            // EHOIST: issue independent epilogue loads (cw, res, an, mp) before the barrier & TOPK combine.
+            float4 eh_c4 = float4(0.0f);
+            float eh_rv = 0.0f;
+            T eh_an0 = T(0), eh_an1 = T(0), eh_an2 = T(0);
+            T eh_mp0 = T(0), eh_mp1 = T(0), eh_mp2 = T(0);
+            if constexpr (EHOIST && PARTAIL && PARTAIL_SHUF && PT * ROWS <= 32 && sizeof(T) == 2 && ROWS <= 3) {
+                if (int(gtid) < PT * live) {
+                    const int eh_t = int(gtid) / PT, eh_j = int(gtid) - eh_t * PT;
+                    const int eh_e = int(threadgroup_position_in_grid.x) * PT + eh_j;
+                    if (eh_e < H) {
+                        const int eh_mps1 = int(mp_strides[1]), eh_mpe = eh_e * int(mp_strides[2]);
+                        const int eh_q0 = (sib && eh_t == 2) ? 1 : eh_t;
+                        const size_t eh_base = size_t(eh_t) * 3;
+                        eh_c4 = ((const device float4*)cw)[eh_e];
+                        eh_rv = float(res[size_t(eh_t) * H + eh_e]);
+                        eh_an0 = an[(eh_base + 0) * H + eh_e];
+                        eh_an1 = an[(eh_base + 1) * H + eh_e];
+                        eh_an2 = an[(eh_base + 2) * H + eh_e];
+                        eh_mp0 = mp[eh_q0 * eh_mps1 + eh_mpe];
+                        if (eh_q0 + 1 < 3) eh_mp1 = mp[(eh_q0 + 1) * eh_mps1 + eh_mpe];
+                        if (eh_q0 + 2 < 3) eh_mp2 = mp[(eh_q0 + 2) * eh_mps1 + eh_mpe];
+                    }
+                }
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if constexpr (PARTAIL) {
                 // One thread per (live row, element) instead of one thread per element walking the
@@ -3886,9 +3910,9 @@ inline void ink2e_mxp6_dot_r1(
                         const T h3_r1 = as_type<T>(simd_shuffle(h3_bits, ushort(PT + j)));
                         if (!valid_lane) return;
                         const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
-                        hh[0] = mp[q0 * mps1 + mpe];
-                        hh[1] = (q0 + 1 < 3) ? mp[(q0 + 1) * mps1 + mpe] : h3_r0;
-                        hh[2] = (q0 + 2 < 3) ? mp[(q0 + 2) * mps1 + mpe] : ((q0 + 2 == 3) ? h3_r0 : h3_r1);
+                        hh[0] = EHOIST ? eh_mp0 : mp[q0 * mps1 + mpe];
+                        hh[1] = (q0 + 1 < 3) ? (EHOIST ? eh_mp1 : mp[(q0 + 1) * mps1 + mpe]) : h3_r0;
+                        hh[2] = (q0 + 2 < 3) ? (EHOIST ? eh_mp2 : mp[(q0 + 2) * mps1 + mpe]) : ((q0 + 2 == 3) ? h3_r0 : h3_r1);
                     } else {
                         ushort shuf[3];
                         #pragma unroll
@@ -3904,7 +3928,7 @@ inline void ink2e_mxp6_dot_r1(
                             hh[u] = (q < 3) ? mp[q * mps1 + mpe] : as_type<T>(shuf[u]);
                         }
                     }
-                    const float4 c4 = ((const device float4*)cw)[e];
+                    const float4 c4 = (EHOIST && ROWS <= 3) ? eh_c4 : ((const device float4*)cw)[e];
                     const float norm = 1.0f / metal::precise::sqrt(float(5));
                     float acc = fma(float(hh[0]), c4.x, 0.0f);
                     acc = fma(float(hh[1]), c4.y, acc);
@@ -3913,12 +3937,13 @@ inline void ink2e_mxp6_dot_r1(
                     acc = fma(now, c4.w, acc);
                     float yv = (acc + now) * norm;
                     if (RR) yv = float(static_cast<T>(yv));
-                    out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                    const float rv = (EHOIST && ROWS <= 3) ? eh_rv : float(res[size_t(t) * H + e]);
+                    out[size_t(t) * H + e] = static_cast<T>(rv + yv);
                     if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
                     const size_t base = size_t(t) * 3;
-                    sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
-                    sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
-                    sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    sn[(base + 0) * (2 * H) + e] = (EHOIST && ROWS <= 3) ? eh_an0 : an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
+                    sn[(base + 1) * (2 * H) + e] = (EHOIST && ROWS <= 3) ? eh_an1 : an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
+                    sn[(base + 2) * (2 * H) + e] = (EHOIST && ROWS <= 3) ? eh_an2 : an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
                     return;
                 }
                 if (int(gtid) >= PT * live) return;
@@ -4042,6 +4067,10 @@ inline void ink2e_mxp6_dot_r1(
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
     static let fusedDownPostParTailShuf =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PARTAIL_SHUF"] != "0"
+    /// `DARKBLOOM_INKLING2_DOWN_EPI_HOIST=0` disables hoisting the `fusedDownPostSc5` epilogue
+    /// loads (`cw`, `res`, `an`, `mp`) before `threadgroup_barrier` (default ON; 0-ULP, 0 extra K-loop GPRs).
+    static let fusedDownPostEpiHoist =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DOWN_EPI_HOIST"] != "0"
     /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs each `W<=3` expert plan item into one 32-bit word
     /// (`7-bit expert | 2-bit count | 3 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
     /// scatters exact score-normalized FP32 weights into `pair` order, and removes `order` loads
@@ -4990,7 +5019,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                         f: rows + 100 * slots + 10_000 * (req.writeRT ? 1 : 0) + 20_000 * (req.referenceRounding ? 1 : 0)
                             + 40_000 * (fusedDownPostParallelRows ? 1 : 0)
                             + 80_000 * (parTailShuf ? 1 : 0)
-                            + 160_000 * (useDT16 ? 1 : 0))
+                            + 160_000 * (useDT16 ? 1 : 0)
+                            + 320_000 * (fusedDownPostEpiHoist ? 1 : 0))
                     let fusedLaunch = launches.launch(fusedKey) {
                         let extra: [(String, any KernelTemplateArg)] =
                             [("MAXP", maxPairs), ("SINGLE", singleBlock), ("MODE", ps.mode), ("PF1", fPf),
@@ -5000,7 +5030,8 @@ const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
                              ("NARROW_MUL", useNarrow),
                              ("DT", fusedDT), ("PT", fusedPT), ("H", hidden),
                              ("RR", req.referenceRounding), ("WRITE_RT", req.writeRT),
-                             ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf)]
+                             ("PARTAIL", fusedDownPostParallelRows), ("PARTAIL_SHUF", parTailShuf),
+                             ("EHOIST", fusedDownPostEpiHoist)]
                         return fusedDownPostSc5Kernel.prepare(
                             template: template(down, n: hidden, k: intermediate, pf: 1, shared: true) + extra,
                             grid: (hidden / fusedPT * slots * fusedDT, 1, 1),
