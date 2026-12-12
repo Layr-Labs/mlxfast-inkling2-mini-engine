@@ -489,6 +489,45 @@ public final class CBv2RecurrentRequestState {
         return snapshot
     }
 
+    /// Choose one position of the *uncommitted* capture without opening a second
+    /// binding on the live owner. The fork owns its own pending generation.
+    func forkVerify(column: MLXArray) throws -> (state: CBv2RecurrentRequestState, parent: UInt64)? {
+        guard !isReleased, !bindingOpen, pending.count == 1,
+            let capture = pending.first, capture.capturedPositions == 3,
+            capture.prefixReplay == nil, column.shape == [1], column.dtype == .int32,
+            let states = CBv2MTPDeviceWindow.selectedStates(capture.layers, column: column)
+        else { return nil }
+        let fork = try CBv2RecurrentRequestState(spec: spec)
+        fork.committed = states
+        return (fork, capture.id)
+    }
+
+    /// Publish only references to already evaluated stacks, after N committed.
+    /// The original owner's rollback and release rules remain unchanged.
+    func adoptVerify(
+        from fork: CBv2RecurrentRequestState, parent: UInt64, column: Int
+    ) throws -> CBv2RecurrentStateEvaluation? {
+        // A rollback also leaves pending empty. Require the precise committed
+        // capture and slice, including column 2 for a one-token sibling win.
+        guard pending.isEmpty, !bindingOpen, !isReleased,
+            committedTransitionAliasesCommitted, committedTransitionGeneration == parent,
+            (0 ..< 3).contains(column), committedSliceRange == (column ..< (column + 1)),
+            !fork.isReleased, !fork.bindingOpen, fork.pending.count == 1,
+            let capture = fork.pending.first, capture.capturedPositions == 3,
+            fork.spec == spec, capture.prefixReplay == nil,
+            capture.layers.count == layout.count,
+            capture.layers.allSatisfy({ $0.conv != nil && $0.ssm != nil })
+        else { return nil }
+        let evaluation = try bind()
+        for (slot, layerIndex) in layout.sortedLayerIndices.enumerated() {
+            let layer = capture.layers[slot]
+            try evaluation.stageCaptured(
+                modelLayerIndex: layerIndex, conv: layer.conv!, ssm: layer.ssm!, positions: 3)
+        }
+        try evaluation.evaluate()
+        return evaluation
+    }
+
     /// Bind the latest visible generation for a target forward. A chained
     /// decode therefore reads the previous still-pending generation without
     /// prematurely committing it.

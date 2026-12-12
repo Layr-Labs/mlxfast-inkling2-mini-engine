@@ -111,6 +111,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         }
     }
 
+    func adoptChainedVerify() {
+        rebuildPositionOffsets()
+    }
+
     private func recordGroupWriteFence() {
         guard let group = ownedGroup, !pool.writeValidation.isFaulted else { return }
         group.lastFenceArray = group.writeFence
@@ -2338,7 +2342,9 @@ extension PagedLayerCache {
         let pageSize = pool.config.pageSize
         let window = rows[0].windowSize
         let singleRow = rows.count == 1
-        let starts = singleRow ? [rows[0].absoluteOffset] : rows.map(\.absoluteOffset)
+        let chain = CBv2MTPDeviceWindow.current
+        let starts = chain.map { [$0.minimumStart] }
+            ?? (singleRow ? [rows[0].absoluteOffset] : rows.map(\.absoluteOffset))
         let fused =
             l <= fusedWriteTokens
             && rows.allSatisfy { row in
@@ -2353,7 +2359,10 @@ extension PagedLayerCache {
             if singleRow {
                 let row = rows[0]
                 let start = starts[0]
-                guard row.prepareFusedDecodeWrites(count: l), !pool.writeValidation.isFaulted else {
+                // The chained GPU graph uses resident slots only. The host cursor
+                // still belongs to N until finalize and scheduler confirmation.
+                guard (chain != nil || row.prepareFusedDecodeWrites(count: l)),
+                    !pool.writeValidation.isFaulted else {
                     return nil
                 }
                 if l > 0 {
@@ -2531,6 +2540,12 @@ extension PagedLayerCache {
                 writeFence: group.writeFence, writesTokens: fused)
         }
 
+        if chain != nil && (!fused || gatheredWrite || !singleRow || l != 3) {
+            pool.writeValidation.refuse(
+                "device verification requires a direct, single-row fused write",
+                expected: dtype, layerIndex: layerIndex)
+            return nil
+        }
         let result = kernel(pages, gatheredWrite)
         group.writeFence = result.writeFence
         if gatheredWrite || !fused {
@@ -2567,7 +2582,7 @@ extension PagedLayerCache {
             }
         }
         retainedPrefillKV = []
-        advancePositionOffsets(by: l)
+        if chain == nil { advancePositionOffsets(by: l) }
         recordGroupWriteFence()
         return result.output
     }

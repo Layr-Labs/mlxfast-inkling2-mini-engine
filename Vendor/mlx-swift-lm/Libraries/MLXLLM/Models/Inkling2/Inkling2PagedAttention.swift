@@ -4,6 +4,7 @@
 import Foundation
 import MLX
 import MLXFast
+import MLXLMCommon
 import os
 
 /// Paged attention for Inkling 2 layers: `eager_attention_forward` of the
@@ -241,6 +242,8 @@ public enum Inkling2PagedAttention {
         /// the plan's partitions per row and its row count.
         let rowInfo: MLXArray
         private let siblingFlagAnchor: MLXArray?
+        // Hold the plan key alive even after the metadata has evaluated.
+        private let deviceWindowAnchor: CBv2MTPDeviceWindow?
         let maxPartitions: Int
         /// Arrival counters and partition states of the fused kernel, shared by
         /// the plan's calls (which run one after another on one stream).
@@ -261,6 +264,7 @@ public enum Inkling2PagedAttention {
             self.window = window
             self.scale = scale
             self.workspace = workspace ?? FusedWorkspace()
+            deviceWindowAnchor = CBv2MTPDeviceWindow.current
             // Column 4 carries `scale * log2(e)` as float bits.
             let scaleBits = Int32(bitPattern: (scale * Float(M_LOG2E)).bitPattern)
             if rows.count == 1 {
@@ -268,7 +272,19 @@ public enum Inkling2PagedAttention {
                 let mp = Inkling2PagedAttention.partitionCount(
                     row: r0, queries: queries, window: windowTokens)
                 self.maxPartitions = mp
-                if queries == 3, let sib = siblingFlag {
+                if queries == 3, let chain = deviceWindowAnchor {
+                    // Admission keeps S...S+5 inside one 16-token page. Neither
+                    // end of a 128-token partition (including SWA) can move.
+                    // The existing Metal kernels derive reads AND writes from info[0].
+                    siblingFlagAnchor = siblingFlag
+                    let tail = MLXArray([
+                        Int32(r0.base), Int32(r0.tableLength), Int32(windowTokens),
+                        scaleBits, Int32(mp), 1,
+                    ])
+                    let flag = siblingFlag?.asType(.int32).reshaped([1]) ?? MLXArray([Int32(0)])
+                    rowInfo = concatenated(
+                        [chain.positions[0, 0 ..< 1], tail, flag], axis: 0).reshaped([1, 8])
+                } else if queries == 3, let sib = siblingFlag {
                     self.siblingFlagAnchor = sib
                     let baseInfo = MLXArray(
                         [

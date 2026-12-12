@@ -607,7 +607,7 @@ final class CBv2InFlightStep {
     }
     var packedPrefixRows: Set<CBv2RequestID> = []
     /// Non-nil marks this step as an MTP round (verify and/or seed work,
-    /// finalized by `finalizeMTPRound`). MTP rounds NEVER chain: the
+    /// finalized by `finalizeMTPRound`). MTP uses separate device lookahead: the
     /// chained path's finalize loop and `deferredReleases` assume exactly
     /// one sample per row, so `engineStep` guards on this before offering
     /// the step as a chain base.
@@ -3334,11 +3334,30 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
         }
 
-        // Chain broken (or nothing chained): finalize before re-planning so
-        // the plan sees confirmed tokens and post-stop membership.
+        // A device verify can run before the readback, but only the scheduler
+        // plan AFTER finalize can consume it. Never carry a preview past a yield.
+        defer { discardStagedVerify() }
         if let previous = inFlight {
-            inFlight = nil
             releaseNativeCommit()
+            if previous.mtpRound?.verify != nil, canDeferMTPTail(previous),
+                let paged = backend as? PagedKVBackend
+            {
+                var boundary: CBv2PagedWriteBoundary?
+                do {
+                    try stageNextVerify(previous) { boundary = CBv2PagedWriteBoundary(pool: paged.pool) }
+                } catch {
+                    // No optimistic scheduler advance exists for this launch.
+                    // A partially overwritten suffix must be drained and retired.
+                    let failed = CBv2StepPlan(assignments: previous.participants.map { ($0, 0) })
+                    handlePagedWriteFailure(
+                        error, plan: failed, boundary: boundary, now: stepNow, unscheduled: true)
+                    guard acquireNativeCommit() else { return }
+                    publishGauges()
+                    scheduleNextStep()
+                    return
+                }
+            }
+            inFlight = nil
             finalize(previous, now: stepNow)
             guard acquireNativeCommit() else { return }
         }
@@ -3395,6 +3414,13 @@ public final class EngineLoopV2: @unchecked Sendable {
         let waitingBeforePlan =
             scheduler.waiting.isEmpty ? Set<CBv2RequestID>() : Set(scheduler.waiting.map(\.id))
         let plan = scheduler.plan()
+        if let staged = mtp?.stagedVerify,
+            !plan.preemptions.isEmpty || plan.assignments.count != 1
+                || plan.assignments.first?.id != staged.id || plan.assignments.first?.numTokens != 3
+                || mtp?.roundMark(for: staged.id) != 2
+        {
+            discardStagedVerify()
+        }
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
@@ -3791,7 +3817,8 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// the entire planned cohort rather than pretending cursor rewind repairs it.
     private func handlePagedWriteFailure(
         _ error: Error, plan: CBv2StepPlan, boundary: CBv2PagedWriteBoundary?,
-        now: ContinuousClock.Instant, nativeRootMark: UInt64? = nil
+        now: ContinuousClock.Instant, nativeRootMark: UInt64? = nil,
+        unscheduled: Bool = false
     ) {
         var nativeCommitHeld = false
         var nativeGroupEntered = false
@@ -3858,7 +3885,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             eagerCompositionStale = true
             (backend as? PagedKVBackend)?.pool.discardUnpublishedAttentionWorkAfterDrain()
         }
-        scheduler.rollback(plan)
+        if !unscheduled { scheduler.rollback(plan) }
         if let previous = inFlight {
             previous.discard.formUnion(plan.assignments.map(\.id))
             inFlight = nil
@@ -5413,6 +5440,25 @@ public final class EngineLoopV2: @unchecked Sendable {
 
     // MARK: Finalization (deferred stop detection)
 
+    // An early target can only be adopted on the continuing single-row path.
+    // Share its admission rules with finalization, before any speculative writes.
+    private func canDeferMTPTail(_ step: CBv2InFlightStep) -> Bool {
+        nativeShutdownState == nil
+            && !draining
+            && step.sampledRows.isEmpty
+            && step.deferredReleases.isEmpty
+            && step.logitDiagnostics.isEmpty
+            && step.attentionMetadata == nil
+            && step.attentionPacket == nil
+            && step.pagedAttentionWork == nil
+            && step.nativePagedMTPWork == nil
+            && step.mimoKeyRangeWork.isEmpty
+            && step.historicalCheckpoints.isEmpty
+            && quantizedStoragePool == nil
+            && scheduler.runningCount == 1
+            && scheduler.waitingCount == 0
+    }
+
     private func finalize(_ step: CBv2InFlightStep, now: ContinuousClock.Instant) {
         let finalizeStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         defer {
@@ -5814,22 +5860,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         // asyncEval), AFTER the plain loop above (seed bonus tokens are
         // confirmed there) and BEFORE the fenced frees below.
         let canDeferTail =
-            nativeShutdownState == nil
-            && !draining
-            && historicalFailure == nil
-            && step.sampledRows.isEmpty
-            && step.deferredReleases.isEmpty
-            && step.logitDiagnostics.isEmpty
-            && step.attentionMetadata == nil
-            && step.attentionPacket == nil
-            && step.pagedAttentionWork == nil
-            && step.nativePagedMTPWork == nil
-            && step.mimoKeyRangeWork.isEmpty
-            && step.historicalCheckpoints.isEmpty
-            && quantizedStoragePool == nil
-            && deferredMTPFinishes.isEmpty
-            && scheduler.runningCount == 1
-            && scheduler.waitingCount == 0
+            historicalFailure == nil && deferredMTPFinishes.isEmpty && canDeferMTPTail(step)
         var deferredPostFinalize = false
         if step.mtpRound != nil {
             // MTP has its own existing readbacks; never wait under this lock.

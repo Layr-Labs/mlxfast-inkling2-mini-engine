@@ -675,6 +675,28 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         return (page, slot)
     }
 
+    /// All six possible positions must be private, resident and in one page.
+    /// Even a one-token commit then retains the entire successor write set.
+    func canStageVerify(after start: Int) -> Bool {
+        let size = pool.config.pageSize
+        guard !released, !pool.usesStepOwnedAttention, immutableCopyScratch == nil,
+            speculativeBase == start, absoluteOffset == start + 3, start >= frozenHighWater,
+            start >= baseOffset, start + 6 <= maxLength, speculativeHeadroom >= 6,
+            size == 16, start / size == (start + 5) / size,
+            windowSize == nil || windowSize == 1024,
+            batchedPromotionEligible, !pool.writeValidation.isFaulted
+        else { return false }
+        let group = pool.group(groupKey)
+        guard let layout = group.segmentLayout,
+            group.segments.count <= PagedLayerCache.modelAttentionMaximumBindings,
+            group.segments.values.allSatisfy({
+                $0.storage.dim(1) <= PagedLayerCache.modelAttentionMaximumLocalPages
+            })
+        else { return false }
+        let slot = (start / size) % max(1, decodeTableLength)
+        return slot < table.count && group.segments[layout.segmentIndex(page: table[slot])] != nil
+    }
+
     /// Batched equivalent of `count` consecutive `prepareDecodeWrite()` calls for
     /// single-row fused writes (decode/verify windows and fused-write prefill chunks).
     /// Preserves exact page allocation order, validation, and reservation semantics.

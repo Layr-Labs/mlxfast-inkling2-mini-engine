@@ -71,7 +71,7 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
         out[i] = int(i) + 1 >= limit ? -2 : drafts[i];
         """)
 
-private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
+let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
     guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_SKIP_DOUBLE_SUBMIT"]
     else { return true }
     return !["0", "false", "no", "off"].contains(
@@ -704,8 +704,10 @@ extension EngineLoopV2 {
             asyncEvalTargets.append(contentsOf: segment.evalTargets)
         }
         if let verify {
-            asyncEvalTargets.append(verify.acceptancePacket)
-            asyncEvalTargets.append(verify.lastHidden)
+            if !verify.targetSubmitted {
+                asyncEvalTargets.append(verify.acceptancePacket)
+                asyncEvalTargets.append(verify.lastHidden)
+            }
             if let logits = verify.constraintLogits { asyncEvalTargets.append(logits) }
             if let logprobs = verify.logprobs {
                 asyncEvalTargets.append(
@@ -1156,6 +1158,7 @@ extension EngineLoopV2 {
         var blockDraftColumns: [MLXArray]?
         var assistantEvalTargets: [MLXArray] = []
         var lookupHit = false
+        var usedConfirmedDraft = false
         var skippedDrafter = false
         var externalBypassRefused = false
         var lookupProposal: [Int]?
@@ -1235,6 +1238,7 @@ extension EngineLoopV2 {
                         tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
                 }
                 if confirmedSpec {
+                    usedConfirmedDraft = true
                     mtp.recordEarlyDraftSubmission()
                 } else {
                     var evalTargets: [MLXArray] = [ids]
@@ -1358,6 +1362,15 @@ extension EngineLoopV2 {
         }
         let draftIDs = blockDraftIDs ?? stacked(draftSteps, axis: 1)
         if CBv2StepProfiler.enabled {
+            let eligible =
+                batch == 1 && k == 2 && mtp.config.fixedDraftTokens == k
+                && !mtp.usesFastAdaptiveDepth && mtp.config.acceptance == .exact && !lookupHit
+                && logitDiagnostic == nil && verifyRows[0].rec.request.tokenConstraint == nil
+                && verifyRows[0].rec.request.sampling.topLogprobs == 0
+                && verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
+            mtp.gapProbe.prepare(
+                round: launchClockNanos, request: eligible ? rowMetadata[0].id.raw : nil,
+                confirmed: usedConfirmedDraft)
             CBv2StepProfiler.record(
                 "v2.mtp.draft.build", seconds: CFAbsoluteTimeGetCurrent() - draftStart)
         }
@@ -1398,6 +1411,21 @@ extension EngineLoopV2 {
         } else {
             siblingFlag = nil
         }
+        if mtp.stagedVerify != nil {
+            if batch == 1, k == 2, !lookupHit, usedConfirmedDraft,
+                let staged = try takeStagedVerify(
+                    verifyRows[0], metadata: rowMetadata[0], draftIDs: draftIDs,
+                    limit: rowLimit, sibling: siblingFlag)
+            {
+                assistantOwnersTransferred = true
+                cacheInnerState.append(contentsOf: assistantEvalTargets)
+                if CBv2StepProfiler.enabled { mtp.gapProbe = .init() }
+                return staged
+            }
+            // A lookup replacement, changed width or different draft wins.
+            discardStagedVerify()
+        }
+        if CBv2StepProfiler.enabled { mtp.gapProbe.beginVerify() }
         let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) }) {
             try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
                 try mtpBuildTargetVerification(
@@ -1410,6 +1438,33 @@ extension EngineLoopV2 {
             CBv2StepProfiler.record(
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
+        let acceptancePacket = Self.mtpAcceptancePacket(
+            target: target, draftIDs: draftIDs, rowLimit: rowLimit, siblingFlag: siblingFlag, k: k)
+        let hasSiblingFlag = siblingFlag != nil && target.shortlist == nil && target.accept == nil
+        assistantOwnersTransferred = true
+        var result = CBv2MTPRoundInFlight.Verify(
+            k: k,
+            rows: rowMetadata,
+            acceptancePacket: acceptancePacket,
+            draftIDs: draftIDs,
+            lastHidden: target.hidden,
+            shortlistIDs: target.shortlist?.ids,
+            recurrentEvaluations: target.recurrent,
+            policyTopTwoValues: target.policyTopTwo?.values,
+            hasAcceptMask: target.accept != nil)
+        result.constraintLogits = target.constraintLogits
+        result.logprobs = target.logprobs
+        result.diagnostics = target.diagnostics
+        result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
+        result.skippedDrafter = skippedDrafter
+        result.hasSiblingFlag = hasSiblingFlag
+        return result
+    }
+
+    static func mtpAcceptancePacket(
+        target: CBv2MTPTargetOutput, draftIDs: MLXArray, rowLimit: MLXArray?,
+        siblingFlag: MLXArray?, k: Int
+    ) -> MLXArray {
         let acceptancePacket: MLXArray
         let hasSiblingFlag = siblingFlag != nil && target.shortlist == nil && target.accept == nil
         if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
@@ -1460,24 +1515,7 @@ extension EngineLoopV2 {
             }
             acceptancePacket = concatenated(packetParts, axis: 0)
         }
-        assistantOwnersTransferred = true
-        var result = CBv2MTPRoundInFlight.Verify(
-            k: k,
-            rows: rowMetadata,
-            acceptancePacket: acceptancePacket,
-            draftIDs: draftIDs,
-            lastHidden: target.hidden,
-            shortlistIDs: target.shortlist?.ids,
-            recurrentEvaluations: target.recurrent,
-            policyTopTwoValues: target.policyTopTwo?.values,
-            hasAcceptMask: target.accept != nil)
-        result.constraintLogits = target.constraintLogits
-        result.logprobs = target.logprobs
-        result.diagnostics = target.diagnostics
-        result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
-        result.skippedDrafter = skippedDrafter
-        result.hasSiblingFlag = hasSiblingFlag
-        return result
+        return acceptancePacket
     }
 
     private static let mtpExtendKWarmLock = NSLock()
