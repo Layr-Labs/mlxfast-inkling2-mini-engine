@@ -125,6 +125,8 @@ final class CBv2MTPRoundInFlight {
         /// release behind target/assistant evaluation on cancellation.
         let assistantState: (any CBv2MTPRequestState)?
         var freeSpan: CBv2MTPFreeSpan? = nil
+        // Computed only from the committed prefix before the current target runs.
+        var nextNeuralDepth: Int? = nil
     }
 
     struct CommittedObservationRow {
@@ -340,6 +342,26 @@ final class CBv2MTPRoundDriver {
     // Engine-thread confined.
     private var carries: [CBv2RequestID: CBv2MTPCarry] = [:]
     private var assistantStates: [CBv2RequestID: any CBv2MTPRequestState] = [:]
+
+    // The pinned three-token draft limit is an upper bound. Only a confirmed
+    // three-token preview qualifies for the wider neural verification path.
+    var usesMatchPreview: Bool {
+        config.fixedDraftTokens == 3 && planDepthLimitForTesting == nil
+            && config.acceptance == .exact
+            && (config.verificationMode == .rectangular || config.verificationMode == .rectangularExact)
+            && drafter is any CBv2MTPPostVerifySpeculating
+            && drafter is any CBv2MTPExternalDraftBypassing
+    }
+
+    /// Keep the full offer only when the matching three-step speculation was
+    /// actually confirmed for this request. This check reads host metadata only.
+    func matchedNeuralDepth(id: CBv2RequestID) -> Int {
+        guard let state = assistantStates[id],
+            let speculator = drafter as? any CBv2MTPPostVerifySpeculating,
+            speculator.hasConfirmedSpeculation(requestState: state, depth: 3)
+        else { return 2 }
+        return 3
+    }
     private var prelaunchedDraft: CBv2MTPPrelaunchedDraft?
     var admittedMTPBindingIssuer: CBv2MTPAdmissionIssuer?
     /// Immutable request-lifetime exclusion, not the lifetime of evaluated

@@ -813,7 +813,7 @@ extension EngineLoopV2 {
     /// Legacy fixed-N override (`DARKBLOOM_INKLING2_LOOKUP_N`); respected when `PL_MIN_N`/`PL_MAX_N` are unset.
     static let mtpLookupMatch: Int? =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
-    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `8...16`).
+    /// Multi-N cascade bounds (`DARKBLOOM_INKLING2_PL_MIN_N` / `DARKBLOOM_INKLING2_PL_MAX_N`, default `24...24`).
     /// The longest match wins. Shorter matches propose worse tokens than the drafter they replace.
     static let mtpLookupMinN: Int = {
         if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(Int.init) {
@@ -824,7 +824,7 @@ extension EngineLoopV2 {
         {
             return max(0, legacy)
         }
-        return 4
+        return 24
     }()
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
@@ -839,12 +839,12 @@ extension EngineLoopV2 {
         return max(mtpLookupMinN, 16)
     }()
     /// Extended lookup draft depth (`DARKBLOOM_INKLING2_PL_EXTEND_K` or `PL_MAX_K`,
-    /// default `3` for long exact suffix matches, `0` to disable).
+    /// default `7` for long exact suffix matches, `0` to disable).
     static let mtpLookupExtendK: Int = {
         let raw =
             ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
             ?? ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_K"].flatMap(Int.init)
-            ?? 3
+            ?? 7
         guard raw > 0 else { return 0 }
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
@@ -874,7 +874,7 @@ extension EngineLoopV2 {
     }()
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
-    /// O(1) recency-indexed suffix lookup (`CBv2PromptSuffixStore`, up to 16-gram longest match)
+    /// O(1) recency-indexed suffix lookup (`CBv2PromptSuffixStore`, up to the configured longest match)
     /// with fallback to multi-N recency-first scan when `SAM_LOOKUP=0` or `minN < 4`.
     static func mtpPromptLookup(
         _ confirmed: [Int], carry: Int, minK: Int, maxK: Int,
@@ -1171,6 +1171,20 @@ extension EngineLoopV2 {
                 ?? Self.mtpPromptLookup(
                     verifyRows[0].rec.tokens, carry: carry.token, minK: k, maxK: k,
                     requestID: verifyRows[0].rec.id.raw)
+            if mtp.usesMatchPreview, Self.mtpPromptLookupEnabled,
+                scheduler.running.count == 1, rowMetadata[0].freeSpan == nil,
+                verifyRows[0].rec.request.tokenConstraint == nil,
+                verifyRows[0].rec.request.stopStrings.isEmpty,
+                verifyRows[0].rec.request.sampling.topLogprobs == 0
+            {
+                // Short exact repeats predict easier neural continuation one
+                // round later. A hit here never supplies proposed token IDs.
+                let repeated = Self.mtpPromptLookup(
+                    verifyRows[0].rec.tokens, carry: carry.token,
+                    minK: 2, maxK: 2, minN: 4, maxN: 4,
+                    requestID: verifyRows[0].rec.id.raw) != nil
+                rowMetadata[0].nextNeuralDepth = repeated ? 3 : 2
+            }
         }
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
@@ -1511,6 +1525,7 @@ extension EngineLoopV2 {
         var requestedDepths: [Int] = []
         if Self.mtpWarmVerifyEnabled || (extK > baseDepth && mtp.drafter is any CBv2MTPExternalDraftBypassing) {
             requestedDepths.append(baseDepth)
+            if mtp.usesMatchPreview && baseDepth == 3 { requestedDepths.append(2) }
         }
         if extK > baseDepth, mtp.drafter is any CBv2MTPExternalDraftBypassing {
             requestedDepths.append(extK)

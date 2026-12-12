@@ -234,8 +234,16 @@ extension EngineLoopV2 {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
             }
+            // The allocator already admitted depth three. A missing, dropped
+            // or two-step neural preview can only reduce the planned neural cap.
+            let matchPreview = depth == 3 && mtp.usesMatchPreview && Self.mtpPromptLookupEnabled
+                && mtpPlanSingleStorageEligible?.id == rec.id && scheduler.running.count == 1
+                && rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
+                && rec.request.tokenConstraint == nil && rec.request.stopStrings.isEmpty
+                && rec.request.sampling.topLogprobs == 0
+            let offered = matchPreview ? mtp.matchedNeuralDepth(id: rec.id) : depth
             let extK = Self.mtpLookupExtendK
-            if extK > depth,
+            if extK > offered,
                 Self.mtpPromptLookupEnabled,
                 Self.mtpLookupSkipDSparkEnabled,
                 mtpPlanSingleStorageEligible?.id == rec.id,
@@ -255,7 +263,7 @@ extension EngineLoopV2 {
                     additionalTokens: rec.capacityTokensForChunk(
                         start: rec.numComputedTokens, count: 1 + extK)) ?? true,
                 let proposal = Self.mtpPromptLookup(
-                    rec.tokens, carry: carry.token, minK: depth, maxK: extK,
+                    rec.tokens, carry: carry.token, minK: offered, maxK: extK,
                     requestID: rec.id.raw)
             {
                 mtp.storePlannedLookup(
@@ -263,7 +271,7 @@ extension EngineLoopV2 {
                     proposal: proposal)
                 return .round(k: proposal.count)
             }
-            return .round(k: depth)
+            return .round(k: offered)
         case .stale:
             if recordSkips { mtp.recordSkip("carry_invalid") }
             fallthrough

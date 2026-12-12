@@ -1378,7 +1378,7 @@ if constexpr (NR == 2) {
 constexpr int NSB = K / 32;
 constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
 const uint lane = thread_index_in_simdgroup;
-const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? 3 : x0_shape[0];
+const int ks = int(simdgroup_index_in_threadgroup), count = PAIRED_X ? PAIR_ROWS : x0_shape[0];
 const int lr = min(count, max(1, FLAT_PAIRS ? ink2_load_live_rows(liveRows) : liveRows[0]));
 const int sizes[8] = {N0, N1, N2, N3, N4, N5, N6, N7};
 const int sources[8] = {X0, X1, X2, X3, X4, X5, X6, X7};
@@ -1445,7 +1445,7 @@ if (ks < NSB) {
 threadgroup float* mine = buf + ks * 128;
 simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
 threadgroup_barrier(mem_flags::mem_threadgroup);
-const int countE = min(PAIRED_X ? 3 : int(x0_shape[0]), max(1, liveRows[0]));
+const int countE = min(PAIRED_X ? PAIR_ROWS : int(x0_shape[0]), max(1, liveRows[0]));
 int tileE = int(threadgroup_position_in_grid.x), segE = 0, colE = 0;
 for (; segE < NSEG - 1; segE++) {
     const int tiles = (sizes[segE] + 15) / 16;
@@ -1482,6 +1482,39 @@ for (int e = int(thread_index_in_threadgroup); e < 128; e += int(threads_per_thr
         outputNames: ["out"],
         source: "(void)slcDep;\n" + segmentedPreSource,
         header: header + "\n" + Inkling2Kernels.liveRowsLoadHeader)
+
+
+    // Reuse the certified packed tiles and escape metadata. Only the launched tile
+    // range and the destination row stride differ between these two products.
+    private static func gatePartition(gate: Bool, dependency: Bool) -> MLXFast.MLXFastKernel {
+        let mapTile = """
+constexpr int gateTile = (N0 + 15) / 16 + (N1 + 15) / 16 + (N2 + 15) / 16;
+constexpr int gateTiles = (N3 + 15) / 16;
+constexpr bool gateOnly = \(gate ? "true" : "false");
+const int launchTile = int(threadgroup_position_in_grid.x);
+const int gtile = gateOnly ? launchTile + gateTile
+    : launchTile + (launchTile < gateTile ? 0 : gateTiles);
+"""
+        let store = """
+const int outCol = gateOnly ? n : colE + n - (segE > 3 ? N3 : 0);
+    out[size_t(c) * (gateOnly ? N3 : NTOT - N3) + outCol] = static_cast<OT>(v);
+"""
+        let src = segmentedPreSource
+            .replacingOccurrences(of: "const int gtile = int(threadgroup_position_in_grid.x);", with: mapTile)
+            .replacingOccurrences(of: "int tileE = int(threadgroup_position_in_grid.x),", with: "int tileE = gtile,")
+            .replacingOccurrences(of: "out[size_t(c) * NTOT + colE + n] = static_cast<OT>(v);", with: store)
+        return MLXFast.metalKernel(
+            name: "inkling2_bytes_partition_" + (gate ? "gate" : "qkv") + (dependency ? "_dep" : ""),
+            inputNames: ["x0", "x1", "x2", "packed", "esc", "offs", "escMask", "liveRows"]
+                + (dependency ? ["producer"] : []),
+            outputNames: ["out"],
+            source: (dependency ? "(void)producer;\n" : "") + src,
+            header: header + "\n" + Inkling2Kernels.liveRowsLoadHeader)
+    }
+
+    fileprivate static let qkvCore = gatePartition(gate: false, dependency: false)
+    fileprivate static let qkvCoreDep = gatePartition(gate: false, dependency: true)
+    fileprivate static let qkvGate = gatePartition(gate: true, dependency: true)
 
     /// Concurrent SLC weight pre-load touch kernel: streams `[0, NVEC4)` strided `uint4` elements in
     /// 4x-unrolled coalesced bursts (`TGS × 256` threads, 0 B TG mem, 0 barriers) on idle GPU cores
@@ -2602,9 +2635,9 @@ public enum Inkling2BytesProjection {
     /// support-ranked top-`slcMoeExp` experts) concurrently with the MLP router/mix stage (0-ULP).
     static func slcTouchExpertsRanked(
         _ weights: MLXArray, experts: Int, predIds: MLXArray, predLiveRows: MLXArray,
-        orderDep: MLXArray
+        orderDep: MLXArray, firstOnly: Bool = false
     ) -> MLXArray? {
-        let reqExp = slcMoeExp
+        let reqExp = firstOnly ? min(slcMoeExp, 1) : slcMoeExp
         let predLen = predIds.size
         guard reqExp > 0, experts > 0, predIds.dtype == .uint32, predLiveRows.dtype == .int32,
             predLen > 0, predLen <= 32, predLen % 8 == 0
@@ -2738,16 +2771,27 @@ public enum Inkling2BytesProjection {
 
     private static func preparePreProduct(
         segments: [Inkling2Kernels.Segment], sizes: [Int], k: Int, sk: Int, rows: Int, total: Int,
-        bank: Inkling2BytesRows, outType: DType, shuf: Bool, paired: Bool, flatPairs: Bool, touch: Bool
+        bank: Inkling2BytesRows, outType: DType, shuf: Bool, paired: Bool, flatPairs: Bool,
+        touch: Bool, partition: Int = 0
     ) -> MLXFast.MLXFastKernel.Launch {
         var template: [(String, any KernelTemplateArg)] = [
             ("T", DType.bfloat16), ("OT", outType), ("K", k), ("SK", sk),
             ("NSEG", segments.count), ("NTOT", total), ("BASE", bank.base),
-            ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs),
+            ("SHUF", shuf), ("PAIRED_X", paired), ("FLAT_PAIRS", flatPairs), ("PAIR_ROWS", paired ? rows : 3),
         ]
         for i in 0 ..< 8 {
             template.append(("N\(i)", i < sizes.count ? sizes[i] : 8))
             template.append(("X\(i)", i < segments.count ? segments[i].input : 0))
+        }
+        if partition != 0 {
+            let gate = partition == 2, gateTiles = (sizes[3] + 15) / 16
+            let count = gate ? gateTiles : bank.preTileCount - gateTiles
+            let width = gate ? sizes[3] : total - sizes[3]
+            let kernel = gate ? Inkling2BytesRows.qkvGate
+                : (touch ? Inkling2BytesRows.qkvCoreDep : Inkling2BytesRows.qkvCore)
+            return kernel.prepare(
+                template: template, grid: (count * 32 * sk, 1, 1),
+                threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, width]], outputDTypes: [outType])
         }
         let kernel = touch ? Inkling2BytesRows.segmentedPreTouchKernel : Inkling2BytesRows.segmentedPreKernel
         return kernel.prepare(
@@ -2762,6 +2806,8 @@ public enum Inkling2BytesProjection {
             let tile: MLXArray
             let bankInputs: [MLXArray]
             let launch, launchWithTouch: MLXFast.MLXFastKernel.Launch
+            let branch: (core: MLXFast.MLXFastKernel.Launch, coreDep: MLXFast.MLXFastKernel.Launch,
+                         gate: MLXFast.MLXFastKernel.Launch)?
 
             func matches(_ segments: [Inkling2Kernels.Segment]) -> Bool {
                 for i in 0 ..< ids.count {
@@ -2774,7 +2820,10 @@ public enum Inkling2BytesProjection {
         private let spec: Inkling2Kernels.PreparedSegments
         private let planes: Int
         private let lock = NSLock()
+        // A pair of BF16 vectors always holds four lanes, but the
+        // projection result has exactly the requested number of rows.
         private var binding: Binding?
+        private var binding4: Binding?
 
         init?(spec: Inkling2Kernels.PreparedSegments?, planes: Int) {
             guard flatProjectionPairs, projectionPairsEnabled, Inkling2Kernels.narrowOperands,
@@ -2787,13 +2836,21 @@ public enum Inkling2BytesProjection {
             self.planes = planes
         }
 
-        func product(_ pairs: MLXArray, touch: (bytes: Int, orderDep: MLXArray)?) -> MLXArray? {
+        func product(
+            _ pairs: MLXArray, rows: Int, touch: (bytes: Int, orderDep: MLXArray)?,
+            parallelGate: ((MLXArray) -> Void)? = nil
+        ) -> MLXArray? {
             guard projectionPairsEnabled, pairs.dtype == .bfloat16, pairs.ndim == 3,
                 pairs.dim(0) == planes, pairs.dim(1) == 4, pairs.dim(2) == spec.k
             else { return nil }
             let bound: Binding? = lock.withLock {
-                if let binding, binding.matches(spec.segments) { return binding }
-                binding = nil
+                if rows == 4 {
+                    if let binding4, binding4.matches(spec.segments) { return binding4 }
+                    binding4 = nil
+                } else {
+                    if let binding, binding.matches(spec.segments) { return binding }
+                    binding = nil
+                }
                 for i in spec.segments.indices {
                     let weight = spec.segments[i].weight
                     guard weight.dtype == spec.weightType, weight.ndim == 2,
@@ -2805,20 +2862,44 @@ public enum Inkling2BytesProjection {
                     bank.preTileSK == spec.sk, bank.preTileSizes == spec.sizes,
                     let tile = bank.packedPreTile, let mask = bank.preEscMask
                 else { return nil }
-                func prepare(touch: Bool) -> MLXFast.MLXFastKernel.Launch {
+                func prepare(touch: Bool, partition: Int = 0) -> MLXFast.MLXFastKernel.Launch {
                     preparePreProduct(
                         segments: spec.segments, sizes: spec.sizes, k: spec.k, sk: spec.sk,
-                        rows: 3, total: spec.total, bank: bank, outType: .bfloat16,
-                        shuf: true, paired: true, flatPairs: true, touch: touch)
+                        rows: rows, total: spec.total, bank: bank, outType: .bfloat16,
+                        shuf: true, paired: true, flatPairs: true, touch: touch, partition: partition)
                 }
+                let canSplit = rows == 3 && spec.k == 2304 && spec.sk == 8
+                    && (spec.sizes.count == 6 || spec.sizes.count == 8)
+                    && spec.sizes[3] == 3072 && spec.segments[3].input == 0
+                    && spec.sizes.allSatisfy { $0 >= 8 && $0 % 8 == 0 }
+                    && spec.sizes.reduce(0, +) == spec.total
+                    && spec.sizes.reduce(0, { $0 + ($1 + 15) / 16 }) == bank.preTileCount
                 let result = Binding(
                     ids: ids, entry: entry, tile: tile, bankInputs: [tile, bank.escapes, bank.rowOffsets, mask],
-                    launch: prepare(touch: false), launchWithTouch: prepare(touch: true))
-                binding = result
+                    launch: prepare(touch: false), launchWithTouch: prepare(touch: true),
+                    branch: canSplit ? (
+                        core: prepare(touch: false, partition: 1),
+                        coreDep: prepare(touch: true, partition: 1),
+                        gate: prepare(touch: true, partition: 2)
+                    ) : nil)
+                if rows == 4 { binding4 = result } else { binding = result }
                 return result
             }
             guard let bound else { return nil }
             var args = [pairs, pairs, pairs] + bound.bankInputs + [Inkling2Kernels.liveRowsScalar()]
+            if let parallelGate, let branch = bound.branch {
+                let main: MLXArray
+                if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
+                    main = branch.coreDep(args + [dep])[0]
+                } else {
+                    main = branch.core(args)[0]
+                }
+                // This edge lets attention and the gate share a producer. The gate
+                // only reads the packed input and weight bank and writes its own output.
+                let gate = branch.gate(args + [main])[0]
+                parallelGate(gate)
+                return main
+            }
             if let touch, let dep = slcTouch(bound.tile, byteCount: touch.bytes, orderDep: touch.orderDep) {
                 args.append(dep)
                 return bound.launchWithTouch(args)[0]
@@ -2895,7 +2976,7 @@ public enum Inkling2BytesProjection {
             bank.preTileSK == sk, bank.preTileSizes == sizes,
             let preTile = bank.packedPreTile, let escMask = bank.preEscMask
         {
-            let paired = rows == 3 && projectionPairs?.shape == [inputs.count, 4, k]
+            let paired = (rows == 3 || rows == 4) && projectionPairs?.shape == [inputs.count, 4, k]
                 && projectionPairs?.dtype == .bfloat16
             let hasTouch = slcDep != nil
             let key = LaunchKey(
