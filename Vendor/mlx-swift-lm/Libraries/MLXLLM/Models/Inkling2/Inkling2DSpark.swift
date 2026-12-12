@@ -4706,7 +4706,7 @@ public final class Inkling2DSparkModel: Module {
         guard canTouch(down, rows: 8), Self.slcTouchQKV, (1 ... 2).contains(index), index < derivedLayers.count,
             let qkv = derivedLayers[index].qkv, qkv.fastKind == 7, derivedLayers[index].q == nil
         else { return nil }
-        return Inkling2BytesProjection.slcTouch(qkv.weight, byteCount: 1024 * 1024, orderDep: down)
+        return Inkling2BytesProjection.slcTouch(qkv.weight, byteCount: 2 * 1024 * 1024, orderDep: down)
     }
 
     /// Final draft hidden (`[B, block, hidden]` when `activeDepth == nil`, or `[B, activeDepth, hidden]`
