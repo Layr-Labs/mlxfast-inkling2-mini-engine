@@ -1291,6 +1291,19 @@ enum Inkling2PagedAttentionMetal {
             }
             return v;
         }
+
+        __attribute__((always_inline)) inline float4 shuf4(float4 v, ushort src) {
+            return float4(
+                simd_shuffle(v.x, src), simd_shuffle(v.y, src),
+                simd_shuffle(v.z, src), simd_shuffle(v.w, src));
+        }
+
+        __attribute__((always_inline)) inline float4 extract_rev4(float4 hi, float4 lo, int rem) {
+            if (rem == 0) return float4(hi.x, lo.w, lo.z, lo.y);
+            if (rem == 1) return float4(hi.y, hi.x, lo.w, lo.z);
+            if (rem == 2) return float4(hi.z, hi.y, hi.x, lo.w);
+            return float4(hi.w, hi.z, hi.y, hi.x);
+        }
         }  // namespace na
 
         """#
@@ -1316,6 +1329,8 @@ enum Inkling2PagedAttentionMetal {
             constexpr int REG_NF = NF - STAGE_NF;
             constexpr bool KH_OUTER = (DENSE_PREFILL && NF == 8);
             constexpr bool S_IN_REG = KH_OUTER;
+            constexpr bool BIAS_CARRY = (PREFILL_BIAS_CARRY && PREFILL_REG8 && DENSE_PREFILL
+                && S_IN_REG && NS == 1 && BIAS == 1 && GQA == 3 && (REL % 4 == 0));
         \#(valueStageGeometry)    const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tid = thread_position_in_threadgroup.x;
@@ -1437,8 +1452,8 @@ enum Inkling2PagedAttentionMetal {
             }
             float m[2] = {-FLT_MAX, -FLT_MAX};
             float l[2] = {0.0f, 0.0f};
-            threadgroup float scratch_all[NS * 16 * 32];
-            threadgroup float* scratch = scratch_all + sg * (16 * 32);
+            alignas(16) threadgroup float scratch_all[BIAS_CARRY ? (16 * 8) : (NS * 16 * 32)];
+            threadgroup float* scratch = scratch_all + sg * (BIAS_CARRY ? (16 * 8) : (16 * 32));
             const device int32_t* table = tables + (size_t)b * maxp;
             const size_t head = (size_t)kvh * S * D;
             const int dense_stride = TM ? KVH * D : D;
@@ -1446,6 +1461,27 @@ enum Inkling2PagedAttentionMetal {
             const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
             const int k_beg = (kmin / BK) * BK;
             uint pg_cur = (!DENSE_PREFILL && tlen > 0u) ? ((uint(k_beg) / uint(S)) % tlen) : 0u;
+            if constexpr (BIAS_CARRY) {
+                const int dbase_init = (qfirst - (k_beg + BK - 1)) & ~3;
+                vec<float, 8> b0_init = 0.0f, b1_init = 0.0f;
+                if (dbase_init + 32 < REL) {
+                    vec<T, 8> p0, p1 = vec<T, 8>(T(0));
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < 2; r++) {
+                        const int t = fc.y + r * 8;
+                        const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, true>(proj, t, dbase_init + 32 + fc.x);
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) p0[r * 4 + e] = v0[e];
+                    }
+                    na::mma<float, T, T, false>(b0_init, b1_init, rf_hoisted, p0, p1);
+                }
+                if (fc.x < 8) {
+                    const int bi = fc.y * 2 + (fc.x >> 2);
+                    threadgroup float4* tg_b0 = reinterpret_cast<threadgroup float4*>(scratch_all);
+                    tg_b0[bi] = float4(b0_init[0], b0_init[1], b0_init[2], b0_init[3]);
+                    tg_b0[16 + bi] = float4(b0_init[4], b0_init[5], b0_init[6], b0_init[7]);
+                }
+            }
             for (int k0 = k_beg; k0 <= qlast; k0 += BK) {
                 const uint pg_next = (!DENSE_PREFILL && pg_cur + 1u < tlen) ? (pg_cur + 1u) : 0u;
                 const bool interior = k0 >= kall_lo && (DENSE_PREFILL || k0 >= base) && k0 + BK - 1 <= kall_hi;
@@ -1454,7 +1490,7 @@ enum Inkling2PagedAttentionMetal {
                 const int dbase = ALIGN4 ? (dbase_raw & ~3) : dbase_raw;
                 const int dspan = qlast - k0 - dbase;
                 const bool do_bias = (BIAS == 1 && dbase < REL);
-                if (do_bias) {
+                if (!BIAS_CARRY && do_bias) {
                     if constexpr (!S_IN_REG) {
                         simdgroup_barrier(mem_flags::mem_threadgroup);
                     }
@@ -1589,30 +1625,84 @@ enum Inkling2PagedAttentionMetal {
                 s0 *= scale_log2e;
                 s1 *= scale_log2e;
                 if (do_bias) {
-                    const float4 bA0 = *reinterpret_cast<const threadgroup float4*>(scratch + fc.y * 32 + fc.x);
-                    const float4 bB0 = *reinterpret_cast<const threadgroup float4*>(scratch + fc.y * 32 + 16 + fc.x);
-                    const float4 bA1 = *reinterpret_cast<const threadgroup float4*>(scratch + (fc.y + 8) * 32 + fc.x);
-                    const float4 bB1 = *reinterpret_cast<const threadgroup float4*>(scratch + (fc.y + 8) * 32 + 16 + fc.x);
-                    if (DENSE_PREFILL && interior && (qlast - k0 < REL)) {
-                        _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) {
-                            s0[e] += bA0[e] * na::kLog2e;
-                            s1[e] += bB0[e] * na::kLog2e;
-                            s0[4 + e] += bA1[e] * na::kLog2e;
-                            s1[4 + e] += bB1[e] * na::kLog2e;
+                    if constexpr (BIAS_CARRY) {
+                        vec<float, 8> a0 = 0.0f, a1 = 0.0f;
+                        if (dbase + 32 > 0) {
+                            vec<T, 8> p0, p1;
+                            _Pragma("clang loop unroll(full)")
+                            for (int r = 0; r < 2; r++) {
+                                const int t = fc.y + r * 8;
+                                const vec<T, 4> v0 = na::load_proj4<T, REL, DREL, true>(proj, t, dbase + fc.x);
+                                const vec<T, 4> v1 = na::load_proj4<T, REL, DREL, true>(proj, t, dbase + 16 + fc.x);
+                                _Pragma("clang loop unroll(full)")
+                                for (int e = 0; e < 4; e++) { p0[r * 4 + e] = v0[e]; p1[r * 4 + e] = v1[e]; }
+                            }
+                            na::mma<float, T, T, false>(a0, a1, rf_hoisted, p0, p1);
                         }
+                        float4 b0_0 = float4(0.0f), b0_1 = float4(0.0f);
+                        if (fc.x < 8) {
+                            const int bi = fc.y * 2 + (fc.x >> 2);
+                            threadgroup float4* tg_b0 = reinterpret_cast<threadgroup float4*>(scratch_all);
+                            b0_0 = tg_b0[bi];
+                            b0_1 = tg_b0[16 + bi];
+                            tg_b0[bi] = float4(a0[0], a0[1], a0[2], a0[3]);
+                            tg_b0[16 + bi] = float4(a0[4], a0[5], a0[6], a0[7]);
+                        }
+                        const uint row_lane0 = lane & ~9u;
+                        const bool all_in_rel = interior && (qlast - k0 < REL);
+                        auto apply_half = [&](int qpos, float4 a0r, float4 a1r, float4 b0r, int s_off) __attribute__((always_inline)) {
+                            const int D_idx = qpos - (k0 + int(fc.x)) - dbase;
+                            const int c_hi = D_idx >> 2, c_lo = (D_idx - 3) >> 2, rem = D_idx & 3;
+                            const ushort l_hi = ushort(row_lane0 | (((uint(c_hi) & 2u) << 2u) | (uint(c_hi) & 1u)));
+                            const ushort l_lo = ushort(row_lane0 | (((uint(c_lo) & 2u) << 2u) | (uint(c_lo) & 1u)));
+                            const float4 a0_hi = na::shuf4(a0r, l_hi), a0_lo = na::shuf4(a0r, l_lo);
+                            const float4 a1_hi = na::shuf4(a1r, l_hi), a1_lo = na::shuf4(a1r, l_lo);
+                            const float4 b0_hi = na::shuf4(b0r, l_hi), b0_lo = na::shuf4(b0r, l_lo);
+                            const float4 bA = na::extract_rev4((c_hi >= 8) ? b0_hi : a1_hi, (c_lo >= 8) ? b0_lo : a1_lo, rem);
+                            const float4 bB = na::extract_rev4((c_hi >= 8) ? a1_hi : a0_hi, (c_lo >= 8) ? a1_lo : a0_lo, rem);
+                            if (all_in_rel) {
+                                _Pragma("clang loop unroll(full)")
+                                for (int e = 0; e < 4; e++) {
+                                    s0[s_off + e] += bA[e] * na::kLog2e;
+                                    s1[s_off + e] += bB[e] * na::kLog2e;
+                                }
+                            } else {
+                                _Pragma("clang loop unroll(full)")
+                                for (int e = 0; e < 4; e++) {
+                                    const int dA = qpos - (k0 + int(fc.x) + e);
+                                    if (uint(dA) < uint(REL)) s0[s_off + e] += bA[e] * na::kLog2e;
+                                    if (uint(dA - 16) < uint(REL)) s1[s_off + e] += bB[e] * na::kLog2e;
+                                }
+                            }
+                        };
+                        apply_half(qpos0, float4(a0[0], a0[1], a0[2], a0[3]), float4(a1[0], a1[1], a1[2], a1[3]), b0_0, 0);
+                        apply_half(qpos1, float4(a0[4], a0[5], a0[6], a0[7]), float4(a1[4], a1[5], a1[6], a1[7]), b0_1, 4);
                     } else {
-                        _Pragma("clang loop unroll(full)")
-                        for (int e = 0; e < 4; e++) {
-                            const int dA0 = qpos0 - (k0 + fc.x + e);
-                            if (uint(dA0) < uint(REL)) s0[e] += bA0[e] * na::kLog2e;
-                            if (uint(dA0 - 16) < uint(REL)) s1[e] += bB0[e] * na::kLog2e;
-                            const int dA1 = qpos1 - (k0 + fc.x + e);
-                            if (uint(dA1) < uint(REL)) s0[4 + e] += bA1[e] * na::kLog2e;
-                            if (uint(dA1 - 16) < uint(REL)) s1[4 + e] += bB1[e] * na::kLog2e;
+                        const float4 bA0 = *reinterpret_cast<const threadgroup float4*>(scratch + fc.y * 32 + fc.x);
+                        const float4 bB0 = *reinterpret_cast<const threadgroup float4*>(scratch + fc.y * 32 + 16 + fc.x);
+                        const float4 bA1 = *reinterpret_cast<const threadgroup float4*>(scratch + (fc.y + 8) * 32 + fc.x);
+                        const float4 bB1 = *reinterpret_cast<const threadgroup float4*>(scratch + (fc.y + 8) * 32 + 16 + fc.x);
+                        if (DENSE_PREFILL && interior && (qlast - k0 < REL)) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                s0[e] += bA0[e] * na::kLog2e;
+                                s1[e] += bB0[e] * na::kLog2e;
+                                s0[4 + e] += bA1[e] * na::kLog2e;
+                                s1[4 + e] += bB1[e] * na::kLog2e;
+                            }
+                        } else {
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                const int dA0 = qpos0 - (k0 + fc.x + e);
+                                if (uint(dA0) < uint(REL)) s0[e] += bA0[e] * na::kLog2e;
+                                if (uint(dA0 - 16) < uint(REL)) s1[e] += bB0[e] * na::kLog2e;
+                                const int dA1 = qpos1 - (k0 + fc.x + e);
+                                if (uint(dA1) < uint(REL)) s0[4 + e] += bA1[e] * na::kLog2e;
+                                if (uint(dA1 - 16) < uint(REL)) s1[4 + e] += bB1[e] * na::kLog2e;
+                            }
                         }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
                     }
-                    simdgroup_barrier(mem_flags::mem_threadgroup);
                 }
                 if (!interior) {
                     const int lor0 = DENSE_PREFILL ? 0 : (qpos0 >= 0 ? ink2::lowest_key(qpos0, base, window) : 0x7fffffff);

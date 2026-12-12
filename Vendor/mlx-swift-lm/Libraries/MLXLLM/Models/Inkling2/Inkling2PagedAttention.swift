@@ -678,6 +678,8 @@ public enum Inkling2PagedAttention {
             && Inkling2PrefillOpt.prefillAttnOgateLut && Inkling2StageFusion.sigmoidLutEnabled
         let prefillReg8 = pass == .prefill && densePrefill && headDim == 128 && gqa <= 3
             && Inkling2PrefillOpt.prefillAttnReg8
+        let prefillBiasCarry = prefillReg8 && gqa == 3 && extent % 4 == 0
+            && Inkling2PrefillOpt.prefillAttnBiasCarry
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
@@ -686,6 +688,7 @@ public enum Inkling2PagedAttention {
             hasGate: fusedGate != nil,
             hasGateLut: hasGateLut,
             prefillReg8: prefillReg8,
+            prefillBiasCarry: prefillBiasCarry,
             combinePrefillValueStages: densePrefill && tokenMajor && dtype == .bfloat16
                 && headDim == 128 && gqa == 3 && densePrefillValueStagesEnabled,
             u4Opt: (pass == .fused || pass == .split) && passPSUB == 8 ? (Self.fused8U4Opt & 1) : 0)
@@ -1217,6 +1220,8 @@ public enum Inkling2PagedAttention {
         var hasGateLut: Bool = false
         /// All-register `REG_NF=8, STAGE_NF=0` + pipelined `Q*K^T`/`P*V` prefill attention.
         var prefillReg8: Bool = false
+        /// Zero-barrier tile-carried relative bias + register shuffle (4x smaller TG SRAM, 45% fewer bias MMAs).
+        var prefillBiasCarry: Bool = false
         var combinePrefillValueStages: Bool = false
         var u4Opt: Int = 0
         var prep: PrepVariant? = nil
@@ -1246,6 +1251,7 @@ public enum Inkling2PagedAttention {
                     ("NS", prefillSimdgroups), ("REL", extent), ("DREL", relativeWidth),
                     ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
                     ("DENSE_PREFILL", densePrefill), ("PREFILL_REG8", prefillReg8),
+                    ("PREFILL_BIAS_CARRY", prefillBiasCarry),
                 ]
             }
             if pass == .fusedPrep, let p = prep {
@@ -1296,6 +1302,7 @@ public enum Inkling2PagedAttention {
                     + (densePrefill ? "_dense" : "") + (rowLimited ? "_lr" : "")
                     + (hasGate ? (hasGateLut ? "_oglut" : "_og") : "")
                     + (prefillReg8 ? "_r8" : "")
+                    + (prefillBiasCarry ? "_bc" : "")
                     + (combinePrefillValueStages ? "_pv_stage" : "")
                     + (u4Opt != 0 ? "_u\(u4Opt)" : "")
             }

@@ -33,6 +33,9 @@ enum Inkling2PrefillOpt {
     static var mask: Int { override ?? envMask }
     static var prefillAttnReg8: Bool { (mask & 8) != 0 }
     static var prefillAttnOgateLut: Bool { (mask & 16) != 0 }
+    /// `DARKBLOOM_INKLING2_PF_ATTN_BIAS_CARRY=0` disables zero-barrier tile-carried relative bias
+    /// + register shuffle in dense prefill attention (4x smaller TG SRAM, 45% fewer bias MMAs, 0-ULP, default `1`).
+    static let prefillAttnBiasCarry: Bool = envInt("DARKBLOOM_INKLING2_PF_ATTN_BIAS_CARRY", default: 1) != 0
 
     static let fuseEnvMask: Int = envInt("DARKBLOOM_INKLING2_PREFILL_FUSE", default: 1)
     @TaskLocal static var fuseOverride: Int? = nil
@@ -94,10 +97,17 @@ enum Inkling2PrefillOpt {
     }()
     static let moeUpGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: d74Enabled ? 1 : 0) != 0
     static let moeDownGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY", default: 1) != 0
-    /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `0` = baseline 1-TG 1024t `planKernel`):
+    /// `DARKBLOOM_INKLING2_MOE_DUAL16_PIPE=0` disables software-pipelined `ao2/ao3` + next-K activation
+    /// preloading in `DUAL16` (`UP` NVFP4 & MXFP8, 0-ULP, +0 peak GPRs, default `1`).
+    static let moeDual16Pipe: Bool = envInt("DARKBLOOM_INKLING2_MOE_DUAL16_PIPE", default: 1) != 0
+    /// `DARKBLOOM_INKLING2_COMBINE_PIPE8=0` disables 8-way overlapped gather + deferred `res` load
+    /// in `combinePostMLPU4Kernel` (`TOPK == 8`, 0-ULP, default `1`).
+    static let combinePipe8: Bool = envInt("DARKBLOOM_INKLING2_COMBINE_PIPE8", default: 1) != 0
+    /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `1` = 1-TG 512t privatized `planFastKernel`):
+    /// - `0`: legacy 1-TG 1024t `planKernel`.
     /// - `1`: 1-TG 512t (16-SG) privatized histogram + register-cached `uint4` + zero-atomic Phase-3 scatter (`planFastKernel`).
     /// - `2`: router-epilogue per-TG histogram (`Inkling2ExactFP32`) + multi-TG zero-atomic parallel scatter (`planParKernel`).
-    static let moePlanPar: Int = envInt("DARKBLOOM_INKLING2_MOE_PLAN_PAR", default: 0)
+    static let moePlanPar: Int = envInt("DARKBLOOM_INKLING2_MOE_PLAN_PAR", default: 1)
     /// `INK2_PRE_GRID_COMPACT` (`0|1|2`, default `0`): compact NVFP4 prefill launch grid over tile rows
     /// (`0` = full `maxTiles`, `1` = `ceil(maxTiles/2)` = 128 at T=512, `2` = `ceil(maxTiles*5/8)` = 160 at T=512;
     /// each TG loops `item += gridTiles` stopping on sentinel, 0-ULP exact, 0 B extra wired RAM).
@@ -551,8 +561,9 @@ enum Inkling2MoEPrefill {
         let useCombineU4 = (Inkling2PrefillOpt.regNaxOpt & 2) != 0
             && x.dtype == .bfloat16 && dtype == .bfloat16 && hidden % 8 == 0 && topK <= 16
         func combineLaunch(prefetch: Bool, u4: Bool) -> MLXFast.MLXFastKernel.Launch {
+            let pipe8 = u4 && Inkling2PrefillOpt.combinePipe8 && topK == 8
             let key = Key(
-                kind: (packedSSM ? 6 : 4) + (u4 ? 200 : (prefetch ? 100 : 0)),
+                kind: (packedSSM ? 6 : 4) + (u4 ? 200 : (prefetch ? 100 : 0)) + (pipe8 ? 400 : 0),
                 format: (kConv << 5) | (twCode << 2) | (presorted ? 2 : 0) | (hasPrev ? 1 : 0),
                 n: hidden, k: b, experts: l, topK: topK, rows: b * l, tile: Tile())
             return launches.launch(key) {
@@ -568,12 +579,14 @@ enum Inkling2MoEPrefill {
                         : (prefetch ? combinePostMLPPrefetchKernel : combinePostMLPKernel)
                 }
                 let cols = u4 ? (hidden / 8) : (hidden / 4)
+                var tpl: [(String, any KernelTemplateArg)] = [
+                    ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
+                    ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
+                    ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
+                ]
+                if u4 { tpl.append(("PIPE8", pipe8)) }
                 return kernel.prepare(
-                    template: [
-                        ("T", x.dtype), ("TW", conv.weight.dtype), ("N", hidden), ("TOPK", topK),
-                        ("KCONV", kConv), ("BT", bt), ("HAS_PREV", hasPrev), ("SORTED_ASC", presorted),
-                        ("DIV", Inkling2StageFusion.bits(sqrt(Float(kConv + 1)))),
-                    ],
+                    template: tpl,
                     grid: ((cols + tgEff - 1) / tgEff * tgEff, chunks * b, 1), threadGroup: (tgEff, 1, 1),
                     outputShapes: [[b, l, hidden], [b, kConv - 1, packedSSM ? 2 * hidden : hidden]],
                     outputDTypes: [dtype, x.dtype])
@@ -2161,6 +2174,94 @@ for (int h = 0; h < HM; ++h) {
     } else {
         const int base = (r - HM - tok0) * TOPK;
         float4 s0 = 0.0f, s1 = 0.0f;
+        if constexpr (PIPE8 && TOPK == 8) {
+            uint4 rv0[4], rv1[4]; float wv0[4], wv1[4];
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                rv0[j] = *(const device uint4*)(y + size_t(s_row[base + j]) * N + n);
+                wv0[j] = s_wt[base + j];
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                rv1[j] = *(const device uint4*)(y + size_t(s_row[base + 4 + j]) * N + n);
+                wv1[j] = s_wt[base + 4 + j];
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                const vec<T, 4> v0 = as_type<vec<T, 4>>(rv0[j].xy), v1 = as_type<vec<T, 4>>(rv0[j].zw);
+                const float wt = wv0[j];
+                s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
+                s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int j = 0; j < 4; ++j) {
+                const vec<T, 4> v0 = as_type<vec<T, 4>>(rv1[j].xy), v1 = as_type<vec<T, 4>>(rv1[j].zw);
+                const float wt = wv1[j];
+                s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
+                s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
+            }
+        } else {
+            for (int kb = 0; kb < TOPK; kb += 4) {
+                uint4 rv[4]; float wv[4];
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; ++j) {
+                    const int k = kb + j;
+                    if (k < TOPK) {
+                        rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);
+                        wv[j] = s_wt[base + k];
+                    }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; ++j) {
+                    if (kb + j < TOPK) {
+                        const vec<T, 4> v0 = as_type<vec<T, 4>>(rv[j].xy), v1 = as_type<vec<T, 4>>(rv[j].zw);
+                        const float wt = wv[j];
+                        s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
+                        s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
+                    }
+                }
+            }
+        }
+        win0[h] = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
+        win1[h] = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
+    }
+}
+for (int t = t0; t < tEnd; ++t) {
+    const int gt = b * L + t;
+    const int base = (t - tok0) * TOPK;
+    float4 res0, res1;
+    float4 s0 = 0.0f, s1 = 0.0f;
+    if constexpr (PIPE8 && TOPK == 8) {
+        uint4 rv0[4], rv1[4]; float wv0[4], wv1[4];
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+            rv0[j] = *(const device uint4*)(y + size_t(s_row[base + j]) * N + n);
+            wv0[j] = s_wt[base + j];
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+            rv1[j] = *(const device uint4*)(y + size_t(s_row[base + 4 + j]) * N + n);
+            wv1[j] = s_wt[base + 4 + j];
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+            const vec<T, 4> v0 = as_type<vec<T, 4>>(rv0[j].xy), v1 = as_type<vec<T, 4>>(rv0[j].zw);
+            const float wt = wv0[j];
+            s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
+            s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
+        }
+        res0 = *(const device float4*)(res + size_t(gt) * N + n);
+        res1 = *(const device float4*)(res + size_t(gt) * N + n + 4);
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+            const vec<T, 4> v0 = as_type<vec<T, 4>>(rv1[j].xy), v1 = as_type<vec<T, 4>>(rv1[j].zw);
+            const float wt = wv1[j];
+            s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
+            s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
+        }
+    } else {
+        res0 = *(const device float4*)(res + size_t(gt) * N + n);
+        res1 = *(const device float4*)(res + size_t(gt) * N + n + 4);
         for (int kb = 0; kb < TOPK; kb += 4) {
             uint4 rv[4]; float wv[4];
             _Pragma("clang loop unroll(full)")
@@ -2179,35 +2280,6 @@ for (int h = 0; h < HM; ++h) {
                     s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
                     s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
                 }
-            }
-        }
-        win0[h] = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
-        win1[h] = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
-    }
-}
-for (int t = t0; t < tEnd; ++t) {
-    const int gt = b * L + t;
-    const int base = (t - tok0) * TOPK;
-    const float4 res0 = *(const device float4*)(res + size_t(gt) * N + n);
-    const float4 res1 = *(const device float4*)(res + size_t(gt) * N + n + 4);
-    float4 s0 = 0.0f, s1 = 0.0f;
-    for (int kb = 0; kb < TOPK; kb += 4) {
-        uint4 rv[4]; float wv[4];
-        _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < 4; ++j) {
-            const int k = kb + j;
-            if (k < TOPK) {
-                rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);
-                wv[j] = s_wt[base + k];
-            }
-        }
-        _Pragma("clang loop unroll(full)")
-        for (int j = 0; j < 4; ++j) {
-            if (kb + j < TOPK) {
-                const vec<T, 4> v0 = as_type<vec<T, 4>>(rv[j].xy), v1 = as_type<vec<T, 4>>(rv[j].zw);
-                const float wt = wv[j];
-                s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
-                s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
             }
         }
     }
@@ -2676,7 +2748,15 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                 let pf = runPlan(
                     flatIndices: dummyIdx, rows: 1, pairs: s.topK, experts: s.up.0.experts,
                     topK: s.topK, bm: 64, adaptMode: adaptMode, maximumTiles: s.topK, routerHist: nil)
-                eval(pf[0])
+                let pairs512 = 512 * s.topK
+                let maxTiles512 = adaptMode > 0
+                    ? (pairs512 / 32 + min(s.up.0.experts, pairs512))
+                    : (pairs512 / 64 + min(s.up.0.experts, pairs512))
+                let dummyIdx512 = MLXArray.zeros([pairs512], dtype: .uint32)
+                let pf2 = runPlan(
+                    flatIndices: dummyIdx512, rows: 512, pairs: pairs512, experts: s.up.0.experts,
+                    topK: s.topK, bm: 64, adaptMode: adaptMode, maximumTiles: maxTiles512, routerHist: nil)
+                eval(pf[0], pf2[0])
             } else if Inkling2PrefillOpt.moePlanPar == 2, s.up.0.experts >= 32, s.up.0.experts <= 256, s.up.0.experts % 32 == 0 {
                 let dBc = MLXArray.zeros([1, s.up.0.experts], dtype: .uint8)
                 let dLr = MLXArray.zeros([1, s.topK], dtype: .uint8)
@@ -3326,6 +3406,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             ? min(maxTiles, max(1, (maxTiles * gridNum + 255) / 256))
             : maxTiles
         let compactGrid = gridTiles < maxTiles
+        let pipeDual16 = Inkling2PrefillOpt.moeDual16Pipe && effTight == 2 && effGatherBK == 16 && effUseACT
         let kind = (isMx ? 40 : 32) + (up ? 1 : 0) + (table ? 2 : 0) + (allFit ? 4 : 0)
             + (gridXY ? 64 : 0) + (fastDeq ? 128 : 0)
             + (interleave ? 256 : 0) + (inlineRaw ? 512 : 0)
@@ -3334,7 +3415,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             + (effUseACT ? 32768 : 0) + (effTight << 16) + (registerUnpack ? 1 << 20 : 0)
             + (nvUnpack12Op ? 1 << 21 : 0) + (nvNarrowMul ? 1 << 22 : 0)
             + (compactGrid ? 1 << 23 : 0) + (nvUnpackBitrev ? 1 << 24 : 0) + (banded ? 1 << 25 : 0)
-            + (colBand << 26)
+            + (colBand << 26) + (pipeDual16 ? 1 << 31 : 0)
         let tileDepth = effGatherBK > 0 ? effGatherBK : ((isMx && !mxBK64) ? 32 : 64)
         let key = Key(
             kind: kind, format: effLmode * 32 + effSgN * 4 + (compactGrid ? (gridTiles << 8) : 0),
@@ -3354,6 +3435,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("INLINE_RAW", inlineRaw), ("BK64", mxBK64),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
                         ("COMPACT_GRID", compactGrid), ("COL_BAND", colBand),
+                        ("PIPE_DUAL16", pipeDual16),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -3370,6 +3452,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                         ("UNPACK_BITREV", nvUnpackBitrev), ("NARROW_MUL", nvNarrowMul),
                         ("GATHER_BK", effGatherBK), ("USE_ACT", effUseACT), ("TIGHT", effTight),
                         ("COMPACT_GRID", compactGrid), ("BAND_16", banded), ("COL_BAND", colBand),
+                        ("PIPE_DUAL16", pipeDual16),
                     ],
                     grid: (gx, gy, 1), threadGroup: (effThreads, 1, 1),
                     outputShapes: [[outRows, up ? bank.outputs / 2 : bank.outputs]],
@@ -3707,6 +3790,15 @@ template <ushort BASE, typename ACT>
 __attribute__((always_inline))
 inline void load_a4(thread ACT& aCT, const device bfloat* xk, uint off) {
     const vec<bfloat, 4> v = *reinterpret_cast<const device vec<bfloat, 4>*>(xk + off);
+    aCT[BASE + 0u] = v[0];
+    aCT[BASE + 1u] = v[1];
+    aCT[BASE + 2u] = v[2];
+    aCT[BASE + 3u] = v[3];
+}
+
+template <ushort BASE, typename ACT>
+__attribute__((always_inline))
+inline void store_a4(thread ACT& aCT, vec<bfloat, 4> v) {
     aCT[BASE + 0u] = v[0];
     aCT[BASE + 1u] = v[1];
     aCT[BASE + 2u] = v[2];
@@ -4261,19 +4353,40 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     } else if constexpr (DUAL16) {
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao0, ao1, 0u, 0u);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
-                        op0.run(aCT, wCT, cT0);
-                        if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao2, ao3, 0u, 0u);
+                        if constexpr (PIPE_DUAL16 && M0 == 32) {
+                            const device bfloat* xk0 = x + kt * 64u;
+                            const device bfloat* xk1 = xk0 + 16u;
+                            rnax::load_act_bk16<16>(aCT, xk0, ao0, ao1, 0u, 0u);
+                            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                            const vec<bfloat, 4> a2_0 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk0 + ao2);
+                            const vec<bfloat, 4> a2_1 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk0 + ao3);
+                            op0.run(aCT, wCT, cT0);
+                            rnax::store_a4<0u>(aCT, a2_0); rnax::store_a4<4u>(aCT, a2_1);
+                            const vec<bfloat, 4> n0_0 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk1 + ao0);
+                            const vec<bfloat, 4> n0_1 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk1 + ao1);
                             op0.run(aCT, wCT, cT1_ref);
-                        }
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao0, ao1, 0u, 0u);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
-                        op0.run(aCT, wCT, cT0);
-                        if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao2, ao3, 0u, 0u);
+                            rnax::store_a4<0u>(aCT, n0_0); rnax::store_a4<4u>(aCT, n0_1);
+                            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                            const vec<bfloat, 4> a3_0 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk1 + ao2);
+                            const vec<bfloat, 4> a3_1 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk1 + ao3);
+                            op0.run(aCT, wCT, cT0);
+                            rnax::store_a4<0u>(aCT, a3_0); rnax::store_a4<4u>(aCT, a3_1);
                             op0.run(aCT, wCT, cT1_ref);
+                        } else {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao0, ao1, 0u, 0u);
+                            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01b : s01a, w0_use.x, w0_use.y, 0u, tg_lut, wCT);
+                            op0.run(aCT, wCT, cT0);
+                            if constexpr (M0 == 32) {
+                                rnax::load_act_bk16<16>(aCT, x + kt * 64u + 0u, ao2, ao3, 0u, 0u);
+                                op0.run(aCT, wCT, cT1_ref);
+                            }
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao0, ao1, 0u, 0u);
+                            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s01a : s01b, w0_use.z, w0_use.w, 0u, tg_lut, wCT);
+                            op0.run(aCT, wCT, cT0);
+                            if constexpr (M0 == 32) {
+                                rnax::load_act_bk16<16>(aCT, x + kt * 64u + 16u, ao2, ao3, 0u, 0u);
+                                op0.run(aCT, wCT, cT1_ref);
+                            }
                         }
                     } else {
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 0u,  ao0, ao1, ao2, ao3);
@@ -4303,19 +4416,40 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                         rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 16u, tg_lut, wCT);
                         op0.run(aCT, wCT, cT0);
                     } else if constexpr (DUAL16) {
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao0, ao1, 0u, 0u);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
-                        op0.run(aCT, wCT, cT0);
-                        if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao2, ao3, 0u, 0u);
+                        if constexpr (PIPE_DUAL16 && M0 == 32) {
+                            const device bfloat* xk2 = x + kt * 64u + 32u;
+                            const device bfloat* xk3 = xk2 + 16u;
+                            rnax::load_act_bk16<16>(aCT, xk2, ao0, ao1, 0u, 0u);
+                            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
+                            const vec<bfloat, 4> a2_0 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk2 + ao2);
+                            const vec<bfloat, 4> a2_1 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk2 + ao3);
+                            op0.run(aCT, wCT, cT0);
+                            rnax::store_a4<0u>(aCT, a2_0); rnax::store_a4<4u>(aCT, a2_1);
+                            const vec<bfloat, 4> n0_0 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk3 + ao0);
+                            const vec<bfloat, 4> n0_1 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk3 + ao1);
                             op0.run(aCT, wCT, cT1_ref);
-                        }
-                        rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao0, ao1, 0u, 0u);
-                        rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
-                        op0.run(aCT, wCT, cT0);
-                        if constexpr (M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao2, ao3, 0u, 0u);
+                            rnax::store_a4<0u>(aCT, n0_0); rnax::store_a4<4u>(aCT, n0_1);
+                            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
+                            const vec<bfloat, 4> a3_0 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk3 + ao2);
+                            const vec<bfloat, 4> a3_1 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk3 + ao3);
+                            op0.run(aCT, wCT, cT0);
+                            rnax::store_a4<0u>(aCT, a3_0); rnax::store_a4<4u>(aCT, a3_1);
                             op0.run(aCT, wCT, cT1_ref);
+                        } else {
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao0, ao1, 0u, 0u);
+                            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23b : s23a, w1.x, w1.y, 0u, tg_lut, wCT);
+                            op0.run(aCT, wCT, cT0);
+                            if constexpr (M0 == 32) {
+                                rnax::load_act_bk16<16>(aCT, x + kt * 64u + 32u, ao2, ao3, 0u, 0u);
+                                op0.run(aCT, wCT, cT1_ref);
+                            }
+                            rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao0, ao1, 0u, 0u);
+                            rnax::gather_weights<REGISTER_UNPACK, UNPACK_12OP, NARROW_MUL, UNPACK_BITREV>(hi_1 ? s23a : s23b, w1.z, w1.w, 0u, tg_lut, wCT);
+                            op0.run(aCT, wCT, cT0);
+                            if constexpr (M0 == 32) {
+                                rnax::load_act_bk16<16>(aCT, x + kt * 64u + 48u, ao2, ao3, 0u, 0u);
+                                op0.run(aCT, wCT, cT1_ref);
+                            }
                         }
                     } else {
                         rnax::load_act_bk16<M0>(aCT, x + kt * 64u + 32u, ao0, ao1, ao2, ao3);
@@ -4859,54 +4993,102 @@ auto run_shape = [&](auto tag_m0) __attribute__((always_inline)) {
                     } else {
                         const uint4 w0u = (TIGHT == 0) ? w0 : w0_cur;
                         const uint4 w1u = (TIGHT == 0) ? w1 : w1_cur;
-                        if constexpr (DUAL16) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 32u, ao0, ao1, 0u, 0u);
-                        } else {
-                            rnax::load_act_bk16<M0>(aCT, x + kt * 32u, ao0, ao1, ao2, ao3);
-                        }
-                        const vec<bfloat, 4> l0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w0u.x)) * bsc0;
-                        const vec<bfloat, 4> l1 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w0u.z)) * bsc1;
-                        const vec<bfloat, 4> l2 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w1u.x)) * bsc2;
-                        const vec<bfloat, 4> l3 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w1u.z)) * bsc3;
-                        #pragma clang loop unroll(full)
-                        for (int j = 0; j < 4; ++j) {
-                            wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
-                        }
-                        op0.run(aCT, wCT, cT0);
-                        if constexpr (DUAL16 && M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 32u, ao2, ao3, 0u, 0u);
-                            op0.run(aCT, wCT, cT1_ref);
-                        }
-                        uint4 wh = uint4(w0u.y, w0u.w, w1u.y, w1u.w);
-                        if constexpr (TIGHT >= 1) {
-                            if (r + 1u < 9u) {
-                                const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
-                                w0_cur = chunk_buf[wbn + lane * 2u + 0u];
-                                w1_cur = chunk_buf[wbn + lane * 2u + 1u];
-                            } else if (ch + 1u < N_CHUNKS) {
-                                const ulong nco = ch_off + 584ul;
-                                sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
-                                w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
-                                w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                        if constexpr (DUAL16 && PIPE_DUAL16 && M0 == 32) {
+                            const device bfloat* xk0 = x + kt * 32u;
+                            const device bfloat* xk1 = xk0 + 16u;
+                            rnax::load_act_bk16<16>(aCT, xk0, ao0, ao1, 0u, 0u);
+                            const vec<bfloat, 4> l0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w0u.x)) * bsc0;
+                            const vec<bfloat, 4> l1 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w0u.z)) * bsc1;
+                            const vec<bfloat, 4> l2 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w1u.x)) * bsc2;
+                            const vec<bfloat, 4> l3 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w1u.z)) * bsc3;
+                            #pragma clang loop unroll(full)
+                            for (int j = 0; j < 4; ++j) {
+                                wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
                             }
-                        }
-                        if constexpr (DUAL16) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 32u + 16u, ao0, ao1, 0u, 0u);
-                        } else {
-                            rnax::load_act_bk16<M0>(aCT, x + kt * 32u + 16u, ao0, ao1, ao2, ao3);
-                        }
-                        const vec<bfloat, 4> h0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.x)) * bsc0;
-                        const vec<bfloat, 4> h1 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.y)) * bsc1;
-                        const vec<bfloat, 4> h2 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.z)) * bsc2;
-                        const vec<bfloat, 4> h3 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.w)) * bsc3;
-                        #pragma clang loop unroll(full)
-                        for (int j = 0; j < 4; ++j) {
-                            wCT[j] = h0[j]; wCT[4+j] = h1[j]; wCT[8+j] = h2[j]; wCT[12+j] = h3[j];
-                        }
-                        op0.run(aCT, wCT, cT0);
-                        if constexpr (DUAL16 && M0 == 32) {
-                            rnax::load_act_bk16<16>(aCT, x + kt * 32u + 16u, ao2, ao3, 0u, 0u);
+                            const vec<bfloat, 4> a2_0 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk0 + ao2);
+                            const vec<bfloat, 4> a2_1 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk0 + ao3);
+                            op0.run(aCT, wCT, cT0);
+                            rnax::store_a4<0u>(aCT, a2_0); rnax::store_a4<4u>(aCT, a2_1);
+                            const vec<bfloat, 4> n0_0 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk1 + ao0);
+                            const vec<bfloat, 4> n0_1 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk1 + ao1);
                             op0.run(aCT, wCT, cT1_ref);
+                            uint4 wh = uint4(w0u.y, w0u.w, w1u.y, w1u.w);
+                            if constexpr (TIGHT >= 1) {
+                                if (r + 1u < 9u) {
+                                    const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
+                                    w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                                    w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                                } else if (ch + 1u < N_CHUNKS) {
+                                    const ulong nco = ch_off + 584ul;
+                                    sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
+                                    w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
+                                    w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                                }
+                            }
+                            rnax::store_a4<0u>(aCT, n0_0); rnax::store_a4<4u>(aCT, n0_1);
+                            const vec<bfloat, 4> h0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.x)) * bsc0;
+                            const vec<bfloat, 4> h1 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.y)) * bsc1;
+                            const vec<bfloat, 4> h2 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.z)) * bsc2;
+                            const vec<bfloat, 4> h3 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.w)) * bsc3;
+                            #pragma clang loop unroll(full)
+                            for (int j = 0; j < 4; ++j) {
+                                wCT[j] = h0[j]; wCT[4+j] = h1[j]; wCT[8+j] = h2[j]; wCT[12+j] = h3[j];
+                            }
+                            const vec<bfloat, 4> a3_0 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk1 + ao2);
+                            const vec<bfloat, 4> a3_1 = *reinterpret_cast<const device vec<bfloat, 4>*>(xk1 + ao3);
+                            op0.run(aCT, wCT, cT0);
+                            rnax::store_a4<0u>(aCT, a3_0); rnax::store_a4<4u>(aCT, a3_1);
+                            op0.run(aCT, wCT, cT1_ref);
+                        } else {
+                            if constexpr (DUAL16) {
+                                rnax::load_act_bk16<16>(aCT, x + kt * 32u, ao0, ao1, 0u, 0u);
+                            } else {
+                                rnax::load_act_bk16<M0>(aCT, x + kt * 32u, ao0, ao1, ao2, ao3);
+                            }
+                            const vec<bfloat, 4> l0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w0u.x)) * bsc0;
+                            const vec<bfloat, 4> l1 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w0u.z)) * bsc1;
+                            const vec<bfloat, 4> l2 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w1u.x)) * bsc2;
+                            const vec<bfloat, 4> l3 = rnax::hw_e4m3x4_bf(as_type<uchar4>(w1u.z)) * bsc3;
+                            #pragma clang loop unroll(full)
+                            for (int j = 0; j < 4; ++j) {
+                                wCT[j] = l0[j]; wCT[4+j] = l1[j]; wCT[8+j] = l2[j]; wCT[12+j] = l3[j];
+                            }
+                            op0.run(aCT, wCT, cT0);
+                            if constexpr (DUAL16 && M0 == 32) {
+                                rnax::load_act_bk16<16>(aCT, x + kt * 32u, ao2, ao3, 0u, 0u);
+                                op0.run(aCT, wCT, cT1_ref);
+                            }
+                            uint4 wh = uint4(w0u.y, w0u.w, w1u.y, w1u.w);
+                            if constexpr (TIGHT >= 1) {
+                                if (r + 1u < 9u) {
+                                    const ulong wbn = ch_off + 8ul + ulong(r + 1u) * 64ul;
+                                    w0_cur = chunk_buf[wbn + lane * 2u + 0u];
+                                    w1_cur = chunk_buf[wbn + lane * 2u + 1u];
+                                } else if (ch + 1u < N_CHUNKS) {
+                                    const ulong nco = ch_off + 584ul;
+                                    sc_cur = reinterpret_cast<const device uint*>(chunk_buf + nco)[lane];
+                                    w0_cur = chunk_buf[nco + 8ul + lane * 2u + 0u];
+                                    w1_cur = chunk_buf[nco + 8ul + lane * 2u + 1u];
+                                }
+                            }
+                            if constexpr (DUAL16) {
+                                rnax::load_act_bk16<16>(aCT, x + kt * 32u + 16u, ao0, ao1, 0u, 0u);
+                            } else {
+                                rnax::load_act_bk16<M0>(aCT, x + kt * 32u + 16u, ao0, ao1, ao2, ao3);
+                            }
+                            const vec<bfloat, 4> h0 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.x)) * bsc0;
+                            const vec<bfloat, 4> h1 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.y)) * bsc1;
+                            const vec<bfloat, 4> h2 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.z)) * bsc2;
+                            const vec<bfloat, 4> h3 = rnax::hw_e4m3x4_bf(as_type<uchar4>(wh.w)) * bsc3;
+                            #pragma clang loop unroll(full)
+                            for (int j = 0; j < 4; ++j) {
+                                wCT[j] = h0[j]; wCT[4+j] = h1[j]; wCT[8+j] = h2[j]; wCT[12+j] = h3[j];
+                            }
+                            op0.run(aCT, wCT, cT0);
+                            if constexpr (DUAL16 && M0 == 32) {
+                                rnax::load_act_bk16<16>(aCT, x + kt * 32u + 16u, ao2, ao3, 0u, 0u);
+                                op0.run(aCT, wCT, cT1_ref);
+                            }
                         }
                     }
                 }
