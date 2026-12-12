@@ -3330,7 +3330,7 @@ if constexpr (USE_SIMT) {
         const float dotVal=(myT==0u)?d0:((myT==1u)?d1:((myT==2u)?d2:d3));
         float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
         float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
-        bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u);
+        const bool hs=meta[16u+uint(r)]!=0u;
         uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
         float ai=fma(dotVal*xS,rsc,wb);
         float err=(isfinite(xN)&&rnOk)?fma(xf,rsc,dot(rnf,xq)):INFINITY;
@@ -3353,7 +3353,7 @@ if constexpr (USE_SIMT) {
       if (n32<totalN32 && (!HAS_LIVE_ROWS||r<lr) && (lane&9u)==0u) {
         float4 xq(xMeta[r*8],xMeta[r*8+1],xMeta[r*8+2],xMeta[r*8+3]);
         float xN=xMeta[r*8+4], xS=xMeta[r*8+5], wb=xMeta[r*8+6], xf=xMeta[r*8+7];
-        bool hs=(meta[16u+uint(r)]!=0u)&&(atomic_load_explicit(A32(meta+40u+uint(r)),MOR)==0u); uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
+        const bool hs=meta[16u+uint(r)]!=0u; uint st=meta[24u+uint(r)], mh=meta[8u+uint(r)];
         device ushort* hiR=hi4+size_t(r)*nStride;
         for (uint t=0u;t<4u;++t) { uint ri=row0+wNb+t*8u; if (ri<uint(N)) hiR[ri]=ink2_nax_s1_row(ri,uint(r),acc[t][r],xS,wb,xN,xf,xq,hs,st,mh,rowScale,rn4,meta,rowCand1,bl,bp,uint(RC1_CAP)); }
       }
@@ -3393,7 +3393,7 @@ if constexpr (USE_SIMT) {
     if (mValid) {
       float4 xq(xMeta[myM*8u],xMeta[myM*8u+1u],xMeta[myM*8u+2u],xMeta[myM*8u+3u]);
       float xN=xMeta[myM*8u+4u], xS=xMeta[myM*8u+5u], wb=xMeta[myM*8u+6u], xf=xMeta[myM*8u+7u];
-      bool hs=(meta[16u+myM]!=0u)&&(atomic_load_explicit(A32(meta+40u+myM),MOR)==0u); uint st=meta[24u+myM], mh=meta[8u+myM];
+      const bool hs=meta[16u+myM]!=0u; uint st=meta[24u+myM], mh=meta[8u+myM];
       device ushort* hiR=hi4+size_t(myM)*nStride;
       auto emit4=[&](uint nOff, ushort cOff) {
         uint rB=row0+nOff; ushort hp[4];
