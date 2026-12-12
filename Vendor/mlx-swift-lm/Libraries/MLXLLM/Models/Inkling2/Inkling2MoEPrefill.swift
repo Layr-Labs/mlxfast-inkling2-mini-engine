@@ -2807,7 +2807,8 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
                             k: bank.inputs, experts: bank.experts, topK: mlp.router.topK, seed: seed)
                     }
                 }
-                let caps = constants.activationFactors(mlp.gateSoftcap, mlp.upSoftcap)
+                // Time the same direct softcap epilogue used by NVFP4 prefill.
+                let caps = constants.caps(mlp.gateSoftcap, mlp.upSoftcap)
                 let baseline: GateUpTraversal = regNaxConfig(up: true).gridXY ? .columnsFirst : .tilesFirst
                 let opposite: GateUpTraversal = baseline == .columnsFirst ? .tilesFirst : .columnsFirst
                 let selected = [opposite, .bands16].first { other in
@@ -2835,7 +2836,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
     ) -> Bool {
         func project(_ traversal: GateUpTraversal) -> MLXArray {
             runRegNaxOne(sample.x, tiles: sample.tiles, order: sample.order, bank: bank, pack: pack,
-                topK: 8, pairs: sample.pairs, maxTiles: sample.maximumTiles, up: true, table: true,
+                topK: 8, pairs: sample.pairs, maxTiles: sample.maximumTiles, up: true, table: false,
                 gatherBK: 16, useACT: true, traversalOverride: traversal, caps: caps)
         }
         let original = project(baseline), trial = project(other)
@@ -3270,7 +3271,7 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
         let isMx = bank.format == .mxfp8
         let opt = Inkling2PrefillOpt.moePrefillOpt
         let cfg = regNaxConfig(up: up)
-        let tuned = up && !isMx && gatherBK == 16 && useACT && table
+        let tuned = up && !isMx && gatherBK == 16 && useACT
             && pairs >= 24 * bank.experts && pairs <= 40 * bank.experts
         let dnEnvOverride = GateUpTraversal.fromEnv(
             isMx ? Inkling2PrefillOpt.preDnColBandMX : Inkling2PrefillOpt.preDnColBandNV)
@@ -3398,7 +3399,9 @@ inline void store_swiz(threadgroup T* ws, thread const wunit_t<FMT>* u, uint tid
             bm: bm, adaptMode: adaptMode, maximumTiles: maximumTiles, routerHist: routerHist)
         Inkling2Diagnostics.section?("moe-sort", plan)
 
-        let useTable = useActivationFactors && (Inkling2PrefillOpt.moePrefillOpt & 32) == 0
+        // NVFP4 uses the existing precise ALU path after the BF16 gate/up casts.
+        let useTable = gateUp.format != .nvfp4 && useActivationFactors
+            && (Inkling2PrefillOpt.moePrefillOpt & 32) == 0
             && pairs >= 1024 && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
         let upCaps = useTable ? constants.activationFactors(gateCap, upCap) : constants.caps(gateCap, upCap)
         let upGatherBK = gatherRegBK(for: gateUp)
