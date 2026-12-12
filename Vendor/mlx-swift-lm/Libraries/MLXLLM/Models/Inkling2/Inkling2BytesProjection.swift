@@ -1534,31 +1534,32 @@ const uint tid = thread_index_in_threadgroup;
 const uint gid = thread_position_in_grid.x;
 const uint stride = threads_per_grid.x;
 const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
-threadgroup uint tg_eid[32];
 threadgroup uint tg_uniq[33];
 if (tid < 32u) {
     const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
     const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
-    tg_eid[tid] = my_eid;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    // Intersect one ballot per expert-ID bit. Dead lanes vote but cannot own a match.
+    uint matches = 0xFFFFFFFFu >> (32u - activeLen);
+    const uint idBits = 32u - clz(uint(NUM_EXPERTS - 1));
+    #pragma unroll
+    for (uint bit = 0u; bit < idBits; ++bit) {
+        const bool set = (my_eid & (1u << bit)) != 0u;
+        const uint ones = uint(simd_vote::vote_t(simd_ballot(set)));
+        matches &= set ? ones : ~ones;
+    }
     uint my_key = 0u;
-    if (tid < activeLen) {
-        uint rmask = 0u, best_k = 7u, rbonus = 0u, first_j = 32u, first_r = 3u;
-        for (uint j = 0u; j < activeLen; j++) {
-            if (tg_eid[j] == my_eid) {
-                const uint jr = j >> 3u, jk = j & 7u;
-                rmask |= (1u << jr);
-                if (jk < best_k) best_k = jk;
-                rbonus += (8u - jk);
-                if (first_j == 32u) { first_j = j; first_r = jr; }
-            }
+    if (tid < activeLen && ctz(matches) == tid) {
+        uint rmask = 0u, best_k = 7u, rbonus = 0u;
+        for (uint m = matches; m != 0u; m &= m - 1u) {
+            const uint j = ctz(m), jk = j & 7u;
+            rmask |= 1u << (j >> 3u);
+            best_k = min(best_k, jk);
+            rbonus += 8u - jk;
         }
-        if (first_j == tid) {
-            const uint sup = uint(popcount(rmask));
-            const uint score = (sup << 16u) | ((7u - best_k) << 8u)
-                | (min(rbonus, 31u) << 3u) | (3u - first_r);
-            my_key = (score << 5u) | (31u - tid);
-        }
+        const uint sup = uint(popcount(rmask));
+        const uint score = (sup << 16u) | ((7u - best_k) << 8u)
+            | (min(rbonus, 31u) << 3u) | (3u - (tid >> 3u));
+        my_key = (score << 5u) | (31u - tid);
     }
     uint count = 0u;
     for (uint sel = 0u; sel < uint(N_EXP); sel++) {
