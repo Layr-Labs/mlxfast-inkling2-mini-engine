@@ -1610,14 +1610,21 @@ if (thread_index_in_simdgroup == 0u) {
 """,
         ensureRowContiguous: false)
 
-    /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: SIMD group 0 masks dead rows
-    /// via `predLiveRows`, ranks unique experts by distinct live-row support (router-rank + row-0
-    /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
-    fileprivate static let slcTouchExpertsRankedKernel = MLXFast.metalKernel(
-        name: "inkling2_bytes_slc_touch_experts_ranked",
-        inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
-        outputNames: ["out"],
-        source: """
+    private static func makeSlcTouchExpertsRankedKernel(name: String, publishRanks: Bool)
+        -> MLXFast.MLXFastKernel
+    {
+        let publishSnippet =
+            publishRanks
+            ? """
+            if (threadgroup_position_in_grid.x == 0u && tid < 6u) {
+                out[48u + tid] = tid < count ? tg_uniq[tid] : 0xffffffffu;
+            }
+            """ : ""
+        return MLXFast.metalKernel(
+            name: name,
+            inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
+            outputNames: ["out"],
+            source: """
 (void)orderDep;
 const device uint4* base = (const device uint4*)weights + FIRST_V4;
 const uint tid = thread_index_in_threadgroup;
@@ -1665,6 +1672,7 @@ if (tid < 32u) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 uint acc0 = 0u, acc1 = 0u, acc2 = 0u, acc3 = 0u;
 const uint count = tg_uniq[32];
+\(publishSnippet)
 for (uint e = 0u; e < count; e++) {
     const device uint4* src = base + size_t(tg_uniq[e]) * size_t(EXP_V4);
     uint i = gid;
@@ -1686,6 +1694,59 @@ for (uint e = 0u; e < count; e++) {
 const uint acc = simd_xor((acc0 ^ acc1) ^ (acc2 ^ acc3));
 if (thread_index_in_simdgroup == 0u) {
     out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
+}
+""",
+            ensureRowContiguous: false)
+    }
+
+    /// Support-ranked multi-row MoE expert SLC pre-load touch kernel: SIMD group 0 masks dead rows
+    /// via `predLiveRows`, ranks unique experts by distinct live-row support (router-rank + row-0
+    /// tiebreak), selects top `N_EXP` via `simd_max`, and streams all 256 threads at cache-line stride.
+    fileprivate static let slcTouchExpertsRankedKernel = makeSlcTouchExpertsRankedKernel(
+        name: "inkling2_bytes_slc_touch_experts_ranked", publishRanks: false)
+
+    /// First-wave W3 expert touch kernel that also publishes ranked expert IDs into `out[48...53]`
+    /// so the second wave can stream 36 threadgroups without repeating the ranking work.
+    fileprivate static let slcTouchExpertsRankedPublishKernel = makeSlcTouchExpertsRankedKernel(
+        name: "inkling2_bytes_slc_touch_experts_ranked_publish", publishRanks: true)
+
+    /// Second-wave W3 expert touch kernel consuming `published[48...53]` across 36 threadgroups
+    /// (6 stripes per expert rank, zero barriers, zero threadgroup memory).
+    fileprivate static let slcTouchExpertsPublishedKernel = MLXFast.metalKernel(
+        name: "inkling2_bytes_slc_touch_experts_published_w3",
+        inputNames: ["weights", "published"],
+        outputNames: ["out"],
+        source: """
+const uint tg = threadgroup_position_in_grid.x;
+const uint tid = thread_index_in_threadgroup;
+
+const uint rank = tg / 6u;
+const uint stripe = tg - rank * 6u;
+const uint eid = published[48u + rank];
+
+uint acc = 0u;
+
+if (eid < 128u) {
+    const device uint4* src =
+        (const device uint4*)weights
+        + size_t(eid) * 165888ul
+        + 49152ul;
+
+    const uint i = stripe * 256u + tid;
+
+    const uint4 a = src[(i +    0u) * 8u];
+    const uint4 b = src[(i + 1536u) * 8u];
+    const uint4 c = src[(i + 3072u) * 8u];
+    const uint4 d = src[(i + 4608u) * 8u];
+
+    const uint4 v = (a ^ b) ^ (c ^ d);
+    acc = (v.x ^ v.y) ^ (v.z ^ v.w);
+}
+
+const uint checksum = simd_xor(acc);
+
+if (thread_index_in_simdgroup == 0u) {
+    out[tg * 8u + simdgroup_index_in_threadgroup] = checksum;
 }
 """,
         ensureRowContiguous: false)
@@ -2753,6 +2814,83 @@ public enum Inkling2BytesProjection {
                 outputShapes: [[tgs * 8]], outputDTypes: [.uint32])
         }
         return launch([weights, predIds, predLiveRows, orderDep])[0]
+    }
+
+    static let reuseExpertTouchRanks: Bool = {
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_REUSE_TOUCH_RANKS"] != "0"
+    }()
+
+    struct PublishedExpertTouch {
+        let dependency: MLXArray
+    }
+
+    /// Wave 1 W3 NVFP4 touch that publishes ranked expert IDs into `[48...53]` for wave 2 reuse.
+    static func publishExpertTouchW3(
+        _ weights: MLXArray,
+        predIds: MLXArray,
+        predLiveRows: MLXArray,
+        orderDep: MLXArray
+    ) -> PublishedExpertTouch? {
+        guard reuseExpertTouchRanks,
+              expertTouchWaves == 2,
+              slcMoeExp == 6,
+              weights.dtype == .uint32,
+              weights.nbytes == 128 * 2304 * 1152,
+              predIds.dtype == .uint32,
+              predIds.size == 24,
+              predLiveRows.dtype == .int32,
+              predLiveRows.size == 1
+        else { return nil }
+
+        let key = LaunchKey(
+            kind: 23,
+            k: 6144,
+            rows: 6,
+            total: 165888,
+            base: 6,
+            sk: 128,
+            sizesHash: dtypeCode(weights.dtype),
+            sourcesHash: dtypeCode(orderDep.dtype),
+            flags: 8 | (24 << 5))
+        let launch = launches.launch(key) {
+            Inkling2BytesRows.slcTouchExpertsRankedPublishKernel.prepare(
+                template: [
+                    ("FIRST_V4", 0), ("N_EXP", 6), ("NUM_EXPERTS", 128), ("EXP_V4", 165888),
+                    ("STEPS_PER_EXP", 6144), ("STRIDE", 8), ("PRED_LEN", 24),
+                ],
+                grid: (1536, 1, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[54]],
+                outputDTypes: [.uint32])
+        }
+        let result = launch([weights, predIds, predLiveRows, orderDep])[0]
+        return PublishedExpertTouch(dependency: result)
+    }
+
+    /// Wave 2 W3 NVFP4 touch consuming wave 1's published expert IDs across 36 threadgroups.
+    static func consumeExpertTouchW3(
+        _ weights: MLXArray,
+        published: PublishedExpertTouch
+    ) -> MLXArray {
+        let key = LaunchKey(
+            kind: 24,
+            k: 6144,
+            rows: 36,
+            total: 165888,
+            base: 6,
+            sk: 128,
+            sizesHash: dtypeCode(weights.dtype),
+            sourcesHash: dtypeCode(.uint32),
+            flags: 8 | (768 << 12))
+        let launch = launches.launch(key) {
+            Inkling2BytesRows.slcTouchExpertsPublishedKernel.prepare(
+                template: [],
+                grid: (9216, 1, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [[288]],
+                outputDTypes: [.uint32])
+        }
+        return launch([weights, published.dependency])[0]
     }
 
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`

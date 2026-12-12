@@ -345,8 +345,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                 var toEval = [fs.seedToken, fs.position, fs.markovFeat] + fs.metas
                                 if let bi = fs.blockInit { toEval.append(contentsOf: [bi.h, bi.residual]) }
                                 eval(toEval)
-                                if CBv2PrewarmAll.enabled, kWarm == 2 {
-                                    // Speculated rounds pass the sibling flag directly (HAS_SIB variant).
+                                if CBv2PrewarmAll.enabled, kWarm == 2
+                                    || (kWarm == 3 && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREWARM_D3"] != "0") {
+                                    // Speculated rounds pass the sibling flag directly (HAS_SIB variant), also at depth 3.
                                     let fsS = model.fusedSpecPreambleAndContextKV(
                                         targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
                                         drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
@@ -356,7 +357,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                     var e2 = [fsS.seedToken, fsS.position, fsS.markovFeat] + fsS.metas
                                     if let bi = fsS.blockInit { e2.append(contentsOf: [bi.h, bi.residual]) }
                                     eval(e2)
-                                    if Self.earlyContextEnabled {
+                                    if Self.earlyContextEnabled, kWarm == 2 {
                                         let x = MLXArray.zeros([3, c.featureWidth], dtype: .bfloat16)
                                         if let kv = model.earlyContextProjection(x, k: 2) {
                                             for sibling in [nil, MLXArray([Int32(0)])] {

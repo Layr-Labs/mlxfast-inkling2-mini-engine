@@ -3390,3 +3390,64 @@ extension Inkling2PagedAttentionMetal {
         return b
     }
 }
+
+// MARK: - Dense r8 prefill grid order and early value load (`DARKBLOOM_INKLING2_PREFILL_ATTN_GRID`)
+
+extension Inkling2PagedAttentionMetal {
+    /// `prefillSource` with the grid bits: 1 orders threadgroups (query tile, block, kv head), 2 loads the
+    /// tile's first value fragments before the last Q K^T MMA. Same bits; nil if an anchor is missing.
+    static func prefillGridSource(_ body: String, bits: Int) -> String? {
+        func once(_ s: String?, _ old: String, _ new: String) -> String? {
+            guard let s, let r = s.range(of: old) else { return nil }
+            return s.replacingCharacters(in: r, with: new)
+        }
+        var b: String? = body
+        if bits & 1 != 0 {
+            b = once(b, "const uint tg_tile = (NS == 1) ? (tg / blk_div) : tg;", "")
+            b = once(b, "const int blk_idx = (NS == 1) ? int(tg - tg_tile * blk_div) : int(sg);", "")
+            b = once(b, "const uint qt_idx = tg_tile / uint(KVH);", prefillGridMapping)
+            b = once(b, "const int kvh = int(tg_tile - qt_idx * uint(KVH));", "")
+        }
+        if bits & 2 != 0 {
+            b = once(b, "vec<float, 8> s0 = 0.0f, s1 = 0.0f;",
+                "vec<float, 8> s0 = 0.0f, s1 = 0.0f;\n vec<T, 8> pva0, pvb0, pva1, pvb1;")
+            let m0 = "na::mma<float, T, T, true>(s0, s1, qc0, ka0, kb0);"
+            let m1 = "na::mma<float, T, T, true>(s0, s1, qc1, ka1, kb1);"
+            let tail = try! NSRegularExpression(
+                pattern: #"load_qk\(NF - 1, qc1, ka1, kb1\);\s*"# + NSRegularExpression.escapedPattern(for: m0)
+                    + #"\s*"# + NSRegularExpression.escapedPattern(for: m1))
+            guard var s = b, let mt = tail.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+                let r = Range(mt.range, in: s)
+            else { return nil }
+            s.replaceSubrange(r, with: "load_qk(NF - 1, qc1, ka1, kb1);\n" + m0 + "\n" + prefillValueEarly + m1)
+            b = once(s, "load_v(v0_a, v1_a, 0, va0, vb0);", "va0 = pva0; vb0 = pvb0;")
+        }
+        return b
+    }
+
+    /// Threadgroup -> (query tile, block, kv head), kv head innermost.
+    private static let prefillGridMapping = """
+        const uint m_run = blk_div * uint(KVH) * 1u;
+        const uint m_g = tg / m_run, m_r = tg - m_g * m_run;
+        const uint m_per = uint(KVH) * 1u;
+        const int blk_idx = int(m_r / m_per);
+        const uint m_r2 = m_r % m_per;
+        const uint qt_idx = m_g * 1u + m_r2 / uint(KVH);
+        const int kvh = int(m_r2 % uint(KVH));
+        """
+
+    /// The tile's first value fragments (`load_v(v0_a, v1_a, 0, ...)`) from the dense value rows.
+    private static let prefillValueEarly = """
+        {
+            const device T* e_v0 = vn + (size_t)(k0 - qstart) * dense_stride + (size_t)fc.y * kstr + fc.x;
+            auto e_load = [&](const device T* r0, thread vec<T, 8>& va, thread vec<T, 8>& vb) {
+                const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(r0);
+                const vec<T, 4> y0 = *reinterpret_cast<const device vec<T, 4>*>(r0 + 16);
+                const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(r0 + s8);
+                const vec<T, 4> y1 = *reinterpret_cast<const device vec<T, 4>*>(r0 + s8 + 16);
+                _Pragma("clang loop unroll(full)")
+                for (int e = 0; e < 4; e++) { va[e] = x0[e]; va[4 + e] = x1[e]; vb[e] = y0[e]; vb[4 + e] = y1[e]; }
+            };
+            e_load(e_v0, pva0, pvb0);
+        """ + "\n    \n}\n"
+}

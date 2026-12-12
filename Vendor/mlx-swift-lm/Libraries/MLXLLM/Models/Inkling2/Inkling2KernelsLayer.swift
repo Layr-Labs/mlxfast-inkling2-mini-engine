@@ -4616,7 +4616,27 @@ extension Inkling2Kernels {
             if let mlpGate, let msg {
                 // Depends aliases the original input. The next kernel binds only
                 // that buffer. The touch and the mix both read the residual.
-                let early = waves > 1 ? touch(residual, 0, 768) : nil
+                let published: Inkling2BytesProjection.PublishedExpertTouch?
+                if waves == 2,
+                    b == 1,
+                    rows == 3,
+                    dtype == .bfloat16,
+                    h == 2304,
+                    topK == 8,
+                    canPackPlan,
+                    prep.gateUp.format == .nvfp4,
+                    prep.gateUp.experts == 128,
+                    let prediction
+                {
+                    published = Inkling2BytesProjection.publishExpertTouchW3(
+                        moeTouchW,
+                        predIds: prediction.ids,
+                        predLiveRows: prediction.liveRows,
+                        orderDep: residual)
+                } else {
+                    published = nil
+                }
+                let early = published?.dependency ?? (waves > 1 ? touch(residual, 0, 768) : nil)
                 let mixInput = early.map { depends(input: residual, dependencies: [$0]) } ?? residual
                 let postDown = rowMixDown(
                     partial: mixInput, convolved: nil, blocks: mlpBlocks, queries: prep.mlpQueryFP32, norms: prep.mlpNorms,
@@ -4631,7 +4651,10 @@ extension Inkling2Kernels {
                 let gateInput = middle.map { depends(input: hg, dependencies: [$0]) } ?? hg
                 // The last span retains the existing direct dependency into gate/up.
                 // Its predecessor has already crossed a mix or gate buffer barrier.
-                if let early {
+                if let published {
+                    moeSlcDep = Inkling2BytesProjection.consumeExpertTouchW3(
+                        moeTouchW, published: published)
+                } else if let early {
                     moeSlcDep = touch(middle ?? early, middle == nil ? 768 : 1152, 768)
                 }
                 if rows >= 2, let fr = messageGatesFlatScaleAndRouter(
