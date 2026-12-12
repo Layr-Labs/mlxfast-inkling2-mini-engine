@@ -22,7 +22,18 @@ final class PagedKVGroup {
         return fixedV!
     }
     private(set) var segmentLayout: PagedKVSegmentLayout?
-    private(set) var segments: [Int: PagedKVSegment] = [:]
+    private(set) var segments: [Int: PagedKVSegment] = [:] {
+        didSet {
+            if segments.count == 1, let first = segments.first {
+                singleSegmentCache = (first.key, [first.value.storage])
+            } else {
+                singleSegmentCache = nil
+            }
+        }
+    }
+    /// Single-segment storage fast path for model-owned attention calls.
+    /// Automatically updated/cleared with `segments` so it never extends buffer lifetime.
+    private(set) var singleSegmentCache: (id: Int, storages: [MLXArray])?
     /// Evaluated free backings parked by `trimSegments`, by usable page count.
     /// Outside the committed set: no grant, floor or ledger coverage.
     private var retainedSegments: [Int: [PagedKVSegment]] = [:]

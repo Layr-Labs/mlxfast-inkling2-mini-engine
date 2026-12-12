@@ -47,6 +47,13 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
     }
 
     private func asKVCaches(_ caches: [CBv2AttendingLayerCache]) -> [KVCache] {
+        if CBv2LayerCacheBank.fastActiveBankEnabled,
+            let bank = CBv2LayerCacheBank.active?.bank,
+            let kvs = bank.kvCaches,
+            bank.matchesAttending(caches)
+        {
+            return kvs
+        }
         var result: [KVCache] = []
         result.reserveCapacity(caches.count)
         for cache in caches {

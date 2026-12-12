@@ -102,8 +102,17 @@ enum Inkling2EarlySubmit {
     private static func env(_ k: String) -> Int? {
         ProcessInfo.processInfo.environment[k].flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
     }
-    private static let d74Enabled =
+    static let d74Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
+    private static let explicitStrideOverride = env("DARKBLOOM_INKLING2_LAYER_SUBMIT") != nil
+    private static let explicitFirstOverride = env("DARKBLOOM_INKLING2_LAYER_SUBMIT_FIRST") != nil
+    /// Progressive geometric verify flush (`DARKBLOOM_INKLING2_PROGRESSIVE_FLUSH=0` restores uniform
+    /// stride-6 flushing): flushes at visits `2, 8, 20` + final (`2/6/12/28` chunks, 4 CBs vs 9).
+    static let progressiveFlushEnabled: Bool = {
+        guard d74Enabled, !explicitStrideOverride, !explicitFirstOverride else { return false }
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROGRESSIVE_FLUSH"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     static let verifyStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT") ?? (d74Enabled ? 6 : 4))
     static let prefillStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_PREFILL") ?? verifyStride)
     static let serialStride = max(0, env("DARKBLOOM_INKLING2_LAYER_SUBMIT_SERIAL") ?? 0)
@@ -124,7 +133,28 @@ enum Inkling2EarlySubmit {
 }
 
 final class Inkling2EngineStepState: Inkling2StepState {
-    struct PackedConvSlot { let conv, key, value, postAttention, postMLP: MLXArray }
+    /// `DARKBLOOM_INKLING2_LAZY_CONV_SPLIT=0` restores eager `split(conv, axis: -1)` per visit.
+    private static let lazyConvSplitEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LAZY_CONV_SPLIT"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    struct PackedConvSlot {
+        let conv, postAttention, postMLP: MLXArray
+        private let cachedKey, cachedValue: MLXArray?
+        var key: MLXArray { cachedKey ?? split(conv, axis: -1).0 }
+        var value: MLXArray { cachedValue ?? split(conv, axis: -1).1 }
+        init(
+            conv: MLXArray, key: MLXArray? = nil, value: MLXArray? = nil,
+            postAttention: MLXArray, postMLP: MLXArray
+        ) {
+            self.conv = conv
+            self.cachedKey = key
+            self.cachedValue = value
+            self.postAttention = postAttention
+            self.postMLP = postMLP
+        }
+    }
     let positions: MLXArray
     let hasCustomPositionIds: Bool
     let caches: [any CBv2AttendingLayerCache]
@@ -135,6 +165,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
     let dtype: DType
     let capturesPositions: Bool
     let isLongPrefill: Bool
+    private let usesProgressiveFlush: Bool
+    private var earlyFlushCallCount = 0
     private let kvCaches: [any KVCache]
     private let pagedCaches: [PagedLayerCache]?
     private var gatheredCaches: [(any CBv2Qwen4GatheredCache)?]?
@@ -162,12 +194,18 @@ final class Inkling2EngineStepState: Inkling2StepState {
         self.configuration = configuration; self.caches = caches; self.recurrentState = recurrentState
         self.core = core; self.dtype = dtype; self.capturesPositions = capturesPositions
         self.isLongPrefill = !Inkling2RowExact.active && length > 16
+        self.usesProgressiveFlush =
+            Inkling2EarlySubmit.progressiveFlushEnabled
+            && Inkling2EarlySubmit.strideOverride == nil
+            && !self.isLongPrefill
+            && Inkling2RowExact.active
+            && length >= 2
         self.kvCaches = kvCaches
         self.pagedCaches = pagedCaches
         self.gatheredCaches = pagedCaches != nil ? nil : caches.map { $0 as? any CBv2Qwen4GatheredCache }
         self.gatheredSlots = Array(repeating: nil, count: caches.count)
         stagedRoots.reserveCapacity(caches.count * 2 * recurrentState.count)
-        pendingFlushSlots.reserveCapacity(16)
+        pendingFlushSlots.reserveCapacity(32)
         seenFlushIDs.reserveCapacity(16)
         if let firstPaged = pagedCaches?.first, let off = firstPaged.singleRowAbsoluteOffset {
             rowOffsets = [off]
@@ -230,8 +268,14 @@ final class Inkling2EngineStepState: Inkling2StepState {
             let p = Inkling2Kernels.gatherRowStates(conv: cr, ssm: sr)
             conv = p?[0] ?? concatenated(cr, axis: 0); ssm = p?[1] ?? concatenated(sr, axis: 0)
         }
-        let (ks, vs) = split(conv, axis: -1), (pas, pms) = split(ssm, axis: -1)
-        let res = PackedConvSlot(conv: conv, key: ks, value: vs, postAttention: pas, postMLP: pms)
+        let (pas, pms) = split(ssm, axis: -1)
+        let res: PackedConvSlot
+        if Self.lazyConvSplitEnabled {
+            res = PackedConvSlot(conv: conv, postAttention: pas, postMLP: pms)
+        } else {
+            let (ks, vs) = split(conv, axis: -1)
+            res = PackedConvSlot(conv: conv, key: ks, value: vs, postAttention: pas, postMLP: pms)
+        }
         gatheredSlots[slot] = res
         return res
     }
@@ -247,7 +291,9 @@ final class Inkling2EngineStepState: Inkling2StepState {
     }
 
     func stagePackedConvStates(slot: Int, conv: MLXArray, ssm: MLXArray, length: Int) {
-        precondition(outputs[slot] == nil, "Inkling2 CBv2: slot \(slot) mixes packed and per-kind stages")
+        if !outputs.isEmpty {
+            precondition(outputs[slot] == nil, "Inkling2 CBv2: slot \(slot) mixes packed and per-kind stages")
+        }
         do {
             let single = recurrentState.count == 1
             for (row, ev) in recurrentState.enumerated() {
@@ -374,6 +420,15 @@ final class Inkling2EngineStepState: Inkling2StepState {
     }
 
     func flushEarly(hidden: MLXArray) {
+        if usesProgressiveFlush {
+            earlyFlushCallCount += 1
+            // Calls arrive at visits 2, 8, 14, 20, 26, 32, 38, 44.
+            // Flush on calls 1 (visit 2), 2 (visit 8), and 4 (visit 20), letting the step's
+            // final `asyncEval` submit visits 20..<48 + head + acceptancePacket in one CB.
+            guard earlyFlushCallCount == 1 || earlyFlushCallCount == 2 || earlyFlushCallCount == 4 else {
+                return
+            }
+        }
         guard !hasPendingWriteFault() else { return }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         guard !hasPendingWriteFault() else { return }
@@ -445,6 +500,12 @@ extension Inkling2Model {
 
     func resolveCaches(_ cache: [KVCache]?) -> ([any CBv2AttendingLayerCache], [any KVCache], [PagedLayerCache]?) {
         let kvs = cache ?? []
+        if CBv2LayerCacheBank.fastActiveBankEnabled,
+            let bank = CBv2LayerCacheBank.active?.bank,
+            bank.matchesKVCachesBuffer(kvs)
+        {
+            return (bank.attendingCaches, kvs, bank.pagedCaches)
+        }
         var att: [any CBv2AttendingLayerCache] = []; att.reserveCapacity(kvs.count)
         var paged: [PagedLayerCache]? = kvs.isEmpty ? nil : []; paged?.reserveCapacity(kvs.count)
         for item in kvs {
@@ -700,8 +761,9 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
     static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
     static let mtpCommandBufferOperations: Int? = {
-        let d74 = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
+        let d74 = Inkling2EarlySubmit.d74Enabled
         guard let raw = ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey], let v = Int(raw) else {
+            if d74 && Inkling2EarlySubmit.progressiveFlushEnabled { return 600 }
             return d74 ? 200 : 80
         }
         return v > 0 ? v : nil

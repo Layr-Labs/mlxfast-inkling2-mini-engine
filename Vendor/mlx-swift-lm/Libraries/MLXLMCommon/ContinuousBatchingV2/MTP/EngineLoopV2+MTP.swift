@@ -127,8 +127,14 @@ extension EngineLoopV2 {
             // their rings. The settled assistant is attached after its real
             // observation fence; this boundary never snapshots speculative state.
             let historicalRoots = try prepareHistoricalCheckpoints(step)
-            var evaluationTargets =
-                graph.asyncEvalTargets + historicalRoots + (pagedMTPWork?.evaluationTargets ?? [])
+            let pagedTargets = pagedMTPWork?.evaluationTargets ?? []
+            var evaluationTargets = graph.asyncEvalTargets
+            if !historicalRoots.isEmpty {
+                evaluationTargets.append(contentsOf: historicalRoots)
+            }
+            if !pagedTargets.isEmpty {
+                evaluationTargets.append(contentsOf: pagedTargets)
+            }
             retainNativeWork(
                 evaluationTargets,
                 owners: [step]

@@ -54,7 +54,8 @@ extension EngineLoopV2 {
     /// A window position whose target logits hold NaN or infinity scores
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
-        columns: [MLXArray], draftBlock: MLXArray? = nil, rows: [CBv2MTPRowWork],
+        columns: [MLXArray], draftBlock: MLXArray? = nil, hostWindowTokens: [Int32]? = nil,
+        rows: [CBv2MTPRowWork],
         driver mtp: CBv2MTPRoundDriver
     ) throws -> (
         scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
@@ -405,7 +406,11 @@ extension EngineLoopV2 {
                 }
             }
             let tokens: MLXArray
-            if let db = draftBlock, cbv2MTPJoinTokensEnabled,
+            if let hostTokens = hostWindowTokens, cbv2MTPJoinTokensEnabled,
+                hostTokens.count == verifyWidth, columns[0].dim(0) == 1
+            {
+                tokens = MLXArray(hostTokens, [1, hostTokens.count])
+            } else if let db = draftBlock, cbv2MTPJoinTokensEnabled,
                 columns[0].ndim == 2, columns[0].dim(0) == 1, columns[0].dim(1) == 1,
                 columns[0].dtype == .int32, db.ndim == 2, db.dim(0) == 1, db.dtype == .int32
             {
@@ -473,15 +478,21 @@ extension EngineLoopV2 {
                 } else {
                     verifyDrafts = nil
                 }
+                let activeBankRef: CBv2LayerCacheBank.ActiveRef? =
+                    CBv2LayerCacheBank.fastActiveBankEnabled
+                    ? (cacheProvider as? CBv2LayerCacheBank).map { .init($0) }
+                    : nil
                 output = try withQwen4PositionScope(
                     ids: rows.map(\.rec.id), positionIds: positionIds
                 ) {
-                    try CBv2MTPVerificationDraftTokens.$current.withValue(verifyDrafts) {
-                        try CBv2CertifiedTokenRequest.$current.withValue(certified) {
-                            try checkedModelForward(phase: .mtpVerification) {
-                                recurrentModel.forwardWithHiddenCaptured(
-                                    tokens: tokens, caches: caches, recurrentState: evaluations,
-                                    positionIds: positionIds)
+                    try CBv2LayerCacheBank.$active.withValue(activeBankRef) {
+                        try CBv2MTPVerificationDraftTokens.$current.withValue(verifyDrafts) {
+                            try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                                try checkedModelForward(phase: .mtpVerification) {
+                                    recurrentModel.forwardWithHiddenCaptured(
+                                        tokens: tokens, caches: caches, recurrentState: evaluations,
+                                        positionIds: positionIds)
+                                }
                             }
                         }
                     }
@@ -577,9 +588,13 @@ extension EngineLoopV2 {
             scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
             deferredNonFinite = nil
         }
+        var combinedInnerState = eagerCacheInnerState(caches)
+        if !capturedInnerState.isEmpty {
+            combinedInnerState.append(contentsOf: capturedInnerState)
+        }
         return (
             scores, deferredNonFinite, accept, hidden, constraintLogits, shortlist, policyTopTwo,
-            eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
+            combinedInnerState, diagnostics, recurrent,
             logprobs
         )
     }

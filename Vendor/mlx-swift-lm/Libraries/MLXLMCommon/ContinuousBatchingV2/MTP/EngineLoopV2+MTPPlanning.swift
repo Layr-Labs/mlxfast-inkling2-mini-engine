@@ -253,15 +253,21 @@ extension EngineLoopV2 {
                 1 + extK <= scheduler.config.maxBatchedTokensPerStep,
                 capacity?.hasHeadroom(
                     additionalTokens: rec.capacityTokensForChunk(
-                        start: rec.numComputedTokens, count: 1 + extK)) ?? true,
+                        start: rec.numComputedTokens, count: 1 + extK)) ?? true
+            {
                 let proposal = Self.mtpPromptLookup(
                     rec.tokens, carry: carry.token, minK: depth, maxK: extK,
                     requestID: rec.id.raw)
-            {
-                mtp.storePlannedLookup(
-                    id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
-                    proposal: proposal)
-                return .round(k: proposal.count)
+                if let proposal {
+                    mtp.storePlannedLookup(
+                        id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
+                        minK: depth, proposal: proposal)
+                    return .round(k: proposal.count)
+                } else if Self.mtpCacheLookupMissEnabled {
+                    mtp.storePlannedLookup(
+                        id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
+                        minK: depth, proposal: nil)
+                }
             }
             return .round(k: depth)
         case .stale:
@@ -525,9 +531,76 @@ extension EngineLoopV2 {
         let rows = mtpPlanDecodeRows()
         if rows.count == 1 {
             let rec = rows[0]
-            let eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
-            mtpPlanSingleStorageEligible = (rec.id, eligible)
-        } else if rows.count > 1 {
+            let state = kvStates[rec.id]
+            let storageEligible: Bool
+            if let state {
+                if Self.mtpCacheLookupMissEnabled,
+                    let firstRow = state.first(where: { $0 != nil }) ?? nil,
+                    let firstPaged = firstRow as? PagedSequenceKV,
+                    !firstPaged.isReleased
+                {
+                    if let cached = mtp.cachedSinglePagedStorageEligible,
+                        cached.id == rec.id, cached.serial == firstPaged.serial,
+                        cached.count == state.count
+                    {
+                        storageEligible = cached.eligible
+                    } else {
+                        let computed = Self.mtpStorageEligible(state)
+                        mtp.cachedSinglePagedStorageEligible = (
+                            rec.id, firstPaged.serial, state.count, computed
+                        )
+                        storageEligible = computed
+                    }
+                } else {
+                    storageEligible = Self.mtpStorageEligible(state)
+                }
+            } else {
+                storageEligible = false
+            }
+            mtpPlanSingleStorageEligible = (rec.id, storageEligible)
+            let historyEligible = mtpHistoryEligible(rec)
+            let basicEligible =
+                historyEligible
+                && (rec.request.tokenConstraint == nil || grammarMTPEnabled
+                    || mtpFreeSpan(rec) != nil)
+            let filteredOut =
+                mtp.requiresTargetOnlyMedia(rec.request)
+                || (mtp.supportsRequestScopedMediaFallback
+                    && rec.request.sampling.topLogprobs != 0 && !mtpLogprobRowEligible(rec))
+                || (mtp.ineligibleRowsDecodeBesideSpeculation && !basicEligible)
+            let batchRowCount = filteredOut ? ((basicEligible && storageEligible) ? 1 : 0) : 1
+            let withinBatchGate = batchRowCount <= mtp.config.maxSpeculativeBatch
+            let canSpeculate = withinBatchGate && basicEligible && storageEligible
+            CBv2StepProfiler.time("v2.plan.mtp.begin") {
+                mtp.beginPlan(
+                    plannedDecodeRows: 1, canSpeculate: canSpeculate,
+                    rowIDs: [rec.id])
+            }
+            let eligibleRows: [CBv2ScheduledRequest] = (basicEligible && storageEligible) ? rows : []
+            _ = mtpClampedPlanDecision(
+                mtp.planDecision, rows: rows, eligibleRows: eligibleRows, driver: mtp
+            ) { depth, reason in
+                mtp.clampPlanDepth(to: depth, reason: reason)
+            }
+            if mtp.planDepth > 0, !eligibleRows.isEmpty, !mtp.hasValidCarry(for: rec) {
+                mtp.forceSynchronizedSeed()
+                mtp.recordControllerFallback("synchronized_seed")
+            }
+            if basicEligible, state != nil, !storageEligible {
+                mtp.recordSkip("kv_unsupported")
+            }
+            let keepsHistory = mtp.tracksPersistentHistory && historyEligible
+            if (!basicEligible && !keepsHistory) || !storageEligible
+                || (mtp.planDepth == 0 && !mtp.tracksPersistentHistory)
+            {
+                mtp.invalidateCarry(rec.id)
+            }
+            if !withinBatchGate && batchRowCount > 0 {
+                mtp.recordSkip("batch_gate")
+            }
+            return
+        }
+        if rows.count > 1 {
             for rec in rows {
                 mtpPlanStorageEligibleByID[rec.id] =
                     kvStates[rec.id].map(Self.mtpStorageEligible) ?? false

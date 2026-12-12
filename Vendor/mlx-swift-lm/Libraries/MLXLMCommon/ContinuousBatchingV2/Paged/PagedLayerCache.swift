@@ -2317,6 +2317,13 @@ extension PagedLayerCache {
             materializeKV: materializeKV, kernel: kernel)
     }
 
+    /// `DARKBLOOM_PAGED_FAST_MODEL_KERNEL=0` disables single-row allocation/lookup fast paths
+    /// in `attendWithModelKernelCore` (default on).
+    private static let fastModelKernelEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_PAGED_FAST_MODEL_KERNEL"]?.lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
     private func attendWithModelKernelCore(
         l: Int, fusedWriteTokens: Int,
         bucketing: CBv2ModelAttentionBucketing? = nil,
@@ -2338,21 +2345,40 @@ extension PagedLayerCache {
         let pageSize = pool.config.pageSize
         let window = rows[0].windowSize
         let singleRow = rows.count == 1
-        let starts = singleRow ? [rows[0].absoluteOffset] : rows.map(\.absoluteOffset)
-        let fused =
-            l <= fusedWriteTokens
-            && rows.allSatisfy { row in
-                row.absoluteOffset >= row.frozenHighWater
-                    && (row.windowSize.map {
-                        let ringTokens = (row.ringPages ?? 0) * pageSize
-                        return l + $0 - 1 <= ringTokens || row.absoluteOffset + l <= ringTokens
-                    } ?? true)
+        let fastSingle = Self.fastModelKernelEnabled && singleRow
+        let start0 = singleRow ? rows[0].absoluteOffset : 0
+        let multiStarts: [Int] = singleRow ? [] : rows.map(\.absoluteOffset)
+        @inline(__always)
+        func allStarts() -> [Int] { singleRow ? [start0] : multiStarts }
+        let fused: Bool
+        if fastSingle {
+            let row = rows[0]
+            if l <= fusedWriteTokens && start0 >= row.frozenHighWater {
+                if let w = window {
+                    let ringTokens = (row.ringPages ?? 0) * pageSize
+                    fused = l + w - 1 <= ringTokens || start0 + l <= ringTokens
+                } else {
+                    fused = true
+                }
+            } else {
+                fused = false
             }
+        } else {
+            fused =
+                l <= fusedWriteTokens
+                && rows.allSatisfy { row in
+                    row.absoluteOffset >= row.frozenHighWater
+                        && (row.windowSize.map {
+                            let ringTokens = (row.ringPages ?? 0) * pageSize
+                            return l + $0 - 1 <= ringTokens || row.absoluteOffset + l <= ringTokens
+                        } ?? true)
+                }
+        }
         var targets: [(page: Int32, slot: Int)] = []
         if fused {
             if singleRow {
                 let row = rows[0]
-                let start = starts[0]
+                let start = start0
                 guard row.prepareFusedDecodeWrites(count: l), !pool.writeValidation.isFaulted else {
                     return nil
                 }
@@ -2372,7 +2398,7 @@ extension PagedLayerCache {
             } else {
                 targets.reserveCapacity(rows.count * l)
                 for (index, row) in rows.enumerated() {
-                    let start = starts[index]
+                    let start = multiStarts[index]
                     for i in 0 ..< l {
                         let target = row.prepareDecodeWrite()
                         guard !pool.writeValidation.isFaulted else { return nil }
@@ -2394,8 +2420,8 @@ extension PagedLayerCache {
         }
         let descriptors: [CBv2ModelAttentionPages.Row] =
             singleRow
-            ? [.init(queryStart: starts[0], base: rows[0].baseOffset, tableLength: max(1, rows[0].decodeTableLength))]
-            : zip(rows, starts).map { .init(queryStart: $1, base: $0.baseOffset, tableLength: max(1, $0.decodeTableLength)) }
+            ? [.init(queryStart: start0, base: rows[0].baseOffset, tableLength: max(1, rows[0].decodeTableLength))]
+            : zip(rows, multiStarts).map { .init(queryStart: $1, base: $0.baseOffset, tableLength: max(1, $0.decodeTableLength)) }
 
         var gatheredWrite = false
         let pages: CBv2ModelAttentionPages
@@ -2491,10 +2517,17 @@ extension PagedLayerCache {
                     tableCount: singleRow ? rows[0].table.count : 0)
                 modelAttentionSegmentTables = segmentTables
             }
-            let storages: [MLXArray] =
-                segmentTables.order.count == 1
-                ? (group.segments[segmentTables.order[0]].map { [$0.storage] } ?? [])
-                : segmentTables.order.compactMap { group.segments[$0]?.storage }
+            let storages: [MLXArray]
+            if Self.fastModelKernelEnabled, segmentTables.order.count == 1,
+                let cached = group.singleSegmentCache, cached.id == segmentTables.order[0]
+            {
+                storages = cached.storages
+            } else {
+                storages =
+                    segmentTables.order.count == 1
+                    ? (group.segments[segmentTables.order[0]].map { [$0.storage] } ?? [])
+                    : segmentTables.order.compactMap { group.segments[$0]?.storage }
+            }
             if let tables = segmentTables.tables, storages.count == segmentTables.order.count {
                 pages = CBv2ModelAttentionPages(
                     storage: .segments(storages), tables: tables, rows: descriptors,
@@ -2503,7 +2536,7 @@ extension PagedLayerCache {
             } else if let bucketing, l <= bucketing.maximumQueries,
                 segmentTables.order.count > Self.modelAttentionMaximumBindings,
                 let buckets = modelAttentionBucketList(
-                    rows: rows, starts: starts, l: l, window: window, fused: fused,
+                    rows: rows, starts: allStarts(), l: l, window: window, fused: fused,
                     group: group, layout: layout, bucketing: bucketing)
             {
                 // More segments than one dispatch binds: one dispatch per
@@ -2519,7 +2552,7 @@ extension PagedLayerCache {
                 // pages the call reads (same values, same bits); reserved slots
                 // are written behind the kernel's fence.
                 pages = gatheredModelAttentionPages(
-                    rows: rows, starts: starts, window: window, group: group)
+                    rows: rows, starts: allStarts(), window: window, group: group)
                 gatheredWrite = fused
                 Self.modelAttentionCounters.record(gathered: true)
             }
@@ -2541,7 +2574,7 @@ extension PagedLayerCache {
                 for (index, row) in rows.enumerated() {
                     let slots: [Int32]
                     if singleRow {
-                        let start = starts[0]
+                        let start = start0
                         let length = max(1, row.decodeTableLength)
                         slots = (0 ..< l).map { i in
                             let pos = start + i
