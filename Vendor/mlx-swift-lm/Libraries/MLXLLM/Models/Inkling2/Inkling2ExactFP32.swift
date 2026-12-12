@@ -46,6 +46,10 @@ enum Inkling2ExactFP32 {
     private static let orderedK32Enabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ORDERED_K32_ROUTER"] != "0"
 
+    /// `DARKBLOOM_INKLING2_CERT_ROUTER_LAT=0` restores the 4-barrier Stage-1 fold and 1-ahead Stage-2 loop.
+    private static let certRouterLatEnabled =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_ROUTER_LAT"] != "0"
+
     private static let certNaxHeader = #"""
 #if __METAL_VERSION__ >= 400 && __has_include(<metal_tensor>) && __has_include(<metal_cooperative_tensor>)
 #include <metal_tensor>
@@ -588,17 +592,45 @@ if constexpr (orderedK32) {
         auto sB = tB.template slice<32, 32>(k0, 0);
         op32.run(sA, sB, cT);
     }
-    _Pragma("clang loop unroll(full)")
-    for (int s = 0; s < SK; ++s) {
-        if (ks == s) {
+    if constexpr (\(certRouterLatEnabled ? "true" : "false")) {
+        threadgroup float tg_part[2][16][E];
+        if (ks < 3) {
             _Pragma("clang loop unroll(full)")
             for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
                 auto idx = cT.get_multidimensional_index(i);
-                if (s == 0) tg_logits[int(idx[1])][c0 + int(idx[0])] = cT[i];
-                else        tg_logits[int(idx[1])][c0 + int(idx[0])] += cT[i];
+                const int r = int(idx[1]), c = c0 + int(idx[0]);
+                if (ks == 0) tg_part[0][r][c] = cT[i];
+                else if (ks == 1) tg_part[1][r][c] = cT[i];
+                else tg_logits[r][c] = cT[i];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ks == 3) {
+            _Pragma("clang loop unroll(full)")
+            for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+                auto idx = cT.get_multidimensional_index(i);
+                const int r = int(idx[1]), c = c0 + int(idx[0]);
+                float z = tg_part[0][r][c];
+                z += tg_part[1][r][c];
+                z += tg_logits[r][c];
+                z += cT[i];
+                tg_logits[r][c] = z;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < SK; ++s) {
+            if (ks == s) {
+                _Pragma("clang loop unroll(full)")
+                for (ushort i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) {
+                    auto idx = cT.get_multidimensional_index(i);
+                    if (s == 0) tg_logits[int(idx[1])][c0 + int(idx[0])] = cT[i];
+                    else        tg_logits[int(idx[1])][c0 + int(idx[0])] += cT[i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 } else
 #endif
@@ -830,25 +862,38 @@ for (int taskIdx = int(tid); taskIdx < totalTasks; taskIdx += NT) {
     const device uint4* xp = (const device uint4*)(x + size_t(r0 + tlr) * K);
     const device uint4* wp = (const device uint4*)(w + size_t(te) * K);
     float acc = 0.0f;
-    uint4 xu = xp[0], wu = wp[0];
     constexpr int K8 = K / 8;
-    _Pragma("clang loop unroll_count(orderedK32 ? 4 : 1)")
-    for (int c = 0; c < K8 - 1; ++c) {
-        const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
+    if constexpr (orderedK32 && \(certRouterLatEnabled ? "true" : "false")) {
+        _Pragma("clang loop unroll_count(36)")
+        for (int c = 0; c < K8; ++c) {
+            const uint4 xu = xp[c], wu = wp[c];
+            const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+            acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+            acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+            const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+            acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+            acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+        }
+    } else {
+        uint4 xu = xp[0], wu = wp[0];
+        _Pragma("clang loop unroll_count(orderedK32 ? 4 : 1)")
+        for (int c = 0; c < K8 - 1; ++c) {
+            const uint4 xn = xp[c + 1], wn_ = wp[c + 1];
+            const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
+            acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
+            acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
+            const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
+            acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
+            acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
+            xu = xn; wu = wn_;
+        }
         const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
         acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
         acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
         const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
         acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
         acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
-        xu = xn; wu = wn_;
     }
-    const float4 xlo = float4(as_type<bfloat4>(xu.xy)), wlo = float4(as_type<bfloat4>(wu.xy));
-    acc = fma(xlo.x, wlo.x, acc); acc = fma(xlo.y, wlo.y, acc);
-    acc = fma(xlo.z, wlo.z, acc); acc = fma(xlo.w, wlo.w, acc);
-    const float4 xhi = float4(as_type<bfloat4>(xu.zw)), whi = float4(as_type<bfloat4>(wu.zw));
-    acc = fma(xhi.x, whi.x, acc); acc = fma(xhi.y, whi.y, acc);
-    acc = fma(xhi.z, whi.z, acc); acc = fma(xhi.w, whi.w, acc);
     tg_logits[tlr][te] = acc;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
