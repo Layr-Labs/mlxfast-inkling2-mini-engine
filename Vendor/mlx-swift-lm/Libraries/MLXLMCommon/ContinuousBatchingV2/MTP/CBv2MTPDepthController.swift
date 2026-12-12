@@ -1053,6 +1053,22 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
     var burstRun = 0
     var burstPlan = 2
 
+    // One byte of unary bits per finalized draft. Shifting retains the last
+    // eight rounds. Popcount gives accepted and drafted token totals.
+    private var recentAccepted: UInt64 = 0
+    private var recentDrafted: UInt64 = 0
+
+    mutating func recordBurst(drafted: Int, accepted: Int) {
+        let k = min(max(drafted, 0), 7)
+        let a = min(max(accepted, 0), k)
+        recentDrafted = (recentDrafted << 8) | ((UInt64(1) << k) - 1)
+        recentAccepted = (recentAccepted << 8) | ((UInt64(1) << a) - 1)
+    }
+
+    var supportsEarlyBurst: Bool {
+        recentDrafted != 0 && 10 * recentAccepted.nonzeroBitCount >= 7 * recentDrafted.nonzeroBitCount
+    }
+
     static let maximumDepth = CBv2MTPFastAdaptiveConfig.maximumDepth
     /// Exponential decay per observed round (half-life ~3.1 rounds).
     static let decay = 0.80

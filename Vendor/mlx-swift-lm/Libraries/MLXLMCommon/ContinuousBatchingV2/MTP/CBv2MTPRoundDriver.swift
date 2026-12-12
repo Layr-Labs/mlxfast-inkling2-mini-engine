@@ -962,12 +962,19 @@ final class CBv2MTPRoundDriver {
             && EngineLoopV2.mtpLookupExtendK <= 3
     }
 
-    private static func burstDepth(_ run: Int) -> Int {
-        burstThreshold > 0 && run >= burstThreshold ? 3 : 2
+    private static let defaultBurstPolicy =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_STREAK"] == nil
+
+    private static func burstDepth(_ state: CBv2MTPFastAdaptiveRequestState) -> Int {
+        // Two full rounds may launch a longer draft when recent acceptance
+        // reaches 70%. A third full round is still required to consume it.
+        if defaultBurstPolicy && state.burstRun == 2 && state.supportsEarlyBurst { return 3 }
+        return burstThreshold > 0 && state.burstRun >= burstThreshold ? 3 : 2
     }
 
     func nextBurstDepth(for id: CBv2RequestID) -> Int {
-        Self.burstDepth(fastAdaptiveStates[id]?.burstRun ?? 0)
+        guard let state = fastAdaptiveStates[id] else { return 2 }
+        return Self.burstDepth(state)
     }
 
     var usesFastAdaptiveDepth: Bool {
@@ -1031,8 +1038,12 @@ final class CBv2MTPRoundDriver {
             // The next draft is already in flight. On a miss consume only
             // its first two proposals. Never add a row the draft did not make.
             let full = !endedByTruncation && draftedDepth >= 2 && acceptedDepth == draftedDepth
-            state.burstPlan = full ? Self.burstDepth(state.burstRun) : 2
+            // Match the launch decision using the same pre-outcome history.
+            state.burstPlan = full ? Self.burstDepth(state) : 2
             state.burstRun = full ? state.burstRun + 1 : 0
+            if !endedByTruncation {
+                state.recordBurst(drafted: draftedDepth, accepted: acceptedDepth)
+            }
             fastAdaptiveStates[id] = state
             return
         }

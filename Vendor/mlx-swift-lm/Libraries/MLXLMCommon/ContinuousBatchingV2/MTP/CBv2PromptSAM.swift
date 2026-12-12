@@ -182,6 +182,7 @@ final class CBv2PromptSuffixIndex {
             var bestNext0 = -1
             var bestNext1 = -1
             var bestAmbiguous = false
+            var corroborated = false
 
             if use8 {
                 let q0 = tokenAt(end - 8)
@@ -217,9 +218,13 @@ final class CBv2PromptSuffixIndex {
                                     bestNext0 = tokenAt(endPos + 1)
                                     bestNext1 = agreeCheck2 ? tokenAt(endPos + 2) : -1
                                     bestAmbiguous = false
+                                    corroborated = false
                                 }
                                 if bestLen >= capN && (!agreeFilter || bestLen >= agreeMinUncheckedN) { break }
                             } else if agreeFilter && matchLen == bestLen && bestLen < agreeMinUncheckedN {
+                                if bestEndPos - endPos >= bestLen + (agreeCheck2 ? 2 : 1) {
+                                    corroborated = true
+                                }
                                 if tokenAt(endPos + 1) != bestNext0
                                     || (agreeCheck2 && tokenAt(endPos + 2) != bestNext1)
                                 {
@@ -258,9 +263,13 @@ final class CBv2PromptSuffixIndex {
                                     bestNext0 = tokenAt(endPos + 1)
                                     bestNext1 = agreeCheck2 ? tokenAt(endPos + 2) : -1
                                     bestAmbiguous = false
+                                    corroborated = false
                                 }
                                 if bestLen >= capN && (!agreeFilter || bestLen >= agreeMinUncheckedN) { break }
                             } else if agreeFilter && matchLen == bestLen && bestLen < agreeMinUncheckedN {
+                                if bestEndPos - endPos >= bestLen + (agreeCheck2 ? 2 : 1) {
+                                    corroborated = true
+                                }
                                 if tokenAt(endPos + 1) != bestNext0
                                     || (agreeCheck2 && tokenAt(endPos + 2) != bestNext1)
                                 {
@@ -276,6 +285,11 @@ final class CBv2PromptSuffixIndex {
             guard bestEndPos >= (use8 ? 7 : 3), bestLen >= minN else { return nil }
             if agreeFilter && bestLen < agreeMinUncheckedN && bestAmbiguous { return nil }
             let avail = end - (bestEndPos + 1)
+            // The two historical matches must cover disjoint evidence,
+            // unless the current suffix is itself repeating with overlap.
+            if agreeMode == 3 && bestLen < agreeMinUncheckedN
+                && !corroborated && avail > bestLen - 2
+            { return nil }
             guard avail >= minK else { return nil }
             let take = (bestLen >= extendMinN && maxK > minK && avail >= maxK) ? maxK : minK
             var out: [Int] = []
