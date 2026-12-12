@@ -2901,7 +2901,7 @@ for (int j = 0; j < (ROWS + 1) / 2; j++) {
     /// of three dependent load round trips after the sum. Same values, same expressions, same
     /// stores. 0 = record.
     static let scaleReduceNwFirst =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SCALE_NW_FIRST"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SCALE_NW_FIRST"] == "1"
 
     private static func gateTailScaleReduce(projectionPairs: Bool, hoist: Bool = false) -> MLXFast.MLXFastKernel {
         let baseSrc = """
